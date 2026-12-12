@@ -19,7 +19,7 @@
 - [ ] Restart Redis and replay queued work
 
 ## M04 Diagnostics (15)
-- [ ] Redact and rotate structured logs
+- [x] Redact and rotate structured logs
 - [x] Query filtered bounded read-only traces and health
 
 ## M05 Storage (7)

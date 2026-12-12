@@ -11,6 +11,7 @@ export function safeEvent(code: string, trace?: string, provider?: string, ms?: 
         "komga",
         "jellyfin",
         "fixture",
+        "intake",
         "pipeline",
         "messaging",
         "redis",
@@ -24,6 +25,10 @@ export function safeEvent(code: string, trace?: string, provider?: string, ms?: 
     ms: Number.isFinite(ms) ? ms : undefined,
   };
 }
+export function rotating(path: string, size: "5M" | "1K" = "5M", maxFiles = 7) {
+  mkdirSync(path, { recursive: true });
+  return createStream("manager.log", { path, interval: "1d", size, maxFiles });
+}
 const recent = new Map<string, number>();
 let writer: pino.Logger | undefined;
 export function log(code: string, trace?: string, provider?: string, ms?: number) {
@@ -36,14 +41,13 @@ export function log(code: string, trace?: string, provider?: string, ms?: number
   if (recent.size > 1000) recent.clear();
   if (failure) recent.set(key, Date.now());
   if (!writer) {
-    mkdirSync(".runtime/logs", { recursive: true });
     writer = pino(
       {
         base: null,
         level: process.env.LOG_LEVEL || "info",
         redact: { paths: ["password", "token", "authorization", "headers", "secret"], remove: true },
       },
-      createStream("manager.log", { path: ".runtime/logs", interval: "1d", size: "5M", maxFiles: 7 }),
+      rotating(".runtime/logs"),
     );
   }
   writer[failure ? "error" : "info"](obj);

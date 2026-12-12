@@ -1,3 +1,4 @@
+import { align, OpenSubtitles } from "../../packages/core/sync";
 import { bind, preview } from "../../packages/core/intake";
 import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
 import { enrich, Metadata, artwork } from "../../packages/core/providers";
@@ -20,6 +21,10 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "sync") return await align(new Storage(), args[0], args[1], Number(args[2]));
+      if (verb === "subtitles") return await new OpenSubtitles().search(args[0], args[1]);
+      if (verb === "sub-get")
+        return await new OpenSubtitles().get(new Storage(), Number(args[0]), Number(args[1]));
       if (verb === "intake") return await preview(new Storage(), args[0]);
       if (verb === "bind") return await bind(state, new Storage(), args[0], args[1], args[2], args[3]);
       if (verb === "pending")
@@ -64,7 +69,7 @@ class Command {
         return await artwork(new Storage(), t);
       }
       if (verb === "diag")
-        return new Diagnostics(state).report({
+        return await new Diagnostics(state).report({
           view: args[0],
           trace: args[1],
           limit: args[2],
@@ -142,8 +147,9 @@ async function main() {
     await app.close();
   }
 }
-main().catch(() => {
-  log("COMMAND_FAILED");
-  console.error("COMMAND_FAILED");
+main().catch((e: unknown) => {
+  const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "COMMAND_FAILED";
+  log(code);
+  console.error(code);
   process.exitCode = 1;
 });

@@ -21,3 +21,5 @@ Get-PortableTool jelly.zip 'https://repo.jellyfin.org/files/server/windows/lates
 Get-PortableTool mi.zip 'https://mediaarea.net/download/binary/mediainfo/26.10/MediaInfo_CLI_26.10_Windows_x64.zip' 4CC94BD272903914C04F4F9A9F53A6C94B5EA6C6454CF738D29FA182C41E8A29 mi
 Get-PortableTool mkv.7z 'https://mkvtoolnix.download/windows/releases/104.0/mkvtoolnix-64-bit-104.0.7z' 4D14B615819D2E106893D68114E45F7BBE8092DCB4C7C3599A0C0A52313321A9 mkv
 Get-PortableTool dovi.zip 'https://github.com/quietvoid/dovi_tool/releases/download/2.3.4/dovi_tool-2.3.4-x86_64-pc-windows-msvc.zip' 0d9733d311dfe49f9dca0c350f7e6d978182673d333c6f07f7365daf9e6c81eb dovi
+Get-PortableTool alass.zip 'https://github.com/kaegi/alass/releases/download/v2.0.0/alass-windows64.zip' E81A72F97F592910E909A2352D6B8C0DE0801C51AC1383BAD4EBF3F2ECDD2FD8 alass
+

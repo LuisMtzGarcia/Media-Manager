@@ -27,3 +27,5 @@
 2026-12-12 M21 review. Fixed stale season carryover on cross-title requests, wrong item kinds, seeded metadata overwrite and cross-actor duplicate detection. Corrected 1986 Transformers provider ID and 2018 Superior run. Migration 002 applied twice. 22 unit and 8 integration tests passed.
 
 2026-12-12 M09/M13/M17. Connected owner-approved files to pending requests. Tested missing or stale identity, rehash before processing, partial MKV copy resume and real Komga notice. 10 live tests passed, strict build and lint clean. Existing sources remain untouched.
+
+2026-12-12 M04/M13. Isolated 1 KiB rotation test retained only the two configured archives. OpenSubtitles mock rejected forced tracks and untrusted download links. Real ALASS corrected a 2 s offset across 42 cues, 95th percentile error under 100 ms, both original files unchanged. CLI diag summary works.

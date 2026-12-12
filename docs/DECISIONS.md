@@ -23,3 +23,5 @@ Keep mock interaction studies separate from private APIs and credentials. Vite s
 Seed correction references [1986 film identity](https://cinegraph.org/movies/the-transformers-the-movie-1986) and [Marvel run listing](https://share.marvel.com/comics/series). Retire previous IDs without deleting requests. Initial M02 and M03 results used 2019, superseded by the verified 2018 publication year.
 
 User binding uses an exact asset UUID, controlled leaf filename and media SHA256. Check it at intake and processing. Bilingual external SRT evidence requires file hashes and owner-measured drift bound to the exact video. Only trusted releases in Downloads/Complete are eligible. Retry transient failures with backoff, keep unsafe files held.
+
+[OpenSubtitles API](https://ai.opensubtitles.com/api-docs) adapter stores fetched originals on D. [ALASS](https://github.com/kaegi/alass) aligns SRT against a reference. A small cue delta alone cannot certify language, dialogue completeness or release provenance. Publication still requires evidence.
