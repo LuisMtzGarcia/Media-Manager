@@ -63,7 +63,10 @@ export class State {
           digest(sql.replaceAll("\r\n", "\n")),
         ]);
       }
-      for (const t of catalog) await this.put(db, t);
+      for (const t of catalog) {
+        const found = await db.query("select id from titles where id=$1", [t.id]);
+        if (!found.rowCount) await this.put(db, t);
+      }
     });
   }
   async put(db: PoolClient, t: Title) {
@@ -78,7 +81,7 @@ export class State {
     const q = normalize(parse(text).query);
     if (!q || q.length > 120) return [];
     const candidates = await db.query<{ data: Title }>(
-      "select data from titles join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 50) a on a.title=titles.id",
+      "select data from titles join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 50) a on a.title=titles.id where data->>'retired' is null",
       [q],
     );
     return resolve(

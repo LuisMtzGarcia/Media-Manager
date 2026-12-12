@@ -8,7 +8,7 @@ test("repeat migration and pg_trgm alias shortlist", async () => {
     await state.migrate();
     assert.deepEqual(
       (await state.tx((db) => state.search(db, "Download Superior Spidermna"))).map((t) => t.year),
-      [2013, 2019, 2023],
+      [2013, 2018, 2023],
     );
   } finally {
     await state.close();

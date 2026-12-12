@@ -34,6 +34,14 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     assert.deepEqual(await ask("4", "yes"), a);
     assert.match((await ask("11", "Download the next season")).text, /No matching/);
     assert.equal((await r.handle("other", "1", "status")).text, "No requests yet.");
+    assert.match((await ask("12", "Download Paper Comet chapter 1")).text, /Paper Comet/);
+    await ask("13", "yes");
+    assert.equal(
+      (await s.pool.query("select season from requests where actor=$1 and title='demo-manga'", [actor]))
+        .rows[0].season,
+      1,
+    );
+    assert.match((await ask("14", "Download Paper Comet episode 1")).text, /No matching/);
     const msg = (id: number, text: string) => ({
       update_id: id,
       message: { from: { id: 42 }, chat: { type: "private", id: 42 }, text },

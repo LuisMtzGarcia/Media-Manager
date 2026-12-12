@@ -68,10 +68,13 @@ export class Requests {
     }
     delete ctx.choices;
     const next = /\bnext season\b/i.test(text);
-    const more = /\b(?:the rest|more|continue|finish)\b/i.test(text);
+    const more =
+      /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|finish(?: the season)?)[.!]?$/i.test(
+        text,
+      );
     const explicit = text.match(/\b(?:season\s+(\d+)|(first|second|third) season)\b/i);
     const one = text.match(/\b(?:issue|chapter|episode)\s*#?(\d+)\b/i);
-    const season = explicit
+    const defaultSeason = explicit
       ? Number(explicit[1] || ["", "first", "second", "third"].indexOf(explicit[2].toLowerCase()))
       : next
         ? (ctx.season ?? 1) + 1
@@ -96,7 +99,18 @@ export class Requests {
     const choices: Offer[] = [],
       lines: string[] = [];
     for (const t of items) {
+      if (t.retired) continue;
+      const season = !explicit && !next && ctx.current !== t.id ? 1 : defaultSeason;
       if (season < 1 || ((explicit || next) && !t.seasons)) continue;
+      if (
+        one &&
+        !(
+          (/^episode/i.test(one[0]) && ["tv", "anime"].includes(t.kind)) ||
+          (/^issue/i.test(one[0]) && t.kind === "comic") ||
+          (/^chapter/i.test(one[0]) && t.kind === "manga")
+        )
+      )
+        continue;
       const all = sample(t, season, !!(next || explicit || more || one));
       const units = one ? all.filter((n) => n === Number(one[1])) : all;
       if (!units.length) continue;
@@ -126,6 +140,7 @@ export class Requests {
   }
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
     const t = await title(db, o.id);
+    if (t.retired) return { text: "Catalog updated. Please search again." };
     const key = [actor, t.id, o.season];
     await db.query(
       "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
@@ -154,6 +169,16 @@ export class Requests {
       "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
       [t.id, o.season, units, status],
     );
+    const known = await db.query(
+      "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+      [t.id, o.season, units],
+    );
+    const available = known.rows.filter((x) => x.state === "available").map((x) => x.unit);
+    if (available.length)
+      await db.query(
+        "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
+        [...key, available],
+      );
     await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
     return {
       request,
@@ -162,7 +187,11 @@ export class Requests {
         " · " +
         units.join(", ") +
         " · " +
-        (t.generated ? "queued" : "held for an authorized source"),
+        (available.length === units.length
+          ? "already in library"
+          : t.generated
+            ? "queued"
+            : "held for an authorized source"),
     };
   }
   async reconcile() {

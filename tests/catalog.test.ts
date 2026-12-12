@@ -4,9 +4,9 @@ import { sample, resolve, catalog } from "../packages/core/catalog";
 test("multiple runs and typo never include Amazing", () => {
   assert.deepEqual(
     resolve("Download Superior Spidermna").map((t) => t.year),
-    [2013, 2019, 2023],
+    [2013, 2018, 2023],
   );
-  assert.equal(resolve("Superior Spider-Man 2019")[0].id, "superior-2019");
+  assert.equal(resolve("Superior Spider-Man 2018")[0].id, "superior-2018");
 });
 test("ambiguous alias and explicit kinds", () => {
   assert.equal(resolve("Download the Transformers movie").length, 2);

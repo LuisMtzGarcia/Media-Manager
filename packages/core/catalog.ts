@@ -9,6 +9,7 @@ export interface Title {
   released?: number;
   volumesOnly?: boolean;
   generated?: boolean;
+  retired?: boolean;
   artwork?: string[];
 }
 export const catalog: Title[] = [
@@ -44,7 +45,7 @@ export const catalog: Title[] = [
   },
   { id: "tmdb:1858", name: "Transformers", year: 2007, kind: "movie", aliases: [] },
   {
-    id: "tmdb:72710",
+    id: "tmdb:1857",
     name: "The Transformers: The Movie",
     year: 1986,
     kind: "movie",
@@ -58,7 +59,7 @@ export const catalog: Title[] = [
     aliases: ["Fast and Furious 1", "Fast & Furious 1"],
   },
   { id: "absolute", name: "Absolute Batman", kind: "comic", year: 2024, aliases: [] },
-  ...[2013, 2019, 2023].map((year) => ({
+  ...[2013, 2018, 2023].map((year) => ({
     id: `superior-${year}`,
     name: "Superior Spider-Man",
     kind: "comic" as const,
@@ -106,6 +107,7 @@ export function parse(text: string) {
   return { query, kind, year };
 }
 export function sample(t: Title, season = 1, full = false) {
+  if (!Number.isSafeInteger(season) || season < 1) return [];
   if (t.kind === "movie" || t.kind === "animeMovie") return [1];
   const info = t.seasons?.[season - 1];
   const count = info?.total ? Math.min(6, Math.ceil(info.total / 2)) : 3;
