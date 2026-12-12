@@ -15,7 +15,7 @@
 - [x] Run lint, build and tests
 
 ## M03 State (5,9)
-- [ ] Apply PostgreSQL migrations twice
+- [x] Apply PostgreSQL migrations twice
 - [ ] Restart Redis and replay queued work
 
 ## M04 Diagnostics (15)

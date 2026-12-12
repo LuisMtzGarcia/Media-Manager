@@ -1,0 +1,99 @@
+import { readFile, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { Pool, type PoolClient } from "pg";
+import { catalog, normalize, parse, resolve, type Title } from "./catalog";
+import { Queue } from "bullmq";
+export const digest = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+export const connection = () => ({
+  host: "127.0.0.1",
+  port: 16379,
+  password: process.env.REDIS_PASSWORD,
+  connectTimeout: 3000,
+  maxRetriesPerRequest: 1,
+});
+export const queueName = "media-manager-v1";
+export function openQueue() {
+  const q = new Queue(queueName, { connection: connection() });
+  q.on("error", () => {}); // observed by health probe and dispatcher
+  return q;
+}
+export class State {
+  readonly pool = new Pool({
+    host: "127.0.0.1",
+    port: 15432,
+    user: "manager",
+    database: "postgres",
+    max: 8,
+    connectionTimeoutMillis: 3000,
+    statement_timeout: 15000,
+    idle_in_transaction_session_timeout: 60000,
+  });
+  constructor() {
+    this.pool.on("error", () => {});
+  }
+  async tx<T>(fn: (db: PoolClient) => Promise<T>) {
+    const db = await this.pool.connect();
+    try {
+      await db.query("begin");
+      const result = await fn(db);
+      await db.query("commit");
+      return result;
+    } catch (e) {
+      await db.query("rollback").catch(() => {});
+      throw e;
+    } finally {
+      db.release();
+    }
+  }
+  async migrate() {
+    await this.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(772015)");
+      await db.query("create table if not exists migrations(name text primary key, hash text not null)");
+      for (const file of (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort()) {
+        const sql = await readFile("migrations/" + file, "utf8");
+        const old = (await db.query("select hash from migrations where name=$1", [file])).rows[0];
+        if (old) {
+          if (old.hash !== digest(sql.replaceAll("\r\n", "\n"))) throw Error("MIGRATION_DRIFT");
+          continue;
+        }
+        await db.query(sql);
+        await db.query("insert into migrations values($1,$2)", [
+          file,
+          digest(sql.replaceAll("\r\n", "\n")),
+        ]);
+      }
+      for (const t of catalog) await this.put(db, t);
+    });
+  }
+  async put(db: PoolClient, t: Title) {
+    await db.query("insert into titles values($1,$2) on conflict(id) do update set data=EXCLUDED.data", [
+      t.id,
+      t,
+    ]);
+    for (const a of [t.name, ...t.aliases])
+      await db.query("insert into aliases values($1,$2) on conflict do nothing", [t.id, normalize(a)]);
+  }
+  async search(db: PoolClient, text: string) {
+    const q = normalize(parse(text).query);
+    if (!q || q.length > 120) return [];
+    const candidates = await db.query<{ data: Title }>(
+      "select data from titles join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 50) a on a.title=titles.id",
+      [q],
+    );
+    return resolve(
+      text,
+      candidates.rows.map((x) => x.data),
+    );
+  }
+  async event(code: string, trace?: string, provider?: string, ms?: number) {
+    await this.pool.query("insert into events(code,trace,provider,duration) values($1,$2,$3,$4)", [
+      code,
+      trace,
+      provider,
+      ms,
+    ]);
+  }
+  async close() {
+    await this.pool.end();
+  }
+}

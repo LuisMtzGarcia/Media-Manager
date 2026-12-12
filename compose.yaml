@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: manager
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${PGPASSWORD:?required}
+    ports: ["127.0.0.1:15432:5432"]
+    volumes: ["db:/var/lib/postgresql/data"]
+    restart: unless-stopped
+  queue:
+    image: redis:7.4
+    ports: ["127.0.0.1:16379:6379"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?required}
+    command: [sh, -c, 'exec redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
+    volumes: ["queue:/data"]
+    restart: unless-stopped
+volumes:
+  db:
+  queue:

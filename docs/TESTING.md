@@ -6,3 +6,5 @@ All four ignore checks passed. LocalAI-Lab rediscovery outside sandbox succeeded
 M01 verified Windows 11 Pro, Ryzen 7 5800X3D, RTX 3080 Ti, 32 GiB, internal NVMe and healthy Toshiba USB ExtHDD exFAT (1,919,238,406,144 bytes free). Ethernet 2 at 100 Mbps. Plex running and qBittorrent installed. Node 24.24.0 and pnpm 10.34.10 loaded from .tools. PostgreSQL 17.12 version checked.
 
 M02. Nest standalone CLI matched the typo to three Superior runs. Strict build, lint and 3 tests passed for ambiguity, aliases and sampling. Local databases answered SELECT and PING.
+
+M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passed for title matching and BullMQ deduplication and scheduler on Memurai. Portable JRE 21 and Komga jar verified by SHA256.

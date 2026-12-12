@@ -1,9 +1,9 @@
 # Resume
 
-M02. Nest standalone CLI matched the typo to three Superior runs. Strict build, lint and 3 tests passed for ambiguity, aliases and sampling. Local databases answered SELECT and PING.
+M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passed for title matching and BullMQ deduplication and scheduler on Memurai. Portable JRE 21 and Komga jar verified by SHA256.
 
-Current work and next step — Wire PostgreSQL catalog, conversation transactions and BullMQ dispatch. Database setup scripts are in the working tree.
+Current work and next step — Implement request transactions, storage enrollment and first scan.
 
-From PowerShell 7 use . ./scripts/env.ps1 then pnpm test and pnpm mm find 'Download Superior Spidermna'. Fresh installs run scripts/bootstrap.ps1 and pnpm install --frozen-lockfile --ignore-scripts first.
+PowerShell from repo root, run . ./scripts/env.ps1 then pnpm test and pnpm lint. For live tests start ./scripts/infra.ps1 then pnpm integration. See TESTING for actual evidence.
 
-Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Last verified commit before this checkpoint was 74d9f5b. Run git log -1 --oneline for the newest local checkpoint.
+Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Last verified commit before this checkpoint was 6412879. Run git log -1 --oneline for the newest local checkpoint.
