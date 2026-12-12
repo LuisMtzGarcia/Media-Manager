@@ -25,3 +25,5 @@ Seed correction references [1986 film identity](https://cinegraph.org/movies/the
 User binding uses an exact asset UUID, controlled leaf filename and media SHA256. Check it at intake and processing. Bilingual external SRT evidence requires file hashes and owner-measured drift bound to the exact video. Only trusted releases in Downloads/Complete are eligible. Retry transient failures with backoff, keep unsafe files held.
 
 [OpenSubtitles API](https://ai.opensubtitles.com/api-docs) adapter stores fetched originals on D. [ALASS](https://github.com/kaegi/alass) aligns SRT against a reference. A small cue delta alone cannot certify language, dialogue completeness or release provenance. Publication still requires evidence.
+
+Keep chapter progress in PostgreSQL independent of installed or preferred edition. Never remove superseded media. Owner release feed (.runtime/releases.json) is a source of English edition coverage. [TMDB season endpoint](https://developer.themoviedb.org/reference/tv-season-details) uses known air dates, excluding specials. A higher-quality preference does not automatically replace a file.

@@ -1,3 +1,4 @@
+import { Releases, readingList, recordProgress } from "../../packages/core/releases";
 import { align, OpenSubtitles } from "../../packages/core/sync";
 import { bind, preview } from "../../packages/core/intake";
 import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
@@ -21,6 +22,17 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "refresh") return await new Releases(state).refresh(args[0], Number(args[1]));
+      if (verb === "feed") return await new Releases(state).local();
+      if (verb === "reading") return await readingList(state, args[0]);
+      if (verb === "progress")
+        return await recordProgress(state, args[0], Number(args[1]), args[2] === "complete");
+      if (verb === "library")
+        return (
+          await state.pool.query(
+            "select a.id,t.data->>'name' title,a.season,a.unit,a.state,p.position,p.completed from assets a join titles t on a.title=t.id left join progress p on p.title=a.title and p.actor='local' and p.unit=a.unit and p.season=a.season where a.state='available' order by title,a.season,a.unit limit 200",
+          )
+        ).rows;
       if (verb === "sync") return await align(new Storage(), args[0], args[1], Number(args[2]));
       if (verb === "subtitles") return await new OpenSubtitles().search(args[0], args[1]);
       if (verb === "sub-get")

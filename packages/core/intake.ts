@@ -24,6 +24,7 @@ export const evidence = z.object({ verifiedFor: hash, tracks: z.array(track).min
 type Evidence = z.infer<typeof evidence>;
 type Target = { id: string; data: Title; unit: number; season: number };
 export type Authorized = {
+  volume_number?: number;
   hash: string;
   source_name: string;
   size_bytes: string;
@@ -132,8 +133,9 @@ export async function prepare(storage: Storage, a: Target, source: Authorized, p
     const data = await readFile(path);
     if (digest(data) !== source.hash) throw Error("CHECKSUM");
     const { info, cover, pages } = await inspectBook(data);
-    validateIdentity(t, a.unit, info);
-    const dest = bookPath(t, a.unit);
+    const number = source.volume_number ?? a.unit;
+    validateIdentity(t, number, info);
+    const dest = bookPath({ ...t, volumesOnly: !!source.volume_number }, number);
     const report = { pages, language: info.LanguageISO === "en" ? "en" : "other" };
     if (publish) await storage.publish(["Artwork", dest.parts[2]], dest.stem + ".jpg", cover);
     return {
@@ -182,22 +184,55 @@ export async function bind(
   if (!a || a.data.generated || a.data.retired) throw Error("NOT_REQUESTED");
   const { bytes } = await storage.intake(name);
   let proof: Evidence | null = null;
-  if (sidecar) {
+  if (sidecar && !sidecar.startsWith("volume-")) {
     const file = await storage.intake(sidecar);
     if (!sidecar.endsWith(".json") || file.bytes > 16384) throw Error("BAD_MANIFEST");
     proof = evidence.parse(JSON.parse(await readFile(file.path, "utf8")));
   }
-  const source = { source_name: name, size_bytes: String(bytes), hash: expected, evidence: proof };
+  const edition =
+    sidecar?.startsWith("volume-") && a.data.kind === "manga" ? sidecar.slice(7) : undefined;
+  const volume = edition
+    ? (
+        await state.pool.query(
+          "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and language like 'en%' and $3 between first_unit and last_unit and released<=current_date",
+          [a.data.id, edition, a.unit],
+        )
+      ).rows[0]
+    : undefined;
+  if ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume))
+    throw Error("VOLUME_REQUIRED");
+  const source = {
+    volume_number: volume?.volume_number,
+    source_name: name,
+    size_bytes: String(bytes),
+    hash: expected,
+    evidence: proof,
+  };
   await prepare(storage, a, source, false);
   await state.tx(async (db) => {
+    if (volume) {
+      const rows = await db.query(
+        "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4 order by unit for update",
+        [a.data.id, a.season, volume.first_unit, volume.last_unit],
+      );
+      if (
+        rows.rowCount !== volume.last_unit - volume.first_unit + 1 ||
+        rows.rows.some((r) => !["available", "needs_source"].includes(r.state))
+      )
+        throw Error("COVERAGE_NOT_REQUESTED");
+      await db.query(
+        "update assets set state='covered',covered_by=$1 where title=$2 and season=$3 and unit between $4 and $5 and id<>$1 and state='needs_source'",
+        [id, a.data.id, a.season, volume.first_unit, volume.last_unit],
+      );
+    }
     const updated = await db.query(
       "update assets set state='queued',changed=now(),retry_at=now() where id=$1 and state='needs_source' and not exists(select 1 from assets where hash=$2)",
       [id, expected],
     );
     if (!updated.rowCount) throw Error("DUPLICATE");
     await db.query(
-      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,$3,$4,$5)",
-      [id, expected, name, bytes, proof ?? {}],
+      "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number) values($1,$2,$3,$4,$5,$6)",
+      [id, expected, name, bytes, proof ?? {}, volume?.volume_number],
     );
   });
   return { id, status: "queued" };

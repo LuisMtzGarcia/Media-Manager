@@ -5,7 +5,9 @@ export interface Title {
   year: number;
   kind: Kind;
   aliases: string[];
-  seasons?: { total?: number; released: number }[];
+  seasons?: { total?: number; released: number; units?: number[] }[];
+  units?: number[];
+  firstVolume?: number[];
   released?: number;
   volumesOnly?: boolean;
   generated?: boolean;
@@ -111,6 +113,13 @@ export function sample(t: Title, season = 1, full = false) {
   if (t.kind === "movie" || t.kind === "animeMovie") return [1];
   const info = t.seasons?.[season - 1];
   const count = info?.total ? Math.min(6, Math.ceil(info.total / 2)) : 3;
+  if (!full && t.volumesOnly && t.firstVolume) return t.firstVolume;
+  const units = info?.units ?? t.units;
+  if (units)
+    return [...new Set(units)]
+      .filter((x) => x > 0)
+      .sort((a, b) => a - b)
+      .slice(0, full ? 100000 : count);
   const released = info?.released ?? t.released ?? (t.seasons ? 0 : count);
   const n = full ? released : Math.min(t.volumesOnly ? 1 : count, released);
   return Array.from({ length: Math.min(500, n) }, (_, i) => i + 1);

@@ -1,3 +1,4 @@
+import { Releases } from "./releases";
 import { prepare, type Authorized } from "./intake";
 import { fileHash } from "./storage";
 import { log } from "./log";
@@ -50,7 +51,7 @@ export class Pipeline {
 
       const source = (
         await db.query<Authorized>(
-          "select hash,source_name,size_bytes,evidence from sources where asset=$1",
+          "select hash,source_name,size_bytes,evidence,volume_number from sources where asset=$1",
           [id],
         )
       ).rows[0];
@@ -111,6 +112,16 @@ export class Pipeline {
           "update assets set state='available',last_error=null,report=$2,changed=now() where id=$1",
           [id, { remote, ...report }],
         );
+        if (source?.volume_number) {
+          await c.query(
+            "update assets set state='available',filename=$2,report=$3,changed=now() where covered_by=$1",
+            [id, filename, { remote, volume: source.volume_number }],
+          );
+          await c.query(
+            "update follows f set downloaded=array(select distinct unnest(f.downloaded||array(select unit from assets a where a.covered_by=$1 and a.unit=any(f.requested)))) where title=$2 and season=$3",
+            [id, a.title, a.season],
+          );
+        }
         await c.query(
           "update follows set downloaded=array_append(downloaded,$3) where title=$1 and season=$2 and $3=any(requested) and not $3=any(downloaded)",
           [a.title, a.season, a.unit],
@@ -185,7 +196,10 @@ export class Pipeline {
     const worker = new Worker(
       queueName,
       async (job) => {
-        if (job.name === "monitor") return new Requests(this.state).reconcile();
+        if (job.name === "monitor") {
+          await new Releases(this.state).check();
+          return new Requests(this.state).reconcile();
+        }
         if (job.name === "process") await this.process(job.data.id);
       },
       {
@@ -208,6 +222,7 @@ export class Pipeline {
         { every: 3600000 },
         { name: "monitor", opts: { removeOnComplete: true, removeOnFail: 50 } },
       );
+      await new Releases(this.state).check();
       await new Requests(this.state).reconcile();
       do {
         try {

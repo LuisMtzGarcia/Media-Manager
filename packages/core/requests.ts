@@ -101,7 +101,7 @@ export class Requests {
     for (const t of items) {
       if (t.retired) continue;
       const season = !explicit && !next && ctx.current !== t.id ? 1 : defaultSeason;
-      if (season < 1 || ((explicit || next) && !t.seasons)) continue;
+      if (season < 1 || season > 200 || ((explicit || next) && !t.seasons)) continue;
       if (
         one &&
         !(
@@ -112,7 +112,12 @@ export class Requests {
       )
         continue;
       const all = sample(t, season, !!(next || explicit || more || one));
-      const units = one ? all.filter((n) => n === Number(one[1])) : all;
+      const units =
+        one && !t.seasons && t.released === undefined && Number(one[1]) >= 1 && Number(one[1]) <= 100000
+          ? [Number(one[1])]
+          : one
+            ? all.filter((n) => n === Number(one[1]))
+            : all;
       if (!units.length) continue;
       const follow = more && ["comic", "manga", "anime", "tv"].includes(t.kind);
       choices.push({ id: t.id, season, units, follow });
