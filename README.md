@@ -27,6 +27,15 @@ The misspelling should produce three runs. The episode request creates a six-sec
 
 Keep .env private. Never paste the file into chat. These are development services. Access from another device requires separate private networking and non-admin accounts.
 
+## Connect Telegram and try a real download
+
+1. In [@BotFather](https://t.me/BotFather) send `/newbot`. Choose a display name and a unique username ending in `bot`. Use a new dedicated bot. See [Telegram's guide](https://core.telegram.org/bots/features#creating-a-new-bot).
+2. Double-click **Telegram.cmd** on the PC. Enter the token only at the masked prompt. Open the bot username shown by the launcher and tap Start. In that private chat send the exact `/pair ...` line from the PC within five minutes. Keep the token out of messages and screenshots.
+3. Wait for the PC to display Connected. Keep the window open. Send `/help` and then `Download xkcd` to your bot. Check that it offers issues 1–3 and reply `yes`. Use `/status` or wait for the availability notice, then open Comics in [Komga](http://127.0.0.1:25601) on this PC. The bot downloads onto the PC. It does not stream or send files to your phone.
+4. For a video test send `Download Harbor Lights episode 2` and confirm the generated sample. Telegram's request list is separate from local chat. Both see the same installed files.
+
+After a reboot run scripts/start.ps1 then reopen Telegram.cmd. Only one listener can run. No inbound ports are required. The launcher saves the token and the authorized account in plaintext in the private, Git-ignored .runtime/telegram.env. Keep this file private. See [operations](docs/OPERATIONS.md#telegram) for recovery.
+
 ## Useful commands
 
 ```powershell
@@ -40,7 +49,7 @@ Keep .env private. Never paste the file into chat. These are development service
 ./mm.ps1 lookup mangabaka 'One Piece'
 ```
 
-The trace UUID is from this host's verified manga run. Use the UUID returned by a new request for another trace. Metadata lookup enables a title search. Only generated fixtures have built-in sources. Real requests wait for a permitted file or an explicitly approved transfer. The [operations guide](docs/OPERATIONS.md) explains importing an owned CBZ or MKV, adding verified subtitles, polling Telegram and configuring providers.
+The trace UUID is from this host's verified manga run. Use the UUID returned by a new request for another trace. Metadata lookup enables a title search. Generated fixtures and the four-issue noncommercial [xkcd sampler](https://xkcd.com/license.html) have built-in sources. Other requests wait for a permitted file or an explicitly approved transfer. The [operations guide](docs/OPERATIONS.md) explains importing an owned CBZ or MKV, adding verified subtitles, polling Telegram and configuring providers.
 
 ## Project guide
 

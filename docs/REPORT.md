@@ -1,5 +1,7 @@
 # Media Manager on 12 December 2026
 
+**Telegram update** — The [pairing launcher and download guide](../README.md#connect-telegram-and-try-a-real-download) supersede the setup and source limits in the original report below. The worker supports four licensed xkcd issues. Issue 4 passed a live download and Komga retrieval with simulated messaging. The latest run passed 31 unit and 15 integration checks. Live owner pairing is pending. The earlier browser checks remain separate.
+
 **The local workflow is usable.** Open **Media Manager.cmd** from the [project folder](../). Enter `What is downloading?` to see seven generated units. To run a fresh test, enter `Download Harbor Lights episode 2` and then `yes`. Leave chat open until it announces discovery in Jellyfin. The [quick start](../README.md) has sign-in instructions. After Windows restarts, connect ExtHDD and run `./scripts/start.ps1` first.
 
 ## Evidence on this PC
@@ -39,7 +41,7 @@ All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool star
 - Discovery is bounded to 2,000 books per collection and the newest 100 video items. An older item can remain pending. Telegram can repeat a notice if interrupted after sending and before committing. Generated archives, staging and failure fixtures remain for inspection.
 - Credentials belong only in the ignored local .env. See [blockers](BLOCKERS.md) for TMDB, Metron, OpenSubtitles, Prowlarr, qBittorrent, PixelDrain, MEGA, Tailscale and device prerequisites. No third-party accounts were connected.
 
-**Next task — M15.** Once the owner adds TELEGRAM_TOKEN and TELEGRAM_USERS privately, restart the worker with that environment and run `./mm.ps1 telegram` in one terminal. From the authorized private chat request an unused generated episode, confirm it, and verify one request, one library item and one availability message against the trace. Never paste the token into chat.
+**Next task — M15.** Pair using Telegram.cmd and test Download xkcd from the owner's private chat. No token should be pasted into this conversation.
 
 ## Local work record
 

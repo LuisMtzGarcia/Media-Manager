@@ -8,7 +8,7 @@ Komga reader and hardware unverified. Discovery bounded to 2000 books per collec
 
 No physical playback tested. Video readiness checks currently applied to controlled fixtures. No real DV sample or enhancement-layer classification. ALASS subtitle-to-subtitle alignment passed a synthetic test. External subtitles require measured verification. Jellyfin verification examines latest 100 episodes and movies. Admin manager uses JELLY_PASSWORD in ignored .env.
 
-TELEGRAM_TOKEN and TELEGRAM_USERS (comma-separated numeric IDs) required in .env. Only private allowlisted conversations accepted. Delivery to Telegram is at-least-once on crash between successful send and local commit. The current worker runs without Telegram credentials. Restart it after configuring the token and run pnpm mm telegram separately.
+Live Telegram pairing needs a dedicated BotFather token and a private message from the owner. Use Telegram.cmd, which saves credentials in ignored .runtime/telegram.env and handles notifications without a worker restart. Only private allowlisted conversations are accepted. A crash between successful send and local commit can repeat a notice. See README and OPERATIONS.
 
 TMDB_TOKEN and METRON_TOKEN required for corresponding live queries. Metadata is cached with pnpm mm lookup then searched by pnpm mm say. [MangaBaka v2](https://mangabaka.org/developers/guides/first-request) verified. [Metron](https://github.com/Metron-Project/metron/blob/master/api/README.md) and [TMDB](https://developer.themoviedb.org/docs/image-basics) adapters await credentials.
 

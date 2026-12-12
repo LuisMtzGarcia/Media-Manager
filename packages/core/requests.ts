@@ -30,6 +30,16 @@ export class Requests {
     text: string,
     storage?: string,
   ): Promise<Reply> {
+    if (/^\/(start|help)$/i.test(text))
+      return {
+        text: [
+          "Media Manager is connected.",
+          "Try Download xkcd to fetch three real comics from xkcd.com for personal reading.",
+          "Try Download Harbor Lights episode 2 for a generated video.",
+          "Review the offer, then reply yes or cancel.",
+          "Use /status for your requests or ask How much storage do I have?",
+        ].join("\n"),
+      };
     if (/^\/?(status|what is downloading\??)$/i.test(text)) {
       const rows = (
         await db.query(

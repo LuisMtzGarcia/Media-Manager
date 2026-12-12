@@ -41,3 +41,5 @@
 2026-12-12 M00/M21. Clean source export of b0164bb built with 211 local packages, 28 unit tests passed again. Final suite totals 28 unit, 14 integration, 3 browser runs, zero failed or skipped. Added Windows launcher, quick start, operations guide and owner report. Worker running with recovered subtitle checks. Live accounts, real Redis, private networking and physical verification remain open.
 
 2026-12-12 M09/M15. Added a four-issue personal xkcd sampler with checksums, source credit and limits. Simulated Telegram requested #4, real Komga returned matching original bytes. No external messages. Issues 1–3 reserved for the user.
+
+2026-12-12 M15. Added Telegram.cmd with private five-minute pairing, dedicated credentials, /help, request IDs and notification delivery. Reloaded the idle worker with xkcd support while preserving the studies process. 31 unit and 15 integration checks passed including the opt-in sampler. One local test review used 91 prompt and 97 completion tokens. Next step is live owner pairing.

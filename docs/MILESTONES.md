@@ -72,6 +72,7 @@
 
 ## M15 Messaging (8)
 - [x] Test authorized Telegram polling and replay
+- [x] Test private pairing with a simulated API and verify a real xkcd download through Komga with simulated messaging
 - [!] Verify live delivery with Telegram credentials and an authorized test chat
 
 ## M16 Monitoring (9)

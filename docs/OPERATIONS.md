@@ -50,6 +50,16 @@ Compose is an alternative infrastructure definition. It uses the same loopback p
 
 Run `./mm.ps1 bind <asset-id> 'film.mkv' <video-hash> proof.json`. The file is copied with checksum verification and its originals retained. Unknown synchronization, forced-only tracks, a missing language or drift above 500 ms block automatic publication. Embedded streams are inspected. For externally supplied media, separate evidence is required in this build. Profile 7 remains on hold. The conversion approval helper binds both hashes and verification status. There is no automatic conversion or deletion command.
 
+## Telegram
+
+Follow [the quick start](../README.md#connect-telegram-and-try-a-real-download). The launcher checks getMe and getWebhookInfo before polling. It refuses to replace an existing webhook. Use a new bot, since setup consumes pending updates through the pairing message. Pairing grants access only to the human account whose private chat supplies the random code. Never share that code. The launcher saves the token, user ID and initial update offset in .runtime/telegram.env using exclusive creation. Keep the file and any backups private. The PC must remain awake and online. Telegram carries request text and replies.
+
+Close the Telegram window to stop the paired bot. Restart by opening Telegram.cmd. No worker restart is needed. When you see BOT_ACTIVE check for another open listener. If pairing expires, reopen the launcher and use a new code. For a leaked token revoke it in BotFather, close the launcher and replace only TELEGRAM_TOKEN in .runtime/telegram.env for the same bot. Using a different bot requires separate update offset and conversation handling. Avoid switching identities in place. Do not combine launcher credentials with manual .env configuration. The manual CLI below is an alternative for an existing installation.
+
+The [Bot API](https://core.telegram.org/bots/api#getupdates) uses outbound HTTPS. No router forwarding, VPN or public server is needed for commands. Playback on another device is separate. If a transfer stalls, send /status. The reply to confirmation includes a UUID for ./mm.ps1 diag trace. A Telegram notice can repeat after an interruption between sending it and recording success.
+
+The four [xkcd](https://xkcd.com/) issues by Randall Munroe are for personal use under [CC BY-NC 2.5](https://xkcd.com/license.html). The adapter checks a pinned SHA-256, includes attribution and source links in ComicInfo.xml, and retains the original JPEG. The default request covers 1–3. Issue 4 is the separate download test. Requesting the rest is limited to this sampler and does not enable monitoring.
+
 ## Provider commands and credentials
 
 Add only your own credentials to .env, one KEY=value per line. Never put secrets in arguments. Network adapters are opt-in. Use sources you have permission to obtain. The requester must review provenance. Searches and metadata do not authorize transfers.

@@ -38,8 +38,10 @@ test("simulated private Telegram request downloads xkcd 4 and Komga serves its o
     const rows = await s.pool.query("select id from assets where title='xkcd:sample'");
     assert.equal(rows.rowCount, 1);
     await p.process(rows.rows[0].id);
-    await p.deliver();
-    await p.deliver();
+    await p.deliver("local");
+    assert.equal(notices.length, 0);
+    await p.deliver("telegram");
+    await p.deliver("telegram");
     assert.equal(notices.length, 1);
     assert.match(notices[0], /available/);
     const { remote } = (

@@ -183,10 +183,11 @@ export class Pipeline {
       db.release(locked);
     }
   }
-  async deliver() {
+  async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
     const pending = (
       await this.state.pool.query(
-        "select id from requests r where not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
+        "select id from requests r where ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%')) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
+        [channel],
       )
     ).rows;
     for (const { id } of pending)

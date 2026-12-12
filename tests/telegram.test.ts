@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { pair } from "../packages/core/pairing";
 import { Telegram, authorizedUpdate } from "../packages/core/telegram";
 test("private chat must match an authorized human", () => {
   const message = { chat: { id: 42, type: "private" }, from: { id: 42 }, text: "yes" };
@@ -21,4 +22,64 @@ test("long poll sends offset, never sends to unlisted chat", async () => {
   api.allowed.add("42");
   assert.deepEqual(await api.poll(30), []);
   await assert.rejects(api.send("telegram:41", "denied"), /DENIED/);
+});
+const fakeToken = "123456:" + "a".repeat(35);
+test("private pairing ignores /start, groups, mismatched users, wrong codes and bots", async () => {
+  const lines: string[] = [];
+  const result = await pair(
+    fakeToken,
+    (x) => lines.push(x),
+    async (url, options) => {
+      if (String(url).endsWith("/getMe"))
+        return Response.json({ ok: true, result: { is_bot: true, username: "fakebot" } });
+      if (String(url).endsWith("/getWebhookInfo"))
+        return Response.json({ ok: true, result: { url: "" } });
+      assert.ok(String(url).endsWith("/getUpdates"));
+      assert.equal(options?.redirect, "error");
+      assert.ok(lines.every((l) => !l.includes(fakeToken)));
+      const code = lines.at(-1) ?? "";
+      assert.match(code, /^\/pair [a-f0-9]{24}$/);
+      const msg = (
+        update_id: number,
+        text = code,
+        from = 45,
+        chat = 45,
+        type = "private",
+        is_bot = false,
+      ) => ({ update_id, message: { text, from: { id: from, is_bot }, chat: { id: chat, type } } });
+      return Response.json({
+        ok: true,
+        result: [
+          msg(1, "/start"),
+          msg(2, code, 45, 45, "group"),
+          msg(3, code, 44),
+          msg(4, code, 45, 45, "private", true),
+          msg(5, "/pair bogus"),
+          msg(6, code, 12345678901, 12345678901),
+        ],
+      });
+    },
+  );
+  assert.deepEqual(result, { id: 12345678901, offset: 7 });
+});
+test("pairing refuses existing webhooks, expired challenges and malformed credentials", async () => {
+  const silent = () => {};
+  let hook = true;
+  let now = 0;
+  const http: typeof fetch = async (url) => {
+    if (String(url).endsWith("/getMe"))
+      return Response.json({ ok: true, result: { is_bot: true, username: "fakebot" } });
+    if (String(url).endsWith("/getWebhookInfo"))
+      return Response.json({ ok: true, result: { url: hook ? "https://example.org" : "" } });
+    assert.equal(hook, false);
+    now = 301000;
+    return Response.json({ ok: true, result: [] });
+  };
+  await assert.rejects(pair("bad", silent, http), /INVALID_TOKEN/);
+  await assert.rejects(pair(fakeToken, silent, http), /WEBHOOK_ACTIVE/);
+  hook = false;
+  await assert.rejects(
+    pair(fakeToken, silent, http, () => now),
+    /PAIR_EXPIRED/,
+  );
 });
