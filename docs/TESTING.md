@@ -10,3 +10,5 @@ M02. Nest standalone CLI matched the typo to three Superior runs. Strict build, 
 M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passed for title matching and BullMQ deduplication and scheduler on Memurai. Portable JRE 21 and Komga jar verified by SHA256.
 
 M08 and M16. 3 live tests passed including concurrent message replay, sampling, confirmation, continuation, next-season limits and actor isolation. The original single-transaction harness masked row locking, so tests now use a fresh schema and independent connections. M05 Toshiba enrollment created new managed folders. Komga loopback listener verified.
+
+Run pnpm mm migrate, pnpm mm say 'Download Signal Harbor', pnpm mm say yes, pnpm mm drain, pnpm mm say status. All three were available after retry, one NOTIFIED. Replays dedupe. pnpm test passed 7. Local review raised ZIP size and XML entities. Verified per-entry cap precedes extraction and kept DTD rejection and entity processing off.

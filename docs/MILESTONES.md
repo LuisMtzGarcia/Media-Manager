@@ -23,8 +23,8 @@
 - [ ] Query filtered bounded read-only traces and health
 
 ## M05 Storage (7)
-- [ ] Verify volume and reject insufficient space
-- [ ] Resume and publish without overwrite
+- [x] Verify volume and reject insufficient space
+- [x] Resume and publish without overwrite
 
 ## M06 Catalog (8,11,14)
 - [ ] Match by alias, run, year and provider ID
@@ -43,8 +43,8 @@
 - [ ] Test resume, cancellation, integrity and quarantine
 
 ## M10 Books (9,11)
-- [ ] Validate CBZ and ComicInfo
-- [ ] Verify order, artwork and upgrade coverage
+- [x] Validate CBZ and ComicInfo
+- [x] Verify order, artwork and upgrade coverage
 
 ## M11 Komga (11)
 - [ ] Run isolated server and scan
@@ -71,7 +71,7 @@
 - [ ] Reconcile missed scheduler checks
 
 ## M17 Orchestration (5,19,20)
-- [ ] Demonstrate first vertical slice
+- [x] Demonstrate first vertical slice
 - [ ] Inject worker and notification failures
 
 ## M18 Network (18)

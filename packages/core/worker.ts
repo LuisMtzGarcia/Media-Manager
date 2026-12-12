@@ -1,0 +1,199 @@
+import { Worker } from "bullmq";
+import { readFile } from "node:fs/promises";
+import { setTimeout as wait } from "node:timers/promises";
+import type { Title } from "./catalog";
+import { State, openQueue, queueName, connection, digest } from "./state";
+import { Requests } from "./requests";
+import { bookPath, generateBook, inspectBook } from "./books";
+import { Storage, capacity } from "./storage";
+import { Komga, type Library } from "./komga";
+export type Notify = (actor: string, text: string, id: string) => Promise<void>;
+const reserve = 16 * 1024 ** 2;
+export class Pipeline {
+  readonly storage = new Storage();
+  readonly queue = openQueue();
+  constructor(
+    readonly state: State,
+    readonly library: Library = new Komga(this.storage),
+    readonly notify?: Notify,
+  ) {}
+  async dispatch() {
+    const rows = (
+      await this.state.pool.query(
+        "select id from assets where state in ('queued','running','published','retry') and retry_at<=now() order by changed limit 100",
+      )
+    ).rows;
+    for (const { id } of rows)
+      await this.queue.add("process", { id }, { jobId: id, removeOnComplete: true, removeOnFail: true });
+    return rows.length;
+  }
+  async process(id: string) {
+    const db = await this.state.pool.connect();
+    let locked = false;
+    const start = Date.now();
+    try {
+      locked = (await db.query("select pg_try_advisory_lock(hashtextextended($1,0)) ok", [id])).rows[0]
+        .ok;
+      if (!locked) return;
+      const a = (
+        await db.query(
+          "select a.*,t.data from assets a join titles t on t.id=a.title where a.id=$1 and state in ('queued','running','published','retry') and retry_at<=now()",
+          [id],
+        )
+      ).rows[0];
+      if (!a) return;
+      const t: Title = a.data;
+      if (t.id === "demo-tv") throw Error("VIDEO_PENDING");
+      const space = await this.storage.verify();
+      await this.state.tx(async (c) => {
+        await c.query("select pg_advisory_xact_lock(887710)");
+        const held = Number(
+          (
+            await c.query(
+              "select coalesce(sum(bytes),0) held from assets where state='running' and id<>$1",
+              [id],
+            )
+          ).rows[0].held,
+        );
+        capacity(space.free, reserve, held);
+        await c.query("update assets set state='running',bytes=$2,changed=now() where id=$1", [
+          id,
+          reserve,
+        ]);
+      });
+      await this.state.event("PROCESSING", id, "fixture");
+      const book = await generateBook(t, a.unit);
+      const { info, cover, pages } = await inspectBook(book);
+      if (
+        info.Series !== t.name ||
+        info.Number !== a.unit ||
+        info.Year !== t.year ||
+        info.LanguageISO !== "en"
+      )
+        throw Error("BAD_METADATA");
+      const path = bookPath(t, a.unit);
+      await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
+      const filename = await this.storage.publish(path.parts, path.name, book);
+      const hash = digest(book);
+      await db.query(
+        "update assets set state='published',filename=$2,hash=$3,bytes=$4,changed=now() where id=$1",
+        [id, filename, hash, book.length],
+      );
+      const remote = await this.library.verify(filename, path.parts[1]);
+      if (digest(await readFile(filename)) !== hash) throw Error("CHECKSUM");
+      await this.state.tx(async (c) => {
+        await c.query("update assets set state='available',report=$2,changed=now() where id=$1", [
+          id,
+          { remote, pages, language: "en" },
+        ]);
+        await c.query(
+          "update follows set downloaded=array_append(downloaded,$3) where title=$1 and season=$2 and $3=any(requested) and not $3=any(downloaded)",
+          [a.title, a.season, a.unit],
+        );
+      });
+      await this.state.event("AVAILABLE", id, "komga", Date.now() - start);
+    } catch (e) {
+      const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";
+      const hold = [
+        "UNSAFE_ARCHIVE",
+        "CONFLICT",
+        "BAD_METADATA",
+        "CHECKSUM",
+        "VIDEO_PENDING",
+        "NEEDS_SOURCE",
+      ].includes(code);
+      if (locked) {
+        await db.query(
+          "update assets set state=case when $2 or attempts>=4 then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
+          [id, hold],
+        );
+        await this.state.event(code, id, "pipeline", Date.now() - start);
+      }
+      throw Error(code);
+    } finally {
+      if (locked)
+        await db.query("select pg_advisory_unlock(hashtextextended($1,0))", [id]).catch(() => {});
+      db.release();
+    }
+  }
+  async deliver() {
+    const pending = (
+      await this.state.pool.query(
+        "select id from requests where not notified order by created limit 200",
+      )
+    ).rows;
+    for (const { id } of pending)
+      await this.state
+        .tx(async (db) => {
+          const r = (
+            await db.query(
+              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not notified and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
+              [id],
+            )
+          ).rows[0];
+          if (!r) return;
+          const body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
+          if (r.actor !== "local") {
+            if (!this.notify) return;
+            await this.notify(r.actor, body, id);
+          }
+          await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
+            id,
+            body,
+          ]);
+          await db.query("update requests set notified=true where id=$1", [id]);
+          await db.query("insert into events(trace,code) values($1,'NOTIFIED')", [id]);
+        })
+        .catch(async () => {
+          await this.state.event("NOTIFICATION_FAILED", id, "messaging");
+        });
+  }
+  async run(once: boolean) {
+    const worker = new Worker(
+      queueName,
+      async (job) => {
+        if (job.name === "monitor") return new Requests(this.state).reconcile();
+        if (job.name === "process") await this.process(job.data.id);
+      },
+      {
+        connection: { ...connection(), maxRetriesPerRequest: null },
+        concurrency: 1,
+        stalledInterval: 10000,
+      },
+    );
+    worker.on("error", () => {});
+    let stop = false;
+    const halt = () => {
+      stop = true;
+    };
+    process.once("SIGINT", halt);
+    process.once("SIGTERM", halt);
+    try {
+      await this.queue.upsertJobScheduler(
+        "monitor",
+        { every: 3600000 },
+        { name: "monitor", opts: { removeOnComplete: true, removeOnFail: 50 } },
+      );
+      await new Requests(this.state).reconcile();
+      do {
+        await this.dispatch();
+        if (once) {
+          const deadline = Date.now() + 180000;
+          while ((await this.queue.getActiveCount()) + (await this.queue.getWaitingCount()) > 0) {
+            if (Date.now() > deadline) throw Error("DRAIN_TIMEOUT");
+            await wait(250);
+          }
+        }
+        await this.deliver();
+        if (!once) await wait(3000);
+      } while (!stop && !once);
+    } finally {
+      await worker.close();
+      process.off("SIGINT", halt);
+      process.off("SIGTERM", halt);
+    }
+  }
+  async close() {
+    await this.queue.close();
+  }
+}

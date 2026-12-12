@@ -9,3 +9,5 @@
 2026-12-12 M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passed for title matching and BullMQ deduplication and scheduler on Memurai. Portable JRE 21 and Komga jar verified by SHA256.
 
 2026-12-12 M08 and M16. 3 live tests passed including concurrent message replay, sampling, confirmation, continuation, next-season limits and actor isolation. The original single-transaction harness masked row locking, so tests now use a fresh schema and independent connections. M05 Toshiba enrollment created new managed folders. Komga loopback listener verified.
+
+2026-12-12 M05/M10/M11/M17. Verified the live first slice. Signal Harbor 1–3 confirmed, queued, generated, validated, checksummed and published on ExtHDD. Komga returned three READY books. One availability notice followed. 7 unit and 3 live checks passed.
