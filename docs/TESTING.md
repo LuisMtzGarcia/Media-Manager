@@ -38,3 +38,27 @@ M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200p
 Chat first hit a closed stdin in a pipeline. Moved readline initialization after DB connection and passed pipeline input into Node. Piped status, typo, cancel and exit worked. Worker request 0cbf038c-3246-4e32-84c6-aff43f22cce3 completed. Seven available units (3 comics, 3 manga and 1 episode).
 
 28 unit and 14 integration tests passed. The new test uses an isolated SQL schema and simulated publication under Processing. Missing tracks prevented a scan. Both missing and changed tracks suppressed delayed notices. Restoring matching evidence permitted exactly one notice. Lint passed. The generated sample still has embedded tracks.
+
+## Current regression procedure, 2026-12-12
+
+Run in PowerShell 7 from this checkout. The live suite requires the enrolled ExtHDD, PostgreSQL, Memurai, Komga, Jellyfin, local media tools and the completed Signal Harbor issue 1 and Harbor Lights episode 1 workflows above. Use the normal worker and wait for availability. The integration suite writes controlled samples on the external drive, creates and drops dedicated test schemas and uses separate crash queues. It leaves samples in place. Do not point it at production libraries.
+
+```powershell
+./scripts/start.ps1
+. ./scripts/env.ps1
+pnpm.cmd check
+pnpm.cmd lint --diagnostic-level=warn
+pnpm.cmd test
+pnpm.cmd integration
+pnpm.cmd studies:build
+pnpm.cmd studies:test
+pnpm.cmd audit
+./mm.ps1 diag health
+@('What is downloading?', '/exit') | .\'Media Manager.cmd'
+```
+
+On this host the final counts were 28 unit, 14 integration and 3 Playwright Edge runs. All 45 passed with no skips. Type checks, warning-level lint, builds and audit passed. Logs in ignored .runtime include unit-results.log, live-results.log and ui-results.log. A clean git archive of b0164bb in a new ignored directory had no .env, installed from the local store with pnpm install --offline --frozen-lockfile --ignore-scripts and passed pnpm test plus pnpm studies:build. No second database, fresh full machine installation or new disk enrollment was attempted.
+
+Repeated startup reused the tracked worker. After explicitly reloading the idle worker for the recovery fix, the launcher listed seven units. Get-NetTCPConnection showed 127.0.0.1 on ports 3210, 4173, 8080, 15432, 16379, 18096 and 25601. Diagnostics returned 401 without a token. For a local performance check time 30 authenticated GET requests to /v1/diagnostics?view=jobs&limit=5 with Invoke-RestMethod, sort elapsed times and inspect the 29th. Observed 1.83 ms. Keep the token in memory.
+
+Hardware evidence ends at the PC, USB drive and loopback servers. Neither emulated tablets nor range reads establish device playback or LAN throughput. See [NETWORK](NETWORK.md) and [BLOCKERS](BLOCKERS.md).

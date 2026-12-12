@@ -1,0 +1,70 @@
+# Media Manager on 12 December 2026
+
+**The local workflow is usable.** Open **Media Manager.cmd** from the [project folder](../). Enter `What is downloading?` to see seven generated units. To run a fresh test, enter `Download Harbor Lights episode 2` and then `yes`. Leave chat open until it announces discovery in Jellyfin. The [quick start](../README.md) has sign-in instructions. After Windows restarts, connect ExtHDD and run `./scripts/start.ps1` first.
+
+## Evidence on this PC
+
+| Local service | What worked |
+| --- | --- |
+| [Komga](http://127.0.0.1:25601) | Signal Harbor issues 1–3 and Paper Comet chapters 1–3 became available. The server delivered a 1200-pixel page. A separate Proof Pages volume is a test fixture. |
+| [Jellyfin](http://127.0.0.1:18096) | Harbor Lights S01E01 is a six-second 640×360 test pattern with audio and two generated subtitle tracks. A direct byte request returned HTTP 206 and the MKV signature. |
+| [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. The owner can choose a direction after trying them. |
+| Diagnostics on port 3210 | Authenticated, bounded reports. Run `./mm.ps1 diag summary`. A local 30-request sample for five jobs gave a 95th percentile of 1.83 ms. This is a small idle-host measurement. |
+| PostgreSQL 17.12 on 15432 and Memurai Developer on 16379 | Restarted both and recovered queued work. The continuous BullMQ worker was idle with one delayed monitor and zero failed jobs at the last check. |
+| LocalAI-Lab on 8080 | Existing fast model with a 16,384-token context. Optional spelling and diagnostic suggestions. Confirmation and catalog checks remain mandatory. |
+
+All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.
+
+**45 checks passed with zero failures and zero skips** across 28 unit checks, 14 integration checks and 3 Edge browser runs. The integrations include mock providers and injected faults. The tablet runs use emulation. A separate export of commit b0164bb built using 211 cached packages and reran the 28 unit checks. Strict TypeScript, lint and dependency audit passed. See the [verification ledger](TESTING.md) for procedures and [progress log](PROGRESS.md) for the sequence.
+
+## Scope and remaining work
+
+| Milestones | Result |
+| --- | --- |
+| M00–02, M04–05, M07–08 | Verified local project recovery, runtime, logging, storage controls, title matching, conversation and replay. A typo in Superior Spider-Man prompted three distinct runs. |
+| M03 | PostgreSQL and a Redis-compatible queue work on Windows. Memurai Developer has a ten-day uptime limit. Docker and WSL are absent. Validate the included Compose option with Redis OSS before relying on it. |
+| M06, M09–11 | MangaBaka search and a cover download worked. Approved CBZ intake, edition coverage, chapter progress and Komga work. Live commercial providers, automatic discovery-to-transfer matching, physical edition replacement and Tachimanga progress remain open. |
+| M12–14 | Video inspection, subtitle timing and Jellyfin were exercised. Dolby profiles and Atmos classification used synthetic metadata. No real Profile 7 conversion, device playback or physical AirPods verification. External MKVs require measured full English and Spanish SRT evidence. |
+| M15 | Private allowlisting, polling, duplicate updates and retries tested with simulated transport. Live delivery awaits the bot and owner chat. |
+| M16–17 | Verified sampling, continuation, hourly reconciliation, interrupted jobs, discovery and notification recovery. Monitoring uses known releases, a local edition feed or configured TMDB seasons. |
+| M18 | [Network procedure](NETWORK.md) ready. Ethernet negotiated 100 Mbps. Check the cable and gigabit port before buying mesh. Measure the actual player path and peak bitrate. Private remote access requires owner enrollment. |
+| M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. Final UI selection and the separate future library remain deferred. |
+
+[Milestones](MILESTONES.md) maps the [original requirements](REQUIREMENTS.md) to checks. The [operations guide](OPERATIONS.md) covers owner-approved files. **Only generated titles have automatic sources.** Other titles need a specifically approved file or a separate authorized transfer and binding. Provider search alone cannot authorize a download.
+
+## Decisions and known limits
+
+- Strict NestJS modules share PostgreSQL state. BullMQ schedules and delivers work. The worker rechecks durable state and published hashes on recovery. Deterministic matching works offline. See [decisions](DECISIONS.md).
+- State is on the SSD. Managed media, copies, covers and quarantine are under D:/MediaManager on the verified Toshiba USB volume. Free space was about 1.919 TB. A real unplug during writing was not attempted. No automatic media deletion. Conflicting partials can require manual review.
+- Discovery is bounded to 2,000 books per collection and the newest 100 video items. An older item can remain pending. Telegram can repeat a notice if interrupted after sending and before committing. Generated archives, staging and failure fixtures remain for inspection.
+- Credentials belong only in the ignored local .env. See [blockers](BLOCKERS.md) for TMDB, Metron, OpenSubtitles, Prowlarr, qBittorrent, PixelDrain, MEGA, Tailscale and device prerequisites. No third-party accounts were connected.
+
+**Next task — M15.** Once the owner adds TELEGRAM_TOKEN and TELEGRAM_USERS privately, restart the worker with that environment and run `./mm.ps1 telegram` in one terminal. From the authorized private chat request an unused generated episode, confirm it, and verify one request, one library item and one availability message against the trace. Never paste the token into chat.
+
+## Local work record
+
+Ten metered local reviews and suggestions used 7,251 prompt and 1,366 completion tokens, 8,617 total. This excludes an incomplete call and unmetered application tests. Suggestions were reviewed against code and tests. No estimate of subscription savings.
+
+Local implementation history through the tested worker follows. Run `git log --oneline` for this handoff and any newer commits.
+
+```text
+6a6353a chore: establish project memory and traceable acceptance criteria
+74d9f5b build: bootstrap verified standalone Node and pnpm on Windows
+6412879 feat: scaffold strict Nest workspace with title matching and sampling tests
+e2c802d feat: persist catalog and work state with PostgreSQL migrations and BullMQ
+8e1529f feat: persist confirmed requests with idempotent continuation and drive enrollment
+7f5aae1 feat: deliver validated generated comics through the live Komga queue
+da3552a feat: inspect bilingual video fixtures and verify Jellyfin publication
+4752934 feat: add authenticated health, MCP traces and optional local inference
+bdcf39b feat: authorize Telegram polling and retry notifications independently
+4a4b16f feat: enrich the catalog from metadata providers and store verified cover art
+cf304b7 feat: validate resumable authorized transfers and test crash recovery
+4210b62 feat: add eight independent media browser studies and touch checks
+6dfd5dd fix: correct catalog identities and isolate request context across titles
+24e0237 feat: bind approved media and subtitle evidence to pending requests
+30f938b feat: align external subtitles and enforce bounded log retention
+9f52954 feat: reconcile releases and retain chapter progress across volume editions
+169a68f fix: resume scans from published hashes and patch image handling
+f09b2b4 feat: launch private services and chat with the persistent worker
+b0164bb fix: recheck approved subtitles on scan and notification retries
+```

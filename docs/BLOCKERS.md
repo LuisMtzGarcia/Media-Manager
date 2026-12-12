@@ -4,14 +4,22 @@ No provider credentials supplied. Keep live messaging and accounts separate from
 
 WSL reports not installed. Docker absent from PATH. Use [Memurai Developer](https://www.memurai.com/get-memurai) for testing only (10-day runtime limit). Actual Redis via Compose needs a container runtime. LocalAI sandbox timeout resolved outside sandbox.
 
-Komga reader and hardware unverified. Discovery bounded to 2000 books per collection. A disconnect mid-scan remains possible. No automatic deletion. Only generated samples can currently publish.
+Komga reader and hardware unverified. Discovery bounded to 2000 books per collection. A disconnect mid-scan remains possible. No automatic deletion. Generated samples and explicitly bound owner files can publish.
 
-No physical playback tested. Video readiness checks currently applied to controlled fixtures. No real DV sample or enhancement-layer classification. Subtitle sync is fixed-offset only. Jellyfin verification examines latest 100 episodes. Admin manager uses JELLY_PASSWORD in ignored .env.
+No physical playback tested. Video readiness checks currently applied to controlled fixtures. No real DV sample or enhancement-layer classification. ALASS subtitle-to-subtitle alignment passed a synthetic test. External subtitles require measured verification. Jellyfin verification examines latest 100 episodes and movies. Admin manager uses JELLY_PASSWORD in ignored .env.
 
-TELEGRAM_TOKEN and TELEGRAM_USERS (comma-separated numeric IDs) required in .env. Only private allowlisted conversations accepted. Delivery to Telegram is at-least-once on crash between successful send and local commit. Run pnpm mm telegram and pnpm mm worker separately.
+TELEGRAM_TOKEN and TELEGRAM_USERS (comma-separated numeric IDs) required in .env. Only private allowlisted conversations accepted. Delivery to Telegram is at-least-once on crash between successful send and local commit. The current worker runs without Telegram credentials. Restart it after configuring the token and run pnpm mm telegram separately.
 
 TMDB_TOKEN and METRON_TOKEN required for corresponding live queries. Metadata is cached with pnpm mm lookup then searched by pnpm mm say. [MangaBaka v2](https://mangabaka.org/developers/guides/first-request) verified. [Metron](https://github.com/Metron-Project/metron/blob/master/api/README.md) and [TMDB](https://developer.themoviedb.org/docs/image-basics) adapters await credentials.
 
-Live qBittorrent API (localhost 8081 SID), [Prowlarr](https://prowlarr.com/docs/api/) key, PixelDrain authorized manifest and [MEGAcmd](https://github.com/meganz/MEGAcmd/blob/master/contrib/docs/commands/get.md) unavailable. GetComics references must have a permitted direct provider and rights. Nyaa and 1337x are possible owner-configured discovery sources only where permitted. No bypass, scraping or automatic authorization. Qbit staging/selection mock-tested only. No real OSS Redis or LAN measurement. See NETWORK.
+Live qBittorrent API (localhost 8081 SID), [Prowlarr](https://prowlarr.com/docs/api/) key, PixelDrain authorized manifest and [MEGAcmd](https://github.com/meganz/MEGAcmd/blob/master/contrib/docs/commands/get.md) unavailable. GetComics references must have a permitted direct provider and rights. Nyaa and 1337x are possible owner-configured discovery sources only where permitted. No bypass, scraping or automatic authorization. Qbit staging, selection, start and stop mock-tested only. MEGAcmd is not installed. No real OSS Redis or LAN measurement. See NETWORK.
 
 ffsubsync wheel install failed for srt and auditok. Switched to ALASS 2.0.0 with its bundled libraries, verified on paired generated SRTs. OPENSUBTITLES_KEY and optional OPENSUBTITLES_TOKEN needed for live subtitle retrieval.
+
+## Scope of this development build
+
+- The exact loopback services and successful tests are in REPORT.md. No owner secrets were supplied. Keep .env private. Avoid connecting a production torrent client with external programs enabled. Torrent adapters cannot ensure third-party clients retain safe settings after a transfer is started.
+- A mismatch stays held until reviewed. Retrying an unchanged corrupt partial does not fix the bytes. Preserve originals and investigate before any manual changes. The app never deletes partial media. Real unplug during a write and power-loss behavior have not been physically tested. The media servers can cache thumbnails and internal database artifacts on SSD even though managed source artwork is on D.
+- The scheduler checks cached editions, an optional local release feed and configured TMDB seasons. MangaBaka metadata alone does not certify an English release. Replacing existing publications and synchronizing device reading history have no automatic destructive path.
+- Server-side page and stream reads passed. Client login, device-level direct play, wired throughput, Tailscale and the user's final design selection remain manual. No public endpoints, automatic Windows login startup, TikTok work or Git push.
+- The first timed-out worker test could leave a paused, isolated mm-crash test queue in Memurai. It cannot dispatch to the application queue. No shared Redis keys were purged. A failed ffsubsync virtual environment remains under ignored .tools. It is unused.

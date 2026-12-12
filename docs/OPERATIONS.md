@@ -1,0 +1,94 @@
+# Operations
+
+## Existing host
+
+Run PowerShell 7 from the repository. Use `./scripts/start.ps1` after a reboot. It checks the development databases, applies versioned migrations, reuses tracked private processes and launches the worker only after verifying the managed volume and library servers. Run `./mm.ps1 diag health` to see current availability. Verify the external volume is connected before scanning. Do not point either server at the drive root.
+
+`./mm.ps1` opens local chat. The current conversation is stored as local. Telegram actors have a separate conversation per numeric ID. The CLI is a trusted local operator surface. Select one result by number or use yes for a single choice. A new search supersedes pending choices. Say cancel to clear a choice. Cancellation of a choice leaves prior jobs unchanged. Ask for the first season, the rest or the next season after selecting a show. Monitoring only follows the confirmed season. Stop following this series disables monitors. Use `./mm.ps1 progress <asset-id> <position> [complete]` to store a page or playback position. Local progress does not overwrite reader or Infuse progress.
+
+`./mm.ps1 library` lists up to 200 installed units. `./mm.ps1 pending` lists up to 50 pending or held units. `./mm.ps1 retry <asset-id>` accepts only predefined transient failure classes. A full queue drain handles due work only. Leave the continuous worker running for retry timers and hourly monitoring. The worker may have one delayed monitoring job when idle. If a scan is interrupted, the worker verifies its saved path and hash before trying again. A missing drive or insufficient space backs off. A mismatch stays held. Never delete a conflicting file to make a retry pass.
+
+The worker, studies and API are hidden local processes with PID records in .runtime. Quitting chat does not stop them. Use Windows shutdown for normal session teardown. With other components already stopped, `./scripts/infra.ps1 -Stop` stops only these development data services. The scripts create no scheduled Windows service. For foreground development launch `./mm.ps1 worker`, `./mm.ps1 api` or `pnpm studies` individually when their existing instances are stopped. Restart processes after changing environment variables or rebuilding.
+
+## Fresh installation
+
+The bootstrap is pinned to Windows x64, PowerShell 7, tar.exe and the Toshiba configuration in scripts/volume.ps1. Git is required. From a clean checkout on a new PC with an empty managed root only, run the following.
+
+```powershell
+./scripts/bootstrap.ps1
+. ./scripts/env.ps1
+pnpm install --frozen-lockfile --ignore-scripts
+./scripts/services.ps1
+./scripts/media-tools.ps1
+./scripts/infra.ps1
+./scripts/volume.ps1 -Enroll
+./scripts/start.ps1 -Build
+```
+
+The existing machine is already enrolled. Enrollment refuses an existing unmanaged root. Preserve the original ignored .runtime/volume.json and D:/MediaManager/.volume as a pair. Preserve .env, the PostgreSQL cluster and library server state separately from Git. Keep backups private. A clone has neither keys nor state. Never initialize over an existing data directory. Restore the previous identity and database from a trusted backup before reconnecting a populated drive. An archive may disappear when its upstream latest alias changes. Recheck origin and checksum before updating a pin.
+
+The SSD hosts code, .tools, .runtime, secrets and databases. D:/MediaManager contains the managed media. MIN_FREE_GIB defaults to 20. Unsupported volumes fail closed. Verified writes use exclusive creation or non-replacing moves on the same volume. exFAT is not journaled. Keep a separate backup and safely eject only when idle. The app keeps partial files and originals. Generated examples, extracted covers, aligned subtitles, quarantine test inputs and staging copies remain on the external disk.
+
+Compose is an alternative infrastructure definition. It uses the same loopback ports and a separate data store. Never start it alongside the native processes. Set PGPASSWORD and REDIS_PASSWORD to long unique secrets, use Docker-managed volumes on the internal disk, start `docker compose up -d`, then use `./mm.ps1 migrate` and individual processes. Do not use scripts/start.ps1 with Compose. Compose has not run on this host. Native Memurai Developer is for development and testing, with a ten-day uptime limit.
+
+## Approved files
+
+1. Confirm a non-generated request. For example, use `./mm.ps1 lookup mangabaka 'One Piece'` to cache public title metadata, then `./mm.ps1 say 'Download One Piece manga chapter 1'`. Confirm only the intended run. Look up the specific pending **asset** UUID with `./mm.ps1 pending`. A request UUID groups units and is used for traces.
+2. Place your authorized single file directly under D:/MediaManager/Downloads/Complete. Keep its original. Use a simple filename and `./mm.ps1 intake 'example.cbz'` to inspect it. Independently check identity, run, edition and digest. A local hash alone cannot prove authenticity or ownership.
+3. For a comic or chapter, use `./mm.ps1 bind <asset-id> 'example.cbz' <sha256>`. The bounded CBZ reader supports flat archives up to 128 MiB with at most 500 entries, 16 MiB per entry and 192 MiB expanded. Include ComicInfo.xml with Series, Year, Number, PageCount and LanguageISO. Use the catalog series name and run year, numbered JPEG/PNG/WebP pages, and en for manga. Keep annuals and variants distinct. Invalid transfers are isolated. Manual intake errors leave the input untouched.
+4. For video use a trusted MKV and two separate UTF-8 SRTs. Check each with intake. Obtain synchronization evidence before binding. Save a JSON file such as proof.json beside the files using the following schema. Replace every placeholder and use measured values. The hashes are lowercase SHA-256. Full dialogue and synchronization are operator attestations checked against time bounds and hashes. Do not claim a value you did not verify.
+
+```json
+{
+  "verifiedFor": "<video-hash>",
+  "tracks": [
+    {"name":"english.srt","hash":"<english-hash>","language":"en","full":true,"forced":false,"verifiedDriftMs":80},
+    {"name":"latino.srt","hash":"<spanish-hash>","language":"es-MX","full":true,"forced":false,"verifiedDriftMs":110}
+  ]
+}
+```
+
+Run `./mm.ps1 bind <asset-id> 'film.mkv' <video-hash> proof.json`. The file is copied with checksum verification and its originals retained. Unknown synchronization, forced-only tracks, a missing language or drift above 500 ms block automatic publication. Embedded streams are inspected. For externally supplied media, separate evidence is required in this build. Profile 7 remains on hold. The conversion approval helper binds both hashes and verification status. There is no automatic conversion or deletion command.
+
+## Provider commands and credentials
+
+Add only your own credentials to .env, one KEY=value per line. Never put secrets in arguments. Network adapters are opt-in. Use sources you have permission to obtain. The requester must review provenance. Searches and metadata do not authorize transfers.
+
+| Command after ./mm.ps1 | Behavior |
+| --- | --- |
+| lookup tmdb or lookup metron followed by a quoted title | Uses TMDB_TOKEN or METRON_TOKEN. Metadata is cached before chat search. |
+| art <provider-id> | Saves approved provider artwork to the external Artwork tree. |
+| refresh tmdb-tv:<series-id> <season> | Gets aired episodes for that season. Refresh each desired season before requesting it. |
+| indexers <query> | Uses PROWLARR_KEY on loopback port 9696. Suggestions start unauthorized. |
+| authorized-cbz <PixelDrain-id> <trusted-sha256> <bytes> | Requests a bounded CBZ, resumes an existing partial only on an exact range match. Ctrl+C cancels. Repeat to resume. |
+| mega-cbz '/Books/File.cbz' <trusted-sha256> <bytes> | Requires the official Windows MEGAcmd client, signed-in account and an exact permitted remote path. Does not accept secret links. |
+| torrent-add <leaf.torrent or magnet> | Uses an isolated qBittorrent v5 Web API on 127.0.0.1 port 8081 with QBIT_SID. Accepts a plain v1 info-hash magnet or a trusted torrent in Complete. Submits stopped. Disable external programs and redirects in the dedicated client. |
+| torrent-status <info-hash> | Lists progress and file indexes. Some stopped magnets lack metadata. Use a permitted torrent file in that case. |
+| torrent-start <info-hash> 0,2 | Selects just the specified indexes and rechecks priorities before starting. Only use an authorized job tagged media-manager under Downloads/Incomplete. |
+| torrent-stop <info-hash> | Stops the matching managed transfer without deleting data. Completed files are not automatically imported from packs. |
+| subtitles <tmdb-id> <release> | Lists OpenSubtitles candidates. Requires OPENSUBTITLES_KEY and sometimes OPENSUBTITLES_TOKEN. |
+| sub-get <file-id> <runtime-seconds> | Uses provider quota. Saves an original for review. Only use with a permitted file and available free quota. |
+| sync reference.srt candidate.srt <runtime-seconds> | Runs ALASS against an already timed reference. Keeps inputs, reports 95th percentile start difference and saves a new file for review. |
+| telegram | Start the optional long-poller with TELEGRAM_TOKEN and TELEGRAM_USERS set to comma-separated numeric IDs. Use only one poller. Keep the worker configured with the same values. |
+
+GetComics, Nyaa and 1337x have no built-in crawler. Use supported indexer configurations or owner-approved direct references where permitted. Offline tests cover the adapters, not the access rights of any third-party site.
+
+## Releases and reading order
+
+The optional ignored .runtime/releases.json is a local edition feed. An example for a cached title follows. Use actual licensed English edition metadata. Only enter an edition once per unique ID. Quality is an operator preference from 0 to 100.
+
+```json
+[{"title":"mangabaka:377","editions":[
+  {"id":"example","format":"volume","volume":1,"language":"en","quality":95,"start":1,"end":8,"released":"2020-01-01"}
+]}]
+```
+
+These values illustrate the file format only. Use `./mm.ps1 feed` then `./mm.ps1 reading <title-id>`. Formats are chapter, volume, issue, annual, collection and variant. Non-numbered editions are kept out of standard samples. Bind a volume with `./mm.ps1 bind <pending-unit-id> <file.cbz> <hash> volume-<edition-id>` once its coverage is requested. One file covers the corresponding units and the progress table remains keyed by chapter. Changes to the preferred edition never remove previous files. The hourly worker reconciles the feed and enabled TMDB TV seasons. Watch status is independent of request status.
+
+## Diagnostics
+
+Use `./mm.ps1 diag summary`, health, jobs, failures, stalled, compatibility, repeated or `trace <request-id>`. The private HTTP endpoint is GET /v1/diagnostics at 127.0.0.1 port 3210 with a Bearer DASHBOARD_TOKEN header and query fields view, trace, limit (1–50) and offset (0–10000). No CORS or external binding is needed.
+
+For stdio MCP set the working directory to this repository, use .tools/node-v24.24.0-win-x64/node.exe and arguments `--env-file=.env dist/apps/manager/main.js mcp`. It exposes one read-only report tool. Run `./mm.ps1 explain` for an optional local hypothesis about sanitized historical error counts, or suggest followed by a quoted title for spelling ideas. Confirm with the catalog. No model output triggers a transfer.
+
+See [NETWORK](NETWORK.md) for private access and measurements. See [TESTING](TESTING.md) for evidence and [BLOCKERS](BLOCKERS.md) for remaining verification.

@@ -1,6 +1,6 @@
 # Requirements trace and acceptance
 
-[ ] Pending, [~] in progress, [x] implemented and verified, [!] blocked, [-] intentionally deferred. Numbers in parentheses reference REQUIREMENTS.md. Follow numeric order unless prerequisites allow an earlier slice. Each row has two independently checkable outcomes.
+[ ] Pending, [~] in progress, [x] implemented and verified, [!] blocked, [-] intentionally deferred. Numbers in parentheses reference REQUIREMENTS.md. Follow numeric order unless prerequisites allow an earlier slice. Check marks apply to the stated tests. See the additional verification gates and REPORT for limits.
 
 ## M00 Memory and Git (1–4)
 - [x] Verify identity and ignores
@@ -16,7 +16,8 @@
 
 ## M03 State (5,9)
 - [x] Apply PostgreSQL migrations twice
-- [ ] Restart Redis and replay queued work
+- [x] Replay queued work across PostgreSQL and Memurai Developer restarts
+- [!] Repeat on Redis OSS in Compose once Docker or WSL is available
 
 ## M04 Diagnostics (15)
 - [x] Redact and rotate structured logs
@@ -28,7 +29,8 @@
 
 ## M06 Catalog (8,11,14)
 - [x] Match by alias, run, year and provider ID
-- [x] Fetch licensed metadata and art
+- [x] Fetch public MangaBaka metadata and cover art, verify local file
+- [!] Verify TMDB and Metron lookup, posters and backdrops with licensed accounts
 
 ## M07 AI (3,8)
 - [x] Verify inference and fallback
@@ -41,30 +43,36 @@
 ## M09 Transfers (10)
 - [x] Rank and inspect authorized sources
 - [x] Test resume, cancellation, integrity and quarantine
+- [!] Exercise each live source against owner-approved files and configured services
+- [~] Transfer adapters and verified intake work separately. Seamless matching from indexer results to an authorized transfer needs real provider samples.
 
 ## M10 Books (9,11)
 - [x] Validate CBZ and ComicInfo
 - [x] Verify order, artwork and upgrade coverage
+- [~] Preserve PostgreSQL chapter progress and prefer higher-quality editions. Physical replacements and external reader progress transfer remain unverified.
 
 ## M11 Komga (11)
 - [x] Run isolated server and scan
-- [ ] Confirm books through API and reader
+- [x] Confirm READY books and fetch a page from the live Komga API
+- [!] Open the collection on Tachimanga on the owner's iPad
 
 ## M12 Video (12)
 - [x] Inspect generated video
-- [x] Check DV and audio reports and hash approvals
+- [x] Check DV and audio reports and hash approvals with synthetic profiles
+- [!] Inspect an authorized Profile 7 source and compare a specific proposed remux with full disclosure of any losses. Source deletion remains disabled.
 
 ## M13 Subtitles (13)
 - [x] Match and preserve full tracks
 - [x] Hold missing or drifting subtitles
+- [!] Verify OpenSubtitles download and release matching against an authorized live account
 
 ## M14 Jellyfin (12)
 - [x] Run isolated server and verify scan
-- [ ] Verify Infuse on target devices
+- [!] Verify Infuse on target devices
 
 ## M15 Messaging (8)
 - [x] Test authorized Telegram polling and replay
-- [ ] Verify live delivery
+- [!] Verify live delivery with Telegram credentials and an authorized test chat
 
 ## M16 Monitoring (9)
 - [x] Verify samples, explicit requests and continuation
@@ -76,7 +84,7 @@
 
 ## M18 Network (18)
 - [x] Document throughput and private access
-- [ ] Measure actual LAN path
+- [!] Measure actual LAN path
 
 ## M19 Dashboard (15,16)
 - [x] Query storage, health, jobs and errors
@@ -87,8 +95,8 @@
 - [x] Check tablet layouts and retail guide
 
 ## M21 Review (20–22)
-- [ ] Verify fault matrix and remediate
-- [ ] Reconcile history, evidence and handoff
+- [x] Verify fault matrix and remediate
+- [x] Reconcile history, evidence and handoff
 
 - [-] Final UI selection (§16) awaits owner review.
 - [-] Separate future library (§17) documented in PLAN only.

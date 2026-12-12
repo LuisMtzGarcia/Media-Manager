@@ -1,9 +1,9 @@
-# Resume
+# Resume on the existing Windows host
 
-M13/M17/M21. Hardened scan and notification recovery. Missing authorization blocks a non-generated job. The worker now rechecks published subtitle hashes before and after scanning and before a delayed notification. Reloaded the idle project worker, seven private ports verified and launcher smoke test passed.
+Latest verified application commit **b0164bb**. Use `git log -1 --oneline` for the handoff commit. Start with [REPORT](REPORT.md), then [MILESTONES](MILESTONES.md), [BLOCKERS](BLOCKERS.md) and the relevant sections of [REQUIREMENTS](REQUIREMENTS.md). [PROGRESS](PROGRESS.md) and [DECISIONS](DECISIONS.md) record earlier work.
 
-Current work and next step — Finish the owner report, reproducible test summary and local commits. Then verify authorized live accounts or device tests when available.
-
-PowerShell from repo root, run . ./scripts/env.ps1 then pnpm test and pnpm lint. For live tests start ./scripts/infra.ps1 then pnpm integration. See TESTING for actual evidence.
-
-Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Last verified commit before this checkpoint was f09b2b4. Run git log -1 --oneline for the newest local checkpoint.
+- Local chat, durable confirmed requests, continuous worker, generated books and video, approved file intake, Komga, Jellyfin, diagnostic API and mock studies worked. Seven generated units available. Loopback services were running. Secrets and enrollment are local only.
+- From PowerShell 7 at repo root run `./scripts/start.ps1` after restart, then `./mm.ps1 diag health` and `./mm.ps1`. Never reenroll the existing drive or initialize over a cluster. See [OPERATIONS](OPERATIONS.md) for credentials and setup. Run `. ./scripts/env.ps1` before pnpm commands. Use pnpm test, pnpm integration and pnpm studies:test with the conditions in [TESTING](TESTING.md). 45 checks passed.
+- Next task is M15 live verification. After the owner supplies TELEGRAM_TOKEN and TELEGRAM_USERS privately in .env, restart the worker with those values, start one `./mm.ps1 telegram` poller and test an unused generated episode from the owner's private chat. Inspect the trace. No external messages without owner authorization. The simulated duplicate and retry tests already pass.
+- Other work needs authorized provider fixtures, actual Redis in Compose, Tachimanga, Infuse, AirPods, a Dolby Vision source, a LAN peer or owner access. Memurai Developer is temporary. ffsubsync installation failed, ALASS passed synthetic alignment. Deep Komga scans and path matching resolved stale discovery. Subtitle integrity now gates retries. Retain all originals. Do not assume live playback or provider success.
+- Core files are apps/manager/main.ts and packages/core/{requests,worker,intake,storage,releases,telegram}.ts. PostgreSQL owns work state. The queue can redeliver. Preserve checksummed migrations. Follow AGENTS.md, rediscover local inference, keep Plex untouched, commit locally, never push.

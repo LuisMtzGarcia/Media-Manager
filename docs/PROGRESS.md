@@ -37,3 +37,5 @@
 2026-12-12 M09/M15/M17. Added interactive chat and startup. Scripts/start.ps1 reused PostgreSQL, Memurai, Komga, Jellyfin and studies and started a private diagnostics API plus continuous worker. Requested Paper Comet. Existing chapter 1 skipped, 2–3 became available and one notification was stored. Verified mock qBittorrent priority recheck, stop and MEGAcmd path restrictions.
 
 2026-12-12 M13/M17/M21. Hardened scan and notification recovery. Missing authorization blocks a non-generated job. The worker now rechecks published subtitle hashes before and after scanning and before a delayed notification. Reloaded the idle project worker, seven private ports verified and launcher smoke test passed.
+
+2026-12-12 M00/M21. Clean source export of b0164bb built with 211 local packages, 28 unit tests passed again. Final suite totals 28 unit, 14 integration, 3 browser runs, zero failed or skipped. Added Windows launcher, quick start, operations guide and owner report. Worker running with recovered subtitle checks. Live accounts, real Redis, private networking and physical verification remain open.
