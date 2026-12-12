@@ -31,11 +31,11 @@ class Dashboard {
 }
 @Module({ controllers: [Dashboard] })
 class Api {}
-export async function serve() {
+export async function serve(port = 3210) {
   if (!process.env.DASHBOARD_TOKEN) throw Error("AUTH_REQUIRED");
   const app = await NestFactory.create(Api, { logger: false, abortOnError: false });
   app.enableShutdownHooks();
-  await app.listen(3210, "127.0.0.1");
+  await app.listen(port, "127.0.0.1");
   log("STARTED", undefined, "api");
   return app;
 }

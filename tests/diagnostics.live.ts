@@ -4,9 +4,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { serve } from "../apps/manager/api";
 test("dashboard denies anonymous and invalid filters, limits rows", async () => {
-  const app = await serve();
+  const app = await serve(0);
   try {
-    const base = "http://127.0.0.1:3210/v1/diagnostics";
+    const base = (await app.getUrl()) + "/v1/diagnostics";
     const headers = { Authorization: "Bearer " + process.env.DASHBOARD_TOKEN };
     assert.equal((await fetch(base)).status, 401);
     assert.equal((await fetch(base + "?view=command", { headers })).status, 400);

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { State, openQueue } from "../packages/core/state";
+import { Queue } from "bullmq";
+import { State, connection } from "../packages/core/state";
 test("repeat migration and pg_trgm alias shortlist", async () => {
   const state = new State();
   try {
@@ -15,7 +16,7 @@ test("repeat migration and pg_trgm alias shortlist", async () => {
   }
 });
 test("BullMQ duplicate identity and scheduler", async () => {
-  const q = openQueue();
+  const q = new Queue("mm-scheduler-test-" + crypto.randomUUID(), { connection: connection() });
   try {
     const id = crypto.randomUUID();
     const a = await q.add("probe", {}, { jobId: id, delay: 3600000 });
@@ -26,6 +27,10 @@ test("BullMQ duplicate identity and scheduler", async () => {
     assert.ok(await q.getJobScheduler(id));
     await q.removeJobScheduler(id);
   } finally {
-    await q.close();
+    try {
+      await q.obliterate();
+    } finally {
+      await q.close();
+    }
   }
 });

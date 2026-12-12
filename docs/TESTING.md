@@ -34,3 +34,5 @@ M04/M13. Isolated 1 KiB rotation test retained only the two configured archives.
 node --env-file=.env --test dist/tests/releases*.js. Verified future/special filtering, air-date gaps, edition exclusions, volume sample and progress. The Proof Pages fixture persists in Komga, SQL test schema was disposed.
 
 M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200px generated page and Jellyfin returns HTTP 206 with the requested MKV header. After a failed scan, a second worker verified the published hash without accessing the original. Upgraded sharp to 0.35.5 and reran pnpm audit clean.
+
+Chat first hit a closed stdin in a pipeline. Moved readline initialization after DB connection and passed pipeline input into Node. Piped status, typo, cancel and exit worked. Worker request 0cbf038c-3246-4e32-84c6-aff43f22cce3 completed. Seven available units (3 comics, 3 manga and 1 episode).

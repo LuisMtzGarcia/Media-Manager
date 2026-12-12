@@ -272,19 +272,49 @@ export class QBittorrent {
       f.set(k, v);
     if ((await this.call("add", f)).trim() !== "Ok.") throw Error("TORRENT_REJECTED");
   }
-  async selection(storage: Storage, hash: string, wanted: number[]) {
+  private async managed(storage: Storage, hash: string) {
     if (!/^[0-9a-f]{40}$/.test(hash)) throw Error("BAD_ID");
     const rows = JSON.parse(await this.call("info?hashes=" + hash));
     const t = rows[0];
     if (
       rows.length !== 1 ||
       t.hash !== hash ||
-      t.state !== "stoppedDL" ||
       t.tags !== "media-manager" ||
       t.save_path !== (await storage.dir(["Downloads", "Incomplete"]))
     )
       throw Error("UNMANAGED_TORRENT");
-    const pick = selectPack(JSON.parse(await this.call("files?hash=" + hash)), wanted);
+    const files = JSON.parse(await this.call("files?hash=" + hash)) as {
+      name: string;
+      index: number;
+      priority: number;
+      size: number;
+    }[];
+    return { t, files };
+  }
+  async status(storage: Storage, hash: string) {
+    const { t, files } = await this.managed(storage, hash);
+    return {
+      state: t.state,
+      progress: Number(t.progress),
+      downloaded: Number(t.downloaded),
+      files: files.slice(0, 200),
+    };
+  }
+  async stop(storage: Storage, hash: string) {
+    await this.managed(storage, hash);
+    await this.call("stop", new URLSearchParams({ hashes: hash }));
+  }
+  async start(storage: Storage, hash: string, wanted: number[]) {
+    await this.selection(storage, hash, wanted);
+    const { t, files } = await this.managed(storage, hash);
+    if (t.state !== "stoppedDL" || files.some((f) => wanted.includes(f.index) !== f.priority > 0))
+      throw Error("SELECTION_NOT_CONFIRMED");
+    await this.call("start", new URLSearchParams({ hashes: hash }));
+  }
+  async selection(storage: Storage, hash: string, wanted: number[]) {
+    const { t, files } = await this.managed(storage, hash);
+    if (t.state !== "stoppedDL") throw Error("STOP_REQUIRED");
+    const pick = selectPack(files, wanted);
     capacity((await storage.verify()).free, pick.bytes * 2);
     if (pick.unwanted)
       await this.call("filePrio", new URLSearchParams({ hash, id: pick.unwanted, priority: "0" }));

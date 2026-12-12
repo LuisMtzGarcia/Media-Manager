@@ -33,3 +33,5 @@
 2026-12-12 M10/M16. Added release and progress tables, local edition feed, TMDB season refresh and scheduled reconciliation. Real Komga volume test represented four chapters with one file, retained page position through an upgrade in the preferred edition and requested remaining units exactly once. Three focused checks passed.
 
 2026-12-12 M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200px generated page and Jellyfin returns HTTP 206 with the requested MKV header. After a failed scan, a second worker verified the published hash without accessing the original. Upgraded sharp to 0.35.5 and reran pnpm audit clean.
+
+2026-12-12 M09/M15/M17. Added interactive chat and startup. Scripts/start.ps1 reused PostgreSQL, Memurai, Komga, Jellyfin and studies and started a private diagnostics API plus continuous worker. Requested Paper Comet. Existing chapter 1 skipped, 2–3 became available and one notification was stored. Verified mock qBittorrent priority recheck, stop and MEGAcmd path restrictions.

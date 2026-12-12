@@ -1,3 +1,7 @@
+import { chat, help, say } from "./chat";
+import { megaBook } from "../../packages/core/mega";
+import { QBittorrent } from "../../packages/core/transfer";
+import { readFile } from "node:fs/promises";
 import { Releases, readingList, recordProgress } from "../../packages/core/releases";
 import { align, OpenSubtitles } from "../../packages/core/sync";
 import { bind, preview } from "../../packages/core/intake";
@@ -9,7 +13,7 @@ import { Diagnostics } from "../../packages/core/diagnostics";
 import { LocalAI } from "../../packages/core/ai";
 import { log } from "../../packages/core/log";
 import { State } from "../../packages/core/state";
-import { Requests } from "../../packages/core/requests";
+
 import { Pipeline } from "../../packages/core/worker";
 import { Storage } from "../../packages/core/storage";
 import "reflect-metadata";
@@ -106,15 +110,31 @@ class Command {
       }
       if (verb === "telegram") return await listen(state);
       if (verb === "storage") return new Storage().verify();
-      if (verb === "say") {
-        const raw = args.join(" ");
-        const storage = /storage/i.test(raw)
-          ? await new Storage()
-              .verify()
-              .then((x) => Math.floor(x.free / 2 ** 30) + " GiB free")
-              .catch(() => undefined)
-          : undefined;
-        return await new Requests(state).handle("local", crypto.randomUUID(), raw, storage);
+      if (verb === "chat") return await chat(state);
+      if (verb === "say") return await say(state, args.join(" "));
+      if (verb === "mega-cbz") return await megaBook(new Storage(), args[0], args[1], Number(args[2]));
+      if (verb?.startsWith("torrent-")) {
+        const qb = new QBittorrent();
+        const storage = new Storage();
+        const [ref, list] = args;
+        if (verb === "torrent-status") return await qb.status(storage, ref);
+        if (verb === "torrent-stop") {
+          await qb.stop(storage, ref);
+          return "Stop requested";
+        }
+        if (verb === "torrent-start") {
+          if (!/^\d+(,\d+)*$/.test(list)) throw Error("BAD_SELECTION");
+          await qb.start(storage, ref, list.split(",").map(Number));
+          return "Start requested";
+        }
+        if (verb === "torrent-add") {
+          if (ref.endsWith(".torrent")) {
+            const file = await storage.intake(ref);
+            if (file.bytes > 1024 ** 2) throw Error("TORRENT_SIZE");
+            await qb.stage(storage, new Blob([new Uint8Array(await readFile(file.path))]));
+          } else await qb.stage(storage, ref);
+          return "Submitted stopped. Inspect before selecting files.";
+        }
       }
       if (verb === "drain" || verb === "worker") {
         const bot = new Telegram();
@@ -138,7 +158,7 @@ class Command {
         return (
           await state.pool.query("select code,provider,duration from events order by id desc limit 12")
         ).rows;
-      return "Media Manager | find, migrate, storage, say, worker, drain, events";
+      return help;
     } finally {
       await state.close();
     }

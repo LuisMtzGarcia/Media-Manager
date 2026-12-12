@@ -1,0 +1,47 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { QBittorrent } from "../packages/core/transfer";
+import type { Storage } from "../packages/core/storage";
+import { megaPath } from "../packages/core/mega";
+test("MEGAcmd only accepts a specific owner account path, no keys or patterns", () => {
+  assert.equal(megaPath("/Books/My sample.cbz"), "My sample.cbz");
+  for (const input of ["https://mega.nz/file/a#key", "/../foo.cbz", "/books/*.cbz", "--help", "/books"])
+    assert.throws(() => megaPath(input));
+});
+test("torrent start requires managed stopped state and re-read priorities, stop never deletes", async () => {
+  const hash = "a".repeat(40);
+  const old = process.env.QBIT_SID;
+  process.env.QBIT_SID = "test";
+  const storage = {
+    dir: async () => "managed",
+    verify: async () => ({ free: 2 ** 40 }),
+  } as unknown as Storage;
+  let priorities = [0, 1],
+    folder = "managed";
+  const actions: string[] = [];
+  const qb = new QBittorrent(async (url, opt) => {
+    const route = new URL(String(url)).pathname.split("/").at(-1) ?? "";
+    if (route === "info")
+      return Response.json([{ hash, state: "stoppedDL", tags: "media-manager", save_path: folder }]);
+    if (route === "files")
+      return Response.json(
+        priorities.map((priority, index) => ({ index, name: index + ".mkv", size: 1024, priority })),
+      );
+    assert.equal(opt?.method, "POST");
+    actions.push(route);
+    return new Response("");
+  });
+  try {
+    await assert.rejects(qb.start(storage, hash, [0]), /SELECTION_NOT_CONFIRMED/);
+    assert.ok(!actions.includes("start"));
+    priorities = [1, 0];
+    await qb.start(storage, hash, [0]);
+    await qb.stop(storage, hash);
+    assert.deepEqual(actions.slice(-2), ["start", "stop"]);
+    folder = "external";
+    await assert.rejects(qb.stop(storage, hash), /UNMANAGED_TORRENT/);
+  } finally {
+    if (old) process.env.QBIT_SID = old;
+    else delete process.env.QBIT_SID;
+  }
+});
