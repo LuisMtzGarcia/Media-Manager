@@ -35,8 +35,8 @@
 - [ ] Reject ambiguous near matches
 
 ## M08 Requests (8)
-- [ ] Persist confirmation and context
-- [ ] Replay without duplicate effects
+- [x] Persist confirmation and context
+- [x] Replay without duplicate effects
 
 ## M09 Transfers (10)
 - [ ] Rank and inspect authorized sources
@@ -67,7 +67,7 @@
 - [ ] Verify live delivery
 
 ## M16 Monitoring (9)
-- [ ] Verify samples, explicit requests and continuation
+- [x] Verify samples, explicit requests and continuation
 - [ ] Reconcile missed scheduler checks
 
 ## M17 Orchestration (5,19,20)

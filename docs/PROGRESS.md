@@ -7,3 +7,5 @@
 2026-12-12 M02. Nest standalone CLI matched the typo to three Superior runs. Strict build, lint and 3 tests passed for ambiguity, aliases and sampling. Local databases answered SELECT and PING.
 
 2026-12-12 M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passed for title matching and BullMQ deduplication and scheduler on Memurai. Portable JRE 21 and Komga jar verified by SHA256.
+
+2026-12-12 M08 and M16. 3 live tests passed including concurrent message replay, sampling, confirmation, continuation, next-season limits and actor isolation. The original single-transaction harness masked row locking, so tests now use a fresh schema and independent connections. M05 Toshiba enrollment created new managed folders. Komga loopback listener verified.

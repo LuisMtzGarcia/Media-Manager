@@ -1,0 +1,185 @@
+import type { PoolClient } from "pg";
+import { label, sample, type Title } from "./catalog";
+import type { State } from "./state";
+type Offer = { id: string; season: number; units: number[]; follow: boolean };
+type Context = { current?: string; season?: number; choices?: Offer[] };
+export type Reply = { text: string; request?: string };
+const title = async (db: PoolClient, id: string): Promise<Title> =>
+  (await db.query("select data from titles where id=$1", [id])).rows[0].data;
+export class Requests {
+  constructor(private state: State) {}
+  async handle(actor: string, mid: string, raw: string, storage?: string): Promise<Reply> {
+    if (!actor || !mid || raw.length > 500) throw Error("INVALID_MESSAGE");
+    return this.state.tx(async (db) => {
+      await db.query("insert into conversations(actor) values($1) on conflict do nothing", [actor]);
+      const ctx: Context = (
+        await db.query("select context from conversations where actor=$1 for update", [actor])
+      ).rows[0].context;
+      const prior = await db.query("select reply from messages where actor=$1 and mid=$2", [actor, mid]);
+      if (prior.rowCount) return prior.rows[0].reply;
+      const result = await this.interpret(db, actor, ctx, raw.trim(), storage);
+      await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
+      await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
+      return result;
+    });
+  }
+  private async interpret(
+    db: PoolClient,
+    actor: string,
+    ctx: Context,
+    text: string,
+    storage?: string,
+  ): Promise<Reply> {
+    if (/^\/?(status|what is downloading\??)$/i.test(text)) {
+      const rows = (
+        await db.query(
+          "select distinct t.data->>'name' name,a.season,a.unit,a.state from assets a join titles t on a.title=t.id join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.actor=$1 order by name,a.season,a.unit limit 30",
+          [actor],
+        )
+      ).rows;
+      return {
+        text:
+          rows.map((x) => [x.name, "S" + x.season, "#" + x.unit, x.state].join(" ")).join("\n") ||
+          "No requests yet.",
+      };
+    }
+    if (/\bstorage\b/i.test(text)) return { text: storage || "Storage unavailable." };
+    if (/^stop following/i.test(text) && ctx.current) {
+      await db.query("update follows set enabled=false where actor=$1 and title=$2", [
+        actor,
+        ctx.current,
+      ]);
+      delete ctx.choices;
+      return { text: "Stopped monitoring." };
+    }
+    if (/^(cancel|no)$/i.test(text)) {
+      delete ctx.choices;
+      return { text: "Selection cleared." };
+    }
+    const yes = text.match(/^(?:yes|confirm)(?:\s+(\d+))?$|^(\d+)$/i);
+    if (yes) {
+      const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
+      const offer = ctx.choices?.[Number(pick) - 1];
+      if (!offer) return { text: "Choose a listed number or start a new search." };
+      delete ctx.choices;
+      ctx.current = offer.id;
+      ctx.season = offer.season;
+      return this.accept(db, actor, offer);
+    }
+    delete ctx.choices;
+    const next = /\bnext season\b/i.test(text);
+    const more = /\b(?:the rest|more|continue|finish)\b/i.test(text);
+    const explicit = text.match(/\b(?:season\s+(\d+)|(first|second|third) season)\b/i);
+    const one = text.match(/\b(?:issue|chapter|episode)\s*#?(\d+)\b/i);
+    const season = explicit
+      ? Number(explicit[1] || ["", "first", "second", "third"].indexOf(explicit[2].toLowerCase()))
+      : next
+        ? (ctx.season ?? 1) + 1
+        : more || one
+          ? (ctx.season ?? 1)
+          : 1;
+    const clean = text
+      .replace(explicit?.[0] ?? "", "")
+      .replace(one?.[0] ?? "", "")
+      .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
+      .trim();
+    const contextual = next || more || ((explicit || one) && !clean);
+    const items = contextual
+      ? ctx.current
+        ? [await title(db, ctx.current)]
+        : []
+      : await this.state.search(db, clean);
+    if (!items.length)
+      return {
+        text: contextual ? "Confirm a title first." : "No reliable match. Include a year or media type.",
+      };
+    const choices: Offer[] = [],
+      lines: string[] = [];
+    for (const t of items) {
+      if (season < 1 || ((explicit || next) && !t.seasons)) continue;
+      const all = sample(t, season, !!(next || explicit || more || one));
+      const units = one ? all.filter((n) => n === Number(one[1])) : all;
+      if (!units.length) continue;
+      const follow = more && ["comic", "manga", "anime", "tv"].includes(t.kind);
+      choices.push({ id: t.id, season, units, follow });
+      lines.push(
+        choices.length +
+          ". " +
+          label(t) +
+          (t.seasons ? " S" + season : "") +
+          " #" +
+          units[0] +
+          (units.length > 1 ? "–" + units.at(-1) : "") +
+          (follow ? " + monitor" : "") +
+          (t.generated ? " · generated sample" : " · source required"),
+      );
+    }
+    if (!choices.length) return { text: "No matching released units. Check the season or issue." };
+    ctx.choices = choices;
+    return {
+      text:
+        lines.join("\n") +
+        "\nReply " +
+        (choices.length === 1 ? "yes" : "with a number") +
+        " to confirm, or cancel.",
+    };
+  }
+  async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
+    const t = await title(db, o.id);
+    const key = [actor, t.id, o.season];
+    await db.query(
+      "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
+      key,
+    );
+    const progress = (
+      await db.query(
+        "select requested from follows where actor=$1 and title=$2 and season=$3 for update",
+        key,
+      )
+    ).rows[0];
+    const units = o.units.filter((n) => !progress.requested.includes(n));
+    await db.query(
+      "update follows set requested=requested||$4::int[],enabled=enabled or $5,checked=now() where actor=$1 and title=$2 and season=$3",
+      [...key, units, o.follow],
+    );
+    if (!units.length) return { text: "Already requested." + (o.follow ? " Monitoring enabled." : "") };
+    const request = (
+      await db.query("insert into requests(actor,title,season,units) values($1,$2,$3,$4) returning id", [
+        ...key,
+        units,
+      ])
+    ).rows[0].id;
+    const status = t.generated ? "queued" : "needs_source";
+    await db.query(
+      "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
+      [t.id, o.season, units, status],
+    );
+    await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
+    return {
+      request,
+      text:
+        label(t) +
+        " · " +
+        units.join(", ") +
+        " · " +
+        (t.generated ? "queued" : "held for an authorized source"),
+    };
+  }
+  async reconcile() {
+    return this.state.tx(async (db) => {
+      const rows = (
+        await db.query(
+          "select f.*,t.data from follows f join titles t on t.id=f.title where f.enabled and f.checked<now()-interval '1 hour' order by checked limit 50 for update of f skip locked",
+        )
+      ).rows;
+      for (const r of rows)
+        await this.accept(db, r.actor, {
+          id: r.title,
+          season: r.season,
+          units: sample(r.data, r.season, true),
+          follow: true,
+        });
+      return rows.length;
+    });
+  }
+}
