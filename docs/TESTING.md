@@ -16,3 +16,5 @@ Run pnpm mm migrate, pnpm mm say 'Download Signal Harbor', pnpm mm say yes, pnpm
 pnpm mm say 'Download Harbor Lights episode 1', confirm using pnpm mm say yes, then pnpm mm drain. Verified Jellyfin 127.0.0.1:18096 library ID and notification. All 4 libraries have watchers off. ffprobe 8.1.3, MediaInfo 26.10 and mkvmerge 104 agree on four streams. dovi_tool 2.3.4 version only. Portable archives rechecked via scripts/media-tools.ps1.
 
 pnpm mm diag health, pnpm mm diag trace 2106c135-28d2-4674-836d-51e893f0bec3 2, pnpm mm suggest 'Download Superior Spidermna' and pnpm mm explain exercised. Local summary misread historical errors as current. Clarified prompt. Counts and status are authoritative. Dashboard and MCP live test completed in 218 ms and 2.6 s including startup.
+
+M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram updates into an isolated PostgreSQL schema with fake transport, volume loss, failed notification, retry and missed monitoring. One notice and one request survived duplicate delivery. No external messages sent.

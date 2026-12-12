@@ -63,12 +63,12 @@
 - [ ] Verify Infuse on target devices
 
 ## M15 Messaging (8)
-- [ ] Test authorized Telegram polling and replay
+- [x] Test authorized Telegram polling and replay
 - [ ] Verify live delivery
 
 ## M16 Monitoring (9)
 - [x] Verify samples, explicit requests and continuation
-- [ ] Reconcile missed scheduler checks
+- [x] Reconcile missed scheduler checks
 
 ## M17 Orchestration (5,19,20)
 - [x] Demonstrate first vertical slice

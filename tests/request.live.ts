@@ -1,3 +1,5 @@
+import { consume, type Messenger } from "../packages/core/telegram";
+import { Pipeline } from "../packages/core/worker";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
@@ -32,6 +34,47 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     assert.deepEqual(await ask("4", "yes"), a);
     assert.match((await ask("11", "Download the next season")).text, /No matching/);
     assert.equal((await r.handle("other", "1", "status")).text, "No requests yet.");
+    const msg = (id: number, text: string) => ({
+      update_id: id,
+      message: { from: { id: 42 }, chat: { type: "private", id: 42 }, text },
+    });
+    const bot: Messenger = {
+      poll: async () => [msg(1, "Download Signal Harbor"), msg(2, "yes"), msg(2, "yes")],
+      send: async () => {},
+    };
+    await consume(s, bot, new Set(["42"]));
+    await consume(s, bot, new Set(["42"]));
+    assert.equal((await s.pool.query("select * from requests where actor='telegram:42'")).rowCount, 1);
+    assert.equal((await s.pool.query("select pointer from offsets")).rows[0].pointer, "3");
+    await s.pool.query("update follows set checked=now()-interval '2 hours' where enabled");
+    assert.equal(await r.reconcile(), 1);
+    assert.equal(await r.reconcile(), 0);
+    let calls = 0;
+    const pipeline = new Pipeline(s, undefined, async () => {
+      calls++;
+      if (calls === 1) throw Error("test");
+    });
+    try {
+      const id = (await s.pool.query("select id from assets where title='demo' limit 1")).rows[0].id;
+      pipeline.storage.verify = async () => {
+        throw Error("VOLUME_OFFLINE");
+      };
+      await assert.rejects(pipeline.process(id), /VOLUME_OFFLINE/);
+      assert.equal(
+        (await s.pool.query("select state from assets where id=$1", [id])).rows[0].state,
+        "retry",
+      );
+      await s.pool.query("update assets set state='available' where title='demo'");
+      pipeline.storage.verify = async () => ({ free: 1e11, total: 2e11 });
+      await pipeline.deliver();
+      assert.equal((await s.pool.query("select * from notices")).rowCount, 0);
+      await pipeline.deliver();
+      await pipeline.deliver();
+      assert.equal(calls, 2);
+      assert.equal((await s.pool.query("select * from notices")).rowCount, 1);
+    } finally {
+      await pipeline.close();
+    }
   } finally {
     await s.close();
     await real.pool.query("drop schema " + schema + " cascade");

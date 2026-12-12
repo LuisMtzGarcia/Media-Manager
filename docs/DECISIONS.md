@@ -13,3 +13,5 @@ Use actor-scoped message IDs and a locked conversation row. Confirmation always 
 [Jellyfin manual install](https://jellyfin.org/docs/general/installation/advanced/manual/) with configuration in .runtime, caches/artwork on D. Disabled remote access, discovery, scheduled scans and watchers. [Infuse audio](https://support.firecore.com/hc/en-us/articles/217735707-Audio-Options-Capabilities), [dovi_tool](https://github.com/quietvoid/dovi_tool) and [ffprobe](https://www.ffmpeg.org/ffprobe.html) inform conservative reports. No conversion or source removal.
 
 Only allow-listed codes, IDs, durations and known provider names enter Pino. Rotating 5 MB/daily logs under .runtime. [MCP stdio](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio) uses a single bounded report tool. API binds to loopback and requires DASHBOARD_TOKEN. AI runs only on request with the verified slot free.
+
+[Telegram Bot API](https://core.telegram.org/bots/api) getUpdates offset advances only after reply. Locks prevent concurrent pollers. Duplicate IDs reuse the stored reply. Notifications are separate from import.

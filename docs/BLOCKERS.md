@@ -7,3 +7,5 @@ WSL reports not installed. Docker absent from PATH. Use [Memurai Developer](http
 Komga reader and hardware unverified. Discovery bounded to 2000 books per collection. A disconnect mid-scan remains possible. No automatic deletion. Only generated samples can currently publish.
 
 No physical playback tested. Video readiness checks currently applied to controlled fixtures. No real DV sample or enhancement-layer classification. Subtitle sync is fixed-offset only. Jellyfin verification examines latest 100 episodes. Admin manager uses JELLY_PASSWORD in ignored .env.
+
+TELEGRAM_TOKEN and TELEGRAM_USERS (comma-separated numeric IDs) required in .env. Only private allowlisted conversations accepted. Delivery to Telegram is at-least-once on crash between successful send and local commit. Run pnpm mm telegram and pnpm mm worker separately.

@@ -1,3 +1,4 @@
+import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
 import { Worker } from "bullmq";
 import { readFile } from "node:fs/promises";
@@ -132,7 +133,7 @@ export class Pipeline {
   async deliver() {
     const pending = (
       await this.state.pool.query(
-        "select id from requests where not notified order by created limit 200",
+        "select id from requests r where not notified and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
       )
     ).rows;
     for (const { id } of pending)
@@ -145,6 +146,7 @@ export class Pipeline {
             )
           ).rows[0];
           if (!r) return;
+          await this.storage.verify();
           const body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
           if (r.actor !== "local") {
             if (!this.notify) return;
@@ -174,7 +176,8 @@ export class Pipeline {
         stalledInterval: 10000,
       },
     );
-    worker.on("error", () => {});
+    worker.on("error", () => log("QUEUE_ERROR", undefined, "worker"));
+    log("STARTED", undefined, "worker");
     let stop = false;
     const halt = () => {
       stop = true;
@@ -189,7 +192,14 @@ export class Pipeline {
       );
       await new Requests(this.state).reconcile();
       do {
-        await this.dispatch();
+        try {
+          await this.dispatch();
+        } catch (e) {
+          if (once) throw e;
+          log("DISPATCH_FAILED", undefined, "worker");
+          await wait(5000);
+          continue;
+        }
         if (once) {
           const deadline = Date.now() + 180000;
           while ((await this.queue.getActiveCount()) + (await this.queue.getWaitingCount()) > 0) {
@@ -197,11 +207,17 @@ export class Pipeline {
             await wait(250);
           }
         }
-        await this.deliver();
+        try {
+          await this.deliver();
+        } catch (e) {
+          if (once) throw e;
+          log("DELIVERY_FAILED", undefined, "worker");
+        }
         if (!once) await wait(3000);
       } while (!stop && !once);
     } finally {
       await worker.close();
+      log("STOPPED", undefined, "worker");
       process.off("SIGINT", halt);
       process.off("SIGTERM", halt);
     }

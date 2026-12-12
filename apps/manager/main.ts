@@ -1,3 +1,4 @@
+import { Telegram, listen } from "../../packages/core/telegram";
 import { mcp, serve } from "./api";
 import { Diagnostics } from "../../packages/core/diagnostics";
 import { LocalAI } from "../../packages/core/ai";
@@ -40,6 +41,7 @@ class Command {
         await state.migrate();
         return "Ready";
       }
+      if (verb === "telegram") return await listen(state);
       if (verb === "storage") return new Storage().verify();
       if (verb === "say") {
         const raw = args.join(" ");
@@ -52,7 +54,12 @@ class Command {
         return await new Requests(state).handle("local", crypto.randomUUID(), raw, storage);
       }
       if (verb === "drain" || verb === "worker") {
-        const p = new Pipeline(state);
+        const bot = new Telegram();
+        const p = new Pipeline(
+          state,
+          undefined,
+          process.env.TELEGRAM_TOKEN ? (actor, text) => bot.send(actor, text) : undefined,
+        );
         try {
           await p.run(verb === "drain");
         } finally {

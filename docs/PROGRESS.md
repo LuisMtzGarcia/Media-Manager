@@ -15,3 +15,5 @@
 2026-12-12 M12–14. Generated Harbor Lights S01E01 with original English and Mexican Spanish SRTs in Processing and two muxed tracks. Jellyfin 12.4 discovered it and the worker notified. 12 unit and 4 live tests passed including three independent inspectors.
 
 2026-12-12 M04/M07/M19. Live Nest dashboard and MCP stdio client passed authorization, strict filter and read-only tests. CLI returned bounded traces, storage and queue metrics. Local AI suggested Superior Spider-Man with all runs requiring explicit selection. 15 unit and 6 live checks passed.
+
+2026-12-12 M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram updates into an isolated PostgreSQL schema with fake transport, volume loss, failed notification, retry and missed monitoring. One notice and one request survived duplicate delivery. No external messages sent.
