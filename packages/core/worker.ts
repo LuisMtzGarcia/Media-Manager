@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { videoPath } from "./intake";
+import { videoPath, verifyPublishedTracks } from "./intake";
 import { Releases } from "./releases";
 import { prepare, type Authorized } from "./intake";
 import { fileHash } from "./storage";
@@ -57,6 +57,7 @@ export class Pipeline {
           [id],
         )
       ).rows[0];
+      if (!t.generated && !source) throw Error("NEEDS_SOURCE");
       const published = a.filename && a.hash && a.report;
       const needed = published ? 0 : source ? Number(source.size_bytes) * 2 + reserve : reserve;
       const space = await this.storage.verify();
@@ -124,9 +125,11 @@ export class Pipeline {
         "update assets set state='published',filename=$2,hash=$3,bytes=$4,report=$5,changed=now() where id=$1",
         [id, filename, hash, bytes, report],
       );
+      if (video && source) await verifyPublishedTracks(this.storage, a, filename, hash, source);
       const remote = video
         ? await new Jellyfin(this.storage).verify(filename, hash)
         : await this.library.verify(filename, bookPath(t, a.unit).parts[1]);
+      if (video && source) await verifyPublishedTracks(this.storage, a, filename, hash, source);
       if (!video && (await fileHash(filename)) !== hash) throw Error("CHECKSUM");
       await this.state.tx(async (c) => {
         await c.query(
@@ -192,6 +195,18 @@ export class Pipeline {
           ).rows[0];
           if (!r) return;
           await this.storage.verify();
+          if (!r.data.generated && !["comic", "manga"].includes(r.data.kind)) {
+            const approved = await db.query(
+              "select a.id,a.season,a.unit,a.filename,a.hash,s.hash approved_hash,s.evidence from assets a join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3)",
+              [r.title, r.season, r.units],
+            );
+            if (approved.rowCount !== r.units.length) throw Error("NEEDS_SOURCE");
+            for (const a of approved.rows)
+              await verifyPublishedTracks(this.storage, { ...a, data: r.data }, a.filename, a.hash, {
+                hash: a.approved_hash,
+                evidence: a.evidence,
+              });
+          }
           const body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
           if (r.actor !== "local") {
             if (!this.notify) return;

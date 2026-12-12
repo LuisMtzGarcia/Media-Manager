@@ -6,7 +6,7 @@ import { generateBook } from "../packages/core/books";
 import { catalog } from "../packages/core/catalog";
 import { digest, State } from "../packages/core/state";
 import { Storage, fileHash } from "../packages/core/storage";
-import { prepare, bind, preview, type Authorized } from "../packages/core/intake";
+import { videoPath, prepare, bind, preview, type Authorized } from "../packages/core/intake";
 import { Requests } from "../packages/core/requests";
 import { Pipeline } from "../packages/core/worker";
 test("owner binding enforces requested identity and SHA, rechecks before publish and deduplicates", async () => {
@@ -115,5 +115,74 @@ test("external full SRT evidence bound to generated MKV and safe interrupted cop
     assert.equal(await storage.publishLarge(parts, dest, name, data.length, hash), output);
   } finally {
     await state.close();
+  }
+});
+test("recovery and delayed notices require both approved subtitles at their published paths", async () => {
+  const parent = new State();
+  await parent.migrate();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  const p = new Pipeline(state);
+  try {
+    await state.migrate();
+    await state.pool.query("update titles set data=data-'generated' where id='demo-tv'");
+    const request = new Requests(state);
+    await request.handle("local", "a", "download Harbor Lights episode 1");
+    await request.handle("local", "b", "yes");
+    const { id } = (await state.pool.query("select id from assets")).rows[0];
+    const storage = new Storage();
+    const dir = ["Processing", "Recovery checks", schema];
+    const { stem, parts } = videoPath(catalog[2], 1, 1);
+    p.storage.dir = async (path) => {
+      assert.deepEqual(path, parts);
+      return storage.dir(dir);
+    };
+    const data = Buffer.from("isolated hash fixture");
+    const filename = await storage.publish(dir, stem + ".mkv", data);
+    const hash = digest(data);
+    const track = (tag: string) => ({
+      name: tag + ".srt",
+      hash: digest(tag),
+      language: tag,
+      full: true,
+      forced: false,
+      verifiedDriftMs: 0,
+    });
+    const manifest = { verifiedFor: hash, tracks: [track("en"), track("es-419")] };
+    await state.pool.query("update assets set state='retry',filename=$1,hash=$2,report='{}'", [
+      filename,
+      hash,
+    ]);
+    await assert.rejects(p.process(id), /NEEDS_SOURCE/);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'offline.mkv',$3,$4)",
+      [id, hash, data.length, manifest],
+    );
+    await storage.publish(dir, stem + ".en.srt", Buffer.from("en"));
+    await state.pool.query("update assets set state='retry',retry_at=now()");
+    await assert.rejects(p.process(id), /SUBTITLE_REVIEW/);
+    assert.equal((await state.pool.query("select state from assets")).rows[0].state, "held");
+    // Simulate a notification retry after a prior successful scan.
+    await state.pool.query("update assets set state='available'");
+    await p.deliver();
+    assert.equal((await state.pool.query("select * from notices")).rowCount, 0);
+    await storage.publish(dir, stem + ".es-419.srt", Buffer.from("es-419"));
+    await state.pool.query("update sources set evidence=$1", [
+      { ...manifest, tracks: [track("en"), { ...track("es-419"), hash: digest("changed") }] },
+    ]);
+    await state.pool.query("update requests set next_notice=now()");
+    await p.deliver();
+    assert.equal((await state.pool.query("select * from notices")).rowCount, 0);
+    await state.pool.query("update sources set evidence=$1", [manifest]);
+    await state.pool.query("update requests set next_notice=now()");
+    await p.deliver();
+    await p.deliver();
+    assert.equal((await state.pool.query("select * from notices")).rowCount, 1);
+  } finally {
+    await p.close();
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
   }
 });

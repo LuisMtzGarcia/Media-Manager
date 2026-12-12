@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import type { Title } from "./catalog";
 import { bookPath, inspectBook } from "./books";
@@ -121,6 +122,44 @@ async function verifiedTracks(
     });
   }
   return result;
+}
+// A retry can outlive the staged files. Only the published pair and its original
+// approval can establish that the captions still belong to this release.
+export async function verifyPublishedTracks(
+  storage: Storage,
+  target: Target,
+  filename: string,
+  hash: string,
+  source: Pick<Authorized, "hash" | "evidence">,
+) {
+  const parsed = evidence.safeParse(source.evidence);
+  if (!parsed.success || parsed.data.verifiedFor !== hash || source.hash !== hash)
+    throw Error("STALE_EVIDENCE");
+  const { parts, stem } = videoPath(target.data, target.season, target.unit);
+  const dir = await storage.dir(parts);
+  if (join(dir, stem + ".mkv") !== filename) throw Error("CHECKSUM");
+  const languages = new Set<string>();
+  const hashes = new Set<string>();
+  for (const item of parsed.data.tracks) {
+    const tag = language(item.language);
+    if (tag === "unknown" || languages.has(tag) || hashes.has(item.hash)) throw Error("SUBTITLE_REVIEW");
+    languages.add(tag);
+    hashes.add(item.hash);
+    const path = join(dir, component(stem + "." + tag + ".srt"));
+    const stat = await lstat(path).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (
+      !stat?.isFile() ||
+      stat.size > 2 ** 20 ||
+      stat.nlink !== 1 ||
+      (await fileHash(path)) !== item.hash
+    )
+      throw Error("SUBTITLE_REVIEW");
+  }
+  if (!languages.has("en") || !(languages.has("es") || languages.has("es-419")))
+    throw Error("SUBTITLE_REVIEW");
 }
 export async function prepare(storage: Storage, a: Target, source: Authorized, publish: boolean) {
   const t = a.data;

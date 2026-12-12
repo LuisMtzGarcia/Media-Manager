@@ -35,3 +35,5 @@
 2026-12-12 M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200px generated page and Jellyfin returns HTTP 206 with the requested MKV header. After a failed scan, a second worker verified the published hash without accessing the original. Upgraded sharp to 0.35.5 and reran pnpm audit clean.
 
 2026-12-12 M09/M15/M17. Added interactive chat and startup. Scripts/start.ps1 reused PostgreSQL, Memurai, Komga, Jellyfin and studies and started a private diagnostics API plus continuous worker. Requested Paper Comet. Existing chapter 1 skipped, 2–3 became available and one notification was stored. Verified mock qBittorrent priority recheck, stop and MEGAcmd path restrictions.
+
+2026-12-12 M13/M17/M21. Hardened scan and notification recovery. Missing authorization blocks a non-generated job. The worker now rechecks published subtitle hashes before and after scanning and before a delayed notification. Reloaded the idle project worker, seven private ports verified and launcher smoke test passed.

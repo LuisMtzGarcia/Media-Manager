@@ -31,3 +31,5 @@ Keep chapter progress in PostgreSQL independent of installed or preferred editio
 [sharp advisory](https://github.com/advisories/GHSA-wq5f-xc86-pv6w) prompted a patch update. Check allowed magic bytes before image decoding. Reports are saved at publication before scans. Destroy connections carrying session locks after processing. Use startup search_path for isolated PostgreSQL tests to avoid overlapping queries. A local suggestion to add arbitrary lock-release delays was rejected.
 
 CLI inputs are supplied directly to supported tools. MEGA fallback restricts remote to one account path, never a keyed link in arguments. qBittorrent changes only jobs tagged media-manager in the verified folder. The live client is untouched. New scheduler tests use a unique queue and dashboard tests use ephemeral ports.
+
+External subtitle checks on recovery operate on the exact canonical published files and their original evidence. Hashing also detects content changes with unchanged lengths. A separate codec pass on identical video bytes is redundant.
