@@ -19,17 +19,20 @@ export function openQueue() {
   return q;
 }
 export class State {
-  readonly pool = new Pool({
-    host: "127.0.0.1",
-    port: 15432,
-    user: "manager",
-    database: "postgres",
-    max: 8,
-    connectionTimeoutMillis: 3000,
-    statement_timeout: 15000,
-    idle_in_transaction_session_timeout: 60000,
-  });
-  constructor() {
+  readonly pool: Pool;
+  constructor(schema?: string) {
+    if (schema && !/^test_[a-f0-9]{32}$/.test(schema)) throw Error("INVALID_TEST_SCHEMA");
+    this.pool = new Pool({
+      options: schema ? "-c search_path=" + schema + ",public" : undefined,
+      host: "127.0.0.1",
+      port: 15432,
+      user: "manager",
+      database: "postgres",
+      max: 8,
+      connectionTimeoutMillis: 3000,
+      statement_timeout: 15000,
+      idle_in_transaction_session_timeout: 60000,
+    });
     this.pool.on("error", () => log("DB_ERROR", undefined, "postgres"));
   }
   async tx<T>(fn: (db: PoolClient) => Promise<T>) {

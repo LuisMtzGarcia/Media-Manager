@@ -32,3 +32,5 @@ pnpm integration passed all 10 tests. New tests use a disposable SQL schema and 
 M04/M13. Isolated 1 KiB rotation test retained only the two configured archives. OpenSubtitles mock rejected forced tracks and untrusted download links. Real ALASS corrected a 2 s offset across 42 cues, 95th percentile error under 100 ms, both original files unchanged. CLI diag summary works.
 
 node --env-file=.env --test dist/tests/releases*.js. Verified future/special filtering, air-date gaps, edition exclusions, volume sample and progress. The Proof Pages fixture persists in Komga, SQL test schema was disposed.
+
+M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200px generated page and Jellyfin returns HTTP 206 with the requested MKV header. After a failed scan, a second worker verified the published hash without accessing the original. Upgraded sharp to 0.35.5 and reran pnpm audit clean.

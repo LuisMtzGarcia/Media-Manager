@@ -70,6 +70,13 @@ async function extract(zip: ZipFile, e: Entry) {
   if (crc32(data) !== e.crc32) throw Error("CORRUPT_ARCHIVE");
   return data;
 }
+export function imageFormat(bytes: Buffer) {
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
+  if (bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "png";
+  if (bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP")
+    return "webp";
+  throw Error("UNSAFE_IMAGE");
+}
 export async function inspectBook(data: Buffer) {
   if (data.length > 128 * 1024 ** 2) throw Error("ARCHIVE_LIMIT");
   const zip = await new Promise<ZipFile>((ok, no) =>
@@ -106,17 +113,33 @@ export async function inspectBook(data: Buffer) {
   if (!xml || xml.length > 65536 || xml.includes("<!") || XMLValidator.validate(xml) !== true)
     throw Error("BAD_METADATA");
   const info = new XMLParser({ processEntities: false }).parse(xml).ComicInfo;
+  if (
+    typeof info?.Series !== "string" ||
+    info.Series.length > 220 ||
+    typeof info.Number !== "number" ||
+    !Number.isSafeInteger(info.Year)
+  )
+    throw Error("BAD_METADATA");
+  info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
   entries.delete("comicinfo.xml");
   if (!info?.Series || !entries.size || entries.size !== Number(info.PageCount))
     throw Error("BAD_METADATA");
   const names = [...entries.keys()].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   for (const name of names) {
-    const image = sharp(entries.get(name), { limitInputPixels: 24000000, failOn: "warning" });
+    const bytes = entries.get(name) as Buffer;
+    const ext = imageFormat(bytes);
+    if (!name.endsWith("." + ext) && !(ext === "jpeg" && name.endsWith(".jpg"))) throw Error("BAD_PAGE");
+    const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
     const { format } = await image.metadata();
     if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
     await image.resize(64).toBuffer();
   }
-  return { info, cover: entries.get(names[0]) as Buffer, pages: names.length };
+  const first = entries.get(names[0]) as Buffer;
+  const cover =
+    imageFormat(first) === "jpeg"
+      ? first
+      : await sharp(first, { limitInputPixels: 24000000 }).jpeg({ quality: 95 }).toBuffer();
+  return { info, cover, pages: names.length };
 }
 export type Edition = {
   id: string;

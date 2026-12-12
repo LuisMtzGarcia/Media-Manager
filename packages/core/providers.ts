@@ -1,3 +1,4 @@
+import { imageFormat } from "./books";
 import { z } from "zod";
 import sharp from "sharp";
 import type { Title } from "./catalog";
@@ -150,6 +151,7 @@ export async function artwork(storage: Storage, item: Title) {
       await fetch(u, { redirect: "error", signal: AbortSignal.timeout(15000) }),
       20 * 1024 ** 2,
     );
+    imageFormat(input);
     const pic = sharp(input, { limitInputPixels: 32000000 });
     const format = (await pic.metadata()).format;
     if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_IMAGE");

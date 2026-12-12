@@ -31,3 +31,5 @@
 2026-12-12 M04/M13. Isolated 1 KiB rotation test retained only the two configured archives. OpenSubtitles mock rejected forced tracks and untrusted download links. Real ALASS corrected a 2 s offset across 42 cues, 95th percentile error under 100 ms, both original files unchanged. CLI diag summary works.
 
 2026-12-12 M10/M16. Added release and progress tables, local edition feed, TMDB season refresh and scheduled reconciliation. Real Komga volume test represented four chapters with one file, retained page position through an upgrade in the preferred edition and requested remaining units exactly once. Three focused checks passed.
+
+2026-12-12 M21. 26 unit and 13 live tests passed, lint clean. Verified Komga serves a 1200px generated page and Jellyfin returns HTTP 206 with the requested MKV header. After a failed scan, a second worker verified the published hash without accessing the original. Upgraded sharp to 0.35.5 and reran pnpm audit clean.

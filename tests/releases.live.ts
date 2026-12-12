@@ -10,14 +10,11 @@ import { Pipeline } from "../packages/core/worker";
 import { bind } from "../packages/core/intake";
 test("English volume covers multiple requested chapters, single publication, progress survives quality change", async () => {
   const parent = new State(),
-    state = new State(),
     storage = new Storage();
   await parent.migrate();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
   await parent.pool.query("create schema " + schema);
-  state.pool.on("connect", (c) => {
-    void c.query("set search_path to " + schema + ",public");
-  });
+  const state = new State(schema);
   const p = new Pipeline(state);
   try {
     await state.migrate();

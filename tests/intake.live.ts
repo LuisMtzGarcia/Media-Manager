@@ -11,14 +11,11 @@ import { Requests } from "../packages/core/requests";
 import { Pipeline } from "../packages/core/worker";
 test("owner binding enforces requested identity and SHA, rechecks before publish and deduplicates", async () => {
   const parent = new State(),
-    state = new State(),
     storage = new Storage();
   await parent.migrate();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
   await parent.pool.query("create schema " + schema);
-  state.pool.on("connect", (c) => {
-    void c.query("set search_path to " + schema + ",public");
-  });
+  const state = new State(schema);
   const p = new Pipeline(state);
   try {
     await state.migrate();
@@ -39,6 +36,16 @@ test("owner binding enforces requested identity and SHA, rechecks before publish
     assert.equal((await state.pool.query("select state from assets")).rows[0].state, "held");
     await state.pool.query("update sources set hash=$1", [digest(data)]);
     await state.pool.query("update assets set state='queued',retry_at=now()");
+    const original = p.library.verify.bind(p.library);
+    p.library.verify = async () => {
+      throw Error("SCAN_PENDING");
+    };
+    await assert.rejects(p.process(id), /SCAN_PENDING/);
+    await p.deliver();
+    assert.equal((await state.pool.query("select * from notices")).rowCount, 0);
+    p.library.verify = original;
+    await state.pool.query("update assets set retry_at=now()");
+    await state.pool.query("update sources set source_name='unmounted.cbz'");
     await p.process(id);
     await p.deliver();
     assert.equal((await state.pool.query("select * from notices")).rowCount, 1);

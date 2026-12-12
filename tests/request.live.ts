@@ -9,10 +9,7 @@ test("serialized duplicate messages, continuation, contextual season and actor i
   await real.migrate();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
   await real.pool.query("create schema " + schema);
-  const s = new State();
-  s.pool.on("connect", (client) => {
-    void client.query("set search_path to " + schema + ",public");
-  });
+  const s = new State(schema);
   const actor = "test-" + crypto.randomUUID(),
     r = new Requests(s);
   const ask = (mid: string, text: string) => r.handle(actor, mid, text);

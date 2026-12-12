@@ -6,10 +6,10 @@
     "node": ">=24"
   },
   "scripts": {
-    "build":"tsc",
-    "studies:build":"tsc -p web && vite build web --outDir ../dist/studies",
-    "studies":"vite preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort",
-    "studies:test":"playwright test",
+    "build": "tsc",
+    "studies:build": "tsc -p web && vite build web --outDir ../dist/studies",
+    "studies": "vite preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort",
+    "studies:test": "playwright test",
     "check": "tsc --noEmit",
     "lint": "biome lint apps packages tests web browser playwright.config.ts",
     "fmt": "biome format --write apps packages tests web browser playwright.config.ts",
@@ -30,7 +30,7 @@
     "reflect-metadata": "^0.2",
     "rotating-file-stream": "^3",
     "rxjs": "^7",
-    "sharp": "^0.34",
+    "sharp": "^0.35.5",
     "three": "0.180.0",
     "yauzl": "^3",
     "zod": "^4"

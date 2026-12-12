@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { videoPath } from "./intake";
 import { Releases } from "./releases";
 import { prepare, type Authorized } from "./intake";
 import { fileHash } from "./storage";
@@ -55,53 +57,72 @@ export class Pipeline {
           [id],
         )
       ).rows[0];
-      const needed = source ? Number(source.size_bytes) * 2 + reserve : reserve;
+      const published = a.filename && a.hash && a.report;
+      const needed = published ? 0 : source ? Number(source.size_bytes) * 2 + reserve : reserve;
       const space = await this.storage.verify();
-      await this.state.tx(async (c) => {
-        await c.query("select pg_advisory_xact_lock(887710)");
-        const held = Number(
-          (
-            await c.query(
-              "select coalesce(sum(bytes),0) held from assets where state='running' and id<>$1",
-              [id],
-            )
-          ).rows[0].held,
-        );
-        capacity(space.free, needed, held);
-        await c.query("update assets set state='running',bytes=$2,changed=now() where id=$1", [
-          id,
-          needed,
-        ]);
-      });
+      if (!published)
+        await this.state.tx(async (c) => {
+          await c.query("select pg_advisory_xact_lock(887710)");
+          const held = Number(
+            (
+              await c.query(
+                "select coalesce(sum(bytes),0) held from assets where state='running' and id<>$1",
+                [id],
+              )
+            ).rows[0].held,
+          );
+          capacity(space.free, needed, held);
+          await c.query("update assets set state='running',bytes=$2,changed=now() where id=$1", [
+            id,
+            needed,
+          ]);
+        });
       await this.state.event("PROCESSING", id, source ? "intake" : "fixture");
       const video = !["comic", "manga"].includes(t.kind);
-      const { filename, hash, report, bytes } = source
-        ? await prepare(this.storage, a, source, true)
-        : video
-          ? await generateVideo(this.storage, a.season, a.unit)
-          : await (async () => {
-              const book = await generateBook(t, a.unit);
-              const { info, cover, pages } = await inspectBook(book);
-              if (
-                info.Series !== t.name ||
-                info.Number !== a.unit ||
-                info.Year !== t.year ||
-                info.LanguageISO !== "en"
-              )
-                throw Error("BAD_METADATA");
-              const path = bookPath(t, a.unit);
-              await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
-              const filename = await this.storage.publish(path.parts, path.name, book);
-              return {
-                filename,
-                hash: digest(book),
-                report: { pages, language: "en" },
-                bytes: book.length,
-              };
-            })();
+      if (published) {
+        const dest = video
+          ? videoPath(t, a.season, a.unit)
+          : bookPath({ ...t, volumesOnly: !!source?.volume_number }, source?.volume_number ?? a.unit);
+        const expected = join(
+          await this.storage.dir(dest.parts),
+          "name" in dest ? String(dest.name) : dest.stem + ".mkv",
+        );
+        if (expected !== a.filename || (await fileHash(expected)) !== a.hash) throw Error("CHECKSUM");
+      }
+      const { filename, hash, report, bytes } = published
+        ? {
+            filename: String(a.filename),
+            hash: String(a.hash),
+            report: a.report,
+            bytes: Number(a.bytes),
+          }
+        : source
+          ? await prepare(this.storage, a, source, true)
+          : video
+            ? await generateVideo(this.storage, a.season, a.unit)
+            : await (async () => {
+                const book = await generateBook(t, a.unit);
+                const { info, cover, pages } = await inspectBook(book);
+                if (
+                  info.Series !== t.name ||
+                  info.Number !== a.unit ||
+                  info.Year !== t.year ||
+                  info.LanguageISO !== "en"
+                )
+                  throw Error("BAD_METADATA");
+                const path = bookPath(t, a.unit);
+                await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
+                const filename = await this.storage.publish(path.parts, path.name, book);
+                return {
+                  filename,
+                  hash: digest(book),
+                  report: { pages, language: "en" },
+                  bytes: book.length,
+                };
+              })();
       await db.query(
-        "update assets set state='published',filename=$2,hash=$3,bytes=$4,changed=now() where id=$1",
-        [id, filename, hash, bytes],
+        "update assets set state='published',filename=$2,hash=$3,bytes=$4,report=$5,changed=now() where id=$1",
+        [id, filename, hash, bytes, report],
       );
       const remote = video
         ? await new Jellyfin(this.storage).verify(filename, hash)
@@ -150,9 +171,8 @@ export class Pipeline {
       }
       throw Error(code);
     } finally {
-      if (locked)
-        await db.query("select pg_advisory_unlock(hashtextextended($1,0))", [id]).catch(() => {});
-      db.release();
+      // A session advisory lock must never be returned to a shared pool.
+      db.release(locked);
     }
   }
   async deliver() {
