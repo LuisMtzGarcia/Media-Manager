@@ -1,3 +1,5 @@
 # Open verification
 
 No provider credentials supplied. Keep live messaging and accounts separate from fixtures. Owner needs to verify physical playback, reader and network path. Recheck host and local AI before relying on past findings.
+
+WSL reports not installed. Docker absent from PATH. Use [Memurai Developer](https://www.memurai.com/get-memurai) for testing only (10-day runtime limit). Actual Redis via Compose needs a container runtime. LocalAI sandbox timeout resolved outside sandbox.

@@ -7,8 +7,8 @@
 - [x] Recover from clean checkout and notes
 
 ## M01 Host (3,6)
-- [ ] Audit tools and hardware
-- [ ] Verify standalone Node and pnpm
+- [x] Audit tools and hardware
+- [x] Verify standalone Node and pnpm
 
 ## M02 Workspace (5,20)
 - [ ] Boot strict Nest CLI
@@ -92,4 +92,3 @@
 
 - [-] Final UI selection (§16) awaits owner review.
 - [-] Separate future library (§17) documented in PLAN only.
-

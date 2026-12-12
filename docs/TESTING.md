@@ -2,3 +2,5 @@
 
 M00. git var GIT_AUTHOR_IDENT confirmed requested local identity after sandbox denied .git/config. Run git check-ignore .env .runtime/state app.log sample.cbz and inspect git status --short before commits.
 All four ignore checks passed. LocalAI-Lab rediscovery outside sandbox succeeded at 127.0.0.1:8080/v1, fast, 16384, idle.
+
+M01 verified Windows 11 Pro, Ryzen 7 5800X3D, RTX 3080 Ti, 32 GiB, internal NVMe and healthy Toshiba USB ExtHDD exFAT (1,919,238,406,144 bytes free). Ethernet 2 at 100 Mbps. Plex running and qBittorrent installed. Node 24.24.0 and pnpm 10.34.10 loaded from .tools. PostgreSQL 17.12 version checked.
