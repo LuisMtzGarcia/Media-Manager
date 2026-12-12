@@ -14,3 +14,5 @@ M08 and M16. 3 live tests passed including concurrent message replay, sampling, 
 Run pnpm mm migrate, pnpm mm say 'Download Signal Harbor', pnpm mm say yes, pnpm mm drain, pnpm mm say status. All three were available after retry, one NOTIFIED. Replays dedupe. pnpm test passed 7. Local review raised ZIP size and XML entities. Verified per-entry cap precedes extraction and kept DTD rejection and entity processing off.
 
 pnpm mm say 'Download Harbor Lights episode 1', confirm using pnpm mm say yes, then pnpm mm drain. Verified Jellyfin 127.0.0.1:18096 library ID and notification. All 4 libraries have watchers off. ffprobe 8.1.3, MediaInfo 26.10 and mkvmerge 104 agree on four streams. dovi_tool 2.3.4 version only. Portable archives rechecked via scripts/media-tools.ps1.
+
+pnpm mm diag health, pnpm mm diag trace 2106c135-28d2-4674-836d-51e893f0bec3 2, pnpm mm suggest 'Download Superior Spidermna' and pnpm mm explain exercised. Local summary misread historical errors as current. Clarified prompt. Counts and status are authoritative. Dashboard and MCP live test completed in 218 ms and 2.6 s including startup.

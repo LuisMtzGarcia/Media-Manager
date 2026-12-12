@@ -20,7 +20,7 @@
 
 ## M04 Diagnostics (15)
 - [ ] Redact and rotate structured logs
-- [ ] Query filtered bounded read-only traces and health
+- [x] Query filtered bounded read-only traces and health
 
 ## M05 Storage (7)
 - [x] Verify volume and reject insufficient space
@@ -31,8 +31,8 @@
 - [ ] Fetch licensed metadata and art
 
 ## M07 AI (3,8)
-- [ ] Verify inference and fallback
-- [ ] Reject ambiguous near matches
+- [x] Verify inference and fallback
+- [x] Reject ambiguous near matches
 
 ## M08 Requests (8)
 - [x] Persist confirmation and context
@@ -79,8 +79,8 @@
 - [ ] Measure actual LAN path
 
 ## M19 Dashboard (15,16)
-- [ ] Query storage, health, jobs and errors
-- [ ] Check private access and performance
+- [x] Query storage, health, jobs and errors
+- [x] Check private access and performance
 
 ## M20 Experiments (16)
 - [ ] Exercise three 3D and four 2D studies

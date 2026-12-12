@@ -15,26 +15,30 @@
     "integration": "pnpm build && node --env-file=.env --test dist/tests/*.live.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@nestjs/common": "^11",
     "@nestjs/core": "^11",
     "@nestjs/platform-express": "^11",
-    "reflect-metadata": "^0.2",
-    "rxjs": "^7",
     "bullmq": "^5",
+    "fast-xml-parser": "^5",
+    "fflate": "^0.8",
     "pg": "^8",
     "pino": "^10",
+    "reflect-metadata": "^0.2",
     "rotating-file-stream": "^3",
-    "fast-xml-parser": "^5",
-    "yauzl": "^3",
-    "fflate": "^0.8",
+    "rxjs": "^7",
     "sharp": "^0.34",
+    "three": "0.180.0",
+    "yauzl": "^3",
     "zod": "^4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2",
     "@types/node": "^24",
     "@types/pg": "^8",
+    "@types/three": "0.180.0",
     "@types/yauzl": "^2",
-    "typescript": "~5.9.3"
+    "typescript": "~5.9.3",
+    "vite": "^7.3.8"
   }
 }

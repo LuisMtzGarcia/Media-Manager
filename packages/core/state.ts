@@ -1,3 +1,4 @@
+import { log } from "./log";
 import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
@@ -14,7 +15,7 @@ export const connection = () => ({
 export const queueName = "media-manager-v1";
 export function openQueue() {
   const q = new Queue(queueName, { connection: connection() });
-  q.on("error", () => {}); // observed by health probe and dispatcher
+  q.on("error", () => log("QUEUE_ERROR", undefined, "redis")); // observed by health probe and dispatcher
   return q;
 }
 export class State {
@@ -29,7 +30,7 @@ export class State {
     idle_in_transaction_session_timeout: 60000,
   });
   constructor() {
-    this.pool.on("error", () => {});
+    this.pool.on("error", () => log("DB_ERROR", undefined, "postgres"));
   }
   async tx<T>(fn: (db: PoolClient) => Promise<T>) {
     const db = await this.pool.connect();
@@ -86,6 +87,7 @@ export class State {
     );
   }
   async event(code: string, trace?: string, provider?: string, ms?: number) {
+    log(code, trace, provider, ms);
     await this.pool.query("insert into events(code,trace,provider,duration) values($1,$2,$3,$4)", [
       code,
       trace,

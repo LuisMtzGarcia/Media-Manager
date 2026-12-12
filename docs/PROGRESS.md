@@ -13,3 +13,5 @@
 2026-12-12 M05/M10/M11/M17. Verified the live first slice. Signal Harbor 1–3 confirmed, queued, generated, validated, checksummed and published on ExtHDD. Komga returned three READY books. One availability notice followed. 7 unit and 3 live checks passed.
 
 2026-12-12 M12–14. Generated Harbor Lights S01E01 with original English and Mexican Spanish SRTs in Processing and two muxed tracks. Jellyfin 12.4 discovered it and the worker notified. 12 unit and 4 live tests passed including three independent inspectors.
+
+2026-12-12 M04/M07/M19. Live Nest dashboard and MCP stdio client passed authorization, strict filter and read-only tests. CLI returned bounded traces, storage and queue metrics. Local AI suggested Superior Spider-Man with all runs requiring explicit selection. 15 unit and 6 live checks passed.

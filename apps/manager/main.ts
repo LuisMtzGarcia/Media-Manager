@@ -1,3 +1,7 @@
+import { mcp, serve } from "./api";
+import { Diagnostics } from "../../packages/core/diagnostics";
+import { LocalAI } from "../../packages/core/ai";
+import { log } from "../../packages/core/log";
 import { State } from "../../packages/core/state";
 import { Requests } from "../../packages/core/requests";
 import { Pipeline } from "../../packages/core/worker";
@@ -12,6 +16,26 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "diag")
+        return new Diagnostics(state).report({
+          view: args[0],
+          trace: args[1],
+          limit: args[2],
+          offset: args[3],
+        });
+      if (verb === "explain") {
+        const counts = await new Diagnostics(state).report({ view: "repeated", limit: 10 });
+        return { counts, hypothesis: await new LocalAI().suggest("diagnostic", JSON.stringify(counts)) };
+      }
+      if (verb === "suggest") {
+        const input = args.join(" ");
+        const hint = await new LocalAI().suggest("title", input);
+        return {
+          hint,
+          options: resolve(hint || input).map(label),
+          action: "Search and confirm separately",
+        };
+      }
       if (verb === "migrate") {
         await state.migrate();
         return "Ready";
@@ -53,6 +77,11 @@ class Command {
 @Module({ providers: [Command] })
 class App {}
 async function main() {
+  if (process.argv[2] === "mcp") return mcp();
+  if (process.argv[2] === "api") {
+    await serve();
+    return;
+  }
   const app = await NestFactory.createApplicationContext(App, { logger: false, abortOnError: false });
   try {
     console.log(await app.get(Command).run(process.argv.slice(2)));
@@ -61,6 +90,7 @@ async function main() {
   }
 }
 main().catch(() => {
+  log("COMMAND_FAILED");
   console.error("COMMAND_FAILED");
   process.exitCode = 1;
 });
