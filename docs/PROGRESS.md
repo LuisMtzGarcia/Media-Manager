@@ -3,3 +3,5 @@
 2026-12-12 M00. Started with an empty repository on master. Read the goal, preserved delegation instructions, configured repository identity and established recovery files and requirement mapping.
 
 2026-12-12 M01 verified Windows 11 Pro, Ryzen 7 5800X3D, RTX 3080 Ti, 32 GiB, internal NVMe and healthy Toshiba USB ExtHDD exFAT (1,919,238,406,144 bytes free). Ethernet 2 at 100 Mbps. Plex running and qBittorrent installed. Node 24.24.0 and pnpm 10.34.10 loaded from .tools. PostgreSQL 17.12 version checked.
+
+2026-12-12 M02. Nest standalone CLI matched the typo to three Superior runs. Strict build, lint and 3 tests passed for ambiguity, aliases and sampling. Local databases answered SELECT and PING.

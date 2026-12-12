@@ -1,0 +1,40 @@
+{
+  "name": "media-manager",
+  "private": true,
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "tsc --noEmit",
+    "lint": "biome lint apps packages tests",
+    "fmt": "biome format --write apps packages tests",
+    "test": "pnpm build && node --test dist/tests/*.test.js",
+    "mm": "node --env-file-if-exists=.env dist/apps/manager/main.js",
+    "integration": "pnpm build && node --env-file=.env --test dist/tests/*.live.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "reflect-metadata": "^0.2",
+    "rxjs": "^7",
+    "bullmq": "^5",
+    "pg": "^8",
+    "pino": "^10",
+    "rotating-file-stream": "^3",
+    "fast-xml-parser": "^5",
+    "yauzl": "^3",
+    "fflate": "^0.8",
+    "sharp": "^0.34",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2",
+    "@types/node": "^24",
+    "@types/pg": "^8",
+    "@types/yauzl": "^2",
+    "typescript": "~5.9.3"
+  }
+}

@@ -11,8 +11,8 @@
 - [x] Verify standalone Node and pnpm
 
 ## M02 Workspace (5,20)
-- [ ] Boot strict Nest CLI
-- [ ] Run lint, build and tests
+- [x] Boot strict Nest CLI
+- [x] Run lint, build and tests
 
 ## M03 State (5,9)
 - [ ] Apply PostgreSQL migrations twice
