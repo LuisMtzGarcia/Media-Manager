@@ -14,6 +14,15 @@ export interface Title {
   retired?: boolean;
   artwork?: string[];
 }
+export function isXkcd(t: Title) {
+  return (
+    t.id === "xkcd:sample" &&
+    t.kind === "comic" &&
+    t.name === "xkcd" &&
+    t.year === 2006 &&
+    t.released === 4
+  );
+}
 export const catalog: Title[] = [
   {
     id: "demo",
@@ -45,6 +54,7 @@ export const catalog: Title[] = [
     ],
     generated: true,
   },
+  { id: "xkcd:sample", name: "xkcd", year: 2006, kind: "comic", aliases: [], released: 4 },
   { id: "tmdb:1858", name: "Transformers", year: 2007, kind: "movie", aliases: [] },
   {
     id: "tmdb:1857",

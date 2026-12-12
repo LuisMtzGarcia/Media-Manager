@@ -8,7 +8,8 @@ import { generateVideo, Jellyfin } from "./video";
 import { Worker } from "bullmq";
 
 import { setTimeout as wait } from "node:timers/promises";
-import type { Title } from "./catalog";
+import { downloadXkcd } from "./xkcd";
+import { isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, connection, digest } from "./state";
 import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
@@ -57,7 +58,7 @@ export class Pipeline {
           [id],
         )
       ).rows[0];
-      if (!t.generated && !source) throw Error("NEEDS_SOURCE");
+      if (!t.generated && !source && !isXkcd(t)) throw Error("NEEDS_SOURCE");
       const published = a.filename && a.hash && a.report;
       const needed = published ? 0 : source ? Number(source.size_bytes) * 2 + reserve : reserve;
       const space = await this.storage.verify();
@@ -78,7 +79,7 @@ export class Pipeline {
             needed,
           ]);
         });
-      await this.state.event("PROCESSING", id, source ? "intake" : "fixture");
+      await this.state.event("PROCESSING", id, source ? "intake" : isXkcd(t) ? "xkcd" : "fixture");
       const video = !["comic", "manga"].includes(t.kind);
       if (published) {
         const dest = video
@@ -102,7 +103,7 @@ export class Pipeline {
           : video
             ? await generateVideo(this.storage, a.season, a.unit)
             : await (async () => {
-                const book = await generateBook(t, a.unit);
+                const book = isXkcd(t) ? await downloadXkcd(a.unit) : await generateBook(t, a.unit);
                 const { info, cover, pages } = await inspectBook(book);
                 if (
                   info.Series !== t.name ||
@@ -117,7 +118,11 @@ export class Pipeline {
                 return {
                   filename,
                   hash: digest(book),
-                  report: { pages, language: "en" },
+                  report: {
+                    pages,
+                    language: "en",
+                    ...(isXkcd(t) ? { provider: "xkcd", license: "CC BY-NC 2.5" } : {}),
+                  },
                   bytes: book.length,
                 };
               })();

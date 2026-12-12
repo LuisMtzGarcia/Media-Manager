@@ -1,5 +1,5 @@
 import type { PoolClient } from "pg";
-import { label, sample, type Title } from "./catalog";
+import { isXkcd, label, sample, type Title } from "./catalog";
 import type { State } from "./state";
 type Offer = { id: string; season: number; units: number[]; follow: boolean };
 type Context = { current?: string; season?: number; choices?: Offer[] };
@@ -119,7 +119,7 @@ export class Requests {
             ? all.filter((n) => n === Number(one[1]))
             : all;
       if (!units.length) continue;
-      const follow = more && ["comic", "manga", "anime", "tv"].includes(t.kind);
+      const follow = more && !isXkcd(t) && ["comic", "manga", "anime", "tv"].includes(t.kind);
       choices.push({ id: t.id, season, units, follow });
       lines.push(
         choices.length +
@@ -130,7 +130,11 @@ export class Requests {
           units[0] +
           (units.length > 1 ? "–" + units.at(-1) : "") +
           (follow ? " + monitor" : "") +
-          (t.generated ? " · generated sample" : " · source required"),
+          (isXkcd(t)
+            ? " · xkcd.com download (4-issue sampler, CC BY-NC)"
+            : t.generated
+              ? " · generated sample"
+              : " · source required"),
       );
     }
     if (!choices.length) return { text: "No matching released units. Check the season or issue." };
@@ -169,7 +173,7 @@ export class Requests {
         units,
       ])
     ).rows[0].id;
-    const status = t.generated ? "queued" : "needs_source";
+    const status = t.generated || isXkcd(t) ? "queued" : "needs_source";
     await db.query(
       "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
       [t.id, o.season, units, status],
@@ -194,7 +198,7 @@ export class Requests {
         " · " +
         (available.length === units.length
           ? "already in library"
-          : t.generated
+          : t.generated || isXkcd(t)
             ? "queued"
             : "held for an authorized source"),
     };

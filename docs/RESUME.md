@@ -1,6 +1,8 @@
 # Resume on the existing Windows host
 
-Latest verified application commit **b0164bb**. Use `git log -1 --oneline` for the handoff commit. Start with [REPORT](REPORT.md), then [MILESTONES](MILESTONES.md), [BLOCKERS](BLOCKERS.md) and the relevant sections of [REQUIREMENTS](REQUIREMENTS.md). [PROGRESS](PROGRESS.md) and [DECISIONS](DECISIONS.md) record earlier work.
+M09 update. A simulated Telegram request imported a licensed xkcd #4 from the publisher into Komga. The first three are reserved for a live test. Next implement local pairing and reload the worker before use.
+
+Previous verified application commit **b0164bb**. Use `git log -1 --oneline` for the handoff commit. Start with [REPORT](REPORT.md), then [MILESTONES](MILESTONES.md), [BLOCKERS](BLOCKERS.md) and the relevant sections of [REQUIREMENTS](REQUIREMENTS.md). [PROGRESS](PROGRESS.md) and [DECISIONS](DECISIONS.md) record earlier work.
 
 - Local chat, durable confirmed requests, continuous worker, generated books and video, approved file intake, Komga, Jellyfin, diagnostic API and mock studies worked. Seven generated units available. Loopback services were running. Secrets and enrollment are local only.
 - From PowerShell 7 at repo root run `./scripts/start.ps1` after restart, then `./mm.ps1 diag health` and `./mm.ps1`. Never reenroll the existing drive or initialize over a cluster. See [OPERATIONS](OPERATIONS.md) for credentials and setup. Run `. ./scripts/env.ps1` before pnpm commands. Use pnpm test, pnpm integration and pnpm studies:test with the conditions in [TESTING](TESTING.md). 45 checks passed.

@@ -11,6 +11,7 @@ export function safeEvent(code: string, trace?: string, provider?: string, ms?: 
         "komga",
         "jellyfin",
         "fixture",
+        "xkcd",
         "intake",
         "pipeline",
         "messaging",
