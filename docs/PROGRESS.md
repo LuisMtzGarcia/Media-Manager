@@ -11,3 +11,5 @@
 2026-12-12 M08 and M16. 3 live tests passed including concurrent message replay, sampling, confirmation, continuation, next-season limits and actor isolation. The original single-transaction harness masked row locking, so tests now use a fresh schema and independent connections. M05 Toshiba enrollment created new managed folders. Komga loopback listener verified.
 
 2026-12-12 M05/M10/M11/M17. Verified the live first slice. Signal Harbor 1–3 confirmed, queued, generated, validated, checksummed and published on ExtHDD. Komga returned three READY books. One availability notice followed. 7 unit and 3 live checks passed.
+
+2026-12-12 M12–14. Generated Harbor Lights S01E01 with original English and Mexican Spanish SRTs in Processing and two muxed tracks. Jellyfin 12.4 discovered it and the worker notified. 12 unit and 4 live tests passed including three independent inspectors.

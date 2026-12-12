@@ -47,19 +47,19 @@
 - [x] Verify order, artwork and upgrade coverage
 
 ## M11 Komga (11)
-- [ ] Run isolated server and scan
+- [x] Run isolated server and scan
 - [ ] Confirm books through API and reader
 
 ## M12 Video (12)
-- [ ] Inspect generated video
-- [ ] Check DV and audio reports and hash approvals
+- [x] Inspect generated video
+- [x] Check DV and audio reports and hash approvals
 
 ## M13 Subtitles (13)
-- [ ] Match and preserve full tracks
-- [ ] Hold missing or drifting subtitles
+- [x] Match and preserve full tracks
+- [x] Hold missing or drifting subtitles
 
 ## M14 Jellyfin (12)
-- [ ] Run isolated server and verify scan
+- [x] Run isolated server and verify scan
 - [ ] Verify Infuse on target devices
 
 ## M15 Messaging (8)

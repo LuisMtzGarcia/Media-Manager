@@ -1,8 +1,9 @@
+import { generateVideo, Jellyfin } from "./video";
 import { Worker } from "bullmq";
 import { readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Title } from "./catalog";
-import { State, openQueue, queueName, connection, digest } from "./state";
+import { type State, openQueue, queueName, connection, digest } from "./state";
 import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
@@ -43,7 +44,7 @@ export class Pipeline {
       ).rows[0];
       if (!a) return;
       const t: Title = a.data;
-      if (t.id === "demo-tv") throw Error("VIDEO_PENDING");
+
       const space = await this.storage.verify();
       await this.state.tx(async (c) => {
         await c.query("select pg_advisory_xact_lock(887710)");
@@ -62,36 +63,48 @@ export class Pipeline {
         ]);
       });
       await this.state.event("PROCESSING", id, "fixture");
-      const book = await generateBook(t, a.unit);
-      const { info, cover, pages } = await inspectBook(book);
-      if (
-        info.Series !== t.name ||
-        info.Number !== a.unit ||
-        info.Year !== t.year ||
-        info.LanguageISO !== "en"
-      )
-        throw Error("BAD_METADATA");
-      const path = bookPath(t, a.unit);
-      await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
-      const filename = await this.storage.publish(path.parts, path.name, book);
-      const hash = digest(book);
+      const video = t.id === "demo-tv";
+      const { filename, hash, report, bytes } = video
+        ? await generateVideo(this.storage, a.season, a.unit)
+        : await (async () => {
+            const book = await generateBook(t, a.unit);
+            const { info, cover, pages } = await inspectBook(book);
+            if (
+              info.Series !== t.name ||
+              info.Number !== a.unit ||
+              info.Year !== t.year ||
+              info.LanguageISO !== "en"
+            )
+              throw Error("BAD_METADATA");
+            const path = bookPath(t, a.unit);
+            await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
+            const filename = await this.storage.publish(path.parts, path.name, book);
+            return {
+              filename,
+              hash: digest(book),
+              report: { pages, language: "en" },
+              bytes: book.length,
+            };
+          })();
       await db.query(
         "update assets set state='published',filename=$2,hash=$3,bytes=$4,changed=now() where id=$1",
-        [id, filename, hash, book.length],
+        [id, filename, hash, bytes],
       );
-      const remote = await this.library.verify(filename, path.parts[1]);
+      const remote = video
+        ? await new Jellyfin(this.storage).verify(filename, hash)
+        : await this.library.verify(filename, bookPath(t, a.unit).parts[1]);
       if (digest(await readFile(filename)) !== hash) throw Error("CHECKSUM");
       await this.state.tx(async (c) => {
         await c.query("update assets set state='available',report=$2,changed=now() where id=$1", [
           id,
-          { remote, pages, language: "en" },
+          { remote, ...report },
         ]);
         await c.query(
           "update follows set downloaded=array_append(downloaded,$3) where title=$1 and season=$2 and $3=any(requested) and not $3=any(downloaded)",
           [a.title, a.season, a.unit],
         );
       });
-      await this.state.event("AVAILABLE", id, "komga", Date.now() - start);
+      await this.state.event("AVAILABLE", id, video ? "jellyfin" : "komga", Date.now() - start);
     } catch (e) {
       const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";
       const hold = [
@@ -99,7 +112,7 @@ export class Pipeline {
         "CONFLICT",
         "BAD_METADATA",
         "CHECKSUM",
-        "VIDEO_PENDING",
+        "SUBTITLE_REVIEW",
         "NEEDS_SOURCE",
       ].includes(code);
       if (locked) {

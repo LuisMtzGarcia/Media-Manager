@@ -12,3 +12,5 @@ M03. PostgreSQL migration applied twice with matching hashes. 2 live tests passe
 M08 and M16. 3 live tests passed including concurrent message replay, sampling, confirmation, continuation, next-season limits and actor isolation. The original single-transaction harness masked row locking, so tests now use a fresh schema and independent connections. M05 Toshiba enrollment created new managed folders. Komga loopback listener verified.
 
 Run pnpm mm migrate, pnpm mm say 'Download Signal Harbor', pnpm mm say yes, pnpm mm drain, pnpm mm say status. All three were available after retry, one NOTIFIED. Replays dedupe. pnpm test passed 7. Local review raised ZIP size and XML entities. Verified per-entry cap precedes extraction and kept DTD rejection and entity processing off.
+
+pnpm mm say 'Download Harbor Lights episode 1', confirm using pnpm mm say yes, then pnpm mm drain. Verified Jellyfin 127.0.0.1:18096 library ID and notification. All 4 libraries have watchers off. ffprobe 8.1.3, MediaInfo 26.10 and mkvmerge 104 agree on four streams. dovi_tool 2.3.4 version only. Portable archives rechecked via scripts/media-tools.ps1.

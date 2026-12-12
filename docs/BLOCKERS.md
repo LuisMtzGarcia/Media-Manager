@@ -5,3 +5,5 @@ No provider credentials supplied. Keep live messaging and accounts separate from
 WSL reports not installed. Docker absent from PATH. Use [Memurai Developer](https://www.memurai.com/get-memurai) for testing only (10-day runtime limit). Actual Redis via Compose needs a container runtime. LocalAI sandbox timeout resolved outside sandbox.
 
 Komga reader and hardware unverified. Discovery bounded to 2000 books per collection. A disconnect mid-scan remains possible. No automatic deletion. Only generated samples can currently publish.
+
+No physical playback tested. Video readiness checks currently applied to controlled fixtures. No real DV sample or enhancement-layer classification. Subtitle sync is fixed-offset only. Jellyfin verification examines latest 100 episodes. Admin manager uses JELLY_PASSWORD in ignored .env.
