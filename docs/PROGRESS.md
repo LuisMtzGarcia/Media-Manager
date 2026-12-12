@@ -17,3 +17,5 @@
 2026-12-12 M04/M07/M19. Live Nest dashboard and MCP stdio client passed authorization, strict filter and read-only tests. CLI returned bounded traces, storage and queue metrics. Local AI suggested Superior Spider-Man with all runs requiring explicit selection. 15 unit and 6 live checks passed.
 
 2026-12-12 M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram updates into an isolated PostgreSQL schema with fake transport, volume loss, failed notification, retry and missed monitoring. One notice and one request survived duplicate delivery. No external messages sent.
+
+2026-12-12 M03/M06. Queued Paper Comet chapter 1, stopped PostgreSQL and Memurai, verified PostgreSQL offline, restarted both and observed four waiting queue entries preserved. Drained, verified Komga discovery and notice. Live MangaBaka returned seven series and saved one verified JPEG to ExtHDD.

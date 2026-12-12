@@ -1,3 +1,4 @@
+import { enrich, Metadata, artwork } from "../../packages/core/providers";
 import { Telegram, listen } from "../../packages/core/telegram";
 import { mcp, serve } from "./api";
 import { Diagnostics } from "../../packages/core/diagnostics";
@@ -17,6 +18,13 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "lookup") return await enrich(state, new Metadata(args[0]), args.slice(1).join(" "));
+      if (verb === "art") {
+        const t = (await state.pool.query("select data from titles where id=$1", [args[0]])).rows[0]
+          ?.data;
+        if (!t) throw Error("NO_TITLE");
+        return await artwork(new Storage(), t);
+      }
       if (verb === "diag")
         return new Diagnostics(state).report({
           view: args[0],

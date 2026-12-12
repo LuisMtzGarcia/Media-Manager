@@ -27,8 +27,8 @@
 - [x] Resume and publish without overwrite
 
 ## M06 Catalog (8,11,14)
-- [ ] Match by alias, run, year and provider ID
-- [ ] Fetch licensed metadata and art
+- [x] Match by alias, run, year and provider ID
+- [x] Fetch licensed metadata and art
 
 ## M07 AI (3,8)
 - [x] Verify inference and fallback

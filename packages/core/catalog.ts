@@ -9,6 +9,7 @@ export interface Title {
   released?: number;
   volumesOnly?: boolean;
   generated?: boolean;
+  artwork?: string[];
 }
 export const catalog: Title[] = [
   {

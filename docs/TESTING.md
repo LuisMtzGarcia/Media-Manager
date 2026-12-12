@@ -18,3 +18,5 @@ pnpm mm say 'Download Harbor Lights episode 1', confirm using pnpm mm say yes, t
 pnpm mm diag health, pnpm mm diag trace 2106c135-28d2-4674-836d-51e893f0bec3 2, pnpm mm suggest 'Download Superior Spidermna' and pnpm mm explain exercised. Local summary misread historical errors as current. Clarified prompt. Counts and status are authoritative. Dashboard and MCP live test completed in 218 ms and 2.6 s including startup.
 
 M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram updates into an isolated PostgreSQL schema with fake transport, volume loss, failed notification, retry and missed monitoring. One notice and one request survived duplicate delivery. No external messages sent.
+
+pnpm mm lookup mangabaka 'One Piece' returned primary ID mangabaka:377 (1997). pnpm mm art mangabaka:377 verified signed-origin image format and published cover-134f657ecfa3.jpg. No chapters obtained. Redis OSS restart still unverified.
