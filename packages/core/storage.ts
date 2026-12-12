@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+export async function fileHash(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path, { highWaterMark: 1024 ** 2 })) hash.update(chunk);
+  return hash.digest("hex");
+}
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { lstat, statfs, readFile, mkdir, realpath, open } from "node:fs/promises";
@@ -76,6 +83,57 @@ export class Storage {
     }
     return path;
   }
+  async intake(name: string) {
+    const path = join(await this.dir(["Downloads", "Complete"]), component(name));
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size === 0)
+      throw Error("UNSAFE_FILE");
+    return { path, bytes: stat.size };
+  }
+  async publishLarge(parts: string[], name: string, source: string, bytes: number, hash: string) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw Error("CHECKSUM");
+    const path = join(await this.dir(parts, true), component(name));
+    const valid = async () => {
+      const st = await lstat(path).catch((e) => {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      });
+      if (!st) return false;
+      if (!st.isFile() || st.isSymbolicLink() || st.size !== bytes || (await fileHash(path)) !== hash)
+        throw Error("CONFLICT");
+      return true;
+    };
+    if (await valid()) return path;
+    const src = await this.intake(source);
+    if (src.bytes !== bytes) throw Error("CHECKSUM");
+    const tmp = join(await this.dir(["Processing"]), hash + ".copy.part");
+    const st = await lstat(tmp).catch((e) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+    if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1 || st.size > bytes))
+      throw Error("CONFLICT");
+    const offset = st?.size ?? 0;
+    capacity((await this.verify()).free, bytes - offset);
+    const fd = await open(tmp, st ? "a" : "wx");
+    try {
+      let n = offset;
+      for await (const chunk of createReadStream(src.path, { start: offset, highWaterMark: 2 ** 20 })) {
+        n += chunk.length;
+        if (n > bytes) throw Error("CHECKSUM");
+        if (n % (128 * 2 ** 20) < 2 ** 20) await this.verify();
+        await fd.writeFile(chunk);
+      }
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
+    if ((await fileHash(tmp)) !== hash) throw Error("CHECKSUM");
+    if ((await this.dir(parts)) !== dirname(path)) throw Error("UNSAFE_PATH");
+    await this.move(tmp, path);
+    if (!(await valid())) throw Error("CHECKSUM");
+    return path;
+  }
   async publish(parts: string[], name: string, bytes: Buffer) {
     const expected = digest(bytes);
     const target = join(await this.dir(parts, true), component(name));
@@ -107,13 +165,16 @@ export class Storage {
     if (digest(await readFile(tmp)) !== expected) throw Error("CHECKSUM");
     if ((await this.dir(parts)) !== dirname(target) || win32.parse(target).root !== "D:\\")
       throw Error("UNSAFE_PATH");
+    await this.move(tmp, target);
+    if (!(await exists())) throw Error("CHECKSUM");
+    return target;
+  }
+  private async move(tmp: string, target: string) {
     // File.Move is same-volume, fails if destination exists. No shell interpolation.
     await run(
       "pwsh.exe",
       ["-NoProfile", "-NonInteractive", "-Command", "[IO.File]::Move($env:MM_SRC,$env:MM_DEST)"],
       { windowsHide: true, env: { SystemRoot: process.env.SystemRoot, MM_SRC: tmp, MM_DEST: target } },
     );
-    if (!(await exists())) throw Error("CHECKSUM");
-    return target;
   }
 }

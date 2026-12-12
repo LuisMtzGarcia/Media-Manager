@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { checkSubtitles, cues, type Track } from "./subtitles";
-import type { Storage } from "./storage";
+import { fileHash, type Storage } from "./storage";
 import { digest } from "./state";
 const run = promisify(execFile);
 type Stream = {
@@ -272,12 +272,12 @@ export class Jellyfin {
     for (let i = 0; i < 30; i++) {
       await wait(800);
       const data = (await this.api(
-        "Items?Recursive=true&IncludeItemTypes=Episode&Fields=Path&Limit=100&SortBy=DateCreated&SortOrder=Descending",
+        "Items?Recursive=true&IncludeItemTypes=Episode,Movie&Fields=Path&Limit=100&SortBy=DateCreated&SortOrder=Descending",
       )) as { Items: { Path: string; Id: string }[] };
       const item = data.Items.find((x) => x.Path === filename);
       if (item) {
         await this.storage.verify();
-        if (digest(await readFile(filename)) !== hash) throw Error("CHECKSUM");
+        if ((await fileHash(filename)) !== hash) throw Error("CHECKSUM");
         return item.Id;
       }
     }

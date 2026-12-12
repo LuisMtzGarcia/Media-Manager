@@ -1,0 +1,204 @@
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import type { Title } from "./catalog";
+import { bookPath, inspectBook } from "./books";
+import { type State, digest } from "./state";
+import { component, fileHash, type Storage } from "./storage";
+import { inspectVideo } from "./video";
+import { cues, language } from "./subtitles";
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
+const track = z
+  .object({
+    name: z
+      .string()
+      .max(120)
+      .regex(/\.srt$/i),
+    hash,
+    language: z.string().max(12),
+    full: z.literal(true),
+    forced: z.literal(false),
+    verifiedDriftMs: z.number().min(-500).max(500),
+  })
+  .strict();
+export const evidence = z.object({ verifiedFor: hash, tracks: z.array(track).min(2).max(4) }).strict();
+type Evidence = z.infer<typeof evidence>;
+type Target = { id: string; data: Title; unit: number; season: number };
+export type Authorized = {
+  hash: string;
+  source_name: string;
+  size_bytes: string;
+  evidence: Evidence | null;
+};
+export function videoPath(t: Title, season: number, unit: number) {
+  const category = { tv: "TV Shows", movie: "Movies", anime: "Anime Shows", animeMovie: "Anime Movies" }[
+    t.kind as "tv" | "movie" | "anime" | "animeMovie"
+  ];
+  if (!category) throw Error("WRONG_KIND");
+  const slug = component(t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")");
+  const num = (n: number) => String(n).padStart(2, "0");
+  const episodic = t.kind === "tv" || t.kind === "anime";
+  return {
+    parts: ["Library", category, slug, ...(episodic ? ["Season " + num(season)] : [])],
+    stem: slug + (episodic ? " - S" + num(season) + "E" + num(unit) : ""),
+  };
+}
+export async function preview(storage: Storage, name: string) {
+  const { path, bytes } = await storage.intake(name);
+  if (/\.cbz$/i.test(name) && bytes <= 128 * 2 ** 20) {
+    const data = await readFile(path);
+    const { info, pages } = await inspectBook(data);
+    return {
+      hash: digest(data),
+      bytes,
+      series: String(info.Series).slice(0, 100),
+      number: info.Number,
+      year: info.Year,
+      pages,
+    };
+  }
+  if (/\.mkv$/i.test(name))
+    return { hash: await fileHash(path), bytes, report: await inspectVideo(path, []) };
+  if (/\.srt$/i.test(name) && bytes <= 2 ** 20) return { hash: await fileHash(path), bytes };
+  throw Error("UNSUPPORTED_FORMAT");
+}
+export function validateIdentity(
+  t: Title,
+  n: number,
+  info: { Series: unknown; Number: unknown; Year: unknown; LanguageISO?: unknown },
+) {
+  if (
+    info.Series !== t.name ||
+    info.Number !== n ||
+    info.Year !== t.year ||
+    (t.kind === "manga" && info.LanguageISO !== "en")
+  )
+    throw Error("BAD_METADATA");
+}
+async function verifiedTracks(
+  storage: Storage,
+  input: Evidence | null,
+  release: string,
+  duration: number,
+) {
+  const manifest = evidence.parse(input);
+  if (manifest.verifiedFor !== release) throw Error("STALE_EVIDENCE");
+  const result = [];
+  const seen = new Set<string>();
+  for (const item of manifest.tracks) {
+    const tag = language(item.language);
+    if (
+      tag === "unknown" ||
+      seen.has(tag) ||
+      seen.has(item.hash) ||
+      /forced|signs.only/i.test(item.name)
+    )
+      throw Error("SUBTITLE_REVIEW");
+    seen.add(tag);
+    seen.add(item.hash);
+    const file = await storage.intake(item.name);
+    if (file.bytes > 1024 ** 2) throw Error("SUBTITLE_REVIEW");
+    const data = await readFile(file.path);
+    if (digest(data) !== item.hash) throw Error("STALE_EVIDENCE");
+    const times = cues(new TextDecoder("utf-8", { fatal: true }).decode(data), duration);
+    if (
+      times.length < Math.max(2, duration / 90) ||
+      times[0].start > duration * 0.35 ||
+      times[times.length - 1].end < duration * 0.65
+    )
+      throw Error("SUBTITLE_REVIEW");
+    result.push({
+      data,
+      tag,
+      track: {
+        language: tag,
+        full: item.full,
+        forced: item.forced,
+        driftMs: item.verifiedDriftMs,
+        confidence: 1,
+        release,
+      },
+    });
+  }
+  return result;
+}
+export async function prepare(storage: Storage, a: Target, source: Authorized, publish: boolean) {
+  const t = a.data;
+  const { path, bytes } = await storage.intake(source.source_name);
+  if (bytes !== Number(source.size_bytes) || (await fileHash(path)) !== source.hash)
+    throw Error("CHECKSUM");
+  if (t.kind === "comic" || t.kind === "manga") {
+    if (bytes > 128 * 2 ** 20 || !source.source_name.toLowerCase().endsWith(".cbz"))
+      throw Error("BAD_MANIFEST");
+    const data = await readFile(path);
+    if (digest(data) !== source.hash) throw Error("CHECKSUM");
+    const { info, cover, pages } = await inspectBook(data);
+    validateIdentity(t, a.unit, info);
+    const dest = bookPath(t, a.unit);
+    const report = { pages, language: info.LanguageISO === "en" ? "en" : "other" };
+    if (publish) await storage.publish(["Artwork", dest.parts[2]], dest.stem + ".jpg", cover);
+    return {
+      hash: source.hash,
+      bytes,
+      report,
+      filename: publish ? await storage.publish(dest.parts, dest.name, data) : path,
+    };
+  }
+  if (!/\.mkv$/i.test(source.source_name)) throw Error("BAD_MANIFEST");
+  const base = await inspectVideo(path, []);
+  if (base.action !== "preserve") throw Error("DV_REVIEW");
+  const subs = await verifiedTracks(storage, source.evidence, source.hash, base.duration);
+  const report = await inspectVideo(
+    path,
+    subs.map((s) => s.track),
+    source.hash,
+  );
+  if (!report.ready) throw Error("SUBTITLE_REVIEW");
+  if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
+    throw Error("AUDIO_REVIEW");
+  const { parts, stem } = videoPath(t, a.season, a.unit);
+  if (publish)
+    for (const sub of subs) await storage.publish(parts, stem + "." + sub.tag + ".srt", sub.data);
+  const filename = publish
+    ? await storage.publishLarge(parts, stem + ".mkv", source.source_name, bytes, source.hash)
+    : path;
+  return { hash: source.hash, bytes, report, filename };
+}
+export async function bind(
+  state: State,
+  storage: Storage,
+  id: string,
+  name: string,
+  expected: string,
+  sidecar?: string,
+) {
+  z.uuid().parse(id);
+  hash.parse(expected);
+  const a = (
+    await state.pool.query<Target>(
+      "select a.id,t.data,a.season,a.unit from assets a join titles t on a.title=t.id where a.id=$1 and a.state='needs_source'",
+      [id],
+    )
+  ).rows[0];
+  if (!a || a.data.generated || a.data.retired) throw Error("NOT_REQUESTED");
+  const { bytes } = await storage.intake(name);
+  let proof: Evidence | null = null;
+  if (sidecar) {
+    const file = await storage.intake(sidecar);
+    if (!sidecar.endsWith(".json") || file.bytes > 16384) throw Error("BAD_MANIFEST");
+    proof = evidence.parse(JSON.parse(await readFile(file.path, "utf8")));
+  }
+  const source = { source_name: name, size_bytes: String(bytes), hash: expected, evidence: proof };
+  await prepare(storage, a, source, false);
+  await state.tx(async (db) => {
+    const updated = await db.query(
+      "update assets set state='queued',changed=now(),retry_at=now() where id=$1 and state='needs_source' and not exists(select 1 from assets where hash=$2)",
+      [id, expected],
+    );
+    if (!updated.rowCount) throw Error("DUPLICATE");
+    await db.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,$3,$4,$5)",
+      [id, expected, name, bytes, proof ?? {}],
+    );
+  });
+  return { id, status: "queued" };
+}

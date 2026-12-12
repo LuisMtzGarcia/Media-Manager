@@ -25,3 +25,5 @@
 2026-12-12 M20. Eight mock studies at http://127.0.0.1:4173. All three browser runs passed, including reduced-motion tablet portrait and landscape touch emulation. Reviewed poster reel, WebGL store and long box screenshots. No final UI selected.
 
 2026-12-12 M21 review. Fixed stale season carryover on cross-title requests, wrong item kinds, seeded metadata overwrite and cross-actor duplicate detection. Corrected 1986 Transformers provider ID and 2018 Superior run. Migration 002 applied twice. 22 unit and 8 integration tests passed.
+
+2026-12-12 M09/M13/M17. Connected owner-approved files to pending requests. Tested missing or stale identity, rehash before processing, partial MKV copy resume and real Komga notice. 10 live tests passed, strict build and lint clean. Existing sources remain untouched.

@@ -77,6 +77,9 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       await pipeline.deliver();
       assert.equal((await s.pool.query("select * from notices")).rowCount, 0);
       await pipeline.deliver();
+      assert.equal(calls, 1);
+      await s.pool.query("update requests set next_notice=now() where notice_attempts>0");
+      await pipeline.deliver();
       await pipeline.deliver();
       assert.equal(calls, 2);
       assert.equal((await s.pool.query("select * from notices")).rowCount, 1);

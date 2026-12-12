@@ -26,3 +26,5 @@ M09/M17/M18. 22 unit and 8 live tests passed. Real worker crash recovered after 
 pnpm studies:build and pnpm studies:test passed 3 Playwright Edge runs at 1440x900, 744x1133 and 1133x744. Tested swipe, saving, paging, collection detail, 3D transitions and mock rack metrics. Run pnpm studies to restart on loopback. The current machine has not been tested from an actual iPad.
 
 M21 review. Fixed stale season carryover on cross-title requests, wrong item kinds, seeded metadata overwrite and cross-actor duplicate detection. Corrected 1986 Transformers provider ID and 2018 Superior run. Migration 002 applied twice. 22 unit and 8 integration tests passed.
+
+pnpm integration passed all 10 tests. New tests use a disposable SQL schema and small generated files under D:/MediaManager. A changed source hash held the asset, restoring the manifest allowed an independent scan and notice. Video copy resumed at byte 1024. Missing or swapped subtitle evidence cannot authorize it.

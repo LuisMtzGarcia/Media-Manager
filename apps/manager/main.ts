@@ -1,3 +1,4 @@
+import { bind, preview } from "../../packages/core/intake";
 import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
 import { enrich, Metadata, artwork } from "../../packages/core/providers";
 import { Telegram, listen } from "../../packages/core/telegram";
@@ -19,6 +20,21 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "intake") return await preview(new Storage(), args[0]);
+      if (verb === "bind") return await bind(state, new Storage(), args[0], args[1], args[2], args[3]);
+      if (verb === "pending")
+        return (
+          await state.pool.query(
+            "select a.id,t.data->>'name' title,t.data->>'year' year,a.season,a.unit,a.state,a.last_error from assets a join titles t on t.id=a.title where a.state<>'available' order by changed desc limit 50",
+          )
+        ).rows;
+      if (verb === "retry") {
+        const result = await state.pool.query(
+          "update assets set state='queued',attempts=0,retry_at=now() where id=$1 and state in ('retry','held') and last_error in ('SCAN_PENDING','VOLUME_OFFLINE','KOMGA_HTTP','JELLY_HTTP','LOW_SPACE','PROCESS_FAILED')",
+          [args[0]],
+        );
+        return { queued: result.rowCount };
+      }
       if (verb === "indexers") return await new Prowlarr().search(args.join(" "));
       if (verb === "authorized-cbz") {
         const [id, hash, length] = args;

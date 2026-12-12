@@ -1,7 +1,9 @@
+import { prepare, type Authorized } from "./intake";
+import { fileHash } from "./storage";
 import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
 import { Worker } from "bullmq";
-import { readFile } from "node:fs/promises";
+
 import { setTimeout as wait } from "node:timers/promises";
 import type { Title } from "./catalog";
 import { type State, openQueue, queueName, connection, digest } from "./state";
@@ -46,6 +48,13 @@ export class Pipeline {
       if (!a) return;
       const t: Title = a.data;
 
+      const source = (
+        await db.query<Authorized>(
+          "select hash,source_name,size_bytes,evidence from sources where asset=$1",
+          [id],
+        )
+      ).rows[0];
+      const needed = source ? Number(source.size_bytes) * 2 + reserve : reserve;
       const space = await this.storage.verify();
       await this.state.tx(async (c) => {
         await c.query("select pg_advisory_xact_lock(887710)");
@@ -57,36 +66,38 @@ export class Pipeline {
             )
           ).rows[0].held,
         );
-        capacity(space.free, reserve, held);
+        capacity(space.free, needed, held);
         await c.query("update assets set state='running',bytes=$2,changed=now() where id=$1", [
           id,
-          reserve,
+          needed,
         ]);
       });
-      await this.state.event("PROCESSING", id, "fixture");
-      const video = t.id === "demo-tv";
-      const { filename, hash, report, bytes } = video
-        ? await generateVideo(this.storage, a.season, a.unit)
-        : await (async () => {
-            const book = await generateBook(t, a.unit);
-            const { info, cover, pages } = await inspectBook(book);
-            if (
-              info.Series !== t.name ||
-              info.Number !== a.unit ||
-              info.Year !== t.year ||
-              info.LanguageISO !== "en"
-            )
-              throw Error("BAD_METADATA");
-            const path = bookPath(t, a.unit);
-            await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
-            const filename = await this.storage.publish(path.parts, path.name, book);
-            return {
-              filename,
-              hash: digest(book),
-              report: { pages, language: "en" },
-              bytes: book.length,
-            };
-          })();
+      await this.state.event("PROCESSING", id, source ? "intake" : "fixture");
+      const video = !["comic", "manga"].includes(t.kind);
+      const { filename, hash, report, bytes } = source
+        ? await prepare(this.storage, a, source, true)
+        : video
+          ? await generateVideo(this.storage, a.season, a.unit)
+          : await (async () => {
+              const book = await generateBook(t, a.unit);
+              const { info, cover, pages } = await inspectBook(book);
+              if (
+                info.Series !== t.name ||
+                info.Number !== a.unit ||
+                info.Year !== t.year ||
+                info.LanguageISO !== "en"
+              )
+                throw Error("BAD_METADATA");
+              const path = bookPath(t, a.unit);
+              await this.storage.publish(["Artwork", path.parts[2]], path.stem + ".jpg", cover);
+              const filename = await this.storage.publish(path.parts, path.name, book);
+              return {
+                filename,
+                hash: digest(book),
+                report: { pages, language: "en" },
+                bytes: book.length,
+              };
+            })();
       await db.query(
         "update assets set state='published',filename=$2,hash=$3,bytes=$4,changed=now() where id=$1",
         [id, filename, hash, bytes],
@@ -94,12 +105,12 @@ export class Pipeline {
       const remote = video
         ? await new Jellyfin(this.storage).verify(filename, hash)
         : await this.library.verify(filename, bookPath(t, a.unit).parts[1]);
-      if (digest(await readFile(filename)) !== hash) throw Error("CHECKSUM");
+      if (!video && (await fileHash(filename)) !== hash) throw Error("CHECKSUM");
       await this.state.tx(async (c) => {
-        await c.query("update assets set state='available',report=$2,changed=now() where id=$1", [
-          id,
-          { remote, ...report },
-        ]);
+        await c.query(
+          "update assets set state='available',last_error=null,report=$2,changed=now() where id=$1",
+          [id, { remote, ...report }],
+        );
         await c.query(
           "update follows set downloaded=array_append(downloaded,$3) where title=$1 and season=$2 and $3=any(requested) and not $3=any(downloaded)",
           [a.title, a.season, a.unit],
@@ -114,12 +125,15 @@ export class Pipeline {
         "BAD_METADATA",
         "CHECKSUM",
         "SUBTITLE_REVIEW",
+        "DV_REVIEW",
+        "AUDIO_REVIEW",
+        "STALE_EVIDENCE",
         "NEEDS_SOURCE",
       ].includes(code);
       if (locked) {
         await db.query(
-          "update assets set state=case when $2 or attempts>=4 then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
-          [id, hold],
+          "update assets set last_error=$3,state=case when $2 or (attempts>=4 and $3 not in ('LOW_SPACE','VOLUME_OFFLINE')) then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
+          [id, hold, code],
         );
         await this.state.event(code, id, "pipeline", Date.now() - start);
       }
@@ -133,7 +147,7 @@ export class Pipeline {
   async deliver() {
     const pending = (
       await this.state.pool.query(
-        "select id from requests r where not notified and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
+        "select id from requests r where not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
       )
     ).rows;
     for (const { id } of pending)
@@ -141,7 +155,7 @@ export class Pipeline {
         .tx(async (db) => {
           const r = (
             await db.query(
-              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not notified and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
+              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
               [id],
             )
           ).rows[0];
@@ -160,6 +174,10 @@ export class Pipeline {
           await db.query("insert into events(trace,code) values($1,'NOTIFIED')", [id]);
         })
         .catch(async () => {
+          await this.state.pool.query(
+            "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
+            [id],
+          );
           await this.state.event("NOTIFICATION_FAILED", id, "messaging");
         });
   }

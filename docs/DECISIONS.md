@@ -21,3 +21,5 @@ First crash harness used a 30s stall interval and a 12s timeout, leaving an isol
 Keep mock interaction studies separate from private APIs and credentials. Vite serves the built dist/studies directory only. Three.js scenes dispose resources on route change. Mock covers are drawn from original canvas shapes.
 
 Seed correction references [1986 film identity](https://cinegraph.org/movies/the-transformers-the-movie-1986) and [Marvel run listing](https://share.marvel.com/comics/series). Retire previous IDs without deleting requests. Initial M02 and M03 results used 2019, superseded by the verified 2018 publication year.
+
+User binding uses an exact asset UUID, controlled leaf filename and media SHA256. Check it at intake and processing. Bilingual external SRT evidence requires file hashes and owner-measured drift bound to the exact video. Only trusted releases in Downloads/Complete are eligible. Retry transient failures with backoff, keep unsafe files held.
