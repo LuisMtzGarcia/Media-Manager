@@ -21,3 +21,5 @@
 2026-12-12 M03/M06. Queued Paper Comet chapter 1, stopped PostgreSQL and Memurai, verified PostgreSQL offline, restarted both and observed four waiting queue entries preserved. Drained, verified Komga discovery and notice. Live MangaBaka returned seven series and saved one verified JPEG to ExtHDD.
 
 2026-12-12 M09/M17/M18. 22 unit and 8 live tests passed. Real worker crash recovered after lock expiration. Generated transfer on exFAT verified fallback, duplicate publication and quarantine. Added NETWORK and RETAIL references.
+
+2026-12-12 M20. Eight mock studies at http://127.0.0.1:4173. All three browser runs passed, including reduced-motion tablet portrait and landscape touch emulation. Reviewed poster reel, WebGL store and long box screenshots. No final UI selected.

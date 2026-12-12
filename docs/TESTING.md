@@ -22,3 +22,5 @@ M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram update
 pnpm mm lookup mangabaka 'One Piece' returned primary ID mangabaka:377 (1997). pnpm mm art mangabaka:377 verified signed-origin image format and published cover-134f657ecfa3.jpg. No chapters obtained. Redis OSS restart still unverified.
 
 M09/M17/M18. 22 unit and 8 live tests passed. Real worker crash recovered after lock expiration. Generated transfer on exFAT verified fallback, duplicate publication and quarantine. Added NETWORK and RETAIL references.
+
+pnpm studies:build and pnpm studies:test passed 3 Playwright Edge runs at 1440x900, 744x1133 and 1133x744. Tested swipe, saving, paging, collection detail, 3D transitions and mock rack metrics. Run pnpm studies to restart on loopback. The current machine has not been tested from an actual iPad.

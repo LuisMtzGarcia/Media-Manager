@@ -6,10 +6,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "tsc",
+    "build":"tsc",
+    "studies:build":"tsc -p web && vite build web --outDir ../dist/studies",
+    "studies":"vite preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort",
+    "studies:test":"playwright test",
     "check": "tsc --noEmit",
-    "lint": "biome lint apps packages tests",
-    "fmt": "biome format --write apps packages tests",
+    "lint": "biome lint apps packages tests web browser playwright.config.ts",
+    "fmt": "biome format --write apps packages tests web browser playwright.config.ts",
     "test": "pnpm build && node --test dist/tests/*.test.js",
     "mm": "node --env-file-if-exists=.env dist/apps/manager/main.js",
     "integration": "pnpm build && node --env-file=.env --test dist/tests/*.live.js"
@@ -34,6 +37,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2",
+    "@playwright/test": "^1.66.0",
     "@types/node": "^24",
     "@types/pg": "^8",
     "@types/three": "0.180.0",

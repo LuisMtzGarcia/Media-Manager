@@ -17,3 +17,5 @@ Only allow-listed codes, IDs, durations and known provider names enter Pino. Rot
 [Telegram Bot API](https://core.telegram.org/bots/api) getUpdates offset advances only after reply. Locks prevent concurrent pollers. Duplicate IDs reuse the stored reply. Notifications are separate from import.
 
 First crash harness used a 30s stall interval and a 12s timeout, leaving an isolated paused test queue. Matched test-only intervals at 700ms, fixed teardown and reran all checks. [qBittorrent](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) 5.0.3 installed. Adapter submits stopped jobs for authorized files only. No qBittorrent settings changed. [PixelDrain](https://pixeldrain.com/api) caller must supply trusted size and SHA256. Only bounded CBZ staging available. Inputs retained.
+
+Keep mock interaction studies separate from private APIs and credentials. Vite serves the built dist/studies directory only. Three.js scenes dispose resources on route change. Mock covers are drawn from original canvas shapes.

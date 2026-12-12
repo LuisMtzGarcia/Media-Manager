@@ -83,8 +83,8 @@
 - [x] Check private access and performance
 
 ## M20 Experiments (16)
-- [ ] Exercise three 3D and four 2D studies
-- [ ] Check tablet layouts and retail guide
+- [x] Exercise three 3D and four 2D studies
+- [x] Check tablet layouts and retail guide
 
 ## M21 Review (20–22)
 - [ ] Verify fault matrix and remediate
