@@ -19,3 +19,5 @@
 2026-12-12 M15/M16/M17. 17 unit and 6 live checks passed. Injected replayed Telegram updates into an isolated PostgreSQL schema with fake transport, volume loss, failed notification, retry and missed monitoring. One notice and one request survived duplicate delivery. No external messages sent.
 
 2026-12-12 M03/M06. Queued Paper Comet chapter 1, stopped PostgreSQL and Memurai, verified PostgreSQL offline, restarted both and observed four waiting queue entries preserved. Drained, verified Komga discovery and notice. Live MangaBaka returned seven series and saved one verified JPEG to ExtHDD.
+
+2026-12-12 M09/M17/M18. 22 unit and 8 live tests passed. Real worker crash recovered after lock expiration. Generated transfer on exFAT verified fallback, duplicate publication and quarantine. Added NETWORK and RETAIL references.

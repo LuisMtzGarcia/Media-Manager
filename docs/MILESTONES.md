@@ -39,8 +39,8 @@
 - [x] Replay without duplicate effects
 
 ## M09 Transfers (10)
-- [ ] Rank and inspect authorized sources
-- [ ] Test resume, cancellation, integrity and quarantine
+- [x] Rank and inspect authorized sources
+- [x] Test resume, cancellation, integrity and quarantine
 
 ## M10 Books (9,11)
 - [x] Validate CBZ and ComicInfo
@@ -72,10 +72,10 @@
 
 ## M17 Orchestration (5,19,20)
 - [x] Demonstrate first vertical slice
-- [ ] Inject worker and notification failures
+- [x] Inject worker and notification failures
 
 ## M18 Network (18)
-- [ ] Document throughput and private access
+- [x] Document throughput and private access
 - [ ] Measure actual LAN path
 
 ## M19 Dashboard (15,16)

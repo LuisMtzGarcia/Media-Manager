@@ -15,3 +15,5 @@ Use actor-scoped message IDs and a locked conversation row. Confirmation always 
 Only allow-listed codes, IDs, durations and known provider names enter Pino. Rotating 5 MB/daily logs under .runtime. [MCP stdio](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio) uses a single bounded report tool. API binds to loopback and requires DASHBOARD_TOKEN. AI runs only on request with the verified slot free.
 
 [Telegram Bot API](https://core.telegram.org/bots/api) getUpdates offset advances only after reply. Locks prevent concurrent pollers. Duplicate IDs reuse the stored reply. Notifications are separate from import.
+
+First crash harness used a 30s stall interval and a 12s timeout, leaving an isolated paused test queue. Matched test-only intervals at 700ms, fixed teardown and reran all checks. [qBittorrent](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) 5.0.3 installed. Adapter submits stopped jobs for authorized files only. No qBittorrent settings changed. [PixelDrain](https://pixeldrain.com/api) caller must supply trusted size and SHA256. Only bounded CBZ staging available. Inputs retained.

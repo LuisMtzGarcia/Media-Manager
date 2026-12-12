@@ -1,0 +1,12 @@
+# Private playback validation
+
+The PC negotiated 100 Mbps on Ethernet 2 on 2026-12-12. That is a link rate. It is neither the ISP speed nor sustained throughput to the Apple TV. No Apple TV path measurement was possible during development.
+
+## LAN experiment
+
+1. Use Get-NetAdapter -Physical in PowerShell and record LinkSpeed. Check both ends of the Ethernet cable, the switch or router port specification and auto-negotiation. Try another known good four-pair Cat5e or better cable and a gigabit port before purchasing hardware.
+2. On the PC use an approved iperf3 installation. Bind to the specific private LAN address only. Run `iperf3 -s -B <PC-LAN-IP> -1`. Keep the firewall enabled. Only allow TCP 5201 for the specific testing device on a trusted private network if necessary. No forwarding.
+3. With a compatible receiver at the actual Apple TV, or initially with a laptop at the same location, use `iperf3 -c <PC-LAN-IP> -R -t 60 -i 1 -J`. Reverse mode sends from server to player. Restart the one-shot server for each run. Repeat three times at busy hours. Record the minimum sustained five-second window, average, stalls and retransmissions. A laptop result is a proxy. See [iperf3 reference](https://software.es.net/iperf/invoking.html).
+4. Compare against the title's peak rolling bitrate including audio and subtitles. Aim for at least 30% margin as an engineering target, then verify actual Infuse direct playback, seeking and peak scenes. Without a measured peak, mark suitability unknown. Repeat for a wired client. Wired gigabit is preferable where feasible. Test mesh placement and wired backhaul before relying on a two-node Deco X50. A mesh cannot remove the PC port limit.
+5. For private remote use measure separately. ISP upload and relay routing can become bottlenecks. Tailscale and iperf3 are absent from PATH here. Use [Tailscale grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) and HTTPS Serve only for authenticated media clients once enrolled, with narrowly scoped identity and port grants. Remove broad default access where appropriate after owner review. Never enable Funnel or share database ports, diagnostics, qBittorrent, Prowlarr or the bot. Keep administrators local. Use dedicated non-admin viewer accounts.
+6. Current services bind to loopback. LAN and tailnet access need owner-approved clients and network configuration. Retest server binding, authentication, media permissions and denial from another client before relying on it. No firewall or router changes were made.

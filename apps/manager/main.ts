@@ -1,3 +1,4 @@
+import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
 import { enrich, Metadata, artwork } from "../../packages/core/providers";
 import { Telegram, listen } from "../../packages/core/telegram";
 import { mcp, serve } from "./api";
@@ -18,6 +19,27 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "indexers") return await new Prowlarr().search(args.join(" "));
+      if (verb === "authorized-cbz") {
+        const [id, hash, length] = args;
+        const cancel = new AbortController();
+        process.once("SIGINT", () => cancel.abort());
+        let last = 0;
+        return await authorizedBook(
+          state,
+          new Storage(),
+          [new PixelDrain(id)],
+          hash,
+          Number(length),
+          cancel.signal,
+          (n) => {
+            if (Date.now() - last > 3000) {
+              console.error(n, "bytes");
+              last = Date.now();
+            }
+          },
+        );
+      }
       if (verb === "lookup") return await enrich(state, new Metadata(args[0]), args.slice(1).join(" "));
       if (verb === "art") {
         const t = (await state.pool.query("select data from titles where id=$1", [args[0]])).rows[0]
