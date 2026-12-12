@@ -1,11 +1,9 @@
-# Resume on the existing Windows host
+# Resume
 
-M09/M15. Real xkcd #4 is in Komga via an isolated SQL test with simulated Telegram. The updated worker is running. Telegram.cmd now handles private account pairing and notifications. 31 unit and 15 integration checks passed. After Hours was left running.
+M22. Applied migration 004 twice. Isolated search transaction test passed for duplicate confirmations, shared assets and actor isolation. Fixed pending SQL alias, verified empty queue.
 
-Verified sampler commit **91ddeed**. Use `git log -1 --oneline` for the handoff commit. Start with [REPORT](REPORT.md), then [MILESTONES](MILESTONES.md), [BLOCKERS](BLOCKERS.md) and the relevant sections of [REQUIREMENTS](REQUIREMENTS.md). [PROGRESS](PROGRESS.md) and [DECISIONS](DECISIONS.md) record earlier work.
+Current work and next step — Implement M23–M26 discovery and deterministic ranking. Preserve the studies process and existing data.
 
-- Local chat, durable confirmed requests, continuous worker, generated books and video, approved file intake, Komga, Jellyfin, diagnostic API and mock studies worked. Seven generated units available. Loopback services were running. Secrets and enrollment are local only.
-- From PowerShell 7 at repo root run `./scripts/start.ps1` after restart, then `./mm.ps1 diag health` and `./mm.ps1`. Never reenroll the existing drive or initialize over a cluster. See [OPERATIONS](OPERATIONS.md) for credentials and setup. Run `. ./scripts/env.ps1` before pnpm commands. Use pnpm test, pnpm integration and pnpm studies:test with the conditions in [TESTING](TESTING.md). 45 checks passed.
-- Next task is owner pairing via Telegram.cmd with a new dedicated BotFather token. See README. Keep the ignored .runtime/telegram.env private. No worker restart is needed. Ask the owner to request Download xkcd, confirm issues 1–3 and check the trace and private notice. Never send unsolicited messages.
-- Other work needs authorized provider fixtures, actual Redis in Compose, Tachimanga, Infuse, AirPods, a Dolby Vision source, a LAN peer or owner access. Memurai Developer is temporary. ffsubsync installation failed, ALASS passed synthetic alignment. Deep Komga scans and path matching resolved stale discovery. Subtitle integrity now gates retries. Retain all originals. Do not assume live playback or provider success.
-- Core files are apps/manager/main.ts and packages/core/{requests,worker,intake,storage,releases,telegram}.ts. PostgreSQL owns work state. The queue can redeliver. Preserve checksummed migrations. Follow AGENTS.md, rediscover local inference, keep Plex untouched, commit locally, never push.
+PowerShell from repo root, run . ./scripts/env.ps1 then pnpm test and pnpm lint. For live tests start ./scripts/infra.ps1 then pnpm integration. See TESTING for actual evidence.
+
+Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Last verified commit before this checkpoint was 0956f17. Run git log -1 --oneline for the newest local checkpoint.

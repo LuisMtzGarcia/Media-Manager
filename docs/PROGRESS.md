@@ -43,3 +43,5 @@
 2026-12-12 M09/M15. Added a four-issue personal xkcd sampler with checksums, source credit and limits. Simulated Telegram requested #4, real Komga returned matching original bytes. No external messages. Issues 1–3 reserved for the user.
 
 2026-12-12 M15. Added Telegram.cmd with private five-minute pairing, dedicated credentials, /help, request IDs and notification delivery. Reloaded the idle worker with xkcd support while preserving the studies process. 31 unit and 15 integration checks passed including the opt-in sampler. One local test review used 91 prompt and 97 completion tokens. Next step is live owner pairing.
+
+2026-12-12 M22. Applied migration 004 twice. Isolated search transaction test passed for duplicate confirmations, shared assets and actor isolation. Fixed pending SQL alias, verified empty queue.

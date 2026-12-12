@@ -46,7 +46,7 @@ class Command {
       if (verb === "pending")
         return (
           await state.pool.query(
-            "select a.id,t.data->>'name' title,t.data->>'year' year,a.season,a.unit,a.state,a.last_error from assets a join titles t on t.id=a.title where a.state<>'available' order by changed desc limit 50",
+            "select a.id,t.data->>'name' title,t.data->>'year' as year,a.season,a.unit,a.state,a.last_error from assets a join titles t on t.id=a.title where a.state<>'available' order by changed desc limit 50",
           )
         ).rows;
       if (verb === "retry") {

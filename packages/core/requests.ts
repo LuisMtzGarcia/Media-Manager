@@ -144,7 +144,7 @@ export class Requests {
             ? " · xkcd.com download (4-issue sampler, CC BY-NC)"
             : t.generated
               ? " · generated sample"
-              : " · source required"),
+              : " · search for sources"),
       );
     }
     if (!choices.length) return { text: "No matching released units. Check the season or issue." };
@@ -198,6 +198,8 @@ export class Requests {
         "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
         [...key, available],
       );
+    const discover = status === "needs_source" && known.rows.some((a) => a.state === "needs_source");
+    if (discover) await db.query("insert into searches(request) values($1)", [request]);
     await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
     return {
       request,
@@ -210,7 +212,9 @@ export class Requests {
           ? "already in library"
           : t.generated || isXkcd(t)
             ? "queued"
-            : "held for an authorized source"),
+            : discover
+              ? "searching · use /searches for progress"
+              : "already processing"),
     };
   }
   async reconcile() {

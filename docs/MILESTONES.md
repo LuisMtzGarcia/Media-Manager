@@ -101,3 +101,15 @@
 
 - [-] Final UI selection (§16) awaits owner review.
 - [-] Separate future library (§17) documented in PLAN only.
+
+## Acquisition rollout
+- [x] M22 Persist searches with confirmed requests and deduplicate work
+- [ ] M23 Verify GetComics feed, fallback and issue/run classification
+- [ ] M24 Verify Nyaa category, uploader and file inspection
+- [ ] M25 Exercise Prowlarr and selective qBittorrent transfers
+- [ ] M26 Verify deterministic release decisions and explanations
+- [ ] M27 Verify mirror checks, archive preparation and quarantine
+- [ ] M28 Route all five categories through the existing publication pipeline
+- [ ] M29 Verify drift, cooldown, alternate providers, daily search and expiry
+- [ ] M30 Expose review, approval and cancellation through chat, CLI and private API
+- [ ] M31 Validate controlled acquisitions and recovery, document live gaps

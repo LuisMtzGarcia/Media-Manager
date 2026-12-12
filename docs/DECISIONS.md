@@ -33,3 +33,5 @@ Keep chapter progress in PostgreSQL independent of installed or preferred editio
 CLI inputs are supplied directly to supported tools. MEGA fallback restricts remote to one account path, never a keyed link in arguments. qBittorrent changes only jobs tagged media-manager in the verified folder. The live client is untouched. New scheduler tests use a unique queue and dashboard tests use ephemeral ports.
 
 External subtitle checks on recovery operate on the exact canonical published files and their original evidence. Hashing also detects content changes with unchanged lengths. A separate codec pass on identical video bytes is redundant.
+
+Search by request with actor-scoped reviews and shared unit-level acquisition locks. Start in discovery-only mode. Auto-select exact authorized releases from preapproved publishers, uploaders or curated feeds per type. Ask before indivisible extras and weaker requirements. Exhaust aliases, packs, other indexers and broad web search, then retry daily for 30 days.
