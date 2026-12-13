@@ -1,0 +1,229 @@
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
+import { readFile } from "node:fs/promises";
+import { authorizedBook, PixelDrain, QBittorrent, selectPack } from "./transfer";
+import { megaBook } from "./mega";
+import { digest, type State } from "./state";
+import { capacity, fileHash, Storage } from "./storage";
+import { bind } from "./intake";
+import { prepareArchive } from "./archives";
+import type { Grant } from "./grants";
+import type { Job, Transport } from "./search";
+import { log } from "./log";
+
+// Hash the original bencoded info slice. Never decode/re-encode an info dict.
+export function torrentId(b: Buffer) {
+  if (b.length > 2 ** 20 || b[0] !== 100) throw Error("TORRENT_INVALID");
+  let pos = 1,
+    start = -1,
+    end = -1;
+  function str() {
+    const first = pos;
+    while (b[pos] >= 48 && b[pos] <= 57) pos++;
+    if (first === pos || pos - first > 7 || b[pos++] !== 58) throw Error("TORRENT_INVALID");
+    const count = Number(b.subarray(first, pos - 1).toString("ascii"));
+    if (pos + count > b.length) throw Error("TORRENT_INVALID");
+    pos += count;
+    return b.subarray(pos - count, pos);
+  }
+  function skip(depth: number) {
+    if (depth > 40) throw Error("TORRENT_INVALID");
+    const code = b[pos];
+    if (code === 100 || code === 108) {
+      pos++;
+      while (b[pos] !== 101) {
+        if (code === 100) str();
+        skip(depth + 1);
+      }
+      pos++;
+    } else if (code === 105) {
+      const stop = b.indexOf(101, ++pos);
+      if (stop < pos || stop - pos > 24 || !/^(-?\d+)$/.test(b.subarray(pos, stop).toString("ascii")))
+        throw Error("TORRENT_INVALID");
+      pos = stop + 1;
+    } else str();
+  }
+  while (b[pos] !== 101) {
+    const key = str().toString("utf8");
+    if (key === "info") {
+      if (start !== -1 || b[pos] !== 100) throw Error("TORRENT_INVALID");
+      start = pos;
+      skip(0);
+      end = pos;
+    } else skip(0);
+  }
+  if (pos !== b.length - 1 || start === -1) throw Error("TORRENT_INVALID");
+  return createHash("sha1").update(b.subarray(start, end)).digest("hex");
+}
+export function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
+  return progress <= previous && now - since.getTime() >= 1800000;
+}
+export class Acquisition implements Transport {
+  constructor(
+    readonly state: State,
+    readonly storage = new Storage(),
+    readonly qb = new QBittorrent(),
+    private http: typeof fetch = fetch,
+  ) {}
+  async stop(job: Job) {
+    if (job.rule.via.type === "torrent") await this.stopHash(job.rule.via.hash);
+  }
+  private async stopHash(hash: string) {
+    try {
+      await this.qb.stop(this.storage, hash);
+    } catch (e) {
+      if (!(e instanceof Error && e.message === "TORRENT_MISSING")) throw e;
+    }
+  }
+  async reconcile() {
+    const rows = await this.state.pool.query(
+      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<>a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
+    );
+    for (const row of rows.rows) {
+      try {
+        if (row.hash) await this.stopHash(row.hash);
+        await this.state.pool.query(
+          "update acquisition_steps set state='stopped',changed=now() where asset=$1 and request=$2 and key=$3 and state<>'bound'",
+          [row.asset, row.request, row.key],
+        );
+      } catch {
+        log("TRANSFER_STOP_FAILED", row.request, "discovery");
+      }
+    }
+  }
+  private async mark(job: Job, state: string, bytes: number) {
+    await this.state.pool.query(
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed')",
+      [job.asset, state, bytes, job.request, job.key, job.revision],
+    );
+  }
+  private async torrent(
+    job: Job,
+    v: Extract<Grant["via"], { type: "torrent" }>,
+    active: () => Promise<boolean>,
+  ) {
+    const g = job.rule;
+    const existing = await this.qb.managed(this.storage, v.hash).catch((e) => {
+      if (e.message === "TORRENT_MISSING") return null;
+      throw e;
+    });
+    if (!existing) {
+      if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
+      let input: string | Blob = "magnet:?xt=urn:btih:" + v.hash;
+      if (v.file) {
+        const src = await this.storage.intake(v.file);
+        if (src.bytes > 2 ** 20) throw Error("TORRENT_SIZE");
+        const data = await readFile(src.path);
+        if (torrentId(data) !== v.hash) throw Error("TORRENT_INVALID");
+        input = new Blob([new Uint8Array(data)]);
+      }
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.qb.stage(this.storage, input, !v.file);
+      await this.mark(job, "staging", 0);
+      return;
+    }
+    const { files, t } = existing;
+    if (!files.length || /metaDL|checking/i.test(t.state)) {
+      if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      return;
+    }
+    selectPack(files, [v.index]);
+    const file = files.find((f) => f.index === v.index);
+    const path = v.path.replaceAll("\\", "/");
+    if (!file || file.name.replaceAll("\\", "/") !== path || file.size !== g.bytes)
+      throw Error("BAD_MANIFEST");
+    const bytes = Math.floor((file.progress ?? 0) * file.size);
+    if (file.progress === 1) {
+      await this.stopHash(v.hash);
+      const parts = path.split("/"),
+        source = parts.pop();
+      if (!source) throw Error("BAD_MANIFEST");
+      const ext = g.archive?.format ?? (["comic", "manga"].includes(g.kind) ? "cbz" : "mkv");
+      const name = g.sha256 + "." + ext;
+      await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
+      return name;
+    }
+    if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+    if (t.state === "stoppedDL") {
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.qb.start(this.storage, v.hash, [v.index]);
+    } else if (files.some((f) => (f.index === v.index) !== f.priority > 0))
+      throw Error("SELECTION_NOT_CONFIRMED");
+    await this.mark(job, "downloading", bytes);
+    return;
+  }
+  async transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound"> {
+    const g = job.rule,
+      v = g.via;
+    const { free } = await this.storage.verify();
+    capacity(free, g.bytes * 3 + (g.archive ? 192 * 1024 ** 2 : 0));
+    let name: string | undefined;
+    if (v.type === "local") name = v.file;
+    else if (v.type === "torrent") name = await this.torrent(job, v, active);
+    else {
+      const cancel = new AbortController();
+      let running = false,
+        received = 0;
+      const timer = setInterval(async () => {
+        if (running) return;
+        running = true;
+        try {
+          if (!(await active())) cancel.abort(Error("SEARCH_CHANGED"));
+          else await this.mark(job, "downloading", received);
+        } catch {
+          cancel.abort(Error("SEARCH_CHANGED"));
+        } finally {
+          running = false;
+        }
+      }, 1500);
+      try {
+        const path =
+          v.type === "mega"
+            ? await megaBook(this.storage, v.path, g.sha256, g.bytes, cancel.signal)
+            : await authorizedBook(
+                this.state,
+                this.storage,
+                v.ids.map((id) => new PixelDrain(id, this.http)),
+                g.sha256,
+                g.bytes,
+                cancel.signal,
+                (n) => {
+                  received = n;
+                },
+                g.archive?.format,
+              );
+        name = basename(path);
+      } finally {
+        clearInterval(timer);
+      }
+    }
+    if (!name) return "pending";
+    if (!(await active())) throw Error("SEARCH_CHANGED");
+    await this.mark(job, "checking", g.bytes);
+    const src = await this.storage.intake(name);
+    if (src.bytes !== g.bytes || (await fileHash(src.path)) !== g.sha256) throw Error("CHECKSUM");
+    let hash = g.sha256;
+    if (g.archive) {
+      const title = (await this.state.pool.query("select data from titles where id=$1", [g.title]))
+        .rows[0].data;
+      const data = await prepareArchive(src.path, g, title).catch(async (e) => {
+        const raw = await readFile(src.path);
+        if (digest(raw) === g.sha256)
+          await this.storage.publish(["Quarantine"], g.sha256 + ".blocked", raw);
+        throw e;
+      });
+      hash = digest(data);
+      name = basename(await this.storage.publish(["Downloads", "Complete"], hash + ".cbz", data));
+    }
+    if (!(await active())) throw Error("SEARCH_CHANGED");
+    await bind(this.state, this.storage, job.asset, name, hash, g.sidecar, {
+      request: job.request,
+      key: job.key,
+      revision: job.revision,
+      actor: job.actor,
+      kind: g.kind,
+      identity: g.issuer ? v.type + "/" + g.issuer : undefined,
+    });
+    return "bound";
+  }
+}

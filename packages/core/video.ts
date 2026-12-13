@@ -135,7 +135,12 @@ export async function inspectVideo(file: string, tracks: Track[], release?: stri
     throw Error("PROBE_DISAGREEMENT");
   return { ...result, mediaInfo: media.map((t) => t.Format), mkvTracks: streams.length };
 }
-export async function generateVideo(storage: Storage, season: number, unit: number) {
+export async function sampleClip(
+  storage: Storage,
+  season: number,
+  unit: number,
+  audioLanguage: "eng" | "jpn" = "eng",
+) {
   const num = (n: number) => String(n).padStart(2, "0");
   const slug = "Harbor Lights (2026) - S" + num(season) + "E" + num(unit);
   const sub = ["The lights appear.", "A signal returns.", "The harbor sleeps."];
@@ -198,7 +203,7 @@ export async function generateVideo(storage: Storage, season: number, unit: numb
     "-c:s",
     "srt",
     "-metadata:s:a:0",
-    "language=eng",
+    "language=" + audioLanguage,
     "-metadata:s:s:0",
     "language=eng",
     "-metadata:s:s:1",
@@ -227,6 +232,10 @@ export async function generateVideo(storage: Storage, season: number, unit: numb
   const report = await inspectVideo(stageFile, tracks, slug);
   if (!report.ready || report.embedded.length !== 2 || Math.abs(report.duration - 6) > 0.2)
     throw Error("SUBTITLE_REVIEW");
+  return { bytes, report, num, slug };
+}
+export async function generateVideo(storage: Storage, season: number, unit: number) {
+  const { bytes, report, num, slug } = await sampleClip(storage, season, unit);
   const filename = await storage.publish(
     ["Library", "TV Shows", "Harbor Lights (2026)", "Season " + num(season)],
     slug + ".mkv",

@@ -211,6 +211,14 @@ export async function bind(
   name: string,
   expected: string,
   sidecar?: string,
+  approval?: {
+    request: string;
+    key: string;
+    revision: number;
+    actor: string;
+    kind: string;
+    identity?: string;
+  },
 ) {
   z.uuid().parse(id);
   hash.parse(expected);
@@ -249,6 +257,20 @@ export async function bind(
   };
   await prepare(storage, a, source, false);
   await state.tx(async (db) => {
+    if (approval) {
+      const gate = await db.query(
+        "select s.request from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' and s.expires>now() and r.actor=$4 and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) for update of s,d",
+        [
+          approval.request,
+          approval.revision,
+          approval.key,
+          approval.actor,
+          approval.kind,
+          approval.identity,
+        ],
+      );
+      if (!gate.rowCount) throw Error("SEARCH_CHANGED");
+    }
     if (volume) {
       const rows = await db.query(
         "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4 order by unit for update",

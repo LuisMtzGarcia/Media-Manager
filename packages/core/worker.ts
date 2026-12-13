@@ -5,7 +5,9 @@ import { prepare, type Authorized } from "./intake";
 import { fileHash } from "./storage";
 import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
-import { Worker } from "bullmq";
+import { Worker, Queue } from "bullmq";
+import { Searches } from "./search";
+import { Acquisition } from "./acquire";
 
 import { setTimeout as wait } from "node:timers/promises";
 import { downloadXkcd } from "./xkcd";
@@ -240,6 +242,24 @@ export class Pipeline {
         });
   }
   async run(once: boolean) {
+    const acquisition = new Acquisition(this.state, this.storage);
+    const searches = new Searches(this.state, acquisition);
+    const name = queueName + "-search";
+    const searchQueue = new Queue(name, { connection: connection() });
+    const finder = new Worker(
+      name,
+      async (job) => {
+        await searches.run(job.data.request);
+      },
+      {
+        connection: { ...connection(), maxRetriesPerRequest: null },
+        concurrency: 1,
+        stalledInterval: 10000,
+      },
+    );
+    searchQueue.on("error", () => log("QUEUE_ERROR", undefined, "discovery"));
+    finder.on("error", () => log("QUEUE_ERROR", undefined, "discovery"));
+    finder.on("failed", (job) => log("SEARCH_FAILED", job?.data.request, "discovery"));
     const worker = new Worker(
       queueName,
       async (job) => {
@@ -274,6 +294,13 @@ export class Pipeline {
       do {
         try {
           await this.dispatch();
+          await acquisition.reconcile();
+          for (const { request } of await searches.due())
+            await searchQueue.add(
+              "discover",
+              { request },
+              { jobId: request, removeOnComplete: true, removeOnFail: true },
+            );
         } catch (e) {
           if (once) throw e;
           log("DISPATCH_FAILED", undefined, "worker");
@@ -282,7 +309,13 @@ export class Pipeline {
         }
         if (once) {
           const deadline = Date.now() + 180000;
-          while ((await this.queue.getActiveCount()) + (await this.queue.getWaitingCount()) > 0) {
+          while (
+            (await this.queue.getActiveCount()) +
+              (await this.queue.getWaitingCount()) +
+              (await searchQueue.getActiveCount()) +
+              (await searchQueue.getWaitingCount()) >
+            0
+          ) {
             if (Date.now() > deadline) throw Error("DRAIN_TIMEOUT");
             await wait(250);
           }
@@ -296,7 +329,8 @@ export class Pipeline {
         if (!once) await wait(3000);
       } while (!stop && !once);
     } finally {
-      await worker.close();
+      await Promise.all([worker.close(), finder.close()]);
+      await searchQueue.close();
       log("STOPPED", undefined, "worker");
       process.off("SIGINT", halt);
       process.off("SIGTERM", halt);

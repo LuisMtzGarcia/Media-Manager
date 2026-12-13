@@ -147,6 +147,7 @@ export async function authorizedBook(
   total: number,
   signal: AbortSignal,
   onProgress: (n: number) => void,
+  archive?: "zip" | "rar" | "cbr",
 ) {
   if (
     !/^[a-f0-9]{64}$/.test(hash) ||
@@ -171,7 +172,12 @@ export async function authorizedBook(
       signal.throwIfAborted();
       try {
         const info = await src.inspect();
-        if (info.bytes !== total || !component(info.name).toLowerCase().endsWith(".cbz"))
+        if (
+          info.bytes !== total ||
+          !component(info.name)
+            .toLowerCase()
+            .endsWith("." + (archive ?? "cbz"))
+        )
           throw Error("BAD_MANIFEST");
         const fd = await open(part, "a+");
         try {
@@ -200,7 +206,7 @@ export async function authorizedBook(
           (e instanceof Error && ["RATE_LIMIT", "SIZE_LIMIT", "UNSAFE_PATH"].includes(e.message))
         )
           throw e;
-        if (src === sources.at(-1)) throw Error("TRANSFER_INTERRUPTED");
+        if (src === sources.slice(0, 3).at(-1)) throw Error("TRANSFER_INTERRUPTED");
         await wait(500);
       }
     }
@@ -209,12 +215,12 @@ export async function authorizedBook(
     if (data.length !== total) throw Error("INTERRUPTED");
     try {
       if (digest(data) !== hash) throw Error("CHECKSUM");
-      await inspectBook(data);
+      if (!archive) await inspectBook(data);
     } catch {
       await storage.publish(["Quarantine"], digest(data) + ".blocked", data);
       throw Error("QUARANTINED");
     }
-    return storage.publish(["Downloads", "Complete"], hash + ".cbz", data);
+    return storage.publish(["Downloads", "Complete"], hash + "." + (archive ?? "cbz"), data);
   } finally {
     db.release(true);
   }
@@ -227,7 +233,10 @@ export function selectPack(files: { name: string; index: number; size: number }[
       throw Error("BAD_PACK");
   }
   const chosen = files.filter((f) => selected.includes(f.index));
-  if (chosen.length !== selected.length || chosen.some((x) => !/\.(?:mkv|mp4|cbz|srt)$/i.test(x.name)))
+  if (
+    chosen.length !== selected.length ||
+    chosen.some((x) => !/\.(?:mkv|mp4|cbz|srt|cbr|zip|rar)$/i.test(x.name))
+  )
     throw Error("BAD_SELECTION");
   return {
     bytes: chosen.reduce((s, f) => s + f.size, 0),
@@ -252,7 +261,7 @@ export class QBittorrent {
     });
     return (await bounded(r, 4 * 1024 ** 2)).toString();
   }
-  async stage(storage: Storage, input: string | Blob) {
+  async stage(storage: Storage, input: string | Blob, metadata = false) {
     const f = new FormData();
     if (typeof input === "string") {
       if (!/^magnet:\?xt=urn:btih:[0-9a-f]{40}$/i.test(input)) throw Error("MAGNET_INVALID");
@@ -265,16 +274,18 @@ export class QBittorrent {
     for (const [k, v] of Object.entries({
       savepath: path,
       downloadPath: path,
-      stopped: "true",
+      stopped: metadata ? "false" : "true",
+      ...(metadata ? { stopCondition: "MetadataReceived" } : {}),
       autoTMM: "false",
       tags: "media-manager",
     }))
       f.set(k, v);
     if ((await this.call("add", f)).trim() !== "Ok.") throw Error("TORRENT_REJECTED");
   }
-  private async managed(storage: Storage, hash: string) {
+  async managed(storage: Storage, hash: string) {
     if (!/^[0-9a-f]{40}$/.test(hash)) throw Error("BAD_ID");
     const rows = JSON.parse(await this.call("info?hashes=" + hash));
+    if (Array.isArray(rows) && !rows.length) throw Error("TORRENT_MISSING");
     const t = rows[0];
     if (
       rows.length !== 1 ||
@@ -287,6 +298,7 @@ export class QBittorrent {
       name: string;
       index: number;
       priority: number;
+      progress?: number;
       size: number;
     }[];
     return { t, files };

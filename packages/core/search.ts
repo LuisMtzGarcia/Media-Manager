@@ -101,7 +101,7 @@ export class Searches {
         [s.request, s.attempt, s.actor, s.data.kind],
       )
     ).rows;
-    const top = choices[0];
+    const top = choices.find((r) => !r.release.grant || s.units.includes(r.release.coverage[0]));
     if (!top)
       return this.set(
         s,
@@ -138,17 +138,16 @@ export class Searches {
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
       const inserted = await db.query(
-        "insert into acquisition_steps(asset,request,key,state) values($1,$2,$3,'planned') on conflict(asset) do update set request=$2,key=$3,state='planned',changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
-        [asset, s.request, option.key],
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
+        [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
         await journal(db, s.request, "PLANNED", "Selected " + option.key + " for #" + rule.unit);
       const row = (
-        await db.query("select * from acquisition_steps where asset=$1 and request=$2 and key=$3", [
-          asset,
-          s.request,
-          option.key,
-        ])
+        await db.query(
+          "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+          [asset, s.request, option.key, s.revision],
+        )
       ).rows[0];
       if (!row) return;
       return {
@@ -211,6 +210,15 @@ export class Searches {
           code + " · retry pending",
           code === "RATE_LIMIT" ? 3600 : 300,
         );
+      if (["TRANSFER_INTERRUPTED", "PROVIDER_HTTP", "INTERRUPTED"].includes(code)) {
+        const updated = await this.state.pool.query(
+          "update acquisition_steps set failures=failures+1,error=$2 where asset=$1 returning failures",
+          [job.asset, code],
+        );
+        const retries = updated.rows[0]?.failures;
+        if (retries <= 3)
+          return this.set(s, "transferring", code + " · retry " + retries, 10 * 2 ** retries);
+      }
       await this.transport.stop(job);
       await this.state.pool.query(
         "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",

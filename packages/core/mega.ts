@@ -18,7 +18,13 @@ export function megaPath(remote: string) {
 }
 // Only a single owner-approved file in an existing, signed-in MEGAcmd account.
 // Never pass link keys or passwords via the process command line.
-export async function megaBook(storage: Storage, remote: string, expected: string, size: number) {
+export async function megaBook(
+  storage: Storage,
+  remote: string,
+  expected: string,
+  size: number,
+  signal?: AbortSignal,
+) {
   const name = megaPath(remote);
   if (
     !Number.isSafeInteger(size) ||
@@ -42,6 +48,7 @@ export async function megaBook(storage: Storage, remote: string, expected: strin
     windowsHide: true,
     cwd: dir,
     timeout: 600000,
+    signal,
     maxBuffer: 1024 ** 2,
   });
   const path = join(await storage.dir(parts), name);

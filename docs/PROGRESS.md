@@ -49,3 +49,5 @@
 2026-12-12 M23/M24/M26. Live metadata only. GetComics RSS and HTML found six results for Superior Spider-Man 2013. Buttons led to intermediate pages. Nyaa English literature RSS and HTML returned seven for a volume query. Found submitter and two files on detail. Four unit checks and search integration passed. Build, lint and dependency audit clean.
 
 2026-12-12 M29/M30 in progress. Verified owner-scoped reviews, source revocation, explicit extras, disabled-by-default acquisition, concurrent idempotency, alert delivery, daily expiry, retry and provider cooldown. Five integration checks passed. Added operator API with a distinct token.
+
+2026-12-12 M27/M28. Confirmed comic from a ZIP pack, manga, movie, TV, anime and anime movie in isolated SQL through review, binding, preparation, real Komga or Jellyfin scans and exactly one notice each. Files are generated samples on ExtHDD. Six checks passed including cancellation, stall criteria and expiry. Type check and lint clean.

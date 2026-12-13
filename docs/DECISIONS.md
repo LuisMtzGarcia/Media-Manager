@@ -37,3 +37,5 @@ External subtitle checks on recovery operate on the exact canonical published fi
 Search by request with actor-scoped reviews and shared unit-level acquisition locks. Start in discovery-only mode. Auto-select exact authorized releases from preapproved publishers, uploaders or curated feeds per type. Ask before indivisible extras and weaker requirements. Exhaust aliases, packs, other indexers and broad web search, then retry daily for 30 days.
 
 Use RSS with parse5 HTML fallback, verified origins and response limits. Avoid the initial cheerio dependency because of transitive css-what advisories. Keep provider labels untrusted. Never persist Prowlarr URLs or raw GUIDs. Persist only sanitized identifiers and decisions.
+
+Use pinned 7-Zip 26.06 under ignored project tools and extract validated entries to bounded stdout. The older Windows copy remains untouched. Parsing a manifest does not enable transfer. Separate search activation, source consent and indivisible pack consent are required.

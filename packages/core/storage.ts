@@ -90,7 +90,20 @@ export class Storage {
       throw Error("UNSAFE_FILE");
     return { path, bytes: stat.size };
   }
-  async publishLarge(parts: string[], name: string, source: string, bytes: number, hash: string) {
+  async staged(parts: string[], name: string) {
+    const path = join(await this.dir(parts), component(name));
+    const st = await lstat(path);
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || !st.size) throw Error("UNSAFE_FILE");
+    return { path, bytes: st.size };
+  }
+  async publishLarge(
+    parts: string[],
+    name: string,
+    source: string,
+    bytes: number,
+    hash: string,
+    subfolder?: string[],
+  ) {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw Error("CHECKSUM");
     const path = join(await this.dir(parts, true), component(name));
     const valid = async () => {
@@ -104,7 +117,9 @@ export class Storage {
       return true;
     };
     if (await valid()) return path;
-    const src = await this.intake(source);
+    const src = subfolder
+      ? await this.staged(["Downloads", "Incomplete", ...subfolder], source)
+      : await this.intake(source);
     if (src.bytes !== bytes) throw Error("CHECKSUM");
     const tmp = join(await this.dir(["Processing"]), hash + ".copy.part");
     const st = await lstat(tmp).catch((e) => {
