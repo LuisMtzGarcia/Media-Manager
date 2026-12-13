@@ -39,7 +39,7 @@ export async function chat(state: State) {
     try {
       const events = (
         await state.pool.query(
-          "select body,at::text as cursor from (select body,sent at from notices join requests on request=requests.id where actor='local' union all select body,due at from search_alerts join requests on request=requests.id where actor='local' and sent is null) alerts where at>$1 order by at limit 100",
+          "select body,event_time::text as cursor from (select body,sent as event_time from notices join requests on request=requests.id where actor='local' union all select body,due as event_time from search_alerts join requests on request=requests.id where actor='local' and sent is null) alerts where event_time>$1 order by event_time limit 100",
           [since],
         )
       ).rows;

@@ -3,9 +3,9 @@ import { identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
 
 export const instructions =
-  "Use /searches, /results ID [page], /history ID, /why ID KEY, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID or /providers. Use the request ID or its first 8 characters.";
+  "Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID or /providers. Use the request ID or its first 8 characters.";
 export const command =
-  /^\/(searches|results|history|why|approve|trust|revoke|pack|reject|retry|cancel|acquire|providers)(?:\s|$)/i;
+  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|providers)(?:\s|$)/i;
 export async function journal(db: PoolClient, id: string, code: string, detail: string, alert = false) {
   await db.query("insert into search_log(request,code,detail) values($1,$2,$3)", [
     id,
@@ -77,7 +77,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   const list = op === "/searches";
   if (!list && !/^[a-f0-9-]{8,36}$/.test(id)) return instructions;
   const searches = await db.query(
-    "select s.*,r.actor,t.data->>'name' name,t.data->>'kind' kind from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
+    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
     [actor, list ? "%" : id + "%"],
   );
   if (list)
@@ -155,6 +155,43 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   const row = options.rows[0],
     source = identity(row.release);
   if (op === "/why") return describe(row, true);
+  if (op === "/template") {
+    const unit = Number(input.split(/\s+/)[3]);
+    if (!s.units.includes(unit))
+      return "Choose one requested unit from " + s.units.slice(0, 20).join(", ") + ".";
+    if (row.rejected || row.decision.outcome === "reject" || row.release.grant)
+      return "Choose an unbound, compatible search result.";
+    const h: Hit = row.release;
+    const pixel = h.mirrors?.find((m) => m.startsWith("pixeldrain:"))?.split(":")[1];
+    const book = ["comic", "manga"].includes(s.kind);
+    const via = h.infoHash
+      ? { type: "torrent", hash: h.infoHash, index: null, path: "" }
+      : pixel && book
+        ? { type: "pixeldrain", ids: [pixel] }
+        : { type: "local", file: "" };
+    return (
+      "Unverified draft only. Verify rights, title, unit, issuer, exact bytes and SHA-256 before adding to .runtime/sources.json and running /retry " +
+      id +
+      ".\n" +
+      JSON.stringify(
+        {
+          title: s.title,
+          year: Number(s.catalog_year),
+          kind: s.kind,
+          season: s.season,
+          unit,
+          name: h.name.slice(0, 120),
+          authorized: false,
+          bytes: null,
+          sha256: "",
+          via,
+          ...(book ? {} : { sidecar: "" }),
+        },
+        null,
+        2,
+      )
+    );
+  }
   if (op === "/revoke" && source) {
     await db.query("delete from trusted_sources where actor=$1 and kind=$2 and identity=$3", [
       actor,
@@ -175,6 +212,8 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   if (row.rejected || row.decision.outcome === "reject") return "Incompatible or rejected release.";
   if (!row.release.grant)
     return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
+  if (op === "/trust" && !source)
+    return "Unknown issuer. Only one-time approval is available with /approve " + id + " " + key + ".";
   if (op === "/trust" && source) {
     await db.query("insert into trusted_sources values($1,$2,$3) on conflict do nothing", [
       actor,

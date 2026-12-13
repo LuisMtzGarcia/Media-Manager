@@ -14,7 +14,7 @@ const mib = 1024 ** 2;
 export function listing(text: string) {
   const seen = new Set<string>();
   let total = 0;
-  const blocks = text.trim().split(/\r?\n\r?\n/);
+  const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
   if (blocks.length > 500) throw Error("UNSAFE_ARCHIVE");
   return blocks.flatMap((block) => {
     const lines = block.split(/\r?\n/);
@@ -32,6 +32,8 @@ export function listing(text: string) {
       seen.has(key) ||
       /^[\-@]/.test(name) ||
       fields.get("Encrypted") === "+" ||
+      fields.get("Split Before") === "+" ||
+      fields.get("Split After") === "+" ||
       fields.has("Symbolic Link") ||
       fields.has("Hard Link") ||
       /^[^ ]*l[rwx-]{9}/.test(fields.get("Attributes") ?? "")

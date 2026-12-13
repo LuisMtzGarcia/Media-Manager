@@ -11,6 +11,7 @@ test("bounded archive list refuses traversal, aliases, links, encryption and bom
   for (const bad of [
     block("../a.jpg"),
     block("a.exe"),
+    block("a.jpg") + "\nSplit After = +",
     block("CON.png"),
     block("x.jpg", 300000000),
     block("a.jpg") + "\nSymbolic Link = x",

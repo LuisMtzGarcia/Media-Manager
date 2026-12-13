@@ -135,7 +135,12 @@ export class Searches {
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
     const prompt = !h.grant
-      ? "Review source and permissions with /why " + key
+      ? "Review source and permissions with /why " +
+        key +
+        ". Draft with /template " +
+        key +
+        " " +
+        s.units[0]
       : h.extra && !option.pack
         ? "Indivisible archive, " + h.bytes + " bytes. To allow extras use /pack " + key
         : !option.accepted && !option.trusted

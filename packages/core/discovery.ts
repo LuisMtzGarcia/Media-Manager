@@ -28,8 +28,62 @@ export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, fe
     })
   );
 }
+export function archiveQueries(t: Target) {
+  const { name, year, kind, aliases } = t.data;
+  const names = [...new Set([name, ...aliases])].slice(0, 4);
+  const attempts = new Set<string>();
+  for (const value of names) {
+    const phrase = value
+      .replace(/[^\p{L}\p{N} ]/gu, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    if (!phrase) continue;
+    const title = 'mediatype:movies AND title:"' + phrase + '"';
+    if (kind === "movie") attempts.add(title + " AND year:" + year);
+    attempts.add(title);
+    if (kind === "tv")
+      attempts.add("mediatype:movies AND collection:" + phrase.toLowerCase().replaceAll(" ", ""));
+  }
+  return [...attempts].map(
+    (q) =>
+      "https://archive.org/advancedsearch.php?" +
+      new URLSearchParams({
+        q,
+        "fl[]": "identifier,title,year",
+        rows: "50",
+        page: "1",
+        output: "json",
+        "sort[]": "identifier asc",
+      }),
+  );
+}
+export function archiveResults(body: string): Hit[] {
+  const docs = JSON.parse(body)?.response?.docs;
+  if (!Array.isArray(docs)) throw Error("LAYOUT_CHANGED");
+  return docs.slice(0, 50).flatMap((r) => {
+    if (
+      typeof r?.identifier !== "string" ||
+      !/^[a-z0-9_][a-z0-9._-]{0,99}$/i.test(r.identifier) ||
+      typeof r.title !== "string"
+    )
+      return [];
+    const name = plain(r.title);
+    if (!name) return [];
+    const year = /^(19|20)\d{2}$/.test(String(r.year)) ? String(r.year) : "";
+    return [
+      {
+        provider: "archive",
+        ref: "https://archive.org/details/" + r.identifier,
+        name: name + (year && !name.includes(year) ? " (" + year + ")" : ""),
+      },
+    ];
+  });
+}
 function web(body: string): Hit[] {
-  const rows = JSON.parse(body)?.web?.results ?? [];
+  const result = JSON.parse(body);
+  if (!result?.web && !result?.query) throw Error("LAYOUT_CHANGED");
+  const rows = result.web?.results ?? [];
   if (!Array.isArray(rows)) throw Error("LAYOUT_CHANGED");
   return rows.slice(0, 10).flatMap((r: { title: string; url: string }) => {
     if (!URL.canParse(r.url) || typeof r.title !== "string") return [];
@@ -281,6 +335,20 @@ export class Discovery {
         }
       }
     } else record("prowlarr", "setup", "PROWLARR_CONFIG");
+    if (kind === "movie" || kind === "tv") {
+      for (const url of archiveQueries(target)) {
+        await check();
+        const q = new URL(url).searchParams.get("q") ?? "";
+        try {
+          const rows = await this.fetchPage(request, "archive", url, archiveResults);
+          hits.push(...rows);
+          record("archive", q, String(rows.length));
+        } catch (e) {
+          record("archive", q, failure(e));
+          break;
+        }
+      }
+    }
     if (process.env.BRAVE_SEARCH_KEY) {
       const hint = await new LocalAI().suggest("title", target.data.name);
       const validated = target.data.aliases.find((a) => hint && normalize(hint) === normalize(a));

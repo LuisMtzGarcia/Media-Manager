@@ -98,6 +98,7 @@ test("daily retries expire, retry reopens and layout drift opens independent bre
       return new Response("invalid");
     });
     source.collect = async () => ({ hits: [], notes: ["no result"] });
+    const ask = async (input: string) => (await r.handle("local", crypto.randomUUID(), input)).text;
     const engine = new Searches(
       s,
       { transfer: async () => assert.fail(), stop: async () => {} },
@@ -118,6 +119,20 @@ test("daily retries expire, retry reopens and layout drift opens independent bre
     assert.equal((await s.pool.query("select phase from searches")).rows[0].phase, "expired");
     await r.handle("local", "3", "/retry " + id);
     assert.equal((await engine.due()).length, 1);
+    source.collect = async () => ({
+      hits: [{ provider: "prowlarr", name: "Transformers 2007", ref: "123", infoHash: "a".repeat(40) }],
+      notes: [],
+    });
+    await engine.run(id);
+    const key = (await s.pool.query("select key from discoveries")).rows[0].key;
+    const draft = JSON.parse(
+      (await ask("/template " + id + " " + key + " 1")).split("\n").slice(1).join("\n"),
+    );
+    assert.equal(draft.authorized, false);
+    assert.equal(draft.via.hash, "a".repeat(40));
+    assert.equal(draft.year, 2007);
+    assert.throws(() => manifest([draft]));
+    assert.match(await ask("/trust " + id + " " + key), /Discovery only/);
     const invoke = () =>
       source.fetchPage(id, "test-feed", "https://example.invalid", () => {
         throw Error("bad");
