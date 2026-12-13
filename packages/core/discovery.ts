@@ -59,11 +59,11 @@ export class Discovery {
       [key],
     );
     if (old.rowCount) return old.rows[0].payload as Hit[];
-    const host = provider.split("-")[0];
+    const host = provider === "nyaa-via-prowlarr" ? "nyaa" : provider.split("-")[0];
     const slot = await this.state.tx(async (db) => {
       const state = await db.query(
-        "select 1 from discovery_health where provider=$1 and paused_until>now()",
-        [provider],
+        "select 1 from discovery_health where (provider=$1 or (split_part(provider,'-',1)=$2 and last_error in ('RATE_LIMIT','ACCESS_REQUIRED'))) and paused_until>now()",
+        [provider, host],
       );
       if (state.rowCount) throw Error("COOLDOWN");
       const quota = await db.query(
@@ -148,13 +148,15 @@ export class Discovery {
     };
     if (site) {
       let empty = true;
-      for (const q of names) {
+      let listingCount = 0;
+      listing: for (const q of names) {
         await check();
         let first: Hit[] | undefined;
         for (const feed of [true, false]) {
           const method = site + (feed ? "-rss" : "-html");
           try {
             for (let p = 1; p <= 3; p++) {
+              if (++listingCount > 24) break listing;
               const url = searchUrl(site, q, cat, feed, p);
               const rows = await this.fetchPage(request, method, url, (s) =>
                 feed ? rss(site, s, cat) : html(site, s),
@@ -172,7 +174,7 @@ export class Discovery {
             }
           } catch (e) {
             record(method, q, failure(e));
-            if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break;
+            if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break listing;
           }
           if (first?.length) break;
         }
@@ -215,16 +217,57 @@ export class Discovery {
       }
     }
     if (process.env.PROWLARR_KEY) {
-      for (const q of names) {
+      let indexes: Hit[] = [];
+      try {
+        indexes = await this.fetchPage(
+          request,
+          "prowlarr-directory",
+          "http://127.0.0.1:9696/api/v1/indexer",
+          (s) => {
+            const values = JSON.parse(s);
+            if (!Array.isArray(values)) throw Error("LAYOUT_CHANGED");
+            return values
+              .filter(
+                (item) =>
+                  item.enable &&
+                  item.protocol === "torrent" &&
+                  Number.isInteger(item.id) &&
+                  typeof item.name === "string",
+              )
+              .map((item) => ({ provider: "prowlarr", ref: String(item.id), name: plain(item.name) }));
+          },
+          { "X-Api-Key": process.env.PROWLARR_KEY },
+        );
+      } catch (e) {
+        record("prowlarr", "directory", failure(e));
+      }
+      const ids = indexes.filter(
+        (i) => !/^nyaa\.si$/i.test(i.name) || (site === "nyaa" && !hits.length),
+      );
+      const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
+      if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
+      for (const q of ids.length ? names : []) {
         await check();
         try {
           for (let p = 0; p < 3; p++) {
             const url =
               "http://127.0.0.1:9696/api/v1/search?" +
-              new URLSearchParams({ query: q, limit: "100", offset: String(p * 100) });
-            const rows = await this.fetchPage(request, "prowlarr", url, (s) => releases(JSON.parse(s)), {
-              "X-Api-Key": process.env.PROWLARR_KEY,
-            });
+              new URLSearchParams([
+                ["query", q],
+                ["limit", "100"],
+                ["offset", String(p * 100)],
+                ...ids.map((i) => ["indexerIds", i.ref]),
+                ...(viaNyaa ? [["categories", kind === "manga" ? "7030" : "5070"]] : []),
+              ]);
+            const rows = await this.fetchPage(
+              request,
+              viaNyaa ? "nyaa-via-prowlarr" : "prowlarr",
+              url,
+              (s) => releases(JSON.parse(s)),
+              {
+                "X-Api-Key": process.env.PROWLARR_KEY,
+              },
+            );
             record("prowlarr", q, String(rows.length));
             const unique = rows.filter(
               (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),

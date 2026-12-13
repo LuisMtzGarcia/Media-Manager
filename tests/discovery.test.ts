@@ -3,6 +3,38 @@ import test from "node:test";
 import { html, rss, details, releases, page } from "../packages/core/listings";
 import { catalog, type Title } from "../packages/core/catalog";
 import { decide, queries, type Hit } from "../packages/core/selection";
+import { AnimeMetadata } from "../packages/core/anime";
+test("AniList uses released episodes, separates relations and requires mapped absolute numbering", async () => {
+  const meta = new AnimeMetadata(async () =>
+    Response.json({
+      data: {
+        Page: {
+          media: [
+            {
+              id: 1,
+              format: "TV",
+              status: "RELEASING",
+              title: { english: "Harbor", romaji: "Minato", native: null },
+              startDate: { year: 2025 },
+              episodes: 12,
+              nextAiringEpisode: { episode: 4 },
+              relations: { edges: [{ relationType: "SEQUEL", node: { id: 2 } }] },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  const [data] = await meta.search("Minato");
+  assert.equal(data.seasons?.[0].released, 3);
+  assert.equal(data.related?.[0].id, "anilist:2");
+  const target = { data, season: 2, units: [1] };
+  assert.deepEqual(decide(target, [hit("Minato - 13 [1080p]")])[0].units, []);
+  data.absoluteOffsets = [0, 12];
+  assert.deepEqual(decide(target, [hit("Minato - 13 [1080p]")])[0].units, [1]);
+  assert.equal(decide(target, [hit("Minato S02E02")])[0].outcome, "reject");
+  assert.equal(decide(target, [hit("Minato - 14 [1080p]")])[0].outcome, "reject");
+});
 const hit = (name: string): Hit => ({ provider: "nyaa", ref: "/" + name, name });
 const rank = (t: Title, names: string[]) =>
   decide({ data: t, season: 1, units: [1, 2, 3] }, names.map(hit));

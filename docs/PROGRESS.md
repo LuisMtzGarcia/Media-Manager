@@ -51,3 +51,5 @@
 2026-12-12 M29/M30 in progress. Verified owner-scoped reviews, source revocation, explicit extras, disabled-by-default acquisition, concurrent idempotency, alert delivery, daily expiry, retry and provider cooldown. Five integration checks passed. Added operator API with a distinct token.
 
 2026-12-12 M27/M28. Confirmed comic from a ZIP pack, manga, movie, TV, anime and anime movie in isolated SQL through review, binding, preparation, real Komga or Jellyfin scans and exactly one notice each. Files are generated samples on ExtHDD. Six checks passed including cancellation, stall criteria and expiry. Type check and lint clean.
+
+2026-12-12 M25/M29. Private Prowlarr 3.1.0.5799 verified on loopback with Nyaa. App parsed 75 results. Isolated qBittorrent 5.0.3 transferred a generated file from a local peer with the second file skipped, then shut down. Nine focused checks passed including operator authentication, retry expiry and AniList absolute mapping. Live AniList returned 28 episodes for 154587.

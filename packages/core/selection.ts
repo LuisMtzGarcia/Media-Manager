@@ -38,7 +38,17 @@ export function queries({ data: t, season, units }: Target) {
     manga: ["c" + p.padStart(3, "0"), "", "v" + p, "English", "Digital", "Complete"],
     movie: [String(t.year), "", t.year + " Remux", "2160p", "1080p"],
     tv: [s + "E" + p, s, "", "Season " + season, s + " Complete"],
-    anime: [s + "E" + p, "", s, "Season " + season, "Batch", "BD"],
+    anime: [
+      s + "E" + p,
+      "",
+      s,
+      "Season " + season,
+      ...(season === 1 || t.absoluteOffsets?.[season - 1] !== undefined
+        ? ["- " + String(n + (t.absoluteOffsets?.[season - 1] ?? 0)).padStart(2, "0")]
+        : []),
+      "Batch",
+      "BD",
+    ],
     animeMovie: [String(t.year), "", "Movie", "BD", "1080p"],
   };
   const suffix = groups[t.kind];
@@ -132,9 +142,18 @@ function inspect(target: Target, h: Hit): Verdict {
       if (!episodic && sn) bad("episodic release");
       if (episodic) {
         if (sn && sn !== season) bad("wrong season");
-        if (!sn) reasons.push("episode mapping required");
+        const absolute = name.match(/\s-\s*(\d{1,4})(?:v\d)?(?:\s|\[|$)/i);
+        const offset = t.absoluteOffsets?.[season - 1] ?? (season === 1 ? 0 : undefined);
+        if (!sn && t.kind === "anime" && absolute && offset !== undefined)
+          match = units.filter((x) => x + offset === Number(absolute[1]));
+        if (!sn && !match.length) reasons.push("episode mapping required");
         if (ep?.[2]) match = units.filter((x) => x >= Number(ep[2]) && x <= Number(ep[3] ?? ep[2]));
         else if (sn) match = units;
+        if (
+          !match.length &&
+          (ep?.[2] || (!sn && t.kind === "anime" && absolute && offset !== undefined))
+        )
+          bad("no requested episodes");
       } else match = units;
       reasons.push("verify audio, video and both subtitles");
     } else {
@@ -182,6 +201,7 @@ export function decide(t: Target, hits: Hit[]) {
       (a, b) =>
         weight[a.outcome] - weight[b.outcome] ||
         Number(!!b.units.length) - Number(!!a.units.length) ||
+        Number(a.hit.seeds === 0) - Number(b.hit.seeds === 0) ||
         b.quality - a.quality ||
         b.units.length - a.units.length ||
         Number((b.hit.seeds ?? 1) > 0) - Number((a.hit.seeds ?? 1) > 0) ||

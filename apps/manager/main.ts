@@ -1,3 +1,4 @@
+import { AnimeMetadata } from "../../packages/core/anime";
 import { chat, help, say } from "./chat";
 import { megaBook } from "../../packages/core/mega";
 import { QBittorrent } from "../../packages/core/transfer";
@@ -77,7 +78,12 @@ class Command {
           },
         );
       }
-      if (verb === "lookup") return await enrich(state, new Metadata(args[0]), args.slice(1).join(" "));
+      if (verb === "lookup")
+        return await enrich(
+          state,
+          args[0] === "anilist" ? new AnimeMetadata() : new Metadata(args[0]),
+          args.slice(1).join(" "),
+        );
       if (verb === "art") {
         const t = (await state.pool.query("select data from titles where id=$1", [args[0]])).rows[0]
           ?.data;

@@ -106,10 +106,10 @@
 - [x] M22 Persist searches with confirmed requests and deduplicate work
 - [x] M23 Verify GetComics feed, fallback and issue/run classification
 - [x] M24 Verify Nyaa category, uploader and file inspection
-- [ ] M25 Exercise Prowlarr and selective qBittorrent transfers
+- [x] M25 Exercise Prowlarr and selective qBittorrent transfers
 - [x] M26 Verify deterministic release decisions and explanations
 - [ ] M27 Verify mirror checks, archive preparation and quarantine
 - [x] M28 Route all five categories through the existing publication pipeline
-- [ ] M29 Verify drift, cooldown, alternate providers, daily search and expiry
+- [x] M29 Verify drift, cooldown, alternate providers, daily search and expiry
 - [ ] M30 Expose review, approval and cancellation through chat, CLI and private API
 - [ ] M31 Validate controlled acquisitions and recovery, document live gaps

@@ -102,15 +102,36 @@ export class Searches {
       )
     ).rows;
     const top = choices.find((r) => !r.release.grant || s.units.includes(r.release.coverage[0]));
-    if (!top)
+    if (!top) {
+      const result = await this.state.pool.query(
+        "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
+        [s.request],
+      );
+      const limits = result.rows
+        .map((row) => row.detail.split(" · ").at(-1))
+        .filter((c) =>
+          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|CONTROL|PROVIDER_HTTP/.test(c),
+        );
       return this.set(
         s,
         "waiting",
-        "No viable match. Daily search for up to 30 days. See /history " + s.request.slice(0, 8) + ".",
+        (limits.length
+          ? "Limited search (" + [...new Set(limits)].join(", ") + "). "
+          : "No viable match. ") +
+          "Retrying daily for up to 30 days. See /history " +
+          s.request.slice(0, 8) +
+          ".",
         86400,
       );
+    }
     const eligible = choices.filter((r) => r.release.grant && s.units.includes(r.release.coverage[0]));
-    const option = eligible.find((r) => r.accepted || r.trusted) ?? eligible[0] ?? top;
+    const option =
+      eligible.find(
+        (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
+      ) ??
+      eligible.find((r) => r.accepted || r.trusted) ??
+      eligible[0] ??
+      top;
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
     const prompt = !h.grant
@@ -137,6 +158,14 @@ export class Searches {
       );
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
+      if (h.infoHash) {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
+        const busy = await db.query(
+          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+          [asset, h.infoHash],
+        );
+        if (busy.rowCount) return;
+      }
       const inserted = await db.query(
         "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
         [asset, s.request, option.key, s.revision],

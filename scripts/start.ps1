@@ -12,6 +12,7 @@ if($Build -or !(Test-Path dist/studies/index.html)){
     if($LASTEXITCODE){throw 'Studies build failed'}
 }
 & "$PSScriptRoot\infra.ps1"
+if(Test-Path .runtime/indexer/config.xml){& "$PSScriptRoot\prowlarr.ps1"}
 node --env-file=.env dist/apps/manager/main.js migrate
 if($LASTEXITCODE){throw 'Migration failed'}
 function Start-ManagerProcess([string]$Name,[string]$Arguments){

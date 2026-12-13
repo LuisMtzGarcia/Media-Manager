@@ -13,6 +13,8 @@ export interface Title {
   generated?: boolean;
   retired?: boolean;
   artwork?: string[];
+  related?: { id: string; type: string }[];
+  absoluteOffsets?: number[];
 }
 export function isXkcd(t: Title) {
   return (

@@ -8,6 +8,9 @@ if(!(Test-Path .env)){
     if($Stop -or (Test-Path .runtime\pg)){throw 'Missing local credentials'}
     [IO.File]::WriteAllLines("$PWD\.env", @("PGPASSWORD=$(New-LocalSecret)","REDIS_PASSWORD=$(New-LocalSecret)","DASHBOARD_TOKEN=$(New-LocalSecret)"))
 }
+if(!$Stop -and !(Select-String -LiteralPath .env -Pattern '^OPERATOR_TOKEN=' -Quiet)){
+    [IO.File]::AppendAllText("$PWD\.env", "`nOPERATOR_TOKEN=$(New-LocalSecret)`n")
+}
 foreach($line in Get-Content .env){
     if($line -match '^(PGPASSWORD|REDIS_PASSWORD)=([a-fA-F0-9]{64})$'){Set-Item "Env:$($Matches[1])" $Matches[2]}
 }

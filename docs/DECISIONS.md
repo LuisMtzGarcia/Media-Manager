@@ -39,3 +39,5 @@ Search by request with actor-scoped reviews and shared unit-level acquisition lo
 Use RSS with parse5 HTML fallback, verified origins and response limits. Avoid the initial cheerio dependency because of transitive css-what advisories. Keep provider labels untrusted. Never persist Prowlarr URLs or raw GUIDs. Persist only sanitized identifiers and decisions.
 
 Use pinned 7-Zip 26.06 under ignored project tools and extract validated entries to bounded stdout. The older Windows copy remains untouched. Parsing a manifest does not enable transfer. Separate search activation, source consent and indivisible pack consent are required.
+
+Use only enabled indexers in a separate private profile. 1337x returned an access challenge during the connector test and remains unconfigured. No challenge workarounds. Keep issuer trust scoped by actor, transport and media type. A torrent hash can be active on one asset at a time.
