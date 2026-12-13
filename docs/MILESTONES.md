@@ -113,3 +113,4 @@
 - [x] M29 Verify drift, cooldown, alternate providers, daily search and expiry
 - [x] M30 Expose review, approval and cancellation through chat, CLI and private API
 - [x] M31 Validate controlled acquisitions and recovery, document live gaps
+- [x] M32 Verify serial selections in the same torrent and the complete search-to-library transfer

@@ -316,16 +316,31 @@ export class QBittorrent {
     await this.managed(storage, hash);
     await this.call("stop", new URLSearchParams({ hashes: hash }));
   }
-  async start(storage: Storage, hash: string, wanted: number[]) {
+  async start(storage: Storage, hash: string, wanted: number[], active?: () => Promise<boolean>) {
     await this.selection(storage, hash, wanted);
-    const { t, files } = await this.managed(storage, hash);
-    if (t.state !== "stoppedDL" || files.some((f) => wanted.includes(f.index) !== f.priority > 0))
-      throw Error("SELECTION_NOT_CONFIRMED");
-    await this.call("start", new URLSearchParams({ hashes: hash }));
+    // qBittorrent may still report the completed previous selection while it updates priorities.
+    for (let i = 0; i < 20; i++) {
+      const { t, files } = await this.managed(storage, hash);
+      if (
+        t.state === "stoppedDL" &&
+        wanted.every((n) => files.some((f) => f.index === n)) &&
+        files.every((f) => wanted.includes(f.index) === f.priority > 0)
+      ) {
+        if (active && !(await active())) throw Error("SEARCH_CHANGED");
+        await this.call("start", new URLSearchParams({ hashes: hash }));
+        return;
+      }
+      if (
+        !["stoppedUP", "stoppedDL", "checkingResumeData", "checkingDL", "checkingUP"].includes(t.state)
+      )
+        break;
+      await wait(250);
+    }
+    throw Error("SELECTION_NOT_CONFIRMED");
   }
   async selection(storage: Storage, hash: string, wanted: number[]) {
     const { t, files } = await this.managed(storage, hash);
-    if (t.state !== "stoppedDL") throw Error("STOP_REQUIRED");
+    if (!["stoppedDL", "stoppedUP"].includes(t.state)) throw Error("STOP_REQUIRED");
     const pick = selectPack(files, wanted);
     capacity((await storage.verify()).free, pick.bytes * 2);
     if (pick.unwanted)

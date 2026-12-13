@@ -87,3 +87,50 @@ test("metadata outage isolated and missing provider key rejected", async () => {
   );
   await assert.rejects(new Metadata("unknown").search("x"));
 });
+test("a stopped pack can change selections, but cancellation during the update prevents start", async () => {
+  const old = process.env.QBIT_SID;
+  process.env.QBIT_SID = "mock";
+  const hash = "d".repeat(40);
+  const storage = {
+    dir: async () => "managed",
+    verify: async () => ({ free: 2 ** 40 }),
+  } as unknown as Storage;
+  let reads = 0,
+    starts = 0;
+  try {
+    const qb = new QBittorrent(async (url) => {
+      const path = new URL(String(url)).pathname.split("/").at(-1);
+      if (path === "info")
+        return Response.json([
+          {
+            save_path: "managed",
+            tags: "media-manager",
+            hash,
+            state: ++reads <= 2 ? "stoppedUP" : "stoppedDL",
+          },
+        ]);
+      if (path === "files")
+        return Response.json(
+          [0, 1].map((i) => ({
+            name: i + ".cbz",
+            index: i,
+            size: 10,
+            priority: Number(i === (reads <= 2 ? 0 : 1)),
+          })),
+        );
+      if (path === "start") starts++;
+      return new Response("Ok.");
+    });
+    await assert.rejects(
+      qb.start(storage, hash, [1], async () => false),
+      /SEARCH_CHANGED/,
+    );
+    assert.equal(reads, 3);
+    assert.equal(starts, 0);
+    await qb.start(storage, hash, [1], async () => true);
+    assert.equal(starts, 1);
+  } finally {
+    if (old === undefined) delete process.env.QBIT_SID;
+    else process.env.QBIT_SID = old;
+  }
+});

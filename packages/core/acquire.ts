@@ -144,9 +144,9 @@ export class Acquisition implements Transport {
       return name;
     }
     if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
-    if (t.state === "stoppedDL") {
+    if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.qb.start(this.storage, v.hash, [v.index]);
+      await this.qb.start(this.storage, v.hash, [v.index], active);
     } else if (files.some((f) => (f.index === v.index) !== f.priority > 0))
       throw Error("SELECTION_NOT_CONFIRMED");
     await this.mark(job, "downloading", bytes);

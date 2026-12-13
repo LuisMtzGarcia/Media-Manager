@@ -57,3 +57,7 @@
 2026-12-13 M27/M30. Private operator controls tested with separate authorization. Source drafts remain unauthorized. Live Archive searches returned 20 Big Buck Bunny year matches and 50 Computer Chronicles title hits, subject to review. Fixed trailing empty RAR listing field, verified original checksums, conversion, hostile member rejection and mirror fallback. 39 unit checks passed.
 
 2026-12-13 M31. Confirmed release searches in all five categories. 39 unit, 22 integration including the opt-in xkcd test and three browser checks passed. The live discovery and isolated torrent tests passed separately. Verified operator access, one search worker, no failed or active jobs, local services bound to loopback, and the original After Hours process still running.
+
+2026-12-13 M32. New three-issue local peer test exposed SELECTION_NOT_CONFIRMED after the first approved file. Check the paused completion state and priority updates, verify the second issue and ensure cancellation prevents a start.
+
+2026-12-13 M32. Fixed paused-complete qBittorrent packs and added an authorization recheck immediately before start. Both loopback tests passed. All 33 requested pieces matched, zero pieces of the third issue were requested, both SHA-256 hashes matched after real Komga publication of Tidal Charts, and exactly one notice was recorded. Test peers initiated connections to the isolated profile for the pack after outbound reconnects stalled. Nine focused checks and lint passed.

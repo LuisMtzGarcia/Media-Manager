@@ -45,9 +45,9 @@ try{
         Start-Sleep -Milliseconds 600
         $ports=@(Get-NetTCPConnection -State Listen -OwningProcess $proc.Id -ErrorAction SilentlyContinue)
         if($ports | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1'}){throw 'Unexpected local binding'}
-        if($ports.LocalPort -contains 8081){break}
+        if($ports.LocalPort -contains 8081 -and $ports.LocalPort -contains 57321){break}
     }
-    if($ports.LocalPort -notcontains 8081){throw 'Test listener unavailable'}
+    if($ports.LocalPort -notcontains 8081 -or $ports.LocalPort -notcontains 57321){throw 'Test listener unavailable'}
     $headers=@{Origin=$origin;Referer="$origin/"}
     $ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='test';password=$pw} -Headers $headers -SessionVariable auth -NoProxy
     if($ok -ne 'Ok.'){throw 'Test authentication failed'}
