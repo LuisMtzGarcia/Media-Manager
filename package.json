@@ -25,6 +25,7 @@
     "bullmq": "^5",
     "fast-xml-parser": "^5",
     "fflate": "^0.8",
+    "parse5": "^8.1.1",
     "pg": "^8",
     "pino": "^10",
     "reflect-metadata": "^0.2",

@@ -35,3 +35,5 @@ CLI inputs are supplied directly to supported tools. MEGA fallback restricts rem
 External subtitle checks on recovery operate on the exact canonical published files and their original evidence. Hashing also detects content changes with unchanged lengths. A separate codec pass on identical video bytes is redundant.
 
 Search by request with actor-scoped reviews and shared unit-level acquisition locks. Start in discovery-only mode. Auto-select exact authorized releases from preapproved publishers, uploaders or curated feeds per type. Ask before indivisible extras and weaker requirements. Exhaust aliases, packs, other indexers and broad web search, then retry daily for 30 days.
+
+Use RSS with parse5 HTML fallback, verified origins and response limits. Avoid the initial cheerio dependency because of transitive css-what advisories. Keep provider labels untrusted. Never persist Prowlarr URLs or raw GUIDs. Persist only sanitized identifiers and decisions.

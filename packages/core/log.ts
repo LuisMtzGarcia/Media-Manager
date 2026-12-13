@@ -12,6 +12,7 @@ export function safeEvent(code: string, trace?: string, provider?: string, ms?: 
         "jellyfin",
         "fixture",
         "xkcd",
+        "discovery",
         "intake",
         "pipeline",
         "messaging",

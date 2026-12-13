@@ -1,0 +1,270 @@
+import { setTimeout as wait } from "node:timers/promises";
+import { digest, type State } from "./state";
+import { bounded } from "./providers";
+import { rss, html, details, page, plain, releases } from "./listings";
+import { decide, queries, type Hit, type Target } from "./selection";
+import { log } from "./log";
+import { LocalAI } from "./ai";
+import { normalize } from "./catalog";
+
+export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, feed = true, p = 1) {
+  if (site === "getcomics")
+    return (
+      "https://getcomics.org/?" +
+      new URLSearchParams({
+        s: q,
+        ...(feed ? { feed: "rss2" } : {}),
+        ...(p > 1 ? { paged: String(p) } : {}),
+      })
+    );
+  return (
+    "https://nyaa.si/?" +
+    new URLSearchParams({
+      q,
+      c: cat,
+      f: "0",
+      ...(feed ? { page: "rss" } : {}),
+      ...(p > 1 ? { p: String(p) } : {}),
+    })
+  );
+}
+function web(body: string): Hit[] {
+  const rows = JSON.parse(body)?.web?.results ?? [];
+  if (!Array.isArray(rows)) throw Error("LAYOUT_CHANGED");
+  return rows.slice(0, 10).flatMap((r: { title: string; url: string }) => {
+    if (!URL.canParse(r.url) || typeof r.title !== "string") return [];
+    const u = new URL(r.url);
+    if (u.protocol !== "https:" || u.username || u.password) return [];
+    return [{ provider: "web", ref: digest(u.href), name: plain(r.title), origin: u.hostname }];
+  });
+}
+export function failure(e: unknown) {
+  return e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
+}
+export class Discovery {
+  constructor(
+    readonly state: State,
+    private http: typeof fetch = fetch,
+  ) {}
+  async fetchPage(
+    request: string,
+    provider: string,
+    url: string,
+    parse: (s: string) => Hit[],
+    headers: Record<string, string> = {},
+  ) {
+    const key = digest("v1/" + provider + "/" + url);
+    const old = await this.state.pool.query(
+      "select payload from search_cache where cache_key=$1 and expires>now()",
+      [key],
+    );
+    if (old.rowCount) return old.rows[0].payload as Hit[];
+    const host = provider.split("-")[0];
+    const slot = await this.state.tx(async (db) => {
+      const state = await db.query(
+        "select 1 from discovery_health where provider=$1 and paused_until>now()",
+        [provider],
+      );
+      if (state.rowCount) throw Error("COOLDOWN");
+      const quota = await db.query(
+        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<30 returning used",
+        [host, request],
+      );
+      if (!quota.rowCount) throw Error("BUDGET");
+      return (
+        await db.query(
+          "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
+          [host, host === "nyaa" ? 5500 : 1000],
+        )
+      ).rows[0].delay;
+    });
+    if (slot > 0) await wait(Math.ceil(Number(slot)));
+    let retry = 0;
+    try {
+      const response = await this.http(url, {
+        headers,
+        signal: AbortSignal.timeout(16000),
+        redirect: "error",
+      });
+      if ([403, 429, 503].includes(response.status)) {
+        const header = response.headers.get("retry-after") ?? "";
+        retry = Math.max(
+          3600,
+          /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000 || 0,
+        );
+        throw Error(response.status === 403 ? "ACCESS_REQUIRED" : "RATE_LIMIT");
+      }
+      const text = (await bounded(response, 4 * 1024 ** 2)).toString();
+      if (/<title>\s*(?:just a moment|access denied|attention required)/i.test(text)) {
+        retry = 3600;
+        throw Error("ACCESS_REQUIRED");
+      }
+      let hits: Hit[];
+      try {
+        hits = parse(text);
+      } catch {
+        throw Error("LAYOUT_CHANGED");
+      }
+      await this.state.tx(async (db) => {
+        await db.query(
+          "insert into discovery_health(provider,last_success) values($1,now()) on conflict(provider) do update set failures=0,last_error=null,paused_until=null,last_success=now()",
+          [provider],
+        );
+        await db.query("delete from search_cache where expires<=now()");
+        await db.query(
+          "insert into search_cache values($1,$2,now()+interval '1 hour') on conflict(cache_key) do update set payload=excluded.payload,expires=excluded.expires",
+          [key, JSON.stringify(hits)],
+        );
+      });
+      return hits;
+    } catch (e) {
+      const code = failure(e);
+      const result = await this.state.pool.query(
+        "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
+        [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
+      );
+      if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED") {
+        log("LAYOUT_CHANGED", request, "discovery");
+        await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
+          request,
+          provider + " parser changed. Paused for one hour. Other providers will continue.",
+        ]);
+      }
+      throw e;
+    }
+  }
+  async collect(request: string, target: Target, stillActive: () => Promise<boolean>) {
+    const hits: Hit[] = [],
+      notes: string[] = [];
+    const kind = target.data.kind;
+    const site =
+      kind === "comic" ? "getcomics" : kind === "manga" || kind.startsWith("anime") ? "nyaa" : null;
+    const cat = kind === "manga" ? "3_1" : "1_2";
+    const names = queries(target);
+    const record = (id: string, q: string, outcome: string) =>
+      notes.push([id, q.slice(0, 160), outcome].join(" · "));
+    const check = async () => {
+      if (!(await stillActive())) throw Error("SEARCH_CHANGED");
+    };
+    if (site) {
+      let empty = true;
+      for (const q of names) {
+        await check();
+        let first: Hit[] | undefined;
+        for (const feed of [true, false]) {
+          const method = site + (feed ? "-rss" : "-html");
+          try {
+            for (let p = 1; p <= 3; p++) {
+              const url = searchUrl(site, q, cat, feed, p);
+              const rows = await this.fetchPage(request, method, url, (s) =>
+                feed ? rss(site, s, cat) : html(site, s),
+              );
+              record(method, q, String(rows.length));
+              if (!rows.length) break;
+              const fresh = rows.filter(
+                (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+              );
+              hits.push(...fresh);
+              first = rows;
+              empty = false;
+              if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
+              await check();
+            }
+          } catch (e) {
+            record(method, q, failure(e));
+            if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break;
+          }
+          if (first?.length) break;
+        }
+      }
+      if (empty) {
+        await check();
+        try {
+          const control = await this.fetchPage(
+            request,
+            site + "-rss",
+            searchUrl(site, kind === "comic" ? "Batman" : "One Piece", cat),
+            (s) => rss(site, s, cat),
+          );
+          if (!control.length) record(site, "control", "EMPTY_CONTROL");
+        } catch (e) {
+          record(site, "control", failure(e));
+        }
+      }
+      const best = decide(target, hits)
+        .filter((v) => v.outcome !== "reject")
+        .slice(0, 4);
+      for (const v of best) {
+        await check();
+        try {
+          const [enriched] = await this.fetchPage(
+            request,
+            site + "-detail",
+            page(site, v.hit.ref),
+            (s) => [details(v.hit, s)],
+          );
+          hits[hits.indexOf(v.hit)] = {
+            ...v.hit,
+            files: enriched.files,
+            issuer: enriched.issuer || v.hit.issuer,
+            mirrors: enriched.mirrors,
+          };
+        } catch (e) {
+          record(site, "detail", failure(e));
+        }
+      }
+    }
+    if (process.env.PROWLARR_KEY) {
+      for (const q of names) {
+        await check();
+        try {
+          for (let p = 0; p < 3; p++) {
+            const url =
+              "http://127.0.0.1:9696/api/v1/search?" +
+              new URLSearchParams({ query: q, limit: "100", offset: String(p * 100) });
+            const rows = await this.fetchPage(request, "prowlarr", url, (s) => releases(JSON.parse(s)), {
+              "X-Api-Key": process.env.PROWLARR_KEY,
+            });
+            record("prowlarr", q, String(rows.length));
+            const unique = rows.filter(
+              (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+            );
+            hits.push(...unique);
+            if (!unique.length || rows.length < 100) break;
+          }
+        } catch (e) {
+          record("prowlarr", q, failure(e));
+          break;
+        }
+      }
+    } else record("prowlarr", "setup", "PROWLARR_CONFIG");
+    if (process.env.BRAVE_SEARCH_KEY) {
+      const hint = await new LocalAI().suggest("title", target.data.name);
+      const validated = target.data.aliases.find((a) => hint && normalize(hint) === normalize(a));
+      for (const q of [
+        ...new Set([
+          site ? "site:" + (site === "nyaa" ? "nyaa.si" : "getcomics.org") + " " + names[0] : names[0],
+          (validated ?? target.data.name) + " " + target.data.year + " " + kind,
+        ]),
+      ]) {
+        await check();
+        try {
+          const rows = await this.fetchPage(
+            request,
+            "web",
+            "https://api.search.brave.com/res/v1/web/search?" +
+              new URLSearchParams({ q, count: "10", safesearch: "strict" }),
+            web,
+            { "X-Subscription-Token": process.env.BRAVE_SEARCH_KEY },
+          );
+          hits.push(...rows);
+          record("web", q, String(rows.length));
+        } catch (e) {
+          record("web", q, failure(e));
+          break;
+        }
+      }
+    } else record("web", "setup", "WEB_CONFIG");
+    return { hits, notes };
+  }
+}

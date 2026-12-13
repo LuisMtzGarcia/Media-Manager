@@ -1,0 +1,187 @@
+import { parse, parseFragment, type DefaultTreeAdapterTypes as Dom } from "parse5";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
+import { digest } from "./state";
+import type { Hit } from "./selection";
+
+export function plain(s: string) {
+  return s
+    .normalize("NFKC")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300);
+}
+function walk(root: Dom.Node) {
+  const nodes = [root],
+    out: Dom.Element[] = [];
+  while (nodes.length) {
+    const node = nodes.pop() as Dom.Node;
+    if ("tagName" in node) {
+      if (["style", "script", "noscript", "template", "iframe"].includes(node.tagName)) continue;
+      out.push(node);
+    }
+    if ("childNodes" in node)
+      for (let i = node.childNodes.length - 1; i >= 0; i--) nodes.push(node.childNodes[i]);
+    if (nodes.length + out.length > 60000) throw Error("SIZE_LIMIT");
+  }
+  return out;
+}
+const attr = (n: Dom.Element, key: string) => n.attrs.find((a) => a.name === key)?.value ?? "";
+const cls = (n: Dom.Element, c: string) => attr(n, "class").split(/\s+/).includes(c);
+function text(root: Dom.Node, depth = 0): string {
+  if (depth > 60) return "";
+  if ("value" in root) return root.value;
+  if ("childNodes" in root) return root.childNodes.map((n) => text(n, depth + 1)).join("");
+  return "";
+}
+function clean(value: unknown) {
+  return plain(text(parseFragment(String(value ?? "").slice(0, 4000))));
+}
+function integer(s: unknown) {
+  return /^\d{1,12}$/.test(String(s)) ? Number(s) : undefined;
+}
+function size(s: string) {
+  const m = s.match(/\b(\d+(?:\.\d+)?)\s*([KMGT]?)(i?)B\b/i);
+  if (!m) return;
+  const bytes = Math.round(Number(m[1]) * (m[3] ? 1024 : 1000) ** " KMGT".indexOf(m[2].toUpperCase()));
+  if (Number.isSafeInteger(bytes) && bytes > 0) return bytes;
+}
+export function page(provider: string, ref: string) {
+  if (provider === "nyaa" && /^\/view\/\d+$/.test(ref)) return "https://nyaa.si" + ref;
+  if (provider === "getcomics" && /^\/[a-z0-9-]+\/[a-z0-9-]+\/?$/i.test(ref))
+    return "https://getcomics.org" + ref;
+  throw Error("UNSAFE_PAGE");
+}
+function post(provider: string, url: string, name: string, bytes?: number): Hit {
+  const root = provider === "nyaa" ? "https://nyaa.si" : "https://getcomics.org";
+  if (!URL.canParse(url, root) || !name) throw Error("LAYOUT_CHANGED");
+  const u = new URL(url, root);
+  if (u.origin !== root || u.username || u.password || page(provider, u.pathname) !== root + u.pathname)
+    throw Error("LAYOUT_CHANGED");
+  return { provider, ref: u.pathname, name, bytes };
+}
+export function rss(provider: "getcomics" | "nyaa", body: string, category?: string): Hit[] {
+  if (/<!DOCTYPE|<!ENTITY/i.test(body) || !/<rss\b/i.test(body) || XMLValidator.validate(body) !== true)
+    throw Error("LAYOUT_CHANGED");
+  const channel = new XMLParser({
+    processEntities: false,
+    parseTagValue: false,
+    ignoreAttributes: true,
+    trimValues: true,
+  }).parse(body)?.rss?.channel;
+  if (!channel?.title) throw Error("LAYOUT_CHANGED");
+  const rows = [channel.item ?? []].flat();
+  return rows.slice(0, 100).map((r) => {
+    if (typeof r.title !== "string") throw Error("LAYOUT_CHANGED");
+    const name = clean(r.title);
+    if (provider === "getcomics")
+      return {
+        ...post(provider, r.link, name, size(clean(r.description))),
+        issuer: clean(r["dc:creator"]) || undefined,
+      };
+    const hash = String(r["nyaa:infoHash"]).toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(hash) || (category && category !== r["nyaa:categoryId"]))
+      throw Error("LAYOUT_CHANGED");
+    return {
+      ...post(provider, r.guid, name, size(String(r["nyaa:size"]))),
+      seeds: integer(r["nyaa:seeders"]),
+      infoHash: hash,
+    };
+  });
+}
+export function html(provider: "getcomics" | "nyaa", body: string): Hit[] {
+  const nodes = walk(parse(body));
+  const rows: Hit[] = [];
+  for (const node of nodes) {
+    if (provider === "getcomics" && node.tagName === "article") {
+      const heading = walk(node).find((n) => /^h[1-3]$/.test(n.tagName));
+      const link = heading && walk(heading).find((n) => n.tagName === "a");
+      if (link) rows.push(post(provider, attr(link, "href"), plain(text(link)), size(text(node))));
+    }
+    if (provider === "nyaa" && node.tagName === "tr") {
+      const children = walk(node);
+      const link = children.find((n) => n.tagName === "a" && /^\/view\/\d+$/.test(attr(n, "href")));
+      if (!link) continue;
+      const cells = children.filter((n) => n.tagName === "td");
+      const hash = children
+        .map((n) => attr(n, "href").match(/^magnet:\?xt=urn:btih:([a-f0-9]{40})\b/i)?.[1])
+        .find(Boolean);
+      rows.push({
+        ...post(
+          provider,
+          attr(link, "href"),
+          plain(attr(link, "title") || text(link)),
+          size(text(node)),
+        ),
+        infoHash: hash?.toLowerCase(),
+        seeds: cells.length >= 8 ? integer(text(cells[cells.length - 3]).trim()) : undefined,
+      });
+    }
+  }
+  if (
+    !rows.length &&
+    !/no (?:results|posts|torrents)|nothing found|couldn.t find|no matches found/i.test(
+      text(parse(body)),
+    )
+  )
+    throw Error("LAYOUT_CHANGED");
+  return rows.slice(0, 100);
+}
+export function details(h: Hit, body: string): Hit {
+  const nodes = walk(parse(body));
+  if (h.provider === "nyaa") {
+    const fileList = nodes.find(
+      (n) => cls(n, "torrent-file-list") || attr(n, "id") === "torrent-file-list",
+    );
+    const submitter = nodes.find((n) => plain(text(n)).toLowerCase() === "submitter:");
+    const parent = submitter?.parentNode;
+    const user = parent && walk(parent).find((n) => /^\/user\/[\w.-]+$/.test(attr(n, "href")));
+    const files = fileList
+      ? walk(fileList)
+          .filter((n) => n.tagName === "li" && !walk(n).some((c) => c.tagName === "ul"))
+          .map((n) => plain(text(n)))
+          .slice(0, 300)
+      : [];
+    if (!files.length) throw Error("LAYOUT_CHANGED");
+    return { ...h, files, issuer: user ? attr(user, "href").slice(6) : undefined };
+  }
+  const mirrors = new Set<string>();
+  for (const n of nodes.filter((n) => n.tagName === "a")) {
+    const href = attr(n, "href");
+    if (!URL.canParse(href)) continue;
+    const u = new URL(href);
+    if (u.protocol !== "https:") continue;
+    if (/^(www\.)?pixeldrain\.com$/.test(u.hostname) && /^\/u\/[\w-]{4,32}$/.test(u.pathname))
+      mirrors.add("pixeldrain:" + u.pathname.slice(3));
+    else if (u.hostname === "mega.nz") mirrors.add("mega (manual)");
+    else if (u.hostname === "getcomics.org" && /^(?:mirror )?download\b/i.test(plain(text(n))))
+      mirrors.add("intermediate page");
+  }
+  if (!mirrors.size) throw Error("LAYOUT_CHANGED");
+  return { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
+}
+export function releases(input: unknown): Hit[] {
+  if (!Array.isArray(input)) throw Error("LAYOUT_CHANGED");
+  return input.slice(0, 100).map((r) => {
+    if (
+      !r ||
+      typeof r.title !== "string" ||
+      !Number.isSafeInteger(r.indexerId) ||
+      typeof r.guid !== "string"
+    )
+      throw Error("LAYOUT_CHANGED");
+    const infoHash = /^[a-f0-9]{40}$/i.test(r.infoHash ?? "")
+      ? String(r.infoHash).toLowerCase()
+      : undefined;
+    // GUIDs can contain API tokens. Use a stable fingerprint and refresh by search.
+    return {
+      provider: "prowlarr",
+      ref: r.indexerId + ":" + digest(r.guid),
+      name: plain(r.title),
+      origin: plain(String(r.indexer)),
+      infoHash,
+      bytes: Number.isSafeInteger(r.size) ? r.size : undefined,
+      seeds: integer(r.seeders),
+    };
+  });
+}

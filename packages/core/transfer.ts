@@ -3,6 +3,7 @@ import { open, lstat, readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
+import { releases } from "./listings";
 import { inspectBook } from "./books";
 import { bounded } from "./providers";
 import type { Kind } from "./catalog";
@@ -55,14 +56,13 @@ export class Prowlarr implements Discovery {
         signal: AbortSignal.timeout(20000),
       },
     );
-    const rows = JSON.parse((await bounded(response, 4 * 1024 ** 2)).toString()) as {
-      title: string;
-      size: number;
-      indexer: string;
-    }[];
-    return rows
-      .slice(0, 40)
-      .map((x) => ({ name: x.title, source: x.indexer, bytes: x.size, quality: 0, allowed: false }));
+    return releases(JSON.parse((await bounded(response, 4 * 1024 ** 2)).toString())).map((h) => ({
+      ...h,
+      source: h.origin ?? h.provider,
+      bytes: h.bytes ?? 0,
+      quality: 0,
+      allowed: false,
+    }));
   }
 }
 export interface Source {

@@ -45,3 +45,5 @@
 2026-12-12 M15. Added Telegram.cmd with private five-minute pairing, dedicated credentials, /help, request IDs and notification delivery. Reloaded the idle worker with xkcd support while preserving the studies process. 31 unit and 15 integration checks passed including the opt-in sampler. One local test review used 91 prompt and 97 completion tokens. Next step is live owner pairing.
 
 2026-12-12 M22. Applied migration 004 twice. Isolated search transaction test passed for duplicate confirmations, shared assets and actor isolation. Fixed pending SQL alias, verified empty queue.
+
+2026-12-12 M23/M24/M26. Live metadata only. GetComics RSS and HTML found six results for Superior Spider-Man 2013. Buttons led to intermediate pages. Nyaa English literature RSS and HTML returned seven for a volume query. Found submitter and two files on detail. Four unit checks and search integration passed. Build, lint and dependency audit clean.
