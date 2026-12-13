@@ -61,3 +61,5 @@
 2026-12-13 M32. New three-issue local peer test exposed SELECTION_NOT_CONFIRMED after the first approved file. Check the paused completion state and priority updates, verify the second issue and ensure cancellation prevents a start.
 
 2026-12-13 M32. Fixed paused-complete qBittorrent packs and added an authorization recheck immediately before start. Both loopback tests passed. All 33 requested pieces matched, zero pieces of the third issue were requested, both SHA-256 hashes matched after real Komga publication of Tidal Charts, and exactly one notice was recorded. Test peers initiated connections to the isolated profile for the pack after outbound reconnects stalled. Nine focused checks and lint passed.
+
+2026-12-13 M33. Verified AniList batch lookup for 154587 and 182255, with 28 and 10 episodes respectively. Five focused tests passed including synthetic refresh, replay, wrong-year and sequel exclusions and TMDB season selection. Live TMDB still needs credentials.

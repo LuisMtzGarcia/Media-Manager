@@ -3,6 +3,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
 import type { State } from "./state";
 import type { Title } from "./catalog";
+import { AnimeMetadata } from "./anime";
 import { bounded } from "./providers";
 import { coverage } from "./books";
 import { log } from "./log";
@@ -166,7 +167,17 @@ export class Releases {
       redirect: "error",
       signal: AbortSignal.timeout(10000),
     });
-    const result = episodeList(JSON.parse((await bounded(response, 4 * 1024 ** 2)).toString()).episodes);
+    const data = JSON.parse((await bounded(response, 4 * 1024 ** 2)).toString());
+    if (
+      data?.season_number !== season ||
+      !Array.isArray(data.episodes) ||
+      data.episodes.some(
+        (ep: { season_number?: number; show_id?: number }) =>
+          ep?.season_number !== season || (ep.show_id !== undefined && ep.show_id !== Number(parts[1])),
+      )
+    )
+      throw Error("BAD_SEASON");
+    const result = episodeList(data.episodes);
     await this.state.tx(async (db) => {
       const t: Title | undefined = (
         await db.query("select data from titles where id=$1 for update", [id])
@@ -178,11 +189,57 @@ export class Releases {
     });
     return result;
   }
+  async checkAnime() {
+    const due = await this.state.pool.query<{ title: string }>(`
+      select distinct f.title,c.checked from follows f
+        join titles t on t.id=f.title left join release_checks c using(title,season)
+      where f.enabled and f.season=1 and f.title ~ '^anilist:[1-9][0-9]{0,8}$'
+        and t.data->>'kind'='anime' and t.data->>'retired' is null
+        and (c.checked is null or (c.state<>'finished' and c.checked<now()-interval '1 hour'))
+      order by c.checked nulls first,f.title limit 30`);
+    if (!due.rowCount) return;
+    const data = await new AnimeMetadata(this.http).episodes(due.rows.map((r) => r.title));
+    await this.state.tx(async (db) => {
+      for (const { title: id } of due.rows) {
+        const episode = data.get(id);
+        const t: Title | undefined = (
+          await db.query("select data from titles where id=$1 for update", [id])
+        ).rows[0]?.data;
+        const old = t?.seasons?.[0];
+        let status = "failed";
+        // One AniList entry maps to a single series. Do not cross over into related entries.
+        if (
+          episode &&
+          t?.kind === "anime" &&
+          !t.retired &&
+          t.year === episode.year &&
+          t.seasons?.length === 1 &&
+          old &&
+          !old.units &&
+          episode.released >= old.released &&
+          (!old.total || episode.total !== undefined || episode.released <= old.total)
+        ) {
+          t.seasons[0] = { released: episode.released, total: episode.total ?? old.total };
+          await this.state.put(db, t);
+          status = episode.finished ? "finished" : "ok";
+        }
+        await db.query(
+          "insert into release_checks values($1,1,now(),$2) on conflict(title,season) do update set checked=now(),state=excluded.state",
+          [id, status],
+        );
+      }
+    });
+  }
   async check() {
     try {
       await this.local();
     } catch {
       log("FEED_FAILED", undefined, "worker");
+    }
+    try {
+      await this.checkAnime();
+    } catch {
+      await this.state.event("METADATA_FAILED", undefined, "anilist");
     }
     if (!process.env.TMDB_TOKEN) return;
     const rows = await this.state.pool.query(

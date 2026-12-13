@@ -19,6 +19,48 @@ const item = z.object({
 });
 export class AnimeMetadata implements MetadataProvider {
   constructor(private http: typeof fetch = fetch) {}
+  async episodes(ids: string[]) {
+    const numbers = [...new Set(ids)].map((id) => {
+      if (!/^anilist:[1-9]\d{0,8}$/.test(id)) throw Error("BAD_SERIES");
+      return Number(id.slice(8));
+    });
+    if (!numbers.length || numbers.length > 30) throw Error("INVALID_QUERY");
+    const response = await this.http("https://graphql.anilist.co", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({
+        query:
+          "query($ids:[Int]){Page(page:1,perPage:30){media(id_in:$ids,type:ANIME,isAdult:false){id startDate{year} format status episodes nextAiringEpisode{episode}}}}",
+        variables: { ids: numbers },
+      }),
+    });
+    const page = JSON.parse((await bounded(response, 2 ** 20)).toString()).data?.Page?.media;
+    if (!Array.isArray(page) || page.length > numbers.length) throw Error("BAD_SERIES");
+    const result = new Map<
+      string,
+      { year: number; total?: number; released: number; finished: boolean }
+    >();
+    for (const raw of page) {
+      const row = item.omit({ title: true, relations: true }).safeParse(raw);
+      if (!row.success) continue;
+      const { id, startDate, format, status, episodes, nextAiringEpisode } = row.data;
+      if (!numbers.includes(id) || !startDate.year || !["TV", "TV_SHORT", "ONA"].includes(format ?? ""))
+        continue;
+      const finished = status === "FINISHED";
+      const released = finished
+        ? episodes
+        : status === "RELEASING"
+          ? (nextAiringEpisode?.episode ?? 1) - 1
+          : 0;
+      if (!released || released > 10000 || (episodes && released > episodes)) continue;
+      const key = "anilist:" + id;
+      if (result.has(key)) throw Error("BAD_SERIES");
+      result.set(key, { year: startDate.year, total: episodes ?? undefined, released, finished });
+    }
+    return result;
+  }
   async search(query: string): Promise<Title[]> {
     if (!query.trim() || query.length > 120) throw Error("INVALID_QUERY");
     const r = await this.http("https://graphql.anilist.co", {

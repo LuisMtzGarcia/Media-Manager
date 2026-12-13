@@ -114,3 +114,5 @@
 - [x] M30 Expose review, approval and cancellation through chat, CLI and private API
 - [x] M31 Validate controlled acquisitions and recovery, document live gaps
 - [x] M32 Verify serial selections in the same torrent and the complete search-to-library transfer
+- [x] M33 Monitor exact anime entries and fetch aired TV seasons for confirmed choices
+- [ ] M34 Expose bounded provider, search queue and transfer diagnostics

@@ -1,4 +1,5 @@
 import { command, control, instructions } from "./controls";
+import { Releases } from "./releases";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
@@ -14,22 +15,68 @@ export class Requests {
     private state: State,
     private provider: (name: string) => MetadataProvider = (name) =>
       name === "anilist" ? new AnimeMetadata() : new Metadata(name),
+    private releases = new Releases(state),
   ) {}
+  private async prepareSeason(id: string, season: number) {
+    try {
+      await this.releases.refresh(id, season);
+      return true;
+    } catch {
+      await this.state.event("METADATA_FAILED", undefined, "tmdb");
+      return false;
+    }
+  }
   async handle(actor: string, mid: string, raw: string, storage?: string): Promise<Reply> {
     if (!actor || !mid || raw.length > 500) throw Error("INVALID_MESSAGE");
     const lookup = raw.trim().match(/^\/lookup\s+(anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
     let found: string[] | undefined;
     let lookupError: string | undefined;
-    if (lookup) {
+    const followup =
+      process.env.TMDB_TOKEN &&
+      raw
+        .trim()
+        .match(
+          /^(?:(?:download|get)\s+)?(?:the\s+)?(next season|(?:first|second|third) season|season\s+(\d{1,3})|rest|continue|more|finish(?: the season)?)\s*[.!]?$/i,
+        );
+    if (lookup || followup) {
       const cached = await this.state.pool.query(
         "select reply from messages where actor=$1 and mid=$2",
         [actor, mid],
       );
       if (cached.rowCount) return cached.rows[0].reply;
+    }
+    if (followup) {
+      const ctx: Context | undefined = (
+        await this.state.pool.query("select context from conversations where actor=$1", [actor])
+      ).rows[0]?.context;
+      if (ctx?.current?.startsWith("tmdb-tv:")) {
+        const action = followup[1].toLowerCase(),
+          ordinal = ["first season", "second season", "third season"].indexOf(action);
+        const season =
+          action === "next season"
+            ? (ctx.season ?? 1) + 1
+            : ordinal >= 0
+              ? ordinal + 1
+              : followup[2]
+                ? Number(followup[2])
+                : (ctx.season ?? 1);
+        if (season >= 1 && season <= 200) await this.prepareSeason(ctx.current, season);
+      }
+    }
+    if (lookup) {
       try {
         found = (await enrich(this.state, this.provider(lookup[1].toLowerCase()), lookup[2]))
           .map((t) => t.id)
           .slice(0, 8);
+        if (lookup[1].toLowerCase() === "tmdb") {
+          const matches = await Promise.all(
+            found.map(async (id) => !id.startsWith("tmdb-tv:") || (await this.prepareSeason(id, 1))),
+          );
+          if (matches.some((x) => !x)) {
+            found = found.filter((_, i) => matches[i]);
+            lookupError = "Could not verify all TV seasons. Try /lookup tmdb again.";
+          }
+        }
       } catch (error) {
         lookupError =
           error instanceof Error && /^(METRON_CONFIG|TMDB_CONFIG|RATE_LIMIT)$/.test(error.message)
@@ -65,6 +112,7 @@ export class Requests {
             await Promise.all(found.map((id) => title(db, id))),
           );
       } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
+      if (lookupError && found?.length) result.text += "\n" + lookupError;
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
