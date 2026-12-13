@@ -9,3 +9,7 @@ The supplied goal is the requirements baseline (REQUIREMENTS.md). No prior code 
 5. Reconcile all sections against test evidence and manual blockers. Report via PROGRESS, TESTING and RESUME.
 
 Future only (§17) reserve a separate library, storage, authentication, iPad streaming and hidden entry with future URL/JSON intake. Exclude from both scanners. No implementation or sourcing research.
+
+## Acquisition rollout M22–M31
+
+Use confirmed requests to drive persistent release discovery. Try aliases, packs, alternate indexers and optional broader web search in the same pass. Recheck unresolved searches daily for 30 days. Keep discovery separate from source authorization. Scope trust to the user, media kind and identified publisher, uploader or feed. Prefer the highest viable compliant candidate. Select requested files and require explicit whole-archive consent for extras. Verify transfers and library scans before notifying. See [Acquisition](ACQUISITION.md) for deployed controls and [Testing](TESTING.md) for evidence.

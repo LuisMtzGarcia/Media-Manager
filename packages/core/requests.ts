@@ -1,4 +1,6 @@
 import { command, control, instructions } from "./controls";
+import { AnimeMetadata } from "./anime";
+import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
 import { isXkcd, label, sample, type Title } from "./catalog";
 import type { State } from "./state";
@@ -8,9 +10,33 @@ export type Reply = { text: string; request?: string };
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
 export class Requests {
-  constructor(private state: State) {}
+  constructor(
+    private state: State,
+    private provider: (name: string) => MetadataProvider = (name) =>
+      name === "anilist" ? new AnimeMetadata() : new Metadata(name),
+  ) {}
   async handle(actor: string, mid: string, raw: string, storage?: string): Promise<Reply> {
     if (!actor || !mid || raw.length > 500) throw Error("INVALID_MESSAGE");
+    const lookup = raw.trim().match(/^\/lookup\s+(anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
+    let found: string[] | undefined;
+    let lookupError: string | undefined;
+    if (lookup) {
+      const cached = await this.state.pool.query(
+        "select reply from messages where actor=$1 and mid=$2",
+        [actor, mid],
+      );
+      if (cached.rowCount) return cached.rows[0].reply;
+      try {
+        found = (await enrich(this.state, this.provider(lookup[1].toLowerCase()), lookup[2]))
+          .map((t) => t.id)
+          .slice(0, 8);
+      } catch (error) {
+        lookupError =
+          error instanceof Error && /^(METRON_CONFIG|TMDB_CONFIG|RATE_LIMIT)$/.test(error.message)
+            ? error.message
+            : "Metadata provider unavailable.";
+      }
+    }
     return this.state.tx(async (db) => {
       await db.query("insert into conversations(actor) values($1) on conflict do nothing", [actor]);
       const ctx: Context = (
@@ -18,7 +44,27 @@ export class Requests {
       ).rows[0].context;
       const prior = await db.query("select reply from messages where actor=$1 and mid=$2", [actor, mid]);
       if (prior.rowCount) return prior.rows[0].reply;
-      const result = await this.interpret(db, actor, ctx, raw.trim(), storage);
+      let result: Reply;
+      if (/^\/lookup\b/i.test(raw.trim())) {
+        delete ctx.choices;
+        if (!found?.length)
+          result = {
+            text:
+              lookupError ??
+              (found
+                ? "No matching released titles."
+                : "Use /lookup anilist, mangabaka, metron or tmdb followed by a title."),
+          };
+        else
+          result = await this.interpret(
+            db,
+            actor,
+            ctx,
+            "",
+            storage,
+            await Promise.all(found.map((id) => title(db, id))),
+          );
+      } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
@@ -30,6 +76,7 @@ export class Requests {
     ctx: Context,
     text: string,
     storage?: string,
+    selected?: Title[],
   ): Promise<Reply> {
     if (command.test(text)) return { text: await control(db, actor, text) };
     if (/^\/(start|help)$/i.test(text))
@@ -100,14 +147,18 @@ export class Requests {
       .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
       .trim();
     const contextual = next || more || ((explicit || one) && !clean);
-    const items = contextual
-      ? ctx.current
-        ? [await title(db, ctx.current)]
-        : []
-      : await this.state.search(db, clean);
+    const items =
+      selected ??
+      (contextual
+        ? ctx.current
+          ? [await title(db, ctx.current)]
+          : []
+        : await this.state.search(db, clean));
     if (!items.length)
       return {
-        text: contextual ? "Confirm a title first." : "No reliable match. Include a year or media type.",
+        text: contextual
+          ? "Confirm a title first."
+          : "No reliable match. Include a year or media type, or use /lookup with anilist, mangabaka, tmdb or metron and the title.",
       };
     const choices: Offer[] = [],
       lines: string[] = [];

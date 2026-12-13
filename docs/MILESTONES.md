@@ -112,4 +112,4 @@
 - [x] M28 Route all five categories through the existing publication pipeline
 - [x] M29 Verify drift, cooldown, alternate providers, daily search and expiry
 - [x] M30 Expose review, approval and cancellation through chat, CLI and private API
-- [ ] M31 Validate controlled acquisitions and recovery, document live gaps
+- [x] M31 Validate controlled acquisitions and recovery, document live gaps

@@ -27,6 +27,10 @@ The misspelling should produce three runs. The episode request creates a six-sec
 
 Keep .env private. Never paste the file into chat. These are development services. Access from another device requires separate private networking and non-admin accounts.
 
+## Search for a release
+
+Open **Media Manager.cmd** and enter `Download Superior Spider-Man 2013 issue 1` or `/lookup anilist Frieren`. Confirm the intended choice, then use `/searches`, `/results ID` and `/why ID KEY`. Ordinary requests start in discovery mode. Use `/cancel ID` to stop a test. Read the [acquisition guide](docs/ACQUISITION.md) for the five workflows, permission checks and how to enable an approved transfer. The xkcd example below works without a source manifest.
+
 ## Connect Telegram and try a real download
 
 1. In [@BotFather](https://t.me/BotFather) send `/newbot`. Choose a display name and a unique username ending in `bot`. Use a new dedicated bot. See [Telegram's guide](https://core.telegram.org/bots/features#creating-a-new-bot).

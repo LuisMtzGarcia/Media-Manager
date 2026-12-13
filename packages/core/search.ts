@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { Discovery, failure } from "./discovery";
-import { type Hit, type Target, decide, identity } from "./selection";
+import { type Hit, type Target, decide, fingerprint, identity } from "./selection";
 import { grants, authorizedHits, type Grant } from "./grants";
 import { journal } from "./controls";
 
@@ -103,6 +103,15 @@ export class Searches {
     ).rows;
     const top = choices.find((r) => !r.release.grant || s.units.includes(r.release.coverage[0]));
     if (!top) {
+      if (s.phase === "transferring") {
+        return this.set(
+          s,
+          "searching",
+          "No remaining approved candidates. Checking other sources.",
+          1,
+          false,
+        );
+      }
       const result = await this.state.pool.query(
         "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
         [s.request],
@@ -291,7 +300,14 @@ export class Searches {
         const records = await this.load();
         if (s.phase !== "transferring" || !s.attempt) {
           const available = authorizedHits(s, records);
-          const full = s.units.every((n) => available.some((h) => h.coverage?.includes(n)));
+          const excluded = new Set(
+            (
+              await client.query("select key from discoveries where request=$1 and rejected", [id])
+            ).rows.map((r) => r.key),
+          );
+          const full = s.units.every((n) =>
+            available.some((h) => !excluded.has(fingerprint(h)) && h.coverage?.includes(n)),
+          );
           const check = async () =>
             !!(
               await this.state.pool.query(

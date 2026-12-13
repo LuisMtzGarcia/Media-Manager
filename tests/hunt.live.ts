@@ -144,3 +144,118 @@ test("daily retries expire, retry reopens and layout drift opens independent bre
     await source.fetchPage(id, "test-html", "https://example.invalid", () => []);
     assert.equal(calls, 4);
   }));
+test("failed trusted releases fall back in quality order, then expand discovery without reviving a rejection", () =>
+  sandbox(async (s) => {
+    const r = new Requests(s),
+      actor = "local";
+    const ask = async (text: string) => r.handle(actor, crypto.randomUUID(), text);
+    await ask("Download Superior Spider-Man 2013 issue 1");
+    const id = (await ask("yes")).request;
+    assert.ok(id);
+    const entries = manifest(
+      [10, 20].map((quality) => ({
+        title: "superior-2013",
+        year: 2013,
+        kind: "comic",
+        season: 1,
+        unit: 1,
+        name: "Issue " + quality,
+        authorized: true,
+        bytes: 90,
+        issuer: "Example",
+        via: { type: "local", file: "comic" + quality + ".cbz" },
+        sha256: String(quality).repeat(32),
+        quality,
+      })),
+    );
+    const discovery = new Discovery(s);
+    let searches = 0;
+    discovery.collect = async () => {
+      searches++;
+      return {
+        hits: [
+          { provider: "getcomics", ref: "/test/alternative/", name: "Superior Spider-Man #1 (2013)" },
+        ],
+        notes: [],
+      };
+    };
+    const transfers: number[] = [];
+    const engine = new Searches(
+      s,
+      {
+        transfer: async (job) => {
+          transfers.push(Number(job.rule.quality));
+          throw Error("CHECKSUM");
+        },
+        stop: async () => {},
+      },
+      discovery,
+      async () => entries,
+    );
+    await engine.run(id);
+    const key = (await s.pool.query("select key from discoveries order by priority limit 1")).rows[0]
+      .key;
+    await ask("/trust " + id + " " + key);
+    await ask("/acquire " + id);
+    for (let i = 0; i < 4; i++) {
+      await s.pool.query("update searches set due=now()");
+      await engine.run(id);
+    }
+    assert.deepEqual(transfers, [20, 10]);
+    assert.equal(searches, 1);
+    assert.equal((await s.pool.query("select phase from searches")).rows[0].phase, "review");
+    assert.equal((await s.pool.query("select * from discoveries where rejected")).rowCount, 2);
+  }));
+test("provider failure still searches aliases, packs, alternate indexers and the web without sending grants", () =>
+  sandbox(async (s) => {
+    const oldP = process.env.PROWLARR_KEY,
+      oldW = process.env.BRAVE_SEARCH_KEY;
+    process.env.PROWLARR_KEY = "private-test";
+    process.env.BRAVE_SEARCH_KEY = "private-web";
+    try {
+      const d = new Discovery(s);
+      const urls: URL[] = [];
+      d.fetchPage = async (_request, provider, url, parse, headers) => {
+        urls.push(new URL(url));
+        if (provider.startsWith("getcomics")) throw Error("ACCESS_REQUIRED");
+        if (provider === "prowlarr-directory")
+          return parse(
+            JSON.stringify([
+              { id: 4, protocol: "torrent", enable: true, name: "Example" },
+              { id: 5, protocol: "torrent", enable: false, name: "Disabled" },
+            ]),
+          );
+        if (provider === "web") {
+          assert.equal(headers?.["X-Api-Key"], undefined);
+          return parse(
+            JSON.stringify({
+              web: {
+                results: [{ url: "https://example.org/item?secret=abc", title: "Signal Harbor #1" }],
+              },
+            }),
+          );
+        }
+        assert.equal(headers?.["X-Api-Key"], "private-test");
+        return parse("[]");
+      };
+      const result = await d.collect(
+        crypto.randomUUID(),
+        {
+          data: { id: "a", name: "Signal Harbor", aliases: ["Port Signals"], kind: "comic", year: 2026 },
+          season: 1,
+          units: [1],
+        },
+        async () => true,
+      );
+      assert.ok(urls.some((u) => u.searchParams.get("query") === "Port Signals"));
+      assert.ok(urls.some((u) => u.searchParams.get("query") === "Signal Harbor Complete"));
+      assert.ok(urls.every((u) => !u.searchParams.getAll("indexerIds").includes("5")));
+      assert.ok(result.hits.some((h) => h.origin === "example.org" && !h.grant));
+      assert.doesNotMatch(JSON.stringify(result), /secret|private-test|private-web/);
+    } finally {
+      if (oldP === undefined) delete process.env.PROWLARR_KEY;
+      else process.env.PROWLARR_KEY = oldP;
+      if (oldW === undefined) delete process.env.BRAVE_SEARCH_KEY;
+      else process.env.BRAVE_SEARCH_KEY = oldW;
+    }
+  }));

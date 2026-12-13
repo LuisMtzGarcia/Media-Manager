@@ -65,6 +65,8 @@ export function identity(h: Hit) {
   return h.issuer ? h.provider + "/" + h.issuer : undefined;
 }
 export function fingerprint(h: Hit) {
+  // The same authorized file can appear via several listings or vanish from the index.
+  if (h.grant) return digest("manifest/" + h.grant).slice(0, 24);
   return digest(
     JSON.stringify([
       h.provider,

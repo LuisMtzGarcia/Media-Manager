@@ -1,0 +1,70 @@
+# Finding and approving releases
+
+## Try a search
+
+Open **Media Manager.cmd** or use the paired private bot. Type `Download Superior Spider-Man 2013 issue 1`. Check the title, year and scope, then confirm the offer. Use `/searches` for the request ID, then `/results ID` and `/why ID KEY`. The first eight characters of a request and first twelve of a release key work when unique. Search results can take several minutes because the worker spaces requests to each site. Use `/cancel ID` to stop a test. Plain `cancel` clears an unconfirmed offer.
+
+For a title outside the catalog, use a lookup below. A lookup offers choices. Reply with the number to confirm the displayed scope, or cancel and request a particular unit by name. Local chat and Telegram have separate requests and trust decisions. The installed library is shared.
+
+| Media | Find the title | Release search and checks |
+| --- | --- | --- |
+| Comic | Built-in examples or `/lookup metron Title` | [GetComics](https://getcomics.org/find-comic/) RSS, then HTML. Search run year, issue number, aliases and collections. Inspect detail links. Intermediate buttons are held for review. |
+| Manga | `/lookup mangabaka One Piece` | [Nyaa](https://nyaa.si/help) English literature, chapters, volumes, digital releases and packs. Volume numbers alone cannot establish chapter coverage or translation. |
+| Movie | `Download Transformers 2007` or `/lookup tmdb Title` | Enabled torrent indexers via [Prowlarr](https://prowlarr.com/docs/api/) plus [Internet Archive](https://archive.org/developers/md-read.html) title and year metadata. Check year, edition, resolution, remux, audio and subtitles. |
+| TV | `./mm.ps1 lookup tmdb 'Title'` then `./mm.ps1 refresh tmdb-tv:123 1` with the actual series ID and season, then request it in chat | Search season, episode, aliases and complete packs through enabled indexers. Archive title and collection hits need episode mapping. Refresh each desired season for its aired episode list. |
+| Anime | `/lookup anilist Frieren` | [AniList](https://docs.anilist.co/guide/terms-of-use) separates movies and series. Nyaa English anime search covers SxxExx, batches and BD. Each AniList series has its own ID. Absolute numbering beyond season one requires a verified catalog offset. |
+
+The default sample is three issues or chapters, or up to six episodes based on available season metadata. Generated demos and the licensed xkcd sampler have dedicated sources. New confirmed requests for missing ordinary units create durable searches. Older pending imports remain available for manual binding.
+
+## Review a request
+
+- `/results ID 2` shows the second page. `/history ID` shows attempts, limits and decisions. `/providers` lists observed provider health. A disabled connector will not appear as a successful source.
+- `/template ID KEY UNIT` returns an **unauthorized draft** for one unit. It may include a discovered torrent hash or direct PixelDrain ID. Verify the actual release and permissions before editing the local file described below. A raw web result or indexer label never grants trust.
+- `/retry ID` reruns discovery after editing sources. Listings are cached for one hour. Use the **new** key from `/results` for the verified entry. Use `/approve ID KEY` for one release or `/trust ID KEY` for that named issuer, transport and media type. Unknown issuers require one-time approval. `/revoke ID KEY` removes standing trust. Use `/reject ID KEY` to exclude a specific release, including any prior one-time approval.
+- `/pack ID KEY` permits an indivisible archive after the entire byte count is shown. This is separate from source approval. For selectable torrents only the requested index is enabled and checked. Units sharing one hash run serially.
+- `/acquire ID` enables transfer **for this request**. Once enabled, exact approved files can proceed automatically. Missing permission, wrong identity, unverified subtitles and ambiguous coverage remain on hold. A failed candidate can fall back to another approved compliant file. No automatic downgrade of requirements.
+- `/cancel ID` stops discovery and requests a stop for managed transfers. Existing media, partial files and queued library processing are retained. `/retry ID` explicitly reopens cancelled or expired searches. Check the enabled flag when reopening.
+
+The initial search tries alternative names, pack patterns and configured services within daily budgets. A miss or unresolved review runs again after 24 hours until the 30-day deadline. The process must be running. Overdue work resumes on restart. The per-host budget is 30 requests per search per day. [Nyaa access](https://nyaa.si/robots.txt) is spaced at least 5.5 seconds apart in discovery. Rate limits and access challenges trigger a cooldown. Three parser failures pause the adapter for an hour. Other providers continue. Inspect the alert and compare current metadata against parser fixtures before changing selectors.
+
+## Supply verified sources
+
+Keep a UTF-8 JSON array in the private, ignored `.runtime/sources.json`. The file is global to this installation. Each entry binds a title ID, year, type, season and requested unit to exact permitted bytes. The issuer is an owner-verified publisher, uploader or curated feed identifier. Include the indexer or domain in that identifier when names can collide. Omit it for an unknown issuer. Never copy an uploader claim into a trusted entry without checking it.
+
+The following **incomplete** draft deliberately fails validation. Replace the example values with the real identity, byte count, lowercase SHA-256 and permitted source. Set authorized to true only after verification. Keep drafts outside the active file until complete. A malformed file pauses selection.
+
+```json
+[
+  {
+    "title": "superior-2013",
+    "kind": "comic",
+    "year": 2013,
+    "season": 1,
+    "unit": 1,
+    "name": "Owner copy issue 1",
+    "authorized": false,
+    "bytes": null,
+    "sha256": "",
+    "via": { "type": "local", "file": "owned.cbz" }
+  }
+]
+```
+
+Use `./mm.ps1 intake owned.cbz` for a local file under the enrolled volume's Downloads/Complete. See [Operations](OPERATIONS.md) for evidence and file preparation. Source variants are defined in [grants.ts](../packages/core/grants.ts).
+
+| Transport | Required via fields |
+| --- | --- |
+| local | file is a single leaf in Downloads/Complete |
+| pixeldrain | ids is an array of one to three authorized IDs for identical book bytes |
+| mega | path is a permitted absolute CBZ path in an existing signed-in MEGAcmd account |
+| torrent | hash is the 40-character lowercase v1 info hash, index is the zero-based wanted file, path is its exact torrent-relative path. Optional file names a matching .torrent in Complete. Without it a hash-only magnet is used. Bytes and SHA-256 describe the selected file. |
+
+Books are capped at 128 MiB. For a ZIP or RAR pack add an archive object with format, exact CBZ member name and member sha256. The outer entry must specify the whole archive size and hash. For a flat CBR of pages use `"archive":{"format":"cbr"}`. The original remains on disk. Manga volumes require independently verified English chapter coverage. Videos require a local MKV or selected torrent file and a sidecar leaf naming the hash-bound subtitle evidence. The [intake guide](OPERATIONS.md) documents the full English and Latin American Spanish tracks. A title match alone cannot establish these conditions.
+
+## Local setup and limits
+
+- For a fresh checkout after bootstrap, run `./scripts/archives.ps1` for the pinned 7-Zip tool. For optional private Prowlarr run `./scripts/prowlarr-tools.ps1` and `./scripts/indexer-setup.ps1` before starting the worker. These scripts install under .tools, configure the separate private profile and test Nyaa. Normal launch reuses the profile. The 1337x connector encountered an access challenge and remains disabled.
+- Optional `BRAVE_SEARCH_KEY` in .env enables [broader web discovery](https://api-dashboard.search.brave.com/documentation/quickstart). Search terms leave the PC. Results retain a title, domain and fingerprint. Review new sources manually. TMDB and Metron also need credentials. No keys are required for the built-in sampler.
+- Production torrents require a dedicated [qBittorrent v5 Web API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) session on 127.0.0.1 port 8081, with `QBIT_SID` supplied privately to the worker. Disable external programs. A session can expire. A separate loopback-only test with generated bytes and a local peer is available through `./scripts/test-torrent.ps1` when qBittorrent is closed. The test leaves the normal profile alone.
+- Operator API on 127.0.0.1 port 3210 accepts POST /v1/searches with bearer OPERATOR_TOKEN, JSON fields id (a fresh UUID for each command, reused on retry) and command (a review command such as /searches). It acts as local chat. Diagnostics and MCP remain read-only. Never send local keys through Telegram.
+- Run `./scripts/start.ps1` after reboot. Restart the affected processes after changing their environment. No public ports, automatic transfers from scraped listings or automatic Windows startup are enabled.

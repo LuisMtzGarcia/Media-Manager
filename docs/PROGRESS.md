@@ -55,3 +55,5 @@
 2026-12-12 M25/M29. Private Prowlarr 3.1.0.5799 verified on loopback with Nyaa. App parsed 75 results. Isolated qBittorrent 5.0.3 transferred a generated file from a local peer with the second file skipped, then shut down. Nine focused checks passed including operator authentication, retry expiry and AniList absolute mapping. Live AniList returned 28 episodes for 154587.
 
 2026-12-13 M27/M30. Private operator controls tested with separate authorization. Source drafts remain unauthorized. Live Archive searches returned 20 Big Buck Bunny year matches and 50 Computer Chronicles title hits, subject to review. Fixed trailing empty RAR listing field, verified original checksums, conversion, hostile member rejection and mirror fallback. 39 unit checks passed.
+
+2026-12-13 M31. Confirmed release searches in all five categories. 39 unit, 22 integration including the opt-in xkcd test and three browser checks passed. The live discovery and isolated torrent tests passed separately. Verified operator access, one search worker, no failed or active jobs, local services bound to loopback, and the original After Hours process still running.

@@ -62,7 +62,7 @@ The four [xkcd](https://xkcd.com/) issues by Randall Munroe are for personal use
 
 ## Provider commands and credentials
 
-Add only your own credentials to .env, one KEY=value per line. Never put secrets in arguments. Network adapters are opt-in. Use sources you have permission to obtain. The requester must review provenance. Searches and metadata do not authorize transfers.
+Add only your own credentials to .env, one KEY=value per line. Never put secrets in arguments. Confirmed searches can send title queries to the configured metadata and discovery services. Use sources you have permission to obtain. The requester must review provenance. Searches and metadata do not authorize transfers.
 
 | Command after ./mm.ps1 | Behavior |
 | --- | --- |
@@ -79,9 +79,9 @@ Add only your own credentials to .env, one KEY=value per line. Never put secrets
 | subtitles <tmdb-id> <release> | Lists OpenSubtitles candidates. Requires OPENSUBTITLES_KEY and sometimes OPENSUBTITLES_TOKEN. |
 | sub-get <file-id> <runtime-seconds> | Uses provider quota. Saves an original for review. Only use with a permitted file and available free quota. |
 | sync reference.srt candidate.srt <runtime-seconds> | Runs ALASS against an already timed reference. Keeps inputs, reports 95th percentile start difference and saves a new file for review. |
-| telegram | Start the optional long-poller with TELEGRAM_TOKEN and TELEGRAM_USERS set to comma-separated numeric IDs. Use only one poller. Keep the worker configured with the same values. |
+| telegram | Start the optional long-poller with TELEGRAM_TOKEN and TELEGRAM_USERS set to comma-separated numeric IDs. Use one poller. Telegram.cmd loads the separate pairing file for the listener. |
 
-GetComics, Nyaa and 1337x have no built-in crawler. Use supported indexer configurations or owner-approved direct references where permitted. Offline tests cover the adapters, not the access rights of any third-party site.
+See [Acquisition](ACQUISITION.md) for GetComics, Nyaa, AniList, Prowlarr, Internet Archive, optional Brave search, source manifests, review commands and the operator API. The private indexer profile supplies its own key to the launcher and worker. The 1337x connector remains disabled after an access challenge.
 
 ## Releases and reading order
 
