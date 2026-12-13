@@ -1,6 +1,6 @@
-# Media Manager on 12 December 2026
+# Media Manager on 13 December 2026
 
-**Telegram update** — The [pairing launcher and download guide](../README.md#connect-telegram-and-try-a-real-download) supersede the setup and source limits in the original report below. The worker supports four licensed xkcd issues. Issue 4 passed a live download and Komga retrieval with simulated messaging. The latest run passed 31 unit and 15 integration checks. Live owner pairing is pending. The earlier browser checks remain separate.
+**Release discovery is running.** See [Acquisition](ACQUISITION.md) for the workflows and [Telegram setup](../README.md#connect-telegram-and-try-a-real-download) for the owner test. Use `/lookup anilist Frieren` or `Download Superior Spider-Man 2013 issue 1` in local chat, confirm the intended scope and check `/searches`. The live metadata test reached review for all five categories. The full transfer and library tests used generated files. A real xkcd issue passed with simulated messaging. Live Telegram is unpaired.
 
 **The local workflow is usable.** Open **Media Manager.cmd** from the [project folder](../). Enter `What is downloading?` to see seven generated units. To run a fresh test, enter `Download Harbor Lights episode 2` and then `yes`. Leave chat open until it announces discovery in Jellyfin. The [quick start](../README.md) has sign-in instructions. After Windows restarts, connect ExtHDD and run `./scripts/start.ps1` first.
 
@@ -13,11 +13,12 @@
 | [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. The owner can choose a direction after trying them. |
 | Diagnostics on port 3210 | Authenticated, bounded reports. Run `./mm.ps1 diag summary`. A local 30-request sample for five jobs gave a 95th percentile of 1.83 ms. This is a small idle-host measurement. |
 | PostgreSQL 17.12 on 15432 and Memurai Developer on 16379 | Restarted both and recovered queued work. The continuous BullMQ worker was idle with one delayed monitor and zero failed jobs at the last check. |
-| LocalAI-Lab on 8080 | Existing fast model with a 16,384-token context. Optional spelling and diagnostic suggestions. Confirmation and catalog checks remain mandatory. |
+| Prowlarr on 9696 | Private profile with Nyaa. Live metadata parsed. 1337x access challenge, left disabled. |
+| LocalAI-Lab on 8080 | Offline at final health check. The optional local review during this rollout used 987 prompt tokens and 140 completion tokens. Discovery and decisions work independently. |
 
 All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.
 
-**45 checks passed with zero failures and zero skips** across 28 unit checks, 14 integration checks and 3 Edge browser runs. The integrations include mock providers and injected faults. The tablet runs use emulation. A separate export of commit b0164bb built using 211 cached packages and reran the 28 unit checks. Strict TypeScript, lint and dependency audit passed. See the [verification ledger](TESTING.md) for procedures and [progress log](PROGRESS.md) for the sequence.
+**66 checks passed across the recorded runs.** 39 unit, 22 integration including simulated Telegram with xkcd, three Edge browser runs, one five-category remote discovery test and one isolated qBittorrent test. The latter used a generated torrent, private temporary profile and loopback peer. TypeScript, lint and dependency audit passed. See [verification](TESTING.md) for commands and [progress](PROGRESS.md) for earlier runs.
 
 ## Scope and remaining work
 
@@ -25,25 +26,40 @@ All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool star
 | --- | --- |
 | M00–02, M04–05, M07–08 | Verified local project recovery, runtime, logging, storage controls, title matching, conversation and replay. A typo in Superior Spider-Man prompted three distinct runs. |
 | M03 | PostgreSQL and a Redis-compatible queue work on Windows. Memurai Developer has a ten-day uptime limit. Docker and WSL are absent. Validate the included Compose option with Redis OSS before relying on it. |
-| M06, M09–11 | MangaBaka search and a cover download worked. Approved CBZ intake, edition coverage, chapter progress and Komga work. Live commercial providers, automatic discovery-to-transfer matching, physical edition replacement and Tachimanga progress remain open. |
+| M06, M09–11 | MangaBaka search and a cover download worked. Approved CBZ intake, edition coverage, chapter progress and Komga work. Live credentialed providers, physical edition replacement and Tachimanga progress remain open. |
 | M12–14 | Video inspection, subtitle timing and Jellyfin were exercised. Dolby profiles and Atmos classification used synthetic metadata. No real Profile 7 conversion, device playback or physical AirPods verification. External MKVs require measured full English and Spanish SRT evidence. |
 | M15 | Private allowlisting, polling, duplicate updates and retries tested with simulated transport. Live delivery awaits the bot and owner chat. |
 | M16–17 | Verified sampling, continuation, hourly reconciliation, interrupted jobs, discovery and notification recovery. Monitoring uses known releases, a local edition feed or configured TMDB seasons. |
 | M18 | [Network procedure](NETWORK.md) ready. Ethernet negotiated 100 Mbps. Check the cable and gigabit port before buying mesh. Measure the actual player path and peak bitrate. Private remote access requires owner enrollment. |
 | M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. Final UI selection and the separate future library remain deferred. |
+| M22–31 | Persistent searches, alternate queries, drift checks, read-only listings, ranking, operator and chat controls, authorization, selective transfer, archive conversion and library scans verified within the limits below. |
 
-[Milestones](MILESTONES.md) maps the [original requirements](REQUIREMENTS.md) to checks. The [operations guide](OPERATIONS.md) covers owner-approved files. **Only generated titles have automatic sources.** Other titles need a specifically approved file or a separate authorized transfer and binding. Provider search alone cannot authorize a download.
+[Milestones](MILESTONES.md) maps the [original requirements](REQUIREMENTS.md) to checks. The [operations guide](OPERATIONS.md) covers owner-approved files. Generated titles and the four licensed xkcd sampler issues have built-in sources. Other transfers require exact owner-authorized source entries, scoped consent and acquisition enabled for the request. Manual binding is also supported. Provider search alone cannot authorize a download.
 
 ## Decisions and known limits
 
 - Strict NestJS modules share PostgreSQL state. BullMQ schedules and delivers work. The worker rechecks durable state and published hashes on recovery. Deterministic matching works offline. See [decisions](DECISIONS.md).
 - State is on the SSD. Managed media, copies, covers and quarantine are under D:/MediaManager on the verified Toshiba USB volume. Free space was about 1.919 TB. A real unplug during writing was not attempted. No automatic media deletion. Conflicting partials can require manual review.
-- Discovery is bounded to 2,000 books per collection and the newest 100 video items. An older item can remain pending. Telegram can repeat a notice if interrupted after sending and before committing. Generated archives, staging and failure fixtures remain for inspection.
-- Credentials belong only in the ignored local .env. See [blockers](BLOCKERS.md) for TMDB, Metron, OpenSubtitles, Prowlarr, qBittorrent, PixelDrain, MEGA, Tailscale and device prerequisites. No third-party accounts were connected.
+- Library scan verification is bounded to 2,000 books per collection and the newest 100 video items. An older item can remain pending. Telegram can repeat a notice if interrupted after sending and before committing. Generated archives, staging and failure fixtures remain for inspection.
+- Keep credentials private in the ignored .env and project runtime files. See [blockers](BLOCKERS.md) for TMDB, Metron, OpenSubtitles, Prowlarr, qBittorrent, PixelDrain, MEGA, Tailscale and device prerequisites. No third-party accounts were connected.
 
 **Next task — M15.** Pair using Telegram.cmd and test Download xkcd from the owner's private chat. No token should be pasted into this conversation.
 
-## Local work record
+## Acquisition commits
+
+```text
+91ddeed Licensed xkcd sampler
+0956f17 Telegram pairing
+5a33ec0 Persistent search state
+5905936 Discovery and deterministic classification
+be9f10c Scheduling and review gates
+7f827b3 Verified transfers and archive handling
+f61d5be Prowlarr, AniList and isolated torrent selection
+f222f31 Archive fallback, drafts and CBR conversion
+9dfac5b Chat lookup and fallback after approved releases fail
+```
+
+## Earlier local work record
 
 Ten metered local reviews and suggestions used 7,251 prompt and 1,366 completion tokens, 8,617 total. This excludes an incomplete call and unmetered application tests. Suggestions were reviewed against code and tests. No estimate of subscription savings.
 

@@ -6,4 +6,4 @@ Current work and next step — Pair the owner bot through Telegram.cmd for M15. 
 
 PowerShell from repo root, run . ./scripts/env.ps1 then pnpm test and pnpm lint. For live tests start ./scripts/infra.ps1 then pnpm integration. See TESTING for actual evidence.
 
-Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Last verified commit before this checkpoint was f222f31. Run git log -1 --oneline for the newest local checkpoint.
+Read PROGRESS for earlier work, DECISIONS for safety, MILESTONES and REQUIREMENTS for scope. See BLOCKERS for failures and owner actions. Latest verified implementation commit is 9dfac5b. Use git log -1 --oneline for any later documentation checkpoint.
