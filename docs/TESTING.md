@@ -70,3 +70,5 @@ Hardware evidence ends at the PC, USB drive and loopback servers. Neither emulat
 M22. Applied migration 004 twice. Isolated search transaction test passed for duplicate confirmations, shared assets and actor isolation. Fixed pending SQL alias, verified empty queue.
 
 M23/M24/M26. Live metadata only. GetComics RSS and HTML found six results for Superior Spider-Man 2013. Buttons led to intermediate pages. Nyaa English literature RSS and HTML returned seven for a volume query. Found submitter and two files on detail. Four unit checks and search integration passed. Build, lint and dependency audit clean.
+
+M29/M30 in progress. Verified owner-scoped reviews, source revocation, explicit extras, disabled-by-default acquisition, concurrent idempotency, alert delivery, daily expiry, retry and provider cooldown. Five integration checks passed. Added operator API with a distinct token.

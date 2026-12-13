@@ -1,0 +1,146 @@
+import { readFile, stat } from "node:fs/promises";
+import { z } from "zod";
+import { component } from "./storage";
+import { digest } from "./state";
+import type { Hit, Target } from "./selection";
+import { megaPath } from "./mega";
+const hex = z.string().regex(/^[a-f0-9]{64}$/);
+const label = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+const leaf = label.refine((s) => {
+  try {
+    return component(s) === s;
+  } catch {
+    return false;
+  }
+});
+const positive = z.number().int().positive().safe();
+const transport = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("local"), file: leaf }).strict(),
+  z
+    .object({
+      type: z.literal("pixeldrain"),
+      ids: z
+        .array(z.string().regex(/^[a-z0-9_-]{4,32}$/i))
+        .min(1)
+        .max(3),
+    })
+    .strict(),
+  z.object({ type: z.literal("mega"), path: z.string().max(400) }).strict(),
+  z
+    .object({
+      type: z.literal("torrent"),
+      hash: z.string().regex(/^[a-f0-9]{40}$/),
+      file: leaf.optional(),
+      index: z.number().int().nonnegative(),
+      path: z.string().max(480),
+    })
+    .strict(),
+]);
+const rule = z
+  .object({
+    title: label,
+    year: positive,
+    kind: z.enum(["comic", "manga", "movie", "tv", "anime", "animeMovie"]),
+    season: positive,
+    unit: positive,
+    issuer: label.optional(),
+    authorized: z.literal(true),
+    name: label,
+    bytes: positive,
+    sha256: hex,
+    via: transport,
+    sidecar: leaf.optional(),
+    quality: z.number().int().min(0).max(1000).optional(),
+    archive: z
+      .object({
+        member: label.optional(),
+        format: z.enum(["zip", "rar", "cbr"]),
+        sha256: hex.optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .superRefine((r, c) => {
+    const problem = () => c.addIssue({ code: "custom", message: "BAD_MANIFEST" });
+    const book = ["comic", "manga"].includes(r.kind);
+    if (book && r.bytes > 128 * 1024 ** 2) problem();
+    if (
+      !book &&
+      (r.archive ||
+        !r.sidecar?.endsWith(".json") ||
+        r.via.type === "mega" ||
+        r.via.type === "pixeldrain")
+    )
+      problem();
+    if (book && r.sidecar && !(r.kind === "manga" && r.sidecar.startsWith("volume-"))) problem();
+    if (r.archive?.member && !r.archive.sha256) problem();
+    if (r.via.type === "mega")
+      try {
+        megaPath(r.via.path);
+        if (r.archive) problem();
+      } catch {
+        problem();
+      }
+    if (r.via.type === "torrent") {
+      if (r.via.file && !r.via.file.toLowerCase().endsWith(".torrent")) problem();
+      try {
+        for (const name of r.via.path.split(/[\\/]/)) component(name);
+      } catch {
+        problem();
+      }
+    }
+  });
+export type Grant = z.infer<typeof rule>;
+export function manifest(value: unknown) {
+  return z.array(rule).max(2000).parse(value);
+}
+export async function grants() {
+  try {
+    const file = ".runtime/sources.json";
+    if ((await stat(file)).size > 2 * 1024 ** 2) throw Error("SIZE_LIMIT");
+    return manifest(JSON.parse(await readFile(file, "utf8")));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw Error("BAD_MANIFEST");
+  }
+}
+export function authorizedHits(target: Target, entries: Grant[], hits: Hit[] = []): Hit[] {
+  return entries
+    .filter(
+      (g) =>
+        g.title === target.data.id &&
+        g.year === target.data.year &&
+        g.kind === target.data.kind &&
+        g.season === target.season &&
+        target.units.includes(g.unit),
+    )
+    .map((g) => {
+      const via = g.via;
+      const source = hits.find((h) =>
+        via.type === "torrent"
+          ? h.infoHash === via.hash
+          : via.type === "pixeldrain" && via.ids.some((i) => h.mirrors?.includes("pixeldrain:" + i)),
+      );
+      const grant = digest(JSON.stringify(g));
+      return {
+        provider: via.type,
+        ref: source?.ref ?? grant.slice(0, 16),
+        origin: source?.provider,
+        name: g.name,
+        issuer: g.issuer,
+        infoHash: via.type === "torrent" ? via.hash : undefined,
+        seeds: source?.seeds,
+        grant,
+        coverage: [g.unit],
+        bytes: g.bytes,
+        extra: !!g.archive?.member,
+        quality: g.quality,
+      };
+    });
+}

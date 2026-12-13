@@ -1,0 +1,282 @@
+import type { PoolClient } from "pg";
+import { type State, digest } from "./state";
+import { Discovery, failure } from "./discovery";
+import { type Hit, type Target, decide, identity } from "./selection";
+import { grants, authorizedHits, type Grant } from "./grants";
+import { journal } from "./controls";
+
+type Search = Target & {
+  request: string;
+  actor: string;
+  attempt: number;
+  phase: string;
+  enabled: boolean;
+  revision: number;
+  summary: string;
+  expired: boolean;
+};
+export type Job = {
+  request: string;
+  actor: string;
+  asset: string;
+  revision: number;
+  key: string;
+  rule: Grant;
+  started: Date;
+  progress: number;
+  state: string;
+};
+export interface Transport {
+  transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
+  stop(job: Job): Promise<void>;
+}
+export class Searches {
+  constructor(
+    readonly state: State,
+    private transport: Transport,
+    private discovery = new Discovery(state),
+    private load = grants,
+  ) {}
+  async due() {
+    return (
+      await this.state.pool.query(
+        "select request from searches where phase in ('waiting','searching','transferring','review') and (due<=now() or expires<=now()) order by due limit 20",
+      )
+    ).rows as { request: string }[];
+  }
+  private async current(id: string) {
+    return (
+      await this.state.pool.query<Search>(
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
+        [id],
+      )
+    ).rows[0];
+  }
+  private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
+    return this.state.tx(async (db) => {
+      const found = await db.query(
+        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        [s.request, s.revision],
+      );
+      if (!found.rowCount) return false;
+      await callback(db);
+      return true;
+    });
+  }
+  private async set(s: Search, phase: string, summary: string, delay: number, alert = true) {
+    await this.change(s, async (db) => {
+      await db.query(
+        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now() where request=$1",
+        [s.request, phase, summary, delay],
+      );
+      if (s.summary !== summary || s.phase !== phase)
+        await journal(db, s.request, phase.toUpperCase(), summary, alert && s.summary !== summary);
+    });
+  }
+  private async save(s: Search, hits: Hit[], notes: string[]) {
+    const rows = decide(s, hits).slice(0, 300);
+    const payload = rows.map(({ hit, ...decision }, priority) => ({
+      key: decision.key,
+      release: hit,
+      decision,
+      priority,
+    }));
+    const done = await this.change(s, async (db) => {
+      await db.query("update searches set attempt=attempt+1,changed=now() where request=$1", [
+        s.request,
+      ]);
+      await db.query(
+        "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision",
+        [s.request, s.attempt + 1, JSON.stringify(payload)],
+      );
+      for (const n of notes) await journal(db, s.request, "QUERY", n);
+    });
+    if (done) s.attempt++;
+    return done;
+  }
+  private async choose(s: Search, entries: Grant[]) {
+    const choices = (
+      await this.state.pool.query(
+        "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts on ts.actor=$3 and ts.kind=$4 and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer') where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' order by priority,key",
+        [s.request, s.attempt, s.actor, s.data.kind],
+      )
+    ).rows;
+    const top = choices[0];
+    if (!top)
+      return this.set(
+        s,
+        "waiting",
+        "No viable match. Daily search for up to 30 days. See /history " + s.request.slice(0, 8) + ".",
+        86400,
+      );
+    const eligible = choices.filter((r) => r.release.grant && s.units.includes(r.release.coverage[0]));
+    const option = eligible.find((r) => r.accepted || r.trusted) ?? eligible[0] ?? top;
+    const h: Hit = option.release;
+    const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
+    const prompt = !h.grant
+      ? "Review source and permissions with /why " + key
+      : h.extra && !option.pack
+        ? "Indivisible archive, " + h.bytes + " bytes. To allow extras use /pack " + key
+        : !option.accepted && !option.trusted
+          ? "Approve once with /approve " +
+            key +
+            (identity(h)
+              ? " or trust " + identity(h) + " for " + s.data.kind + " with /trust " + key
+              : "")
+          : !s.enabled
+            ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
+            : "";
+    if (prompt) return this.set(s, "review", h.name.slice(0, 100) + " · " + prompt, 86400);
+    const rule = entries.find((g) => digest(JSON.stringify(g)) === h.grant);
+    if (!rule || !authorizedHits(s, [rule]).length)
+      return this.set(s, "searching", "Authorization changed. Rechecking sources.", 1, false);
+    const job = await this.state.tx(async (db) => {
+      const result = await db.query(
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+        [s.request, s.revision, s.data.id, s.season, rule.unit],
+      );
+      if (!result.rowCount) return;
+      const asset = result.rows[0].id;
+      const inserted = await db.query(
+        "insert into acquisition_steps(asset,request,key,state) values($1,$2,$3,'planned') on conflict(asset) do update set request=$2,key=$3,state='planned',changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
+        [asset, s.request, option.key],
+      );
+      if (inserted.rowCount)
+        await journal(db, s.request, "PLANNED", "Selected " + option.key + " for #" + rule.unit);
+      const row = (
+        await db.query("select * from acquisition_steps where asset=$1 and request=$2 and key=$3", [
+          asset,
+          s.request,
+          option.key,
+        ])
+      ).rows[0];
+      if (!row) return;
+      return {
+        request: s.request,
+        actor: s.actor,
+        revision: s.revision,
+        asset,
+        key: option.key,
+        rule,
+        started: row.progress_at,
+        progress: Number(row.progress),
+        state: row.state,
+      };
+    });
+    if (!job) return this.set(s, "transferring", "Another request is handling this unit.", 30, false);
+    const active = async () => {
+      const row = await this.state.pool.query(
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
+        [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
+      );
+      return !!row.rowCount && (await this.load()).some((g) => digest(JSON.stringify(g)) === h.grant);
+    };
+    try {
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      const status = await this.transport.transfer(job, active);
+      if (status === "pending")
+        return this.set(
+          s,
+          "transferring",
+          "Transfer in progress. See /results " + s.request.slice(0, 8),
+          10,
+          false,
+        );
+      await this.state.pool.query(
+        "update acquisition_steps set state='bound',changed=now() where asset=$1",
+        [job.asset],
+      );
+      return this.set(
+        s,
+        "transferring",
+        "Verified unit " + rule.unit + " queued for publication.",
+        1,
+        false,
+      );
+    } catch (e) {
+      const code = failure(e);
+      if (
+        [
+          "LOW_SPACE",
+          "VOLUME_OFFLINE",
+          "RATE_LIMIT",
+          "TRANSFER_BUSY",
+          "QBIT_CONFIG",
+          "MEGA_CONFIG",
+        ].includes(code)
+      )
+        return this.set(
+          s,
+          "transferring",
+          code + " · retry pending",
+          code === "RATE_LIMIT" ? 3600 : 300,
+        );
+      await this.transport.stop(job);
+      await this.state.pool.query(
+        "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
+        [job.asset, code],
+      );
+      if (code === "SEARCH_CHANGED") return;
+      await this.change(s, async (db) => {
+        await db.query("update discoveries set rejected=true where request=$1 and key=$2", [
+          s.request,
+          option.key,
+        ]);
+        await journal(db, s.request, code, "Release " + key + " held. Evaluating alternatives.", true);
+      });
+      return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
+    }
+  }
+  async run(id: string) {
+    const client = await this.state.pool.connect();
+    try {
+      if (
+        !(await client.query("select pg_try_advisory_lock(hashtextextended($1,55)) ok", [id])).rows[0].ok
+      )
+        return;
+      const s = await this.current(id);
+      if (!s) return;
+      if (!s.units.length)
+        return await this.set(s, "processing", "Waiting for library verification.", 0, false);
+      if (s.expired)
+        return await this.set(
+          s,
+          "expired",
+          "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
+          0,
+        );
+      try {
+        const records = await this.load();
+        if (s.phase !== "transferring" || !s.attempt) {
+          const available = authorizedHits(s, records);
+          const full = s.units.every((n) => available.some((h) => h.coverage?.includes(n)));
+          const check = async () =>
+            !!(
+              await this.state.pool.query(
+                "select 1 from searches where request=$1 and revision=$2 and phase<>'cancelled'",
+                [id, s.revision],
+              )
+            ).rowCount;
+          const { hits, notes } = full
+            ? { hits: [], notes: ["Curated manifest covers all missing units"] }
+            : await this.discovery.collect(id, s, check);
+          if (!(await this.save(s, [...authorizedHits(s, records, hits), ...hits], notes))) return;
+        }
+        await this.choose(s, records);
+      } catch (e) {
+        const code = failure(e);
+        if (code !== "SEARCH_CHANGED") {
+          await this.set(
+            s,
+            "searching",
+            "Search error " + code + ". Retry scheduled.",
+            Math.min(3600, 60 * 2 ** Math.min(s.attempt, 6)),
+          );
+          await this.state.event(code, id, "discovery");
+        }
+      }
+    } finally {
+      client.release(true);
+    }
+  }
+}

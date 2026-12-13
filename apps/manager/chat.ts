@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import type { State } from "../../packages/core/state";
+import { instructions } from "../../packages/core/controls";
 import { Requests } from "../../packages/core/requests";
 import { storage } from "../../packages/core/diagnostics";
 export const help = `Media Manager
@@ -14,6 +15,7 @@ export const help = `Media Manager
   lookup <provider> <query>     Cache metadata before a request
   intake <filename>             Inspect a file in Downloads/Complete
   bind <asset UUID> <filename> <sha256> [subtitle evidence or volume-ID]
+${instructions}
 See README.md and docs/OPERATIONS.md for providers, private access and studies.`;
 export async function say(state: State, raw: string) {
   const disk = /storage/i.test(raw)
@@ -37,7 +39,7 @@ export async function chat(state: State) {
     try {
       const events = (
         await state.pool.query(
-          "select body,sent::text as cursor from notices join requests on request=requests.id where actor='local' and sent>$1 order by sent limit 10",
+          "select body,at::text as cursor from (select body,sent at from notices join requests on request=requests.id where actor='local' union all select body,due at from search_alerts join requests on request=requests.id where actor='local' and sent is null) alerts where at>$1 order by at limit 100",
           [since],
         )
       ).rows;

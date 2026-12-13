@@ -1,3 +1,4 @@
+import { command, control, instructions } from "./controls";
 import type { PoolClient } from "pg";
 import { isXkcd, label, sample, type Title } from "./catalog";
 import type { State } from "./state";
@@ -30,10 +31,12 @@ export class Requests {
     text: string,
     storage?: string,
   ): Promise<Reply> {
+    if (command.test(text)) return { text: await control(db, actor, text) };
     if (/^\/(start|help)$/i.test(text))
       return {
         text: [
           "Media Manager is connected.",
+          instructions,
           "Try Download xkcd to fetch three real comics from xkcd.com for personal reading.",
           "Try Download Harbor Lights episode 2 for a generated video.",
           "Review the offer, then reply yes or cancel.",
