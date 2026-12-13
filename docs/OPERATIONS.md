@@ -97,7 +97,7 @@ These values illustrate the file format only. Use `./mm.ps1 feed` then `./mm.ps1
 
 ## Diagnostics
 
-Use `./mm.ps1 diag summary`, health, jobs, failures, stalled, compatibility, repeated or `trace <request-id>`. The private HTTP endpoint is GET /v1/diagnostics at 127.0.0.1 port 3210 with a Bearer DASHBOARD_TOKEN header and query fields view, trace, limit (1–50) and offset (0–10000). No CORS or external binding is needed.
+Use `./mm.ps1 diag summary`, health, jobs, failures, stalled, compatibility, providers, searches, transfers, repeated or `trace <request-id>`. Health includes both queues. `./mm.ps1 diag searches - 10 0` lists the first ten search records. Replace the dash with a full request UUID to filter searches or transfers. `./mm.ps1 diag transfers` flags active steps with no progress for 30 minutes, including steps waiting for configuration. Trace merges search and job events in time order. The operator chat retains the human-readable details. Read-only output excludes raw search text and release links. The private HTTP endpoint is GET /v1/diagnostics at 127.0.0.1 port 3210 with a Bearer DASHBOARD_TOKEN header and query fields view, trace, limit (1–50) and offset (0–10000). No CORS or external binding is needed.
 
 For stdio MCP set the working directory to this repository, use .tools/node-v24.24.0-win-x64/node.exe and arguments `--env-file=.env dist/apps/manager/main.js mcp`. It exposes one read-only report tool. Run `./mm.ps1 explain` for an optional local hypothesis about sanitized historical error counts, or suggest followed by a quoted title for spelling ideas. Confirm with the catalog. No model output triggers a transfer.
 

@@ -12,7 +12,7 @@ import { Acquisition } from "./acquire";
 import { setTimeout as wait } from "node:timers/promises";
 import { downloadXkcd } from "./xkcd";
 import { isXkcd, type Title } from "./catalog";
-import { type State, openQueue, queueName, connection, digest } from "./state";
+import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
 import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
@@ -244,7 +244,7 @@ export class Pipeline {
   async run(once: boolean) {
     const acquisition = new Acquisition(this.state, this.storage);
     const searches = new Searches(this.state, acquisition);
-    const name = queueName + "-search";
+    const name = searchQueueName;
     const searchQueue = new Queue(name, { connection: connection() });
     const finder = new Worker(
       name,

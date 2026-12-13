@@ -17,6 +17,11 @@ test("dashboard denies anonymous and invalid filters, limits rows", async () => 
     const rows = (await result.json()) as unknown[];
     assert.ok(rows.length <= 1);
     assert.doesNotMatch(JSON.stringify(rows), /actor|filename|password|secret/i);
+    for (const view of ["searches", "providers", "transfers"]) {
+      const response = await fetch(base + "?view=" + view + "&limit=1", { headers });
+      assert.equal(response.status, 200);
+      assert.doesNotMatch(await response.text(), /summary|secret|issuer|filename|detail|actor/i);
+    }
     const send = (token: string, command: string) =>
       fetch(base.replace("diagnostics", "searches"), {
         method: "POST",

@@ -13,8 +13,9 @@ export const connection = () => ({
   maxRetriesPerRequest: 1,
 });
 export const queueName = "media-manager-v1";
-export function openQueue() {
-  const q = new Queue(queueName, { connection: connection() });
+export const searchQueueName = queueName + "-search";
+export function openQueue(name: typeof queueName | typeof searchQueueName = queueName) {
+  const q = new Queue(name, { connection: connection() });
   q.on("error", () => log("QUEUE_ERROR", undefined, "redis")); // observed by health probe and dispatcher
   return q;
 }

@@ -18,7 +18,7 @@
 
 All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.
 
-**66 checks passed across the recorded runs.** 39 unit, 22 integration including simulated Telegram with xkcd, three Edge browser runs, one five-category remote discovery test and one isolated qBittorrent test. The latter used a generated torrent, private temporary profile and loopback peer. TypeScript, lint and dependency audit passed. See [verification](TESTING.md) for commands and [progress](PROGRESS.md) for earlier runs.
+**70 checks passed across the recorded runs.** The latest regression included 40 unit and 24 integration tests with simulated Telegram and real xkcd. Separate checks include three Edge browser runs, one five-category remote discovery test and two isolated qBittorrent tests. The latest pack test followed a confirmed two-issue request through an approved generated three-issue torrent, two local peers, integrity verification and Komga scans. Both requested Tidal Charts issues were published. The third issue was skipped and one notification was recorded. TypeScript, lint and dependency audit passed. See [verification](TESTING.md) for commands and [progress](PROGRESS.md) for earlier runs.
 
 ## Scope and remaining work
 
@@ -29,10 +29,11 @@ All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool star
 | M06, M09–11 | MangaBaka search and a cover download worked. Approved CBZ intake, edition coverage, chapter progress and Komga work. Live credentialed providers, physical edition replacement and Tachimanga progress remain open. |
 | M12–14 | Video inspection, subtitle timing and Jellyfin were exercised. Dolby profiles and Atmos classification used synthetic metadata. No real Profile 7 conversion, device playback or physical AirPods verification. External MKVs require measured full English and Spanish SRT evidence. |
 | M15 | Private allowlisting, polling, duplicate updates and retries tested with simulated transport. Live delivery awaits the bot and owner chat. |
-| M16–17 | Verified sampling, continuation, hourly reconciliation, interrupted jobs, discovery and notification recovery. Monitoring uses known releases, a local edition feed or configured TMDB seasons. |
+| M16–17 | Verified sampling, continuation, hourly reconciliation, interrupted jobs, discovery and notification recovery. Monitoring uses known releases, the local edition feed, exact AniList IDs and configured TMDB seasons. |
 | M18 | [Network procedure](NETWORK.md) ready. Ethernet negotiated 100 Mbps. Check the cable and gigabit port before buying mesh. Measure the actual player path and peak bitrate. Private remote access requires owner enrollment. |
 | M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. Final UI selection and the separate future library remain deferred. |
 | M22–31 | Persistent searches, alternate queries, drift checks, read-only listings, ranking, operator and chat controls, authorization, selective transfer, archive conversion and library scans verified within the limits below. |
+| M32–34 | Verified serial torrent pack selection, cancellation before start, exact-ID anime monitoring, simulated TV season lookup, search queue health, paged discovery and transfer reports and redacted request traces. |
 
 [Milestones](MILESTONES.md) maps the [original requirements](REQUIREMENTS.md) to checks. The [operations guide](OPERATIONS.md) covers owner-approved files. Generated titles and the four licensed xkcd sampler issues have built-in sources. Other transfers require exact owner-authorized source entries, scoped consent and acquisition enabled for the request. Manual binding is also supported. Provider search alone cannot authorize a download.
 
@@ -57,6 +58,8 @@ be9f10c Scheduling and review gates
 f61d5be Prowlarr, AniList and isolated torrent selection
 f222f31 Archive fallback, drafts and CBR conversion
 9dfac5b Chat lookup and fallback after approved releases fail
+209cb79 Serial pack selection and Komga integration
+a9dd122 Anime monitoring and TV season refresh
 ```
 
 ## Earlier local work record

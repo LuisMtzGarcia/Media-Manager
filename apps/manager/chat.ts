@@ -10,6 +10,8 @@ export const help = `Media Manager
   pending | retry <asset UUID>  Review work or retry a transient failure
   worker | drain                Process continuously or drain due jobs
   diag health | diag summary    Check services or recent failures
+  diag providers | searches     Check discovery health and pending review
+  diag transfers [request UUID]  Inspect progress and stalls
   diag trace <request UUID>     Follow request and job history
   suggest <title> | explain     Ask local AI for a suggestion
   lookup <provider> <query>     Cache metadata before a request

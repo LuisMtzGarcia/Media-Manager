@@ -93,7 +93,7 @@ class Command {
       if (verb === "diag")
         return await new Diagnostics(state).report({
           view: args[0],
-          trace: args[1],
+          trace: args[1] === "-" ? undefined : args[1],
           limit: args[2],
           offset: args[3],
         });

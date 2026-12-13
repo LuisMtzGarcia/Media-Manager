@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Diagnostics } from "../packages/core/diagnostics";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { Discovery } from "../packages/core/discovery";
@@ -77,6 +78,21 @@ test("review is actor scoped, gated by permission, separate pack consent, activa
     assert.equal(count, 1);
     assert.match(await ask("/history " + id), /Selected/);
     assert.ok((await ask("/why " + args)).includes("Publisher"));
+    const diag = new Diagnostics(s);
+    const events = await diag.report({ view: "trace", trace: id });
+    assert.ok(
+      Array.isArray(events) && events.some((e) => e.code === "PLANNED" && e.source === "search"),
+    );
+    const pending = await diag.report({ view: "searches", trace: id });
+    assert.ok(Array.isArray(pending) && pending[0].enabled);
+    const transfer = await diag.report({ view: "transfers", trace: id });
+    assert.ok(Array.isArray(transfer) && transfer[0].state === "bound" && !transfer[0].stalled);
+    assert.deepEqual(await diag.report({ view: "transfers", trace: crypto.randomUUID() }), []);
+    assert.deepEqual(await diag.report({ view: "searches", offset: 1, limit: 1 }), []);
+    assert.doesNotMatch(
+      JSON.stringify([events, pending, transfer]),
+      /Publisher|telegram:101|archive.zip|issuer|detail|summary|source_name|infoHash/i,
+    );
     let alerts = 0;
     await deliverAlerts(s, async (a) => {
       assert.equal(a, actor);
@@ -143,6 +159,13 @@ test("daily retries expire, retry reopens and layout drift opens independent bre
     await source.fetchPage(id, "test-html", "https://example.invalid", () => []);
     await source.fetchPage(id, "test-html", "https://example.invalid", () => []);
     assert.equal(calls, 4);
+    const health = await new Diagnostics(s).report({ view: "providers", limit: 1 });
+    assert.ok(
+      Array.isArray(health) &&
+        health.length === 1 &&
+        health[0].provider === "test-feed" &&
+        health[0].last_error === "LAYOUT_CHANGED",
+    );
   }));
 test("failed trusted releases fall back in quality order, then expand discovery without reviving a rejection", () =>
   sandbox(async (s) => {
