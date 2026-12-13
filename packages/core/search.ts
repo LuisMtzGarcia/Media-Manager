@@ -47,7 +47,7 @@ export class Searches {
   private async current(id: string) {
     return (
       await this.state.pool.query<Search>(
-        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
         [id],
       )
     ).rows[0];
@@ -101,7 +101,9 @@ export class Searches {
         [s.request, s.attempt, s.actor, s.data.kind],
       )
     ).rows;
-    const top = choices.find((r) => !r.release.grant || s.units.includes(r.release.coverage[0]));
+    const top = choices.find(
+      (r) => !r.release.grant || r.release.coverage.some((n: number) => s.units.includes(n)),
+    );
     if (!top) {
       if (s.phase === "transferring") {
         return this.set(
@@ -133,7 +135,9 @@ export class Searches {
         86400,
       );
     }
-    const eligible = choices.filter((r) => r.release.grant && s.units.includes(r.release.coverage[0]));
+    const eligible = choices.filter(
+      (r) => r.release.grant && r.release.coverage.some((n: number) => s.units.includes(n)),
+    );
     const option =
       eligible.find(
         (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
@@ -151,7 +155,12 @@ export class Searches {
         " " +
         s.units[0]
       : h.extra && !option.pack
-        ? "Indivisible archive, " + h.bytes + " bytes. To allow extras use /pack " + key
+        ? (h.volume
+            ? "Volume " + h.volume.number + ", chapters " + h.volume.first + "–" + h.volume.last + ", "
+            : "Indivisible archive, ") +
+          h.bytes +
+          " bytes. To allow extras use /pack " +
+          key
         : !option.accepted && !option.trusted
           ? "Approve once with /approve " +
             key +
@@ -163,12 +172,15 @@ export class Searches {
             : "";
     if (prompt) return this.set(s, "review", h.name.slice(0, 100) + " · " + prompt, 86400);
     const rule = entries.find((g) => digest(JSON.stringify(g)) === h.grant);
-    if (!rule || !authorizedHits(s, [rule]).length)
+    const unit = rule
+      ? authorizedHits(s, [rule]).find((hit) => fingerprint(hit) === option.key)?.coverage?.[0]
+      : undefined;
+    if (!rule || !unit)
       return this.set(s, "searching", "Authorization changed. Rechecking sources.", 1, false);
     const job = await this.state.tx(async (db) => {
       const result = await db.query(
         "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
-        [s.request, s.revision, s.data.id, s.season, rule.unit],
+        [s.request, s.revision, s.data.id, s.season, unit],
       );
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
@@ -185,7 +197,7 @@ export class Searches {
         [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
-        await journal(db, s.request, "PLANNED", "Selected " + option.key + " for #" + rule.unit);
+        await journal(db, s.request, "PLANNED", "Selected " + option.key + " for #" + unit);
       const row = (
         await db.query(
           "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
@@ -228,13 +240,7 @@ export class Searches {
         "update acquisition_steps set state='bound',changed=now() where asset=$1",
         [job.asset],
       );
-      return this.set(
-        s,
-        "transferring",
-        "Verified unit " + rule.unit + " queued for publication.",
-        1,
-        false,
-      );
+      return this.set(s, "transferring", "Verified unit " + unit + " queued for publication.", 1, false);
     } catch (e) {
       const code = failure(e);
       if (
@@ -298,6 +304,23 @@ export class Searches {
         );
       try {
         const records = await this.load();
+        if (s.data.kind === "manga") {
+          const editions = records
+            .filter((g) => g.title === s.data.id && g.sidecar?.startsWith("volume-"))
+            .map((g) => g.sidecar?.slice(7));
+          if (editions.length) {
+            const rows = await client.query(
+              "select id,first_unit,last_unit,volume_number from editions where title=$1 and id=any($2::text[]) and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500",
+              [s.data.id, editions],
+            );
+            s.volumes = new Map(
+              rows.rows.map((r) => [
+                r.id,
+                { first: r.first_unit, last: r.last_unit, number: r.volume_number },
+              ]),
+            );
+          }
+        }
         if (s.phase !== "transferring" || !s.attempt) {
           const available = authorizedHits(s, records);
           const excluded = new Set(

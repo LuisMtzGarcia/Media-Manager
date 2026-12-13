@@ -36,6 +36,7 @@ export function describe(
     h.name.slice(0, long ? 200 : 80),
     identity(h) ?? h.origin ?? h.provider,
     h.bytes ? h.bytes + " bytes" : "size unknown",
+    h.volume ? "volume " + h.volume.number + " · chapters " + h.volume.first + "–" + h.volume.last : "",
     h.extra ? (row.pack ? "pack allowed" : "extras need /pack") : "",
     row.accepted ? "approved once" : "",
     ...d.reasons.slice(0, long ? 8 : 2),

@@ -241,7 +241,7 @@ export async function bind(
   const volume = edition
     ? (
         await state.pool.query(
-          "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and language like 'en%' and $3 between first_unit and last_unit and released<=current_date",
+          "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and $3 between first_unit and last_unit and released<=current_date",
           [a.data.id, edition, a.unit],
         )
       ).rows[0]
@@ -259,7 +259,7 @@ export async function bind(
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(
-        "select s.request from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' and s.expires>now() and r.actor=$4 and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) for update of s,d",
+        "select s.request,r.title,r.season,r.units,d.pack,d.release from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' and s.expires>now() and r.actor=$4 and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) for update of s,d",
         [
           approval.request,
           approval.revision,
@@ -269,7 +269,39 @@ export async function bind(
           approval.identity,
         ],
       );
-      if (!gate.rowCount) throw Error("SEARCH_CHANGED");
+      const consent = gate.rows[0];
+      if (
+        !consent ||
+        consent.title !== a.data.id ||
+        consent.season !== a.season ||
+        !consent.units.includes(a.unit) ||
+        (consent.release.extra && !consent.pack)
+      )
+        throw Error("SEARCH_CHANGED");
+      if (volume) {
+        const stated = consent.release.volume;
+        if (
+          !stated ||
+          stated.first !== volume.first_unit ||
+          stated.last !== volume.last_unit ||
+          stated.number !== volume.volume_number ||
+          stated.last - stated.first > 500
+        )
+          throw Error("SEARCH_CHANGED");
+        const requested = new Set<number>(consent.units);
+        const extras = Array.from(
+          { length: stated.last - stated.first + 1 },
+          (_, i) => stated.first + i,
+        ).filter((n) => !requested.has(n));
+        if (extras.length) {
+          if (!consent.pack || !consent.release.extra) throw Error("COVERAGE_NOT_REQUESTED");
+          // Record permitted chapters for reuse, without creating requests or changing anyone's reading progress.
+          await db.query(
+            "insert into assets(title,season,unit,state) select $1,$2,n,'needs_source' from unnest($3::int[]) n on conflict do nothing",
+            [a.data.id, a.season, extras],
+          );
+        }
+      }
     }
     if (volume) {
       const rows = await db.query(
@@ -292,8 +324,8 @@ export async function bind(
     );
     if (!updated.rowCount) throw Error("DUPLICATE");
     await db.query(
-      "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number) values($1,$2,$3,$4,$5,$6)",
-      [id, expected, name, bytes, proof ?? {}, volume?.volume_number],
+      "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id) values($1,$2,$3,$4,$5,$6,$7)",
+      [id, expected, name, bytes, proof ?? {}, volume?.volume_number, edition],
     );
   });
   return { id, status: "queued" };

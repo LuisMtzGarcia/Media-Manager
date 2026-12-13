@@ -264,7 +264,7 @@ export class Releases {
 export async function readingList(state: State, id: string) {
   return (
     await state.pool.query(
-      "select ro.unit,e.id,e.format,e.quality,e.volume_number,e.first_unit,e.last_unit,p.position,p.completed from reading_order ro join editions e on e.title=ro.title and e.id=ro.edition left join progress p on p.actor='local' and p.title=ro.title and p.unit=ro.unit and p.season=1 where ro.title=$1 order by unit limit 500",
+      "select ro.unit,e.id,e.format,e.quality,e.volume_number,e.first_unit,e.last_unit,p.position,p.completed,s.edition_id as installed_edition,case when installed.id is not null then e.quality>installed.quality else null end as upgrade_available from reading_order ro join editions e on e.title=ro.title and e.id=ro.edition left join assets a on a.title=ro.title and a.season=1 and a.unit=ro.unit and a.state='available' left join sources s on s.asset=coalesce(a.covered_by,a.id) left join editions installed on installed.title=a.title and installed.id=s.edition_id left join progress p on p.actor='local' and p.title=ro.title and p.unit=ro.unit and p.season=1 where ro.title=$1 order by unit limit 500",
       [id],
     )
   ).rows;

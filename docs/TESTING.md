@@ -104,3 +104,5 @@ M32. Fixed paused-complete qBittorrent packs and added an authorization recheck 
 M33. Verified AniList batch lookup for 154587 and 182255, with 28 and 10 episodes respectively. Five focused tests passed including synthetic refresh, replay, wrong-year and sequel exclusions and TMDB season selection. Live TMDB still needs credentials.
 
 M34. Passed 40 unit and 24 integration checks, TypeScript and lint. Six more separate checks (three Edge, one metadata and two qBittorrent) bring the recorded total to 70. Reloaded only idle project API and worker. GET diagnostics for providers, searches, transfers and summary all returned HTTP 200. Zero failed jobs in both queues. No change to After Hours PID 25092. Local AI was offline.
+
+M35. Rebuilt and ran dist/tests/releases.live.js and dist/tests/hunt.live.js with the project .env. Eight passed and lint passed. PixelDrain HTTP responses were simulated, PostgreSQL and Komga were real. Existing staged media were preserved. The operator command reading now distinguishes installed_edition from id and reports upgrade_available where edition quality can be compared. Previously bound volumes lack a recorded edition ID.

@@ -7,6 +7,9 @@ import { catalog } from "../packages/core/catalog";
 import { Requests } from "../packages/core/requests";
 import { Releases, recordProgress, readingList } from "../packages/core/releases";
 import { Pipeline } from "../packages/core/worker";
+import { Acquisition } from "../packages/core/acquire";
+import { Searches } from "../packages/core/search";
+import { manifest } from "../packages/core/grants";
 import { bind } from "../packages/core/intake";
 test("English volume covers multiple requested chapters, single publication, progress survives quality change", async () => {
   const parent = new State(),
@@ -51,6 +54,10 @@ test("English volume covers multiple requested chapters, single publication, pro
     const rows = await readingList(state, title.id);
     assert.equal(rows[0].id, "en1-hq");
     assert.equal(rows[0].position, 2);
+    assert.equal(rows[0].installed_edition, "en1");
+    assert.equal(rows[2].installed_edition, "en1");
+    assert.equal(rows[2].upgrade_available, true);
+    assert.equal(rows[4].installed_edition, null);
     await r.handle("local", "c", "continue");
     await r.handle("local", "d", "yes");
     assert.equal((await state.pool.query("select * from assets")).rowCount, 8);
@@ -202,6 +209,118 @@ test("TMDB chat hydrates the pilot season and fetches the next season only on re
   } finally {
     if (token === undefined) delete process.env.TMDB_TOKEN;
     else process.env.TMDB_TOKEN = token;
+    await s.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+test("an indivisible English manga volume needs per-request pack permission before any mirror request", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const s = new State(schema),
+    storage = new (class extends Storage {
+      override async dir(parts: string[], create = false) {
+        // Give each run a fresh staging directory without changing the shared published paths.
+        return parts.join("/") === "Downloads/Incomplete"
+          ? super.dir([...parts, schema], true)
+          : super.dir(parts, create);
+      }
+    })(),
+    pipeline = new Pipeline(s);
+  try {
+    await s.migrate();
+    const title = { ...catalog[1], id: "test-manga-volume", name: "Tide Ledger", generated: false };
+    await s.tx((db) => s.put(db, title));
+    await new Releases(s).importFeed([
+      {
+        title: title.id,
+        editions: [
+          {
+            id: "one-en",
+            format: "volume",
+            language: "en",
+            volume: 1,
+            quality: 88,
+            released: "2026-01-01",
+            start: 1,
+            end: 3,
+          },
+        ],
+      },
+    ]);
+    const bytes = await generateBook({ ...catalog[1], name: title.name }, 1);
+    const entries = manifest([
+      {
+        title: title.id,
+        kind: "manga",
+        year: title.year,
+        season: 1,
+        unit: 1,
+        issuer: "Test imprint",
+        name: "Tide Ledger volume 1",
+        authorized: true,
+        bytes: bytes.length,
+        sha256: digest(bytes),
+        via: { type: "pixeldrain", ids: ["dead1", "live1"] },
+        sidecar: "volume-one-en",
+      },
+    ]);
+    const calls: string[] = [];
+    const transport = new Acquisition(s, storage, undefined, async (url) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(path);
+      if (path.includes("dead1")) return new Response("", { status: 404 });
+      if (path.endsWith("/info")) return Response.json({ name: "Tide Ledger.cbz", size: bytes.length });
+      return new Response(new Uint8Array(bytes));
+    });
+    const engine = new Searches(s, transport, undefined, async () => entries);
+    const r = new Requests(s);
+    const ask = async (msg: string, actor = "local") => r.handle(actor, crypto.randomUUID(), msg);
+    await ask("Download Tide Ledger chapter 2");
+    const id = (await ask("yes")).request;
+    assert.ok(id);
+    await ask("Download Tide Ledger chapter 1", "other");
+    assert.ok((await ask("yes", "other")).request);
+    await engine.run(id);
+    const key = (await s.pool.query("select key from discoveries where request=$1", [id])).rows[0].key;
+    const args = id + " " + key;
+    const results = (await ask("/results " + id)).text;
+    assert.match(results, /chapters 1–3/);
+    assert.ok(results.includes(bytes.length + " bytes"));
+    await ask("/trust " + args);
+    await ask("/acquire " + id);
+    await engine.run(id);
+    assert.deepEqual(calls, []);
+    assert.match((await ask("/pack " + args, "other")).text, /unique/);
+    await engine.run(id);
+    assert.deepEqual(calls, []);
+    await ask("/pack " + args);
+    await engine.run(id);
+    assert.deepEqual(calls, ["/api/file/dead1/info", "/api/file/live1/info", "/api/file/live1"]);
+    const assets = (await s.pool.query("select id,state from assets order by unit")).rows;
+    assert.deepEqual(
+      assets.map((a) => a.state),
+      ["covered", "queued", "covered"],
+    );
+    assert.deepEqual(
+      (await s.pool.query("select requested from follows where actor='local'")).rows[0].requested,
+      [2],
+    );
+    await pipeline.process(assets[1].id);
+    await pipeline.deliver();
+    assert.equal((await s.pool.query("select * from assets where state='available'")).rowCount, 3);
+    assert.equal((await s.pool.query("select * from sources")).rowCount, 1);
+    const list = await readingList(s, title.id);
+    assert.ok(list.every((row) => row.installed_edition === "one-en" && !row.upgrade_available));
+    await ask("Download Tide Ledger chapter 3");
+    const later = (await ask("yes")).request;
+    assert.ok(later);
+    assert.equal((await s.pool.query("select * from searches where request=$1", [later])).rowCount, 0);
+    assert.equal((await s.pool.query("select * from sources")).rowCount, 1);
+  } finally {
+    await pipeline.close();
     await s.close();
     await parent.pool.query("drop schema " + schema + " cascade");
     await parent.close();

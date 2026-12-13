@@ -118,9 +118,21 @@ export function authorizedHits(target: Target, entries: Grant[], hits: Hit[] = [
         g.year === target.data.year &&
         g.kind === target.data.kind &&
         g.season === target.season &&
-        target.units.includes(g.unit),
+        (target.units.includes(g.unit) || (g.kind === "manga" && !!g.sidecar?.startsWith("volume-"))),
     )
-    .map((g) => {
+    .flatMap((g): Hit[] => {
+      const volume =
+        g.sidecar?.startsWith("volume-") && g.kind === "manga"
+          ? target.volumes?.get(g.sidecar.slice(7))
+          : undefined;
+      if (g.kind === "manga" && (g.sidecar || target.data.volumesOnly) && !volume) return [];
+      if (volume && (g.unit < volume.first || g.unit > volume.last)) return [];
+      const chapters = volume
+        ? Array.from({ length: volume.last - volume.first + 1 }, (_, i) => volume.first + i)
+        : [g.unit];
+      const coverage = chapters.filter((n) => target.units.includes(n));
+      if (!coverage.length) return [];
+      const requested = target.requested ?? target.units;
       const via = g.via;
       const source = hits.find((h) =>
         via.type === "torrent"
@@ -128,19 +140,22 @@ export function authorizedHits(target: Target, entries: Grant[], hits: Hit[] = [
           : via.type === "pixeldrain" && via.ids.some((i) => h.mirrors?.includes("pixeldrain:" + i)),
       );
       const grant = digest(JSON.stringify(g));
-      return {
-        provider: via.type,
-        ref: source?.ref ?? grant.slice(0, 16),
-        origin: source?.provider,
-        name: g.name,
-        issuer: g.issuer,
-        infoHash: via.type === "torrent" ? via.hash : undefined,
-        seeds: source?.seeds,
-        grant,
-        coverage: [g.unit],
-        bytes: g.bytes,
-        extra: !!g.archive?.member,
-        quality: g.quality,
-      };
+      return [
+        {
+          provider: via.type,
+          ref: source?.ref ?? grant.slice(0, 16),
+          origin: source?.provider,
+          name: g.name,
+          issuer: g.issuer,
+          infoHash: via.type === "torrent" ? via.hash : undefined,
+          seeds: source?.seeds,
+          grant,
+          volume,
+          coverage,
+          bytes: g.bytes,
+          extra: !!g.archive?.member || chapters.some((n) => !requested.includes(n)),
+          quality: g.quality,
+        },
+      ];
     });
 }

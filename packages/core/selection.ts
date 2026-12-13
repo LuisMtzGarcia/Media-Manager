@@ -1,7 +1,13 @@
 import { digest } from "./state";
 import { normalize, type Title } from "./catalog";
 
-export type Target = { data: Title; season: number; units: number[] };
+export type Target = {
+  data: Title;
+  season: number;
+  units: number[];
+  requested?: number[];
+  volumes?: Map<string, { first: number; last: number; number: number }>;
+};
 export type Hit = {
   provider: string;
   ref: string;
@@ -19,6 +25,7 @@ export type Hit = {
   coverage?: number[];
   selected?: number;
   extra?: boolean;
+  volume?: { first: number; last: number; number: number };
   quality?: number;
 };
 export type Verdict = {
@@ -66,6 +73,10 @@ export function identity(h: Hit) {
 }
 export function fingerprint(h: Hit) {
   // The same authorized file can appear via several listings or vanish from the index.
+  if (h.grant && h.volume)
+    return digest(
+      JSON.stringify([h.grant, h.volume.number, h.volume.first, h.volume.last, h.extra]),
+    ).slice(0, 24);
   if (h.grant) return digest("manifest/" + h.grant).slice(0, 24);
   return digest(
     JSON.stringify([

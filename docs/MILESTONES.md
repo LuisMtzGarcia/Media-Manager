@@ -116,3 +116,5 @@
 - [x] M32 Verify serial selections in the same torrent and the complete search-to-library transfer
 - [x] M33 Monitor exact anime entries and fetch aired TV seasons for confirmed choices
 - [x] M34 Expose bounded provider, search queue and transfer diagnostics
+- [x] M35 Verify consent for indivisible manga volumes, match non-first chapters, track installed edition and prevent duplicate downloads
+- [~] M36 Run manga, anime and film through the live search and publication workers
