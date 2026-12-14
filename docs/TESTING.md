@@ -132,3 +132,22 @@ M40 technical proof. Run scripts/blender-tools.ps1, scripts/archives.ps1 and scr
 Actual results on December 14. Cycles CPU, 1600×900. Khronos GLB zero errors and warnings, KTX2 validated, ten Three.js meshes at 112 mm with positions converted to Y up within 0.1 mm. PBR roughness and metalness within 0.001, normals and UVs present. Checked 128 px chart with eight mips and sRGB rendered samples within 10 code values. Final guide 6d04b5fb, 5,519,061 bytes, runs offline including WebGL. All four Edge checks passed again after adding the switchable Cycles and live views, ten finishes, and a screenshot comparison before and after changing light angle. Tests use software WebGL and are functional evidence only. Browser captures stay in memory. Fallback shows the static proof when WebGL is unavailable. Lint gate for the guide is pnpm.cmd exec biome lint guide --diagnostic-level=error. CSS specificity recommendations are informational for this handoff.
 
 Final regression. pnpm.cmd test passed 43, pnpm.cmd check and pnpm.cmd lint --diagnostic-level=warn passed, pnpm.cmd exec tsc -p guide --noEmit and guide error-level lint passed. The separate guide stylesheet still has Biome selector ordering warnings. Existing study server returned 200 and the new launcher's checksum and path were checked without popping a window on the sleeping user's desktop.
+
+## M41a • offline movement calibration
+
+With verified ExtHDD connected, open **After Hours Motion.cmd**. The self-contained file is D:/MediaManager/Design/After Hours/After Hours - Motion 78cb730f.html. The launcher checks volume identity and full SHA-256. Settings use browser-local storage where available. There are no network or library dependencies in the course.
+
+Run from the repository root in PowerShell 7. Rebuild only when the course changes. Preserve earlier builds on ExtHDD and pass the new eight-character digest to check.js before updating the launcher's pinned file and hash.
+
+```powershell
+. ./scripts/env.ps1
+pnpm.cmd exec tsc -p guide
+pnpm.cmd exec biome lint guide/motion --diagnostic-level=warn
+node --test dist/guide/motion/rig.test.js
+# Optional fresh build when source changes
+# node --env-file=.env dist/guide/motion/build.js
+node --env-file=.env dist/guide/motion/check.js 78cb730f
+node --env-file=.env dist/guide/check.js 6d04b5fb
+```
+
+December 14. Five motion tests passed including 30 through 144 simulated frames per second. Desktop Edge at 1280×800 passed pointer lock, 120 input counts to 14.4 degrees, inspection stopping held movement, release, settings reload, defaults and drag fallback. Emulated 1158×756 and 756×1158 passed simultaneous two-finger input, cancellation, reset, tap inspection and swapping hands. All four field guide checks passed. These are functional checks in software WebGL. Measure real touch response, frame times and comfort on the owner’s devices in the Blender sample.

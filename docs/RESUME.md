@@ -4,7 +4,9 @@
 
 **Next owner decision is checkpoint 1.** The existing interactive studies are intact at http://127.0.0.1:4173. The owner selected Walk the store plus On the shelf. Review **After Hours Guide.cmd** with ExtHDD connected. Final offline file is D:/MediaManager/Design/After Hours/After Hours - Field Guide 6d04b5fb.html. Start with Interiors and Archive. In Finishes select Live 3D and move the light. Collect owner feedback on department lighting, density, materials, layout and packaging. Record approval or revisions. Do not infer approval from time away.
 
-M38–39 and independent M40a–b setup verified. No production modeling yet. After owner art approval continue M40c in MILESTONES, then M41–45 to the second owner review. Read the last section of PLAN for all confirmed preferences. All modeled assets throughout the store must use Blender. No playback, reading or player launch. Preserve Plex, existing media, service privacy and the separate studies.
+M41a is ready to try in **After Hours Motion.cmd**. Offline build 78cb730f is separate from the artwork. Click inside, try WASD and mouse, C for settings, E on a ring, R to reset and Escape to release. Movement defaults to 20 ms smoothing half-life. Tablet inputs have passed emulation only. No approval needed to test controls.
+
+M38–39 and independent M40a–b setup verified. No production modeling yet. After owner art approval continue M40c in MILESTONES, then M41b–45 to the second owner review. Read the last section of PLAN for all confirmed preferences. All modeled assets throughout the store must use Blender. No playback, reading or player launch. Preserve Plex, existing media, service privacy and the separate studies.
 
 PowerShell 7, . ./scripts/env.ps1. Verify the fast 16,384-token local model before delegation. Project-local .tools includes official Blender 5.2.5 LTS and KTX 4.4.2. All guide source imagery and generated project assets are on verified ExtHDD, outside Git. The calibration stage is b9c528b1-ef55-4e85-a9dd-1eec90075391. See TESTING for exact offline and validation commands. The private source list is in guide/source.ts. Review PROGRESS and git log -3 --oneline for checkpoints.
 

@@ -129,7 +129,9 @@
   - [x] M40a Checksum-verified project-local Blender 5.2.5 LTS and KTX Software 4.4.2
   - [x] M40b Metric calibration, UV and normal checks, ten PBR test values, GLB and KTX2 validation, live interactive proof
   - [ ] M40c After approval, author full textured surface library, asset specifications and production fixture sources
-- [ ] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
+- [~] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
+  - [x] M41a Standalone offline movement course, desktop mouse and emulated simultaneous touch, no store art
+  - [ ] M41b After approval, integrate controls into the Blender blockout and test actual device feel
 - [ ] M42 Environment kit including fixtures, doors, hardware, furniture and props
 - [ ] M43 Cycles lighting references, bakes and dressing
 - [ ] M44 High-detail media, generated backs, quality seals and inspection

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">
+<title>After Hours • Movement calibration</title><style>/*STYLE*/</style></head>
+<body>
+<canvas id="view" tabindex="0" aria-label="Motion test. Walk with WASD, click to capture mouse, or drag to look. Left thumb moves and right thumb looks."></canvas>
+<div class="title"><div><strong>AFTER HOURS</strong> <span> / MOTION TEST &nbsp; 01</span></div><div id="readout"></div></div>
+<div class="actions"><button type="button" id="reset">Reset</button><button type="button" id="setup">Controls</button></div>
+<div id="dot"></div><div id="base" hidden><div id="stick"></div></div>
+<div class="foot"><span id="tip"></span></div>
+<dialog id="panel" aria-labelledby="heading"><form method="dialog">
+<div class="row"><strong id="heading">Movement</strong><button type="submit">Done</button></div>
+<p id="how"></p>
+<div id="sliders"></div>
+<label><input id="inverted" type="checkbox"> Invert vertical look</label>
+<label><input id="leftHand" type="checkbox"> Move with right thumb</label>
+<div class="row"><button type="button" id="defaults">Defaults</button><small id="saved"></small></div>
+<details><summary>About this test</summary><p>The blue and yellow blocks are measurement targets. This course is separate from the store design. The grid marks one metre. Eye height is 1.65 m. Walk at 2.2 m/s or hold Shift for 4 m/s. Aim at a white ring and use E or click to pause and resume. Tap the look side on a tablet.</p><pre>LICENSE</pre></details>
+</form></dialog>
+<dialog id="focus"><form method="dialog"><strong>Target acquired</strong><p>Look and movement input have stopped. Closing this card restores the same eye position and heading. On desktop, click again to recapture the mouse.</p><button type="submit">Return to course</button></form></dialog>
+<script>/*APP*/</script>
+</body></html>

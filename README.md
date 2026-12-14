@@ -6,6 +6,8 @@ A private Windows media workflow with local chat, explicit confirmation, a Postg
 
 Double-click **After Hours Guide.cmd** with ExtHDD connected to open the offline field guide. Open **Finishes → Live 3D** to compare ten Blender samples under adjustable light. Compare the three original concepts, inspect the 48 archival plates and try the packaging, foil and floor-plan controls. Copy any notes before closing. This is the first art-direction review. The earlier interactive studies are still separate.
 
+Try **After Hours Motion.cmd** separately for an offline movement test. Click inside the course and use WASD to walk, Shift to move faster, E to inspect a ring, C for controls, R to reset and Escape to release the mouse. Adjust sensitivity, horizontal field of view and smoothing in Controls. The test space uses plain geometry to isolate camera feel. It has no connection to the library.
+
 ## Try it now
 
 Double-click **Media Manager.cmd** in this folder or run `./mm.ps1` in PowerShell 7. If the PC has restarted, connect ExtHDD and run `./scripts/start.ps1` first. Nothing starts automatically at Windows sign-in.
