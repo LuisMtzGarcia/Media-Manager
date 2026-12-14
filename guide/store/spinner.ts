@@ -1,7 +1,7 @@
 import type { Object3D } from "three";
 import type { Rig } from "../motion/core";
 import { ui } from "../motion/drive";
-export function spinner(world: Object3D, rig: Rig) {
+export function spinner(world: Object3D, rig: Rig, click: () => void) {
   const axle = world.getObjectByName("ComicRotor");
   if (!axle?.children.some((o) => o.name === "Pockets_Covers")) throw Error("Missing spinner");
   const controls = ui("rack"),
@@ -20,6 +20,7 @@ export function spinner(world: Object3D, rig: Rig) {
     from = axle.rotation.y;
     goal = next;
     elapsed = 0;
+    click();
     controls.setAttribute("aria-busy", "true");
   };
   // Some touch browsers omit synthesized clicks during a two-thumb gesture.

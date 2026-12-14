@@ -138,7 +138,17 @@ async function inspect(id: string) {
         assert.equal(light.width, 384);
         assert.equal(light.height, 576);
       }
-      for (const room of ["Comics", "Video"]) {
+      const rooms = ["Comics", "Video"];
+      // Older review stages predate the street and remain inspectable.
+      if (info.nodes.some((n: { name: string }) => n.name.startsWith("Passing_"))) {
+        rooms.push("Street");
+        for (const name of ["Window", "RainRoad", "StreetInk"])
+          assert.ok(
+            info.materials.some((m: { name: string }) => m.name === name),
+            name,
+          );
+      }
+      for (const room of rooms) {
         const render = await sharp(join(path, room + ".png")).metadata();
         assert.equal(render.width, 1280);
         assert.equal(render.height, 720);

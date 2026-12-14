@@ -117,6 +117,38 @@ export async function textures(save: Save) {
     ["Jacket", pixels((x) => grain([238, 226, 198], Math.sin(p * x * 195) * 15 + random() * 11 - 7))],
   ] as const)
     await save(name + ".jpg", await img.jpeg({ quality: 94 }).toBuffer());
+  const lettering = [
+    ["OPEN   LATE", "#ff6148"],
+    ["AFTER HOURS", "#7efffe"],
+    ["MOONLIGHT  DINER", "#ffcb7d"],
+    ["STEREO   CITY", "#97faff"],
+    ["STAR   LANES", "#fc99b0"],
+    ["PARAMOUNT   6", "#ffd577"],
+    ["ACE   PHOTO", "#9af4ff"],
+    ["JAZZ   RECORDS", "#ffb392"],
+    ["P U L L", "#ffdf96"],
+    ["NEXT   RETURN", "#fffdd6"],
+  ];
+  const ink = lettering
+    .map(
+      ([title, c], i) =>
+        '<g transform="translate(' +
+        (i % 2) * 768 +
+        " " +
+        Math.floor(i / 2) * 192 +
+        ')"><rect width="768" height="192" fill="#111522"/><rect x="13" y="12" width="742" height="168" rx="27" stroke="' +
+        c +
+        '" stroke-width="5" fill="none"/>' +
+        label(title, 384, 128, Math.min(118, 1110 / title.length), c) +
+        "</g>",
+    )
+    .join("");
+  await save(
+    "Street.png",
+    await sharp(svg(1536, 960, ink))
+      .png()
+      .toBuffer(),
+  );
   let sheet = "";
   for (const [i, t] of signs.entries()) {
     const red = [7, 9, 10, 11, 22].includes(i),

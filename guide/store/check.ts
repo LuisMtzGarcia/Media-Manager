@@ -226,6 +226,83 @@ async function touch(page: Page) {
   await page.locator("#focus form button").tap();
   console.log("Touch walk, look, cancel, controls, pickup, resize and portrait rack passed");
 }
+async function atmosphere(page: Page) {
+  // Observe only this document's generated graph. Do not access OS audio or input devices.
+  await page.evaluate(() => {
+    const make = AudioContext.prototype.createDynamicsCompressor;
+    AudioContext.prototype.createDynamicsCompressor = function () {
+      const c = make.call(this);
+      const meter = this.createAnalyser();
+      meter.fftSize = 8192;
+      c.connect(meter);
+      Object.defineProperty(window, "meter", { value: meter });
+      return c;
+    };
+  });
+  const rms = () =>
+    page.evaluate(() => {
+      const meter = (window as Window & { meter?: AnalyserNode }).meter;
+      if (!meter) return -1;
+      const samples = new Float32Array(meter.fftSize);
+      meter.getFloatTimeDomainData(samples);
+      return Math.sqrt(samples.reduce((a, x) => a + x * x, 0) / samples.length);
+    });
+  assert.equal(await rms(), -1);
+  await walk(page, "w", 1, 3.4);
+  await page.keyboard.press("v");
+  await page.waitForFunction(() => document.querySelector("#readout")?.textContent?.includes("180.0°"));
+  await page.waitForTimeout(500);
+  const wet = await rms();
+  console.log("Window RMS", wet);
+  assert.ok(wet > 0.0003 && wet < 0.24);
+  await shot(page, "Windows");
+  await page.keyboard.press("m");
+  await page.waitForTimeout(850);
+  const muted = await rms();
+  console.log("Muted RMS", muted);
+  assert.ok(muted >= 0 && muted < 0.00005);
+  await page.locator("#sound").click();
+  await page.waitForTimeout(400);
+  assert.ok((await rms()) > 0.0003);
+  // Simulate a background tab in the single-page headless browser.
+  for (const hidden of [true, false]) {
+    await page.evaluate((hide) => {
+      if (hide) Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      else Reflect.deleteProperty(document, "hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    await page.waitForFunction(
+      (state) => (window as Window & { meter?: AnalyserNode }).meter?.context.state === state,
+      hidden ? "suspended" : "running",
+    );
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForTimeout(550);
+  const still = await page.screenshot();
+  await page.waitForTimeout(400);
+  assert.ok(still.equals(await page.screenshot()), "Street motion should pause");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.waitForTimeout(450);
+  assert.ok(!still.equals(await page.screenshot()), "Rain should resume");
+  await page.locator("#setup").click();
+  await page.locator("#music").uncheck();
+  await page.locator("#level").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await page.locator("#amount").textContent(), "57%");
+  await page.locator("#streetView").click();
+  await walk(page, "a", 0, 2.27);
+  await shot(page, "Counter");
+  await page.keyboard.press("r");
+  await page.waitForFunction(() => document.querySelector("#readout")?.textContent?.includes("Z 5.00"));
+  await page.reload();
+  await page.waitForFunction(() => document.body.dataset.loaded === "yes");
+  await page.locator("#setup").click();
+  assert.equal(await page.locator("#music").isChecked(), false);
+  assert.equal(await page.locator("#level").inputValue(), "57");
+  await page.locator("#panel button[type=submit]").click();
+  await page.waitForTimeout(420);
+  console.log("Sound settings and street view passed");
+}
 async function main() {
   console.log("Run", proof);
   assert.match(hash, /^[a-f0-9]{8}$/);
@@ -262,7 +339,10 @@ async function main() {
         );
         await page.waitForTimeout(520);
         if (hasTouch) await touch(page);
-        else await desktop(page);
+        else {
+          await atmosphere(page);
+          await desktop(page);
+        }
         assert.deepEqual(errors, []);
       } catch (e) {
         console.error(

@@ -1,3 +1,5 @@
+import { ambience } from "./sound";
+import { street } from "./outside";
 import * as T from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { Rig, type Barrier } from "../motion/core";
@@ -30,9 +32,9 @@ async function shop() {
   const canvas = ui<HTMLCanvasElement>("view");
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
   const scene = new T.Scene(),
-    camera = new T.PerspectiveCamera(60, 1, 0.025, 40);
-  scene.background = new T.Color(0x131b32);
-  scene.fog = new T.FogExp2(0x756054, 0.018);
+    camera = new T.PerspectiveCamera(60, 1, 0.025, 171);
+  scene.background = new T.Color(0x393554);
+  scene.fog = new T.FogExp2(0x433959, 0.013);
   const world = await model(payload.shop);
   payload.shop = "";
   const maps = await Promise.all(
@@ -46,7 +48,7 @@ async function shop() {
   const meshes: T.Mesh<T.BufferGeometry, T.MeshStandardMaterial>[] = [];
   world.traverse((o) => {
     if (!(o instanceof T.Mesh)) return;
-    meshes.push(o);
+    if (!/^(Arcade|Curb|Row|Parked|Passing|Towers[012])_/.test(o.name)) meshes.push(o);
     const mat = o.material as T.MeshStandardMaterial;
     if (mat.map) mat.map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     if (mat.name === "Pile" || mat.name === "Tile") {
@@ -79,9 +81,28 @@ async function shop() {
  float pool=exp(-dot(delta,delta)*.62);
  float wall=min(6.-abs(aisle.z),min(aisle.x+4.,12.-aisle.x));
  float foot=smoothstep(-.12,.62,aisle.y);
- float zone=mix(.74,1.14,pool)*mix(.72,1.,foot)*mix(.86,1.,smoothstep(.0,.6,wall));
- if(aisle.y>3.07) zone=.86+.19*pool;
- outgoingLight*=zone*mix(vec3(1.04,.99,.96),vec3(1.19,.93,.72),books);
+ float zone=mix(.52,1.09,pow(pool,.77))*mix(.54,1.,foot)*mix(.68,1.,smoothstep(.0,.85,wall));
+ zone+=.25*exp(-3.*abs(aisle.z+5.578))*(1.-books);
+ if(aisle.y>3.07) {
+   vec2 distanceFromStrip=max(abs(delta)-vec2(.57,.19),vec2(0.));
+   zone=.43+.48*pool;
+   outgoingLight+=vec3(.58,.35,.15)*exp(-length(distanceFromStrip)*6.);
+ }
+ float shelves=1.-smoothstep(2.54,2.74,abs(aisle.z));
+ float contact=exp(-5.4*max(0.,abs(abs(aisle.x)-1.45)-.269));
+ zone*=1.-.62*(1.-smoothstep(.02,.19,aisle.y))*shelves*contact;
+ float lip=abs(fract((aisle.y-.16)/.219)-.5);
+ float band=smoothstep(.41,.5,lip)*shelves*(1.-smoothstep(1.36,1.52,aisle.y))*contact;
+ zone*=1.-.25*band;
+ vec3 interior=outgoingLight*zone*mix(vec3(.98,.98,1.12),vec3(1.23,.87,.62),books);
+ float dusk=smoothstep(2.1,6.,aisle.z);
+ float slats=pow(.5+.5*cos((aisle.x-4.)*4.18879),.24);
+ float lamp=exp(-2.*abs(aisle.z-5.32)-.76*abs(aisle.y-1.85));
+ vec3 neon=mix(vec3(1.,.08,.025),vec3(.03,.61,1.),books);
+ float wash=lamp*exp(-.62*abs(abs(aisle.x-4.)-2.5));
+ float nearShelf=exp(-3.9*abs(abs(aisle.x)-1.17))*(1.-smoothstep(2.44,2.75,abs(aisle.z)));
+ interior+=outgoingLight*nearShelf*vec3(.28,.205,.106);
+ outgoingLight=interior*mix(vec3(1.),vec3(.57,.78,1.08),dusk)+vec3(.015,.039,.106)*dusk*slats+neon*wash*.195;
  #include <opaque_fragment>`,
           );
       };
@@ -100,6 +121,26 @@ async function shop() {
     scene.add(lamp);
   }
   const rig = new Rig(undefined, payload.walls);
+  const faceWindows = () => {
+    rig.release();
+    rig.yaw = rig.targetYaw = -Math.PI;
+    rig.pitch = rig.targetPitch = 0.025;
+  };
+  ui("streetView").onclick = () => {
+    ui<HTMLDialogElement>("panel").close();
+    faceWindows();
+  };
+  window.addEventListener("keydown", (e) => {
+    if (
+      e.code === "KeyV" &&
+      !e.repeat &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !document.querySelector("dialog[open]")
+    )
+      faceWindows();
+  });
   const ray = new T.Raycaster();
   ray.far = 2.45;
   let selected = -1;
@@ -135,20 +176,31 @@ async function shop() {
     payload.prints,
     payload.models.map((m) => () => model(m)),
   );
-  const advance = spinner(world, rig);
+  const night = street(scene, world, camera, renderer, rig);
+  const audio = ambience(rig, () => night.car);
+  const advance = spinner(world, rig, audio.rack);
   drive(
     renderer,
     camera,
     scene,
     rig,
     target,
-    () => hand.open(selected),
-    hand.close,
-    (dt) => {
-      if (!advance(dt)) return false;
-      cached = "";
-      return true;
+    () => {
+      audio.handle(selected < 12, true);
+      hand.open(selected);
     },
+    () => {
+      audio.handle(selected < 12, false);
+      hand.close();
+    },
+    (dt) => {
+      const turned = advance(dt);
+      if (turned) cached = "";
+      const active = night.advance(dt);
+      audio.step();
+      return active || turned;
+    },
+    night.capture,
   );
   document.body.dataset.loaded = "yes";
 }

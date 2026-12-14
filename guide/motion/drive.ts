@@ -13,7 +13,8 @@ export function drive(
   target: (x?: number, y?: number) => boolean,
   onInspect?: () => void,
   onReturn?: () => void,
-  update?: (seconds:number)=>boolean,
+  update?: (seconds: number) => boolean,
+  beforeDraw?: () => void,
 ) {
   const store = "afterhours.motion.1";
 
@@ -242,10 +243,10 @@ export function drive(
     if (tap) interact(e.clientX, e.clientY);
   });
   function render(now: number) {
-    if (!paused()){
-      const seconds=Math.max(0,(now-clock)/1000);
+    if (!paused()) {
+      const seconds = Math.max(0, (now - clock) / 1000);
       rig.step(seconds);
-      if(update?.(seconds))redraw=true;
+      if (update?.(seconds)) redraw = true;
     }
     clock = now;
     if (
@@ -258,6 +259,7 @@ export function drive(
     ) {
       camera.position.set(rig.x, eyeHeight, rig.z);
       camera.rotation.set(rig.pitch, rig.yaw, 0, "YXZ");
+      beforeDraw?.();
       renderer.render(scene, camera);
       redraw = false;
     }
@@ -283,6 +285,7 @@ export function drive(
               (fallback || typeof canvas.requestPointerLock !== "function"
                 ? "Drag to look"
                 : "Click for mouse look") +
+              (tip.dataset.shortcut ?? "") +
               " · R reset";
       if (tip.textContent !== hint) tip.textContent = hint;
     }

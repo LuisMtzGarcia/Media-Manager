@@ -167,3 +167,40 @@ body.zoom .caption {
     padding: 6px;
   }
 }
+
+#sound {
+  display: grid;
+  place-items: center;
+  min-width: 45px;
+  padding: 8px;
+}
+#sound[aria-pressed="true"] .silent,
+#sound[aria-pressed="false"] .waves {
+  display: none;
+}
+#soundHelp {
+  font-size: 14px;
+  color: #ffe1a3;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 44%, transparent 46%, rgba(11, 8, 32, 0.24) 104%);
+}
+@media (max-width: 440px) {
+  .title strong {
+    font-size: 14px;
+  }
+  .actions {
+    gap: 3px;
+  }
+  .actions button {
+    padding: 5px 7px;
+  }
+  #sound {
+    min-width: 38px;
+  }
+}

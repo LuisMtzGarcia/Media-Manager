@@ -81,7 +81,7 @@ async function pack() {
   const panel = (await text("motion/course.html")).split('<dialog id="panel"')[1].split("<details>")[0];
   const page = (await text("store/shop.html"))
     .replace("/*STYLE*/", () => style)
-    .replace("<!--CONTROL-->", () => panel.split('<form method="dialog">')[1])
+    .replace("<!--CONTROL-->", () => panel.slice(panel.indexOf('<p id="how">')))
     .replace("LICENSE", () => license.replaceAll("&", "&amp;").replaceAll("<", "&lt;"))
     .replace('"PAYLOAD"', () => data)
     .replace("/*APP*/", () => file.output[0].code.replace(/<\\?\/script/gi, "<\\/script"));

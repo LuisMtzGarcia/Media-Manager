@@ -27,14 +27,14 @@ for x in [-4.15,12.15]:
     box("Plaster",x,0,1.6,.3,12,3.2)
     barrier(x,0,.3,12)
 for y in [-6.1,6.1]:
-    box("Plaster",4,y,1.6,16.5,.2,3.2)
+    if y>0: box("Plaster",4,y,1.6,16.5,.2,3.2)
     barrier(4,y,16.5,.2)
 for k in (0,8):
     edge="Cobalt" if k==0 else "Ruby"
     box("Pile" if k==0 else "Tile",k,0,-.045,8,12,.09)
     box("Acoustic",k,0,3.23,8,12,.08)
     box(edge,k,5.935,.145,8,.1,.29)
-    box(edge,k,-5.935,.145,8,.1,.29)
+
     for y in (-5.88,5.88):
         box(edge,k,y,3.09,8,.16,.2,.013)
     for y in (-4.65,-1.55,1.55,4.65):
@@ -67,28 +67,7 @@ for y in (-3.55,3.55):
         sign(9 if j==-1 else 3,0,0,2.88,1.85,.4)
 place()
 box("Steel",4,0,.002,.07,12,.004)
-# Storefront and evening display glass
-group="Front"
-for k in (0,8):
-    place(k,-5.934,0,pi)
-    for bay in range(-2,3):
-        x=bay*1.44
-        box("Night",x,0,1.62,1.415,.045,2.38)
-        box("Graphite",x-.71,-.03,1.62,.046,.08,2.46)
-        for j in range(6):
-            box("Steel",x,-.04,2.75-j*.042,1.388,.055,.012)
-        for j in range(14):
-            rx=x+rng.uniform(-.67,.67)
-            h=rng.uniform(.5,1.3)
-            box("Ink",rx,-.028,.45+h/2,.089,.01,h)
-            for l in range(3):
-                box(rng.choice(["Honey","Lip","Bone","Bakélite"]),rx,-.034,.45+h-l*.081,.033,.008,.014)
-    for z in (.41,2.82):
-        box("Graphite",0,-.04,z,7.29,.15,.086)
-    sign(16,0,-.13,1.99,2.05,.47)
-    for z in (1.72,2.26):
-        rod("Neon",(-1,-.158,z),(1,-.158,z),.009)
-place()
+exec(compile(Path(__file__).with_name("street.py").read_text("utf-8"),"street.py","exec"))
 group="Feature"
 box("Cobalt",0,5.56,2.68,7.92,.83,.78,.036)
 box("Ink",0,5.56,2.28,7.82,.78,.047)
@@ -328,8 +307,9 @@ def view(x,y,tx,ty):
 view(0,-5,0,1.15)
 bpy.ops.file.pack_all()
 bpy.ops.wm.save_as_mainfile(filepath=str(out/"AfterHours.blend"))
-for label,x,tx in [("Video",0,0),("Comics",8.2,8.26)]:
-    view(x,-5,tx,1.3)
+for label,x,tx in [("Video",0,0),("Comics",8.2,8.26),("Street",.67,.31)]:
+    if label=="Street": view(x,-2.715,tx,-9.7)
+    else: view(x,-5,tx,1.3)
     scene.render.filepath=str(out/(label+".png"))
     bpy.ops.render.render(write_still=True)
     print("AH rendered",label,flush=True)

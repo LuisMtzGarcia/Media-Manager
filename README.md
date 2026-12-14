@@ -6,6 +6,10 @@ A private Windows media workflow with local chat, explicit confirmation, a Postg
 
 Connect ExtHDD and open **After Hours Store.cmd**. Walk forward to the endcap posters and turn right before entering the video aisle to reach Comics. Walk between the long boxes and the spinner for the new issue wall. Manga is on the oak shelves to the right.
 
+To see the rainy street, walk a few steps forward, press V or choose **Face the windows** in Controls, then move sideways with A and D. R returns you to the entrance. The outside is scenery. Enabling reduced motion in the operating system freezes the rain and removes the moving cab.
+
+Sound starts on interaction. Listen for the rain near the windows, passing tires, ventilation and footsteps on carpet and tile. M or the speaker button toggles sound. Controls has a volume slider and a separate switch for the counter radio, which starts on. The browser synthesizes all sounds locally, including the original electric piano loop. No library media is played.
+
 Click to capture the mouse. Use WASD to move, Shift for a faster walk, C for controls and R to return to the entrance. Approach a cover until the dot becomes a gold ring, then click or press E. Drag to turn it, or use Flip, Spine and Zoom. Escape returns it to the shelf. On touch screens, one thumb walks and the other looks. Tap a cover on the look side. The Controls dialog can swap hands.
 
 Face the **Staff Picks** spinner from a few steps away. Turn the rack one column with Q or F, the mouse wheel, or the two on-screen buttons. Aim between the wires to pick up a comic. The base and header stay still while the pockets rotate.
