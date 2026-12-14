@@ -393,20 +393,30 @@
         "</p></div>",
     )
     .join("");
-  on("#copy", async () => {
-    const t = el<HTMLTextAreaElement>("#notes");
-    if (!t.value.trim()) {
-      t.focus();
+  const notes = el<HTMLTextAreaElement>("#notes");
+  const copy = el<HTMLButtonElement>("#copy");
+  notes.oninput = () => write("#feedback", "");
+  copy.onclick = async () => {
+    const draft = notes.value;
+    write("#feedback", "");
+    if (!draft.trim()) {
+      notes.focus();
       return;
     }
+    copy.disabled = true;
     try {
-      await navigator.clipboard.writeText(t.value);
-      write("#feedback", "Copied");
+      await navigator.clipboard.writeText(draft);
+      if (notes.value === draft) write("#feedback", "Copied");
     } catch {
-      t.select();
-      write("#feedback", "Text selected. Use Copy.");
+      if (notes.value === draft) {
+        notes.focus();
+        notes.select();
+        write("#feedback", "Text selected. Use Copy.");
+      }
+    } finally {
+      copy.disabled = false;
     }
-  });
+  };
   for (const a of document.querySelectorAll<HTMLAnchorElement>('a[href^="https:"]')) {
     a.target = "_blank";
     a.rel = "noopener noreferrer";

@@ -147,6 +147,58 @@ async function main() {
             await use("#formats button:nth-child(" + i + ")");
             await check("Package " + i);
           }
+        if (id === "review") {
+          const notes = page.locator("#notes");
+          const feedback = page.locator("#feedback");
+          // Never use the system clipboard during QA.
+          await page.evaluate(() => {
+            Object.defineProperty(navigator, "clipboard", {
+              value: {
+                writeText: async (value: string) => {
+                  const state = document.body.dataset;
+                  state.copied = value;
+                  if (state.deny) throw Error("Denied");
+                  if (state.hold)
+                    await new Promise<void>((resolve) =>
+                      window.addEventListener("finishCopy", () => resolve(), { once: true }),
+                    );
+                },
+              },
+            });
+          });
+          await use("#copy");
+          assert.ok(await notes.evaluate((n) => n === document.activeElement));
+          assert.equal(await page.getAttribute("body", "data-copied"), null);
+          const draft = "Video – warm light\nComics – deeper shelves";
+          await notes.fill(draft);
+          await use("#copy");
+          assert.equal(await page.getAttribute("body", "data-copied"), draft);
+          assert.equal(await feedback.textContent(), "Copied");
+          await notes.fill("Second draft");
+          assert.equal(await feedback.textContent(), "");
+          await page.evaluate(() => {
+            document.body.dataset.hold = "yes";
+          });
+          await use("#copy");
+          await notes.fill("Final revision");
+          await page.evaluate(() => {
+            window.dispatchEvent(new Event("finishCopy"));
+            document.body.dataset.deny = "yes";
+          });
+          await page.waitForFunction(
+            () => !document.querySelector<HTMLButtonElement>("#copy")?.disabled,
+          );
+          assert.equal(await feedback.textContent(), "");
+          await use("#copy");
+          assert.equal(await feedback.textContent(), "Text selected. Use Copy.");
+          assert.equal(
+            await notes.evaluate((e: HTMLTextAreaElement) =>
+              e.value.slice(e.selectionStart, e.selectionEnd),
+            ),
+            "Final revision",
+          );
+          await notes.fill("");
+        }
         if (id === "floor") {
           for (const i of [1, 2, 3, 4]) {
             await use("#routes button:nth-child(" + i + ")");

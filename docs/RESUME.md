@@ -2,7 +2,7 @@
 
 ## Active goal • After Hours • December 14
 
-**Next owner decision is checkpoint 1.** The existing interactive studies are intact at http://127.0.0.1:4173. The owner selected Walk the store plus On the shelf. Review **After Hours Guide.cmd** with ExtHDD connected. Final offline file is D:/MediaManager/Design/After Hours/After Hours - Field Guide 6d04b5fb.html. Start with Interiors and Archive. In Finishes select Live 3D and move the light. Collect owner feedback on department lighting, density, materials, layout and packaging. Record approval or revisions. Do not infer approval from time away.
+**Next owner decision is checkpoint 1.** The existing interactive studies are intact at http://127.0.0.1:4173. The owner selected Walk the store plus On the shelf. Review **After Hours Guide.cmd** with ExtHDD connected. Final offline file is D:/MediaManager/Design/After Hours/After Hours - Field Guide 1aa276f4.html. Start with Interiors and Archive. In Finishes select Live 3D and move the light. Collect owner feedback on department lighting, density, materials, layout and packaging. The Review notes are temporary. Copy edits back to the conversation before closing. Record approval or revisions. Do not infer approval from time away.
 
 M41a is ready to try in **After Hours Motion.cmd**. Offline build 78cb730f is separate from the artwork. Click inside, try WASD and mouse, C for settings, E on a ring, R to reset and Escape to release. Movement defaults to 20 ms smoothing half-life. Tablet inputs have passed emulation only. No approval needed to test controls.
 
