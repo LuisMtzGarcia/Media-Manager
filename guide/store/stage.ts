@@ -1,0 +1,140 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import { join, resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import assert from "node:assert/strict";
+
+import { Storage, capacity } from "../../packages/core/storage";
+import sharp from "sharp";
+import { keys, type Item } from "./stock";
+import { digest } from "../../packages/core/state";
+import { textures } from "./surfaces";
+
+const storage = new Storage();
+export const base = ["Design", "After Hours"];
+const run = promisify(execFile);
+export async function stage(id: string) {
+  assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/);
+  const parts = [...base, "Aisles", id];
+  const path = await storage.dir(parts);
+  return { parts, path, save: (file: string, data: Buffer) => storage.publish(parts, file, data) };
+}
+async function prepare() {
+  const id = randomUUID();
+
+  capacity((await storage.verify()).free, 500 * 1024 * 1024);
+  await storage.dir([...base, "Aisles", id], true);
+  const { save } = await stage(id);
+  console.log("Stage", id);
+  await textures(save);
+  const press = await storage.dir([...base, "Press"]);
+  const pages: Item[] = [],
+    batch: sharp.OverlayOptions[] = [];
+  for (const [index, key] of keys.entries()) {
+    const item: Item = JSON.parse(await readFile(join(press, key + ".json"), "utf8"));
+    assert.ok([key + ".jpg", key + ".png", key + ".jpeg", key + ".webp"].includes(item.file));
+    assert.equal(item.kind, key.split("-")[0]);
+    const host = {
+      comic: "imagecomics.com",
+      video: "www.sonypictures.com",
+      manga: "www.simonandschuster.com",
+    }[item.kind];
+    assert.equal(new URL(item.page).origin, "https://" + host);
+    assert.equal(
+      new URL(item.src).origin,
+      "https://" + (item.kind === "manga" ? "d28hgpri8am2if.cloudfront.net" : host),
+    );
+    const raw = await readFile(join(press, item.file));
+    const meta = await sharp(raw).metadata();
+    assert.equal(meta.width, item.w);
+    assert.equal(meta.height, item.h);
+    assert.ok(item.w >= 460 && item.h >= 700);
+    item.hash = digest(raw);
+    item.title = item.title.split(" | ")[0].replace("™", "");
+    pages.push(item);
+    batch.push({
+      input: await sharp(raw)
+        .resize(320, 480, { fit: "contain", background: "#12111b" })
+        .jpeg({ quality: 95 })
+        .toBuffer(),
+      left: (index % 6) * 320,
+      top: Math.floor(index / 6) * 480,
+    });
+  }
+  assert.equal(new Set(pages.map((p) => p.hash)).size, 36);
+  await save("Prints.json", Buffer.from(JSON.stringify(pages, null, 2)));
+  const atlas = await sharp({ create: { width: 1920, height: 2880, channels: 3, background: "black" } })
+    .composite(batch)
+    .jpeg({ quality: 94, chromaSubsampling: "4:4:4" })
+    .toBuffer();
+  await save("Covers.jpg", atlas);
+  await save("Ink.jpg", await sharp(atlas).resize(840).jpeg({ quality: 94 }).toBuffer());
+  return id;
+}
+async function model(id: string) {
+  const { path, parts } = await stage(id);
+  const tmp = await storage.dir([...parts, "Temp"], true);
+  const env = { ...process.env, AH_STAGE: path, TEMP: tmp, TMP: tmp };
+  const { stdout } = await run(
+    resolve(".tools/blender-5.2.5-windows-x64/blender.exe"),
+    [
+      "--background",
+      "--factory-startup",
+      "--disable-autoexec",
+      "--python-exit-code",
+      "2",
+      "--python",
+      resolve("guide/store/build.py"),
+    ],
+    { windowsHide: true, env, timeout: 360000, maxBuffer: 8 * 1024 ** 2 },
+  );
+  console.log(
+    stdout
+      .split("\n")
+      .filter((s) => s.startsWith("AH "))
+      .join("\n"),
+  );
+  await inspect(id);
+}
+async function inspect(id: string) {
+  const { path } = await stage(id);
+  const validator = require("gltf-validator");
+  for (const file of ["Shop", "DVD", "Single", "Volume"]) {
+    const glb = await readFile(join(path, file + ".glb"));
+    const info = JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString());
+    const report = await validator.validateBytes(glb);
+    const { numErrors, numWarnings, messages } = report.issues;
+    console.log(
+      file,
+      glb.length,
+      "bytes",
+      info.nodes.length,
+      "nodes",
+      numErrors,
+      "errors",
+      numWarnings,
+      "warnings",
+    );
+    assert.equal(numErrors + numWarnings, 0, JSON.stringify(messages.slice(0, 4)));
+    assert.ok(info.buffers.every((b: { uri?: string }) => !b.uri));
+    if (file === "Shop") assert.ok(info.images?.length >= 6);
+    else
+      for (const surface of ["Print", "Reverse"])
+        assert.ok(info.materials.some((m: { name: string }) => m.name === surface));
+    assert.ok((info.images ?? []).every((i: { uri?: string }) => !i.uri));
+  }
+  assert.ok((await stat(join(path, "AfterHours.blend"))).size > 100000);
+}
+async function main() {
+  const [action, id] = process.argv.slice(2);
+  if (action === "ink") await prepare();
+  else if (action === "inspect") await inspect(id);
+  else if (action === "model") await model(id ?? (await prepare()));
+  else throw Error("Choose ink, model or inspect");
+}
+if (require.main === module)
+  main().catch((e) => {
+    console.error(e.message, e.stdout?.slice(-1500), e.stderr?.slice(-500));
+    process.exitCode = 1;
+  });

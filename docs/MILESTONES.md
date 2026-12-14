@@ -124,17 +124,17 @@
 
 - [x] M38 Illustrated retail research. Verify at least 20 annotated images per department, dates, provenance and usage.
 - [x] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
-- [ ] Owner checkpoint 1. Approve art direction before production modeling.
-- [~] M40 Blender pipeline, source assets, measurements and PBR material library
+- [x] Owner checkpoint 1. Direction approved by owner, December 14. Build the two-department sample.
+- [x] M40 Blender pipeline, source assets, measurements and PBR material library
   - [x] M40a Checksum-verified project-local Blender 5.2.5 LTS and KTX Software 4.4.2
   - [x] M40b Metric calibration, UV and normal checks, ten PBR test values, GLB and KTX2 validation, live interactive proof
-  - [ ] M40c After approval, author full textured surface library, asset specifications and production fixture sources
+  - [x] M40c Textured surface library, metric fixture and media sources and approved publisher-only print sheet for both aisles
 - [~] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
   - [x] M41a Standalone offline movement course, desktop mouse and emulated simultaneous touch, no store art
-  - [ ] M41b After approval, integrate controls into the Blender blockout and test actual device feel
-- [ ] M42 Environment kit including fixtures, doors, hardware, furniture and props
-- [ ] M43 Cycles lighting references, bakes and dressing
-- [ ] M44 High-detail media, generated backs, quality seals and inspection
+  - [~] M41b Integrate controls into the Blender blockout and test actual device feel
+- [~] M42 Environment kit including fixtures, doors, hardware, furniture and props
+- [~] M43 Cycles lighting references, bakes and dressing
+- [~] M44 High-detail media, generated backs, quality seals and inspection
 - [ ] M45 Finished sample video and comics aisles, spinner and manga on desktop and iPad
 - [ ] Owner checkpoint 2. Approve playable sample before full buildout.
 - [ ] M46 Complete store interior

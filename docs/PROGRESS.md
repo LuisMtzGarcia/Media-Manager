@@ -117,3 +117,15 @@ M44/M47 data preflight verified. Local 16K reviewed potential data gaps. Cross-c
 Review handoff check after 6787618. Verified both pinned files on ExtHDD. The field guide can leave a stale Copied message after editing temporary notes. Check with an isolated clipboard stub, cover the pending-write race and blocked clipboard, and preserve the existing build. Owner art review still pending.
 
 December 14. Field guide 1aa276f4 supersedes 6d04b5fb. Reproduced stale copy confirmation in the old build. The new version passed four offline Edge checks with the additional isolated clipboard scenarios, including delayed response and permission denial. Earlier guide retained. Fast 16K reviewed edge cases. No personal notes stored. Only owner feedback can authorize the art direction. Resume with M40c and M41b after review.
+
+December 14. Owner explicitly approved the direction. Start M40c–45. Verified clean 74a1915, external volume and fast 16,384 local service. Use a fresh stage under Design/After Hours for Blender assets, authorized fictional stock and offline sample. Preserve studies, live media and both prior review launchers. Owner checkpoint 2 is still pending.
+
+Owner correction while preparing M40c. Use real published art only. The automated review blocked staging the earlier generated atlas, which is excluded from code and all sample builds. Retain the original file on ExtHDD untouched. Researching publisher catalog pages and real editions. Keep page provenance for each item.
+
+M40c source pass. Image Comics full cover links supplied Spawn and Battle Chasers art at 700×1077 and 718×1060. Sony Pictures supplied 1400×2100 one-sheets. Rejected low-resolution VIZ thumbnails. Store successful source bytes and per-item URL, title and dimension records in verified Design/After Hours/Press. No user collection changes.
+
+Stock review. Validated 36 distinct full-size originals and visually checked the resized sheet in Aisles/54f91bdc-c9ce-441b-b98b-135d9e2f9468. Twelve VIZ manga public high-resolution images from Simon & Schuster (minimum 1400×2096), 12 Image Comics covers, 12 Sony Pictures one-sheets. Each has a page, image URL and content hash in Prints.json. Only these records enter the sample. First Blender shop and hand model export next.
+
+M40c first Blender pass. Editable AfterHours.blend, 117-component Shop.glb, DVD, Single and Volume and two Cycles views under stage 54f91bdc-c9ce-441b-b98b-135d9e2f9468. Khronos validation of all four GLBs passed with zero errors and warnings. Corrected the check for a valid textureless DVD with runtime print slots. Both Cycles views inspected. Next revision turns the portal signs outwards, adds framed endcap prints, mixes stock and bakes floor irradiance.
+
+M40c and environment. Stage 80088e42-5791-42f3-a3c4-b629d20a0262 exported successfully. All four self-contained GLBs passed glTF Validator, zero errors or warnings. The shop contains 120 material batches. Blender produced Video.png and Comics.png Cycles proofs plus two 384×576 floor lighting bakes. Smooth the irradiance noise before rendering at runtime. Next integrate motion, package inspection and test offline.
