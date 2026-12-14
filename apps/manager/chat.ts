@@ -15,6 +15,8 @@ export const help = `Media Manager
   diag trace <request UUID>     Follow request and job history
   suggest <title> | explain     Ask local AI for a suggestion
   lookup <provider> <query>     Cache metadata before a request
+  samples                       Stage local sample releases for manga, anime and movies
+  offer <request ID> <unit> <file> [proof.json]  Validate an owned file for review
   intake <filename>             Inspect a file in Downloads/Complete
   bind <asset UUID> <filename> <sha256> [subtitle evidence or volume-ID]
 ${instructions}

@@ -1,7 +1,7 @@
 # Resume
 
-M35 is verified. Latest preceding checkpoint dd14392. Use git log -1 --oneline for HEAD.
+M35–37 verified. Running libraries contain the five new generated units. All three public lookups reached review with no third-party transfer. Passed 43 unit and 28 integration tests, strict checking, lint and the two opt-in live suites. The live worker and API have loaded migrations 008–009. Use git log -1 --oneline for HEAD.
 
-M36 in progress. Get manga, anime and movies working on the live queues. Do not change the After Hours study. The 16K fast model was verified on loopback 8080 and used for bounded reviews. Recheck it before delegating. Use . ./scripts/env.ps1 in PowerShell 7. Check TESTING and ACQUISITION for commands. Keep local credentials private.
+Keep the After Hours study running. The 16K fast model was verified on loopback 8080 and used for bounded reviews. Recheck it before delegating. Use . ./scripts/env.ps1 in PowerShell 7. Check TESTING and ACQUISITION for commands. Keep local credentials private.
 
-Read PROGRESS, MILESTONES, REQUIREMENTS, DECISIONS and BLOCKERS. The project worker needs to load M35 and any subsequent changes after validation.
+Read PROGRESS, MILESTONES, REQUIREMENTS, DECISIONS and BLOCKERS. Generated sample requests are complete with one notice each. Use the opt-in samples.running test to recheck them. For a new sample follow ACQUISITION with Meteor Transmission episode 2. Owner-supplied files use the offer command. Live Telegram pairing, a production torrent session and actual device playback remain unverified.

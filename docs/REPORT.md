@@ -1,24 +1,24 @@
 # Media Manager on 13 December 2026
 
-**Release discovery is running.** See [Acquisition](ACQUISITION.md) for the workflows and [Telegram setup](../README.md#connect-telegram-and-try-a-real-download) for the owner test. Use `/lookup anilist Frieren` or `Download Superior Spider-Man 2013 issue 1` in local chat, confirm the intended scope and check `/searches`. The live metadata test reached review for all five categories. The full transfer and library tests used generated files. A real xkcd issue passed with simulated messaging. Live Telegram is unpaired.
+**Release discovery is running.** See [Acquisition](ACQUISITION.md) for the workflows and [Telegram setup](../README.md#connect-telegram-and-try-a-real-download) for the owner test. Use `/lookup anime Frieren` or `Download Superior Spider-Man 2013 issue 1` in local chat, confirm the intended scope and check `/searches`. The live metadata test reached review for all five categories. The full transfer and library tests used generated files. A real xkcd issue passed with simulated messaging. Live Telegram is unpaired.
 
-**The local workflow is usable.** Open **Media Manager.cmd** from the [project folder](../). Enter `What is downloading?` to see seven generated units. To run a fresh test, enter `Download Harbor Lights episode 2` and then `yes`. Leave chat open until it announces discovery in Jellyfin. The [quick start](../README.md) has sign-in instructions. After Windows restarts, connect ExtHDD and run `./scripts/start.ps1` first.
+**The local workflow is usable.** Open **Media Manager.cmd** from the [project folder](../). Enter `What is downloading?` to see twelve generated units. To run a fresh test, enter `Download Harbor Lights episode 2` and then `yes`. Leave chat open until it announces discovery in Jellyfin. The [quick start](../README.md) has sign-in instructions. After Windows restarts, connect ExtHDD and run `./scripts/start.ps1` first.
 
 ## Evidence on this PC
 
 | Local service | What worked |
 | --- | --- |
-| [Komga](http://127.0.0.1:25601) | Signal Harbor issues 1–3 and Paper Comet chapters 1–3 became available. The server delivered a 1200-pixel page. A separate Proof Pages volume is a test fixture. |
-| [Jellyfin](http://127.0.0.1:18096) | Harbor Lights S01E01 is a six-second 640×360 test pattern with audio and two generated subtitle tracks. A direct byte request returned HTTP 206 and the MKV signature. |
+| [Komga](http://127.0.0.1:25601) | Signal Harbor issues 1–3, Paper Comet chapters 1–3 and Signal Pages chapters 1–3 became available. The server delivered a 1200-pixel page for each Signal Pages chapter. A separate Proof Pages volume is a test fixture. |
+| [Jellyfin](http://127.0.0.1:18096) | Harbor Lights S01E01, Meteor Transmission S01E01 and Midnight Test Pattern are generated clips. Both new clips served the MKV header with HTTP 206. Their audio uses test tones. |
 | [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. The owner can choose a direction after trying them. |
 | Diagnostics on port 3210 | Authenticated, bounded reports. Run `./mm.ps1 diag summary`. A local 30-request sample for five jobs gave a 95th percentile of 1.83 ms. This is a small idle-host measurement. |
 | PostgreSQL 17.12 on 15432 and Memurai Developer on 16379 | Restarted both and recovered queued work. The continuous BullMQ worker was idle with one delayed monitor and zero failed jobs at the last check. |
 | Prowlarr on 9696 | Private profile with Nyaa. Live metadata parsed. 1337x access challenge, left disabled. |
-| LocalAI-Lab on 8080 | Offline at final health check. The optional local review during this rollout used 987 prompt tokens and 140 completion tokens. Discovery and decisions work independently. |
+| LocalAI-Lab on 8080 | Verified fast with a 16,384-token context. Used for bounded code and documentation reviews and test design. Discovery and decisions work independently. |
 
-All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.
+All eight checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.
 
-**70 checks passed across the recorded runs.** The latest regression included 40 unit and 24 integration tests with simulated Telegram and real xkcd. Separate checks include three Edge browser runs, one five-category remote discovery test and two isolated qBittorrent tests. The latest pack test followed a confirmed two-issue request through an approved generated three-issue torrent, two local peers, integrity verification and Komga scans. Both requested Tidal Charts issues were published. The third issue was skipped and one notification was recorded. TypeScript, lint and dependency audit passed. See [verification](TESTING.md) for commands and [progress](PROGRESS.md) for earlier runs.
+**The regression suite passed 43 unit tests and 28 integration tests** with simulated Telegram and real xkcd. The running worker also completed and replayed three sample requests, each with a single notice. Earlier separate checks include three Edge browser runs, one five-category remote discovery test and two isolated qBittorrent tests. The latest pack test followed a confirmed two-issue request through an approved generated three-issue torrent, two local peers, integrity verification and Komga scans. Both requested Tidal Charts issues were published. The third issue was skipped and one notification was recorded. TypeScript, lint and dependency audit passed. See [verification](TESTING.md) for commands and [progress](PROGRESS.md) for earlier runs.
 
 ## Scope and remaining work
 
@@ -34,6 +34,8 @@ All seven checked listeners used 127.0.0.1. Chat and the read-only MCP tool star
 | M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. Final UI selection and the separate future library remain deferred. |
 | M22–31 | Persistent searches, alternate queries, drift checks, read-only listings, ranking, operator and chat controls, authorization, selective transfer, archive conversion and library scans verified within the limits below. |
 | M32–34 | Verified serial torrent pack selection, cancellation before start, exact-ID anime monitoring, simulated TV season lookup, search queue health, paged discovery and transfer reports and redacted request traces. |
+| M35–36 | Verified extra chapter consent and reuse, request-scoped owned file offers and real worker publication of five generated units. See the [sample walkthrough](ACQUISITION.md#try-the-running-libraries). |
+| M37 | Public lookups through chat confirmation and full discovery reached 96 manga, 17 anime and 54 movie listings for review. No authorization was inferred from these results. |
 
 [Milestones](MILESTONES.md) maps the [original requirements](REQUIREMENTS.md) to checks. The [operations guide](OPERATIONS.md) covers owner-approved files. Generated titles and the four licensed xkcd sampler issues have built-in sources. Other transfers require exact owner-authorized source entries, scoped consent and acquisition enabled for the request. Manual binding is also supported. Provider search alone cannot authorize a download.
 

@@ -1,5 +1,6 @@
 import { command, control, instructions } from "./controls";
 import { Releases } from "./releases";
+import { FilmMetadata } from "./films";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
@@ -10,11 +11,23 @@ type Context = { current?: string; season?: number; choices?: Offer[] };
 export type Reply = { text: string; request?: string };
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
+export function metadataProvider(name: string): MetadataProvider {
+  switch (name.toLowerCase()) {
+    case "anime":
+    case "anilist":
+      return new AnimeMetadata();
+    case "movie":
+      return new FilmMetadata();
+    case "manga":
+      return new Metadata("mangabaka");
+    default:
+      return new Metadata(name.toLowerCase());
+  }
+}
 export class Requests {
   constructor(
     private state: State,
-    private provider: (name: string) => MetadataProvider = (name) =>
-      name === "anilist" ? new AnimeMetadata() : new Metadata(name),
+    private provider: (name: string) => MetadataProvider = metadataProvider,
     private releases = new Releases(state),
   ) {}
   private async prepareSeason(id: string, season: number) {
@@ -28,7 +41,9 @@ export class Requests {
   }
   async handle(actor: string, mid: string, raw: string, storage?: string): Promise<Reply> {
     if (!actor || !mid || raw.length > 500) throw Error("INVALID_MESSAGE");
-    const lookup = raw.trim().match(/^\/lookup\s+(anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
+    const lookup = raw
+      .trim()
+      .match(/^\/lookup\s+(movie|anime|manga|anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
     let found: string[] | undefined;
     let lookupError: string | undefined;
     const followup =
@@ -100,7 +115,7 @@ export class Requests {
               lookupError ??
               (found
                 ? "No matching released titles."
-                : "Use /lookup anilist, mangabaka, metron or tmdb followed by a title."),
+                : "Use /lookup movie, anime, manga, metron or tmdb followed by a title."),
           };
         else
           result = await this.interpret(
@@ -109,7 +124,12 @@ export class Requests {
             ctx,
             "",
             storage,
-            await Promise.all(found.map((id) => title(db, id))),
+            (
+              await db.query<{ data: Title }>(
+                "select data from titles where id=any($1::text[]) order by array_position($1::text[],id)",
+                [found],
+              )
+            ).rows.map((r) => r.data),
           );
       } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
       if (lookupError && found?.length) result.text += "\n" + lookupError;
@@ -206,7 +226,7 @@ export class Requests {
       return {
         text: contextual
           ? "Confirm a title first."
-          : "No reliable match. Include a year or media type, or use /lookup with anilist, mangabaka, tmdb or metron and the title.",
+          : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
       };
     const choices: Offer[] = [],
       lines: string[] = [];

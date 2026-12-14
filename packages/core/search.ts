@@ -3,6 +3,7 @@ import { type State, digest } from "./state";
 import { Discovery, failure } from "./discovery";
 import { type Hit, type Target, decide, fingerprint, identity } from "./selection";
 import { grants, authorizedHits, type Grant } from "./grants";
+import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 
 type Search = Target & {
@@ -35,7 +36,10 @@ export class Searches {
     readonly state: State,
     private transport: Transport,
     private discovery = new Discovery(state),
-    private load = grants,
+    private load: (request: string, title: string) => Promise<Grant[]> = async (request, title) => [
+      ...(await localEntries(state, request, title)),
+      ...(await grants()),
+    ],
   ) {}
   async due() {
     return (
@@ -223,7 +227,10 @@ export class Searches {
         "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
         [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
       );
-      return !!row.rowCount && (await this.load()).some((g) => digest(JSON.stringify(g)) === h.grant);
+      return (
+        !!row.rowCount &&
+        (await this.load(s.request, s.data.id)).some((g) => digest(JSON.stringify(g)) === h.grant)
+      );
     };
     try {
       if (!(await active())) throw Error("SEARCH_CHANGED");
@@ -303,7 +310,7 @@ export class Searches {
           0,
         );
       try {
-        const records = await this.load();
+        const records = await this.load(s.request, s.data.id);
         if (s.data.kind === "manga") {
           const editions = records
             .filter((g) => g.title === s.data.id && g.sidecar?.startsWith("volume-"))

@@ -1,4 +1,5 @@
-import { AnimeMetadata } from "../../packages/core/anime";
+import { installSamples, offerFile } from "../../packages/core/local-offers";
+import { metadataProvider } from "../../packages/core/requests";
 import { chat, help, say } from "./chat";
 import { megaBook } from "../../packages/core/mega";
 import { QBittorrent } from "../../packages/core/transfer";
@@ -7,7 +8,7 @@ import { Releases, readingList, recordProgress } from "../../packages/core/relea
 import { align, OpenSubtitles } from "../../packages/core/sync";
 import { bind, preview } from "../../packages/core/intake";
 import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
-import { enrich, Metadata, artwork } from "../../packages/core/providers";
+import { enrich, artwork } from "../../packages/core/providers";
 import { Telegram, listen } from "../../packages/core/telegram";
 import { mcp, serve } from "./api";
 import { Diagnostics } from "../../packages/core/diagnostics";
@@ -27,6 +28,12 @@ class Command {
     if (verb === "find") return resolve(args.join(" ")).map(label);
     const state = new State();
     try {
+      if (verb === "samples") {
+        const entries = await installSamples(state, new Storage());
+        return entries.map(({ name, kind, unit }) => ({ name, kind, unit }));
+      }
+      if (verb === "offer")
+        return await offerFile(state, new Storage(), args[0], Number(args[1]), args[2], args[3]);
       if (verb === "refresh") return await new Releases(state).refresh(args[0], Number(args[1]));
       if (verb === "feed") return await new Releases(state).local();
       if (verb === "reading") return await readingList(state, args[0]);
@@ -79,11 +86,7 @@ class Command {
         );
       }
       if (verb === "lookup")
-        return await enrich(
-          state,
-          args[0] === "anilist" ? new AnimeMetadata() : new Metadata(args[0]),
-          args.slice(1).join(" "),
-        );
+        return await enrich(state, metadataProvider(args[0]), args.slice(1).join(" "));
       if (verb === "art") {
         const t = (await state.pool.query("select data from titles where id=$1", [args[0]])).rows[0]
           ?.data;

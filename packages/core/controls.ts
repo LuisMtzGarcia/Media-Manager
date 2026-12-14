@@ -3,7 +3,7 @@ import { identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
 
 export const instructions =
-  "Find a title with /lookup anilist, mangabaka, tmdb or metron followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID or /providers. Use the request ID or its first 8 characters.";
+  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID or /providers. Use the request ID or its first 8 characters.";
 export const command =
   /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|providers)(?:\s|$)/i;
 export async function journal(db: PoolClient, id: string, code: string, detail: string, alert = false) {

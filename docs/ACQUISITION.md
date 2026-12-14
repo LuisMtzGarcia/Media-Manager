@@ -9,14 +9,48 @@ For a title outside the catalog, use a lookup below. A lookup offers choices. Re
 | Media | Find the title | Release search and checks |
 | --- | --- | --- |
 | Comic | Built-in examples or `/lookup metron Title` | [GetComics](https://getcomics.org/find-comic/) RSS, then HTML. Search run year, issue number, aliases and collections. Inspect detail links. Intermediate buttons are held for review. |
-| Manga | `/lookup mangabaka One Piece` | [Nyaa](https://nyaa.si/help) English literature, chapters, volumes, digital releases and packs. Volume numbers alone cannot establish chapter coverage or translation. |
-| Movie | `Download Transformers 2007` or `/lookup tmdb Title` | Enabled torrent indexers via [Prowlarr](https://prowlarr.com/docs/api/) plus [Internet Archive](https://archive.org/developers/md-read.html) title and year metadata. Check year, edition, resolution, remux, audio and subtitles. |
+| Manga | `/lookup manga One Piece` via MangaBaka | [Nyaa](https://nyaa.si/help) English literature, chapters, volumes, digital releases and packs. Volume numbers alone cannot establish chapter coverage or translation. |
+| Movie | `/lookup movie Big Buck Bunny` via [Wikidata](https://www.wikidata.org/wiki/Wikidata:Data_access) or `/lookup tmdb Title` | Enabled torrent indexers via [Prowlarr](https://prowlarr.com/docs/api/) plus [Internet Archive](https://archive.org/developers/md-read.html) title and year metadata. Check year, edition, resolution, remux, audio and subtitles. |
 | TV | `/lookup tmdb Title` verifies aired episodes for the first season before showing choices. Ask for `the next season` to fetch the next one. | Search season, episode, aliases and complete packs through enabled indexers. Archive title and collection hits need episode mapping. For manual refresh use `./mm.ps1 refresh tmdb-tv:123 1` with the actual series ID and season. |
-| Anime | `/lookup anilist Frieren` | [AniList](https://docs.anilist.co/guide/terms-of-use) separates movies and series. Nyaa English anime search covers SxxExx, batches and BD. Each AniList series has its own ID. Absolute numbering beyond season one requires a verified catalog offset. |
+| Anime | `/lookup anime Frieren` | [AniList](https://docs.anilist.co/guide/terms-of-use) separates movies and series. Nyaa English anime search covers SxxExx, batches and BD. Each AniList series has its own ID. Absolute numbering beyond season one requires a verified catalog offset. |
 
 After a confirmed continuation, the hourly monitor batches up to 30 followed [AniList entries](https://anilist.gitbook.io/anilist-apiv2-docs/docs/guide/rate-limiting) by ID. It skips finished entries, ignores a different year, rejects declining counts and never follows linked sequels automatically. A valid new episode creates a discovery request with transfers disabled. Use `Stop following this series` in the same chat. TV follow-up uses [TMDB season details](https://developer.themoviedb.org/reference/tv-season-details) when configured. If verification fails, the existing catalog may still have a previous season snapshot.
 
 The default sample is three issues or chapters, or up to six episodes based on available season metadata. Generated demos and the licensed xkcd sampler have dedicated sources. New confirmed requests for missing ordinary units create durable searches. Older pending imports remain available for manual binding.
+
+Movie lookup checks up to eight search results for a recognized [film type](https://www.wikidata.org/wiki/Q11424) and a [publication date](https://www.wikidata.org/wiki/Property:P577) precise to at least the year. It uses the earliest qualifying year. Check the displayed title and year, especially for festival releases and remakes. All three public lookups send the title to the relevant catalog. They require no private catalog keys.
+
+## Try the running libraries
+
+Open [Komga](http://127.0.0.1:25601) for **Signal Pages** chapters 1–3. Open [Jellyfin](http://127.0.0.1:18096) for **Meteor Transmission** S01E01 or **Midnight Test Pattern**. These are generated test files. The six-second clips use test patterns, tones and bilingual cues.
+
+On a fresh installation, run `./mm.ps1 samples` once after startup to stage the examples. This registers inputs without requesting them or enabling transfers.
+
+For a fresh request, type `Download Meteor Transmission episode 2` in local chat. Confirm episode 2, then run `/searches`. Substitute the displayed request ID and release key into these commands, in order.
+
+```text
+/results ID
+/why ID KEY
+/approve ID KEY
+/acquire ID
+/status
+```
+
+Approve only the expected generated file. Check `/results ID` again for progress.
+
+## Offer an authorized local file
+
+After confirming a real title, place your own verified files in `D:\MediaManager\Downloads\Complete`. Use the request ID from `/searches` and a chapter or episode number. Use 1 for a movie. In PowerShell, choose the appropriate form.
+
+```powershell
+./mm.ps1 offer ID 1 'chapter.cbz'
+./mm.ps1 offer ID 1 'episode.mkv' 'proof.json'
+./mm.ps1 offer ID 1 'film.mkv' 'proof.json'
+```
+
+Use leaf filenames only. The [intake requirements](OPERATIONS.md#approved-files) cover English CBZ metadata and the hash-bound subtitle evidence for video. Verify the actual title, year, edition and rights yourself. Offering a file declares you have permission to use it. The command validates and hashes it, then refreshes just that request. Repeat for each requested unit. Once refreshed, use the review commands above for each key, then enable acquisition once. The same offer can be submitted twice without creating another retry. A short ID must be unique across all searches. Use a full request UUID if ambiguous.
+
+The `offer` command accepts individual units. For collected manga volumes use the source manifest below with `sidecar` set to `volume-<edition-id>` from the verified English edition feed. A request for chapter 2 can match a volume covering chapters 1–3. If only chapter 2 was requested, review the full size and authorize the extra chapters with `/pack ID KEY` before proceeding.
 
 ## Review a request
 

@@ -6,7 +6,9 @@ A private Windows media workflow with local chat, explicit confirmation, a Postg
 
 Double-click **Media Manager.cmd** in this folder or run `./mm.ps1` in PowerShell 7. If the PC has restarted, connect ExtHDD and run `./scripts/start.ps1` first. Nothing starts automatically at Windows sign-in.
 
-Enter these messages one at a time.
+The [guide for manga, anime and movies](docs/ACQUISITION.md#try-the-running-libraries) walks through a fresh episode request, approving a release and supplying your own files. To find a title, enter `/lookup manga One Piece`, `/lookup anime Frieren` or `/lookup movie Big Buck Bunny`. Confirm only the intended title, year and units.
+
+For a quick chat demo, enter these messages one at a time.
 
 ```text
 What is downloading?

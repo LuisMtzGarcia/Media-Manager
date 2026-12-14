@@ -33,6 +33,8 @@ Compose is an alternative infrastructure definition. It uses the same loopback p
 
 ## Approved files
 
+For normal review, use [offer](ACQUISITION.md#offer-an-authorized-local-file) with a **request** ID. The direct `bind` workflow below uses an **asset** ID and a separately verified digest.
+
 1. Confirm a non-generated request. For example, use `./mm.ps1 lookup mangabaka 'One Piece'` to cache public title metadata, then `./mm.ps1 say 'Download One Piece manga chapter 1'`. Confirm only the intended run. Look up the specific pending **asset** UUID with `./mm.ps1 pending`. A request UUID groups units and is used for traces.
 2. Place your authorized single file directly under D:/MediaManager/Downloads/Complete. Keep its original. Use a simple filename and `./mm.ps1 intake 'example.cbz'` to inspect it. Independently check identity, run, edition and digest. A local hash alone cannot prove authenticity or ownership.
 3. For a comic or chapter, use `./mm.ps1 bind <asset-id> 'example.cbz' <sha256>`. The bounded CBZ reader supports flat archives up to 128 MiB with at most 500 entries, 16 MiB per entry and 192 MiB expanded. Include ComicInfo.xml with Series, Year, Number, PageCount and LanguageISO. Use the catalog series name and run year, numbered JPEG/PNG/WebP pages, and en for manga. Keep annuals and variants distinct. Invalid transfers are isolated. Manual intake errors leave the input untouched.

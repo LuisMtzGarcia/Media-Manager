@@ -106,3 +106,17 @@ M33. Verified AniList batch lookup for 154587 and 182255, with 28 and 10 episode
 M34. Passed 40 unit and 24 integration checks, TypeScript and lint. Six more separate checks (three Edge, one metadata and two qBittorrent) bring the recorded total to 70. Reloaded only idle project API and worker. GET diagnostics for providers, searches, transfers and summary all returned HTTP 200. Zero failed jobs in both queues. No change to After Hours PID 25092. Local AI was offline.
 
 M35. Rebuilt and ran dist/tests/releases.live.js and dist/tests/hunt.live.js with the project .env. Eight passed and lint passed. PixelDrain HTTP responses were simulated, PostgreSQL and Komga were real. Existing staged media were preserved. The operator command reading now distinguishes installed_edition from id and reports upgrade_available where edition quality can be compared. Previously bound volumes lack a recorded edition ID.
+
+M36. On December 13 the final build passed 43 unit tests, 28 integration tests with the Telegram simulator, strict TypeScript checking and lint. The focused tests in offers.live rejected missing evidence, a mismatched video digest and an anime clip without Japanese audio. They also exercised the documented Meteor Transmission episode 2 conversation, using the short ID and release key displayed in chat. The conversation test stops before a transfer in its own schema.
+
+```powershell
+. ./scripts/env.ps1
+pnpm.cmd test
+node --env-file=.env --test --test-concurrency=2 dist/tests/*.live.js dist/tests/telegram.sampler.js
+pnpm.cmd check
+pnpm.cmd lint --diagnostic-level=warn
+```
+
+The opt-in `node --env-file=.env --test dist/tests/samples.running.js` writes live sample requests to the local installation. Run only with verified storage, both servers and the project worker running. It generates six authorized inputs, requests five and approves only matching sample grants with no extras. Replays reuse requests. This test checked published SHA-256, three Komga page widths, two Jellyfin HTTP 206 MKV headers and a single notice per request after worker reload. It does not test device playback, spoken audio or real dialogue timing.
+
+M37. Run `node --env-file=.env --test dist/tests/catalog.remote.js` after building for the opt-in public test. It uses a disposable schema, the chat confirmation command and the normal public discovery adapters. It disables private indexers and web search in the test process and supplies no authorized sources. Big Buck Bunny (2008) reached 54 review entries, One Piece (1997) reached 96, Frieren (2023) reached 17. The three cases and the parent check passed in 290 seconds. Counts vary. Each attempt to approve a raw listing stayed blocked. No sources, transfer steps or trusted issuers were recorded.
