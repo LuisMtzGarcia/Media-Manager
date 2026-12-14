@@ -70,9 +70,10 @@ async function caseRow(page: Page) {
   // Look along the top shelf from both sides. The endcap alone does not test a DVD.
   await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
   await walk(page, "w", 1, 0.29);
-  await walk(page, "d", 0, 0.87);
+  await walk(page, "d", 0, 0.97);
   const [x, z] = await read(page);
-  assert.ok(Math.abs(x - 0.886) < 0.01);
+  assert.ok(Math.abs(x - 0.97245) < 0.005);
+  const sleeveX = 1.2901;
   await page.mouse.click(430, 315);
   await page.waitForFunction(() => !!document.pointerLockElement);
   let previousPitch = 0.085;
@@ -80,8 +81,8 @@ async function caseRow(page: Page) {
     [0.562, "DVD spines"],
     [-0.08, "DVD shelf"],
   ] as const) {
-    const yaw = Math.atan2(1.204 - x, z - depth);
-    const pitch = Math.atan2(0.304, Math.hypot(1.204 - x, z - depth));
+    const yaw = Math.atan2(sleeveX - x, z - depth);
+    const pitch = Math.atan2(0.304, Math.hypot(sleeveX - x, z - depth));
     // A locked cursor can be recentered by the OS between frames.
     const [, , angle] = await read(page);
     await page.evaluate(

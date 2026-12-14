@@ -114,7 +114,7 @@ async function shop() {
    outgoingLight+=vec3(.58,.35,.15)*exp(-length(distanceFromStrip)*6.);
  }
  float shelves=1.-smoothstep(2.54,2.74,abs(aisle.z));
- float contact=exp(-5.4*max(0.,abs(abs(aisle.x)-1.45)-.269));
+ float contact=exp(-5.4*max(0.,abs(abs(aisle.x)-1.45)-.218));
  zone*=1.-.62*(1.-smoothstep(.02,.19,aisle.y))*shelves*contact;
  float lip=abs(fract((aisle.y-.16)/.219)-.5);
  float band=smoothstep(.41,.5,lip)*shelves*(1.-smoothstep(1.36,1.52,aisle.y))*contact;
@@ -125,7 +125,7 @@ async function shop() {
  float lamp=exp(-2.*abs(aisle.z-5.32)-.76*abs(aisle.y-1.85));
  vec3 neon=mix(vec3(1.,.08,.025),vec3(.03,.61,1.),books);
  float wash=lamp*exp(-.62*abs(abs(aisle.x-4.)-2.5));
- float nearShelf=exp(-3.9*abs(abs(aisle.x)-1.17))*(1.-smoothstep(2.44,2.75,abs(aisle.z)));
+ float nearShelf=exp(-3.9*abs(abs(aisle.x)-1.256))*(1.-smoothstep(2.44,2.75,abs(aisle.z)));
  interior+=outgoingLight*nearShelf*vec3(.28,.205,.106);
  outgoingLight=interior*mix(vec3(1.),vec3(.57,.78,1.08),dusk)+vec3(.015,.039,.106)*dusk*slats+neon*wash*.195;
  ${finish}

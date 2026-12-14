@@ -101,11 +101,13 @@ def shelf(x,y,a,width,rows,items,pitch=.224,start=.24,m="Cobalt",double=False):
     h=start+rows*pitch+.029
     trim="Honey" if m=="Cobalt" else ("Lip" if m=="Oak" else "Ruby")
     video=items[0]<12
-    extension=.034 if video else 0
-    depth=(.54 if double else .33)+extension*(2 if double else 1)
-    shift=0 if double else -extension/2
+    length=dvd_length(double) if video else .165
+    front=length+.016 if video else length
+    back=front if double else .165
+    depth=front+back
+    shift=(back-front)/2
     box("Ink",0,shift,.085,width,depth-.025,.17,.008)
-    box(m,0,0,(h+.11)/2,width,.065,h-.11,.009)
+    box(m,0,0,(h+.11)/2,width,2*panel_half,h-.11,.009)
     for side in (-1,1):
         box(m,side*(width/2-.022),shift,h/2,.045,depth,h,.015)
         box(trim,side*(width/2-.022),shift,.16,.047,depth+.002,.025)
@@ -114,7 +116,6 @@ def shelf(x,y,a,width,rows,items,pitch=.224,start=.24,m="Cobalt",double=False):
         place(x,y,0,a+turn*pi)
         for j in range(rows):
             bottom=start+j*pitch
-            length=(.254 if double else .165)+extension
             box(m,0,-length/2,bottom-.011,width,length,.022,.003)
             if video:
                 cradle(width,length,bottom,pitch)
@@ -151,10 +152,10 @@ for side in (-1,1):
     x=side*1.45
     for s in (-1,1):
         place(x,s*2.583,0,0 if s<0 else pi)
-        box("Ink",0,-.004,.81,.45,.026,.661,.007)
+        box("Ink",0,-.004,.81,.429,.026,.661,.007)
         box("Bone",0,-.019,.81,.417,.007,.626)
         face("Covers",0,-.023,.81,.394,.593,3 if side==-1 else 8,6,6)
-        face("Signs",0,-.019,.376,.435,.093,1 if side==-1 else 2,3,8)
+        face("Signs",0,-.019,.376,.417,.093,1 if side==-1 else 2,3,8)
 place()
 group="Arrivals"
 for j in range(4):

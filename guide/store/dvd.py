@@ -8,14 +8,22 @@ mat("Sleeve","FFFFFF",.31,0,"Covers.jpg")
 lean=math.radians(17)
 tilt=Matrix.Rotation(-lean,4,"X")
 case_h,case_d=.190,.014
+rim=.00115
+panel_half=.0325
 rail_back=.014
 # The back lower rim bears on the deck. The forward rim sits just inside the stop.
 heel=rail_back+case_d*cos(lean)
 
+def dvd_length(double):
+    # Measure from the panel to the closest point on the molded rear chamfer.
+    previous=.288 if double else .199
+    occupied=panel_half+heel+(case_h-rim)*sin(lean)
+    return occupied+(previous-occupied)/2
+
 def cradle(width,length,bottom,pitch):
     global xf
     assert case_h*cos(lean)+case_d*sin(lean) < pitch-.022
-    assert heel+case_h*sin(lean)+.012 < length-.0325
+    assert heel+case_h*sin(lean)+.012 < length-panel_half
     # Rounded gold extrusion, bed strip and inset ticket channel.
     box("Honey",0,-length+.002,bottom-.005,width,.024,.034,.0025)
     box("Ink",0,-length-.0104,bottom-.007,width-.006,.001,.018)
@@ -47,7 +55,7 @@ def dvd(i,x,length,bottom):
     # Two rounded shells with a recessed split. Cross sections keep the number
     # of faces bounded across the entire store without a per-copy bevel modifier.
     rings=[]
-    for y,inset in [(-7,1.15),(-5.85,0),(-.8,0),(-.45,.6),(.45,.6),(.8,0),(5.85,0),(7,1.15)]:
+    for y,inset in [(-7,rim*1000),(-5.85,0),(-.8,0),(-.45,.6),(.45,.6),(.8,0),(5.85,0),(7,rim*1000)]:
         w,h,r=67.5-inset,95-inset,2.0-inset*.5
         rings.append([(a*.001,y*.001,b*.001) for a,b in [
             (-w+r,-h),(w-r,-h),(w,-h+r),(w,h-r),(w-r,h),(-w+r,h),(-w,h-r),(-w,-h+r)]])

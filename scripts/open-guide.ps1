@@ -2,8 +2,8 @@ param([switch]$Motion, [switch]$Store)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot\volume.ps1" | Out-Null
 if ($Store) {
-    $guide='D:\MediaManager\Design\After Hours\After Hours - Aisles a189b9f9.html'
-    $expected='A189B9F9816E05B695EC299C2DFE87BD88B1C5A8B8F00A8DCF46E3F2C7490761'
+    $guide='D:\MediaManager\Design\After Hours\After Hours - Aisles 0d7dc2fe.html'
+    $expected='0D7DC2FE9C849E2E629A3487F0821974F4C174283406D1CA95FB65B1078EF36F'
 } elseif ($Motion) {
     $guide='D:\MediaManager\Design\After Hours\After Hours - Motion 78cb730f.html'
     $expected='78CB730F624CACA8DC470E0EB3F7613D8182C4BA6BEDE1EB8D8DC3C580E55BF1'
