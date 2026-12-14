@@ -109,3 +109,7 @@ M41a model checkpoint. Passed five tests in dist/guide/motion/rig.test.js coveri
 M41a course verified. Build 78cb730f passed five motion tests, strict guide compilation and offline Edge tests at 1280×800, 1158×756 and 756×1158. The first browser probe waited for a visible body with zero height around fixed content. Now it checks for the ready class on the attached body. Rendering pauses for a stationary camera. Physical iPad and production Blender integration pending.
 
 M41a ready. Both launcher paths, volume and SHA-256 pins passed with Start-Process mocked. Rechecked all four field guide views, motion lint without warnings, whole guide error-level lint and strict TypeScript. See TESTING for replay. Continue with M40c and M41b after the owner's art review.
+
+M44/M47 preparation after 8803a52. Inspecting only the data fields available for shelf packaging. Catalog, worker and intake code confirm that an available unit can reference a parent volume and a partial report. No runtime behavior or data changes. Use read-only grouped counts and exclude paths, names and remote identifiers.
+
+M44/M47 data preflight verified. Local 16K reviewed potential data gaps. Cross-checked against source and the aggregate query, keeping resolution, PQ and Dolby Vision profile separate. Twelve available units, all with parent evidence. No sample warrants the combined foil. See TESTING for the metadata gaps and acceptance cases. Strict guide compile and Biome check on inventory.ts passed. No modeling, catalog change or new endpoint.

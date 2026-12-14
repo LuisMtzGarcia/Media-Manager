@@ -10,6 +10,8 @@ M38–39 and independent M40a–b setup verified. No production modeling yet. Af
 
 PowerShell 7, . ./scripts/env.ps1. Verify the fast 16,384-token local model before delegation. Project-local .tools includes official Blender 5.2.5 LTS and KTX 4.4.2. All guide source imagery and generated project assets are on verified ExtHDD, outside Git. The calibration stage is b9c528b1-ef55-4e85-a9dd-1eec90075391. See TESTING for exact offline and validation commands. The private source list is in guide/source.ts. Review PROGRESS and git log -3 --oneline for checkpoints.
 
+Before M44/M47 read the shelf data preflight at the end of TESTING. Use guide/inventory.ts for aggregate coverage. Genre and back-cover enrichment are still needed.
+
 ## Acquisition baseline
 
 M35–37 verified. Running libraries contain the five new generated units. All three public lookups reached review with no third-party transfer. Passed 43 unit and 28 integration tests, strict checking, lint and the two opt-in live suites. The live worker and API have loaded migrations 008–009. Use git log -1 --oneline for HEAD.

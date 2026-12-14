@@ -151,3 +151,19 @@ node --env-file=.env dist/guide/check.js 6d04b5fb
 ```
 
 December 14. Five motion tests passed including 30 through 144 simulated frames per second. Desktop Edge at 1280×800 passed pointer lock, 120 input counts to 14.4 degrees, inspection stopping held movement, release, settings reload, defaults and drag fallback. Emulated 1158×756 and 756×1158 passed simultaneous two-finger input, cancellation, reset, tap inspection and swapping hands. All four field guide checks passed. These are functional checks in software WebGL. Measure real touch response, frame times and comfort on the owner’s devices in the Blender sample.
+
+## Shelf data preflight for M44 and M47
+
+Run `node --env-file=.env dist/guide/inventory.js` after compiling the guide. The local database transaction is read-only with a four-second statement timeout. Output groups by media type and omits names, paths and identifiers. A file means one parent asset row. This checks stored evidence only. It does not reopen media, check disk presence or prove playback.
+
+On December 14 the available sample contained 12 units and 12 parent records. All had filename, hash and report fields. One movie, one TV episode and one anime episode had technical reports. Both seasons had a total. No report showed PQ or a full 3840/4096 × 2160 frame. Three comics and six manga units had page counts. No available title had genre fields or a provider artwork reference. Local extracted covers can still exist separately.
+
+| Shelf decision | Evidence and acceptance tests for the sample |
+| --- | --- |
+| Available items | Only available units with an available parent in the same title and season. Hide pending requests. Exercise an unavailable parent and a previously covered chapter. Never expose filesystem paths in the store. |
+| Video cases | Group TV and anime by title and season. Compare episode sets with the catalog including gaps. Test a missing middle episode and an unknown final total. Show owned numbers and use a partial label when gaps are known. Avoid claiming completion for an open season. |
+| Foil | Use verified resolution and dynamic range from the same file. Mixed seasons get per-episode detail. Test a 4K SDR file, an HD HDR file and an unknown report. No combined sticker on those or the current samples. The two aggregate diagnostic columns cannot certify a sticker. |
+| Comics and manga | Count one installed volume once via covered_by. Match its installed source edition. Keep loose chapters distinct and avoid inventing volume boundaries. Show page counts from the parent report. |
+| Genre and backs | Extend the catalog with attributed genre and synopsis data. Keep unknown genres in a marked general section. Prefer verified local artwork. Use a typographic fallback if absent and omit unavailable ratings, awards and review excerpts. |
+
+Source checks are in packages/core/catalog.ts, providers.ts, worker.ts, video.ts and migrations/003.sql. The worker publishes extracted covers separately. A provider artwork reference alone does not guarantee a usable local image.
