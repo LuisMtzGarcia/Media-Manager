@@ -119,3 +119,22 @@
 - [x] M35 Verify consent for indivisible manga volumes, match non-first chapters, track installed edition and prevent duplicate downloads
 - [x] M36 Run manga, anime and film through the live search and publication workers
 - [x] M37 Confirm title lookup and discovery for manga, anime and movies without private API keys
+
+## After Hours • selected interface (December 14)
+
+- [~] M38 Illustrated retail research. Verify at least 20 annotated images per department, dates, provenance and usage.
+- [ ] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
+- [ ] Owner checkpoint 1. Approve art direction before production modeling.
+- [ ] M40 Blender pipeline, source assets, measurements and PBR material library
+- [ ] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
+- [ ] M42 Environment kit including fixtures, doors, hardware, furniture and props
+- [ ] M43 Cycles lighting references, bakes and dressing
+- [ ] M44 High-detail media, generated backs, quality seals and inspection
+- [ ] M45 Finished sample video and comics aisles, spinner and manga on desktop and iPad
+- [ ] Owner checkpoint 2. Approve playable sample before full buildout.
+- [ ] M46 Complete store interior
+- [ ] M47 Live catalog, metadata and deterministic expansion
+- [ ] M48 Physical directory and customer requests
+- [ ] M49 Server room, CRT desktop and read-only diagnostics
+- [ ] M50 Paired private LAN tablet access and optimization
+- [ ] M51 Visual QA, 100 to 50,000 items, device acceptance, rollback and release
