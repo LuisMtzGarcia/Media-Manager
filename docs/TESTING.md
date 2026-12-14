@@ -182,8 +182,8 @@ node --test dist/guide/motion/rig.test.js
 node --env-file=.env dist/guide/motion/check.js 802c5d59
 node --env-file=.env dist/guide/store/stage.js inspect ee2565fe-eeae-4b10-b46c-088ba65ffe9e
 node --test dist/guide/store/picking.test.js
-node --env-file=.env dist/guide/store/check.js c1e4393c
-node --env-file=.env dist/guide/store/check.js c1e4393c pan
+node --env-file=.env dist/guide/store/check.js dd65ddc4
+node --env-file=.env dist/guide/store/check.js dd65ddc4 pan
 ```
 
 Use `proof` in place of `pan` in the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js ee2565fe-eeae-4b10-b46c-088ba65ffe9e` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
@@ -203,6 +203,8 @@ DVD shelf revision a189b9f9. Stage verification checks the insert and label coun
 Shelf depth revision 0d7dc2fe. Measure the minimum horizontal distance from each DVDshell to the face of the 65 mm central panel, perpendicular to the panel. Check against half the corresponding distance from a189b9f9. For both faces of the freestanding racks this is 86.45 mm. For New Arrivals and the side wall it is 41.95 mm. With the 17° lean preserved, the right gondola now stops the camera at X 0.97245 m. The top-row test aims at X 1.2901 m.
 
 Distant covers, 9775b478. Run the pan command separately from the regular walkthrough. An isolated Edge page at 1060 × 670 uses the default 85° field of view and calibrated mouse steps with smoothing disabled for this test only. At the entrance it tracks a 180 × 92 patch of New Arrivals over ten successive one-pixel movements and excludes the reticle. The test checks mean brightness to catch empty frames. It allows a mean frame difference below 2 grayscale levels and fewer than 1.5% of samples changing by more than 32 levels. Some edge motion from perspective remains. The earlier 0d7dc2fe build fails with 6.80 levels and 7.46%. The revised build measured 0.81 and 0.49% twice on software WebGL. The entire embedded asset payload matched the previous one.
+
+The dd65ddc4 walkthrough tests pressing E again from zoomed DVD, comic and manga inspections. It checks that key repeat cannot reopen the item, zoom is cleared and the camera readout is unchanged. The top-row pickup checks that holding E leaves the item open until a fresh press. The spinner and tablet routes continue to exercise Escape and the return button.
 
 ### Fast camera turns
 

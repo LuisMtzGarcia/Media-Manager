@@ -61,10 +61,14 @@ async function examine(page: Page, kind: string, expected?: string) {
   await page.locator("#enlarge").click();
   assert.equal(await page.locator("#enlarge").textContent(), "Fit");
   await page.keyboard.press("w");
-  await page.locator("#focus form button").click();
+  await page.keyboard.down("e");
+  await page.keyboard.down("e");
+  await page.keyboard.up("e");
   await panel.waitFor({ state: "hidden" });
   await page.waitForTimeout(260);
+  assert.equal(await page.locator("#focus[open], body.zoom").count(), 0);
   assert.deepEqual(await read(page), entry);
+  console.log("E returned", kind);
 }
 async function relativeLook(page: Page, dx: number, dy: number) {
   await page.evaluate(
@@ -105,10 +109,12 @@ async function caseRow(page: Page) {
     await shot(page, view);
   }
   await page.waitForFunction(() => document.body.classList.contains("ready"));
-  await page.keyboard.press("e");
+  await page.keyboard.down("e");
+  await page.keyboard.down("e");
+  await page.keyboard.up("e");
   await page.locator("#focus[data-shown]").waitFor();
   assert.equal((await page.locator("#item").textContent())?.toUpperCase(), "HOOK");
-  await page.keyboard.press("Escape");
+  await page.keyboard.press("e");
   await page.locator("#focus").waitFor({ state: "hidden" });
   await page.keyboard.press("r");
   await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));

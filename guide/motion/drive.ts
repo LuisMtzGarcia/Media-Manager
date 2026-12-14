@@ -164,7 +164,13 @@ export function drive(
   };
   const movement = ["KeyA", "KeyW", "KeyS", "KeyD", "ShiftLeft", "ShiftRight"];
   window.addEventListener("keydown", (e) => {
-    if (paused() || e.metaKey || e.altKey || e.ctrlKey) return;
+    if (e.metaKey || e.altKey || e.ctrlKey) return;
+    if (onInspect && focusPanel.open && e.code === "KeyE") {
+      e.preventDefault();
+      if (!e.repeat) focusPanel.close();
+      return;
+    }
+    if (paused()) return;
     if (movement.includes(e.code)) {
       rig.keys.add(e.code);
       e.preventDefault();
