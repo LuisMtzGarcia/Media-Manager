@@ -3,6 +3,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { Rig, type Barrier } from "../motion/core";
 import { drive, ui } from "../motion/drive";
 import type { Item } from "./stock";
+import { spinner } from "./spinner";
 import { inspection } from "./inspection";
 function data() {
   const script = ui("data");
@@ -134,7 +135,21 @@ async function shop() {
     payload.prints,
     payload.models.map((m) => () => model(m)),
   );
-  drive(renderer, camera, scene, rig, target, () => hand.open(selected), hand.close);
+  const advance = spinner(world, rig);
+  drive(
+    renderer,
+    camera,
+    scene,
+    rig,
+    target,
+    () => hand.open(selected),
+    hand.close,
+    (dt) => {
+      if (!advance(dt)) return false;
+      cached = "";
+      return true;
+    },
+  );
   document.body.dataset.loaded = "yes";
 }
 shop().catch((e) => {

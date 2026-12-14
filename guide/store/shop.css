@@ -131,3 +131,39 @@ body.zoom .caption {
     padding: 7px;
   }
 }
+
+#rack:not([hidden]) {
+  position: fixed;
+  z-index: 3;
+  bottom: calc(86px + env(safe-area-inset-bottom));
+  right: calc(20px + env(safe-area-inset-right));
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 5px;
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: #fff5d6;
+  background: #151729ef;
+  border-radius: 10px;
+}
+#rack:not([hidden]) button {
+  min-width: 56px;
+  min-height: 44px;
+  border-radius: 6px;
+  touch-action: manipulation;
+}
+
+@media (max-width: 620px) {
+  #rack:not([hidden]) {
+    flex-direction: column;
+    gap: 4px;
+    right: 8px;
+    font-size: 12px;
+  }
+  #rack:not([hidden]) button {
+    min-width: 44px;
+    padding: 6px;
+  }
+}

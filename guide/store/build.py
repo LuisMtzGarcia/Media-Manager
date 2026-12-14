@@ -218,6 +218,7 @@ barrier(cx,cy,.79,.79)
 rod("Graphite",(cx,cy,.012),(cx,cy,.055),.343,36)
 rod("Steel",(cx,cy,.053),(cx,cy,.081),.293,36)
 rod("Graphite",(cx,cy,.079),(cx,cy,1.92),.024,16)
+group="Pockets"
 for k in range(4):
     z=.34+k*.342
     for j in range(8):
@@ -234,6 +235,7 @@ for k in range(4):
         rod("Graphite",(-.1,-.215,z+.124),(.1,-.215,z+.124),.004)
         rod("Graphite",(0,-.215,z-.144),(0,-.215,z+.124),.004)
 place()
+group="Spinner"
 sign(10,cx,cy,1.83,.767,.193)
 # Check-out kiosk and a cathode-ray monitor facing the aisle.
 group="Checkout"
@@ -254,6 +256,16 @@ for i in range(4):
 place()
 barrier(2.69,-4.83,1.72,1.45)
 shop=flush()
+rotor=bpy.data.objects.new("ComicRotor",None)
+scene.collection.objects.link(rotor)
+rotor.location=(cx,cy,0)
+rotor.empty_display_type='CIRCLE'
+rotor.empty_display_size=.31
+for ob in shop:
+    if ob.name.startswith("Pockets_"):
+        ob.data.transform(Matrix.Translation((-cx,-cy,0)))
+        ob.parent=rotor
+shop.append(rotor)
 export("Shop",shop)
 (out/"Barriers.json").write_text(json.dumps(walls))
 # Each object in the hand view is an independent editable group in the source.

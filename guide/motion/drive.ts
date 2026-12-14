@@ -13,6 +13,7 @@ export function drive(
   target: (x?: number, y?: number) => boolean,
   onInspect?: () => void,
   onReturn?: () => void,
+  update?: (seconds:number)=>boolean,
 ) {
   const store = "afterhours.motion.1";
 
@@ -241,7 +242,11 @@ export function drive(
     if (tap) interact(e.clientX, e.clientY);
   });
   function render(now: number) {
-    if (!paused()) rig.step((now - clock) / 1000);
+    if (!paused()){
+      const seconds=Math.max(0,(now-clock)/1000);
+      rig.step(seconds);
+      if(update?.(seconds))redraw=true;
+    }
     clock = now;
     if (
       !document.hidden &&

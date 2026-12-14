@@ -117,6 +117,38 @@ async function desktop(page: Page) {
   await walk(page, "d", 0, 9.89);
   await look(11.665, 1.521, -3.976);
   await examine(page, "Manga");
+  await page.keyboard.press("r");
+  await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
+  await walk(page, "w", 1, 3.53);
+  await walk(page, "d", 0, 9.6);
+  await walk(page, "w", 1, 0.6);
+  const [, depth] = await read(page);
+  const dip = Math.atan2(1.65 - 1.366, depth + 0.878);
+  await page.mouse.click(425, 192);
+  await page.waitForFunction(() => !!document.pointerLockElement);
+  await page.mouse.move(425, 192 + Math.round(((dip - 0.085) * 180) / Math.PI / 0.12));
+  await page.locator("#rack").waitFor();
+  await page.waitForTimeout(750);
+  await shot(page, "Spinner");
+  const pick = async (title: string) => {
+    await page.keyboard.press("e");
+    await page.locator("#focus[data-shown]").waitFor();
+    assert.equal(await page.locator("#item").textContent(), title);
+    await page.keyboard.press("Escape");
+    await page.locator("#focus").waitFor({ state: "hidden" });
+    await page.waitForTimeout(160);
+    console.log("Staff Picks", title);
+  };
+  await pick("Savage Dragon #1");
+  await page.keyboard.press("f");
+  await page.locator('#rack[data-column="1"][aria-busy="false"]').waitFor();
+  await shot(page, "Turned");
+  await pick("Savage Dragon #2");
+  await page.locator("#earlier").click();
+  await page.locator('#rack[data-column="0"][aria-busy="false"]').waitFor();
+  await pick("Savage Dragon #1");
+  await page.keyboard.press("r");
+  await page.locator("#rack").waitFor({ state: "hidden" });
 }
 async function touch(page: Page) {
   const cdp = await page.context().newCDPSession(page);
@@ -164,11 +196,35 @@ async function touch(page: Page) {
   await page.touchscreen.tap(581, 378);
   await page.locator("#focus[data-shown]").waitFor();
   assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
+  await page.setViewportSize({ width: 756, height: 1158 });
+  await page.waitForTimeout(300);
+  await shot(page, "Portrait pickup");
   await page.locator("#spin").tap();
   await page.waitForTimeout(500);
   await page.locator("#focus form button").tap();
   await page.locator("#focus").waitFor({ state: "hidden" });
-  console.log("Touch walk, look, cancel, settings and inspection passed");
+  await page.locator("#reset").tap();
+  await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
+  await walk(page, "w", 1, 3.53);
+  await walk(page, "d", 0, 9.6);
+  await walk(page, "w", 1, 0.6);
+  await page.locator("#rack").waitFor();
+  const [xt, zt] = await read(page);
+  const dz = zt + 0.878;
+  const shift = (Math.atan2(9.72 - xt, dz) * 180) / Math.PI / 0.17;
+  const down = ((Math.atan2(1.65 - 1.366, dz) - 0.085) * 180) / Math.PI / 0.17;
+  await event("touchStart", point(2, 506, 480));
+  await event("touchMove", point(2, 506 + shift, 480 + down));
+  await event("touchEnd");
+  await page.waitForTimeout(720);
+  await page.locator("#later").tap();
+  await page.locator('#rack[data-column="1"][aria-busy="false"]').waitFor();
+  await shot(page, "Portrait rack");
+  await page.touchscreen.tap(380, 579);
+  await page.locator("#focus[data-shown]").waitFor();
+  assert.equal(await page.locator("#item").textContent(), "Savage Dragon #2");
+  await page.locator("#focus form button").tap();
+  console.log("Touch walk, look, cancel, controls, pickup, resize and portrait rack passed");
 }
 async function main() {
   console.log("Run", proof);
@@ -209,7 +265,12 @@ async function main() {
         else await desktop(page);
         assert.deepEqual(errors, []);
       } catch (e) {
-        console.error(await read(page), errors);
+        console.error(
+          await read(page),
+          errors,
+          await page.locator("#rack").getAttribute("data-column"),
+          await page.locator("#rack").getAttribute("aria-busy"),
+        );
         throw e;
       }
       await page.close();

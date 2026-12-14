@@ -135,7 +135,7 @@
 - [~] M42 Sample environment kit, fixtures, furniture and props complete. Working staff room and door remain for the full build.
 - [x] M43 Cycles room references, baked floor lighting and sample dressing
 - [~] M44 Blender models, metadata backs and inspection verified. Production quality seals need verified files.
-- [~] M45 Playable video and comics aisles, spinner and manga. PC and emulated touch verified. Physical iPad review pending.
+- [~] M45 Playable video and comics aisles, working 32-pocket spinner and manga. PC and emulated landscape and portrait touch verified. Physical iPad review pending.
 - [ ] Owner checkpoint 2. Approve playable sample before full buildout.
 - [ ] M46 Complete store interior
 - [ ] M47 Live catalog, metadata and deterministic expansion

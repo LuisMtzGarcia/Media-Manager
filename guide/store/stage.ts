@@ -120,6 +120,19 @@ async function inspect(id: string) {
     assert.ok(info.buffers.every((b: { uri?: string }) => !b.uri));
     if (file === "Shop") {
       assert.ok(info.images?.length >= 6);
+      const rotor = info.nodes.find((n: { name: string }) => n.name === "ComicRotor");
+      if (rotor) {
+        const names = rotor.children.map((i: number) => info.nodes[i].name).sort();
+        assert.deepEqual(names, [
+          "Pockets_Covers",
+          "Pockets_Graphite",
+          "Pockets_Ivory",
+          "Pockets_Porcelain",
+        ]);
+        const print = info.nodes.find((n: { name: string }) => n.name === "Pockets_Covers");
+        const quads = info.meshes[print.mesh].primitives[0].indices;
+        assert.equal(info.accessors[quads].count, 4 * 8 * 6);
+      }
       for (const key of ["Pile", "Tile"]) {
         const light = await sharp(join(path, key + "Light.png")).metadata();
         assert.equal(light.width, 384);
