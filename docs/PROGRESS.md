@@ -167,3 +167,9 @@ M45 spacing review. Owner wants half the distance behind the DVD cases in a189b9
 Compared the 1,520 exported DVDshell meshes in ee2565fe-eeae-4b10-b46c-088ba65ffe9e with 9badc1cb-8ff5-4a41-b9ad-04cb23b6e0bf. Closest horizontal rim-to-panel gaps changed from 172.897 to 86.449 mm on gondolas and 83.897 to 41.949 mm at the two types of wall fixture. Largest difference from half was below 0.001 mm. Verify the new aisle clearance and pickup in Edge before updating the launcher.
 
 0d7dc2fe passed the full Edge walkthrough with Hook pickup at the new collision boundary, both emulated tablet orientations and five motion tests. Verified 17° tilt, ticket and spine alignment, guide compilation and lint, four GLBs, all 36 prints and three launcher checks. Proof 0d7dc2fe-1797282814112. Store SHA-256 0d7dc2fe9c849e2e629a3487f0821974f4c174283406d1ca95fb65b1078ef36f. Owner review remains open.
+
+M45 owner review of 0d7dc2fe. Investigate distant shimmer while turning. Sleeve at 7.12 mm sits just 0.12 mm ahead of the shell. Baseline a repeatable camera pan before changing rendering. Retain approved geometry, shelf spacing and published art.
+
+Matched Edge pan across New Arrivals, ten steps. In 0d7dc2fe the mean absolute grayscale change was 6.80 and 7.46% of tracked pixels jumped by more than 32 levels. 9775b478 measured 0.81 and 0.49% with a 10 cm near plane and a small depth bias on the printed surfaces. Stage and filtering unchanged. Verify close-ups, touch walkthrough and pan thresholds before repinning.
+
+Repeated pan with assertions passed with identical results. Full walkthrough passed on desktop and emulated tablet. Checked Entry and DVD shelf views in 9775b478-1797289965420. Guide TypeScript and lint, five movement tests and Store launcher dry run passed. Verified the complete embedded data matches 0d7dc2fe. Launcher pin 9775b4784e885b166f7c7b1226e61da9cfe099863a2f411a4a275ee305ff52db. Physical hardware and owner review still pending.

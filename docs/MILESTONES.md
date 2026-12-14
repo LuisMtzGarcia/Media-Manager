@@ -138,6 +138,7 @@
 - [~] M45 Playable video and comics aisles, working 32-pocket spinner and manga. PC and emulated landscape and portrait touch verified. Physical iPad review pending.
   - [x] Rainy storefront revision 2d8ecd45 with Blender street, reflections, layered audio and reduced motion. Owner review of the sample remains open.
   - [x] DVD rack revision a189b9f9 with tilted molded cases, matching spines and shelf tickets. Actual shelf pickup and collision checked. Halved all rear gaps in 0d7dc2fe, preserving the 17° lean.
+  - [x] Stabilized distant shelf artwork in 9775b478. Added the repeatable Edge pan test.
 - [ ] Owner checkpoint 2. Approve playable sample before full buildout.
 - [ ] M46 Complete store interior
 - [ ] M47 Live catalog, metadata and deterministic expansion

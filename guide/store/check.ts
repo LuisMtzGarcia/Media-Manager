@@ -346,6 +346,58 @@ async function atmosphere(page: Page) {
   await page.waitForTimeout(420);
   console.log("Sound settings and street view passed");
 }
+// Track the same patch of New Arrivals during a one-pixel-per-step pan.
+// Exclude the reticle and stay near screen center to minimize perspective drift.
+async function pan(page: Page) {
+  await page.mouse.click(390, 230);
+  await page.waitForFunction(() => !!document.pointerLockElement);
+  await page.waitForTimeout(450);
+  await page.keyboard.press("r");
+  await page.waitForTimeout(300);
+  assert.equal((await read(page))[2], 0);
+  let previous: Buffer | undefined;
+  let sum = 0,
+    count = 0,
+    jumps = 0,
+    brightness = 0;
+  for (let step = 0; step <= 10; step++) {
+    if (step) {
+      await page.evaluate(() => document.dispatchEvent(new MouseEvent("mousemove", { movementX: 1 })));
+      await page.waitForFunction((n) => {
+        const degrees = Number(
+          document.getElementById("readout")?.textContent?.match(/-?[0-9.]+/g)?.[2],
+        );
+        return Math.abs(degrees - n * 0.099) < 0.056;
+      }, step);
+    }
+    const frame = await sharp(
+      await page.screenshot({ clip: { x: 440 - step, y: 262, width: 180, height: 92 } }),
+    )
+      .greyscale()
+      .raw()
+      .toBuffer();
+    for (let i = 0; i < frame.length; i++) {
+      if (Math.abs((i % 180) - 95) < 20) continue;
+      if (previous) {
+        const delta = Math.abs(frame[i] - previous[i]);
+        sum += delta;
+        brightness += frame[i];
+        if (delta > 32) jumps++;
+        count++;
+      }
+    }
+    previous = frame;
+  }
+  console.log("Pan", {
+    meanChange: sum / count,
+    largeChangeFraction: jumps / count,
+    meanLight: brightness / count,
+  });
+  // Allow for perspective and subpixel edge coverage. The old build produced
+  // 7.46% large changes per step on this route, compared with 0.49% after the fix.
+  assert.ok(brightness / count > 50 && brightness / count < 160, "Expected a visible shelf");
+  assert.ok(jumps / count < 0.015 && sum / count < 2, "Distant print shimmer");
+}
 async function main() {
   console.log("Run", proof);
   assert.match(hash, /^[a-f0-9]{8}$/);
@@ -358,7 +410,8 @@ async function main() {
     args: ["--enable-unsafe-swiftshader", "--disk-cache-size=1", "--disable-gpu-shader-disk-cache"],
   });
   try {
-    for (const hasTouch of [false, true]) {
+    const panning = process.argv[3] === "pan";
+    for (const hasTouch of panning ? [false] : [false, true]) {
       const page = await browser.newPage({
         hasTouch,
         viewport: hasTouch ? { width: 1158, height: 756 } : { width: 1060, height: 670 },
@@ -374,6 +427,11 @@ async function main() {
       });
       page.setDefaultTimeout(14000);
       try {
+        if (panning)
+          await page.addInitScript(() => {
+            const mouse = (Math.atan(Math.tan((85 * Math.PI) / 360) / 530) * 180) / Math.PI;
+            localStorage.setItem("afterhours.motion.1", JSON.stringify({ halfLife: 0, mouse }));
+          });
         await page.goto(pathToFileURL(path).href);
         await page.waitForFunction(
           () =>
@@ -381,7 +439,8 @@ async function main() {
             document.querySelector("#readout")?.textContent?.includes("Z 5.00"),
         );
         await page.waitForTimeout(520);
-        if (hasTouch) await touch(page);
+        if (panning) await pan(page);
+        else if (hasTouch) await touch(page);
         else {
           await atmosphere(page);
           await desktop(page);

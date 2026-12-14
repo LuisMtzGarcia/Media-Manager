@@ -50,7 +50,9 @@ async function shop() {
   const canvas = ui<HTMLCanvasElement>("view");
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
   const scene = new T.Scene(),
-    camera = new T.PerspectiveCamera(60, 1, 0.025, 171);
+    // The walking rig keeps 26 cm clearance. Spend more of the depth buffer
+    // on the far shelves without changing the handheld inspection camera.
+    camera = new T.PerspectiveCamera(60, 1, 0.1, 171);
   scene.background = new T.Color(0x393554);
   scene.fog = new T.FogExp2(0x433959, 0.013);
   const world = await model(payload.shop);
@@ -68,6 +70,12 @@ async function shop() {
     if (!(o instanceof T.Mesh)) return;
     if (!/^(Arcade|Curb|Row|Parked|Passing|Towers[012])_/.test(o.name)) meshes.push(o);
     const mat = o.material as T.MeshStandardMaterial;
+    if (["Sleeve", "VideoLabels", "Covers"].includes(mat.name)) {
+      // The printed inserts sit as little as 0.07 mm above their backing.
+      // Bias only the print, keeping the frame and foreground depth-tested.
+      mat.polygonOffset = true;
+      mat.polygonOffsetUnits = -2;
+    }
     if (mat.map) mat.map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     if (mat.name === "Pile" || mat.name === "Tile") {
       const p = o.geometry.attributes.position;
