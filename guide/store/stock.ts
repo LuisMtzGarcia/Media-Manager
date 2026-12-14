@@ -47,4 +47,5 @@ export type Item = {
   file: string;
   kind: "video" | "manga" | "comic";
   hash: string;
+  details?: string;
 };

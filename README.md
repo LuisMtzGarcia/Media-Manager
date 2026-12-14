@@ -2,6 +2,14 @@
 
 A private Windows media workflow with local chat, explicit confirmation, a PostgreSQL catalog, a BullMQ worker and two dedicated media servers. The visual studies use mock data and have no access to the catalog.
 
+## After Hours • playable store
+
+Connect ExtHDD and open **After Hours Store.cmd**. Walk forward to the endcap posters and turn right before entering the video aisle to reach Comics. Walk between the long boxes and the spinner for the new issue wall. Manga is on the oak shelves to the right.
+
+Click to capture the mouse. Use WASD to move, Shift for a faster walk, C for controls and R to return to the entrance. Approach a cover until the dot becomes a gold ring, then click or press E. Drag to turn it, or use Flip, Spine and Zoom. Escape returns it to the shelf. On touch screens, one thumb walks and the other looks. Tap a cover on the look side. The Controls dialog can swap hands.
+
+This offline two-department sample uses 36 published display images. Repeated copies are for evaluating the density of the shelves. The sample has no access to your live media or requests. It contains no generated cover art. The older art guide is preserved separately and includes the original preproduction concept images.
+
 ## After Hours art review
 
 Double-click **After Hours Guide.cmd** with ExtHDD connected to open the offline field guide. Open **Finishes → Live 3D** to compare ten Blender samples under adjustable light. Compare the three original concepts, inspect the 48 archival plates and try the packaging, foil and floor-plan controls. Copy any notes before closing. This is the first art-direction review. The earlier interactive studies are still separate.

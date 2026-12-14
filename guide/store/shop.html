@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src blob: data:; font-src data:; form-action 'none'; base-uri 'none'">
+<title>After Hours • Walk the Store</title><style>/*STYLE*/</style>
+</head><body>
+<canvas id="view" tabindex="0" aria-label="Walk through After Hours. WASD to move. Look at a cover and press E to inspect."></canvas>
+<header class="title"><strong>AFTER HOURS</strong><span>Sample aisles</span><div hidden id="readout"></div></header>
+<div class="actions"><button type="button" id="reset">Entrance</button><button type="button" id="setup">Controls</button></div>
+<div id="dot"></div><div hidden id="base"><div id="stick"></div></div>
+<div class="foot"><span id="tip">Opening the store…</span></div>
+<dialog id="panel"><form method="dialog"><!--CONTROL-->
+<details><summary>About this sample</summary><p>Explore the two departments. The passage to Comics is on your right at the entrance. These are display copies. Multiple facings show the same release. No live library, playback, or transfers.</p><p>Artwork from Sony Pictures, Image Comics, and VIZ via Simon &amp; Schuster. All artwork belongs to its respective owners. Private preview.</p><pre>LICENSE</pre></details>
+</form></dialog>
+<dialog id="focus" aria-labelledby="item">
+<section id="desk"><canvas id="hand" aria-label="Drag to rotate. Use the buttons to flip or zoom."></canvas>
+<div class="caption"><small id="tag"></small><h1 id="item">Display copy</h1><span id="by"></span></div>
+<form method="dialog"><button type="submit">Return to shelf</button></form>
+<div class="tools"><button type="button" id="spin">Flip</button><button type="button" id="edge">Spine</button><button type="button" id="enlarge">Zoom</button></div>
+</section></dialog>
+<script type="application/json" id="data">"PAYLOAD"</script>
+<script>/*APP*/</script></body></html>

@@ -169,3 +169,23 @@ On December 14 the available sample contained 12 units and 12 parent records. Al
 | Genre and backs | Extend the catalog with attributed genre and synopsis data. Keep unknown genres in a marked general section. Prefer verified local artwork. Use a typographic fallback if absent and omit unavailable ratings, awards and review excerpts. |
 
 Source checks are in packages/core/catalog.ts, providers.ts, worker.ts, video.ts and migrations/003.sql. The worker publishes extracted covers separately. A provider artwork reference alone does not guarantee a usable local image.
+
+## M40c to M45 • playable preview
+
+Use PowerShell 7 from this checkout with verified ExtHDD attached. **After Hours Store.cmd** checks the volume and SHA-256 before opening the self-contained file. Original publisher art, press records and factual credits live in D:/MediaManager/Design/After Hours/Press. Never commit these. The preview sheet uses only the 36 explicit keys in guide/store/stock.ts. See Prints.json for exact sources, dimensions and SHA-256 and Press/Facts02.json for available film metadata, comic dates and page counts and manga credits. The live library and first design study are independent of this build.
+
+```powershell
+. ./scripts/env.ps1
+pnpm.cmd exec tsc -p guide
+pnpm.cmd exec biome lint guide/store guide/motion --diagnostic-level=warn
+node --test dist/guide/motion/rig.test.js
+node --env-file=.env dist/guide/motion/check.js 802c5d59
+node --env-file=.env dist/guide/store/stage.js inspect 80088e42-5791-42f3-a3c4-b629d20a0262
+node --env-file=.env dist/guide/store/check.js 7731b3d1
+```
+
+Append proof to the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js 80088e42-5791-42f3-a3c4-b629d20a0262` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
+
+December 14. Blender generated 120 shop components. The four GLBs had zero Khronos errors or warnings. Measured width, height and depth in mm including the outermost surfaces and staples were 135.05 × 190 × 14.04 for the DVD, 168.8 × 260.4 × 2.04 for the single and 127.35 × 190.5 × 18.06 for manga. The volume is a representative paperback, including when an omnibus jacket is shown. Cycles produced two 1280 × 720 proofs and two 384 × 576 floor light maps. The browser uses those floor bakes with approximate overhead lighting.
+
+Offline Edge at 1060 × 670 walked through both spaces with real pointer capture and keyboard events. Collected The Mask of Zorro, Spawn #5 and Hikaru no Go Vol. 1, flipped each, used the spine and zoom controls and checked position and heading on return. Emulated two-finger input at 1158 × 756 covered move, look, cancel, controls, inspection and return. No HTTP requests or page errors. Evidence under Design/After Hours/Aisles/7731b3d1-1797262137584. This is functional coverage in software WebGL. Physical iPad Safari, LAN pairing, sustained performance and comfort need separate validation. The checkout, spinner stand and boxes are fixtures. Only visible cover faces can be picked up. No playback, live requests, credentials, ratings or unverified 4K HDR badges.

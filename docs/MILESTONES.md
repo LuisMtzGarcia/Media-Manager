@@ -132,10 +132,10 @@
 - [~] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
   - [x] M41a Standalone offline movement course, desktop mouse and emulated simultaneous touch, no store art
   - [~] M41b Integrate controls into the Blender blockout and test actual device feel
-- [~] M42 Environment kit including fixtures, doors, hardware, furniture and props
-- [~] M43 Cycles lighting references, bakes and dressing
-- [~] M44 High-detail media, generated backs, quality seals and inspection
-- [ ] M45 Finished sample video and comics aisles, spinner and manga on desktop and iPad
+- [~] M42 Sample environment kit, fixtures, furniture and props complete. Working staff room and door remain for the full build.
+- [x] M43 Cycles room references, baked floor lighting and sample dressing
+- [~] M44 Blender models, metadata backs and inspection verified. Production quality seals need verified files.
+- [~] M45 Playable video and comics aisles, spinner and manga. PC and emulated touch verified. Physical iPad review pending.
 - [ ] Owner checkpoint 2. Approve playable sample before full buildout.
 - [ ] M46 Complete store interior
 - [ ] M47 Live catalog, metadata and deterministic expansion

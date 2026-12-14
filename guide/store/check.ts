@@ -1,0 +1,224 @@
+import { chromium, type Page } from "@playwright/test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Storage, fileHash } from "../../packages/core/storage";
+import sharp from "sharp";
+import { base } from "./stage";
+const storage = new Storage();
+const hash = process.argv[2];
+const proof = hash + "-" + Date.now();
+async function read(page: Page) {
+  const text = await page.locator("#readout").textContent();
+  return text?.match(/-?[0-9.]+/g)?.map(Number) ?? [];
+}
+async function walk(page: Page, key: string, axis: number, to: number) {
+  const dir = (await read(page))[axis] > to ? -1 : 1;
+  await page.keyboard.down(key);
+  try {
+    await page.waitForFunction(
+      ([index, goal, sign]) => {
+        const pos = document
+          .getElementById("readout")
+          ?.textContent?.match(/-?[0-9.]+/g)
+          ?.map(Number);
+        return !!pos && (pos[index] - goal) * sign >= 0;
+      },
+      [axis, to, dir],
+      { timeout: 30000 },
+    );
+  } finally {
+    await page.keyboard.up(key);
+  }
+  await page.waitForTimeout(520);
+  console.log("walk", key, await read(page));
+}
+async function shot(page: Page, name: string) {
+  if (process.argv[3] !== "proof") return;
+  const b = await sharp(await page.screenshot())
+    .resize(980)
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  await storage.publish([...base, "Aisles", proof], name + ".jpg", b);
+}
+async function examine(page: Page, kind: string, expected?: string) {
+  const panel = page.locator("#focus[data-shown]");
+  await panel.waitFor();
+  assert.ok((await page.locator("#tag").textContent())?.includes(kind));
+  const title = await page.locator("#item").textContent();
+  if (expected) assert.equal(title, expected);
+  console.log("picked", kind, title);
+  assert.ok(!(await page.evaluate(() => document.pointerLockElement)));
+  const entry = await read(page);
+  await shot(page, kind);
+  const original = await page.locator("#hand").screenshot();
+  await page.locator("#spin").click();
+  await page.waitForTimeout(550);
+  assert.ok(!original.equals(await page.locator("#hand").screenshot()));
+  await shot(page, kind + " back");
+  await page.locator("#edge").click();
+  await page.waitForTimeout(500);
+  await page.locator("#enlarge").click();
+  assert.equal(await page.locator("#enlarge").textContent(), "Fit");
+  await page.keyboard.press("w");
+  await page.locator("#focus form button").click();
+  await panel.waitFor({ state: "hidden" });
+  await page.waitForTimeout(260);
+  assert.deepEqual(await read(page), entry);
+}
+async function desktop(page: Page) {
+  await shot(page, "Entry");
+  await page.mouse.click(390, 230);
+  await page.waitForFunction(() => !!document.pointerLockElement);
+  await walk(page, "w", 1, 3.55);
+  const [, z] = await read(page);
+  const heading = Math.atan2(1.45, z - 2.606);
+  const pitch = Math.atan2(0.84, Math.hypot(1.45, z - 2.606));
+  await page.mouse.move(
+    390 + Math.round((heading * 180) / Math.PI / 0.12),
+    230 + Math.round(((pitch - 0.085) * 180) / Math.PI / 0.12),
+  );
+  await page.waitForFunction(
+    (expected) => {
+      const raw = document.getElementById("readout")?.textContent?.match(/-?[0-9.]+/g);
+      return (
+        document.body.classList.contains("ready") && raw && Math.abs(Number(raw[2]) - expected) < 0.2
+      );
+    },
+    (heading * 180) / Math.PI,
+  );
+  await page.keyboard.press("e");
+  await examine(page, "DVD", "THE MASK OF ZORRO");
+  await page.keyboard.press("r");
+  await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
+  await walk(page, "w", 1, 3.53);
+  await walk(page, "d", 0, 7.94);
+  await shot(page, "Paper");
+  await walk(page, "w", 1, -3.94);
+  // Aim at a specific slot on the comics wall using its measured world coordinates.
+  async function look(x: number, height: number, z: number) {
+    const [px, pz, yaw] = await read(page);
+    const desired = (Math.atan2(x - px, pz - z) * 180) / Math.PI;
+    const down = (Math.atan2(1.65 - height, Math.hypot(x - px, pz - z)) * 180) / Math.PI;
+    await page.mouse.click(230, 245);
+    await page.waitForFunction(() => !!document.pointerLockElement);
+    const dx = Math.round((desired - yaw) / 0.12);
+    const dy = Math.round((down - (yaw === 0 ? (0.085 * 180) / Math.PI : prior)) / 0.12);
+    prior = down;
+    await page.mouse.move(230 + dx, 245 + dy);
+    await page.waitForTimeout(850);
+    console.log("aim", await read(page));
+    await page.waitForFunction(() => document.body.classList.contains("ready"));
+    await page.keyboard.press("e");
+  }
+  let prior = 0;
+  await look(8.93, 1.591, -5.648);
+  await examine(page, "Comic");
+  await walk(page, "d", 0, 9.89);
+  await look(11.665, 1.521, -3.976);
+  await examine(page, "Manga");
+}
+async function touch(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  const point = (id: number, x: number, y: number) => ({ id, x, y, force: 1, radiusX: 3, radiusY: 3 });
+  const event = (
+    type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+    ...touchPoints: ReturnType<typeof point>[]
+  ) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+  const left = point(1, 166, 495),
+    right = point(2, 701, 315);
+  await event("touchStart", left);
+  await event("touchStart", left, right);
+  await event("touchMove", point(1, 166, 405), point(2, 782, 324));
+  await page.waitForFunction(() => !document.querySelector("#readout")?.textContent?.includes("Z 5.00"));
+  await event("touchCancel");
+  await page.waitForTimeout(520);
+  const [x, z, yaw] = await read(page);
+  assert.ok(x > 0 && z < 5 && yaw > 10);
+  assert.ok(await page.locator("#base").isHidden());
+  await page.locator("#reset").tap();
+  await page.waitForTimeout(460);
+  assert.deepEqual(await read(page), [0, 5, 0]);
+  await page.locator("#setup").tap();
+  await page.locator("#panel button[type=submit]").tap();
+  assert.ok(await page.locator("#panel").isHidden());
+  await page.waitForTimeout(200);
+  await event("touchStart", left);
+  await event("touchMove", point(1, 166, 405));
+  await page.waitForFunction(
+    () =>
+      Number(document.querySelector("#readout")?.textContent?.split("  Z ")[1]?.split(" ")[0]) <= 3.53,
+  );
+  await event("touchEnd");
+  await page.waitForTimeout(560);
+  const [, distance] = await read(page);
+  const angle = Math.atan2(1.45, distance - 2.606);
+  const elevation = Math.atan2(0.84, Math.hypot(1.45, distance - 2.606));
+  await event("touchStart", right);
+  await event(
+    "touchMove",
+    point(2, 701 + (angle * 180) / Math.PI / 0.17, 315 + ((elevation - 0.085) * 180) / Math.PI / 0.17),
+  );
+  await event("touchEnd");
+  await page.waitForTimeout(900);
+  await page.touchscreen.tap(581, 378);
+  await page.locator("#focus[data-shown]").waitFor();
+  assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
+  await page.locator("#spin").tap();
+  await page.waitForTimeout(500);
+  await page.locator("#focus form button").tap();
+  await page.locator("#focus").waitFor({ state: "hidden" });
+  console.log("Touch walk, look, cancel, settings and inspection passed");
+}
+async function main() {
+  console.log("Run", proof);
+  assert.match(hash, /^[a-f0-9]{8}$/);
+  const path = join(await storage.dir(base), "After Hours - Aisles " + hash + ".html");
+  assert.equal((await fileHash(path)).slice(0, 8), hash);
+  if (process.argv[3] === "proof") await storage.dir([...base, "Aisles", proof], true);
+  const browser = await chromium.launch({
+    channel: "msedge",
+    headless: true,
+    args: ["--enable-unsafe-swiftshader", "--disk-cache-size=1", "--disable-gpu-shader-disk-cache"],
+  });
+  try {
+    for (const hasTouch of [false, true]) {
+      const page = await browser.newPage({
+        hasTouch,
+        viewport: hasTouch ? { width: 1158, height: 756 } : { width: 1060, height: 670 },
+        offline: true,
+      });
+      const errors: string[] = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      page.on("console", (m) => {
+        if (m.type() === "error") errors.push(m.text().slice(0, 230));
+      });
+      page.on("request", (r) => {
+        if (/^https?:/.test(r.url())) errors.push("External request");
+      });
+      page.setDefaultTimeout(14000);
+      try {
+        await page.goto(pathToFileURL(path).href);
+        await page.waitForFunction(
+          () =>
+            document.body.dataset.loaded === "yes" &&
+            document.querySelector("#readout")?.textContent?.includes("Z 5.00"),
+        );
+        await page.waitForTimeout(520);
+        if (hasTouch) await touch(page);
+        else await desktop(page);
+        assert.deepEqual(errors, []);
+      } catch (e) {
+        console.error(await read(page), errors);
+        throw e;
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

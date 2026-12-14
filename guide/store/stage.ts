@@ -118,10 +118,40 @@ async function inspect(id: string) {
     );
     assert.equal(numErrors + numWarnings, 0, JSON.stringify(messages.slice(0, 4)));
     assert.ok(info.buffers.every((b: { uri?: string }) => !b.uri));
-    if (file === "Shop") assert.ok(info.images?.length >= 6);
-    else
+    if (file === "Shop") {
+      assert.ok(info.images?.length >= 6);
+      for (const key of ["Pile", "Tile"]) {
+        const light = await sharp(join(path, key + "Light.png")).metadata();
+        assert.equal(light.width, 384);
+        assert.equal(light.height, 576);
+      }
+      for (const room of ["Comics", "Video"]) {
+        const render = await sharp(join(path, room + ".png")).metadata();
+        assert.equal(render.width, 1280);
+        assert.equal(render.height, 720);
+      }
+    } else {
+      // All points use the object origin, Y up in the exported model.
+      const samples: number[][] = [];
+      for (const node of info.nodes) {
+        assert.ok(!node.matrix && !node.scale && !node.rotation && !node.translation);
+        for (const prim of info.meshes[node.mesh].primitives) {
+          const a = info.accessors[prim.attributes.POSITION];
+          samples.push(a.min, a.max);
+        }
+      }
+      const dims =
+        file === "DVD" ? [135, 190, 14] : file === "Volume" ? [127, 190.5, 18] : [168.3, 260.4, 2];
+      const mm = dims.map((expected, index) => {
+        const axis = samples.map((pos) => pos[index]);
+        const actual = (Math.max(...axis) - Math.min(...axis)) * 1000;
+        assert.ok(Math.abs(actual - expected) < 0.6, file + " " + index + " " + actual);
+        return actual.toFixed(2);
+      });
+      console.log(file, "mm", mm);
       for (const surface of ["Print", "Reverse"])
         assert.ok(info.materials.some((m: { name: string }) => m.name === surface));
+    }
     assert.ok((info.images ?? []).every((i: { uri?: string }) => !i.uri));
   }
   assert.ok((await stat(join(path, "AfterHours.blend"))).size > 100000);
