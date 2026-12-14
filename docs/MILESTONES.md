@@ -99,7 +99,7 @@
 - [x] Verify fault matrix and remediate
 - [x] Reconcile history, evidence and handoff
 
-- [-] Final UI selection (§16) awaits owner review.
+- [x] Final UI direction chosen on December 14. See M38–51.
 - [-] Separate future library (§17) documented in PLAN only.
 
 ## Acquisition rollout
@@ -122,10 +122,10 @@
 
 ## After Hours • selected interface (December 14)
 
-- [~] M38 Illustrated retail research. Verify at least 20 annotated images per department, dates, provenance and usage.
-- [ ] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
+- [x] M38 Illustrated retail research. Verify at least 20 annotated images per department, dates, provenance and usage.
+- [~] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
 - [ ] Owner checkpoint 1. Approve art direction before production modeling.
-- [ ] M40 Blender pipeline, source assets, measurements and PBR material library
+- [~] M40 Blender pipeline, source assets, measurements and PBR material library
 - [ ] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
 - [ ] M42 Environment kit including fixtures, doors, hardware, furniture and props
 - [ ] M43 Cycles lighting references, bakes and dressing
