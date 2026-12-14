@@ -181,8 +181,9 @@ pnpm.cmd exec biome lint guide/store guide/motion --diagnostic-level=warn
 node --test dist/guide/motion/rig.test.js
 node --env-file=.env dist/guide/motion/check.js 802c5d59
 node --env-file=.env dist/guide/store/stage.js inspect ee2565fe-eeae-4b10-b46c-088ba65ffe9e
-node --env-file=.env dist/guide/store/check.js 9775b478
-node --env-file=.env dist/guide/store/check.js 9775b478 pan
+node --test dist/guide/store/picking.test.js
+node --env-file=.env dist/guide/store/check.js c1e4393c
+node --env-file=.env dist/guide/store/check.js c1e4393c pan
 ```
 
 Use `proof` in place of `pan` in the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js ee2565fe-eeae-4b10-b46c-088ba65ffe9e` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
@@ -202,3 +203,23 @@ DVD shelf revision a189b9f9. Stage verification checks the insert and label coun
 Shelf depth revision 0d7dc2fe. Measure the minimum horizontal distance from each DVDshell to the face of the 65 mm central panel, perpendicular to the panel. Check against half the corresponding distance from a189b9f9. For both faces of the freestanding racks this is 86.45 mm. For New Arrivals and the side wall it is 41.95 mm. With the 17° lean preserved, the right gondola now stops the camera at X 0.97245 m. The top-row test aims at X 1.2901 m.
 
 Distant covers, 9775b478. Run the pan command separately from the regular walkthrough. An isolated Edge page at 1060 × 670 uses the default 85° field of view and calibrated mouse steps with smoothing disabled for this test only. At the entrance it tracks a 180 × 92 patch of New Arrivals over ten successive one-pixel movements and excludes the reticle. The test checks mean brightness to catch empty frames. It allows a mean frame difference below 2 grayscale levels and fewer than 1.5% of samples changing by more than 32 levels. Some edge motion from perspective remains. The earlier 0d7dc2fe build fails with 6.80 levels and 7.46%. The revised build measured 0.81 and 0.49% twice on software WebGL. The entire embedded asset payload matched the previous one.
+
+### Fast camera turns
+
+Run each preview with the same hardware and no competing benchmarks. The profiler runs only in an isolated offline browser. It disables mouse smoothing for the test and uses 7.5° steps over three full rotations. The first 48 frames include first-use work. The next 96 measure steady rotation. The 1080p route walks into the aisle and prints its starting position, which varies slightly with the last movement frame.
+
+```powershell
+foreach ($build in '9775b478','c1e4393c') {
+    node --env-file=.env dist/guide/store/profile.js $build
+    node --env-file=.env dist/guide/store/profile.js $build aisle
+}
+```
+
+Observed in headless Edge using ANGLE D3D11 on the RTX 3080 Ti. Values are milliseconds between animation callbacks. The CPU and after-draw fields include JavaScript and browser overhead. Display presentation and physical tablet results require separate measurements.
+
+| Route | Previous first lap max | Revised first lap max | Previous warm p95 | Revised warm p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 1280 × 720 entrance | 419.5 | 5.6 | 8.4 | 2.9 |
+| 1920 × 1080 aisle | 150.0 | 2.9 | 8.4 | 2.9 |
+
+The street passes are prepared during opening. Time to the first entrance readout in the 1080p comparison increased from 1.53 s to 2.00 s. The picker bounds contiguous triangle runs and retains the original raycast for the small number of runs in reach. The comparison used the same embedded artwork and geometry. Keep the pan test for shimmer separate from these frame timings.

@@ -2,7 +2,8 @@ import { ambience } from "./sound";
 import { street } from "./outside";
 import * as T from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { Rig, type Barrier } from "../motion/core";
+import { Rig, type Barrier, eyeHeight } from "../motion/core";
+import { picker } from "./picking";
 import { drive, ui } from "../motion/drive";
 import type { Item } from "./stock";
 import { spinner } from "./spinner";
@@ -176,6 +177,8 @@ async function shop() {
       faceWindows();
   });
   const ray = new T.Raycaster();
+  const pick = picker(meshes);
+  const pointer = new T.Vector2();
   ray.far = 2.45;
   let selected = -1;
   let cached = "";
@@ -185,13 +188,13 @@ async function shop() {
     if (x === undefined && cached === pose) return ready;
     cached = x === undefined ? pose : "";
     ray.setFromCamera(
-      new T.Vector2(
+      pointer.set(
         x === undefined ? 0 : (2 * x) / canvas.clientWidth - 1,
         y === undefined ? 0 : 1 - (2 * y) / canvas.clientHeight,
       ),
       camera,
     );
-    const hit = ray.intersectObjects(meshes, false)[0];
+    const hit = pick(ray);
     ready = false;
     const surface = (hit?.object as T.Mesh<T.BufferGeometry, T.MeshStandardMaterial> | undefined)
       ?.material.name;
@@ -215,6 +218,14 @@ async function shop() {
     payload.models.map((m) => () => model(m)),
   );
   const night = street(scene, world, camera, renderer, rig);
+  // Exercise the two offscreen passes and glass shaders before accepting
+  // movement. drive() sizes the canvas and restores the entrance view.
+  faceWindows();
+  camera.position.set(rig.x, eyeHeight, rig.z);
+  camera.rotation.set(rig.pitch, rig.yaw, 0, "YXZ");
+  night.capture();
+  renderer.render(scene, camera);
+  rig.reset();
   const audio = ambience(rig, () => night.car);
   const advance = spinner(world, rig, audio.rack);
   drive(

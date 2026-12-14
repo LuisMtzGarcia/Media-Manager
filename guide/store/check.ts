@@ -66,6 +66,15 @@ async function examine(page: Page, kind: string, expected?: string) {
   await page.waitForTimeout(260);
   assert.deepEqual(await read(page), entry);
 }
+async function relativeLook(page: Page, dx: number, dy: number) {
+  await page.evaluate(
+    ([movementX, movementY]) => {
+      if (!document.pointerLockElement) throw Error("Mouse capture lost");
+      document.dispatchEvent(new MouseEvent("mousemove", { movementX, movementY }));
+    },
+    [dx, dy],
+  );
+}
 async function caseRow(page: Page) {
   // Look along the top shelf from both sides. The endcap alone does not test a DVD.
   await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
@@ -85,14 +94,10 @@ async function caseRow(page: Page) {
     const pitch = Math.atan2(0.304, Math.hypot(sleeveX - x, z - depth));
     // A locked cursor can be recentered by the OS between frames.
     const [, , angle] = await read(page);
-    await page.evaluate(
-      ([movementX, movementY]) => {
-        document.dispatchEvent(new MouseEvent("mousemove", { movementX, movementY }));
-      },
-      [
-        Math.round(((yaw * 180) / Math.PI - angle) / 0.12),
-        Math.round(((pitch - previousPitch) * 180) / Math.PI / 0.12),
-      ],
+    await relativeLook(
+      page,
+      Math.round(((yaw * 180) / Math.PI - angle) / 0.12),
+      Math.round(((pitch - previousPitch) * 180) / Math.PI / 0.12),
     );
     previousPitch = pitch;
     await page.waitForTimeout(1050);
@@ -117,9 +122,10 @@ async function desktop(page: Page) {
   const [, z] = await read(page);
   const heading = Math.atan2(1.45, z - 2.606);
   const pitch = Math.atan2(0.84, Math.hypot(1.45, z - 2.606));
-  await page.mouse.move(
-    390 + Math.round((heading * 180) / Math.PI / 0.12),
-    230 + Math.round(((pitch - 0.085) * 180) / Math.PI / 0.12),
+  await relativeLook(
+    page,
+    Math.round((heading * 180) / Math.PI / 0.12),
+    Math.round(((pitch - 0.085) * 180) / Math.PI / 0.12),
   );
   await page.waitForFunction(
     (expected) => {
@@ -148,7 +154,7 @@ async function desktop(page: Page) {
     const dx = Math.round((desired - yaw) / 0.12);
     const dy = Math.round((down - (yaw === 0 ? (0.085 * 180) / Math.PI : prior)) / 0.12);
     prior = down;
-    await page.mouse.move(230 + dx, 245 + dy);
+    await relativeLook(page, dx, dy);
     await page.waitForTimeout(850);
     console.log("aim", await read(page));
     await page.waitForFunction(() => document.body.classList.contains("ready"));
@@ -169,7 +175,7 @@ async function desktop(page: Page) {
   const dip = Math.atan2(1.65 - 1.366, depth + 0.878);
   await page.mouse.click(425, 192);
   await page.waitForFunction(() => !!document.pointerLockElement);
-  await page.mouse.move(425, 192 + Math.round(((dip - 0.085) * 180) / Math.PI / 0.12));
+  await relativeLook(page, 0, Math.round(((dip - 0.085) * 180) / Math.PI / 0.12));
   await page.locator("#rack").waitFor();
   await page.waitForTimeout(750);
   await shot(page, "Spinner");
@@ -205,7 +211,11 @@ async function touch(page: Page) {
   await event("touchStart", left);
   await event("touchStart", left, right);
   await event("touchMove", point(1, 166, 405), point(2, 782, 324));
-  await page.waitForFunction(() => !document.querySelector("#readout")?.textContent?.includes("Z 5.00"));
+  // Let the rig travel far enough to register the turn at two-decimal precision.
+  await page.waitForFunction(() => {
+    const z = document.querySelector("#readout")?.textContent?.match(/-?[0-9.]+/g)?.[1];
+    return Number(z) <= 4.8;
+  });
   await event("touchCancel");
   await page.waitForTimeout(520);
   const [x, z, yaw] = await read(page);
@@ -362,7 +372,7 @@ async function pan(page: Page) {
     brightness = 0;
   for (let step = 0; step <= 10; step++) {
     if (step) {
-      await page.evaluate(() => document.dispatchEvent(new MouseEvent("mousemove", { movementX: 1 })));
+      await relativeLook(page, 1, 0);
       await page.waitForFunction((n) => {
         const degrees = Number(
           document.getElementById("readout")?.textContent?.match(/-?[0-9.]+/g)?.[2],
@@ -427,6 +437,18 @@ async function main() {
       });
       page.setDefaultTimeout(14000);
       try {
+        // Keep real pointer capture, clicks and drag gestures. Supply exact
+        // relative deltas while locked so host cursor motion cannot alter aim.
+        if (!hasTouch)
+          await page.addInitScript(() => {
+            window.addEventListener(
+              "mousemove",
+              (event) => {
+                if (document.pointerLockElement && event.isTrusted) event.stopImmediatePropagation();
+              },
+              true,
+            );
+          });
         if (panning)
           await page.addInitScript(() => {
             const mouse = (Math.atan(Math.tan((85 * Math.PI) / 360) / 530) * 180) / Math.PI;
