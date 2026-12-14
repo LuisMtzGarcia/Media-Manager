@@ -126,6 +126,9 @@
 - [x] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
 - [ ] Owner checkpoint 1. Approve art direction before production modeling.
 - [~] M40 Blender pipeline, source assets, measurements and PBR material library
+  - [x] M40a Checksum-verified project-local Blender 5.2.5 LTS and KTX Software 4.4.2
+  - [x] M40b Metric calibration, UV and normal checks, ten PBR test values, GLB and KTX2 validation, live interactive proof
+  - [ ] M40c After approval, author full textured surface library, asset specifications and production fixture sources
 - [ ] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
 - [ ] M42 Environment kit including fixtures, doors, hardware, furniture and props
 - [ ] M43 Cycles lighting references, bakes and dressing

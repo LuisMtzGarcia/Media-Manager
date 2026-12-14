@@ -1,4 +1,6 @@
-# Media Manager on 13 December 2026
+# Media Manager on 14 December 2026
+
+**After Hours art review is ready.** Open **After Hours Guide.cmd** with ExtHDD connected. M38–39 provide 48 attributed research plates, three original concept images, surface and type direction, inspection designs, a floor plan, storyboards and a live material test. Blender 5.2.5 LTS and KTX Software 4.4.2 are installed locally. Ten technical samples passed export and browser checks. The next decision is approval of the art direction. No production model, store integration or physical iPad test has been completed.
 
 **Release discovery is running.** See [Acquisition](ACQUISITION.md) for the workflows and [Telegram setup](../README.md#connect-telegram-and-try-a-real-download) for the owner test. Use `/lookup anime Frieren` or `Download Superior Spider-Man 2013 issue 1` in local chat, confirm the intended scope and check `/searches`. The live metadata test reached review for all five categories. The full transfer and library tests used generated files. A real xkcd issue passed with simulated messaging. Live Telegram is unpaired.
 
@@ -10,7 +12,7 @@
 | --- | --- |
 | [Komga](http://127.0.0.1:25601) | Signal Harbor issues 1–3, Paper Comet chapters 1–3 and Signal Pages chapters 1–3 became available. The server delivered a 1200-pixel page for each Signal Pages chapter. A separate Proof Pages volume is a test fixture. |
 | [Jellyfin](http://127.0.0.1:18096) | Harbor Lights S01E01, Meteor Transmission S01E01 and Midnight Test Pattern are generated clips. Both new clips served the MKV header with HTTP 206. Their audio uses test tones. |
-| [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. The owner can choose a direction after trying them. |
+| [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. Walk the store and On the shelf were selected. The field guide runs separately. |
 | Diagnostics on port 3210 | Authenticated, bounded reports. Run `./mm.ps1 diag summary`. A local 30-request sample for five jobs gave a 95th percentile of 1.83 ms. This is a small idle-host measurement. |
 | PostgreSQL 17.12 on 15432 and Memurai Developer on 16379 | Restarted both and recovered queued work. The continuous BullMQ worker was idle with one delayed monitor and zero failed jobs at the last check. |
 | Prowlarr on 9696 | Private profile with Nyaa. Live metadata parsed. 1337x access challenge, left disabled. |
@@ -31,7 +33,7 @@ All eight checked listeners used 127.0.0.1. Chat and the read-only MCP tool star
 | M15 | Private allowlisting, polling, duplicate updates and retries tested with simulated transport. Live delivery awaits the bot and owner chat. |
 | M16–17 | Verified sampling, continuation, hourly reconciliation, interrupted jobs, discovery and notification recovery. Monitoring uses known releases, the local edition feed, exact AniList IDs and configured TMDB seasons. |
 | M18 | [Network procedure](NETWORK.md) ready. Ethernet negotiated 100 Mbps. Check the cable and gigabit port before buying mesh. Measure the actual player path and peak bitrate. Private remote access requires owner enrollment. |
-| M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. Final UI selection and the separate future library remain deferred. |
+| M19–21 | Authenticated diagnostics, interactive studies, [retail guide](RETAIL.md), adversarial fixes and recovery notes delivered. The separate future library remains deferred. |
 | M22–31 | Persistent searches, alternate queries, drift checks, read-only listings, ranking, operator and chat controls, authorization, selective transfer, archive conversion and library scans verified within the limits below. |
 | M32–34 | Verified serial torrent pack selection, cancellation before start, exact-ID anime monitoring, simulated TV season lookup, search queue health, paged discovery and transfer reports and redacted request traces. |
 | M35–36 | Verified extra chapter consent and reuse, request-scoped owned file offers and real worker publication of five generated units. See the [sample walkthrough](ACQUISITION.md#try-the-running-libraries). |

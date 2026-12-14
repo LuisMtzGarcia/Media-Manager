@@ -4,7 +4,7 @@ A private Windows media workflow with local chat, explicit confirmation, a Postg
 
 ## After Hours art review
 
-Double-click **After Hours Guide.cmd** with ExtHDD connected to open the offline field guide. Compare the three original concepts, inspect the 48 archival plates and try the packaging, foil and floor-plan controls. Copy any notes before closing. This is the first art-direction review. The earlier interactive studies are still separate.
+Double-click **After Hours Guide.cmd** with ExtHDD connected to open the offline field guide. Open **Finishes → Live 3D** to compare ten Blender samples under adjustable light. Compare the three original concepts, inspect the 48 archival plates and try the packaging, foil and floor-plan controls. Copy any notes before closing. This is the first art-direction review. The earlier interactive studies are still separate.
 
 ## Try it now
 

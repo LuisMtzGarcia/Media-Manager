@@ -1211,3 +1211,57 @@ dialog.wide {
     0 100%
   );
 }
+
+.stage {
+  margin-bottom: 54px;
+  background: #21231f;
+  color: white;
+}
+#surface {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  display: block;
+  cursor: crosshair;
+}
+#surface[hidden] {
+  display: none;
+}
+#liveControls {
+  padding: 20px;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+#liveControls[hidden] {
+  display: none;
+}
+#liveControls label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#liveControls select {
+  font: inherit;
+  min-height: 44px;
+  padding: 6px 15px;
+  background: #f7f4eb;
+  color: #21231f;
+}
+#liveControls output {
+  font-size: 15px;
+  color: var(--gold);
+}
+#light {
+  accent-color: var(--gold);
+  width: 166px;
+  min-height: 44px;
+}
+#labStatus {
+  font-size: 15px;
+  margin-left: 10px;
+}
+#showLive:disabled {
+  opacity: 0.52;
+  cursor: wait;
+}

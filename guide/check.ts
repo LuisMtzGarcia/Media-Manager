@@ -13,7 +13,7 @@ async function main() {
   const browser = await chromium.launch({
     channel: "msedge",
     headless: true,
-    args: ["--disk-cache-size=1", "--disable-gpu-shader-disk-cache"],
+    args: ["--enable-unsafe-swiftshader", "--disk-cache-size=1", "--disable-gpu-shader-disk-cache"],
   });
   try {
     for (const [width, height, touch] of [
@@ -127,6 +127,18 @@ async function main() {
           await use("#pageBack");
         }
         if (id === "materials") {
+          await use("#showLive");
+          await page.locator("#surface").waitFor({ state: "visible", timeout: 18000 });
+          assert.equal(await page.locator("#swatch option").count(), 10);
+          await page.locator("#swatch").selectOption({ label: "Laminate" });
+          assert.match(await page.locator("#measure").innerText(), /Laminate .*0.36/);
+          const start = await page.locator("#surface").screenshot();
+          await page.locator("#light").focus();
+          await page.keyboard.press("End");
+          assert.equal(await page.locator("#light").inputValue(), "180");
+          assert.ok(!start.equals(await page.locator("#surface").screenshot()));
+          await check("Live proof");
+          await use("#showCycles");
           await use("#seal");
           assert.ok(await page.locator("#seal").getAttribute("style"));
         }

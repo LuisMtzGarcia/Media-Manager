@@ -47,6 +47,13 @@
 <div class="typeBoard"><div class="sign"><strong>SCI-FI <sup>04</sup></strong><span>Anton · 8° slant · 140 mm caps</span></div><div class="sign"><strong>NEW ISSUES</strong><span>Anton · 10° slant · 120 mm caps</span></div><div class="sign"><strong>B–C &nbsp; / &nbsp; 03</strong><span>DM Sans Bold · 22 mm caps</span></div></div>
 <p>Use condensed display type for destinations, DM Sans for shelf names and body copy, and tabular numerals for inventory. Hand-letter temporary paper notices. Hold printed numbers clear of shelf lips. Use 16 px or larger body text on screens and offer a flat text panel on inspection.</p>
 <div class="samples"></div>
+<h3 class="sub">Same gauges, two lights.</h3>
+<p>Ten 112 mm test spheres from Blender. Compare the Cycles rendering of the test scene with a live Three.js view under moving light. Both use the same exported colors and surface settings. Lighting differs by design. These smooth samples test the response of each finish before adding grain, scratches or cloth fibres.</p>
+<div class="tabs"><button type="button" id="showCycles" aria-pressed="true">Cycles render</button><button type="button" id="showLive" aria-pressed="false">Live 3D</button><span role="status" id="labStatus"></span></div>
+<div class="stage">
+<img src="@@proof@@" id="cycles" alt="Ten material samples on a charcoal ground, from matte blue carpet to silver foil, in a Blender Cycles render">
+<canvas id="surface" width="1440" height="810" hidden aria-label="Choose a sample below or tap a ball to inspect its finish"></canvas>
+<div id="liveControls" hidden><label>Finish <select id="swatch"></select></label><label>Light angle <input id="light" type="range" min="-180" max="180" value="-125"></label><output id="measure" aria-live="polite"></output></div></div>
 <div class="foilStudy"><div class="foilSpace"><button type="button" class="foil" id="seal" aria-label="Change angle of metallic 4K HDR sample"><span>✦ &nbsp; AFTER HOURS &nbsp; ✦</span><strong>4K HDR</strong><span>VERIFIED EDITION</span></button></div><div><small>Finish sample / 07</small><h3>Catch the light.</h3><p>Move across the foil or tap to tilt. A matte ink keyline keeps the format legible at the brightest angle. Reserve a narrow spectral edge for documented special editions.</p><p>Use the seal only for verified UHD and HDR on the file. A season needs both on every owned episode. For a mixed season, list the formats per episode. The seal here is a material sample.</p></div></div>
 </section>
 
@@ -83,8 +90,9 @@
 <div class="reviewGrid"><div><h4>First review</h4><p>Which details feel right for 1998? Check blue versus red, the warmth of the room lights, the quantity of wear and the amount of stock on display.</p><h4>Next review</h4><p>After art approval, compare Blender renders with the same camera in a playable sample of both departments. Try it on PC and iPad before expanding the full store.</p></div>
 <div><label for="notes">Your art-direction notes</label><textarea rows="7" id="notes" placeholder="Keep…&#10;Change…&#10;Questions…"></textarea><button type="button" id="copy">Copy notes</button> <span role="status" id="feedback"></span><p class="fine">Temporary notes. Copy them before closing this file.</p></div></div>
 <details><summary>Production handoff and credits</summary><p>All architecture, fixtures, consoles, cases and dressing will be modeled in Blender. Use modular junctions, metric origins and pivots, reusable surfaces, baked indirect lighting and instanced shelf stock. Validate at normal eye height and in hand. Private art review only. Generated concepts are separate from the historical sources.</p><p>Typography from the <a href="https://github.com/google/fonts/tree/main/ofl/anton">Anton</a> and <a href="https://github.com/google/fonts/tree/main/ofl/dmsans">DM Sans</a> projects. Licenses below.</p><pre>@@antonlicense@@
-@@dmsanslicense@@</pre></details>
+@@dmsanslicense@@
+@@threelicense@@</pre></details>
 </section></main>
 <footer><a href="#top" class="logo"><i></i>AFTER HOURS</a><a href="#top">Back to top ↑</a></footer>
 <dialog id="viewer" aria-labelledby="caption"><div class="viewerBar"><span id="plateID" class="mono"></span><button type="button" id="close" aria-label="Close viewer">×</button></div><div class="lightbox"><img id="enlarged" alt=""><div><h3 id="caption">Reference</h3><p id="note"></p><a id="source" href="#archive" target="_blank" rel="noopener noreferrer">Source</a></div></div><div class="spread"><button type="button" id="prior">← Previous</button><span class="mono" id="count"></span><button type="button" id="later">Next →</button></div></dialog>
-<script type="application/json" id="data">"@@plates@@"</script><script>/*@@client@@*/</script></body></html>
+<script type="application/json" id="data">"@@plates@@"</script><script id="binary" type="application/octet-stream">@@binary@@</script><script>/*@@client@@*/</script><script>/*@@viewer@@*/</script></body></html>

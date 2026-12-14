@@ -53,6 +53,32 @@ async function assemble() {
     client,
     plates: JSON.stringify(plates).replaceAll("<", "\\u003c"),
   };
+  const calibration = await storage.dir([
+    ...dir,
+    "Calibration",
+    process.argv[2] ?? "b9c528b1-ef55-4e85-a9dd-1eec90075391",
+  ]);
+  values.binary = (await readFile(join(calibration, "Calibration.glb"))).toString("base64");
+  values.proof = await scene(
+    join("Calibration", process.argv[2] ?? "b9c528b1-ef55-4e85-a9dd-1eec90075391", "Proof"),
+  );
+  values.threelicense = (await readFile("node_modules/three/LICENSE", "utf8"))
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;");
+  const { build } = await import("vite");
+  const bundle = await build({
+    configFile: false,
+    logLevel: "error",
+    build: {
+      write: false,
+      minify: "esbuild",
+      lib: { entry: "guide/lab.ts", formats: ["iife"], name: "AfterHoursLab" },
+    },
+  });
+  const generated = Array.isArray(bundle) ? bundle[0] : bundle;
+  if (!("output" in generated)) throw Error("Expected one offline JS bundle");
+  const script = generated.output[0].code;
+  values.viewer = script.replace(/<\/script/gi, "<\\/script");
   for (const key of ["video", "comics", "staff"]) values[key] = await scene(key);
   for (const k of ["anton", "dmsans"]) {
     values[k] = await embed(join(root, k + ".ttf"), "font/ttf");
