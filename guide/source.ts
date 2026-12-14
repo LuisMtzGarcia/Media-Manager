@@ -109,7 +109,7 @@ export const video: Shot[] = [
     9,
     "The package sells the format",
     "The disc and upright box appear together. Give the sleeve an edge and thickness that catch the light when turned.",
-    [0.434, 0.007, 0.558, 0.321],
+    [434 / 1000, 0.007, 0.558, 0.321],
   ],
   [
     "report",

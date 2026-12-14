@@ -55,7 +55,9 @@ async function main() {
       );
       pages.set(cached, buf);
     }
-    const image = sharp(pages.get(cached)!);
+    const bytes = pages.get(cached);
+    if (!bytes) throw Error("PDF page missing");
+    const image = sharp(bytes);
     const { width: w, height: h } = await image.metadata();
     if (!rect) throw Error("Missing reference coordinates");
     const [x, y, a, b] = rect;

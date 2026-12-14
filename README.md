@@ -2,6 +2,10 @@
 
 A private Windows media workflow with local chat, explicit confirmation, a PostgreSQL catalog, a BullMQ worker and two dedicated media servers. The visual studies use mock data and have no access to the catalog.
 
+## After Hours art review
+
+Double-click **After Hours Guide.cmd** with ExtHDD connected to open the offline field guide. Compare the three original concepts, inspect the 48 archival plates and try the packaging, foil and floor-plan controls. Copy any notes before closing. This is the first art-direction review. The earlier interactive studies are still separate.
+
 ## Try it now
 
 Double-click **Media Manager.cmd** in this folder or run `./mm.ps1` in PowerShell 7. If the PC has restarted, connect ExtHDD and run `./scripts/start.ps1` first. Nothing starts automatically at Windows sign-in.

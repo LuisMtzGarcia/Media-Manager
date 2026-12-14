@@ -123,7 +123,7 @@
 ## After Hours • selected interface (December 14)
 
 - [x] M38 Illustrated retail research. Verify at least 20 annotated images per department, dates, provenance and usage.
-- [~] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
+- [x] M39 Standalone guide with concepts, typography, materials, sticker and packaging studies, floor plan and interaction boards.
 - [ ] Owner checkpoint 1. Approve art direction before production modeling.
 - [~] M40 Blender pipeline, source assets, measurements and PBR material library
 - [ ] M41 Modular architectural blockout and calibrated desktop and two-thumb controls
