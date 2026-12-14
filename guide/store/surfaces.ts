@@ -35,6 +35,54 @@ function pixels(f: (x: number, y: number) => number[]) {
 function grain(rgb: number[], delta: number) {
   return rgb.map((c) => c + delta);
 }
+// Two print strips per title. The shelf ticket and the thin spine share one atlas.
+export async function videoLabels(save: Save, titles: string[]) {
+  const inks = [
+    "283b54",
+    "8b3022",
+    "4b2836",
+    "862c15",
+    "184f51",
+    "653222",
+    "782021",
+    "234770",
+    "61202e",
+    "223956",
+    "474c31",
+    "26283f",
+  ];
+  const rows = titles.map((name, i) => {
+    const t = name.toUpperCase().replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+    const size = Math.min(42, 575 / name.length);
+    const code = String(101 + i);
+    const bars = Array.from(
+      { length: 25 },
+      (_, j) =>
+        `<rect x="${411 + j * 3.5}" y="12" width="${1 + ((i + j * j) % 3)}" height="30" fill="#202433"/>`,
+    ).join("");
+    return `<g transform="translate(0 ${128 * i})">
+      <rect width="1024" height="64" fill="#${inks[i]}"/>
+      <rect x="20" width="64" height="64" fill="#f1b92b"/>
+      ${label("AH", 52, 49, 42, "#152149")}
+      ${label(t, 508, 52, Math.min(54, 1210 / name.length), "#fff8e3")}
+      ${label("DVD", 953, 47, 38, "#fff8e3")}
+      <g transform="translate(0 64)">
+        <rect width="512" height="64" fill="#fff3d6"/>
+        <rect width="70" height="64" fill="#192956"/>
+        ${label("DVD", 35, 42, 27, "#fff7dc")}
+        ${label(t, 235, 34 + size * 0.32, size, "#16182a")}
+        ${bars}${label(code, 454, 57, 15, "#202433")}
+      </g>
+    </g>`;
+  });
+  await save(
+    "VideoLabels.png",
+    await sharp(svg(1024, 1536, rows.join("")))
+      .png()
+      .toBuffer(),
+  );
+}
+
 export async function textures(save: Save) {
   seed = 199812;
   const p = (2 * Math.PI) / 512;

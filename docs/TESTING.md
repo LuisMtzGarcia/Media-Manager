@@ -180,11 +180,11 @@ pnpm.cmd exec tsc -p guide
 pnpm.cmd exec biome lint guide/store guide/motion --diagnostic-level=warn
 node --test dist/guide/motion/rig.test.js
 node --env-file=.env dist/guide/motion/check.js 802c5d59
-node --env-file=.env dist/guide/store/stage.js inspect 34fefedb-cfb9-402c-832a-15aa88217d63
-node --env-file=.env dist/guide/store/check.js 2d8ecd45
+node --env-file=.env dist/guide/store/stage.js inspect 9badc1cb-8ff5-4a41-b9ad-04cb23b6e0bf
+node --env-file=.env dist/guide/store/check.js a189b9f9
 ```
 
-Append proof to the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js 34fefedb-cfb9-402c-832a-15aa88217d63` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
+Append proof to the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js 9badc1cb-8ff5-4a41-b9ad-04cb23b6e0bf` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
 
 December 14. Blender generated 122 shop nodes. The four GLBs had zero Khronos errors or warnings. Measured width, height and depth in mm including the outermost surfaces and staples were 135.05 × 190 × 14.04 for the DVD, 168.8 × 260.4 × 2.04 for the single and 127.35 × 190.5 × 18.06 for manga. The volume is a representative paperback, including when an omnibus jacket is shown. Cycles produced two 1280 × 720 proofs and two 384 × 576 floor light maps. The browser uses those floor bakes with approximate overhead lighting.
 
@@ -195,3 +195,5 @@ Spinner update eca7ad91. The same test route also walks to the fixed axle. The u
 Storefront revision 2d8ecd45. Use the current commands above for the rainy street. The previous offline samples still exist. The new stage has 199 shop nodes, three 1280 × 720 Cycles stills including Street.png and four GLBs with zero validation errors or warnings. All 36 covers were checked against their source hashes and converted again in memory to compare with the packaged WebPs.
 
 Proof folder Aisles/2d8ecd45-1797280608729 contains Windows.jpg and Counter.jpg at different lateral positions. Compare the hanging sign against the diner across the street. The desktop test samples the page's compressor output, checks that sound starts on interaction, measures the muted signal, restores audio, simulates visibility events and verifies suspension and resumption. It compares frames with reduced motion on and off, checks volume and radio persistence, then runs the regular pickup and spinner route. Emulated touch covers walking, inspection and rack controls. The audio measurement verifies signal levels in Edge. Listening on physical speakers and testing on a real iPad are still pending.
+
+DVD shelf revision a189b9f9. Stage verification checks the insert and label counts for the three types of rack. In proof folder Aisles/a189b9f9-1797282501243 compare DVD shelf.jpg and DVD spines.jpg. The desktop route approaches the right gondola, checks the collision limit, aims along the top row in both directions and picks up Hook. It uses relative mouse events for these two angles to avoid pointer recentering. The separate Zorro pickup checks the endcap. The offline build contains 1,520 angled video facings and weighs 57,462,949 bytes. Older builds predate this route.

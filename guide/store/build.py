@@ -86,36 +86,41 @@ pend(8,3.98,2.5,7,1.78,.4,.02)
 pend(6.06,-1.46,2.22,11,1.34,.32,.03)
 pend(3.16,-3.49,2.29,22,1.1,.26,-.46)
 pend(5.04,-3.49,2.29,23,1.1,.26,.46)
-# Forward-facing cases use a batched shelf mesh and separate UV islands.
-# At inspection distance the runtime exchanges one facing for its detailed model.
+exec(compile(Path(__file__).with_name("dvd.py").read_text("utf-8"),"dvd.py","exec"))
+# Paper facings use a batched shelf mesh and separate UV islands.
 def stock(i,x,y,z):
     single=12<=i<24
-    w,h,d=(.1683,.2604,.002) if single else ((.127,.1905,.018) if i>=24 else (.135,.19,.014))
-    m="Ivory" if i>=12 else "Graphite"
+    w,h,d=(.1683,.2604,.002) if single else (.127,.1905,.018)
     if single:
         box("Porcelain",x,y+.005,z,.176,.003,.269)
-    box(m,x,y,z,w,d,h)
+    box("Ivory",x,y,z,w,d,h)
     face("Covers",x,y-d/2-.0004,z,w-.0015,h-.002,i,6,6)
 
 def shelf(x,y,a,width,rows,items,pitch=.224,start=.24,m="Cobalt",double=False):
     place(x,y,0,a)
     h=start+rows*pitch+.029
     trim="Honey" if m=="Cobalt" else ("Lip" if m=="Oak" else "Ruby")
-    depth=.54 if double else .33
-    box("Ink",0,0,.085,width,depth-.025,.17,.008)
+    video=items[0]<12
+    extension=.034 if video else 0
+    depth=(.54 if double else .33)+extension*(2 if double else 1)
+    shift=0 if double else -extension/2
+    box("Ink",0,shift,.085,width,depth-.025,.17,.008)
     box(m,0,0,(h+.11)/2,width,.065,h-.11,.009)
     for side in (-1,1):
-        box(m,side*(width/2-.022),0,h/2,.045,depth,h,.015)
-        box(trim,side*(width/2-.022),0,.16,.047,depth+.002,.025)
-    barrier(x,y,depth if a else width,width if a else depth)
+        box(m,side*(width/2-.022),shift,h/2,.045,depth,h,.015)
+        box(trim,side*(width/2-.022),shift,.16,.047,depth+.002,.025)
+    barrier(x-shift*sin(a),y+shift*cos(a),depth if a else width,width if a else depth)
     for turn in range(2 if double else 1):
         place(x,y,0,a+turn*pi)
         for j in range(rows):
             bottom=start+j*pitch
-            length=.254 if double else .165
+            length=(.254 if double else .165)+extension
             box(m,0,-length/2,bottom-.011,width,length,.022,.003)
-            box(trim,0,-length,bottom-.002,width,.021,.041,.003)
-            box("Graphite",0,-length-.011,bottom-.018,width,.002,.004)
+            if video:
+                cradle(width,length,bottom,pitch)
+            else:
+                box(trim,0,-length,bottom-.002,width,.021,.041,.003)
+                box("Graphite",0,-length-.011,bottom-.018,width,.002,.004)
             count=int((width-.117)/(.186 if items[0]>=12 and items[0]<24 else .148))
             order=[]
             while len(order)<count:
@@ -127,10 +132,15 @@ def shelf(x,y,a,width,rows,items,pitch=.224,start=.24,m="Cobalt",double=False):
             for col in range(count):
                 pos=(col-(count-1)/2)*(width-.108)/count
                 idx=order[col]
-                size=.2604 if 12<=idx<24 else .19
-                stock(idx,pos,-length+.029+rng.uniform(-.002,.003),bottom+size/2+.003)
-            for k in (-1,0,1):
-                box("Ivory",k*width*.31,-length-.012,bottom,.064,.001,.014)
+                offset=rng.uniform(-.002,.003)
+                if video:
+                    dvd(idx,pos+offset*.54,length,bottom)
+                else:
+                    size=.2604 if idx<24 else .19
+                    stock(idx,pos,-length+.029+offset,bottom+size/2+.003)
+            if not video:
+                for k in (-1,0,1):
+                    box("Ivory",k*width*.31,-length-.012,bottom,.064,.001,.014)
     place()
 
 group="Gondolas"

@@ -9,7 +9,7 @@ import { Storage, capacity } from "../../packages/core/storage";
 import sharp from "sharp";
 import { keys, type Item } from "./stock";
 import { digest } from "../../packages/core/state";
-import { textures } from "./surfaces";
+import { textures, videoLabels } from "./surfaces";
 
 const storage = new Storage();
 export const base = ["Design", "After Hours"];
@@ -63,6 +63,10 @@ async function prepare() {
     });
   }
   assert.equal(new Set(pages.map((p) => p.hash)).size, 36);
+  await videoLabels(
+    save,
+    pages.slice(0, 12).map((item) => item.title),
+  );
   await save("Prints.json", Buffer.from(JSON.stringify(pages, null, 2)));
   const atlas = await sharp({ create: { width: 1920, height: 2880, channels: 3, background: "black" } })
     .composite(batch)
@@ -120,6 +124,20 @@ async function inspect(id: string) {
     assert.ok(info.buffers.every((b: { uri?: string }) => !b.uri));
     if (file === "Shop") {
       assert.ok(info.images?.length >= 6);
+      if (info.materials.some((m: { name: string }) => m.name === "Sleeve")) {
+        for (const [bay, count] of Object.entries({ Gondolas: 720, Sidewall: 480, Arrivals: 320 })) {
+          for (const [part, quads] of [
+            ["Sleeve", 1],
+            ["VideoLabels", 2],
+          ] as const) {
+            const name = bay + "_" + part;
+            const node = info.nodes.find((n: { name: string }) => n.name === name);
+            assert.ok(node, name);
+            const primitive = info.meshes[node.mesh].primitives[0];
+            assert.equal(info.accessors[primitive.indices].count, count * quads * 6, name);
+          }
+        }
+      }
       const rotor = info.nodes.find((n: { name: string }) => n.name === "ComicRotor");
       if (rotor) {
         const names = rotor.children.map((i: number) => info.nodes[i].name).sort();

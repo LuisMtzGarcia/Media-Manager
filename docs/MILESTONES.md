@@ -137,6 +137,7 @@
 - [~] M44 Blender models, metadata backs and inspection verified. Production quality seals need verified files.
 - [~] M45 Playable video and comics aisles, working 32-pocket spinner and manga. PC and emulated landscape and portrait touch verified. Physical iPad review pending.
   - [x] Rainy storefront revision 2d8ecd45 with Blender street, reflections, layered audio and reduced motion. Owner review of the sample remains open.
+  - [x] DVD rack revision a189b9f9 with tilted molded cases, matching spines and shelf tickets. Actual shelf pickup and collision checked.
 - [ ] Owner checkpoint 2. Approve playable sample before full buildout.
 - [ ] M46 Complete store interior
 - [ ] M47 Live catalog, metadata and deterministic expansion

@@ -7,6 +7,24 @@ import { drive, ui } from "../motion/drive";
 import type { Item } from "./stock";
 import { spinner } from "./spinner";
 import { inspection } from "./inspection";
+// Catch the overhead tubes in the clear sleeve, using the actual aisle spacing.
+// The narrow weld around the insert should disappear at a distance.
+const vinyl = `
+ vec2 paper=clamp((fract(vMapUv*6.)-.012)/.976,0.,1.);
+ vec2 edge=min(paper,1.-paper)*vec2(.131,.180);
+ float border=min(edge.x,edge.y);
+ vec3 worldN=inverseTransformDirection(normal,viewMatrix);
+ vec3 sight=normalize(cameraPosition-aisle);
+ float grazing=pow(1.-max(dot(sight,worldN),0.),3.);
+ vec3 reflected=reflect(-sight,worldN);
+ vec2 ceilHit=aisle.xz+reflected.xz*(3.07-aisle.y)/max(.12,reflected.y);
+ vec2 tube=abs(fract((ceilHit-vec2(0.,1.55))/spacing+.5)-.5)*spacing;
+ float blurred=length(max(tube-vec2(.52,.115),0.));
+ float gloss=exp(-4.2*blurred)*smoothstep(.18,.65,reflected.y);
+ float seam=(1.-smoothstep(.0002,.00086,border))*(1.-smoothstep(.001,.004,fwidth(border)));
+ outgoingLight*=.71+.29*smoothstep(0.,.019,edge.y);
+ outgoingLight+=vec3(.91,.94,1.)*(.006+.067*grazing+.061*gloss+.093*seam);
+`;
 function data() {
   const script = ui("data");
   const obj = JSON.parse(script.textContent ?? "") as {
@@ -62,6 +80,13 @@ async function shop() {
     }
     // Soft falloff from the shop's ceiling strips and warm spill in the paper department.
     if (!mat.emissiveIntensity || mat.emissive.getHex() === 0) {
+      const finish =
+        mat.name === "Sleeve"
+          ? vinyl
+          : mat.name === "DVDshell"
+            ? "outgoingLight += vec3(.064,.071,.086)*pow(1.-abs(dot(normal,normalize(vViewPosition))),2.);"
+            : "";
+      mat.customProgramCacheKey = () => finish;
       mat.onBeforeCompile = (s) => {
         s.vertexShader =
           "varying vec3 aisle;\n" +
@@ -103,6 +128,7 @@ async function shop() {
  float nearShelf=exp(-3.9*abs(abs(aisle.x)-1.17))*(1.-smoothstep(2.44,2.75,abs(aisle.z)));
  interior+=outgoingLight*nearShelf*vec3(.28,.205,.106);
  outgoingLight=interior*mix(vec3(1.),vec3(.57,.78,1.08),dusk)+vec3(.015,.039,.106)*dusk*slats+neon*wash*.195;
+ ${finish}
  #include <opaque_fragment>`,
           );
       };
@@ -159,10 +185,14 @@ async function shop() {
     );
     const hit = ray.intersectObjects(meshes, false)[0];
     ready = false;
-    if (
-      hit?.uv &&
-      (hit.object as T.Mesh<T.BufferGeometry, T.MeshStandardMaterial>).material.name === "Covers"
-    ) {
+    const surface = (hit?.object as T.Mesh<T.BufferGeometry, T.MeshStandardMaterial> | undefined)
+      ?.material.name;
+    if (hit?.uv && (surface === "Covers" || surface === "Sleeve" || surface === "VideoLabels")) {
+      if (surface === "VideoLabels") {
+        selected = Math.min(11, Math.floor(hit.uv.y * 12));
+        ready = true;
+        return true;
+      }
       const i = Math.floor(hit.uv.x * 6) + 6 * Math.floor(hit.uv.y * 6);
       if (i >= 0 && i < 36) {
         selected = i;

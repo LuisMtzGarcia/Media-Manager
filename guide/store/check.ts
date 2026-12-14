@@ -66,6 +66,48 @@ async function examine(page: Page, kind: string, expected?: string) {
   await page.waitForTimeout(260);
   assert.deepEqual(await read(page), entry);
 }
+async function caseRow(page: Page) {
+  // Look along the top shelf from both sides. The endcap alone does not test a DVD.
+  await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
+  await walk(page, "w", 1, 0.29);
+  await walk(page, "d", 0, 0.87);
+  const [x, z] = await read(page);
+  assert.ok(Math.abs(x - 0.886) < 0.01);
+  await page.mouse.click(430, 315);
+  await page.waitForFunction(() => !!document.pointerLockElement);
+  let previousPitch = 0.085;
+  for (const [depth, view] of [
+    [0.562, "DVD spines"],
+    [-0.08, "DVD shelf"],
+  ] as const) {
+    const yaw = Math.atan2(1.204 - x, z - depth);
+    const pitch = Math.atan2(0.304, Math.hypot(1.204 - x, z - depth));
+    // A locked cursor can be recentered by the OS between frames.
+    const [, , angle] = await read(page);
+    await page.evaluate(
+      ([movementX, movementY]) => {
+        document.dispatchEvent(new MouseEvent("mousemove", { movementX, movementY }));
+      },
+      [
+        Math.round(((yaw * 180) / Math.PI - angle) / 0.12),
+        Math.round(((pitch - previousPitch) * 180) / Math.PI / 0.12),
+      ],
+    );
+    previousPitch = pitch;
+    await page.waitForTimeout(1050);
+    assert.ok(Math.abs((await read(page))[2] - (yaw * 180) / Math.PI) < 0.3);
+    await shot(page, view);
+  }
+  await page.waitForFunction(() => document.body.classList.contains("ready"));
+  await page.keyboard.press("e");
+  await page.locator("#focus[data-shown]").waitFor();
+  assert.equal((await page.locator("#item").textContent())?.toUpperCase(), "HOOK");
+  await page.keyboard.press("Escape");
+  await page.locator("#focus").waitFor({ state: "hidden" });
+  await page.keyboard.press("r");
+  await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
+  console.log("DVD shelf collision and Hook pickup passed");
+}
 async function desktop(page: Page) {
   await shot(page, "Entry");
   await page.mouse.click(390, 230);
@@ -342,6 +384,7 @@ async function main() {
         else {
           await atmosphere(page);
           await desktop(page);
+          await caseRow(page);
         }
         assert.deepEqual(errors, []);
       } catch (e) {
