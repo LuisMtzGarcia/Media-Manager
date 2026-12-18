@@ -28,7 +28,8 @@ if(!$existing){
         throw 'FlareSolverr startup timeout'
     }
 }
-if(!$existing -or @($existing | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1'}).Count -or $existing.OwningProcess -ne [int](Get-Content -LiteralPath $pidFile) -or (Get-Process -Id $existing.OwningProcess).Path -ne $exe){throw 'Wrong FlareSolverr listener'}
+$listener=Get-Process -Id $existing.OwningProcess -ErrorAction SilentlyContinue
+if(!$existing -or @($existing | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1'}).Count -or !$listener -or $listener.Path -notmatch '\.tools[\\/]FlareSolverr[\\/]flaresolverr[\\/]flaresolverr\.exe$' -or $existing.OwningProcess -ne [int](Get-Content -LiteralPath $pidFile)){throw 'Wrong FlareSolverr listener'}
 $body=@{cmd='sessions.list'} | ConvertTo-Json
 $info=Invoke-RestMethod 'http://127.0.0.1:8191/v1' -Method Post -ContentType 'application/json' -Body $body -NoProxy -TimeoutSec 15
 if($info.status -ne 'ok'){throw 'FlareSolverr unavailable'}

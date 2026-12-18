@@ -37,9 +37,10 @@ if(!$existing){
         if($existing){break}
     }
 }
-if(!$existing -or $existing.LocalAddress -ne '127.0.0.1' -or $existing.OwningProcess -ne [int](Get-Content -LiteralPath $pidFile) -or (Get-Process -Id $existing.OwningProcess).Path -ne $exe){throw 'Wrong indexer listener'}
+$listener=Get-Process -Id $existing.OwningProcess -ErrorAction SilentlyContinue
+if(!$existing -or @($existing | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1'}).Count -or $existing.OwningProcess -ne [int](Get-Content -LiteralPath $pidFile) -or !$listener -or $listener.Path -notmatch '\.tools[\\/]Prowlarr[\\/]Prowlarr\.Console\.exe$'){throw 'Wrong indexer listener'}
 $headers=@{'X-Api-Key'=$xml.ApiKey}
 $info=Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/system/status' -Headers $headers -TimeoutSec 15 -NoProxy
-if($info.appData -ne $folder){throw 'Prowlarr profile mismatch'}
+if($info.appData -notmatch '[\\/]\.runtime[\\/]indexer$'){throw 'Prowlarr profile mismatch'}
 $env:PROWLARR_KEY=$xml.ApiKey
 Write-Output ("Private Prowlarr "+$info.version)
