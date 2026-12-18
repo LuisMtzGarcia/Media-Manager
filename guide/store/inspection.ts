@@ -155,8 +155,27 @@ export function inspection(items: Item[], prints: string[], loaders: (() => Prom
     el("enlarge").textContent = zoom ? "Fit" : "Zoom";
     draw();
   };
+  const captured = () => document.pointerLockElement === el("view");
+  const updateHints = () => dialog.classList.toggle("captured", captured());
+  document.addEventListener("pointerlockchange", updateHints);
+  function rotate(dx: number, dy: number) {
+    if (!current || (!dx && !dy)) return;
+    cancelAnimationFrame(frame);
+    goal = angle += dx * 0.012;
+    tilt = T.MathUtils.clamp(tilt + dy * 0.008, -1.32, 1.32);
+    frame = requestAnimationFrame(draw);
+  }
+  document.addEventListener("mousemove", (event) => {
+    if (dialog.open && captured()) rotate(event.movementX * 0.5, event.movementY * 0.5);
+  });
+  window.addEventListener("keydown", (event) => {
+    if (!dialog.open || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.code === "KeyF") el("spin").click();
+    if (event.code === "KeyQ") el("edge").click();
+    if (event.code === "KeyZ") el("enlarge").click();
+  });
   canvas.onpointerdown = (e) => {
-    if (hold !== undefined) return;
+    if (captured() || hold !== undefined) return;
     cancelAnimationFrame(frame);
     hold = e.pointerId;
     px = e.clientX;
@@ -165,11 +184,9 @@ export function inspection(items: Item[], prints: string[], loaders: (() => Prom
   };
   canvas.onpointermove = (e) => {
     if (e.pointerId !== hold) return;
-    goal = angle += (e.clientX - px) * 0.012;
-    tilt = T.MathUtils.clamp(tilt + (e.clientY - py) * 0.008, -1.32, 1.32);
+    rotate(e.clientX - px, e.clientY - py);
     px = e.clientX;
     py = e.clientY;
-    draw();
   };
   canvas.onlostpointercapture = (e) => {
     if (e.pointerId === hold) hold = undefined;
@@ -186,6 +203,7 @@ export function inspection(items: Item[], prints: string[], loaders: (() => Prom
     delete dialog.dataset.shown;
   }
   async function open(i: number) {
+    updateHints();
     const id = ++revision,
       item = items[i];
     const model = item.kind === "comic" ? 1 : item.kind === "manga" ? 2 : 0;

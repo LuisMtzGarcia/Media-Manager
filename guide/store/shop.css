@@ -103,6 +103,10 @@ h1 {
   background: #ffca39;
   color: #171527;
 }
+#focus.captured .tools button::after {
+  content: " · " attr(aria-keyshortcuts);
+  white-space: nowrap;
+}
 body.zoom .caption {
   visibility: hidden;
 }

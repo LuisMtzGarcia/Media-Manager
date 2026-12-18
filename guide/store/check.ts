@@ -48,17 +48,24 @@ async function examine(page: Page, kind: string, expected?: string) {
   const title = await page.locator("#item").textContent();
   if (expected) assert.equal(title, expected);
   console.log("picked", kind, title);
-  assert.ok(!(await page.evaluate(() => document.pointerLockElement)));
+  await page.waitForFunction(() => document.pointerLockElement?.id === "view");
   const entry = await read(page);
   await shot(page, kind);
   const original = await page.locator("#hand").screenshot();
-  await page.locator("#spin").click();
+  // Real mouse movement without a button must turn the item, not the store.
+  await page.mouse.move(410, 310);
+  await page.mouse.move(498, 345);
+  await page.waitForTimeout(200);
+  const rotated = await page.locator("#hand").screenshot();
+  assert.ok(!original.equals(rotated), "Inspect without dragging");
+  assert.deepEqual(await read(page), entry);
+  await page.keyboard.press("f");
   await page.waitForTimeout(550);
-  assert.ok(!original.equals(await page.locator("#hand").screenshot()));
+  assert.ok(!rotated.equals(await page.locator("#hand").screenshot()));
   await shot(page, kind + " back");
-  await page.locator("#edge").click();
+  await page.keyboard.press("q");
   await page.waitForTimeout(500);
-  await page.locator("#enlarge").click();
+  await page.keyboard.press("z");
   assert.equal(await page.locator("#enlarge").textContent(), "Fit");
   await page.keyboard.press("w");
   await page.keyboard.down("e");
@@ -67,19 +74,31 @@ async function examine(page: Page, kind: string, expected?: string) {
   await panel.waitFor({ state: "hidden" });
   await page.waitForTimeout(260);
   assert.equal(await page.locator("#focus[open], body.zoom").count(), 0);
+  assert.equal(await page.evaluate(() => document.pointerLockElement?.id), "view");
   assert.deepEqual(await read(page), entry);
   console.log("E returned", kind);
 }
-type PrintGate = { held: boolean; release: () => Promise<void> };
+type PrintGate = {
+  held: boolean;
+  release: () => Promise<void>;
+  restore: () => void;
+};
 async function holdPrint(page: Page) {
   await page.evaluate(() => {
     const proto = HTMLImageElement.prototype;
     const descriptor = Object.getOwnPropertyDescriptor(proto, "src");
     if (!descriptor?.get || !descriptor.set) throw Error("Image src is unavailable");
     const set = descriptor.set;
+    let restored = false;
     let pending: { image: HTMLImageElement; src: string } | undefined;
+    const restore = () => {
+      if (restored) return;
+      Object.defineProperty(proto, "src", descriptor);
+      restored = true;
+    };
     const gate: PrintGate = {
       held: false,
+      restore,
       release: () => {
         const item = pending;
         if (!item) return Promise.reject(Error("No pending print"));
@@ -94,19 +113,25 @@ async function holdPrint(page: Page) {
         });
       },
     };
-    Object.defineProperty(proto, "src", {
-      ...descriptor,
-      set(this: HTMLImageElement, value: string) {
-        if (typeof value === "string" && value.startsWith("data:image/webp")) {
-          Object.defineProperty(proto, "src", descriptor);
-          gate.held = true;
-          pending = { image: this, src: value };
-          return;
-        }
-        set.call(this, value);
-      },
-    });
-    (window as Window & { printGate?: PrintGate }).printGate = gate;
+    let installed = false;
+    try {
+      Object.defineProperty(proto, "src", {
+        ...descriptor,
+        set(this: HTMLImageElement, value: string) {
+          if (typeof value === "string" && value.startsWith("data:image/webp")) {
+            restore();
+            gate.held = true;
+            pending = { image: this, src: value };
+            return;
+          }
+          set.call(this, value);
+        },
+      });
+      (window as Window & { printGate?: PrintGate }).printGate = gate;
+      installed = true;
+    } finally {
+      if (!installed) restore();
+    }
   });
 }
 async function relativeLook(page: Page, dx: number, dy: number) {
@@ -126,7 +151,7 @@ async function caseRow(page: Page) {
   const [x, z] = await read(page);
   assert.ok(Math.abs(x - 0.97245) < 0.005);
   const sleeveX = 1.2901;
-  await page.mouse.click(430, 315);
+  if (!(await page.evaluate(() => !!document.pointerLockElement))) await page.mouse.click(430, 315);
   await page.waitForFunction(() => !!document.pointerLockElement);
   let previousPitch = 0.085;
   for (const [depth, view] of [
@@ -186,41 +211,57 @@ async function desktop(page: Page) {
   // release the load and confirm it cannot reopen the closed inspection.
   const pendingEntry = await read(page);
   await holdPrint(page);
-  await page.keyboard.press("e");
-  await page.locator("#focus[open]").waitFor();
-  await page.waitForFunction(
-    () => (window as Window & { printGate?: PrintGate }).printGate?.held === true,
-  );
-  assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
-  assert.equal(await page.locator("#focus").getAttribute("data-shown"), null);
-  assert.equal(
-    await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
-    "hidden",
-  );
-  await page.keyboard.press("e");
-  await page.locator("#focus").waitFor({ state: "hidden" });
-  assert.equal(await page.locator("#focus[open], #focus[data-shown]").count(), 0);
-  await page.evaluate(async () => {
-    const gate = (window as Window & { printGate?: PrintGate }).printGate;
-    if (!gate) throw Error("Missing print gate");
-    delete (window as Window & { printGate?: PrintGate }).printGate;
-    await gate.release();
-  });
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-  assert.equal(await page.locator("#focus[open], #focus[data-shown], body.zoom").count(), 0);
-  assert.equal(
-    await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
-    "hidden",
-  );
-  assert.deepEqual(await read(page), pendingEntry);
-  console.log("Pending E inspection closed without stale reopening");
+  let printReleased = false;
+  try {
+    await page.keyboard.press("e");
+    await page.locator("#focus[open]").waitFor();
+    await page.waitForFunction(
+      () => (window as Window & { printGate?: PrintGate }).printGate?.held === true,
+    );
+    assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
+    assert.equal(await page.locator("#focus").getAttribute("data-shown"), null);
+    assert.equal(
+      await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
+      "hidden",
+    );
+    await page.keyboard.press("e");
+    await page.locator("#focus").waitFor({ state: "hidden" });
+    assert.equal(await page.locator("#focus[open], #focus[data-shown]").count(), 0);
+    assert.equal(await page.evaluate(() => document.pointerLockElement?.id), "view");
+    await page.evaluate(async () => {
+      const gate = (window as Window & { printGate?: PrintGate }).printGate;
+      if (!gate) throw Error("Missing print gate");
+      await gate.release();
+    });
+    printReleased = true;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    assert.equal(await page.locator("#focus[open], #focus[data-shown], body.zoom").count(), 0);
+    assert.equal(
+      await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
+      "hidden",
+    );
+    assert.deepEqual(await read(page), pendingEntry);
+    console.log("Pending E inspection closed without stale reopening");
+  } finally {
+    await page.evaluate(async (released) => {
+      const target = window as Window & { printGate?: PrintGate };
+      const gate = target.printGate;
+      if (!gate) return;
+      try {
+        if (!released) await gate.release().catch(() => {});
+      } finally {
+        gate.restore();
+        delete target.printGate;
+      }
+    }, printReleased);
+  }
   await page.locator("body.ready").waitFor({ state: "attached" });
-  await page.keyboard.press("e");
+  await page.mouse.click(390, 230);
   await examine(page, "DVD", "THE MASK OF ZORRO");
   await page.keyboard.press("r");
   await page.waitForFunction(() => document.getElementById("readout")?.textContent?.includes("Z 5.00"));
@@ -229,11 +270,10 @@ async function desktop(page: Page) {
   await shot(page, "Paper");
   await walk(page, "w", 1, -3.94);
   // Aim at a specific slot on the comics wall using its measured world coordinates.
-  async function look(x: number, height: number, z: number) {
+  async function look(x: number, height: number, z: number, unlock = false) {
     const [px, pz, yaw] = await read(page);
     const desired = (Math.atan2(x - px, pz - z) * 180) / Math.PI;
     const down = (Math.atan2(1.65 - height, Math.hypot(x - px, pz - z)) * 180) / Math.PI;
-    await page.mouse.click(230, 245);
     await page.waitForFunction(() => !!document.pointerLockElement);
     const dx = Math.round((desired - yaw) / 0.12);
     const dy = Math.round((down - (yaw === 0 ? (0.085 * 180) / Math.PI : prior)) / 0.12);
@@ -242,10 +282,15 @@ async function desktop(page: Page) {
     await page.waitForTimeout(850);
     console.log("aim", await read(page));
     await page.waitForFunction(() => document.body.classList.contains("ready"));
+    if (unlock) {
+      // Also check keyboard pickup before entering mouse look.
+      await page.evaluate(() => document.exitPointerLock());
+      await page.waitForFunction(() => !document.pointerLockElement);
+    }
     await page.keyboard.press("e");
   }
   let prior = 0;
-  await look(8.93, 1.591, -5.648);
+  await look(8.93, 1.591, -5.648, true);
   await examine(page, "Comic");
   await walk(page, "d", 0, 9.89);
   await look(11.665, 1.521, -3.976);
@@ -257,7 +302,6 @@ async function desktop(page: Page) {
   await walk(page, "w", 1, 0.6);
   const [, depth] = await read(page);
   const dip = Math.atan2(1.65 - 1.366, depth + 0.878);
-  await page.mouse.click(425, 192);
   await page.waitForFunction(() => !!document.pointerLockElement);
   await relativeLook(page, 0, Math.round(((dip - 0.085) * 180) / Math.PI / 0.12));
   await page.locator("#rack").waitFor();
@@ -277,7 +321,7 @@ async function desktop(page: Page) {
   await page.locator('#rack[data-column="1"][aria-busy="false"]').waitFor();
   await shot(page, "Turned");
   await pick("Savage Dragon #2");
-  await page.locator("#earlier").click();
+  await page.keyboard.press("q");
   await page.locator('#rack[data-column="0"][aria-busy="false"]').waitFor();
   await pick("Savage Dragon #1");
   await page.keyboard.press("r");
@@ -332,6 +376,7 @@ async function touch(page: Page) {
   await page.waitForTimeout(900);
   await page.touchscreen.tap(581, 378);
   await page.locator("#focus[data-shown]").waitFor();
+  assert.ok(!(await page.evaluate(() => !!document.pointerLockElement)));
   assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
   await page.setViewportSize({ width: 756, height: 1158 });
   await page.waitForTimeout(300);
@@ -528,7 +573,12 @@ async function main() {
             window.addEventListener(
               "mousemove",
               (event) => {
-                if (document.pointerLockElement && event.isTrusted) event.stopImmediatePropagation();
+                if (
+                  document.pointerLockElement &&
+                  event.isTrusted &&
+                  !document.querySelector("#focus[open]")
+                )
+                  event.stopImmediatePropagation();
               },
               true,
             );

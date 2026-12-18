@@ -65,7 +65,13 @@ export function drive(
   }
   function interact(x?: number, y?: number) {
     if (paused() || (!target(x, y) && (x === undefined || !target()))) return;
-    release();
+    if (onInspect) {
+      clear();
+      // E can also open a cover before mouse look has been captured. Touch
+      // and drag taps have coordinates and keep their existing input mode.
+      if (x === undefined && !locked() && typeof canvas.requestPointerLock === "function")
+        void capture();
+    } else release();
     focusPanel.showModal();
     onInspect?.();
   }
@@ -142,7 +148,7 @@ export function drive(
     controls();
   };
   ui("how").textContent = onInspect
-    ? "Click to look around, then aim and click a cover or press E. On touch screens, move with one thumb and look with the other. Tap a cover on the look side. Use Reset to return to the entrance."
+    ? "Click to look around. Aim and click a cover or press E. Move the mouse to rotate, F to flip, Q for the spine, Z to zoom and E to return. On touch screens, tap a cover and drag to rotate it."
     : touchCapable
       ? "Slide one thumb to move and use the opposite side to look. Tap a ring on the look side."
       : "Click for mouse look. Press Escape to unlock. Drag to look if capture is unavailable. Press E on a ring to test inspection.";
@@ -201,7 +207,7 @@ export function drive(
       } catch {
         await canvas.requestPointerLock();
       }
-      if (paused() && locked()) release();
+      if (locked() && (document.hidden || panel.open || (focusPanel.open && !onInspect))) release();
     } catch {
       fallback = true;
       mode = "drag";

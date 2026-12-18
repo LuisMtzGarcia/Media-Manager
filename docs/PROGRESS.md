@@ -187,3 +187,7 @@ c1e4393c final. Pointer recentering also affected the synthetic test route. Kept
 M45 owner request. Press E again during inspection to return the item. Keep Escape and the Return to shelf button, guard key repeats and verify DVD, comic and manga inspections on the existing stage.
 
 dd65ddc4 passed the Edge walkthrough with E opening and returning DVDs, comics and manga, repeat events ignored, zoom cleared and the camera unchanged. Spinner Escape and touch return passed. Six movement and picking tests, guide TypeScript and lint passed. Proof dd65ddc4-1797290879273. Store pin dd65ddc4b3c83d2cc59bec08e6e0b746ab79c82dcfcfa251b1599eb31257a243. Preserved the previous preview.
+
+M45 owner request. Keep mouse capture by default during close inspection and rotate without holding a button. A minimal headless Edge test confirmed native mousemove deltas reach the locked store canvas across showModal. Preserve E return, keyboard tools, touch dragging and unlocked fallback.
+
+M45 December 18. Verified 27c42a54 in offline Edge. Initial manga rotation assertion failed. Full rerun passed with pending E cancellation, retained pointer lock, click retry, DVD, comic, manga and emulated touch. The test now restores the image hook on failure. Verified launcher volume and hash checks with launch suppressed. No new proof images. Physical touch and owner review pending.
