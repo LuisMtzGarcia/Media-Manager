@@ -3,6 +3,7 @@ import type { State } from "../../packages/core/state";
 import { instructions } from "../../packages/core/controls";
 import { Requests } from "../../packages/core/requests";
 import { storage } from "../../packages/core/diagnostics";
+import { downloadBunny } from "../../packages/core/bunny";
 export const help = `Media Manager
   chat                          Interactive local requests
   say "Download Signal Harbor"  Request a title, then say yes or a number
@@ -19,6 +20,7 @@ export const help = `Media Manager
   offer <request ID> <unit> <file> [proof.json]  Validate an owned file for review
   intake <filename>             Inspect a file in Downloads/Complete
   bind <asset UUID> <filename> <sha256> [subtitle evidence or volume-ID]
+  download-bunny               Stage the official Big Buck Bunny sample (CC BY 3.0)
 ${instructions}
 See README.md and docs/OPERATIONS.md for providers, private access and studies.`;
 export async function say(state: State, raw: string) {
@@ -63,7 +65,15 @@ export async function chat(state: State) {
     if (process.stdin.isTTY) rl.prompt();
     for await (const line of rl) {
       if (/^\/?(exit|quit)$/i.test(line.trim())) break;
-      if (line.trim() === "/help") console.log(help);
+      if (/^\/?download-bunny\s*$/i.test(line.trim())) {
+        try {
+          const result = await downloadBunny(storage, fetch);
+          console.log(`Staged ${result.path} (${result.bytes} bytes).`);
+          console.log(result.attribution);
+        } catch (error) {
+          console.log(`download-bunny failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      } else if (line.trim() === "/help") console.log(help);
       else if (line.trim()) {
         if (line.length > 500) console.log("Use 500 characters or fewer.");
         else {
