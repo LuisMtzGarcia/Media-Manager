@@ -173,6 +173,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     return (
       "Unverified draft only. Verify rights, title, unit, issuer, exact bytes and SHA-256 before adding to .runtime/sources.json and running /retry " +
       id +
+      (book
+        ? ""
+        : ". Video drafts require the sidecar to name the .json file holding measured English + Spanish subtitle evidence") +
       ".\n" +
       JSON.stringify(
         {
@@ -186,7 +189,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
           bytes: null,
           sha256: "",
           via,
-          ...(book ? {} : { sidecar: "" }),
+          ...(book ? {} : { sidecar: "subtitle-proof.json" }),
         },
         null,
         2,
