@@ -201,14 +201,15 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
     name,
     bytes,
   });
+  const gb = (n: number) => n * 1024 ** 3;
   const ranked = decide(
     { data: film!, season: 1, units: [1] },
     [
-      make("Transformers 2007 1080p", 4000),
-      make("Transformers 2007 2160p SDR", 1500),
-      make("Transformers 2007 2160p HDR10", 1000),
-      make("Transformers 2007 Criterion 1080p", 900),
-      make("Transformers 2007 Criterion 2160p DV", 800),
+      make("Transformers 2007 1080p", gb(12)),
+      make("Transformers 2007 2160p SDR", gb(8)),
+      make("Transformers 2007 2160p HDR10", gb(20)),
+      make("Transformers 2007 Criterion 1080p", gb(10)),
+      make("Transformers 2007 Criterion 2160p DV", gb(30)),
     ],
   );
   assert.deepEqual(
@@ -224,9 +225,39 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
   const restored = decide(
     { data: film!, season: 1, units: [1] },
     [
-      make("Transformers 2007 Criterion 4K Restored 1080p", 1000),
-      make("Transformers 2007 Criterion 2160p DV", 500),
+      make("Transformers 2007 Criterion 4K Restored 1080p", gb(11)),
+      make("Transformers 2007 Criterion 2160p DV", gb(30)),
     ],
   );
   assert.equal(restored[0].hit.name, "Transformers 2007 Criterion 2160p DV");
+});
+
+test("an edition override outranks technical tiers except Criterion", () => {
+  const film = catalog.find((t) => t.id === "tmdb:1858");
+  assert.ok(film);
+  const make = (name: string, bytes: number): Hit => ({
+    provider: "nyaa",
+    ref: "/" + name,
+    name,
+    bytes,
+  });
+  const gb = (n: number) => n * 1024 ** 3;
+  const ranked = decide(
+    { data: film!, season: 1, units: [1], edition: "Final Cut" },
+    [
+      make("Transformers 2007 Theatrical Cut 2160p HDR10", gb(40)),
+      make("Transformers 2007 Final Cut 1080p", gb(12)),
+      make("Transformers 2007 Final Cut 2160p HDR10", gb(30)),
+      make("Transformers 2007 Criterion 1080p", gb(10)),
+    ],
+  );
+  assert.deepEqual(
+    ranked.map((v) => v.hit.name),
+    [
+      "Transformers 2007 Criterion 1080p",
+      "Transformers 2007 Final Cut 2160p HDR10",
+      "Transformers 2007 Final Cut 1080p",
+      "Transformers 2007 Theatrical Cut 2160p HDR10",
+    ],
+  );
 });

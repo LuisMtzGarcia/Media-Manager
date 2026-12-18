@@ -5,6 +5,7 @@ export type Target = {
   data: Title;
   season: number;
   units: number[];
+  edition?: string;
   requested?: number[];
   volumes?: Map<string, { first: number; last: number; number: number }>;
 };
@@ -36,7 +37,8 @@ export type Verdict = {
   reasons: string[];
   quality: number;
 };
-export function queries({ data: t, season, units }: Target) {
+export function queries(target: Target) {
+  const { data: t, season, units } = target;
   const n = Math.min(...units),
     p = String(n).padStart(2, "0"),
     s = "S" + String(season).padStart(2, "0");
@@ -60,7 +62,9 @@ export function queries({ data: t, season, units }: Target) {
   };
   const suffix = groups[t.kind];
   const aliases = [...new Set(t.aliases.filter((a) => a.trim() && a !== t.name))].sort().slice(0, 4);
+  const edition = target.edition?.trim();
   const list = [
+    ...(edition ? [[t.name, edition], ...aliases.map((a) => [a, edition])] : []),
     ...suffix.slice(0, 3).map((x) => [t.name, x]),
     ...aliases.map((a) => [a, ""]),
     ...suffix.slice(3).map((x) => [t.name, x]),
@@ -93,7 +97,26 @@ export function fingerprint(h: Hit) {
     ]),
   ).slice(0, 24);
 }
-function quality(h: Hit, t: Title) {
+function matchesEdition(name: string, edition: string) {
+  const needle = edition
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[._'’]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!needle) return false;
+  const hay =
+    " " +
+    name
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[._'’]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() +
+    " ";
+  return needle.split(" ").every((token) => hay.includes(" " + token + " "));
+}
+function quality(h: Hit, t: Title, edition?: string) {
   if (h.grant && h.quality !== undefined) return h.quality;
   const n = h.name.toLowerCase(),
     anime = t.kind.startsWith("anime");
@@ -119,11 +142,21 @@ function quality(h: Hit, t: Title) {
     Number(remux) * 50 +
     Number(/\b(dv|dovi|dolby vision)\b/.test(n)) * 10 +
     Number(/atmos/.test(n));
-  if (criterion) return (uhd ? 6_000_000_000_000_000 : 4_000_000_000_000_000) + sub;
-  if (hdr) return 2_000_000_000_000_000 + sub;
   const bytes =
     typeof h.bytes === "number" && Number.isFinite(h.bytes) ? Math.max(0, h.bytes) : 0;
-  return Math.min(bytes, 1_099_511_627_776) * 1000 + sub;
+  const tech = hdr
+    ? 2_000_000_000 + sub
+    : Math.min(Math.floor(bytes / 2 ** 20), 1_000_000) * 1000 + sub;
+  const band = criterion
+    ? uhd
+      ? 15_000_000_000
+      : 12_000_000_000
+    : edition
+      ? matchesEdition(h.name, edition)
+        ? 9_000_000_000
+        : 6_000_000_000
+      : 0;
+  return band + tech;
 }
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
@@ -217,7 +250,7 @@ function inspect(target: Target, h: Hit): Verdict {
     key: fingerprint(h),
     units: match,
     outcome: reject ? "reject" : h.grant ? "eligible" : "review",
-    quality: quality(h, t),
+    quality: quality(h, t, target.edition),
     reasons,
   };
 }
