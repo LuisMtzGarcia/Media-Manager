@@ -28,10 +28,27 @@ const statement = z.object({
 });
 const entity = z.object({
   id,
-  labels: z.object({ en: text }),
+  labels: z.object({ en: text.optional(), mul: text.optional() }),
   aliases: z.object({ en: z.array(z.unknown()).optional() }).optional(),
   claims: z.object({ P31: z.array(statement), P577: z.array(statement) }),
 });
+
+// A trailing release year disambiguates the search: "Dune 2021" and "Dune (2021)"
+// both strip to "Dune" and pin 2021. Only a plausible past release year is treated
+// as a filter; titles that merely end in a number ("Blade Runner 2049", "1917")
+// keep their full text so the film itself can still be found.
+function splitYear(query: string): { base: string; year?: number } {
+  const now = new Date().getUTCFullYear();
+  const paren = query.match(/^(.*?)\s*\((\d{4})\)\s*$/);
+  const bare = query.match(/^(.*?)\s+(\d{4})\s*$/);
+  const match = paren ?? bare;
+  if (!match) return { base: query };
+  const year = Number(match[2]);
+  const base = match[1].trim();
+  if (year < 1870 || year > now || !base) return { base: query };
+  return { base, year };
+}
+
 // Public entity search is only a shortlist. Require film type and a release date on the same item.
 export class FilmMetadata implements MetadataProvider {
   constructor(private http: typeof fetch = fetch) {}
@@ -52,24 +69,29 @@ export class FilmMetadata implements MetadataProvider {
   }
   async search(query: string): Promise<Title[]> {
     if (!query.trim() || query.length > 120) throw Error("INVALID_QUERY");
-    const result = await this.api({ action: "wbsearchentities", limit: "8", search: query.trim() });
+    const { base, year } = splitYear(query.trim());
+    const result = await this.api({ action: "wbsearchentities", limit: "24", search: base });
     const keys = [
       ...new Set(
         z
           .array(z.object({ id }))
-          .max(8)
+          .max(24)
           .parse(result.search)
           .map((r) => r.id),
       ),
     ];
     if (!keys.length) return [];
-    const articles = await this.api({
-      action: "wbgetentities",
-      ids: keys.join("|"),
-      languages: "en",
-      props: "labels|aliases|claims",
-    });
-    const rows = z.record(z.string(), z.unknown()).parse(articles.entities);
+    const rows: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i += 12) {
+      const batch = keys.slice(i, i + 12);
+      const articles = await this.api({
+        action: "wbgetentities",
+        ids: batch.join("|"),
+        languages: "en|mul",
+        props: "labels|aliases|claims",
+      });
+      Object.assign(rows, z.record(z.string(), z.unknown()).parse(articles.entities));
+    }
     const titles: Title[] = [];
     for (const key of keys) {
       const parsed = entity.safeParse(rows[key]);
@@ -89,7 +111,12 @@ export class FilmMetadata implements MetadataProvider {
         return y >= 1870 && y <= new Date().getUTCFullYear() ? [y] : [];
       });
       if (!dates.length) continue;
-      const name = labels.en.value;
+      const release = Math.min(...dates);
+      if (year !== undefined && release !== year) continue;
+      // Identity comes from the hydrated label only (en preferred, then mul),
+      // never from the search API's matched alias.
+      const name = labels.en?.value ?? labels.mul?.value;
+      if (!name) continue;
       const other = (aliases?.en ?? []).flatMap((a) => {
         const row = text.safeParse(a);
         return row.success && row.data.value !== name ? [row.data.value] : [];
@@ -98,7 +125,7 @@ export class FilmMetadata implements MetadataProvider {
         id: "wikidata:" + key,
         kind: "movie",
         name,
-        year: Math.min(...dates),
+        year: release,
         aliases: [...new Set(other)].slice(0, 8),
       });
     }
