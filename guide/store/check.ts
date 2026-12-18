@@ -70,6 +70,45 @@ async function examine(page: Page, kind: string, expected?: string) {
   assert.deepEqual(await read(page), entry);
   console.log("E returned", kind);
 }
+type PrintGate = { held: boolean; release: () => Promise<void> };
+async function holdPrint(page: Page) {
+  await page.evaluate(() => {
+    const proto = HTMLImageElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "src");
+    if (!descriptor?.get || !descriptor.set) throw Error("Image src is unavailable");
+    const set = descriptor.set;
+    let pending: { image: HTMLImageElement; src: string } | undefined;
+    const gate: PrintGate = {
+      held: false,
+      release: () => {
+        const item = pending;
+        if (!item) return Promise.reject(Error("No pending print"));
+        pending = undefined;
+        gate.held = false;
+        return new Promise<void>((resolve, reject) => {
+          item.image.addEventListener("load", () => resolve(), { once: true });
+          item.image.addEventListener("error", () => reject(Error("Pending print failed")), {
+            once: true,
+          });
+          set.call(item.image, item.src);
+        });
+      },
+    };
+    Object.defineProperty(proto, "src", {
+      ...descriptor,
+      set(this: HTMLImageElement, value: string) {
+        if (typeof value === "string" && value.startsWith("data:image/webp")) {
+          Object.defineProperty(proto, "src", descriptor);
+          gate.held = true;
+          pending = { image: this, src: value };
+          return;
+        }
+        set.call(this, value);
+      },
+    });
+    (window as Window & { printGate?: PrintGate }).printGate = gate;
+  });
+}
 async function relativeLook(page: Page, dx: number, dy: number) {
   await page.evaluate(
     ([movementX, movementY]) => {
@@ -142,6 +181,45 @@ async function desktop(page: Page) {
     },
     (heading * 180) / Math.PI,
   );
+  // The first desktop inspection is also the first use of the DVD model and
+  // its print. Hold that print load, return with E while it is pending, then
+  // release the load and confirm it cannot reopen the closed inspection.
+  const pendingEntry = await read(page);
+  await holdPrint(page);
+  await page.keyboard.press("e");
+  await page.locator("#focus[open]").waitFor();
+  await page.waitForFunction(
+    () => (window as Window & { printGate?: PrintGate }).printGate?.held === true,
+  );
+  assert.equal(await page.locator("#item").textContent(), "THE MASK OF ZORRO");
+  assert.equal(await page.locator("#focus").getAttribute("data-shown"), null);
+  assert.equal(
+    await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
+    "hidden",
+  );
+  await page.keyboard.press("e");
+  await page.locator("#focus").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#focus[open], #focus[data-shown]").count(), 0);
+  await page.evaluate(async () => {
+    const gate = (window as Window & { printGate?: PrintGate }).printGate;
+    if (!gate) throw Error("Missing print gate");
+    delete (window as Window & { printGate?: PrintGate }).printGate;
+    await gate.release();
+  });
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  assert.equal(await page.locator("#focus[open], #focus[data-shown], body.zoom").count(), 0);
+  assert.equal(
+    await page.locator("#hand").evaluate((canvas) => (canvas as HTMLElement).style.visibility),
+    "hidden",
+  );
+  assert.deepEqual(await read(page), pendingEntry);
+  console.log("Pending E inspection closed without stale reopening");
+  await page.locator("body.ready").waitFor({ state: "attached" });
   await page.keyboard.press("e");
   await examine(page, "DVD", "THE MASK OF ZORRO");
   await page.keyboard.press("r");

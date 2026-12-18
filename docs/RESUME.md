@@ -1,6 +1,6 @@
 # Resume
 
-**Agent setup (December 18).** Codex coordinates. DeepSeek execution requires a connected provider and remains untested. On this PC, local-ai status checks without starting. The delegation skill starts fast on demand. Verified cold inference, concurrent reuse, profile protection and idle shutdown. Host configuration lives outside Git.
+**Agent setup (December 18).** Codex coordinates. DeepSeek Flash implemented the pending-cover E regression. Full staged desktop and touch checks passed in headless Edge on dd65ddc4. With pending mouse-look edits on 27c42a54, cancellation and DVD retry passed but the later manga rotation assertion failed. On this PC, local-ai status checks without starting. The delegation skill starts fast on demand. Verified cold inference, concurrent reuse, profile protection and idle shutdown. Host configuration lives outside Git.
 
 ## Active goal • After Hours • December 14
 
