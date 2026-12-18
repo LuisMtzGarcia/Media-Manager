@@ -24,7 +24,13 @@ const entities: Record<string, unknown> = {
   Q900: entity("Q900", "Dune", 2021, "Q7725634"),
   Q60834962: entity("Q60834962", "Dune", 2021, "Q11424", "mul"),
 };
-const searchIds = ["Q1984", "Q2024", "Q900", "Q60834962"];
+const searchIds = [
+  "Q1984",
+  "Q2024",
+  "Q900",
+  ...Array.from({ length: 11 }, (_, i) => `Q${1001 + i}`),
+  "Q60834962",
+];
 
 function mockedWikidata() {
   const actions: string[] = [];
@@ -37,8 +43,10 @@ function mockedWikidata() {
     assert.ok(action);
     actions.push(action);
     if (action === "wbsearchentities") {
-      assert.match(url.searchParams.get("search") ?? "", /dune/i);
-      return Response.json({ search: searchIds.map((id) => ({ id })) });
+      assert.equal(url.searchParams.get("search"), "Dune");
+      const limit = Number(url.searchParams.get("limit"));
+      assert.ok(Number.isSafeInteger(limit) && limit > 0 && limit <= 50);
+      return Response.json({ search: searchIds.slice(0, limit).map((id) => ({ id })) });
     }
     if (action === "wbgetentities") {
       const requested = (url.searchParams.get("ids") ?? "").split("|").filter(Boolean);
