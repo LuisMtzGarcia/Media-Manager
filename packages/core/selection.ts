@@ -103,12 +103,27 @@ function quality(h: Hit, t: Title) {
   if (t.kind === "manga")
     return (/digital/i.test(n) ? 40 : 0) + (/\bv(?:ol)?\.?\s*\d/i.test(n) ? 20 : 0);
   if (t.kind === "comic") return /digital/i.test(n) ? 10 : 0;
-  return (
-    (anime
-      ? (remux ? 0 : bd ? 400 : /web/.test(n) ? 300 : 200) + res * 10
-      : res * 100 + Number(remux) * 50 + Number(/\b(dv|dovi|dolby vision)\b/.test(n)) * 10) +
-    Number(/atmos/.test(n))
-  );
+  if (anime)
+    return (
+      (remux ? 0 : bd ? 400 : /web/.test(n) ? 300 : 200) + res * 10 + Number(/atmos/.test(n))
+    );
+  const criterion = /(?:^|[^a-z0-9])criterion(?:[^a-z0-9]|$)/i.test(n);
+  const uhd =
+    /2160p/.test(n) ||
+    (/\b4k\b/.test(n) && !/\b4k\b[\s._-]*(?:restor|remaster)/.test(n));
+  const videoRes = uhd ? 4 : /1080p/.test(n) ? 3 : /720p/.test(n) ? 2 : 1;
+  const hdr =
+    uhd && /\bhdr(?:10)?\+?\b|\b(?:dv|dovi)\b|dolby[\s._-]*vision/.test(n);
+  const sub =
+    videoRes * 100 +
+    Number(remux) * 50 +
+    Number(/\b(dv|dovi|dolby vision)\b/.test(n)) * 10 +
+    Number(/atmos/.test(n));
+  if (criterion) return (uhd ? 6_000_000_000_000_000 : 4_000_000_000_000_000) + sub;
+  if (hdr) return 2_000_000_000_000_000 + sub;
+  const bytes =
+    typeof h.bytes === "number" && Number.isFinite(h.bytes) ? Math.max(0, h.bytes) : 0;
+  return Math.min(bytes, 1_099_511_627_776) * 1000 + sub;
 }
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;

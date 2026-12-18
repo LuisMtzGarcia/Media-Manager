@@ -192,3 +192,41 @@ test("rank actual release names without extensions, stable against order and dup
   assert.match(anime[0].hit.name, /1080p/);
   assert.ok(anime.every((x) => x.outcome !== "eligible"));
 });
+test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
+  const film = catalog.find((t) => t.id === "tmdb:1858");
+  assert.ok(film);
+  const make = (name: string, bytes: number): Hit => ({
+    provider: "nyaa",
+    ref: "/" + name,
+    name,
+    bytes,
+  });
+  const ranked = decide(
+    { data: film!, season: 1, units: [1] },
+    [
+      make("Transformers 2007 1080p", 4000),
+      make("Transformers 2007 2160p SDR", 1500),
+      make("Transformers 2007 2160p HDR10", 1000),
+      make("Transformers 2007 Criterion 1080p", 900),
+      make("Transformers 2007 Criterion 2160p DV", 800),
+    ],
+  );
+  assert.deepEqual(
+    ranked.map((v) => v.hit.name),
+    [
+      "Transformers 2007 Criterion 2160p DV",
+      "Transformers 2007 Criterion 1080p",
+      "Transformers 2007 2160p HDR10",
+      "Transformers 2007 1080p",
+      "Transformers 2007 2160p SDR",
+    ],
+  );
+  const restored = decide(
+    { data: film!, season: 1, units: [1] },
+    [
+      make("Transformers 2007 Criterion 4K Restored 1080p", 1000),
+      make("Transformers 2007 Criterion 2160p DV", 500),
+    ],
+  );
+  assert.equal(restored[0].hit.name, "Transformers 2007 Criterion 2160p DV");
+});
