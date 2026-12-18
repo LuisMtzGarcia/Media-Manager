@@ -1,5 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
+if(!(Test-Path '.tools/FlareSolverr/flaresolverr/flaresolverr.exe')){& "$PSScriptRoot\flaresolverr-tools.ps1"}
+& "$PSScriptRoot\flaresolverr.ps1"
 $exe=(Resolve-Path '.tools/Prowlarr/Prowlarr.Console.exe').Path
 $folder=Join-Path $PWD '.runtime\indexer'
 $pidFile=Join-Path $folder 'profile.pid'

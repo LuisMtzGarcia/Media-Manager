@@ -225,3 +225,17 @@ Observed in headless Edge using ANGLE D3D11 on the RTX 3080 Ti. Values are milli
 | 1920 × 1080 aisle | 150.0 | 2.9 | 8.4 | 2.9 |
 
 The street passes are prepared during opening. Time to the first entrance readout in the 1080p comparison increased from 1.53 s to 2.00 s. The picker bounds contiguous triangle runs and retains the original raycast for the small number of runs in reach. The comparison used the same embedded artwork and geometry. Keep the pan test for shimmer separate from these frame timings.
+
+## 1337x integration • December 18
+
+Run from PowerShell 7 after bootstrap:
+
+```powershell
+./scripts/flaresolverr-tools.ps1   # pinned FlareSolverr 3.5.2 zip + SHA-256
+./scripts/indexer-setup.ps1       # proxy, tag, 1337x (1000/day), Nyaa and search checks
+./scripts/prowlarr.ps1            # normal launch reuses the profile and starts FlareSolverr
+./scripts/qbittorrent.ps1         # dedicated loopback profile + QBIT_SID in .env
+node --env-file=.env --test dist/tests/indexers.live.js
+```
+
+Actual results: `.tools/pwsh/pwsh.exe -NoProfile -File scripts/indexer-setup.ps1` reported Private FlareSolverr 3.5.2, Private Prowlarr 3.1.0.5799, Search results 127, 1337x results 6, and updated the 1337x query limit to 1000/day. `pnpm.cmd test` passed 50 unit tests (including bounded Prowlarr magnet-hash resolution without credential persistence). `pnpm.cmd check` and `pnpm.cmd lint` passed. The opt-in live test passed in 51.4 s and resolved 1337x hashes through Prowlarr while asserting the key is not persisted. A live managed download selected the video index from 1337x hash 50b7dafb7137cbecf045f78e8efbe4ac1a90d139 (Night of the Living Dead (1968) 720p YTS, 58 seeders): 828,760,756 bytes, SHA-256 8dab3f319f6658d82d3749b449edf2bc2107a3e2f2c2cce93c87ce63f778953d, stopped complete in D:\MediaManager\Downloads\Incomplete. The torrent remains after stopping; no media was deleted. Cloudflare clearance cookie is refreshed by Prowlarr through the private FlareSolverr proxy. Recheck the live adapter if 1337x changes its search layout or Cloudflare challenge. An adversarial review by `refuseless/glm-5.3-flash-abliterated` was run over the diff; its findings for partial state, timeout cleanup, corrupt zip retry, bounded hash deadline, magnet parsing and idempotent normalization were fixed and the unit, check, lint, script and live checks re-passed.

@@ -15,7 +15,8 @@
 | [After Hours](http://127.0.0.1:4173) | Eight independent mock studies including three 3D scenes. Walk the store and On the shelf were selected. The field guide runs separately. |
 | Diagnostics on port 3210 | Authenticated, bounded reports. Run `./mm.ps1 diag summary`. A local 30-request sample for five jobs gave a 95th percentile of 1.83 ms. This is a small idle-host measurement. |
 | PostgreSQL 17.12 on 15432 and Memurai Developer on 16379 | Restarted both and recovered queued work. The continuous BullMQ worker was idle with one delayed monitor and zero failed jobs at the last check. |
-| Prowlarr on 9696 | Private profile with Nyaa. Live metadata parsed. 1337x access challenge, left disabled. |
+| Prowlarr on 9696 | Private profile with Nyaa and 1337x through loopback FlareSolverr. Live metadata parsed and 1337x detail magnet hashes resolved. |
+| qBittorrent on 8081 | Dedicated loopback profile. QBIT_SID refreshed at launch; live 1337x torrent downloaded with the app's managed selection. |
 | LocalAI-Lab on 8080 | Verified fast with a 16,384-token context. Used for bounded code and documentation reviews and test design. Discovery and decisions work independently. |
 
 All eight checked listeners used 127.0.0.1. Chat and the read-only MCP tool start on demand. Telegram is off. Plex and its library were left alone. No Windows sign-in task, firewall change, purchase or Git push.

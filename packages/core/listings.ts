@@ -160,6 +160,29 @@ export function details(h: Hit, body: string): Hit {
   if (!mirrors.size) throw Error("LAYOUT_CHANGED");
   return { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
 }
+export function magnetHash(value: string) {
+  if (!/^magnet:\?/i.test(value)) return;
+  const xt = new URLSearchParams(value.slice(8)).get("xt")?.trim() ?? "";
+  const match = /^urn:btih:([a-z0-9]{32}|[a-f0-9]{40})$/i.exec(xt);
+  if (!match) return;
+  const raw = match[1].toLowerCase();
+  if (raw.length === 40) return raw;
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  const bytes: number[] = [];
+  let bits = 0,
+    acc = 0;
+  for (const char of raw) {
+    const index = alphabet.indexOf(char);
+    if (index < 0) return;
+    acc = (acc << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((acc >> bits) & 255);
+    }
+  }
+  return bytes.length === 20 ? Buffer.from(bytes).toString("hex") : undefined;
+}
 export function releases(input: unknown): Hit[] {
   if (!Array.isArray(input)) throw Error("LAYOUT_CHANGED");
   return input.slice(0, 100).map((r) => {

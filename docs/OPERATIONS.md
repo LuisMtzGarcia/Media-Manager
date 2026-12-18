@@ -74,7 +74,7 @@ Add only your own credentials to .env, one KEY=value per line. Never put secrets
 | indexers <query> | Uses PROWLARR_KEY on loopback port 9696. Suggestions start unauthorized. |
 | authorized-cbz <PixelDrain-id> <trusted-sha256> <bytes> | Requests a bounded CBZ, resumes an existing partial only on an exact range match. Ctrl+C cancels. Repeat to resume. |
 | mega-cbz '/Books/File.cbz' <trusted-sha256> <bytes> | Requires the official Windows MEGAcmd client, signed-in account and an exact permitted remote path. Does not accept secret links. |
-| torrent-add <leaf.torrent or magnet> | Uses an isolated qBittorrent v5 Web API on 127.0.0.1 port 8081 with QBIT_SID. Accepts a plain v1 info-hash magnet or a trusted torrent in Complete. Submits stopped. Disable external programs and redirects in the dedicated client. |
+| torrent-add <leaf.torrent or magnet> | Uses the dedicated qBittorrent v5 Web API on 127.0.0.1 port 8081 with QBIT_SID. Accepts a plain v1 info-hash magnet or a trusted torrent in Complete. Submits stopped. Disable external programs and redirects in the dedicated client. `./scripts/qbittorrent.ps1` starts the dedicated loopback profile and refreshes QBIT_SID. |
 | torrent-status <info-hash> | Lists progress and file indexes. Some stopped magnets lack metadata. Use a permitted torrent file in that case. |
 | torrent-start <info-hash> 0,2 | Selects just the specified indexes and rechecks priorities before starting. Only use an authorized job tagged media-manager under Downloads/Incomplete. |
 | torrent-stop <info-hash> | Stops the matching managed transfer without deleting data. Completed files are not automatically imported from packs. |
@@ -83,7 +83,7 @@ Add only your own credentials to .env, one KEY=value per line. Never put secrets
 | sync reference.srt candidate.srt <runtime-seconds> | Runs ALASS against an already timed reference. Keeps inputs, reports 95th percentile start difference and saves a new file for review. |
 | telegram | Start the optional long-poller with TELEGRAM_TOKEN and TELEGRAM_USERS set to comma-separated numeric IDs. Use one poller. Telegram.cmd loads the separate pairing file for the listener. |
 
-See [Acquisition](ACQUISITION.md) for GetComics, Nyaa, AniList, Prowlarr, Internet Archive, optional Brave search, source manifests, review commands and the operator API. The private indexer profile supplies its own key to the launcher and worker. The 1337x connector remains disabled after an access challenge.
+See [Acquisition](ACQUISITION.md) for GetComics, Nyaa, AniList, Prowlarr, Internet Archive, optional Brave search, source manifests, review commands and the operator API. The private indexer profile supplies its own key to the launcher and worker. Prowlarr searches 1337x through the private loopback FlareSolverr proxy; `./scripts/indexer-setup.ps1` configures Nyaa and 1337x and verifies both. `./scripts/qbittorrent.ps1` refreshes `QBIT_SID` for the dedicated loopback profile.
 
 ## Releases and reading order
 

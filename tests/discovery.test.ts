@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { html, rss, details, releases, page } from "../packages/core/listings";
+import { html, rss, details, releases, page, magnetHash } from "../packages/core/listings";
+import { Discovery } from "../packages/core/discovery";
 import { catalog, type Title } from "../packages/core/catalog";
 import { decide, queries, type Hit } from "../packages/core/selection";
 import { AnimeMetadata } from "../packages/core/anime";
@@ -85,6 +86,65 @@ test("Nyaa category, user, file list, hash and deduplication", () => {
   ]);
   assert.ok(!JSON.stringify(other).includes("sensitive"));
   assert.equal(decide({ data: catalog[1], season: 1, units: [1] }, [detail, other]).length, 1);
+});
+test("Prowlarr detail magnets resolve a bounded hash without persisting credentials", async () => {
+  const hash = "a".repeat(40);
+  assert.equal(magnetHash("magnet:?xt=urn:btih:" + "A".repeat(40) + "&dn=x"), hash);
+  assert.equal(magnetHash("magnet:?dn=x&xt=urn:btih:" + "A".repeat(40)), hash);
+  assert.equal(magnetHash("magnet:?xt=urn:btih:" + "a".repeat(32)), "0".repeat(40));
+  assert.equal(magnetHash("https://example.org/a.torrent"), undefined);
+  const old = process.env.PROWLARR_KEY;
+  process.env.PROWLARR_KEY = "private-key";
+  try {
+    const d = new Discovery({} as never);
+    d.fetchPage = async (_request, provider, _url, parse) => {
+      if (provider === "prowlarr-directory")
+        return parse(
+          JSON.stringify([{ id: 7, protocol: "torrent", enable: true, name: "1337x" }]),
+        );
+      if (provider === "prowlarr")
+        return parse(
+          JSON.stringify([
+            {
+              indexerId: 7,
+              guid: "https://1337x.to/torrent/1/Big-Buck-Bunny-2008-1080p/",
+              title: "Big Buck Bunny 2008 1080p",
+              indexer: "1337x",
+              size: 123,
+              seeders: 4,
+              downloadUrl: "http://127.0.0.1:9696/7/download?apikey=private-key&link=private-link",
+            },
+          ]),
+        );
+      throw Error("ACCESS_REQUIRED");
+    };
+    const requests: { url: string; redirect?: string }[] = [];
+    (d as unknown as { http: typeof fetch }).http = async (input, init) => {
+      requests.push({ url: String(input), redirect: init?.redirect });
+      return new Response(null, {
+        status: 301,
+        headers: { location: "magnet:?xt=urn:btih:" + "A".repeat(40) + "&dn=x" },
+      });
+    };
+    const result = await d.collect(
+      crypto.randomUUID(),
+      {
+        data: { id: "film", name: "Big Buck Bunny", aliases: [], kind: "movie", year: 2008 },
+        season: 1,
+        units: [1],
+      },
+      async () => true,
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].redirect, "manual");
+    const found = result.hits.find((h) => h.provider === "prowlarr");
+    assert.equal(found?.origin, "1337x");
+    assert.equal(found?.infoHash, hash);
+    assert.doesNotMatch(JSON.stringify(result), /private-key|private-link|1337x\.to\/torrent/);
+  } finally {
+    if (old === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = old;
+  }
 });
 test("reject spin-offs, alternate runs, incorrect ranges, specials and wrong seasons", () => {
   const manga = rank(catalog[1], [
