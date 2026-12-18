@@ -1,5 +1,17 @@
 # Finding and approving releases
 
+## Download a real film from local chat
+
+Connect the enrolled ExtHDD and open **Media Manager.cmd**. The launcher checks the drive and starts the private services. It can use a local PowerShell 7 installation at `.tools/pwsh/pwsh.exe` or a system installation.
+
+Enter `/download-bunny` to fetch the full 320x180 edition of Big Buck Bunny from [Blender](https://download.blender.org/peach/bigbuckbunny_movies/). Allow up to five minutes for the network transfer. Wait for the staged file message before closing chat.
+
+The command checks both SHA-256 digests and saves `D:/MediaManager/Downloads/Complete/Big Buck Bunny (2008).mp4`. An identical file can be reused. Conflicting files are preserved. This local-only command stages a single film and does not import it into Jellyfin or enable automatic transfers for other titles.
+
+(c) copyright 2008, Blender Foundation / www.bigbuckbunny.org. [CC BY 3.0 and attribution](https://peach.blender.org/about/).
+
+For comics, enter `Download xkcd`, review the offered issues and confirm with `yes`. Check `/status` and open Komga when available.
+
 ## Try a search
 
 Open **Media Manager.cmd** or use the paired private bot. Type `Download Superior Spider-Man 2013 issue 1`. Check the title, year and scope, then confirm the offer. Use `/searches` for the request ID, then `/results ID` and `/why ID KEY`. The first eight characters of a request and first twelve of a release key work when unique. Search results can take several minutes because the worker spaces requests to each site. Use `/cancel ID` to stop a test. Plain `cancel` clears an unconfirmed offer.
