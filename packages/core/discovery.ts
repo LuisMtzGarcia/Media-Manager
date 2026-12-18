@@ -1,7 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
-import { rss, html, details, page, plain, releases } from "./listings";
+import { rss, html, details, page, plain, releases, magnetHash } from "./listings";
 import { decide, queries, type Hit, type Target } from "./selection";
 import { log } from "./log";
 import { LocalAI } from "./ai";
@@ -104,7 +104,7 @@ export class Discovery {
     request: string,
     provider: string,
     url: string,
-    parse: (s: string) => Hit[],
+    parse: (s: string) => Hit[] | Promise<Hit[]>,
     headers: Record<string, string> = {},
   ) {
     const key = digest("v1/" + provider + "/" + url);
@@ -137,7 +137,7 @@ export class Discovery {
     try {
       const response = await this.http(url, {
         headers,
-        signal: AbortSignal.timeout(16000),
+        signal: AbortSignal.timeout(provider.startsWith("prowlarr") ? 90000 : 16000),
         redirect: "error",
       });
       if ([403, 429, 503].includes(response.status)) {
@@ -155,7 +155,7 @@ export class Discovery {
       }
       let hits: Hit[];
       try {
-        hits = parse(text);
+        hits = await parse(text);
       } catch {
         throw Error("LAYOUT_CHANGED");
       }
@@ -300,6 +300,47 @@ export class Discovery {
       );
       const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
       if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
+      // 1337x and a few other indexers expose a magnet only on the detail page.
+      // Resolve a bounded set of top candidates through Prowlarr's loopback download redirect.
+      const attempted = new Set<string>();
+      const resolveHashes = async (rows: Hit[], raw: unknown) => {
+        if (!Array.isArray(raw) || attempted.size >= 8) return rows;
+        const downloads = new Map<string, string>();
+        for (const item of raw) {
+          if (!item || !Number.isSafeInteger(item.indexerId) || typeof item.guid !== "string") continue;
+          const href = typeof item.downloadUrl === "string" ? item.downloadUrl : "";
+          if (!URL.canParse(href)) continue;
+          const u = new URL(href);
+          if (u.origin !== "http://127.0.0.1:9696" || !/^\/\d+\/download$/.test(u.pathname)) continue;
+          downloads.set(item.indexerId + ":" + digest(item.guid), u.href);
+        }
+        const picks = decide(target, rows)
+          .filter((v) => v.outcome !== "reject" && !v.hit.infoHash && downloads.has(v.hit.ref))
+          .slice(0, 8 - attempted.size);
+        const deadline = Date.now() + 75000;
+        for (const v of picks) {
+          const href = downloads.get(v.hit.ref) as string;
+          if (attempted.has(href)) continue;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          attempted.add(href);
+          try {
+            const r = await this.http(href, {
+              redirect: "manual",
+              signal: AbortSignal.timeout(Math.min(30000, remaining)),
+            });
+            const location = r.headers.get("location") ?? "";
+            const hash =
+              r.status >= 300 && r.status < 400 ? magnetHash(location) : undefined;
+            if (hash) v.hit.infoHash = hash;
+            else if (r.status >= 300 && r.status < 400 && /^magnet:/i.test(location))
+              record("prowlarr", "hash", "MAGNET_INVALID");
+          } catch (e) {
+            record("prowlarr", "hash", failure(e));
+          }
+        }
+        return rows;
+      };
       for (const q of ids.length ? names : []) {
         await check();
         try {
@@ -317,7 +358,10 @@ export class Discovery {
               request,
               viaNyaa ? "nyaa-via-prowlarr" : "prowlarr",
               url,
-              (s) => releases(JSON.parse(s)),
+              async (s) => {
+                const raw = JSON.parse(s);
+                return resolveHashes(releases(raw), raw);
+              },
               {
                 "X-Api-Key": process.env.PROWLARR_KEY,
               },

@@ -43,6 +43,7 @@ Wait-PrivateService 'http://127.0.0.1:25601/api/v1/claim'
 & "$PSScriptRoot\jellyfin.ps1"
 Wait-PrivateService 'http://127.0.0.1:18096/health'
 if(!(Get-Content .env | Where-Object {$_ -like 'JELLY_KEY=*'})){& "$PSScriptRoot\setup-jellyfin.ps1"}
+& "$PSScriptRoot\qbittorrent.ps1"
 Start-ManagerProcess worker '--env-file=.env dist/apps/manager/main.js worker'
 node --env-file=.env dist/apps/manager/main.js diag health
 if($LASTEXITCODE){throw 'Health check failed'}
