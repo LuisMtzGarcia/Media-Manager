@@ -1,8 +1,6 @@
-# Local AI delegation
+# Agent delegation
 
-Use $local-ai-delegate whenever practical to reduce subscription usage. Delegate suitable, bounded tasks to my local AI. Keep planning, final decisions, edits, and verification with the coordinating Codex agent. Verify local results against the source or focused tests. Pass this preference to any subagents you use.
-
-Send only the relevant input to the local model. If it is busy or unavailable, continue independent work and respect any local-only requirements.
+Follow the global orchestration rules. Codex plans, decides and reviews. Delegate authorized execution, edits and tests to DeepSeek when available. Use $local-ai-delegate for suitable bounded work. Verify results against source or focused tests. Pass these constraints to workers. Keep private data local and respect all project AI restrictions.
 
 # Media Manager
 

@@ -1,5 +1,7 @@
 # Resume
 
+**Agent setup (December 18).** Codex coordinates. DeepSeek execution requires a connected provider and remains untested. On this PC, local-ai status checks without starting. The delegation skill starts fast on demand. Verified cold inference, concurrent reuse, profile protection and idle shutdown. Host configuration lives outside Git.
+
 ## Active goal • After Hours • December 14
 
 **Checkpoint 2 E shortcut update ready for owner review.** Step forward, press V and strafe to see the street. M toggles sound. See ATMOSPHERE for references. Owner approved the direction December 14. Open **After Hours Store.cmd** with ExtHDD connected. Offline sample D:/MediaManager/Design/After Hours/After Hours - Aisles dd65ddc4.html. Walk up to the posters at the ends of the two low video racks. Turn right just before the racks to cross into Comics. Walk between the video racks and look down the top row to see the tilted cases and printed spines. Press E to inspect a cover and E again to return it. Turn Staff Picks with Q/F, wheel or buttons. Get feedback and approval on the playable sample before full buildout. The eight prior studies and After Hours Guide.cmd (1aa276f4) remain independent. User correction on December 14. No AI artwork in the build. Use authentic published comic, manga and video covers. Keep generated concept sheets and Aisles-Art-01.png excluded. See PROGRESS for the latest build and verification.
