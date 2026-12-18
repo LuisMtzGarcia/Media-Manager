@@ -1,6 +1,15 @@
-# Agent delegation
+# T3 Code orchestration
 
-Follow the global orchestration rules. Codex plans, decides and reviews. Delegate authorized execution, edits and tests to DeepSeek when available. Use $local-ai-delegate for suitable bounded work. Verify results against source or focused tests. Pass these constraints to workers. Keep private data local and respect all project AI restrictions.
+T3 Code hosts this project. Codex is the lead provider. OpenCode runs DeepSeek. Use T3 tools for thread, worktree, preference and MCP changes. Prefer shared skills under ~/.agents/skills and repository instructions. Identify provider-specific settings explicitly.
+
+Follow global orchestration rules. The lead uses $agent-orchestrator for planning, decisions, acceptance and review. Delegate substantive authorized execution through T3 to DeepSeek Flash, escalating difficult work to V4 Pro. Workers execute directly without recursive delegation. Use $local-ai-delegate for suitable bounded text. Keep secrets, private logs, runtime state, media and local-only inputs off hosted models. Respect all project AI restrictions.
+
+## Hybrid workflow
+
+- The lead on `master` owns integration and shared recovery notes. Verify source and focused checks before accepting work.
+- Reuse the T3 area chats and worktrees. `mm/store` owns `guide/`, `mm/backend` owns `apps/` and `packages/`, and `mm/qa` owns `tests/` and `browser/`. Other paths are read-only unless explicitly assigned. Wait for a scoped assignment before editing.
+- Check the bound worktree, branch, committed base and status before writing. Uncommitted work on master is absent. Block dependent edits until the lead confirms the base. Avoid overlapping writers, shared runtime state and duplicate services.
+- Workers report branch, base, changed paths, checks, blockers and recovery notes to the lead. Commit locally only when assigned. Never merge or push from an area chat. The lead reviews and integrates one change at a time.
 
 # Media Manager
 
