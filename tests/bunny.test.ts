@@ -22,7 +22,7 @@ function mockStorage(failVerify = false) {
     async verify() {
       events.push("verify");
       if (failVerify) throw Error("VOLUME_OFFLINE");
-      return { free: 8 * 2 ** 30, total: 16 * 2 ** 30 };
+      return { free: 64 * 2 ** 30, total: 128 * 2 ** 30 };
     },
     async publish(parts, name, bytes) {
       events.push("publish");
@@ -41,6 +41,12 @@ function mockHttp(reply: (url: string, init?: RequestInit) => Response | Promise
     return reply(target, init);
   };
   return { http, calls };
+}
+
+function assertFixedRequest(calls: { url: string; init?: RequestInit }[]) {
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.url, url);
+  assert.equal(calls[0]?.init?.redirect, "error");
 }
 
 test("bunny download refuses network when volume verification fails", async () => {
@@ -66,15 +72,13 @@ test("bunny download rejects HTTP failures and redirects without publishing", as
     const { storage, published } = mockStorage();
     const { http, calls } = mockHttp(response);
     await assert.rejects(downloadBunny(storage, http));
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.url, url);
-    assert.equal(calls[0]?.init?.redirect, "error");
+    assertFixedRequest(calls);
     assert.equal(published.length, 0);
   }
   const { storage, published } = mockStorage();
   const { http, calls } = mockHttp(() => Promise.reject(new TypeError("NETWORK_DOWN")));
   await assert.rejects(downloadBunny(storage, http));
-  assert.equal(calls.length, 1);
+  assertFixedRequest(calls);
   assert.equal(published.length, 0);
 });
 
@@ -105,13 +109,14 @@ test("bunny download never publishes wrong or truncated content", async () => {
   ];
   for (const response of cases) {
     const { storage, published } = mockStorage();
-    const { http } = mockHttp(() => response);
+    const { http, calls } = mockHttp(() => response);
     await assert.rejects(downloadBunny(storage, http));
+    assertFixedRequest(calls);
     assert.equal(published.length, 0);
   }
 });
 
-test("bunny download uses the fixed URL with redirects disabled and publishes the archive", async () => {
+test("bunny download rejects a synthetic ZIP that fails the pinned SHA256", async () => {
   const bytes = bunnyZip();
   const { storage, events, published } = mockStorage();
   const { http, calls } = mockHttp(
@@ -121,11 +126,9 @@ test("bunny download uses the fixed URL with redirects disabled and publishes th
         headers: { "content-type": "application/zip", "content-length": String(bytes.length) },
       }),
   );
-  await downloadBunny(storage, http);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.url, url);
-  assert.equal(calls[0]?.init?.redirect, "error");
-  assert.equal(published.length, 1);
-  assert.ok(Buffer.from(published[0]?.bytes ?? []).equals(bytes));
-  assert.deepEqual(events, ["verify", "publish"]);
+  await assert.rejects(downloadBunny(storage, http));
+  assertFixedRequest(calls);
+  assert.ok(events.includes("verify"));
+  assert.ok(!events.includes("publish"));
+  assert.equal(published.length, 0);
 });
