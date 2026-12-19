@@ -1,0 +1,799 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PoolClient } from "pg";
+import { catalog, type Title } from "../packages/core/catalog";
+import { control } from "../packages/core/controls";
+import { Discovery } from "../packages/core/discovery";
+import { authorizedHits, manifest, type Grant } from "../packages/core/grants";
+import { Searches, type Job, type Transport } from "../packages/core/search";
+import { decide, fingerprint, type Hit } from "../packages/core/selection";
+import type { State } from "../packages/core/state";
+
+type RequestRow = { id: string; actor: string; title: string; season: number; units: number[] };
+type SearchRow = {
+  request: string;
+  phase: string;
+  due: Date;
+  expires: Date;
+  attempt: number;
+  revision: number;
+  changed: Date;
+  summary: string;
+  enabled: boolean;
+};
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: Hit & { grant?: string };
+  decision: {
+    key: string;
+    outcome: string;
+    reasons: string[];
+    units: number[];
+    quality: number;
+  };
+  priority: number;
+  attempt: number;
+  rejected: boolean;
+  accepted: boolean;
+  pack: boolean;
+};
+type AssetRow = { id: string; title: string; season: number; unit: number; state: string };
+type StepRow = {
+  asset: string;
+  request: string;
+  key: string;
+  state: string;
+  revision: number;
+  progress: number;
+  progress_at: Date;
+  error: string | null;
+  failures: number;
+};
+
+// In-memory stand-in for the PostgreSQL surface used by Searches.run/choose and
+// the retry, approve and reject controls. It stores only synthetic rows.
+class MemoryState {
+  readonly titles = new Map<string, Title>(catalog.map((entry) => [entry.id, entry]));
+  readonly requests: RequestRow[] = [];
+  readonly searches = new Map<string, SearchRow>();
+  readonly discoveries = new Map<string, DiscoveryRow>();
+  readonly assets = new Map<string, AssetRow>();
+  readonly steps = new Map<string, StepRow>();
+  readonly trustedSources = new Set<string>();
+  readonly searchLog: { id: number; request: string; code: string; detail: string }[] = [];
+  readonly searchAlerts: { request: string; body: string }[] = [];
+  private nextLog = 0;
+
+  readonly pool = {
+    query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    connect: async () => ({
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+      release: () => {},
+    }),
+  };
+
+  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
+    return fn({
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    } as unknown as PoolClient);
+  }
+  async event(_code: string, _trace?: string, _provider?: string) {}
+
+  seedRequest(titleId = "tmdb:1858", season = 1, unit = 1, enabled = false, actor = "local") {
+    const id = crypto.randomUUID();
+    this.requests.push({ id, actor, title: titleId, season, units: [unit] });
+    this.searches.set(id, {
+      request: id,
+      phase: "searching",
+      due: new Date(0),
+      expires: new Date(Date.now() + 30 * 86400 * 1000),
+      attempt: 0,
+      revision: 0,
+      changed: new Date(),
+      summary: "",
+      enabled,
+    });
+    this.assets.set(`${titleId}|${season}|${unit}`, {
+      id: crypto.randomUUID(),
+      title: titleId,
+      season,
+      unit,
+      state: "needs_source",
+    });
+    return id;
+  }
+
+  private ok(rows: unknown[] = [], rowCount = rows.length) {
+    return { rows, rowCount };
+  }
+
+  private async query(sqlText: string, params: unknown[] = []) {
+    const sql = sqlText.replace(/\s+/g, " ").trim();
+    const lower = sql.toLowerCase();
+    const p = params;
+    if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
+    if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
+    if (lower.startsWith("select request from searches where phase in")) {
+      const now = Date.now();
+      const rows = [...this.searches.values()]
+        .filter(
+          (row) =>
+            ["waiting", "searching", "transferring", "review"].includes(row.phase) &&
+            (row.due.getTime() <= now || row.expires.getTime() <= now),
+        )
+        .sort((a, b) => a.due.getTime() - b.due.getTime())
+        .slice(0, 20)
+        .map(({ request }) => ({ request }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select request from searches where request=$1 and revision=$2")) {
+      const search = this.searches.get(String(p[0]));
+      return search && search.revision === Number(p[1]) && search.phase !== "cancelled"
+        ? this.ok([{ request: search.request }], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data")) {
+      const now = Date.now();
+      const search = this.searches.get(String(p[0]));
+      const phases = ["searching", "transferring", "review", "waiting"];
+      if (
+        !search ||
+        !phases.includes(search.phase) ||
+        !(search.due.getTime() <= now || search.expires.getTime() <= now)
+      )
+        return this.ok([], 0);
+      const request = this.requests.find((row) => row.id === search.request);
+      const title = request ? this.titles.get(request.title) : undefined;
+      if (!request || !title) return this.ok([], 0);
+      const units = [...this.assets.values()]
+        .filter(
+          (row) =>
+            row.title === request.title &&
+            row.season === request.season &&
+            request.units.includes(row.unit) &&
+            row.state === "needs_source",
+        )
+        .map((row) => row.unit)
+        .sort((a, b) => a - b);
+      return this.ok([
+        {
+          ...search,
+          expired: search.expires.getTime() <= now,
+          actor: request.actor,
+          data: title,
+          season: request.season,
+          requested: [...request.units],
+          units,
+        },
+      ]);
+    }
+    if (lower.startsWith("select 1 from searches where request=$1 and revision=$2")) {
+      const search = this.searches.get(String(p[0]));
+      const matches =
+        !!search &&
+        search.revision === Number(p[1]) &&
+        search.phase !== "cancelled" &&
+        (search.due.getTime() <= Date.now() || search.expires.getTime() <= Date.now());
+      return matches ? this.ok([{ "?column?": 1 }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("update searches set attempt=attempt+1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.attempt++;
+      search.changed = new Date();
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
+      const rows = [...this.discoveries.values()]
+        .filter((row) => row.request === String(p[0]) && row.rejected)
+        .map((row) => ({ key: row.key }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("insert into discoveries")) {
+      const request = String(p[0]);
+      const attempt = Number(p[1]);
+      const payload = JSON.parse(String(p[2])) as {
+        key: string;
+        release: Hit & { grant?: string };
+        decision: DiscoveryRow["decision"];
+        priority: number;
+      }[];
+      for (const row of payload) {
+        const mapKey = `${request}|${row.key}`;
+        const existing = this.discoveries.get(mapKey);
+        if (existing) {
+          existing.attempt = attempt;
+          existing.priority = row.priority;
+          existing.release = row.release;
+          existing.decision = row.decision;
+        } else {
+          this.discoveries.set(mapKey, {
+            request,
+            key: row.key,
+            release: row.release,
+            decision: row.decision,
+            priority: row.priority,
+            attempt,
+            rejected: false,
+            accepted: false,
+            pack: false,
+          });
+        }
+      }
+      return this.ok([], payload.length);
+    }
+    if (lower.startsWith("select d.*,ts.actor is not null trusted from discoveries d")) {
+      const [request, attempt, actor, kind] = [String(p[0]), Number(p[1]), String(p[2]), String(p[3])];
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === request &&
+            row.attempt === attempt &&
+            !row.rejected &&
+            row.decision.outcome !== "reject",
+        )
+        .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+        .map((row) => {
+          const identity = row.release.issuer
+            ? `${row.release.provider}/${row.release.issuer}`
+            : undefined;
+          const trusted = !!identity && this.trustedSources.has([actor, kind, identity].join("|"));
+          return { ...row, trusted };
+        });
+      return this.ok(rows);
+    }
+    if (lower.startsWith("insert into search_log")) {
+      this.searchLog.push({
+        id: ++this.nextLog,
+        request: String(p[0]),
+        code: String(p[1]),
+        detail: String(p[2]),
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into search_alerts")) {
+      this.searchAlerts.push({ request: String(p[0]), body: String(p[1]) });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select detail from search_log where request=$1")) {
+      const rows = this.searchLog
+        .filter((row) => row.request === String(p[0]) && row.code === "QUERY")
+        .slice(-10)
+        .reverse()
+        .map((row) => ({ detail: row.detail }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("update searches set phase=$2,summary=$3,due=now()+$4")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = new Date(Date.now() + Number(p[3]) * 1000);
+      search.changed = new Date();
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update searches set phase=$2,due=now(),changed=now(),revision=revision+1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = new Date();
+      search.changed = new Date();
+      search.revision++;
+      if (search.expires.getTime() <= Date.now())
+        search.expires = new Date(Date.now() + 30 * 86400 * 1000);
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units")) {
+      const [actor, like] = [String(p[0]), String(p[1])];
+      const matches = (value: string) =>
+        like === "%" ? true : like.endsWith("%") ? value.startsWith(like.slice(0, -1)) : value === like;
+      const rows = [...this.searches.values()]
+        .flatMap((search) => {
+          const request = this.requests.find((row) => row.id === search.request);
+          const title = request ? this.titles.get(request.title) : undefined;
+          if (!request || !title || request.actor !== actor || !matches(search.request)) return [];
+          return [
+            {
+              ...search,
+              actor: request.actor,
+              season: request.season,
+              title: request.title,
+              units: [...request.units],
+              catalog_year: String(title.year),
+              name: title.name,
+              kind: title.kind,
+            },
+          ];
+        })
+        .sort((a, b) => b.changed.getTime() - a.changed.getTime())
+        .slice(0, 15);
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select * from discoveries where request=$1 and key like $2")) {
+      const [request, prefix, attempt, anyAttempt] = [
+        String(p[0]),
+        String(p[1]).replace(/%$/, ""),
+        Number(p[2]),
+        Boolean(p[3]),
+      ];
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === request &&
+            row.key.startsWith(prefix) &&
+            (row.attempt === attempt || anyAttempt),
+        )
+        .slice(0, 2);
+      return this.ok(rows);
+    }
+    if (lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row) return this.ok([], 0);
+      row.rejected = true;
+      row.accepted = false;
+      row.pack = false;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "update acquisition_steps set state='prestop',error='rejected',changed=now() where request=$1 and key=$2",
+      )
+    )
+      return this.ok([], 0);
+    if (lower.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row) return this.ok([], 0);
+      row.accepted = true;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith("select a.id from assets a join searches s on s.request=$1 and s.revision=$2")
+    ) {
+      const [request, revision, title, season, unit] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        Number(p[3]),
+        Number(p[4]),
+      ];
+      const search = this.searches.get(request);
+      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+        return this.ok([], 0);
+      const asset = this.assets.get(`${title}|${season}|${unit}`);
+      if (asset?.state !== "needs_source") return this.ok([], 0);
+      return this.ok([{ id: asset.id }], 1);
+    }
+    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+      const step = this.steps.get(String(p[0]));
+      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key",
+      )
+    )
+      return this.ok([], 0);
+    if (lower.startsWith("insert into acquisition_steps(asset,request,key,state,revision)")) {
+      const [asset, request, key, revision] = [String(p[0]), String(p[1]), String(p[2]), Number(p[3])];
+      const existing = this.steps.get(asset);
+      if (!existing) {
+        this.steps.set(asset, {
+          asset,
+          request,
+          key,
+          state: "planned",
+          revision,
+          progress: 0,
+          progress_at: new Date(),
+          error: null,
+          failures: 0,
+        });
+        return this.ok([], 1);
+      }
+      if (!["failed", "stopped", "prestaged", "prestopped", "prefailed"].includes(existing.state))
+        return this.ok([], 0);
+      Object.assign(existing, {
+        request,
+        key,
+        state: "planned",
+        revision,
+        failures: 0,
+        changed: new Date(),
+        progress_at: new Date(),
+        progress: 0,
+        error: null,
+      });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      return step &&
+        step.request === String(p[1]) &&
+        step.key === String(p[2]) &&
+        step.revision === Number(p[3])
+        ? this.ok([{ ...step }], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("select 1 from searches s join discoveries d on d.request=s.request")) {
+      const [request, revision, key, actor, kind, identity] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        String(p[3]),
+        String(p[4]),
+        String(p[5]),
+      ];
+      const search = this.searches.get(request);
+      if (
+        !search ||
+        search.revision !== revision ||
+        !search.enabled ||
+        search.expires.getTime() <= Date.now() ||
+        search.phase === "cancelled"
+      )
+        return this.ok([], 0);
+      const discovery = this.discoveries.get(`${request}|${key}`);
+      const trusted = this.trustedSources.has([actor, kind, identity].join("|"));
+      if (!discovery || discovery.rejected || !(discovery.accepted || trusted)) return this.ok([], 0);
+      return this.ok([{ "?column?": 1 }], 1);
+    }
+    if (lower.startsWith("update acquisition_steps set state='bound'")) {
+      const step = this.steps.get(String(p[0]));
+      if (!step) return this.ok([], 0);
+      step.state = "bound";
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update acquisition_steps set state='failed',changed=now(),error=$2")) {
+      const step = this.steps.get(String(p[0]));
+      if (!step) return this.ok([], 0);
+      step.state = "failed";
+      step.error = String(p[1]);
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update acquisition_steps set failures=failures+1")) {
+      const step = this.steps.get(String(p[0]));
+      if (!step) return this.ok([], 0);
+      step.failures++;
+      step.error = String(p[1]);
+      return this.ok([{ failures: step.failures }], 1);
+    }
+    throw Error(`unexpected sql: ${sql}`);
+  }
+}
+
+const foundFilm = catalog.find((entry) => entry.id === "tmdb:1858");
+assert.ok(foundFilm);
+const film: Title = foundFilm;
+const target = { data: film, season: 1, units: [1] };
+const local = (file: string): Grant["via"] => ({ type: "local", file });
+
+function movieGrant(
+  name: string,
+  file: string,
+  bytes: number,
+  sha256: string,
+  extra: Partial<Grant> = {},
+): Grant {
+  return manifest([
+    {
+      title: film.id,
+      year: film.year,
+      kind: "movie",
+      season: 1,
+      unit: 1,
+      name,
+      authorized: true,
+      bytes,
+      sha256,
+      via: local(file),
+      issuer: "Example Studio",
+      sidecar: "proof.json",
+      ...extra,
+    },
+  ])[0];
+}
+
+function setup(grants: Grant[], hits: Hit[] = [], options: { trusted?: boolean } = {}) {
+  const state = new MemoryState();
+  const request = state.seedRequest("tmdb:1858", 1, 1, true);
+  if (options.trusted) state.trustedSources.add("local|movie|local/Example Studio");
+  const discovery = new Discovery(state as unknown as State);
+  let collectCalls = 0;
+  discovery.collect = async () => {
+    collectCalls++;
+    return { hits: structuredClone(hits), notes: ["prowlarr · Transformers 2007 · synthetic"] };
+  };
+  const transfers: Job[] = [];
+  let failureCode: string | undefined;
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      if (failureCode) {
+        const code = failureCode;
+        failureCode = undefined;
+        throw Error(code);
+      }
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const load = async (): Promise<Grant[]> => grants;
+  const searches = new Searches(state as unknown as State, transport, discovery, load);
+  return {
+    state,
+    request,
+    transfers,
+    searches,
+    collectCalls: () => collectCalls,
+    failNext: (code: string) => {
+      failureCode = code;
+    },
+  };
+}
+
+const betterReview: Hit = {
+  provider: "prowlarr",
+  origin: "1337x",
+  ref: "7:top",
+  name: "Transformers 2007 2160p HDR10",
+  infoHash: "a".repeat(40),
+  seeds: 12,
+  bytes: 20 * 1024 ** 3,
+};
+
+test("movie selection ranks quality before grant availability while preserving ties, rejects and other media", () => {
+  const lower = authorizedHits(target, [
+    movieGrant("Transformers 2007 1080p WEB-DL", "lower.mkv", 40 * 1024 ** 3, "b".repeat(64)),
+  ])[0];
+  const wrongYear: Hit = {
+    ...betterReview,
+    ref: "7:wrong",
+    infoHash: "c".repeat(40),
+    name: "Transformers 1952 2160p HDR10",
+  };
+  const ranked = decide(target, [lower, wrongYear, betterReview]);
+  assert.equal(ranked[0].hit.name, betterReview.name);
+  assert.equal(ranked[0].outcome, "review");
+  assert.equal(ranked[1].hit.name, lower.name);
+  assert.equal(ranked[1].outcome, "eligible");
+  assert.equal(ranked.at(-1)?.outcome, "reject");
+
+  const equalGrant = authorizedHits(target, [
+    movieGrant(betterReview.name, "same.mkv", 20 * 1024 ** 3, "d".repeat(64)),
+  ])[0];
+  const tie = decide(target, [betterReview, equalGrant]);
+  assert.equal(tie[0].outcome, "eligible");
+  assert.equal(tie[0].hit.grant, equalGrant.grant);
+  assert.equal(tie[1].outcome, "review");
+
+  const quality = decide(target, [
+    { provider: "nyaa", ref: "/1", name: "Transformers 2007 1080p", bytes: 40 * 1024 ** 3 },
+    { provider: "nyaa", ref: "/2", name: "Transformers 2007 2160p SDR", bytes: 8 * 1024 ** 3 },
+    {
+      provider: "nyaa",
+      ref: "/3",
+      name: "Transformers 2007 Criterion 2160p DV",
+      bytes: 30 * 1024 ** 3,
+    },
+    {
+      provider: "nyaa",
+      ref: "/4",
+      name: "Transformers 2007 2160p HDR10",
+      bytes: 20 * 1024 ** 3,
+    },
+  ]);
+  assert.deepEqual(
+    quality.map((verdict) => verdict.hit.name),
+    [
+      "Transformers 2007 Criterion 2160p DV",
+      "Transformers 2007 2160p HDR10",
+      "Transformers 2007 1080p",
+      "Transformers 2007 2160p SDR",
+    ],
+  );
+
+  const series = catalog.find((entry) => entry.id === "demo-tv");
+  assert.ok(series);
+  const tvTarget = { data: series, season: 2, units: [2] };
+  const tvLower = authorizedHits(tvTarget, [
+    manifest([
+      {
+        title: series.id,
+        year: series.year,
+        kind: "tv",
+        season: 2,
+        unit: 2,
+        name: "Harbor Lights S02E02 720p",
+        authorized: true,
+        bytes: 1_000_000,
+        sha256: "e".repeat(64),
+        via: local("episode.mkv"),
+        issuer: "Example Studio",
+        sidecar: "proof.json",
+      },
+    ])[0],
+  ])[0];
+  const tvBetter: Hit = {
+    provider: "prowlarr",
+    ref: "tv:top",
+    name: "Harbor Lights S02E02 2160p HDR10",
+    infoHash: "f".repeat(40),
+    seeds: 20,
+    bytes: 10 * 1024 ** 3,
+  };
+  const tvRanked = decide(tvTarget, [tvBetter, tvLower]);
+  assert.equal(tvRanked[0].outcome, "eligible");
+  assert.equal(tvRanked[0].hit.name, tvLower.name);
+});
+
+test("movie discovery keeps a better review candidate ahead of a lower eligible grant", async () => {
+  const lowerRule = movieGrant(
+    "Transformers 2007 1080p WEB-DL",
+    "lower.mkv",
+    40 * 1024 ** 3,
+    "b".repeat(64),
+  );
+  const { state, request, transfers, searches, collectCalls } = setup([lowerRule], [betterReview], {
+    trusted: true,
+  });
+  await searches.run(request);
+  assert.equal(collectCalls(), 1);
+  assert.deepEqual(transfers, []);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.match(state.searches.get(request)?.summary ?? "", /Review source and permissions with \/why/);
+  const rows = [...state.discoveries.values()].sort((a, b) => a.priority - b.priority);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].release.name, betterReview.name);
+  assert.equal(rows[0].decision.outcome, "review");
+  assert.equal(rows[0].priority, 0);
+  assert.equal(rows[1].release.name, "Transformers 2007 1080p WEB-DL");
+  assert.equal(rows[1].decision.outcome, "eligible");
+  assert.equal(rows[1].priority, 1);
+  assert.equal(state.steps.size, 0);
+});
+
+for (const code of ["SUBTITLE_REVIEW", "STALE_EVIDENCE"]) {
+  test(`movie ${code} holds the selected release for repair and explicit retry without downgrading`, async () => {
+    const topRule = movieGrant(
+      "Transformers 2007 2160p HDR10",
+      "top.mkv",
+      20 * 1024 ** 3,
+      "a".repeat(64),
+    );
+    const lowerRule = movieGrant(
+      "Transformers 2007 1080p WEB-DL",
+      "lower.mkv",
+      40 * 1024 ** 3,
+      "b".repeat(64),
+    );
+    const { state, request, transfers, searches, failNext } = setup([topRule, lowerRule], [], {
+      trusted: true,
+    });
+    failNext(code);
+    await searches.run(request);
+
+    assert.deepEqual(
+      transfers.map((job) => job.rule.name),
+      ["Transformers 2007 2160p HDR10"],
+    );
+    const search = state.searches.get(request);
+    assert.ok(search);
+    assert.equal(search.phase, "review");
+    assert.match(search.summary, /Transformers 2007 2160p HDR10/);
+    assert.match(search.summary, /Held for subtitle repair/);
+    assert.ok(search.summary.includes(code));
+    assert.match(search.summary, /\/retry [0-9a-f]{8}/);
+    assert.ok(search.due.getTime() > Date.now() + 29 * 86400 * 1000);
+    const rows = [...state.discoveries.values()].sort((a, b) => a.priority - b.priority);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].release.name, "Transformers 2007 2160p HDR10");
+    assert.equal(rows[0].rejected, false);
+    assert.equal(rows[1].release.name, "Transformers 2007 1080p WEB-DL");
+    assert.equal(rows[1].rejected, false);
+    const [step] = [...state.steps.values()];
+    assert.ok(step);
+    assert.equal(step.state, "failed");
+    assert.equal(step.error, code);
+    assert.equal(state.searchAlerts.length, 1);
+    assert.match(state.searchAlerts[0].body, /held at the exact selected release for subtitle repair/);
+    assert.ok(state.searchLog.some((entry) => entry.code === code));
+    assert.ok(!state.searchLog.some((entry) => entry.detail.includes("Evaluating alternatives")));
+
+    assert.deepEqual(await searches.due(), []);
+    await searches.run(request);
+    assert.equal(transfers.length, 1);
+
+    assert.equal(
+      await control(state.pool as unknown as PoolClient, "local", "/retry " + request),
+      "Search queued again.",
+    );
+    await searches.run(request);
+    assert.deepEqual(
+      transfers.map((job) => job.rule.name),
+      ["Transformers 2007 2160p HDR10", "Transformers 2007 2160p HDR10"],
+    );
+    assert.equal(step.state, "bound");
+    assert.equal(step.key, rows[0].key);
+    assert.equal(state.searches.get(request)?.phase, "transferring");
+    assert.match(state.searches.get(request)?.summary ?? "", /Verified unit 1 queued for publication/);
+    assert.ok(rows.every((row) => !row.rejected));
+  });
+}
+
+test("explicit rejection of the held movie release allows the next approved candidate", async () => {
+  const topRule = movieGrant("Transformers 2007 2160p HDR10", "top.mkv", 20 * 1024 ** 3, "a".repeat(64));
+  const lowerRule = movieGrant(
+    "Transformers 2007 1080p WEB-DL",
+    "lower.mkv",
+    40 * 1024 ** 3,
+    "b".repeat(64),
+  );
+  const { state, request, transfers, searches, failNext } = setup([topRule, lowerRule], [], {
+    trusted: true,
+  });
+  failNext("SUBTITLE_REVIEW");
+  await searches.run(request);
+  const top = [...state.discoveries.values()].find((row) => row.priority === 0);
+  assert.ok(top);
+  const reply = await control(
+    state.pool as unknown as PoolClient,
+    "local",
+    "/reject " + request + " " + top.key,
+  );
+  assert.match(reply, /^Rejected /);
+  await searches.run(request);
+  assert.equal(top.rejected, true);
+  assert.deepEqual(
+    transfers.map((job) => job.rule.name),
+    ["Transformers 2007 2160p HDR10", "Transformers 2007 1080p WEB-DL"],
+  );
+  const [step] = [...state.steps.values()];
+  assert.equal(step.state, "bound");
+  const lower = [...state.discoveries.values()].find((row) => row.priority === 1);
+  assert.equal(step.key, lower?.key);
+  assert.equal(state.searches.get(request)?.summary, "Verified unit 1 queued for publication.");
+});
+
+test("quality-first movie selection prompts approval for the best release without using a lower approval", async () => {
+  const topRule = movieGrant("Transformers 2007 2160p HDR10", "top.mkv", 20 * 1024 ** 3, "a".repeat(64));
+  const lowerRule = movieGrant(
+    "Transformers 2007 1080p WEB-DL",
+    "lower.mkv",
+    40 * 1024 ** 3,
+    "b".repeat(64),
+  );
+  const { state, request, transfers, searches } = setup([topRule, lowerRule]);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
+  assert.equal(transfers.length, 0);
+  const lower = [...state.discoveries.values()].find((row) => row.priority === 1);
+  assert.ok(lower);
+  lower.accepted = true;
+  await control(state.pool as unknown as PoolClient, "local", "/retry " + request);
+  await searches.run(request);
+  assert.equal(transfers.length, 0);
+  assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
+  const top = [...state.discoveries.values()].find((row) => row.priority === 0);
+  assert.ok(top);
+  assert.equal(top.key, fingerprint(top.release));
+  assert.match(
+    await control(state.pool as unknown as PoolClient, "local", "/approve " + request + " " + top.key),
+    /^Approved /,
+  );
+  await searches.run(request);
+  assert.deepEqual(
+    transfers.map((job) => job.rule.name),
+    ["Transformers 2007 2160p HDR10"],
+  );
+  const [step] = [...state.steps.values()];
+  assert.equal(step.state, "bound");
+  assert.equal(step.key, top.key);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+});

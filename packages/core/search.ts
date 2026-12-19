@@ -143,13 +143,16 @@ export class Searches {
     const eligible = choices.filter(
       (r) => r.release.grant && r.release.coverage.some((n: number) => s.units.includes(n)),
     );
+    // Movie selection follows quality order even when a lower-ranked release already has a grant.
     const option =
-      eligible.find(
-        (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
-      ) ??
-      eligible.find((r) => r.accepted || r.trusted) ??
-      eligible[0] ??
-      top;
+      s.data.kind === "movie"
+        ? top
+        : (eligible.find(
+            (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
+          ) ??
+          eligible.find((r) => r.accepted || r.trusted) ??
+          eligible[0] ??
+          top);
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
     const prompt = !h.grant
@@ -294,6 +297,34 @@ export class Searches {
         [job.asset, code],
       );
       if (code === "SEARCH_CHANGED") return;
+      if (s.data.kind === "movie" && ["SUBTITLE_REVIEW", "STALE_EVIDENCE"].includes(code)) {
+        const id = s.request.slice(0, 8);
+        await this.change(s, async (db) => {
+          await journal(
+            db,
+            s.request,
+            code,
+            "Release " +
+              key +
+              " held at the exact selected release for subtitle repair. Repair subtitle evidence, then /retry " +
+              id +
+              ".",
+            true,
+          );
+        });
+        return this.set(
+          s,
+          "review",
+          h.name.slice(0, 100) +
+            " · Held for subtitle repair (" +
+            code +
+            "). Repair subtitle evidence, then /retry " +
+            id +
+            ".",
+          30 * 86400,
+          false,
+        );
+      }
       await this.change(s, async (db) => {
         await db.query("update discoveries set rejected=true where request=$1 and key=$2", [
           s.request,
@@ -348,9 +379,12 @@ export class Searches {
               await client.query("select key from discoveries where request=$1 and rejected", [id])
             ).rows.map((r) => r.key),
           );
-          const full = s.units.every((n) =>
-            available.some((h) => !excluded.has(fingerprint(h)) && h.coverage?.includes(n)),
-          );
+          // A lower-quality movie manifest must not hide better discovered releases from comparison.
+          const full =
+            s.data.kind !== "movie" &&
+            s.units.every((n) =>
+              available.some((h) => !excluded.has(fingerprint(h)) && h.coverage?.includes(n)),
+            );
           const check = async () =>
             !!(
               await this.state.pool.query(
