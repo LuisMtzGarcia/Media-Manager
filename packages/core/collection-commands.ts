@@ -285,12 +285,18 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
     const source = text(row.source_name, 300);
     const name = source?.split(/[\\/]/).pop()?.trim().slice(0, 200);
     const edition = text(row.edition_id, 90);
+    const stepState = text(row.step_state, 40);
+    const postState = text(row.post_state, 40);
+    const postError = text(row.post_error, 80);
     const entry: OwnedEntry = {
       unit,
       state,
       ...(bytes !== undefined ? { bytes } : {}),
       ...(name ? { name } : {}),
       ...(edition ? { edition } : {}),
+      ...(stepState ? { stepState } : {}),
+      ...(postState ? { postState } : {}),
+      ...(postError ? { postError } : {}),
     };
     owned.push(entry);
     if (state.trim().toLowerCase() === "available")
@@ -587,7 +593,7 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
     );
 
   const ownedRows = await db.query(
-    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
+    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
     [actor, title.id, parsed.season, collectionLimits.owned],
   );
   const loaded = parseOwnedRows(ownedRows.rows);

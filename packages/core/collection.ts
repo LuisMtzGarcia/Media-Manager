@@ -22,6 +22,9 @@ export type OwnedEntry = {
   bitrateKbps?: number;
   description?: string;
   runtimeMinutes?: number;
+  stepState?: string;
+  postState?: string;
+  postError?: string;
 };
 
 export type CandidateInfo = {
@@ -107,11 +110,58 @@ function desiredUnits(input: CollectionInput, season: number) {
   return Array.from({ length: Math.max(0, released) }, (_, index) => index + 1);
 }
 
+function normalizedState(value: string | undefined) {
+  const state = value?.trim().toLowerCase();
+  return state || undefined;
+}
+
 function entryState(entry: OwnedEntry) {
-  const state = (entry.state ?? "available").trim().toLowerCase();
+  const state = normalizedState(entry.state) ?? "available";
   if (state === "available") return "installed";
   if (PENDING_STATES.has(state)) return "pending";
+  const step = normalizedState(entry.stepState);
+  const post = normalizedState(entry.postState);
+  if (
+    post === "pending" ||
+    post === "working" ||
+    post === "held" ||
+    post === "handed" ||
+    step === "preparing" ||
+    step === "predownloading" ||
+    step === "prestaged" ||
+    step === "prestop" ||
+    step === "bound"
+  )
+    return "pending";
   return "missing";
+}
+
+function pendingNote(unit: number, entry: OwnedEntry | undefined) {
+  const head = "Unit " + unit + " is already pending; no duplicate recommendation.";
+  if (!entry) return head;
+  const state = normalizedState(entry.state);
+  const step = normalizedState(entry.stepState);
+  const post = normalizedState(entry.postState);
+  const error = entry.postError?.trim();
+  if (step || post || error) {
+    const details: string[] = [];
+    if (step) details.push("acquisition step " + step);
+    if (post) details.push("post-transfer " + post);
+    const hold = post === "held" || !!error;
+    return (
+      head +
+      " Transfer staged/completed:" +
+      (details.length ? " " + details.join("; ") + "." : "") +
+      (error ? " Hold reason: " + error.slice(0, 40) + "." : "") +
+      " Not missing" +
+      (hold ? "; resolve the hold before retrying." : ".")
+    );
+  }
+  return (
+    head +
+    (state && state !== "pending" ? " Current state: " + state + "." : "") +
+    (state === "held" ? " Resolve the hold before retrying." : "")
+  );
 }
 
 function finiteQuality(value: number | undefined) {
@@ -180,7 +230,7 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
   const notes: string[] = [];
   const installed = new Map<number, OwnedEntry>();
   const pending = new Set<number>();
-  const pendingStates = new Map<number, string>();
+  const pendingEntries = new Map<number, OwnedEntry>();
   for (const entry of input.owned ?? []) {
     if (!positiveInteger(entry.unit)) continue;
     const state = entryState(entry);
@@ -194,8 +244,15 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
       }
     } else if (state === "pending") {
       pending.add(entry.unit);
-      if (!pendingStates.has(entry.unit))
-        pendingStates.set(entry.unit, (entry.state ?? "pending").trim().toLowerCase());
+      const current = pendingEntries.get(entry.unit);
+      const detailed = !!(
+        entry.stepState ||
+        entry.postState ||
+        entry.postError ||
+        !current ||
+        (!current.stepState && !current.postState && !current.postError)
+      );
+      if (detailed) pendingEntries.set(entry.unit, entry);
     }
   }
   const effectivePending = new Set([...pending].filter((unit) => !installed.has(unit)));
@@ -209,14 +266,7 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
 
   for (const unit of desired) {
     if (effectivePending.has(unit)) {
-      const pendingState = pendingStates.get(unit);
-      notes.push(
-        "Unit " +
-          unit +
-          " is already pending; no duplicate recommendation." +
-          (pendingState && pendingState !== "pending" ? " Current state: " + pendingState + "." : "") +
-          (pendingState === "held" ? " Resolve the hold before retrying." : ""),
-      );
+      notes.push(pendingNote(unit, pendingEntries.get(unit)));
       continue;
     }
     const target: Target = {
