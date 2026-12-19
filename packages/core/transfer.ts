@@ -247,19 +247,164 @@ export function selectPack(files: { name: string; index: number; size: number }[
       .join("|"),
   };
 }
+const QBIT_ORIGIN = "http://127.0.0.1:8081";
+const QBIT_USERNAME = "media-manager";
+const QBIT_TIMEOUT = 10000;
+const QBIT_LOGIN_MAX = 4096;
+const QBIT_PASSWORD_MAX = 4096;
+const renewals = new WeakMap<typeof fetch, Promise<string>>();
+
+export interface QBittorrentOptions {
+  readPassword?: () => Promise<string>;
+  timeoutMs?: number;
+}
+
+function hasControl(value: string) {
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validSid(sid: string) {
+  if (!sid || sid.length > 512) return false;
+  for (const char of sid) {
+    const code = char.charCodeAt(0);
+    if (code <= 0x20 || code === 0x7f || char === ";" || char === "," || char === '"')
+      return false;
+  }
+  return true;
+}
+
+async function managedPassword() {
+  const value = (
+    await readFile(join(process.cwd(), ".runtime", "qbittorrent", "password"), "utf8")
+  ).trim();
+  if (!value || value.length > QBIT_PASSWORD_MAX || hasControl(value)) throw Error("QBIT_CONFIG");
+  return value;
+}
+
+function sessionId(headers: Headers) {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const cookies = getSetCookie ? getSetCookie.call(headers) : [headers.get("set-cookie") ?? ""];
+  for (const cookie of cookies) {
+    for (const part of cookie.split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
+      const pair = part.split(";", 1)[0].trim();
+      if (!pair.startsWith("SID=")) continue;
+      const sid = pair.slice(4);
+      if (validSid(sid)) return sid;
+    }
+  }
+  return undefined;
+}
+
+function managedLoopback(response: Response) {
+  if (response.redirected || response.type === "opaqueredirect") return false;
+  if (!response.url) return true;
+  try {
+    return new URL(response.url).origin === QBIT_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+async function discard(response: Response) {
+  if (response.body) await response.body.cancel().catch(() => undefined);
+}
+
 export class QBittorrent {
-  constructor(private http: typeof fetch = fetch) {}
-  private async call(path: string, body?: URLSearchParams | FormData) {
-    if (!process.env.QBIT_SID) throw Error("QBIT_CONFIG");
-    const origin = "http://127.0.0.1:8081";
-    const r = await this.http(origin + "/api/v2/torrents/" + path, {
-      method: body ? "POST" : "GET",
-      headers: { Cookie: "SID=" + process.env.QBIT_SID, Origin: origin },
-      body,
-      redirect: "error",
-      signal: AbortSignal.timeout(10000),
-    });
-    return (await bounded(r, 4 * 1024 ** 2)).toString();
+  constructor(
+    private http: typeof fetch = fetch,
+    private options: QBittorrentOptions = {},
+  ) {}
+  private timeout() {
+    const ms = this.options.timeoutMs ?? QBIT_TIMEOUT;
+    return Number.isSafeInteger(ms) && ms > 0 ? ms : QBIT_TIMEOUT;
+  }
+  private async authenticate() {
+    let password: string;
+    try {
+      password = (await (this.options.readPassword ?? managedPassword)()).trim();
+    } catch {
+      throw Error("QBIT_CONFIG");
+    }
+    if (!password || password.length > QBIT_PASSWORD_MAX || hasControl(password))
+      throw Error("QBIT_CONFIG");
+    let response: Response;
+    try {
+      response = await this.http(QBIT_ORIGIN + "/api/v2/auth/login", {
+        method: "POST",
+        headers: { Origin: QBIT_ORIGIN, Referer: QBIT_ORIGIN + "/" },
+        body: new URLSearchParams({ username: QBIT_USERNAME, password }),
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeout()),
+      });
+    } catch {
+      throw Error("QBIT_AUTH");
+    }
+    if (!managedLoopback(response)) {
+      await discard(response);
+      throw Error("QBIT_AUTH");
+    }
+    if (!response.ok) {
+      await discard(response);
+      throw Error("QBIT_AUTH");
+    }
+    let text: string;
+    try {
+      text = (await bounded(response, QBIT_LOGIN_MAX)).toString();
+    } catch {
+      await discard(response);
+      throw Error("QBIT_AUTH");
+    }
+    const sid = sessionId(response.headers);
+    if (text.trim() !== "Ok." || !sid) throw Error("QBIT_AUTH");
+    return sid;
+  }
+  private renew() {
+    const pending = renewals.get(this.http);
+    if (pending) return pending;
+    let promise: Promise<string>;
+    promise = this.authenticate()
+      .then((sid) => {
+        process.env.QBIT_SID = sid;
+        return sid;
+      })
+      .finally(() => {
+        if (renewals.get(this.http) === promise) renewals.delete(this.http);
+      });
+    renewals.set(this.http, promise);
+    return promise;
+  }
+  private async call(
+    path: string,
+    body?: URLSearchParams | FormData,
+    guard?: () => Promise<boolean>,
+  ) {
+    let sid = process.env.QBIT_SID;
+    if (!sid) throw Error("QBIT_CONFIG");
+    let renewed = false;
+    for (;;) {
+      const r = await this.http(QBIT_ORIGIN + "/api/v2/torrents/" + path, {
+        method: body ? "POST" : "GET",
+        headers: { Cookie: "SID=" + sid, Origin: QBIT_ORIGIN },
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeout()),
+      });
+      if (r.status === 403 && managedLoopback(r)) {
+        await discard(r);
+        if (renewed) throw Error("QBIT_AUTH");
+        renewed = true;
+        const current = process.env.QBIT_SID;
+        if (!current) throw Error("QBIT_CONFIG");
+        sid = current === sid ? await this.renew() : current;
+        if (guard && !(await guard())) throw Error("SEARCH_CHANGED");
+        continue;
+      }
+      return (await bounded(r, 4 * 1024 ** 2)).toString();
+    }
   }
   async stage(storage: Storage, input: string | Blob, metadata = false) {
     const f = new FormData();
@@ -317,7 +462,7 @@ export class QBittorrent {
     await this.call("stop", new URLSearchParams({ hashes: hash }));
   }
   async start(storage: Storage, hash: string, wanted: number[], active?: () => Promise<boolean>) {
-    await this.selection(storage, hash, wanted);
+    await this.selection(storage, hash, wanted, active);
     // qBittorrent may still report the completed previous selection while it updates priorities.
     for (let i = 0; i < 20; i++) {
       const { t, files } = await this.managed(storage, hash);
@@ -327,7 +472,7 @@ export class QBittorrent {
         files.every((f) => wanted.includes(f.index) === f.priority > 0)
       ) {
         if (active && !(await active())) throw Error("SEARCH_CHANGED");
-        await this.call("start", new URLSearchParams({ hashes: hash }));
+        await this.call("start", new URLSearchParams({ hashes: hash }), active);
         return;
       }
       if (
@@ -338,14 +483,27 @@ export class QBittorrent {
     }
     throw Error("SELECTION_NOT_CONFIRMED");
   }
-  async selection(storage: Storage, hash: string, wanted: number[]) {
+  async selection(
+    storage: Storage,
+    hash: string,
+    wanted: number[],
+    active?: () => Promise<boolean>,
+  ) {
     const { t, files } = await this.managed(storage, hash);
     if (!["stoppedDL", "stoppedUP"].includes(t.state)) throw Error("STOP_REQUIRED");
     const pick = selectPack(files, wanted);
     capacity((await storage.verify()).free, pick.bytes * 2);
     if (pick.unwanted)
-      await this.call("filePrio", new URLSearchParams({ hash, id: pick.unwanted, priority: "0" }));
-    await this.call("filePrio", new URLSearchParams({ hash, id: pick.wanted, priority: "1" }));
+      await this.call(
+        "filePrio",
+        new URLSearchParams({ hash, id: pick.unwanted, priority: "0" }),
+        active,
+      );
+    await this.call(
+      "filePrio",
+      new URLSearchParams({ hash, id: pick.wanted, priority: "1" }),
+      active,
+    );
     return pick;
   }
 }
