@@ -8,6 +8,7 @@ import videoModule = require("../packages/core/video");
 import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
 import { PostTransfer, assessQuality, claimedVideoWidth, summarizeVideo } from "../packages/core/post-transfer";
+import { postAlertBody, suppressStalePostAlerts } from "../packages/core/post-alerts";
 import { Staging, STAGING, type StageFile } from "../packages/core/staging";
 import { digest, type State } from "../packages/core/state";
 import type { Storage } from "../packages/core/storage";
@@ -119,7 +120,16 @@ class MemoryDB {
   trusted = new Set<string>();
   sources: SourceRow[] = [];
   logs: { request: string; code: string; detail: string }[] = [];
-  alerts: { request: string; body: string }[] = [];
+  alerts: {
+    request: string;
+    body: string;
+    asset?: string;
+    post_revision?: number;
+    post_state?: string | null;
+    error_code?: string | null;
+    due?: number;
+    sent?: number | null;
+  }[] = [];
   queries: string[] = [];
   locks = new Set<string>();
 
@@ -319,8 +329,97 @@ class MemoryDB {
       this.logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
       return this.ok([], 1);
     }
-    if (low.startsWith("insert into search_alerts(request,body)")) {
+    if (low.startsWith("insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)")) {
+      const [asset, body, request, kind, code] = [
+        String(params[0]),
+        String(params[1]),
+        String(params[2]),
+        String(params[3]),
+        (params[4] ?? null) as string | null,
+      ];
+      const pt = this.post.get(asset);
+      const search = this.searches.get(request);
+      const req = this.requests.get(request);
+      if (
+        !pt ||
+        !search ||
+        !req ||
+        pt.request !== request ||
+        pt.state !== kind ||
+        (pt.error ?? null) !== code ||
+        search.revision !== pt.revision ||
+        ["cancelled", "expired"].includes(search.phase)
+      )
+        return this.ok([], 0);
+      const exists = this.alerts.some(
+        (a) =>
+          a.request === request &&
+          a.asset === asset &&
+          a.post_revision === pt.revision &&
+          a.post_state === kind &&
+          (a.error_code ?? null) === code,
+      );
+      if (exists) return this.ok([], 0);
+      this.alerts.push({
+        request,
+        body,
+        asset,
+        post_revision: pt.revision,
+        post_state: kind,
+        error_code: code,
+        due: this.tick(),
+        sent: null,
+      });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("insert into search_alerts(request,body) values($1,$2)")) {
       this.alerts.push({ request: String(params[0]), body: String(params[1]) });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update search_alerts set sent=now() where asset=$1 and sent is null and (post_state is null")) {
+      const [asset, state, code] = [String(params[0]), String(params[1]), (params[2] ?? null) as string | null];
+      for (const a of this.alerts)
+        if (
+          a.asset === asset &&
+          a.sent === null &&
+          (a.post_state === null ||
+            a.post_state === undefined ||
+            a.post_state !== state ||
+            (a.error_code ?? "") !== (code ?? ""))
+        )
+          a.sent = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update search_alerts set sent=now() where asset=$1 and sent is null")) {
+      const asset = String(params[0]);
+      for (const a of this.alerts) if (a.asset === asset && a.sent === null) a.sent = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update search_alerts set sent=now() where request=$1 and sent is null")) {
+      const request = String(params[0]);
+      for (const a of this.alerts) if (a.request === request && a.sent === null) a.sent = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update search_alerts a set sent=now()")) {
+      for (const a of this.alerts) {
+        if (!a.asset || a.sent !== null) continue;
+        const pt = this.post.get(a.asset);
+        const search = pt ? this.searches.get(pt.request) : undefined;
+        const req = pt ? this.requests.get(pt.request) : undefined;
+        if (
+          !pt ||
+          !search ||
+          !req ||
+          pt.request !== a.request ||
+          pt.revision !== a.post_revision ||
+          pt.state !== a.post_state ||
+          (pt.error ?? "") !== (a.error_code ?? "") ||
+          search.revision !== pt.revision ||
+          ["cancelled", "expired"].includes(search.phase) ||
+          !req.actor
+        )
+          a.sent = this.tick();
+      }
       return this.ok([], 1);
     }
     if (low.startsWith("update search_alerts set sent=now()")) return this.ok([], 1);
@@ -1764,4 +1863,81 @@ test("concurrent reconciliation is serialized and crashed handoff replay is idem
   assert.equal(retry.db.post.get(ASSET)!.state, "handed");
   assert.equal(retry.db.sources.length, 1);
   assert.equal(retry.storage.copies.length, copies);
+});
+
+test("post-transfer alerts deduplicate across replay and restart, stay safe and distinguish handoff from availability", async (t) => {
+  const env = fixture(t, { subtitles: false });
+  const pending = () => env.db.alerts.filter((a) => a.sent === null);
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "held");
+  assert.equal(env.db.post.get(ASSET)!.error, "SUBTITLE_REVIEW");
+  assert.equal(pending().length, 1);
+  assert.match(pending()[0].body, /Post-transfer verification held · SUBTITLE_REVIEW\. Action:/);
+  assert.equal(pending()[0].request, REQ);
+  assert.equal(env.db.alerts.every((a) => a.request === REQ), true);
+
+  const before = env.db.alerts.length;
+  await env.post.reconcile();
+  await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
+  assert.equal(env.db.alerts.length, before);
+  assert.equal(pending().length, 1);
+
+  addSubtitles(env.files);
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
+  const delivered = pending();
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].body, /Post-transfer verification passed · handed off for library import\./);
+  assert.match(delivered[0].body, /Not yet available in the library/);
+  for (const alert of env.db.alerts) {
+    assert.equal(alert.body.includes(STAGED), false);
+    assert.equal(alert.body.includes(MOVIE_HASH), false);
+    assert.equal(alert.body.includes("Synthetic Feature"), false);
+    assert.equal(alert.body.includes("/"), false);
+  }
+  const beforeHanded = env.db.alerts.length;
+  await env.post.reconcile();
+  await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
+  assert.equal(env.db.alerts.length, beforeHanded);
+  assert.equal(pending().length, 1);
+});
+
+test("post-transfer hold notifications contain only fixed safe text and actionable codes", async (t) => {
+  const env = fixture(t, { releaseName: "Synthetic Feature 2020 /private/token=secret 1080p" });
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "held");
+  assert.equal(env.db.post.get(ASSET)!.error, "IDENTITY_REVIEW");
+  const pending = env.db.alerts.filter((a) => a.sent === null);
+  assert.equal(pending.length, 1);
+  assert.match(pending[0].body, /IDENTITY_REVIEW\. Action:/);
+  assert.equal(pending[0].body.includes("secret"), false);
+  assert.equal(pending[0].body.includes("/private"), false);
+  assert.equal(pending[0].body.includes("Synthetic"), false);
+  assert.equal(postAlertBody(REQ, "held", "UNSAFE\nINJECTED secret").includes("INJECTED"), false);
+  assert.match(postAlertBody(REQ, "held", "SUBTITLE_REVIEW"), /repair English and Latin American Spanish/);
+  assert.match(postAlertBody(REQ, "working"), /not yet in the library/);
+  assert.match(postAlertBody(REQ, "handed"), /Not yet available in the library/);
+});
+
+test("pending post-transfer alerts are suppressed on cancellation and stale revisions", async (t) => {
+  const stale = fixture(t, { authorized: false });
+  await stale.post.reconcile();
+  assert.equal(stale.db.alerts.filter((a) => a.sent === null).length, 1);
+  stale.db.searches.get(REQ)!.revision++;
+  await suppressStalePostAlerts(stale.db.asState());
+  assert.equal(stale.db.alerts.filter((a) => a.sent === null).length, 0);
+
+  const cancelled = fixture(t, { authorized: false });
+  await cancelled.post.reconcile();
+  assert.equal(cancelled.db.alerts.filter((a) => a.sent === null).length, 1);
+  await cancelled.db.control(ACTOR, "/cancel " + SHORT);
+  assert.equal(cancelled.db.alerts.filter((a) => a.sent === null).length, 0);
+  await cancelled.post.reconcile();
+  assert.equal(cancelled.db.post.get(ASSET)!.state, "stopped");
+  assert.equal(cancelled.db.post.get(ASSET)!.error, "CANCELLED");
+  assert.equal(cancelled.db.alerts.filter((a) => a.sent === null).length, 0);
+  assert.equal(cancelled.storage.copies.length, 0);
+  assert.equal(cancelled.db.sources.length, 0);
 });

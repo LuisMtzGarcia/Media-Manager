@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
 import { bind, evidence, verifiedTracks } from "./intake";
 import { log } from "./log";
+import { dismissPostAlerts, insertPostAlert, suppressStalePostAlerts } from "./post-alerts";
 import { inspectVideo } from "./video";
 import {
   safeStagedPath,
@@ -539,7 +540,7 @@ export class PostTransfer {
       );
   }
 
-  private async held(asset: string, code: string, clear = false) {
+  private async held(asset: string, request: string, code: string, clear = false) {
     if (clear) {
       await this.state.pool.query(
         "update post_transfers set state='held',error=$2,hash=null,evidence=null,changed=now() where asset=$1 and state not in ('handed','stopped')",
@@ -551,9 +552,11 @@ export class PostTransfer {
         [asset, code],
       );
     }
+    await dismissPostAlerts(this.state, asset, { state: "held", code });
+    await insertPostAlert(this.state, asset, request, "held", code);
   }
 
-  private async handed(asset: string) {
+  private async handed(asset: string, request: string) {
     await this.state.pool.query(
       "update post_transfers set state='handed',error=null,handed_at=now(),changed=now() where asset=$1",
       [asset],
@@ -562,14 +565,17 @@ export class PostTransfer {
       "update acquisition_steps set state='bound',changed=now() where asset=$1 and state='prestaged'",
       [asset],
     );
+    await dismissPostAlerts(this.state, asset, { state: "handed", code: null });
+    await insertPostAlert(this.state, asset, request, "handed", null);
   }
 
   private async stopped(asset: string, code: string, touchStep: boolean) {
     const normalized = /^[A-Z_]{3,40}$/.test(code) ? code : "STOPPED";
-    await this.state.pool.query(
+    const updated = await this.state.pool.query(
       "update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in ('handed','stopped')",
       [asset, normalized],
     );
+    if (updated.rowCount) await dismissPostAlerts(this.state, asset);
     if (touchStep)
       await this.state.pool.query(
         "update acquisition_steps set state='prestopped',error=$2,changed=now() where asset=$1 and state='prestaged'",
@@ -578,6 +584,7 @@ export class PostTransfer {
   }
 
   private async reset(row: Row, post: Post) {
+    await dismissPostAlerts(this.state, row.asset);
     await this.state.pool.query(
       "update post_transfers set request=$2,key=$3,revision=$4,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,changed=now(),measured_at=null,handed_at=null where asset=$1",
       [row.asset, row.request, row.key, row.revision],
@@ -725,7 +732,7 @@ export class PostTransfer {
     const asset = await this.assetState(row.asset);
     if (asset.state !== "needs_source") {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset);
+        await this.handed(row.asset, row.request);
         return;
       }
       const reason = this.stopReason(row);
@@ -737,7 +744,7 @@ export class PostTransfer {
     }
     if (asset.source_hash) {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset);
+        await this.handed(row.asset, row.request);
         return;
       }
       throw new HoldError("CONFLICT", "existing source differs");
@@ -770,6 +777,10 @@ export class PostTransfer {
     }
 
     let selection = await this.selection(row, post);
+    if (post.state === POST_TRANSFER.working) {
+      await dismissPostAlerts(this.state, row.asset, { state: "working", code: null });
+      await insertPostAlert(this.state, row.asset, row.request, "working", null);
+    }
     const identityFailure = this.identityIssue(row, selection);
     const rightsFailure = this.rightsIssue(row);
     const file = await this.staged(selection);
@@ -926,7 +937,7 @@ export class PostTransfer {
     const currentAsset = await this.assetState(row.asset);
     if (currentAsset.state !== "needs_source") {
       if (currentAsset.source_hash === hash) {
-        await this.handed(row.asset);
+        await this.handed(row.asset, row.request);
         return;
       }
       throw new HoldError("CONFLICT", "asset no longer awaits a source");
@@ -970,7 +981,7 @@ export class PostTransfer {
       const code = errorCode(error, "HANDOFF_FAILED");
       const current = await this.assetState(row.asset);
       if (current.state !== "needs_source" && current.source_hash === hash) {
-        await this.handed(row.asset);
+        await this.handed(row.asset, row.request);
         return;
       }
       if (code === "SEARCH_CHANGED") {
@@ -1007,7 +1018,7 @@ export class PostTransfer {
         throw new HoldError(code);
       throw new HoldError("HANDOFF_FAILED", code);
     }
-    await this.handed(row.asset);
+    await this.handed(row.asset, row.request);
   }
 
   private async release(lock: { db?: PoolClient } | null) {
@@ -1055,10 +1066,10 @@ export class PostTransfer {
           await this.process(fresh);
         } catch (error) {
           const code = errorCode(error, "POST_TRANSFER_FAILED");
-          if (error instanceof HoldError) await this.held(fresh.asset, code, error.clear);
+          if (error instanceof HoldError) await this.held(fresh.asset, fresh.request, code, error.clear);
           else {
             log("POST_TRANSFER_FAILED", fresh.asset, "acquisition");
-            await this.held(fresh.asset, code);
+            await this.held(fresh.asset, fresh.request, code);
           }
         }
       } finally {
@@ -1080,6 +1091,7 @@ export class PostTransfer {
               : "STOPPED");
       await this.stopped(row.asset, reason, false);
     }
+    await suppressStalePostAlerts(this.state);
     return rows.length;
   }
 }

@@ -12,7 +12,8 @@ import test from "node:test";
 import videoModule = require("../packages/core/video");
 
 import type { Title } from "../packages/core/catalog";
-import { control } from "../packages/core/controls";
+import { control, deliverAlerts } from "../packages/core/controls";
+import { insertPostAlert, suppressStalePostAlerts } from "../packages/core/post-alerts";
 import { PostTransfer } from "../packages/core/post-transfer";
 import { type StageFile, Staging } from "../packages/core/staging";
 import { digest, State } from "../packages/core/state";
@@ -309,9 +310,15 @@ function addSubtitles(files: Map<string, Buffer>) {
 
 async function seedMovie(
   state: State,
-  options: { accepted?: boolean; enabled?: boolean; phase?: string; revision?: number } = {},
+  options: {
+    accepted?: boolean;
+    enabled?: boolean;
+    phase?: string;
+    revision?: number;
+    actor?: string;
+  } = {},
 ): Promise<SeededMovie> {
-  const actor = `test:${crypto.randomUUID()}`;
+  const actor = options.actor ?? `test:${crypto.randomUUID()}`;
   const titleId = `live:${crypto.randomUUID()}`;
   const titleName = "Synthetic Live Feature";
   const year = 2021;
@@ -903,6 +910,206 @@ test("revoked trust after full measurement stops the prepared row without bindin
       );
       assert.equal(storageEnv.copies.length, 0);
       assert.equal(runtimeEnv.inspectCalls.length, 1);
+    } finally {
+      await restarted.close();
+    }
+  });
+});
+test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded in isolated PostgreSQL", async (t) => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const files = new Map<string, Buffer>([[INCOMPLETE, MOVIE]]);
+    const runtimeEnv = runtime(t, files);
+    const storageEnv = fakeStorage(files);
+    const qbEnv = fakeQb();
+    qbEnv.set([videoFile(), subtitleFile()], "stoppedDL");
+
+    const owner = await seedMovie(state, {
+      accepted: true,
+      enabled: true,
+      actor: "telegram:1001",
+    });
+    await prestage(state, owner);
+    const post = new PostTransfer(state, storageEnv.storage, qbEnv.qb);
+    assert.equal(await post.reconcile(), 1);
+    let alerts = (
+      await state.pool.query(
+        "select id,request,body,asset,post_revision,post_state,error_code,sent from search_alerts where asset=$1 order by id",
+        [owner.asset],
+      )
+    ).rows as {
+      id: number;
+      request: string;
+      body: string;
+      asset: string;
+      post_revision: number;
+      post_state: string;
+      error_code: string | null;
+      sent: Date | null;
+    }[];
+    assert.equal(alerts.length, 2);
+    assert.equal(alerts.filter((row) => row.sent === null).length, 1);
+    assert.equal(alerts[1].request, owner.request);
+    assert.equal(alerts[1].post_state, "held");
+    assert.equal(alerts[1].error_code, "SUBTITLE_REVIEW");
+    assert.match(alerts[1].body, /Post-transfer verification held .* SUBTITLE_REVIEW\. Action:/);
+
+    assert.equal(await post.reconcile(), 1);
+    const restarted = new State(schema);
+    try {
+      const replay = new PostTransfer(restarted, storageEnv.storage, qbEnv.qb);
+      assert.equal(await replay.reconcile(), 1);
+      assert.equal(
+        Number(
+          (await restarted.pool.query("select count(*)::int as n from search_alerts where asset=$1", [
+            owner.asset,
+          ])).rows[0].n,
+        ),
+        2,
+      );
+      addSubtitles(files);
+      assert.equal(await replay.reconcile(), 1);
+      const handed = (
+        await restarted.pool.query(
+          "select state,error from post_transfers where asset=$1",
+          [owner.asset],
+        )
+      ).rows[0] as { state: string; error: string | null };
+      assert.equal(handed.state, "handed");
+      assert.equal(handed.error, null);
+      assert.equal(
+        (await restarted.pool.query("select state from assets where id=$1", [owner.asset]))
+          .rows[0].state,
+        "queued",
+      );
+      assert.equal(
+        Number(
+          (await restarted.pool.query("select count(*)::int as n from notices where request=$1", [
+            owner.request,
+          ])).rows[0].n,
+        ),
+        0,
+      );
+      assert.equal(
+        (await restarted.pool.query("select notified from requests where id=$1", [owner.request]))
+          .rows[0].notified,
+        false,
+      );
+      const handedAlert = (
+        await restarted.pool.query(
+          "select body,post_state,sent from search_alerts where asset=$1 order by id desc limit 1",
+          [owner.asset],
+        )
+      ).rows[0] as { body: string; post_state: string; sent: Date | null };
+      assert.equal(handedAlert.post_state, "handed");
+      assert.equal(handedAlert.sent, null);
+      assert.match(handedAlert.body, /handed off for library import/);
+      assert.match(handedAlert.body, /Not yet available in the library/);
+      assert.equal(handedAlert.body.includes(STAGED), false);
+      assert.equal(handedAlert.body.includes(MOVIE_HASH), false);
+      assert.equal(runtimeEnv.inspectCalls.length >= 1, true);
+
+      const second = await seedMovie(state, {
+        accepted: false,
+        enabled: true,
+        actor: "telegram:2002",
+      });
+      await prestage(state, second);
+      await insertHeldPost(state, second, new Date());
+      await insertPostAlert(state, second.asset, second.request, "held", "RIGHTS_REVIEW");
+
+      const local = await seedMovie(state, {
+        accepted: false,
+        enabled: true,
+        actor: "local",
+      });
+      await prestage(state, local);
+      await insertHeldPost(state, local, new Date());
+      await insertPostAlert(state, local.asset, local.request, "held", "RIGHTS_REVIEW");
+
+      const stale = await seedMovie(state, {
+        accepted: false,
+        enabled: true,
+        actor: "telegram:4004",
+      });
+      await prestage(state, stale);
+      await insertHeldPost(state, stale, new Date());
+      await insertPostAlert(state, stale.asset, stale.request, "held", "RIGHTS_REVIEW");
+      await state.pool.query("update searches set revision=revision+1 where request=$1", [
+        stale.request,
+      ]);
+      await suppressStalePostAlerts(state);
+      assert.equal(
+        Number(
+          (await state.pool.query(
+            "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
+            [stale.asset],
+          )).rows[0].n,
+        ),
+        0,
+      );
+
+      const cancelled = await seedMovie(state, {
+        accepted: false,
+        enabled: true,
+        actor: "telegram:5005",
+      });
+      await prestage(state, cancelled);
+      await insertHeldPost(state, cancelled, new Date());
+      await insertPostAlert(state, cancelled.asset, cancelled.request, "held", "RIGHTS_REVIEW");
+      assert.match(
+        await state.tx((db) => control(db, cancelled.actor, "/cancel " + cancelled.request)),
+        /Search cancelled/,
+      );
+      assert.equal(
+        Number(
+          (await state.pool.query(
+            "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
+            [cancelled.asset],
+          )).rows[0].n,
+        ),
+        0,
+      );
+
+      const sent: { actor: string; body: string; request: string }[] = [];
+      await deliverAlerts(state, async (actor, body, request) => {
+        sent.push({ actor, body, request });
+      });
+      assert.equal(sent.length, 2);
+      assert.deepEqual(
+        sent.map((row) => row.actor).sort(),
+        ["telegram:1001", "telegram:2002"],
+      );
+      const handedNotice = sent.find((row) => row.actor === "telegram:1001");
+      assert.ok(handedNotice);
+      assert.equal(handedNotice.request, owner.request);
+      assert.match(handedNotice.body, /handed off for library import/);
+      assert.match(sent.find((row) => row.actor === "telegram:2002")?.body ?? "", /RIGHTS_REVIEW/);
+      for (const row of sent) {
+        assert.equal(row.body.includes(STAGED), false);
+        assert.equal(row.body.includes(MOVIE_HASH), false);
+        assert.equal(row.body.includes("Synthetic Live Feature"), false);
+      }
+      const after = sent.length;
+      await deliverAlerts(state, async (actor, body, request) => {
+        sent.push({ actor, body, request });
+      });
+      assert.equal(sent.length, after);
+      const localChat = await restarted.pool.query(
+        "select a.body from search_alerts a join requests r on r.id=a.request where r.actor='local' and a.sent is null and a.asset=$1",
+        [local.asset],
+      );
+      assert.equal(localChat.rowCount, 1);
+      assert.match(localChat.rows[0].body, /RIGHTS_REVIEW/);
+      assert.equal(
+        Number(
+          (await restarted.pool.query(
+            "select count(*)::int as n from search_alerts where asset=any($1::uuid[]) and sent is null",
+            [[owner.asset, second.asset, local.asset, stale.asset, cancelled.asset]],
+          )).rows[0].n,
+        ),
+        1,
+      );
     } finally {
       await restarted.close();
     }
