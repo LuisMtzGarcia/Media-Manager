@@ -1,9 +1,11 @@
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
-& "$PSScriptRoot\volume.ps1"
+. "$PSScriptRoot\service-recovery.ps1"
+& "$PSScriptRoot\volume.ps1" | Out-Null
 $exe='C:\Program Files\qBittorrent\qbittorrent.exe'
-if(!(Test-Path $exe)){throw 'qBittorrent not installed'}
+if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw 'qBittorrent not installed'}
 if((Get-Item $exe).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
+$exe=(Resolve-Path -LiteralPath $exe).Path
 $folder=Join-Path $PWD '.runtime\qbittorrent'
 $config=Join-Path $folder 'qBittorrent\config'
 $pidFile=Join-Path $folder 'qbittorrent.pid'
@@ -42,40 +44,40 @@ AutoRun\Enabled=false
 Advanced\RecheckOnCompletion=true
 "@ | Set-Content -LiteralPath $ini -Encoding utf8
 }
-$existing=Get-NetTCPConnection -State Listen -LocalPort 8081 -ErrorAction SilentlyContinue
-if(!$existing){
-    $proc=Start-Process -FilePath $exe -ArgumentList ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WindowStyle Hidden -PassThru
-    Set-Content -LiteralPath $pidFile $proc.Id
-    for($i=0;$i -lt 40;$i++){
-        if($proc.HasExited){throw 'qBittorrent failed to start'}
-        Start-Sleep -Milliseconds 600
-        $existing=Get-NetTCPConnection -State Listen -LocalPort 8081 -ErrorAction SilentlyContinue
-        if($existing){break}
-    }
-    if(!$existing){
-        if(!$proc.HasExited){Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue}
-        throw 'qBittorrent startup timeout'
-    }
-}
-$owner=$existing.OwningProcess
-if(@($existing | Where-Object {$_.LocalAddress -notin '127.0.0.1','::1'}).Count -or (Get-Process -Id $owner -ErrorAction SilentlyContinue).Path -ne $exe){throw 'Wrong qBittorrent listener'}
-if(!(Test-Path -LiteralPath $pidFile) -or [int](Get-Content -LiteralPath $pidFile) -ne $owner){
-    if(Test-Path -LiteralPath $pidFile){
-        if([int](Get-Content -LiteralPath $pidFile) -ne $owner){throw 'Wrong qBittorrent listener'}
-    }else{Set-Content -LiteralPath $pidFile $owner}
-}
 $origin='http://127.0.0.1:8081'
-$pw=(Get-Content -Raw -LiteralPath $pwFile).Trim()
 $headers=@{Origin=$origin;Referer="$origin/"}
-$ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='media-manager';password=$pw} -Headers $headers -SessionVariable auth -NoProxy -TimeoutSec 15
-if($ok -ne 'Ok.'){throw 'qBittorrent authentication failed'}
-$prefs=Invoke-RestMethod "$origin/api/v2/app/preferences" -Headers $headers -WebSession $auth -NoProxy -TimeoutSec 15
-$save=[IO.Path]::GetFullPath($prefs.save_path).TrimEnd('\')
-if($prefs.autorun_enabled -or $save -ne 'D:\MediaManager\Downloads\Incomplete'){throw 'Unexpected qBittorrent settings'}
-$sid=$auth.Cookies.GetCookies([uri]$origin)['SID'].Value
-if(!$sid){throw 'qBittorrent session missing'}
-$lines=@()
-if(Test-Path .env){$lines=@(Get-Content .env | Where-Object {$_ -notmatch '^QBIT_SID='})}
-[IO.File]::WriteAllLines("$PWD\.env",@($lines)+@("QBIT_SID=$sid"))
-$env:QBIT_SID=$sid
-Write-Output ("Private qBittorrent session for "+$prefs.save_path)
+$probe={
+    try{
+        $pw=(Get-Content -Raw -LiteralPath $pwFile).Trim()
+        $ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='media-manager';password=$pw} -Headers $headers -SessionVariable probeAuth -NoProxy -TimeoutSec 5
+        if($ok -ne 'Ok.'){return @{Status='Retry';Detail='qBittorrent authentication failed'}}
+        $prefs=Invoke-RestMethod "$origin/api/v2/app/preferences" -Headers $headers -WebSession $probeAuth -NoProxy -TimeoutSec 5
+        $save=[IO.Path]::GetFullPath($prefs.save_path).TrimEnd('\')
+        if($prefs.autorun_enabled -or $save -ne 'D:\MediaManager\Downloads\Incomplete'){
+            return @{Status='Fatal';Detail='Unexpected qBittorrent settings'}
+        }
+        return $true
+    }catch{return $false}
+}.GetNewClosure()
+$start={
+    Start-Process -FilePath $exe -ArgumentList ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WindowStyle Hidden -PassThru
+}.GetNewClosure()
+$result=Start-RecoveryService -Name 'qbittorrent' -Port 8081 -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600
+try{
+    $pw=(Get-Content -Raw -LiteralPath $pwFile).Trim()
+    $ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='media-manager';password=$pw} -Headers $headers -SessionVariable auth -NoProxy -TimeoutSec 15
+    if($ok -ne 'Ok.'){throw 'qBittorrent authentication failed'}
+    $prefs=Invoke-RestMethod "$origin/api/v2/app/preferences" -Headers $headers -WebSession $auth -NoProxy -TimeoutSec 15
+    $save=[IO.Path]::GetFullPath($prefs.save_path).TrimEnd('\')
+    if($prefs.autorun_enabled -or $save -ne 'D:\MediaManager\Downloads\Incomplete'){throw 'Unexpected qBittorrent settings'}
+    $sid=$auth.Cookies.GetCookies([uri]$origin)['SID'].Value
+    if(!$sid){throw 'qBittorrent session missing'}
+    $lines=@()
+    if(Test-Path .env){$lines=@(Get-Content .env | Where-Object {$_ -notmatch '^QBIT_SID='})}
+    [IO.File]::WriteAllLines("$PWD\.env",@($lines)+@("QBIT_SID=$sid"))
+    $env:QBIT_SID=$sid
+    Write-Output ("Private qBittorrent session for "+$prefs.save_path)
+}catch{
+    if($result.Started){$null=Stop-RecoveryService -ProcessId $result.ProcessId -PidFile $pidFile -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -WaitAttempts 10 -WaitDelayMilliseconds 300}
+    throw
+}

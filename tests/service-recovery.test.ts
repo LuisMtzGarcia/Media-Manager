@@ -1,0 +1,941 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+
+const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
+const libraryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
+
+function psQuote(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function findPowerShell(): string {
+  const candidates = [
+    process.env.SERVICE_RECOVERY_SHELL,
+    "pwsh",
+    "powershell.exe",
+    process.platform === "win32"
+      ? join(
+          process.env.SystemRoot ?? "C:\\Windows",
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        )
+      : undefined,
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    const result = spawnSync(candidate, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
+      encoding: "utf8",
+    });
+    if (!result.error && result.status === 0) return candidate;
+  }
+  throw new Error("PowerShell is required for service recovery tests");
+}
+
+const shell = findPowerShell();
+
+function runPowerShell(script: string): string {
+  const directory = mkdtempSync(join(tmpdir(), "mm-service-recovery-driver-"));
+  try {
+    const driver = join(directory, "driver.ps1");
+    writeFileSync(driver, `\uFEFF${script}`, "utf8");
+    const args = ["-NoProfile", "-NonInteractive"];
+    if (process.platform === "win32") args.push("-ExecutionPolicy", "Bypass");
+    args.push("-File", driver);
+    const result = spawnSync(shell, args, { encoding: "utf8", timeout: 30000 });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, `PowerShell failed (status ${result.status}): ${result.stderr}`);
+    const marker = result.stdout.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
+    assert.ok(marker, `Missing RESULT marker. stdout=${result.stdout} stderr=${result.stderr}`);
+    return marker.slice("RESULT:".length);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function driverPrefix(): string {
+  return [
+    "$ErrorActionPreference='Stop'",
+    "$ProgressPreference='SilentlyContinue'",
+    `. ${psQuote(libraryPath)}`,
+  ].join("\n");
+}
+
+test("pid parsing and identity helpers reject malformed, stale and unrelated processes", () => {
+  const script = `${driverPrefix()}
+$result=[ordered]@{}
+$result.pid=[ordered]@{
+  simple=(ConvertFrom-RecoveryPidText '123')
+  trimmed=(ConvertFrom-RecoveryPidText " 42\r\n")
+  zero=(ConvertFrom-RecoveryPidText '0')
+  negative=(ConvertFrom-RecoveryPidText '-1')
+  leading=(ConvertFrom-RecoveryPidText '0123')
+  suffix=(ConvertFrom-RecoveryPidText '12x')
+  blank=(ConvertFrom-RecoveryPidText '   ')
+  missing=(ConvertFrom-RecoveryPidText $null)
+  max=(ConvertFrom-RecoveryPidText '2147483647')
+  overflow=(ConvertFrom-RecoveryPidText '2147483648')
+  fraction=(ConvertFrom-RecoveryPidText '1.5')
+  multiline=(ConvertFrom-RecoveryPidText "12\n34")
+}
+$exe='C:\\svc\\node.exe'
+$result.identity=[ordered]@{
+  match=(Test-RecoveryProcessIdentity -Process @{Path='c:\\svc\\NODE.EXE';CommandLine='node.exe --env-file=.env dist/apps/manager/main.js api'} -ExpectedPath $exe -RequiredTokens @('dist/apps/manager/main.js','api'))
+  wrongPath=(Test-RecoveryProcessIdentity -Process @{Path='C:\\other\\node.exe';CommandLine='dist/apps/manager/main.js api'} -ExpectedPath $exe -RequiredTokens @('main.js'))
+  missingToken=(Test-RecoveryProcessIdentity -Process @{Path=$exe;CommandLine='node.exe dist/apps/manager/main.js worker'} -ExpectedPath $exe -RequiredTokens @('main.js','api'))
+  emptyToken=(Test-RecoveryProcessIdentity -Process @{Path=$exe;CommandLine='node.exe api'} -ExpectedPath $exe -RequiredTokens @(''))
+  noCommandLine=(Test-RecoveryProcessIdentity -Process @{Path=$exe;CommandLine=$null} -ExpectedPath $exe -RequiredTokens @('api'))
+  noTokens=(Test-RecoveryProcessIdentity -Process @{Path=$exe;CommandLine=$null} -ExpectedPath $exe -RequiredTokens @())
+  nullProcess=(Test-RecoveryProcessIdentity -Process $null -ExpectedPath $exe -RequiredTokens @('api'))
+}
+$mixed=@(
+  @{Id=10;Path=$exe;CommandLine='node.exe main.js api'},
+  @{Id=11;Path='C:\\other\\node.exe';CommandLine='node.exe main.js api'},
+  @{Id=12;Path=$exe;CommandLine='node.exe main.js worker'}
+)
+$matched=@(Get-RecoveryMatchingProcesses -Candidates $mixed -ExpectedPath $exe -RequiredTokens @('main.js','api'))
+$result.matchedIds=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
+$result.listeners=[ordered]@{
+  empty=(Get-RecoveryListenerStatus -Listeners @())
+  private=(Get-RecoveryListenerStatus -Listeners @(@{LocalAddress='127.0.0.1';OwningProcess=5},@{LocalAddress='::1';OwningProcess=5}))
+  exposed=(Get-RecoveryListenerStatus -Listeners @(@{LocalAddress='0.0.0.0';OwningProcess=5}))
+  owners=(Get-RecoveryListenerStatus -Listeners @(@{LocalAddress='127.0.0.1';OwningProcess=5},@{LocalAddress='127.0.0.1';OwningProcess=6}))
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    pid: Record<string, number | null>;
+    identity: Record<string, boolean>;
+    matchedIds: number[];
+    listeners: Record<string, { Present: boolean; ValidLoopback: boolean; OwnerIds: number[] }>;
+  };
+  assert.deepEqual(output.pid, {
+    simple: 123,
+    trimmed: 42,
+    zero: null,
+    negative: null,
+    leading: null,
+    suffix: null,
+    blank: null,
+    missing: null,
+    max: 2147483647,
+    overflow: null,
+    fraction: null,
+    multiline: null,
+  });
+  assert.deepEqual(output.identity, {
+    match: true,
+    wrongPath: false,
+    missingToken: false,
+    emptyToken: false,
+    noCommandLine: false,
+    noTokens: true,
+    nullProcess: false,
+  });
+  assert.deepEqual(output.matchedIds, [10]);
+  assert.equal(output.listeners.empty.Present, false);
+  assert.equal(output.listeners.empty.ValidLoopback, false);
+  assert.equal(output.listeners.private.Present, true);
+  assert.equal(output.listeners.private.ValidLoopback, true);
+  assert.deepEqual(output.listeners.private.OwnerIds, [5]);
+  assert.equal(output.listeners.exposed.Present, true);
+  assert.equal(output.listeners.exposed.ValidLoopback, false);
+  assert.deepEqual(output.listeners.owners.OwnerIds, [5, 6]);
+});
+
+test("bounded retries stop on success, fatal errors and exact attempt caps", () => {
+  const script = `${driverPrefix()}
+$result=[ordered]@{}
+$sleeps=New-Object System.Collections.ArrayList
+$sleep={ param($ms) [void]$sleeps.Add([int]$ms) }
+$calls=0
+$success=Wait-RecoveryCondition -Attempts 4 -DelayMilliseconds 25 -Sleep $sleep -Check { param($n) $script:calls++; if($script:calls -ge 3){return $true}; return $false }
+$result.success=[ordered]@{ ready=$success.Ready; fatal=$success.Fatal; attempts=$success.Attempts; sleeps=@($sleeps) }
+$sleeps.Clear()
+$calls=0
+$fatal=Wait-RecoveryCondition -Attempts 5 -DelayMilliseconds 25 -Sleep $sleep -Check { param($n) $script:calls++; return @{Status='Fatal';Detail='stop';Code='Bad'} }
+$result.fatal=[ordered]@{ ready=$fatal.Ready; fatal=$fatal.Fatal; attempts=$fatal.Attempts; code=$fatal.Code; detail=$fatal.Detail; sleeps=@($sleeps) }
+$sleeps.Clear()
+$calls=0
+$timeout=Wait-RecoveryCondition -Attempts 3 -DelayMilliseconds 25 -Sleep $sleep -Check { param($n) $script:calls++; return @{Status='Retry';Detail='still waiting'} }
+$result.timeout=[ordered]@{ ready=$timeout.Ready; fatal=$timeout.Fatal; attempts=$timeout.Attempts; detail=$timeout.Detail; sleeps=@($sleeps) }
+$sleeps.Clear()
+$calls=0
+$consecutive=Wait-RecoveryCondition -Attempts 6 -DelayMilliseconds 10 -ConsecutiveSuccesses 3 -Sleep $sleep -Check { param($n) $script:calls++; if($script:calls -eq 3){return @{Status='Retry'}}; return $true }
+$result.consecutive=[ordered]@{ ready=$consecutive.Ready; attempts=$consecutive.Attempts; sleeps=@($sleeps) }
+$sleeps.Clear()
+$calls=0
+$threw=Wait-RecoveryCondition -Attempts 3 -DelayMilliseconds 10 -Sleep $sleep -Check { param($n) $script:calls++; if($script:calls -eq 1){throw 'transient'}; return $true }
+$result.threw=[ordered]@{ ready=$threw.Ready; attempts=$threw.Attempts; sleeps=@($sleeps) }
+$throws=@()
+try{ $null=Wait-RecoveryCondition -Attempts 0 -Check { return $true } }catch{ $throws+='attempts' }
+try{ $null=Wait-RecoveryCondition -Attempts 2 -ConsecutiveSuccesses 3 -Check { return $true } }catch{ $throws+='consecutive' }
+$result.invalid=@($throws)
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    success: { ready: boolean; attempts: number; sleeps: number[] };
+    fatal: { fatal: boolean; attempts: number; code: string; detail: string; sleeps: number[] };
+    timeout: { ready: boolean; attempts: number; detail: string; sleeps: number[] };
+    consecutive: { ready: boolean; attempts: number; sleeps: number[] };
+    threw: { ready: boolean; attempts: number; sleeps: number[] };
+    invalid: string[];
+  };
+  assert.deepEqual(output.success, { ready: true, fatal: false, attempts: 3, sleeps: [25, 25] });
+  assert.equal(output.fatal.fatal, true);
+  assert.equal(output.fatal.attempts, 1);
+  assert.equal(output.fatal.code, "Bad");
+  assert.equal(output.fatal.detail, "stop");
+  assert.deepEqual(output.fatal.sleeps, []);
+  assert.equal(output.timeout.ready, false);
+  assert.equal(output.timeout.attempts, 3);
+  assert.equal(output.timeout.detail, "still waiting");
+  assert.deepEqual(output.timeout.sleeps, [25, 25]);
+  assert.equal(output.consecutive.ready, true);
+  assert.equal(output.consecutive.attempts, 6);
+  assert.deepEqual(output.consecutive.sleeps, [10, 10, 10, 10, 10]);
+  assert.equal(output.threw.ready, true);
+  assert.equal(output.threw.attempts, 2);
+  assert.deepEqual(output.threw.sleeps, [10]);
+  assert.deepEqual(output.invalid, ["attempts", "consecutive"]);
+});
+
+test("volume shape, hash and enrollment validation cover negative cases", () => {
+  const uniqueId = "usb-identity-1";
+  const serial = "serial-42";
+  const size = 1919238406144;
+  const expectedHash = createHash("sha256")
+    .update(`${uniqueId}|${serial}|${size}`, "utf8")
+    .digest("hex")
+    .toUpperCase();
+  const script = `${driverPrefix()}
+$result=[ordered]@{}
+$drive=[pscustomobject]@{FileSystemLabel='ExtHDD';FileSystem='exFAT';UniqueId=${psQuote(uniqueId)};Size=[uint64]${size};HealthStatus='Healthy'}
+$disk=[pscustomobject]@{SerialNumber=${psQuote(serial)};BusType='USB';FriendlyName='TOSHIBA External USB 3.0'}
+$result.shape=[ordered]@{
+  healthy=(Test-RecoveryVolumeShape -Drive $drive -Disk $disk)
+  nullDrive=(Test-RecoveryVolumeShape -Drive $null -Disk $disk)
+  wrongLabel=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='Other';FileSystem='exFAT';UniqueId='x';Size=[uint64]1;HealthStatus='Healthy'}) -Disk $disk)
+  labelCase=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='exthdd';FileSystem='exFAT';UniqueId='x';Size=[uint64]1;HealthStatus='Healthy'}) -Disk $disk)
+  wrongFs=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='ExtHDD';FileSystem='NTFS';UniqueId='x';Size=[uint64]1;HealthStatus='Healthy'}) -Disk $disk)
+  missingId=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='ExtHDD';FileSystem='exFAT';UniqueId='';Size=[uint64]1;HealthStatus='Healthy'}) -Disk $disk)
+  zeroSize=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='ExtHDD';FileSystem='exFAT';UniqueId='x';Size=[uint64]0;HealthStatus='Healthy'}) -Disk $disk)
+  missingSerial=(Test-RecoveryVolumeShape -Drive $drive -Disk ([pscustomobject]@{SerialNumber='';BusType='USB';FriendlyName='TOSHIBA External'}))
+  wrongBus=(Test-RecoveryVolumeShape -Drive $drive -Disk ([pscustomobject]@{SerialNumber=${psQuote(serial)};BusType='SATA';FriendlyName='TOSHIBA External'}))
+  wrongVendor=(Test-RecoveryVolumeShape -Drive $drive -Disk ([pscustomobject]@{SerialNumber=${psQuote(serial)};BusType='USB';FriendlyName='Other External'}))
+  unhealthy=(Test-RecoveryVolumeShape -Drive ([pscustomobject]@{FileSystemLabel='ExtHDD';FileSystem='exFAT';UniqueId='x';Size=[uint64]1;HealthStatus='Warning'}) -Disk $disk)
+}
+$hash=Get-RecoveryVolumeHash -UniqueId ${psQuote(uniqueId)} -SerialNumber ${psQuote(serial)} -Size ([uint64]${size})
+$result.hash=$hash
+$result.enrollment=[ordered]@{
+  valid=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash $hash -Marker 'marker-1' -ExpectedMarker 'marker-1' -LinkType '')
+  wrongHash=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash ('0'*64) -Marker 'marker-1' -ExpectedMarker 'marker-1' -LinkType '')
+  badExpected=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash 'not-a-hash' -Marker 'marker-1' -ExpectedMarker 'marker-1' -LinkType '')
+  wrongMarker=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash $hash -Marker 'other' -ExpectedMarker 'marker-1' -LinkType '')
+  missingMarker=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash $hash -Marker '' -ExpectedMarker 'marker-1' -LinkType '')
+  missingExpected=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash $hash -Marker '' -ExpectedMarker '' -LinkType '')
+  linked=(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash $hash -Marker 'marker-1' -ExpectedMarker 'marker-1' -LinkType 'Junction')
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    shape: Record<string, boolean>;
+    hash: string;
+    enrollment: Record<string, boolean>;
+  };
+  assert.deepEqual(output.shape, {
+    healthy: true,
+    nullDrive: false,
+    wrongLabel: false,
+    labelCase: false,
+    wrongFs: false,
+    missingId: false,
+    zeroSize: false,
+    missingSerial: false,
+    wrongBus: false,
+    wrongVendor: false,
+    unhealthy: false,
+  });
+  assert.equal(output.hash, expectedHash);
+  assert.deepEqual(output.enrollment, {
+    valid: true,
+    wrongHash: false,
+    badExpected: false,
+    wrongMarker: false,
+    missingMarker: false,
+    missingExpected: false,
+    linked: false,
+  });
+});
+
+interface ProcessFixture {
+  id: number;
+  path: string;
+  commandLine: string;
+}
+
+interface ListenerFixture {
+  localAddress: string;
+  owningProcess: number;
+}
+
+interface Scenario {
+  name?: string;
+  port?: number;
+  expectedPath?: string;
+  requiredTokens?: string[];
+  commandLine?: string;
+  attempts?: number;
+  delay?: number;
+  consecutive?: number;
+  stopAttempts?: number;
+  stopDelay?: number;
+  useProbe?: boolean;
+  initialProcesses?: ProcessFixture[];
+  initialListeners?: ListenerFixture[];
+  initialPidText?: string | null;
+  startMode?: "listen" | "exit" | "neverListen" | "foreignListener";
+  startListenerAfterCalls?: number;
+  orphanListenAfterCalls?: number;
+  orphanExitAfterChecks?: number;
+  probeFailures?: number;
+  probeFatal?: string | null;
+  stopStuck?: boolean;
+}
+
+interface ScenarioOutput {
+  ok: boolean;
+  error: string | null;
+  result: {
+    Name: string;
+    Status: string;
+    ProcessId: number;
+    Started: boolean;
+    Healthy: boolean;
+    PidRepaired: boolean;
+    Recovered: boolean;
+    Attempts: number;
+  } | null;
+  actions: string[];
+  sleepCalls: number;
+  probeCalls: number;
+  listenerCalls: number;
+  processes: ProcessFixture[];
+  listeners: ListenerFixture[];
+  pidFile: { exists: boolean; valid: boolean; value: number | null; raw: string | null };
+}
+
+function defaultScenario(): Required<Omit<Scenario, "initialPidText" | "probeFatal">> & {
+  initialPidText: string | null;
+  probeFatal: string | null;
+} {
+  const isWindows = process.platform === "win32";
+  const exe = isWindows ? "C:\\svc\\svc.exe" : "/svc/svc.exe";
+  return {
+    name: "unit-service",
+    port: 18080,
+    expectedPath: exe,
+    requiredTokens: ["--profile=unit", "service"],
+    commandLine: `${exe} --profile=unit service`,
+    attempts: 4,
+    delay: 10,
+    consecutive: 1,
+    stopAttempts: 3,
+    stopDelay: 10,
+    useProbe: true,
+    initialProcesses: [],
+    initialListeners: [],
+    initialPidText: null,
+    startMode: "listen",
+    startListenerAfterCalls: 1,
+    orphanListenAfterCalls: 0,
+    orphanExitAfterChecks: 0,
+    probeFailures: 0,
+    probeFatal: null,
+    stopStuck: false,
+  };
+}
+
+function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
+  const scenario = { ...defaultScenario(), ...overrides };
+  const directory = mkdtempSync(join(tmpdir(), "mm-service-recovery-"));
+  try {
+    const pidFile = join(directory, "service.pid");
+    if (scenario.initialPidText !== null && scenario.initialPidText !== undefined) {
+      writeFileSync(pidFile, scenario.initialPidText, "utf8");
+    }
+    const fixture = {
+      name: scenario.name,
+      port: scenario.port,
+      expectedPath: scenario.expectedPath,
+      requiredTokens: scenario.requiredTokens,
+      commandLine: scenario.commandLine,
+      attempts: scenario.attempts,
+      delay: scenario.delay,
+      consecutive: scenario.consecutive,
+      stopAttempts: scenario.stopAttempts,
+      stopDelay: scenario.stopDelay,
+      useProbe: scenario.useProbe,
+      initialProcesses: scenario.initialProcesses,
+      initialListeners: scenario.initialListeners,
+      startMode: scenario.startMode,
+      startListenerAfterCalls: scenario.startListenerAfterCalls,
+      orphanListenAfterCalls: scenario.orphanListenAfterCalls,
+      orphanExitAfterChecks: scenario.orphanExitAfterChecks,
+      probeFailures: scenario.probeFailures,
+      probeFatal: scenario.probeFatal,
+      stopStuck: scenario.stopStuck,
+      pidFile,
+    };
+    const script = `${driverPrefix()}
+$fixture = ConvertFrom-Json @'
+${JSON.stringify(fixture)}
+'@
+$state = @{
+  processes = @()
+  listeners = @()
+  actions = (New-Object System.Collections.ArrayList)
+  nextPid = 9000
+  listenerCalls = 0
+  probeCalls = 0
+  sleepCalls = 0
+  processCalls = 0
+  listenerAfter = 0
+  listenerTarget = 0
+  expectedPath = [string]$fixture.expectedPath
+  pidFile = [string]$fixture.pidFile
+  stopStuck = [bool]$fixture.stopStuck
+  probeFailures = [int]$fixture.probeFailures
+  probeFatal = [string]$fixture.probeFatal
+  orphanExitAfter = [int]$fixture.orphanExitAfterChecks
+  orphanTarget = 0
+}
+foreach($p in @($fixture.initialProcesses)){
+  if($null -ne $p){ $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine } }
+}
+foreach($l in @($fixture.initialListeners)){
+  if($null -ne $l){ $state.listeners += @{ LocalAddress=[string]$l.localAddress; OwningProcess=[int]$l.owningProcess } }
+}
+if(@($state.processes).Count -gt 0){
+  foreach($p in $state.processes){
+    if($p.CommandLine -like '*service*' -and $p.Path -eq $state.expectedPath){ $state.orphanTarget=[int]$p.Id; break }
+  }
+}
+if([int]$fixture.orphanListenAfterCalls -gt 0 -and $state.orphanTarget -gt 0){
+  $state.listenerTarget=$state.orphanTarget
+  $state.listenerAfter=[int]$fixture.orphanListenAfterCalls
+}
+function Add-RecoveryMockAction {
+  param($s,[string]$name)
+  [void]$s.actions.Add($name)
+}
+$adapters=@{
+  GetListeners=({
+    param($port)
+    $state.listenerCalls++
+    if($state.listenerAfter -gt 0 -and $state.listenerCalls -ge $state.listenerAfter -and @($state.listeners).Count -eq 0 -and $state.listenerTarget -gt 0){
+      $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=[int]$state.listenerTarget }
+    }
+    return @($state.listeners)
+  }).GetNewClosure()
+  GetProcess=({
+    param($processId)
+    if($state.orphanExitAfter -gt 0 -and $state.orphanTarget -eq [int]$processId){
+      $state.processCalls++
+      if($state.processCalls -ge $state.orphanExitAfter){
+        $kept=@()
+        foreach($p in $state.processes){ if([int]$p.Id -ne [int]$processId){ $kept += $p } }
+        $state.processes=$kept
+        return $null
+      }
+    }
+    foreach($p in $state.processes){
+      if([int]$p.Id -eq [int]$processId){ return [pscustomobject]@{ Id=[int]$p.Id; Path=[string]$p.Path; CommandLine=[string]$p.CommandLine } }
+    }
+    return $null
+  }).GetNewClosure()
+  FindProcesses=({
+    param($expectedPath)
+    $result=@()
+    foreach($p in $state.processes){ $result += [pscustomobject]@{ Id=[int]$p.Id; Path=[string]$p.Path; CommandLine=[string]$p.CommandLine } }
+    return $result
+  }).GetNewClosure()
+  StopProcess=({
+    param($processId)
+    Add-RecoveryMockAction $state ('stop:' + [int]$processId)
+    if($state.stopStuck){ return }
+    $kept=@()
+    foreach($p in $state.processes){ if([int]$p.Id -ne [int]$processId){ $kept += $p } }
+    $state.processes=$kept
+    $keptListeners=@()
+    foreach($l in $state.listeners){ if([int]$l.OwningProcess -ne [int]$processId){ $keptListeners += $l } }
+    $state.listeners=$keptListeners
+  }).GetNewClosure()
+  Sleep=({
+    param($ms)
+    $state.sleepCalls++
+    Add-RecoveryMockAction $state ('sleep:' + [int]$ms)
+  }).GetNewClosure()
+}
+$start=({
+  $state.nextPid++
+  $newId=[int]$state.nextPid
+  Add-RecoveryMockAction $state ('start:' + $newId)
+  if($fixture.startMode -eq 'exit'){
+    $state.listenerTarget=0
+    $state.listenerAfter=0
+  }else{
+    $state.processes += @{ Id=$newId; Path=$state.expectedPath; CommandLine=[string]$fixture.commandLine }
+    if($fixture.startMode -eq 'listen'){
+      $state.listenerTarget=$newId
+      $state.listenerAfter=$state.listenerCalls + [int]$fixture.startListenerAfterCalls
+    }elseif($fixture.startMode -eq 'foreignListener'){
+      $state.processes += @{ Id=7777; Path='C:\\other\\foreign.exe'; CommandLine='foreign' }
+      $state.listenerTarget=7777
+      $state.listenerAfter=$state.listenerCalls + 1
+    }else{
+      $state.listenerTarget=0
+      $state.listenerAfter=0
+    }
+  }
+  return [pscustomobject]@{ Id=$newId }
+}).GetNewClosure()
+$probe=({
+  param()
+  $state.probeCalls++
+  if([string]::IsNullOrEmpty($state.probeFatal) -eq $false){ return @{Status='Fatal';Detail=[string]$state.probeFatal} }
+  if($state.probeCalls -le $state.probeFailures){ return $false }
+  return $true
+}).GetNewClosure()
+$params=@{
+  Name=[string]$fixture.name
+  Port=[int]$fixture.port
+  ExpectedPath=[string]$fixture.expectedPath
+  RequiredTokens=@($fixture.requiredTokens)
+  PidFile=[string]$fixture.pidFile
+  Start=$start
+  StartupAttempts=[int]$fixture.attempts
+  StartupDelayMilliseconds=[int]$fixture.delay
+  ConsecutiveSuccesses=[int]$fixture.consecutive
+  StopAttempts=[int]$fixture.stopAttempts
+  StopDelayMilliseconds=[int]$fixture.stopDelay
+  Adapters=$adapters
+}
+if([bool]$fixture.useProbe){ $params.Probe=$probe }
+$outcome=[ordered]@{ ok=$false; error=$null; result=$null }
+try{
+  $started=Start-RecoveryService @params
+  $outcome.ok=$true
+  $outcome.result=$started
+}catch{
+  $outcome.error=$_.Exception.Message
+}
+$pidInfo=Read-RecoveryPidFile -Path $state.pidFile
+$rawPid=$null
+if(Test-Path -LiteralPath $state.pidFile){ $rawPid=[IO.File]::ReadAllText($state.pidFile) }
+$processes=@()
+foreach($p in $state.processes){ $processes += [ordered]@{ id=[int]$p.Id; path=[string]$p.Path; commandLine=[string]$p.CommandLine } }
+$listeners=@()
+foreach($l in $state.listeners){ $listeners += [ordered]@{ localAddress=[string]$l.LocalAddress; owningProcess=[int]$l.OwningProcess } }
+$output=[ordered]@{
+  ok=$outcome.ok
+  error=$outcome.error
+  result=$outcome.result
+  actions=@($state.actions)
+  sleepCalls=[int]$state.sleepCalls
+  probeCalls=[int]$state.probeCalls
+  listenerCalls=[int]$state.listenerCalls
+  processes=$processes
+  listeners=$listeners
+  pidFile=[ordered]@{ exists=$pidInfo.Exists; valid=$pidInfo.Valid; value=$pidInfo.Value; raw=$rawPid }
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $output -Compress -Depth 10))
+`;
+    return JSON.parse(runPowerShell(script)) as ScenarioOutput;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const executable = defaultScenario().expectedPath;
+
+test("healthy managed listener is adopted without restart and stale PID files are repaired", () => {
+  const scenario = runScenario({
+    initialProcesses: [
+      { id: 100, path: executable, commandLine: defaultScenario().commandLine },
+      { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+    initialPidText: "55",
+  });
+  assert.equal(scenario.ok, true, scenario.error ?? "");
+  assert.equal(scenario.result?.Status, "Adopted");
+  assert.equal(scenario.result?.Started, false);
+  assert.equal(scenario.result?.PidRepaired, true);
+  assert.equal(scenario.result?.ProcessId, 100);
+  assert.deepEqual(scenario.actions, []);
+  assert.equal(scenario.pidFile.value, 100);
+  assert.equal(scenario.pidFile.raw?.trim(), "100");
+  assert.deepEqual(
+    scenario.processes.map((p) => p.id).sort((a, b) => a - b),
+    [55, 100],
+  );
+});
+
+test("healthy managed listener with missing or corrupt PID is repaired", () => {
+  for (const initialPidText of [null, "garbage", "0"]) {
+    const scenario = runScenario({
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+      initialPidText,
+    });
+    assert.equal(scenario.ok, true, scenario.error ?? "");
+    assert.equal(scenario.result?.Status, "Adopted");
+    assert.equal(scenario.result?.PidRepaired, true);
+    assert.equal(scenario.pidFile.value, 100);
+    assert.deepEqual(scenario.actions, []);
+  }
+});
+
+test("foreign, exposed and duplicate services fail safely without killing existing processes", () => {
+  const foreign = runScenario({
+    initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 55 }],
+  });
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.error ?? "", /owned by another process|not the managed process|another process/i);
+  assert.deepEqual(foreign.actions, []);
+  assert.equal(foreign.processes.length, 1);
+  assert.equal(foreign.processes[0].id, 55);
+  assert.equal(foreign.listeners.length, 1);
+
+  const exposed = runScenario({
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    initialListeners: [{ localAddress: "0.0.0.0", owningProcess: 100 }],
+  });
+  assert.equal(exposed.ok, false);
+  assert.match(exposed.error ?? "", /not loopback/i);
+  assert.deepEqual(exposed.actions, []);
+
+  const duplicate = runScenario({
+    initialProcesses: [
+      { id: 100, path: executable, commandLine: defaultScenario().commandLine },
+      { id: 101, path: executable, commandLine: defaultScenario().commandLine },
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+  });
+  assert.equal(duplicate.ok, false);
+  assert.match(duplicate.error ?? "", /duplicate managed processes/i);
+  assert.deepEqual(duplicate.actions, []);
+  assert.equal(duplicate.processes.length, 2);
+
+  const duplicatesWithoutListener = runScenario({
+    initialProcesses: [
+      { id: 100, path: executable, commandLine: defaultScenario().commandLine },
+      { id: 101, path: executable, commandLine: defaultScenario().commandLine },
+    ],
+  });
+  assert.equal(duplicatesWithoutListener.ok, false);
+  assert.match(duplicatesWithoutListener.error ?? "", /duplicate managed processes/i);
+  assert.deepEqual(duplicatesWithoutListener.actions, []);
+  assert.equal(duplicatesWithoutListener.processes.length, 2);
+});
+
+test("missing listener starts once and replaces stale or reused PID without touching unrelated processes", () => {
+  const scenario = runScenario({
+    initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
+    initialPidText: "55",
+  });
+  assert.equal(scenario.ok, true, scenario.error ?? "");
+  assert.equal(scenario.result?.Status, "Started");
+  assert.equal(scenario.result?.Started, true);
+  assert.equal(scenario.result?.PidRepaired, true);
+  assert.equal(scenario.result?.ProcessId, 9001);
+  assert.deepEqual(
+    scenario.actions.filter((a) => a !== "start:9001"),
+    [],
+  );
+  assert.ok(scenario.actions.includes("start:9001"));
+  assert.equal(scenario.pidFile.value, 9001);
+  assert.deepEqual(
+    scenario.processes.map((p) => p.id).sort((a, b) => a - b),
+    [55, 9001],
+  );
+
+  const corrupt = runScenario({ initialPidText: "not-a-pid" });
+  assert.equal(corrupt.ok, true, corrupt.error ?? "");
+  assert.equal(corrupt.result?.Status, "Started");
+  assert.equal(corrupt.result?.PidRepaired, true);
+  assert.equal(corrupt.pidFile.value, 9001);
+});
+
+test("existing managed process that becomes ready is adopted and repaired", () => {
+  const scenario = runScenario({
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    orphanListenAfterCalls: 3,
+    initialPidText: "stale",
+    attempts: 5,
+  });
+  assert.equal(scenario.ok, true, scenario.error ?? "");
+  assert.equal(scenario.result?.Status, "Adopted");
+  assert.equal(scenario.result?.ProcessId, 100);
+  assert.equal(scenario.result?.PidRepaired, true);
+  assert.equal(scenario.sleepCalls, 1);
+  assert.deepEqual(scenario.actions, ["sleep:10"]);
+  assert.equal(scenario.pidFile.value, 100);
+});
+
+test("existing managed process that exits lets startup continue; stuck partial process is recovered", () => {
+  const exited = runScenario({
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    orphanExitAfterChecks: 1,
+  });
+  assert.equal(exited.ok, true, exited.error ?? "");
+  assert.equal(exited.result?.Status, "Started");
+  assert.equal(exited.result?.ProcessId, 9001);
+  assert.deepEqual(
+    exited.actions.filter((a) => a !== "start:9001" && !a.startsWith("sleep:")),
+    [],
+  );
+  assert.ok(exited.actions.includes("start:9001"));
+  assert.equal(exited.pidFile.value, 9001);
+
+  const recovered = runScenario({
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    attempts: 3,
+  });
+  assert.equal(recovered.ok, true, recovered.error ?? "");
+  assert.equal(recovered.result?.Status, "Recovered");
+  assert.equal(recovered.result?.Started, true);
+  assert.equal(recovered.result?.Recovered, true);
+  assert.equal(recovered.result?.ProcessId, 9001);
+  const stopIndex = recovered.actions.indexOf("stop:100");
+  const startIndex = recovered.actions.indexOf("start:9001");
+  assert.ok(stopIndex >= 0, recovered.actions.join(","));
+  assert.ok(startIndex > stopIndex, recovered.actions.join(","));
+  assert.equal(recovered.pidFile.value, 9001);
+  assert.deepEqual(
+    recovered.processes.map((p) => p.id),
+    [9001],
+  );
+  assert.equal(recovered.sleepCalls, 2);
+});
+
+test("launched process exiting early fails safely and removes its PID record", () => {
+  const scenario = runScenario({ startMode: "exit" });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /exited|failed health check/i);
+  assert.ok(scenario.actions.includes("start:9001"));
+  assert.equal(scenario.sleepCalls, 0);
+  assert.equal(scenario.pidFile.exists, false);
+  assert.equal(scenario.processes.length, 0);
+});
+
+test("launched process without readiness is stopped within bounded retries and cleans its PID", () => {
+  const scenario = runScenario({ startMode: "neverListen", attempts: 3, delay: 10 });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /failed health check after 3 attempt/i);
+  assert.deepEqual(scenario.actions, ["start:9001", "sleep:10", "sleep:10", "stop:9001"]);
+  assert.equal(scenario.sleepCalls, 2);
+  assert.equal(scenario.listenerCalls, 4);
+  assert.equal(scenario.pidFile.exists, false);
+  assert.equal(scenario.processes.length, 0);
+});
+
+test("transient probe and listener failures retry then succeed; permanent failures clean up", () => {
+  const retried = runScenario({
+    startListenerAfterCalls: 2,
+    probeFailures: 2,
+    attempts: 6,
+  });
+  assert.equal(retried.ok, true, retried.error ?? "");
+  assert.equal(retried.result?.Status, "Started");
+  assert.equal(retried.result?.Attempts, 4);
+  assert.equal(retried.probeCalls, 3);
+  assert.equal(retried.sleepCalls, 3);
+  assert.deepEqual(retried.actions, ["start:9001", "sleep:10", "sleep:10", "sleep:10"]);
+  assert.equal(retried.pidFile.value, 9001);
+
+  const failed = runScenario({ probeFailures: 99, attempts: 3, delay: 10 });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /failed health check after 3 attempt/i);
+  assert.equal(failed.probeCalls, 3);
+  assert.equal(failed.sleepCalls, 2);
+  assert.ok(failed.actions.includes("stop:9001"));
+  assert.equal(failed.pidFile.exists, false);
+  assert.equal(failed.processes.length, 0);
+});
+
+test("fatal probe failure preserves existing healthy service but cleans up a new launch", () => {
+  const existing = runScenario({
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+    initialPidText: "100",
+    probeFatal: "Unexpected settings",
+    attempts: 5,
+  });
+  assert.equal(existing.ok, false);
+  assert.match(existing.error ?? "", /Unexpected settings/);
+  assert.equal(existing.result, null);
+  assert.deepEqual(existing.actions, []);
+  assert.equal(existing.processes.length, 1);
+  assert.equal(existing.processes[0].id, 100);
+  assert.equal(existing.pidFile.value, 100);
+
+  const launched = runScenario({ probeFatal: "Unexpected settings", attempts: 5 });
+  assert.equal(launched.ok, false);
+  assert.match(launched.error ?? "", /Unexpected settings/);
+  assert.equal(launched.probeCalls, 1);
+  assert.ok(launched.actions.includes("stop:9001"));
+  assert.equal(launched.pidFile.exists, false);
+  assert.equal(launched.processes.length, 0);
+});
+
+test("foreign listener during launch stops only the partial launched process", () => {
+  const scenario = runScenario({ startMode: "foreignListener", attempts: 5 });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /another process|preserved the other listener/i);
+  assert.ok(scenario.actions.includes("start:9001"));
+  assert.ok(scenario.actions.includes("stop:9001"));
+  assert.equal(scenario.pidFile.exists, false);
+  assert.deepEqual(
+    scenario.processes.map((p) => p.id),
+    [7777],
+  );
+  assert.equal(scenario.listeners.length, 1);
+  assert.equal(scenario.listeners[0].owningProcess, 7777);
+});
+
+test("stuck partial process fails without hiding the process or deleting its PID", () => {
+  const scenario = runScenario({
+    startMode: "neverListen",
+    attempts: 2,
+    delay: 10,
+    stopStuck: true,
+    stopAttempts: 2,
+    stopDelay: 10,
+  });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /could not be stopped safely/i);
+  assert.equal(scenario.actions.filter((a) => a.startsWith("stop:")).length, 1);
+  assert.equal(scenario.pidFile.value, 9001);
+  assert.deepEqual(
+    scenario.processes.map((p) => p.id),
+    [9001],
+  );
+});
+
+test("process-only service supports stable checks and bounded adoption or startup", () => {
+  const adopted = runScenario({
+    port: 0,
+    useProbe: false,
+    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+    attempts: 4,
+    delay: 10,
+    consecutive: 3,
+  });
+  assert.equal(adopted.ok, true, adopted.error ?? "");
+  assert.equal(adopted.result?.Status, "Adopted");
+  assert.equal(adopted.result?.ProcessId, 100);
+  assert.equal(adopted.result?.Attempts, 3);
+  assert.equal(adopted.sleepCalls, 2);
+  assert.equal(adopted.pidFile.value, 100);
+  assert.deepEqual(adopted.actions, ["sleep:10", "sleep:10"]);
+
+  const launched = runScenario({
+    port: 0,
+    useProbe: false,
+    attempts: 4,
+    delay: 10,
+    consecutive: 3,
+  });
+  assert.equal(launched.ok, true, launched.error ?? "");
+  assert.equal(launched.result?.Status, "Started");
+  assert.equal(launched.result?.Attempts, 3);
+  assert.equal(launched.sleepCalls, 2);
+  assert.ok(launched.actions.includes("start:9001"));
+});
+
+test("listener assertion requires managed loopback owner and matching PID when requested", () => {
+  const script = `${driverPrefix()}
+function Run-Assertion {
+  param($listeners, $processes, $pidText, [bool]$requirePid)
+  $temp=[IO.Path]::Combine([IO.Path]::GetTempPath(), 'mm-assert-'+[guid]::NewGuid().ToString('N')+'.pid')
+  try{
+    if($null -ne $pidText){[IO.File]::WriteAllText($temp,[string]$pidText)}
+    $adapters=@{
+      GetListeners={ param($port) return @($listeners) }.GetNewClosure()
+      GetProcess={ param($id) foreach($p in @($processes)){ if([int]$p.Id -eq [int]$id){ return $p } }; return $null }.GetNewClosure()
+    }
+    try{
+      $listenerPid=Assert-RecoveryServiceListener -Name 'unit' -Port 18080 -PidFile $temp -ExpectedPath 'C:\\svc\\svc.exe' -RequiredTokens @('service') -Adapters $adapters -RequirePidMatch:$requirePid
+      return [ordered]@{ ok=$true; pid=[int]$listenerPid; error=$null }
+    }catch{ return [ordered]@{ ok=$false; pid=$null; error=$_.Exception.Message } }
+  }finally{ if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force} }
+}
+$managed=[pscustomobject]@{Id=100;Path='C:\\svc\\svc.exe';CommandLine='svc.exe service'}
+$foreign=[pscustomobject]@{Id=200;Path='C:\\other\\svc.exe';CommandLine='svc.exe service'}
+$result=[ordered]@{
+  good=(Run-Assertion -listeners @(@{LocalAddress='127.0.0.1';OwningProcess=100}) -processes @($managed) -pidText '100' -requirePid $true)
+  stale=(Run-Assertion -listeners @(@{LocalAddress='127.0.0.1';OwningProcess=100}) -processes @($managed) -pidText '55' -requirePid $true)
+  missingPid=(Run-Assertion -listeners @(@{LocalAddress='127.0.0.1';OwningProcess=100}) -processes @($managed) -pidText $null -requirePid $true)
+  noPidRequirement=(Run-Assertion -listeners @(@{LocalAddress='127.0.0.1';OwningProcess=100}) -processes @($managed) -pidText '55' -requirePid $false)
+  foreign=(Run-Assertion -listeners @(@{LocalAddress='127.0.0.1';OwningProcess=200}) -processes @($foreign) -pidText '200' -requirePid $true)
+  exposed=(Run-Assertion -listeners @(@{LocalAddress='0.0.0.0';OwningProcess=100}) -processes @($managed) -pidText '100' -requirePid $true)
+  absent=(Run-Assertion -listeners @() -processes @($managed) -pidText '100' -requirePid $true)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as Record<
+    string,
+    { ok: boolean; pid: number | null; error: string | null }
+  >;
+  assert.equal(output.good.ok, true);
+  assert.equal(output.good.pid, 100);
+  assert.equal(output.stale.ok, false);
+  assert.match(output.stale.error ?? "", /pid file does not match/i);
+  assert.equal(output.missingPid.ok, false);
+  assert.equal(output.noPidRequirement.ok, true);
+  assert.equal(output.foreign.ok, false);
+  assert.match(output.foreign.error ?? "", /not the managed process/i);
+  assert.equal(output.exposed.ok, false);
+  assert.match(output.exposed.error ?? "", /not loopback/i);
+  assert.equal(output.absent.ok, false);
+  assert.match(output.absent.error ?? "", /not running/i);
+});
+
+test("production PowerShell scripts parse cleanly with the test shell", () => {
+  const scripts = [
+    "service-recovery.ps1",
+    "volume.ps1",
+    "start.ps1",
+    "komga.ps1",
+    "setup-komga.ps1",
+    "setup-jellyfin.ps1",
+    "qbittorrent.ps1",
+    "flaresolverr.ps1",
+    "prowlarr.ps1",
+    "infra.ps1",
+  ];
+  const paths = scripts.map((name) => resolve(projectRoot, "scripts", name));
+  for (const path of paths) assert.equal(existsSync(path), true, path);
+  const script = `${driverPrefix()}
+$failed=@()
+foreach($file in @(${paths.map(psQuote).join(",")})){
+  $tokens=$null
+  $errors=$null
+  [void][System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors)
+  if($errors.Count -gt 0){ $failed += @([ordered]@{ file=[IO.Path]::GetFileName($file); messages=@($errors | ForEach-Object { $_.Message }) }) }
+}
+Write-Output ('RESULT:' + (ConvertTo-Json @{ failed=$failed } -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    failed: { file: string; messages: string[] }[];
+  };
+  assert.deepEqual(output.failed, []);
+});

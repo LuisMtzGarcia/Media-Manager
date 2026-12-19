@@ -2,6 +2,8 @@ param([switch]$Build)
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"
+. "$PSScriptRoot\service-recovery.ps1"
+& "$PSScriptRoot\volume.ps1" | Out-Null
 $node=(Get-Command node.exe).Source
 if($Build -or !(Test-Path dist/apps/manager/main.js)){
     pnpm.cmd build
@@ -15,36 +17,29 @@ if($Build -or !(Test-Path dist/studies/index.html)){
 if(Test-Path .runtime/indexer/config.xml){& "$PSScriptRoot\prowlarr.ps1"}
 node --env-file=.env dist/apps/manager/main.js migrate
 if($LASTEXITCODE){throw 'Migration failed'}
-function Start-ManagerProcess([string]$Name,[string]$Arguments){
-    $pidFile=".runtime/$Name.pid"
-    if(Test-Path $pidFile){
-        $managed=Get-CimInstance Win32_Process -Filter ("ProcessId="+[int](Get-Content $pidFile))
-        if($managed.ExecutablePath -eq $node -and $managed.CommandLine.Contains($Arguments)){return}
-    }
-    $p=Start-Process -FilePath $node -ArgumentList $Arguments -WorkingDirectory $PWD.Path -WindowStyle Hidden -RedirectStandardOutput "$PWD\.runtime\$Name.log" -RedirectStandardError "$PWD\.runtime\$Name-error.log" -PassThru
-    Set-Content $pidFile $p.Id
-    Start-Sleep -Milliseconds 800
-    if($p.HasExited){throw "$Name failed to start"}
+New-Item -ItemType Directory -Force .runtime | Out-Null
+function Start-ManagerProcess([string]$Name,[string]$Arguments,[scriptblock]$Probe=$null,[int]$Port=0,[int]$Attempts=30,[int]$DelayMilliseconds=500,[int]$ConsecutiveSuccesses=1){
+    $nodeSource=$node
+    $argumentsCopy=$Arguments
+    $workingDirectory=$PWD.Path
+    $pidFile=Join-Path $PWD ".runtime\$Name.pid"
+    $outputLog=Join-Path $PWD ".runtime\$Name.log"
+    $errorLog=Join-Path $PWD ".runtime\$Name-error.log"
+    $start={ Start-Process -FilePath $nodeSource -ArgumentList $argumentsCopy -WorkingDirectory $workingDirectory -WindowStyle Hidden -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog -PassThru }.GetNewClosure()
+    return Start-RecoveryService -Name $Name -Port $Port -ExpectedPath $nodeSource -RequiredTokens @($argumentsCopy) -PidFile $pidFile -Start $start -Probe $Probe -StartupAttempts $Attempts -StartupDelayMilliseconds $DelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses
 }
-function Wait-PrivateService([string]$Url){
-    for($i=0;$i -lt 60;$i++){
-        try{if((Invoke-WebRequest $Url -TimeoutSec 3 -SkipHttpErrorCheck).StatusCode -eq 200){return}}catch{}
-        Start-Sleep 1
-    }
-    throw "Timeout for $Url"
-}
-Start-ManagerProcess studies 'node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort'
-Wait-PrivateService 'http://127.0.0.1:4173'
-Start-ManagerProcess api '--env-file=.env dist/apps/manager/main.js api'
-& "$PSScriptRoot\volume.ps1"
+$studiesProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:4173/' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
+$null=Start-ManagerProcess -Name 'studies' -Arguments 'node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort' -Probe $studiesProbe -Port 4173 -Attempts 45 -DelayMilliseconds 750
+$apiProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:3210/v1/diagnostics' -AllowedStatusCodes @(200,401) -TimeoutSeconds 3 }
+$null=Start-ManagerProcess -Name 'api' -Arguments '--env-file=.env dist/apps/manager/main.js api' -Probe $apiProbe -Port 3210 -Attempts 40 -DelayMilliseconds 500
 & "$PSScriptRoot\komga.ps1"
-Wait-PrivateService 'http://127.0.0.1:25601/api/v1/claim'
 & "$PSScriptRoot\setup-komga.ps1"
 & "$PSScriptRoot\jellyfin.ps1"
-Wait-PrivateService 'http://127.0.0.1:18096/health'
+$ready=Wait-RecoveryHttp -Url 'http://127.0.0.1:18096/health' -AllowedStatusCodes @(200) -Attempts 60 -DelayMilliseconds 1000 -TimeoutSeconds 3
+if(!$ready.Ready){throw 'Timeout for http://127.0.0.1:18096/health'}
 if(!(Get-Content .env | Where-Object {$_ -like 'JELLY_KEY=*'})){& "$PSScriptRoot\setup-jellyfin.ps1"}
 & "$PSScriptRoot\qbittorrent.ps1"
-Start-ManagerProcess worker '--env-file=.env dist/apps/manager/main.js worker'
+$null=Start-ManagerProcess -Name 'worker' -Arguments '--env-file=.env dist/apps/manager/main.js worker' -Probe $null -Port 0 -Attempts 5 -DelayMilliseconds 600 -ConsecutiveSuccesses 3
 node --env-file=.env dist/apps/manager/main.js diag health
 if($LASTEXITCODE){throw 'Health check failed'}
 Write-Output 'Start a local conversation with .\mm.ps1'

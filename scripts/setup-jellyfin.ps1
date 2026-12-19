@@ -1,8 +1,13 @@
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
-& "$PSScriptRoot\volume.ps1"
-$listener=Get-NetTCPConnection -LocalPort 18096 -State Listen
-if($listener.LocalAddress -ne '127.0.0.1' -or $listener.OwningProcess -ne (Get-Content .runtime/jellyfin.pid)){throw 'Unexpected server'}
+. "$PSScriptRoot\service-recovery.ps1"
+& "$PSScriptRoot\volume.ps1" | Out-Null
+$jellyfinPath=Join-Path $PWD '.tools\jellyfin\jellyfin.exe'
+if(!(Test-Path -LiteralPath $jellyfinPath -PathType Leaf)){throw 'Unexpected server'}
+$jellyfinPath=(Resolve-Path -LiteralPath $jellyfinPath).Path
+try{
+    $null=Assert-RecoveryServiceListener -Name 'Jellyfin' -Port 18096 -PidFile (Join-Path $PWD '.runtime\jellyfin.pid') -ExpectedPath $jellyfinPath -RequiredTokens @('--datadir','--configdir','--nonetchange')
+}catch{throw 'Unexpected server'}
 $j='http://127.0.0.1:18096'
 $h=@{Authorization='MediaBrowser Client="MediaManager", Device="Local", DeviceId="mm-dev", Version="1.0"'}
 function Invoke-LibraryPost($path,$data){

@@ -2,7 +2,9 @@ param([switch]$Stop)
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"
+. "$PSScriptRoot\service-recovery.ps1"
 $env:Path="$tools\redis\Memurai;$env:Path"
+$memurai=Join-Path $tools 'redis\Memurai\memurai.exe'
 function New-LocalSecret { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) }
 if(!(Test-Path .env)){
     if($Stop -or (Test-Path .runtime\pg)){throw 'Missing local credentials'}
@@ -16,11 +18,46 @@ foreach($line in Get-Content .env){
 }
 if(!$env:PGPASSWORD -or !$env:REDIS_PASSWORD){throw 'Missing database configuration'}
 $env:REDISCLI_AUTH=$env:REDIS_PASSWORD
+$redisPidFile=Join-Path $PWD '.runtime\redis.pid'
 if($Stop){
-    pg_ctl -D .runtime/pg -m fast -w stop
-    if(Test-Path .runtime/redis.pid){
-        $process=Get-Process -Id (Get-Content .runtime/redis.pid) -ErrorAction SilentlyContinue
-        if($process -and $process.Path -eq "$tools\redis\Memurai\memurai.exe"){memurai-cli -p 16379 shutdown save}
+    if(Test-Path .runtime/pg/PG_VERSION){
+        pg_ctl -D .runtime/pg status | Out-Null
+        if(!$LASTEXITCODE){
+            pg_ctl -D .runtime/pg -m fast -w stop
+            if($LASTEXITCODE){throw 'postgres failed to stop'}
+        }
+    }
+    if(Test-Path -LiteralPath $memurai -PathType Leaf){
+        $redisExeStop=(Resolve-Path -LiteralPath $memurai).Path
+        $redisProcessId=$null
+        $pidInfo=Read-RecoveryPidFile -Path $redisPidFile
+        if($pidInfo.Valid){
+            $tracked=Get-RecoveryNativeProcessInfo $pidInfo.Value
+            if(Test-RecoveryProcessIdentity -Process $tracked -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')){$redisProcessId=$pidInfo.Value}
+        }
+        if($null -eq $redisProcessId){
+            $listeners=@(Get-RecoveryNativeListeners 16379 | Where-Object { $null -ne $_ })
+            $status=Get-RecoveryListenerStatus $listeners
+            if($status.Present -and $status.ValidLoopback -and $status.OwnerIds.Count -eq 1){
+                $ownerId=[int]$status.OwnerIds[0]
+                $owner=Get-RecoveryNativeProcessInfo $ownerId
+                if(Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')){$redisProcessId=$ownerId}
+            }
+        }
+        if($null -ne $redisProcessId){
+            & memurai-cli -p 16379 shutdown save | Out-Null
+            $stopCheck={
+                param($attempt)
+                $now=Get-RecoveryNativeProcessInfo $redisProcessId
+                return ($null -eq $now -or -not (Test-RecoveryProcessIdentity -Process $now -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')))
+            }.GetNewClosure()
+            $wait=Wait-RecoveryCondition -Attempts 25 -DelayMilliseconds 200 -Check $stopCheck
+            if(!$wait.Ready){
+                $null=Stop-RecoveryService -ProcessId $redisProcessId -PidFile $redisPidFile -ExpectedPath $redisExeStop -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200
+            }else{
+                Remove-RecoveryPidFileIfMatch -Path $redisPidFile -ProcessId $redisProcessId
+            }
+        }
     }
     return
 }
@@ -39,12 +76,35 @@ if($LASTEXITCODE){
     pg_ctl -D .runtime/pg -l .runtime/postgres.log -w start
     if($LASTEXITCODE){throw 'postgres failed'}
 }
-psql -h 127.0.0.1 -p 15432 -U manager -d postgres -w -c 'SELECT version()'
-if($LASTEXITCODE){throw 'PostgreSQL unavailable'}
-if(!(Test-NetConnection 127.0.0.1 -Port 16379 -InformationLevel Quiet -WarningAction SilentlyContinue)){
-    Set-Content .runtime/queue/local.conf @('bind 127.0.0.1','port 16379','protected-mode yes','appendonly yes','maxmemory-policy noeviction',"requirepass $env:REDIS_PASSWORD",'logfile memurai.log') -Encoding ascii
-    $proc=Start-Process "$tools\redis\Memurai\memurai.exe" -WorkingDirectory "$PWD\.runtime\queue" -ArgumentList 'local.conf' -WindowStyle Hidden -PassThru
-    Set-Content .runtime/redis.pid $proc.Id
-    Start-Sleep 2
+$pgCheck={
+    param($attempt)
+    try{
+        & psql -h 127.0.0.1 -p 15432 -U manager -d postgres -w -c 'SELECT version()' *> $null
+        return ($LASTEXITCODE -eq 0)
+    }catch{return $false}
+}.GetNewClosure()
+$pgWait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $pgCheck
+if(!$pgWait.Ready){throw 'PostgreSQL unavailable'}
+if(!(Test-Path -LiteralPath $memurai -PathType Leaf)){throw 'Run scripts/services.ps1 first'}
+$redisExe=(Resolve-Path -LiteralPath $memurai).Path
+$queueDir=Join-Path $PWD '.runtime\queue'
+$localConf=Join-Path $queueDir 'local.conf'
+$redisPassword=$env:REDIS_PASSWORD
+$startRedis={
+    Set-Content -LiteralPath $localConf @('bind 127.0.0.1','port 16379','protected-mode yes','appendonly yes','maxmemory-policy noeviction',("requirepass "+$redisPassword),'logfile memurai.log') -Encoding ascii
+    Start-Process -FilePath $redisExe -WorkingDirectory $queueDir -ArgumentList 'local.conf' -WindowStyle Hidden -PassThru
+}.GetNewClosure()
+$redisProbe={
+    try{
+        $output=@(& memurai-cli -p 16379 ping 2>$null)
+        if($LASTEXITCODE -ne 0){return $false}
+        return (($output -join ' ').Trim() -eq 'PONG')
+    }catch{return $false}
+}.GetNewClosure()
+$result=Start-RecoveryService -Name 'redis' -Port 16379 -ExpectedPath $redisExe -RequiredTokens @('local.conf') -PidFile $redisPidFile -Start $startRedis -Probe $redisProbe -StartupAttempts 15 -StartupDelayMilliseconds 500
+$pong=@(& memurai-cli -p 16379 ping 2>$null)
+if($LASTEXITCODE -or (($pong -join ' ').Trim() -ne 'PONG')){
+    if($result.Started){$null=Stop-RecoveryService -ProcessId $result.ProcessId -PidFile $redisPidFile -ExpectedPath $redisExe -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200}
+    throw 'Redis unavailable'
 }
-memurai-cli -p 16379 ping
+Write-Output 'PONG'
