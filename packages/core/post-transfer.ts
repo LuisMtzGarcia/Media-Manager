@@ -182,7 +182,7 @@ join assets ast on ast.id=a.asset
 join discoveries d on d.request=a.request and d.key=a.key
 left join post_transfers pt on pt.asset=a.asset`;
 
-const SELECT_ROWS = `${SELECT_FIELDS} where a.state='prestaged' order by a.changed,a.asset limit 25`;
+const SELECT_ROWS = `${SELECT_FIELDS} where a.state='prestaged' order by coalesce(pt.changed,a.changed),a.asset limit 25`;
 
 const SELECT_ONE = `${SELECT_FIELDS} where a.asset=$1`;
 

@@ -736,7 +736,11 @@ class MemoryDB {
       const one = low.includes("where a.asset=$1");
       const steps = [...this.steps.values()]
         .filter((step) => (one ? step.asset === params[0] : step.state === STAGING.staged))
-        .sort((a, b) => a.changed - b.changed || a.asset.localeCompare(b.asset))
+        .sort((a, b) => {
+          const left = this.post.get(a.asset)?.changed ?? a.changed;
+          const right = this.post.get(b.asset)?.changed ?? b.changed;
+          return left - right || a.asset.localeCompare(b.asset);
+        })
         .slice(0, one ? 1 : 25);
       const rows = steps.map((step) => this.postRow(step)).filter(Boolean);
       return this.ok(rows);
@@ -1598,6 +1602,114 @@ test("cancellation, rejection and drive outage are safe through replay and recov
   assert.equal(row.state, "handed");
   assert.equal(outage.db.assets.get(ASSET)!.state, "queued");
   assert.equal(outage.db.sources.length, 1);
+});
+
+test("held rows rotate fairly so more than 25 early holds cannot starve newer eligible work", async (t) => {
+  const env = fixture(t);
+  env.db.clock = 5000;
+  env.db.steps.get(ASSET)!.changed = 1000;
+  const baseRelease = structuredClone(env.db.discoveries.get(REQ + "|" + KEY)!.release);
+  const heldAssets: string[] = [];
+  for (let i = 1; i <= 26; i++) {
+    const request = "11111111-1111-4111-8111-" + String(i).padStart(12, "0");
+    const asset = "22222222-2222-4222-8222-" + String(i).padStart(12, "0");
+    const key = "aaaa00000000" + i.toString(16).padStart(12, "0");
+    env.db.requests.set(request, { id: request, actor: ACTOR, title: TITLE, season: 1, units: [i] });
+    env.db.searches.set(request, {
+      request,
+      phase: "review",
+      attempt: 1,
+      revision: SEARCH_REVISION,
+      changed: 0,
+      expires: Date.now() + 86400000,
+      summary: "Review source",
+      enabled: true,
+    });
+    env.db.assets.set(asset, {
+      id: asset,
+      title: TITLE,
+      season: 1,
+      unit: i,
+      state: "needs_source",
+      hash: null,
+    });
+    env.db.discoveries.set(request + "|" + key, {
+      request,
+      key,
+      release: structuredClone(baseRelease),
+      decision: { key, outcome: "review", reasons: ["needs authorized file manifest"] },
+      attempt: 1,
+      rejected: false,
+      accepted: false,
+      pack: false,
+      priority: 0,
+    });
+    env.db.steps.set(asset, {
+      asset,
+      request,
+      key,
+      state: STAGING.staged,
+      progress: MOVIE.length,
+      revision: SEARCH_REVISION,
+      error: null,
+      changed: i,
+      progress_at: 0,
+      failures: 0,
+    });
+    env.db.post.set(asset, {
+      asset,
+      request,
+      key,
+      revision: SEARCH_REVISION,
+      state: "held",
+      path: STAGED,
+      file_index: 0,
+      bytes: MOVIE.length,
+      hash: MOVIE_HASH,
+      evidence: {
+        version: 1,
+        sha256: MOVIE_HASH,
+        bytes: MOVIE.length,
+        selection: {
+          path: STAGED,
+          index: 0,
+          infoHash: HASH,
+          releaseName: "Synthetic Feature 2021 1080p",
+        },
+        identity: { ok: true, detail: "catalog title and year matched release name", title: TITLE, year: 2021 },
+        technical: null,
+        claims: null,
+        quality: null,
+        subtitle: null,
+      },
+      error: "RIGHTS_REVIEW",
+      attempts: 0,
+      changed: i,
+      measured_at: i,
+      handed_at: null,
+    });
+    heldAssets.push(asset);
+  }
+
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET), undefined);
+  assert.equal(env.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.runtime.inspectCalls.length, 0);
+
+  await env.post.reconcile();
+  const eligible = env.db.post.get(ASSET)!;
+  assert.equal(eligible.state, "handed", eligible.error ?? "no error");
+  assert.equal(eligible.error, null);
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.db.sources[0].asset, ASSET);
+  for (const asset of heldAssets) {
+    const held = env.db.post.get(asset)!;
+    assert.equal(held.state, "held");
+    assert.ok(["RIGHTS_REVIEW", "DUPLICATE"].includes(held.error ?? ""));
+    assert.equal(env.db.assets.get(asset)!.state, "needs_source");
+  }
 });
 
 test("concurrent reconciliation is serialized and crashed handoff replay is idempotent", async (t) => {
