@@ -76,7 +76,7 @@ export function validateIdentity(
   )
     throw Error("BAD_METADATA");
 }
-async function verifiedTracks(
+export async function verifiedTracks(
   storage: Storage,
   input: Evidence | null,
   release: string,
