@@ -764,7 +764,9 @@ function Remove-BackupDisposableTarget {
     if(!(Test-BackupRestoreTargetName -TargetDatabase $TargetDatabase)){
         return [pscustomobject]@{ Cleaned=$false; Attempts=0; Detail='target failed safety validation; preserved' }
     }
-    $arguments=@('-X','-q','-w','-v','ON_ERROR_STOP=1','-h',$script:BackupHost,'-p',[string]$script:BackupPort,'-U',$script:BackupUser,'-d',$script:BackupSourceDatabase,'-A','-t','-F','|','-c',('DROP DATABASE IF EXISTS "'+$TargetDatabase+'" WITH (FORCE)'))
+    # Only call after restore preflight positively established a fresh disposable target.
+    # This ordinary DROP never terminates sessions, never forces removal, and bounds retries.
+    $arguments=@('-X','-q','-w','-v','ON_ERROR_STOP=1','-h',$script:BackupHost,'-p',[string]$script:BackupPort,'-U',$script:BackupUser,'-d',$script:BackupSourceDatabase,'-A','-t','-F','|','-c',('DROP DATABASE IF EXISTS "'+$TargetDatabase+'"'))
     for($attempt=1;$attempt -le $Attempts;$attempt++){
         $failed=$false
         try{
@@ -957,6 +959,7 @@ function Invoke-BackupRestoreVerification {
         $dumpStream=$null
         $target=$null
         $created=$false
+        $safeDisposable=$false
         $cleanupOk=$true
         $cleanupDetail=$null
         $primary=$null
@@ -997,6 +1000,7 @@ function Invoke-BackupRestoreVerification {
             if($sessionCount -cne '0'){throw 'Restore target has other sessions; refusing to restore'}
             $publicTableCount=(Invoke-BackupSql -RepositoryRoot $repo -Database $target -Sql ("SET statement_timeout = 5000; SELECT count(*)::text FROM pg_tables WHERE schemaname = 'public'") -Password $password -TimeoutMilliseconds $TimeoutMilliseconds).Trim()
             if($publicTableCount -cne '0'){throw 'Restore target is not empty; refusing to restore'}
+            $safeDisposable=$true
             $dumpStream.Position=0
             $restoreArguments=@('-w','--exit-on-error','--single-transaction','--no-owner','--no-privileges','-h',$script:BackupHost,'-p',[string]$script:BackupPort,'-U',$script:BackupUser,'-d',$target)
             $restore=Invoke-BackupTool -RepositoryRoot $repo -Tool 'pg_restore' -Arguments $restoreArguments -Password $password -TimeoutMilliseconds $TimeoutMilliseconds -InputStream $dumpStream
@@ -1025,23 +1029,28 @@ function Invoke-BackupRestoreVerification {
         }finally{
             if($null -ne $dumpStream){try{$dumpStream.Dispose()}catch{}}
             if($created){
-                $cleanup=Remove-BackupDisposableTarget -RepositoryRoot $repo -TargetDatabase $target -Password $password -Attempts $CleanupAttempts -DelayMilliseconds $CleanupDelayMilliseconds -TimeoutMilliseconds $TimeoutMilliseconds
-                if(![bool](Get-RecoveryField $cleanup 'Cleaned')){
+                if($safeDisposable){
+                    $cleanup=Remove-BackupDisposableTarget -RepositoryRoot $repo -TargetDatabase $target -Password $password -Attempts $CleanupAttempts -DelayMilliseconds $CleanupDelayMilliseconds -TimeoutMilliseconds $TimeoutMilliseconds
+                    if(![bool](Get-RecoveryField $cleanup 'Cleaned')){
+                        $cleanupOk=$false
+                        $cleanupDetail=[string](Get-RecoveryField $cleanup 'Detail')
+                    }
+                }else{
                     $cleanupOk=$false
-                    $cleanupDetail=[string](Get-RecoveryField $cleanup 'Detail')
+                    $cleanupDetail='target was not positively established as a safe disposable target; preserved'
                 }
             }
         }
         if($null -ne $primary){
             $message=[string]$primary.Exception.Message
             if(!$cleanupOk){
-                $message+='; disposable target cleanup failed for '+$target
+                $message+='; cleanup needed for '+$target
                 if(![string]::IsNullOrEmpty($cleanupDetail)){$message+=' ('+$cleanupDetail+')'}
             }
             throw $message
         }
         if(!$cleanupOk){
-            $message='Restore verified but disposable target cleanup failed for '+$target+'; inspect and remove only that disposable database'
+            $message='Restore verified but cleanup needed for '+$target+'; inspect and remove only that disposable database'
             if(![string]::IsNullOrEmpty($cleanupDetail)){$message+=' ('+$cleanupDetail+')'}
             throw $message
         }

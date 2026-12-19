@@ -63,6 +63,26 @@ function runDriver<T>(body: string): T {
   return JSON.parse(runPowerShell(script)) as T;
 }
 
+function assertNoForcedOrTerminatingSql(
+  calls: Array<{ Sql: string | null; Arguments: string[] }>,
+): void {
+  for (const call of calls) {
+    const sql = call.Sql ?? "";
+    assert.ok(!/\bFORCE\b/i.test(sql), `FORCE must never appear in issued SQL: ${sql}`);
+    assert.ok(
+      !/pg_terminate_backend|pg_cancel_backend/i.test(sql),
+      `session termination SQL is forbidden: ${sql}`,
+    );
+    for (const argument of call.Arguments) {
+      assert.ok(!/\bFORCE\b/i.test(argument), `FORCE must never appear in tool arguments`);
+      assert.ok(
+        !/pg_terminate_backend|pg_cancel_backend/i.test(argument),
+        `session termination argument is forbidden`,
+      );
+    }
+  }
+}
+
 function driverPrefix(): string {
   return [
     "$ErrorActionPreference='Stop'",
@@ -101,6 +121,8 @@ $global:__targetTables=0
 $global:__databaseBytes=[int64]1048576
 $global:__tableNames=('migrations'+[char]10+'items')
 $global:__identityOverride=@{}
+$global:__targetIdentityOverride=@{}
+$global:__targetQueryFails=$false
 $global:__now=[DateTime]::Parse('2026-12-19T12:00:00Z').ToUniversalTime()
 $global:__defaultIdentifier='0123456789abcdef0123456789abcdef'
 $global:__restoredBytes=$null
@@ -178,6 +200,8 @@ function Reset-MockEnvironment {
     $global:__databaseBytes=[int64]1048576
     $global:__tableNames=('migrations'+[char]10+'items')
     $global:__identityOverride=@{}
+    $global:__targetIdentityOverride=@{}
+    $global:__targetQueryFails=$false
     $global:__driveState=New-MockDriveState
     $global:__restoredBytes=$null
     $global:__restoredArgs=$null
@@ -298,6 +322,9 @@ function Invoke-BackupTool {
         if($global:__queryFails){
             return New-MockResult -ExitCode 1 -StdErr ('query failed PGPASSWORD='+$global:__secret+' postgresql://manager:'+$global:__secret+'@127.0.0.1:15432/postgres')
         }
+        if($global:__targetQueryFails -and $database -like 'mm_restore_verify_*'){
+            return New-MockResult -ExitCode 1 -StdErr ('target query failed PGPASSWORD='+$global:__secret)
+        }
         if($sql -match 'CREATE DATABASE "([^"]+)" TEMPLATE template0'){
             $name=$Matches[1]
             if($global:__createFails){
@@ -306,7 +333,10 @@ function Invoke-BackupTool {
             $global:__dbTargets[$name]=$true
             return New-MockResult
         }
-        if($sql -match 'DROP DATABASE IF EXISTS "([^"]+)" WITH \\(FORCE\\)'){
+        if($sql -match 'DROP DATABASE'){
+            if($sql -cnotmatch '^DROP DATABASE IF EXISTS "([^"]+)"$'){
+                return New-MockResult -ExitCode 1 -StdErr 'unsupported drop statement synthetic'
+            }
             $name=$Matches[1]
             if($global:__dropAlwaysFails){return New-MockResult -ExitCode 1 -StdErr 'drop failed synthetic'}
             if($global:__dropFails -gt 0){
@@ -337,6 +367,7 @@ function Invoke-BackupTool {
             if($global:__identityOverride.ContainsKey('port')){$actualPort=[string]$global:__identityOverride['port']}
             if($global:__identityOverride.ContainsKey('data')){$actualData=[string]$global:__identityOverride['data']}
             if($global:__identityOverride.ContainsKey('recovery')){$actualRecovery=[string]$global:__identityOverride['recovery']}
+            if($database -like 'mm_restore_verify_*' -and $global:__targetIdentityOverride.ContainsKey('database')){$actualDatabase=[string]$global:__targetIdentityOverride['database']}
             return New-MockResult -StdOut ($actualDatabase+'|'+$actualUser+'|'+$actualHost+'|'+$actualPort+'|'+$actualData+'|'+$actualRecovery)
         }
         if($sql -match 'FROM pg_stat_activity WHERE datname = current_database'){
@@ -812,12 +843,17 @@ Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 10))
     call.Sql?.startsWith(`CREATE DATABASE "${targetDatabase}" TEMPLATE template0`),
   );
   const restoreIndex = result.calls.findIndex((call) => call.Tool === "pg_restore");
-  const dropIndex = result.calls.findIndex((call) =>
-    call.Sql?.startsWith(`DROP DATABASE IF EXISTS "${targetDatabase}" WITH (FORCE)`),
+  const dropIndex = result.calls.findIndex(
+    (call) => call.Sql === `DROP DATABASE IF EXISTS "${targetDatabase}"`,
   );
   assert.ok(createIndex >= 0);
   assert.ok(restoreIndex > createIndex);
   assert.ok(dropIndex > restoreIndex);
+  assert.equal(
+    result.calls.filter((call) => call.Sql?.includes("DROP DATABASE")).length,
+    1,
+  );
+  assertNoForcedOrTerminatingSql(result.calls);
   const existsIndex = result.calls.findIndex((call) =>
     call.Sql?.includes(`FROM pg_database WHERE datname = '${targetDatabase}'`),
   );
@@ -860,8 +896,14 @@ test("restore refuses pre-existing, active, malformed and failed-create targets 
   const result = runDriver<{
     errors: Record<string, string>;
     targetStillPresent: boolean;
+    existingPreserved: boolean;
+    createTargetExists: boolean;
+    existingDropCalls: number;
+    invalidDropCalls: number;
+    createDropCalls: number;
     noRestoreCalls: boolean;
     noCreateForInvalid: boolean;
+    calls: Array<{ Sql: string | null; Arguments: string[] }>;
   }>(`
 function Restore-Fail {
     param([string]$Target)
@@ -874,26 +916,45 @@ $global:__manifest=$backup.ManifestPath
 $global:__calls.Clear()
 $global:__dbTargets['${targetDatabase}']=$true
 $errors=[ordered]@{}
+$allIssued=New-Object System.Collections.ArrayList
+function Record-Calls {
+    foreach($call in @($global:__calls)){
+        [void]$allIssued.Add([pscustomobject]@{Tool=$call.Tool;Database=$call.Database;Sql=$call.Sql;Arguments=@($call.Arguments)})
+    }
+}
 $errors.existing=Restore-Fail '${targetDatabase}'
+$existingPreserved=$global:__dbTargets.ContainsKey('${targetDatabase}')
+$existingDropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count
 $existingCalls=@($global:__calls | ForEach-Object { $_.Tool+':'+[string]$_.Sql })
+Record-Calls
 $global:__dbTargets.Clear()
 $global:__calls.Clear()
 $errors.active=Restore-Fail 'postgres'
 $errors.malformed=Restore-Fail 'mm_restore_verify_bad'
 $errors.short=Restore-Fail ('mm_restore_verify_'+('a'*31))
+$invalidDropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count
 $invalidCalls=@($global:__calls | ForEach-Object { $_.Tool+':'+[string]$_.Sql })
+Record-Calls
 $global:__calls.Clear()
 $global:__createFails=$true
 $errors.create=Restore-Fail '${targetDatabase}'
+$createTargetExists=$global:__dbTargets.ContainsKey('${targetDatabase}')
+$createDropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count
 $createCalls=@($global:__calls | ForEach-Object { $_.Tool+':'+[string]$_.Sql })
+Record-Calls
 $allCalls=@($existingCalls+$invalidCalls+$createCalls)
-$noRestoreCalls=@($allCalls | Where-Object { $_ -like 'pg_restore:*' -or $_ -like 'psql:*CREATE DATABASE*' -and ($_ -notlike '*failed*') }).Count -eq 0
 $out=[ordered]@{
     errors=$errors
     targetStillPresent=$global:__dbTargets.ContainsKey('${targetDatabase}')
+    existingPreserved=$existingPreserved
+    createTargetExists=$createTargetExists
+    existingDropCalls=$existingDropCalls
+    invalidDropCalls=$invalidDropCalls
+    createDropCalls=$createDropCalls
     noRestoreCalls=(@($allCalls | Where-Object { $_ -like 'pg_restore:*' }).Count -eq 0)
     noCreateForInvalid=(@($invalidCalls | Where-Object { $_ -like '*CREATE DATABASE*' }).Count -eq 0 -and @($existingCalls | Where-Object { $_ -like '*CREATE DATABASE*' }).Count -eq 0)
     createAttempted=(@($createCalls | Where-Object { $_ -like '*CREATE DATABASE*' }).Count -eq 1)
+    calls=@($allIssued | ForEach-Object { [pscustomobject]@{Tool=$_.Tool;Database=$_.Database;Sql=$_.Sql;Arguments=@($_.Arguments)} })
 }
 Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 10))
 `);
@@ -907,6 +968,75 @@ Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 10))
   assert.equal(result.noRestoreCalls, true);
   assert.equal(result.noCreateForInvalid, true);
   assert.equal(result.targetStillPresent, false);
+  assert.equal(result.existingPreserved, true);
+  assert.equal(result.createTargetExists, false);
+  assert.equal(result.existingDropCalls, 0);
+  assert.equal(result.invalidDropCalls, 0);
+  assert.equal(result.createDropCalls, 0);
+  assertNoForcedOrTerminatingSql(result.calls);
+});
+
+test("restore preserves created targets when post-create preflight fails or identity is unknown", () => {
+  const result = runDriver<
+    Record<
+      "sessions" | "tables" | "identity" | "error",
+      {
+        error: string;
+        targetExists: boolean;
+        dropCalls: number;
+        restoreCalls: number;
+        calls: Array<{ Sql: string | null; Arguments: string[] }>;
+      }
+    >
+  >(`
+function Run-Refusal {
+    $backup=Invoke-BackupCreate -RepositoryRoot $global:__repo -Environment @{PGPASSWORD=$global:__secret}
+    $global:__calls.Clear()
+    $errorMessage=$null
+    try{
+        $null=Invoke-BackupRestoreVerification -RepositoryRoot $global:__repo -ManifestPath $backup.ManifestPath -Environment @{PGPASSWORD=$global:__secret} -TargetDatabase '${targetDatabase}'
+    }catch{
+        $errorMessage=[string]$_.Exception.Message
+    }
+    return [ordered]@{
+        error=$errorMessage
+        targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}')
+        dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count
+        restoreCalls=@($global:__calls | Where-Object { $_.Tool -eq 'pg_restore' }).Count
+        calls=@($global:__calls | ForEach-Object { [pscustomobject]@{Tool=$_.Tool;Database=$_.Database;Sql=$_.Sql;Arguments=@($_.Arguments)} })
+    }
+}
+$cases=[ordered]@{}
+$global:__activeSessions=1
+$cases.sessions=Run-Refusal
+Reset-MockEnvironment
+$global:__targetTables=1
+$cases.tables=Run-Refusal
+Reset-MockEnvironment
+$global:__targetIdentityOverride['database']=('mm_restore_verify_'+('b'*32))
+$cases.identity=Run-Refusal
+Reset-MockEnvironment
+$global:__targetQueryFails=$true
+$cases.error=Run-Refusal
+Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $cases -Compress -Depth 12))
+`);
+  assert.ok(result.sessions.error.includes("Restore target has other sessions; refusing to restore"));
+  assert.ok(result.tables.error.includes("Restore target is not empty; refusing to restore"));
+  assert.ok(result.identity.error.includes("Database identity mismatch: name"));
+  assert.ok(result.error.error.startsWith("Database query failed:"));
+  assert.ok(result.error.error.includes("<redacted>"));
+  for (const [name, refusal] of Object.entries(result)) {
+    assert.ok(
+      refusal.error.includes(`cleanup needed for ${targetDatabase}`),
+      `${name}: ${refusal.error}`,
+    );
+    assert.ok(refusal.error.includes("preserved"), name);
+    assert.ok(!refusal.error.includes("s3cr3t-Backup-Test-Value-123"), name);
+    assert.equal(refusal.targetExists, true, name);
+    assert.equal(refusal.dropCalls, 0, name);
+    assert.equal(refusal.restoreCalls, 0, name);
+    assertNoForcedOrTerminatingSql(refusal.calls);
+  }
 });
 
 test("restore rejects tampered manifests, checksum, size and path escapes before target creation", () => {
@@ -919,6 +1049,8 @@ test("restore rejects tampered manifests, checksum, size and path escapes before
     schema: string;
     createCalls: number;
     restoreCalls: number;
+    dropCalls: number;
+    calls: Array<{ Sql: string | null; Arguments: string[] }>;
   }>(`
 function Restore-Fail {
     param([string]$ManifestPath)
@@ -950,7 +1082,9 @@ Set-MockFile -Path $backup.ManifestPath -Text (ConvertTo-Json -InputObject $sche
 $schema=Restore-Fail $backup.ManifestPath
 $createCalls=@($global:__calls | Where-Object { $_.Sql -like 'CREATE DATABASE*' }).Count
 $restoreCalls=@($global:__calls | Where-Object { $_.Tool -eq 'pg_restore' }).Count
-$out=[ordered]@{manifestTamper=$manifestTamper;checksum=$checksum;size=$size;pathEscape=$pathEscape;wrongLeaf=$wrongLeaf;schema=$schema;createCalls=$createCalls;restoreCalls=$restoreCalls}
+$dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count
+$calls=@($global:__calls | ForEach-Object { [pscustomobject]@{Sql=$_.Sql;Arguments=@($_.Arguments)} })
+$out=[ordered]@{manifestTamper=$manifestTamper;checksum=$checksum;size=$size;pathEscape=$pathEscape;wrongLeaf=$wrongLeaf;schema=$schema;createCalls=$createCalls;restoreCalls=$restoreCalls;dropCalls=$dropCalls;calls=$calls}
 Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 8))
 `);
   assert.equal(result.manifestTamper, "Backup manifest inventory fingerprint mismatch");
@@ -961,6 +1095,8 @@ Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 8))
   assert.equal(result.schema, "Unsupported backup manifest schema");
   assert.equal(result.createCalls, 0);
   assert.equal(result.restoreCalls, 0);
+  assert.equal(result.dropCalls, 0);
+  assertNoForcedOrTerminatingSql(result.calls);
 });
 
 test("restore failures and content mismatches fail closed, redact credentials and clean targets boundedly", () => {
@@ -976,7 +1112,15 @@ test("restore failures and content mismatches fail closed, redact credentials an
     };
     dropAlways: { error: string; targetExists: boolean; dropCalls: number; sleeps: number[] };
     bothFail: { error: string; targetExists: boolean; dropCalls: number };
+    dropSql: string[];
+    calls: Array<{ Sql: string | null; Arguments: string[] }>;
   }>(`
+$allIssued=New-Object System.Collections.ArrayList
+function Record-Calls {
+    foreach($call in @($global:__calls)){
+        [void]$allIssued.Add([pscustomobject]@{Tool=$call.Tool;Database=$call.Database;Sql=$call.Sql;Arguments=@($call.Arguments)})
+    }
+}
 function Run-RestoreCase {
     param([string]$Target)
     $backup=Invoke-BackupCreate -RepositoryRoot $global:__repo -Environment @{PGPASSWORD=$global:__secret}
@@ -993,10 +1137,12 @@ $environment=@{PGPASSWORD=$global:__secret}
 $global:__restoreFails=$true
 $case=Run-RestoreCase '${targetDatabase}'
 $restoreFail=[ordered]@{ error=$case.error; targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}'); dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count }
+Record-Calls
 Reset-MockEnvironment
 $global:__restoreMutate=$true
 $case=Run-RestoreCase '${targetDatabase}'
 $contentMismatch=[ordered]@{ error=$case.error; targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}'); dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count }
+Record-Calls
 Reset-MockEnvironment
 $global:__dropFails=1
 $case=Run-RestoreCase '${targetDatabase}'
@@ -1004,21 +1150,28 @@ $retryVerified=$null
 $retryCleaned=$null
 if($null -ne $case.result){$retryVerified=$case.result.Verified;$retryCleaned=$case.result.Cleaned}
 $dropRetry=[ordered]@{ error=$case.error; verified=$retryVerified; cleaned=$retryCleaned; targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}'); sleeps=@($global:__sleeps) }
+Record-Calls
 Reset-MockEnvironment
 $global:__dropAlwaysFails=$true
 $case=Run-RestoreCase '${targetDatabase}'
 $dropAlways=[ordered]@{ error=$case.error; targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}'); dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count; sleeps=@($global:__sleeps) }
+Record-Calls
 Reset-MockEnvironment
 $global:__restoreFails=$true
 $global:__dropAlwaysFails=$true
 $case=Run-RestoreCase '${targetDatabase}'
 $bothFail=[ordered]@{ error=$case.error; targetExists=$global:__dbTargets.ContainsKey('${targetDatabase}'); dropCalls=@($global:__calls | Where-Object { $_.Sql -like 'DROP DATABASE*' }).Count }
+Record-Calls
+$dropSql=@($allIssued | Where-Object { $_.Sql -like 'DROP DATABASE*' } | ForEach-Object { $_.Sql } | Sort-Object -Unique)
+$calls=@($allIssued | ForEach-Object { [pscustomobject]@{Tool=$_.Tool;Database=$_.Database;Sql=$_.Sql;Arguments=@($_.Arguments)} })
 $out=[ordered]@{
     restoreFail=$restoreFail
     contentMismatch=$contentMismatch
     dropRetry=$dropRetry
     dropAlways=$dropAlways
     bothFail=$bothFail
+    dropSql=$dropSql
+    calls=$calls
 }
 Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 10))
 `);
@@ -1044,14 +1197,21 @@ Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 10))
   assert.equal(result.dropRetry.cleaned, true);
   assert.equal(result.dropRetry.targetExists, false);
   assert.deepEqual(result.dropRetry.sleeps, [200]);
-  assert.ok(result.dropAlways.error.includes("Restore verified but disposable target cleanup failed"));
+  assert.ok(
+    result.dropAlways.error.includes(
+      `Restore verified but cleanup needed for ${targetDatabase}`,
+    ),
+  );
   assert.equal(result.dropAlways.targetExists, true);
   assert.equal(result.dropAlways.dropCalls, 5);
   assert.deepEqual(result.dropAlways.sleeps, [200, 200, 200, 200]);
   assert.ok(result.bothFail.error.includes("Restore failed:"));
-  assert.ok(result.bothFail.error.includes("disposable target cleanup failed"));
+  assert.ok(result.bothFail.error.includes(`cleanup needed for ${targetDatabase}`));
+  assert.ok(result.bothFail.error.includes("bounded cleanup attempts exhausted"));
   assert.equal(result.bothFail.targetExists, true);
   assert.equal(result.bothFail.dropCalls, 5);
+  assert.deepEqual(result.dropSql, [`DROP DATABASE IF EXISTS "${targetDatabase}"`]);
+  assertNoForcedOrTerminatingSql(result.calls);
 });
 
 test("backup and CLI scripts parse cleanly under the selected PowerShell", () => {
