@@ -396,9 +396,9 @@ export class PostTransfer {
   }
 
   private rightsIssue(row: Pick<Row, "enabled" | "accepted" | "trusted" | "pack" | "release">) {
-    if (!row.enabled) return "acquisition is not enabled for this search";
     const release = row.release ?? {};
     const trusted = !!row.trusted;
+    if (!row.accepted && !row.enabled) return "acquisition is not enabled for this search";
     if (!row.accepted && !trusted) return "source is not approved or trusted";
     if (release.extra && !row.pack) return "pack consent is required for extras";
     return undefined;
@@ -756,24 +756,8 @@ export class PostTransfer {
       return;
     }
     if (Number(row.revision) !== Number(row.srevision)) {
-      // Approval, trust and acquisition refresh the search revision without changing its
-      // discoveries. Retry, cancellation and refreshed discovery rounds do not qualify.
-      if (!["transferring", "review"].includes(row.phase)) {
-        await this.stopped(row.asset, "SEARCH_CHANGED", true);
-        return;
-      }
-      await this.state.tx(async (db) => {
-        await db.query(
-          "update acquisition_steps set revision=$2,changed=now() where asset=$1 and state='prestaged'",
-          [row.asset, row.srevision],
-        );
-        await db.query(
-          "update post_transfers set revision=$2,changed=now() where asset=$1",
-          [row.asset, row.srevision],
-        );
-      });
-      row.revision = row.srevision;
-      post.revision = Number(row.srevision);
+      await this.stopped(row.asset, "SEARCH_CHANGED", true);
+      return;
     }
 
     let selection = await this.selection(row, post);
@@ -790,13 +774,23 @@ export class PostTransfer {
     let hash: string;
     let stored = this.evidenceOf(post);
     if (
+      stored?.selection &&
+      (stored.selection.infoHash !== selection.infoHash ||
+        stored.selection.path !== selection.path ||
+        Number(stored.selection.index) !== selection.index)
+    )
+      throw new HoldError("SELECTION_REVIEW", "staged evidence selection changed");
+    if (
       post.hash &&
       HEX64.test(post.hash) &&
       Number(post.bytes) === selection.bytes &&
       post.path === selection.path &&
       stored &&
       stored.sha256 === post.hash &&
-      Number(stored.bytes) === selection.bytes
+      Number(stored.bytes) === selection.bytes &&
+      stored.selection?.infoHash === selection.infoHash &&
+      stored.selection?.path === selection.path &&
+      Number(stored.selection?.index) === selection.index
     ) {
       hash = post.hash;
     } else {
@@ -929,6 +923,10 @@ export class PostTransfer {
       await this.stopped(row.asset, changed, true);
       return;
     }
+    if (Number(fresh.revision) !== Number(fresh.srevision)) {
+      await this.stopped(row.asset, "SEARCH_CHANGED", true);
+      return;
+    }
     const rightsAgain = this.rightsIssue(fresh);
     if (rightsAgain) throw new HoldError("RIGHTS_REVIEW", rightsAgain);
     selection = await this.selection(fresh, post);
@@ -976,6 +974,7 @@ export class PostTransfer {
         actor: row.actor,
         kind: "movie",
         identity: releaseIdentity(row.release ?? {}),
+        hash: selection.infoHash,
       });
     } catch (error) {
       const code = errorCode(error, "HANDOFF_FAILED");
@@ -989,6 +988,10 @@ export class PostTransfer {
         const reason = latest ? this.stopReason(latest) : undefined;
         if (reason) {
           await this.stopped(row.asset, reason, true);
+          return;
+        }
+        if (latest && Number(latest.revision) !== Number(latest.srevision)) {
+          await this.stopped(row.asset, "SEARCH_CHANGED", true);
           return;
         }
         const rights = latest ? this.rightsIssue(latest) : undefined;

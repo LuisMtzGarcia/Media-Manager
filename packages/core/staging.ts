@@ -13,7 +13,7 @@ export const STAGING = {
 } as const;
 
 export const stagingUsage =
-  "Use /stage ID KEY CONFIRM to authorize one-time pre-verification staging of a stored, non-rejected movie torrent discovery. It downloads one unambiguous feature video to Downloads/Incomplete only; it does not create approval, trust, a grant, subtitle evidence, a binding or publication. Progress appears here and in /results ID. /cancel ID or /revoke ID KEY stops managed staging.";
+  "Use /stage ID KEY CONFIRM to authorize once managed staging, verification, binding and publication of this exact stored, non-rejected movie torrent discovery. It downloads one unambiguous feature video to Downloads/Incomplete only; normal post-transfer checks still apply. It creates no standing trust, grant, pack consent, subtitle evidence or bypass. Progress appears here and in /results ID. /cancel ID or /revoke ID KEY stops managed staging.";
 
 export function isStagingState(state: unknown) {
   return typeof state === "string" && Object.values(STAGING).some((value) => value === state);

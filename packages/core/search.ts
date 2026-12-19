@@ -5,7 +5,6 @@ import { type Hit, type Target, decide, fingerprint, identity } from "./selectio
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
-import { STAGING } from "./staging";
 
 type Search = Target & {
   request: string;
@@ -195,8 +194,7 @@ export class Searches {
       const step = (
         await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
       ).rows[0];
-      if (step && [STAGING.preparing, STAGING.downloading, STAGING.stopping].includes(step.state))
-        return;
+      if (step && !["failed", "stopped"].includes(step.state)) return;
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
@@ -206,7 +204,7 @@ export class Searches {
         if (busy.rowCount) return;
       }
       const inserted = await db.query(
-        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
         [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
@@ -353,6 +351,11 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
+      const staged = await client.query(
+        "select 1 from acquisition_steps where request=$1 and state='prestaged' limit 1",
+        [id],
+      );
+      if (staged.rowCount) return;
       try {
         const records = await this.load(s.request, s.data.id);
         if (s.data.kind === "manga") {

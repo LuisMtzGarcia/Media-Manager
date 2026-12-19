@@ -217,6 +217,7 @@ class MemoryDB {
       catalog_year: String(title.year),
       name: title.name,
       kind: title.kind,
+      expired: s.expires <= Date.now(),
     };
   }
   private stagingRow(step: StepRow) {
@@ -501,6 +502,82 @@ class MemoryDB {
         .slice(0, 2)
         .map((row) => structuredClone(row));
       return this.ok(rows);
+    }
+    if (
+      low.startsWith(
+        "select * from discoveries where request=$1 and key like $2 and attempt=$3 order by key limit 2",
+      )
+    ) {
+      const prefix = String(params[1]).replace(/%$/, "");
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === params[0] && row.key.startsWith(prefix) && row.attempt === Number(params[2]),
+        )
+        .sort((a, b) => a.key.localeCompare(b.key))
+        .slice(0, 2)
+        .map((row) => structuredClone(row));
+      return this.ok(rows);
+    }
+    if (low.startsWith("select id,state from assets where title=$1 and season=$2 and unit=$3")) {
+      const asset = [...this.assets.values()].find(
+        (row) =>
+          row.title === params[0] && row.season === Number(params[1]) && row.unit === Number(params[2]),
+      );
+      return asset ? this.ok([{ id: asset.id, state: asset.state }]) : this.ok([], 0);
+    }
+    if (
+      low.startsWith(
+        "select request,key,state,progress,error,revision from acquisition_steps where asset=$1",
+      )
+    ) {
+      const row = this.steps.get(String(params[0]));
+      return row
+        ? this.ok([
+            {
+              request: row.request,
+              key: row.key,
+              state: row.state,
+              progress: row.progress,
+              error: row.error,
+              revision: row.revision,
+            },
+          ])
+        : this.ok([], 0);
+    }
+    if (
+      low.startsWith(
+        "select state,error,request,key,revision,evidence from post_transfers where asset=$1",
+      )
+    ) {
+      const row = this.post.get(String(params[0]));
+      return row
+        ? this.ok([
+            {
+              state: row.state,
+              error: row.error,
+              request: row.request,
+              key: row.key,
+              revision: row.revision,
+              evidence: structuredClone(row.evidence),
+            },
+          ])
+        : this.ok([], 0);
+    }
+    if (low.startsWith("update discoveries set accepted=false where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.accepted = false;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set accepted=false where request=$1")) {
+      let changed = 0;
+      for (const row of this.discoveries.values())
+        if (row.request === params[0] && row.accepted) {
+          row.accepted = false;
+          changed++;
+        }
+      return this.ok([], changed);
     }
     if (
       low.startsWith("update acquisition_steps set state='preparing',revision=$4") ||
@@ -883,28 +960,40 @@ class MemoryDB {
       if (!title) return this.ok([], 0);
       return this.ok([{ id: asset.id, data: structuredClone(title), season: asset.season, unit: asset.unit }]);
     }
-    if (low.startsWith("select s.request,r.title,r.season,r.units,d.pack,d.release from searches s")) {
-      const [request, revision, key, actor, kind, identity] = [
+    if (
+      low.startsWith(
+        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s",
+      )
+    ) {
+      const [request, revision, key, actor, kind, identity, hash] = [
         String(params[0]),
         Number(params[1]),
         String(params[2]),
         String(params[3]),
         String(params[4]),
         params[5] as string | undefined,
+        params[6] as string | null | undefined,
       ];
       const search = this.searches.get(request);
       const req = this.requests.get(request);
+      const title = req ? this.titles.get(req.title) : undefined;
       const discovery = this.discoveries.get(request + "|" + key);
       if (
         !search ||
         !req ||
+        !title ||
         !discovery ||
         search.revision !== revision ||
-        !search.enabled ||
-        search.phase === "cancelled" ||
+        !(search.enabled || discovery.accepted) ||
+        ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
         search.expires <= Date.now() ||
         req.actor !== actor ||
         discovery.rejected ||
+        discovery.attempt !== search.attempt ||
+        title.kind !== kind ||
+        (hash !== null &&
+          hash !== undefined &&
+          (discovery.release as Record<string, unknown>).infoHash !== hash) ||
         !(
           discovery.accepted ||
           (identity !== undefined && this.trusted.has([actor, kind, identity].join("|")))
@@ -919,6 +1008,7 @@ class MemoryDB {
             units: [...req.units],
             pack: discovery.pack,
             release: structuredClone(discovery.release),
+            attempt: discovery.attempt,
           },
         ],
         1,
@@ -1392,7 +1482,7 @@ test("real staging reaches prestaged then autonomous post-transfer measures evid
   assert.equal(db.post.get(ASSET)!.state, "handed");
 });
 
-test("missing rights holds without implicit trust and repair proceeds without re-measuring", async (t) => {
+test("missing rights holds without implicit trust and repeated stage confirmation repairs without retransfer", async (t) => {
   const env = fixture(t, { authorized: false });
   await env.post.reconcile();
   let row = env.db.post.get(ASSET)!;
@@ -1414,16 +1504,229 @@ test("missing rights holds without implicit trust and repair proceeds without re
   assert.equal(row.error, "RIGHTS_REVIEW");
   assert.equal(env.db.trusted.size, 0);
 
-  await env.db.control(ACTOR, "/approve " + SHORT + " " + KEY_SHORT);
-  await env.db.control(ACTOR, "/acquire " + SHORT);
+  const repaired = await env.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(repaired, /Pre-verification staging authorized once/);
+  assert.match(
+    repaired,
+    /No standing trust, other source, pack, subtitle, checksum, identity or quality bypass/,
+  );
+  assert.equal(env.db.discoveries.get(REQ + "|" + KEY)!.accepted, true);
+  assert.equal(env.db.discoveries.get(REQ + "|" + KEY)!.pack, false);
+  assert.equal(env.db.trusted.size, 0);
+  assert.equal(env.db.searches.get(REQ)!.enabled, false);
+  assert.equal(env.db.searches.get(REQ)!.revision, SEARCH_REVISION);
+  assert.equal(env.db.steps.get(ASSET)!.state, STAGING.staged);
+  assert.equal(env.db.steps.get(ASSET)!.progress, MOVIE.length);
+  const journalCount = env.db.logs.filter((entry) => entry.code === "STAGING_AUTHORIZED").length;
+  assert.equal(journalCount, 1);
+  const replay = await env.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(replay, /already authorized/);
+  assert.equal(env.db.logs.filter((entry) => entry.code === "STAGING_AUTHORIZED").length, journalCount);
+  assert.equal(env.db.steps.get(ASSET)!.state, STAGING.staged);
+
+  const callsBefore = env.qb.calls.filter((call) => call === "managed").length;
   const streams = env.runtime.inspectCalls.length;
   await env.post.reconcile();
   row = env.db.post.get(ASSET)!;
   assert.equal(row.state, "handed", row.error ?? "no error");
   assert.equal(row.error, null);
+  assert.equal(row.hash, MOVIE_HASH);
   assert.equal(env.db.assets.get(ASSET)!.state, "queued");
   assert.equal(env.db.sources.length, 1);
   assert.equal(env.runtime.inspectCalls.length, streams + 3);
+  assert.equal(env.qb.calls.filter((call) => call === "managed").length, callsBefore + 2);
+  assert.equal(
+    env.qb.calls.some((call) => call === "stage" || call === "start"),
+    false,
+  );
+  assert.equal(env.storage.copies.length, 1);
+  assert.equal(env.storage.copies[0].source, INCOMPLETE);
+  assert.equal(env.storage.copies[0].hash, MOVIE_HASH);
+});
+
+test("single explicit stage confirmation carries the exact movie through staging, post-transfer, bind and publication", async (t) => {
+  const env = fixture(t, { authorized: false });
+  env.db.steps.delete(ASSET);
+  env.db.post.clear();
+  const discovery = env.db.discoveries.get(REQ + "|" + KEY)!;
+  delete discovery.release.grant;
+  env.qb.set(
+    [videoFile({ progress: 0, priority: 1 }), subtitleFile({ progress: 0, priority: 0 })],
+    "stoppedDL",
+  );
+  const reply = await env.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(reply, /Pre-verification staging authorized once/);
+  assert.match(
+    reply,
+    /No standing trust, other source, pack, subtitle, checksum, identity or quality bypass/,
+  );
+  assert.equal(env.db.steps.get(ASSET)!.state, STAGING.preparing);
+  assert.equal(env.db.steps.get(ASSET)!.revision, SEARCH_REVISION);
+  assert.equal(env.db.steps.get(ASSET)!.key, KEY);
+  assert.equal(discovery.accepted, true);
+  assert.equal(discovery.pack, false);
+  assert.equal(env.db.trusted.size, 0);
+  assert.equal(env.db.searches.get(REQ)!.enabled, false);
+  assert.equal(env.db.searches.get(REQ)!.revision, SEARCH_REVISION);
+  assert.equal(env.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(env.db.logs.filter((entry) => entry.code === "STAGING_AUTHORIZED").length, 1);
+
+  await env.staging.reconcile();
+  assert.equal(env.db.steps.get(ASSET)!.state, STAGING.downloading);
+  env.qb.set(
+    [videoFile({ progress: 1, priority: 1 }), subtitleFile({ progress: 0, priority: 0 })],
+    "downloading",
+  );
+  await env.staging.reconcile();
+  assert.equal(env.db.steps.get(ASSET)!.state, STAGING.staged);
+  assert.equal(env.db.steps.get(ASSET)!.progress, MOVIE.length);
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.storage.copies.length, 0);
+
+  await env.post.reconcile();
+  const row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal(row.hash, MOVIE_HASH);
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.steps.get(ASSET)!.state, "bound");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.db.sources[0].hash, MOVIE_HASH);
+  assert.equal(env.storage.copies.length, 1);
+  assert.equal(env.db.trusted.size, 0);
+  assert.equal(discovery.pack, false);
+  assert.equal(env.db.searches.get(REQ)!.enabled, false);
+  assert.equal(
+    env.db.logs.some((entry) => /APPROV|TRUST|ACQUIRE/.test(entry.code)),
+    false,
+  );
+});
+
+test("stage authorization denies changed hash, revision, identity and pack without bypass", async (t) => {
+  const changed = fixture(t, { authorized: false });
+  await changed.post.reconcile();
+  const stale = changed.db.post.get(ASSET)!;
+  assert.equal(stale.error, "RIGHTS_REVIEW");
+  assert.equal(stale.hash, MOVIE_HASH);
+  const discovery = changed.db.discoveries.get(REQ + "|" + KEY)!;
+  discovery.release.infoHash = "d".repeat(40);
+  const denied = await changed.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(denied, /Staged evidence belongs to another release/);
+  assert.equal(discovery.accepted, false);
+  assert.equal(changed.db.trusted.size, 0);
+  await changed.post.reconcile();
+  assert.equal(changed.db.post.get(ASSET)!.error, "SELECTION_REVIEW");
+  assert.equal(changed.db.sources.length, 0);
+  assert.equal(changed.storage.copies.length, 0);
+  discovery.release.infoHash = HASH;
+  const restored = await changed.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(restored, /Pre-verification staging authorized once/);
+  assert.equal(discovery.accepted, true);
+  await changed.post.reconcile();
+  assert.equal(changed.db.post.get(ASSET)!.state, "handed");
+  assert.equal(changed.db.sources.length, 1);
+  assert.equal(changed.storage.copies.length, 1);
+
+  for (const operation of ["/approve", "/retry"] as const) {
+    const drifted = fixture(t, { authorized: false });
+    await drifted.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+    const before = drifted.db.searches.get(REQ)!.revision;
+    const reply =
+      operation === "/approve"
+        ? await drifted.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`)
+        : await drifted.db.control(ACTOR, `/retry ${SHORT}`);
+    assert.match(reply, operation === "/approve" ? /Approved/ : /Search queued again/);
+    assert.equal(drifted.db.searches.get(REQ)!.revision, before + 1);
+    await drifted.post.reconcile();
+    const row = drifted.db.post.get(ASSET)!;
+    assert.equal(row.state, "stopped");
+    assert.equal(row.error, "SEARCH_CHANGED");
+    assert.equal(drifted.db.steps.get(ASSET)!.state, STAGING.stopped);
+    assert.equal(drifted.db.steps.get(ASSET)!.error, "SEARCH_CHANGED");
+    assert.equal(drifted.db.sources.length, 0);
+    assert.equal(drifted.storage.copies.length, 0);
+  }
+
+  const identity = fixture(t, {
+    authorized: false,
+    releaseName: "Synthetic Feature 2020 1080p",
+  });
+  await identity.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  await identity.post.reconcile();
+  assert.equal(identity.db.post.get(ASSET)!.state, "held");
+  assert.equal(identity.db.post.get(ASSET)!.error, "IDENTITY_REVIEW");
+  assert.equal(identity.db.sources.length, 0);
+  assert.equal(identity.storage.copies.length, 0);
+  identity.db.discoveries.get(REQ + "|" + KEY)!.release.name = "Synthetic Feature 2021 1080p";
+  await identity.post.reconcile();
+  assert.equal(identity.db.post.get(ASSET)!.state, "handed");
+  assert.equal(identity.db.sources.length, 1);
+
+  const pack = fixture(t, { authorized: false });
+  const packDiscovery = pack.db.discoveries.get(REQ + "|" + KEY)!;
+  packDiscovery.release.extra = true;
+  packDiscovery.pack = false;
+  await pack.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  await pack.post.reconcile();
+  assert.equal(pack.db.post.get(ASSET)!.state, "held");
+  assert.equal(pack.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  assert.equal(packDiscovery.pack, false);
+  assert.equal(pack.db.sources.length, 0);
+  assert.equal(pack.storage.copies.length, 0);
+  const replay = await pack.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.match(replay, /already authorized/);
+  assert.equal(packDiscovery.pack, false);
+  await pack.post.reconcile();
+  assert.equal(pack.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  assert.equal(pack.db.sources.length, 0);
+});
+
+test("cancellation and revocation clear stage authorization without requiring standing trust", async (t) => {
+  const cancelled = fixture(t, { authorized: false });
+  const cancelledDiscovery = cancelled.db.discoveries.get(REQ + "|" + KEY)!;
+  await cancelled.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.equal(cancelledDiscovery.accepted, true);
+  const cancel = await cancelled.db.control(ACTOR, `/cancel ${SHORT}`);
+  assert.match(cancel, /Search cancelled/);
+  assert.equal(cancelledDiscovery.accepted, false);
+  assert.equal(cancelled.db.searches.get(REQ)!.phase, "cancelled");
+  assert.equal(cancelled.db.steps.get(ASSET)!.state, STAGING.stopping);
+  assert.equal(cancelled.db.steps.get(ASSET)!.error, "CANCELLED");
+  await cancelled.staging.reconcile();
+  await cancelled.post.reconcile();
+  assert.equal(cancelled.db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(cancelled.db.steps.get(ASSET)!.error, "CANCELLED");
+  assert.ok(
+    cancelled.db.post.get(ASSET) === undefined ||
+      (cancelled.db.post.get(ASSET)!.state === "stopped" &&
+        cancelled.db.post.get(ASSET)!.error === "CANCELLED"),
+  );
+  assert.equal(cancelled.db.sources.length, 0);
+  assert.equal(cancelled.storage.copies.length, 0);
+
+  const revoked = fixture(t, { authorized: false });
+  const revokedDiscovery = revoked.db.discoveries.get(REQ + "|" + KEY)!;
+  await revoked.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  assert.equal(revokedDiscovery.accepted, true);
+  assert.equal(revoked.db.trusted.size, 0);
+  const revoke = await revoked.db.control(ACTOR, `/revoke ${SHORT} ${KEY_SHORT}`);
+  assert.match(revoke, /Revoked pre-verification staging/);
+  assert.doesNotMatch(revoke, /Revoked prowlarr\//);
+  assert.equal(revokedDiscovery.accepted, false);
+  assert.equal(revoked.db.trusted.size, 0);
+  assert.equal(revoked.db.steps.get(ASSET)!.state, STAGING.stopping);
+  assert.equal(revoked.db.steps.get(ASSET)!.error, "REVOKED");
+  await revoked.staging.reconcile();
+  await revoked.post.reconcile();
+  assert.equal(revoked.db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(revoked.db.steps.get(ASSET)!.error, "REVOKED");
+  assert.ok(
+    revoked.db.post.get(ASSET) === undefined ||
+      (revoked.db.post.get(ASSET)!.state === "stopped" &&
+        revoked.db.post.get(ASSET)!.error === "REVOKED"),
+  );
+  assert.equal(revoked.db.sources.length, 0);
+  assert.equal(revoked.storage.copies.length, 0);
 });
 
 test("trusted source without one-time approval can hand off, but revoked trust stops without binding", async (t) => {

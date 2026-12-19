@@ -326,6 +326,7 @@ function syntheticDurableState(job: Job, title: Title) {
     job.actor,
     job.rule.kind,
     job.rule.issuer ? "torrent/" + job.rule.issuer : undefined,
+    "b".repeat(40),
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
@@ -352,7 +353,7 @@ function syntheticDurableState(job: Job, title: Title) {
         rowCount: 1,
       };
     }
-    if (sql.includes("select s.request,r.title,r.season,r.units,d.pack,d.release from searches")) {
+    if (sql.includes("select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches")) {
       approvals.push(params);
       if (JSON.stringify(params) !== JSON.stringify(expectedApproval))
         return { rows: [], rowCount: 0 };
@@ -547,7 +548,15 @@ test("restart from qBittorrent checking completes checksum bind with approval an
       edition_id: null,
     });
     assert.deepEqual(durable.approvals, [
-      [job.request, job.revision, job.key, job.actor, "movie", "torrent/Synthetic Studio"],
+      [
+        job.request,
+        job.revision,
+        job.key,
+        job.actor,
+        "movie",
+        "torrent/Synthetic Studio",
+        "b".repeat(40),
+      ],
     ]);
     assert.equal(inspectCalls.length, 2);
     assert.deepEqual(inspectCalls[0], ["virtual/" + published, []]);

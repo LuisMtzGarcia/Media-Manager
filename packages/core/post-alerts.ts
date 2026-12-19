@@ -3,7 +3,8 @@ import type { State } from "./state";
 export type PostAlertState = "working" | "held" | "handed";
 
 const ACTIONS: Record<string, string> = {
-  RIGHTS_REVIEW: "approve or trust the source, then retry.",
+  RIGHTS_REVIEW:
+    "re-confirm the exact staged movie with /stage ID KEY CONFIRM, or correct approval, trust, acquisition or pack consent, then retry.",
   SUBTITLE_REVIEW: "repair English and Latin American Spanish subtitle evidence, then retry.",
   STALE_EVIDENCE: "repair subtitle evidence bound to the exact file, then retry.",
   IDENTITY_REVIEW: "correct the release identity or select another result, then retry.",
