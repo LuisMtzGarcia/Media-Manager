@@ -56,6 +56,7 @@ test("edition collection advice reports missing units and strict advisory upgrad
   assert.match(upgrade.reason, /Advisory review only/);
   assert.match(upgrade.reason, /no automatic replacement/);
   assert.match(upgrade.reason, /reading progress are preserved/);
+  assert.match(upgrade.reason, /installed quality 80 \(installed edition regular-1\)/);
 
   assert.equal(advice.missing.length, 2);
   const missing2 = advice.missing.find((row) => row.unit === 2);
@@ -67,6 +68,7 @@ test("edition collection advice reports missing units and strict advisory upgrad
   assert.ok(missing3);
   assert.equal(missing3.edition, undefined, "future editions are not offered as missing releases");
   assert.match(missing3.reason, /no eligible released edition/);
+  assert.match(missing3.reason, /future, special or wrong-language editions are not offered/);
 
   const sameEdition = recommendEditionCollection({
     ...input,
@@ -96,6 +98,10 @@ test("edition collection advice reports missing units and strict advisory upgrad
   assert.equal(metadataMissing.requiresReview[0].advisory, true);
   assert.equal(metadataMissing.requiresReview[0].automatic, false);
   assert.match(metadataMissing.requiresReview[0].reason, /cannot recommend an upgrade safely/);
+  assert.match(
+    metadataMissing.requiresReview[0].reason,
+    /Record the installed edition or quality evidence before retrying/,
+  );
 });
 
 test("manga edition collection advice respects eligible English volumes and keeps advisory boundaries", () => {

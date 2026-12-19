@@ -165,6 +165,7 @@ function parseTitle(raw: unknown): Title | undefined {
 }
 
 function parseCommand(input: string): ParsedCommand | undefined {
+  if (typeof input !== "string") return undefined;
   const raw = input.trim();
   if (!raw || raw.length > collectionLimits.input || hasControl(raw)) return undefined;
   const match = raw.match(/^\/collection(?:\s+(.*))?$/i);
@@ -179,7 +180,9 @@ function parseCommand(input: string): ParsedCommand | undefined {
     if (!Number.isSafeInteger(season) || season < 1 || season > collectionLimits.season)
       return undefined;
     rest = rest.slice(0, seasonMatch.index).trim();
-  } else if (/\s+season(?:\s|$)/i.test(rest)) {
+  } else if (/\s+season\s+\d/i.test(rest)) {
+    // A numeric season clause with trailing words is malformed, while titles
+    // containing the word "season" (for example "A Season to Remember") remain searchable.
     return undefined;
   }
   if (!rest || rest.length > collectionLimits.titleQuery) return undefined;
@@ -296,6 +299,15 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
   return { owned, installed, skipped };
 }
 
+function validDay(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
+}
+
 function parseEditions(rows: unknown[]) {
   const editions: EditionInput[] = [];
   let skipped = 0;
@@ -327,7 +339,7 @@ function parseEditions(rows: unknown[]) {
       finish < start ||
       finish - start > collectionLimits.units ||
       !released ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(released) ||
+      !validDay(released) ||
       (format === "volume" && !volume) ||
       (format !== "volume" && format !== "collection" && start !== finish)
     ) {
@@ -369,9 +381,12 @@ function formatUnits(values: number[]) {
 
 function recommendationLine(recommendation: CollectionRecommendation) {
   const candidate = recommendation.candidate;
+  const warnings = recommendation.warnings.length
+    ? " · " + clip(recommendation.warnings.join(" "), 160)
+    : "";
   if (recommendation.kind === "missing") {
     if (!candidate)
-      return "Missing unit " + recommendation.unit + ": " + clip(recommendation.reason, 240);
+      return "Missing unit " + recommendation.unit + ": " + clip(recommendation.reason, 280);
     return (
       "Missing unit " +
       recommendation.unit +
@@ -389,31 +404,60 @@ function recommendationLine(recommendation: CollectionRecommendation) {
       (candidate.authorizationRequired
         ? "authorization required"
         : "authorized; confirmation still required") +
-      " · advisory only."
+      " · advisory only" +
+      warnings +
+      "."
     );
   }
-  return (
-    "Upgrade unit " +
-    recommendation.unit +
-    ": " +
-    clip(recommendation.reason, 260) +
-    (recommendation.warnings.length ? " · " + clip(recommendation.warnings.join(" "), 160) : "")
-  );
+  const installed = recommendation.installed;
+  const installedDetails = installed
+    ? [
+        installed.name ? clip(installed.name, 70) : "",
+        installed.edition ? "edition " + clip(installed.edition, 40) : "",
+        "quality " + (installed.quality ?? "unknown"),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+  const candidateDetails = candidate
+    ? "candidate " +
+      clip(candidate.name, 80) +
+      " · key " +
+      candidate.key.slice(0, 12) +
+      " · " +
+      candidate.outcome +
+      " · quality " +
+      candidate.quality +
+      " · " +
+      clip(candidate.rankingSummary, 100) +
+      " · " +
+      (candidate.authorizationRequired
+        ? "authorization required"
+        : "authorized; confirmation still required")
+    : "";
+  return [
+    "Upgrade unit " + recommendation.unit + ":",
+    installedDetails ? "installed " + installedDetails : "",
+    candidateDetails,
+    "Advisory review only; existing media and progress are preserved and no automatic replacement occurs.",
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .concat(warnings);
 }
 
 function editionLines(advice: EditionCollectionAdvice) {
   const lines: string[] = [];
-  if (advice.missing.length || advice.upgrades.length || advice.requiresReview.length)
-    lines.push(
-      "Editions: missing " +
-        advice.missing.length +
-        " · upgrades " +
-        advice.upgrades.length +
-        " · review " +
-        advice.requiresReview.length +
-        " · unchanged " +
-        advice.unchanged.length,
-    );
+  lines.push(
+    "Editions: missing " +
+      advice.missing.length +
+      " · upgrades " +
+      advice.upgrades.length +
+      " · review " +
+      advice.requiresReview.length +
+      " · unchanged " +
+      advice.unchanged.length,
+  );
   for (const missing of advice.missing.slice(0, collectionLimits.editionRows))
     lines.push(
       "Edition missing unit " +
@@ -424,7 +468,13 @@ function editionLines(advice: EditionCollectionAdvice) {
             clip(missing.edition.id, 90) +
             " (quality " +
             missing.edition.quality +
-            ") for review. Advisory only."
+            ") · " +
+            missing.edition.format +
+            " · units " +
+            (missing.edition.start === missing.edition.end
+              ? String(missing.edition.start)
+              : missing.edition.start + "-" + missing.edition.end) +
+            " for review. Advisory only."
           : clip(missing.reason, 220)),
     );
   for (const upgrade of advice.upgrades.slice(0, collectionLimits.editionRows))
@@ -485,7 +535,7 @@ async function resolveTitle(db: PoolClient, query: string) {
   const needle = normalize(parse(query).query);
   if (!needle || needle.length > collectionLimits.titleQuery) return {};
   const rows = await db.query<{ data: unknown }>(
-    "select t.data from titles t join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 20) a on a.title=t.id where t.data->>'retired' is null order by a.score desc,t.id limit 20",
+    "select t.data from titles t join (select al.title,max(similarity(al.name,$1)) score from aliases al join titles x on x.id=al.title where (al.name % $1 or al.name=$1) and x.data->>'retired' is null group by al.title order by score desc,al.title limit 20) a on a.title=t.id where t.data->>'retired' is null order by a.score desc,t.id limit 20",
     [needle],
   );
   const candidates = rows.rows
@@ -508,6 +558,11 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   if (!found.title) return "No matching catalog title. " + collectionUsage;
   const title = found.title;
   if (title.seasons) {
+    if (!title.seasons.length)
+      return (
+        clip(label(title), 160) +
+        " has no listed seasons. Advisory only; nothing was changed."
+      );
     if (parsed.season > title.seasons.length)
       return (
         "Season " +
