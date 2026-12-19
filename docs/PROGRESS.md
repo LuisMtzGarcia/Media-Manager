@@ -205,3 +205,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-19 Service validation 2949bcd integrated with scoped Biome formatting. Duplicate JSON keys, negative zero, Unicode aliases and repeated trailing separators covered. Syntax, format, TypeScript and 71/71 offline tests passed. No live verification.
 
 2026-12-19 Verified volume, manager health, local Jellyfin viewer login and Komga reader access to 15 books through temporary relay from PC. Device pairing untested. Initial simulated natural movie request returned no reliable match.
+
+2026-12-19 Integrated subtitle handoff ef23316, acquisition d9f6021 and natural movie lookup 095348a. TypeScript and 86/86 offline tests passed. Isolated Telegram consume with live public metadata resolved compact raygun to Ray Gunn (2026) with Spanish subtitle prompt. Yes created one isolated search. Synthetic ranking and subtitle checks only. No matching authorized source or local offer, no download or playback. Device relay stopped after PC verification.
