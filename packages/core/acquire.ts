@@ -93,7 +93,7 @@ export class Acquisition implements Transport {
   }
   private async mark(job: Job, state: string, bytes: number) {
     await this.state.pool.query(
-      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed')",
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
     );
   }
@@ -136,6 +136,8 @@ export class Acquisition implements Transport {
       throw Error("BAD_MANIFEST");
     const bytes = Math.floor((file.progress ?? 0) * file.size);
     if (file.progress === 1) {
+      if (files.some((f) => (f.index === v.index) !== f.priority > 0))
+        throw Error("SELECTION_NOT_CONFIRMED");
       await this.stopHash(v.hash);
       const parts = path.split("/"),
         source = parts.pop();
