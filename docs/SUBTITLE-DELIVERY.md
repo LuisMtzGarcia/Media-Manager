@@ -1,5 +1,7 @@
 # Subtitle delivery without downgrading the movie
 
+**Implementation update, December 19.** The selection and fallback findings below describe the earlier audit. Commit 3ad0ba5 now compares movie quality before grant availability, checks discovery even with an existing movie grant, and holds the selected movie on SUBTITLE_REVIEW or STALE_EVIDENCE. Repair the evidence and retry, or explicitly reject the release to consider another. This does not automate subtitle sourcing or establish device playback. The staging command keeps newly acquired files in Downloads/Incomplete until verified.
+
 Research and operating guide for movie subtitle delivery in this repository. Verified on 2026-12-19 on branch `mm/pipeline-qa`, commit `533a0633df255677633e35b4659534f9b326e4f0`, working tree clean before this document was added. This was a read-only source investigation plus public HTTPS document research; no credentials, runtime services, media, private data, live authenticated APIs, or application code were used or changed.
 
 ## Policy

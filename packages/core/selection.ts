@@ -256,14 +256,19 @@ function inspect(target: Target, h: Hit): Verdict {
 }
 export function decide(t: Target, hits: Hit[]) {
   const weight = { eligible: 0, review: 1, reject: 2 };
+  const movie = t.data.kind === "movie";
   const sorted = hits
     .map((h) => inspect(t, h))
     .sort(
       (a, b) =>
-        weight[a.outcome] - weight[b.outcome] ||
+        (movie
+          ? Number(a.outcome === "reject") - Number(b.outcome === "reject")
+          : weight[a.outcome] - weight[b.outcome]) ||
         Number(!!b.units.length) - Number(!!a.units.length) ||
         Number(a.hit.seeds === 0) - Number(b.hit.seeds === 0) ||
         b.quality - a.quality ||
+        // Movies choose edition and quality first; an existing grant only breaks equal-quality ties.
+        (movie ? weight[a.outcome] - weight[b.outcome] : 0) ||
         b.units.length - a.units.length ||
         Number((b.hit.seeds ?? 1) > 0) - Number((a.hit.seeds ?? 1) > 0) ||
         Number(!!a.hit.extra) - Number(!!b.hit.extra) ||
