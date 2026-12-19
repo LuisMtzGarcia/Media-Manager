@@ -203,3 +203,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-18 Integrated f8d5672. qBittorrent verification stays pending after restart. Metadata and missing-file stall checks retained. TypeScript and offline suite passed. Live restart and library import unverified.
 
 2026-12-19 Service validation 2949bcd integrated with scoped Biome formatting. Duplicate JSON keys, negative zero, Unicode aliases and repeated trailing separators covered. Syntax, format, TypeScript and 71/71 offline tests passed. No live verification.
+
+2026-12-19 Verified volume, manager health, local Jellyfin viewer login and Komga reader access to 15 books through temporary relay from PC. Device pairing untested. Initial simulated natural movie request returned no reliable match.
