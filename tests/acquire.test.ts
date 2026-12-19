@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import fsModule = require("node:fs");
+import fspModule = require("node:fs/promises");
+import videoModule = require("../packages/core/video");
 import { torrentId, stalled, Acquisition } from "../packages/core/acquire";
 import { listing } from "../packages/core/archives";
+import { catalog, type Title } from "../packages/core/catalog";
 import { manifest } from "../packages/core/grants";
 import type { Job } from "../packages/core/search";
 import type { State } from "../packages/core/state";
@@ -152,5 +157,488 @@ test("metadata wait and missing files still stall with stale start", async () =>
       /STALLED/,
     );
     assert.deepEqual(calls, ["managed"]);
+  }
+});
+
+const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+function replaceProperty(target: object, key: string, value: unknown) {
+  const previous = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => {
+    if (previous) Object.defineProperty(target, key, previous);
+  };
+}
+
+async function withSyntheticRuntime<T>(
+  files: Map<string, Buffer>,
+  fn: (inspectCalls: unknown[][]) => Promise<T>,
+) {
+  const restoreRead = replaceProperty(fspModule, "readFile", async (path: unknown, options?: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    const encoding =
+      typeof options === "string" ? options : (options as { encoding?: BufferEncoding })?.encoding;
+    return encoding ? data.toString(encoding as BufferEncoding) : Buffer.from(data);
+  });
+  const restoreStream = replaceProperty(fsModule, "createReadStream", (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) {
+      return new Readable({
+        read() {
+          this.destroy(Object.assign(Error("ENOENT"), { code: "ENOENT" }));
+        },
+      });
+    }
+    return Readable.from([Buffer.from(data)]);
+  });
+  const inspectCalls: unknown[][] = [];
+  const restoreInspect = replaceProperty(
+    videoModule,
+    "inspectVideo",
+    async (file: string, tracks: unknown[]) => {
+      inspectCalls.push([file, tracks]);
+      return {
+        action: "preserve",
+        duration: 10,
+        ready: true,
+        audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }],
+        subtitles: { ready: tracks.length === 2 },
+      };
+    },
+  );
+  try {
+    return await fn(inspectCalls);
+  } finally {
+    restoreInspect();
+    restoreStream();
+    restoreRead();
+  }
+}
+
+type DurableSource = {
+  asset: string;
+  hash: string;
+  source_name: string;
+  size_bytes: string;
+  evidence: unknown;
+  volume_number: number | null;
+  edition_id: string | null;
+};
+
+function movieTitle(): Title {
+  const title = catalog.find((entry) => entry.id === "tmdb:1858");
+  assert.ok(title);
+  return title;
+}
+
+function syntheticMovieFixture() {
+  const movie = Buffer.from("synthetic movie fixture bytes");
+  const corrupt = Buffer.from(movie);
+  corrupt[0] ^= 0xff;
+  const en = Buffer.from(
+    "1\n00:00:00,100 --> 00:00:03,000\nEnglish line\n\n2\n00:00:03,500 --> 00:00:09,000\nEnglish end\n",
+  );
+  const es = Buffer.from(
+    "1\n00:00:00,100 --> 00:00:03,000\nLínea española\n\n2\n00:00:03,500 --> 00:00:09,000\nFinal español\n",
+  );
+  const hash = sha256(movie);
+  const sidecar = Buffer.from(
+    JSON.stringify({
+      verifiedFor: hash,
+      tracks: [
+        {
+          name: "en.srt",
+          hash: sha256(en),
+          language: "en",
+          full: true,
+          forced: false,
+          verifiedDriftMs: 0,
+        },
+        {
+          name: "es-419.srt",
+          hash: sha256(es),
+          language: "es-419",
+          full: true,
+          forced: false,
+          verifiedDriftMs: 0,
+        },
+      ],
+    }),
+  );
+  const title = movieTitle();
+  const rule = manifest([
+    {
+      title: title.id,
+      year: title.year,
+      kind: "movie",
+      season: 1,
+      unit: 1,
+      issuer: "Synthetic Studio",
+      authorized: true,
+      name: "Synthetic Film",
+      bytes: movie.length,
+      sha256: hash,
+      sidecar: "proof.json",
+      via: { type: "torrent", hash: "b".repeat(40), index: 1, path: "pack/02.mkv" },
+    },
+  ])[0];
+  const job: Job = {
+    request: "req-synthetic-1",
+    actor: "local",
+    asset: "00000000-0000-4000-8000-000000000001",
+    revision: 3,
+    key: "key-synthetic-1",
+    rule,
+    started: new Date(0),
+    progress: 0,
+    state: "downloading",
+  };
+  const published = hash + ".mkv";
+  const virtualFiles = new Map<string, Buffer>([
+    ["virtual/" + published, movie],
+    ["virtual/" + published + ".corrupt", corrupt],
+    ["virtual/proof.json", sidecar],
+    ["virtual/en.srt", en],
+    ["virtual/es-419.srt", es],
+  ]);
+  return { job, title, movie, hash, published, virtualFiles };
+}
+
+function syntheticDurableState(job: Job, title: Title) {
+  const asset = { id: job.asset, title, season: 1, unit: 1, state: "needs_source" };
+  const sources: DurableSource[] = [];
+  const steps = [
+    {
+      asset: job.asset,
+      request: job.request,
+      key: job.key,
+      revision: job.revision,
+      state: "downloading",
+      progress: 0,
+    },
+  ];
+  const approvals: unknown[][] = [];
+  const expectedApproval = [
+    job.request,
+    job.revision,
+    job.key,
+    job.actor,
+    job.rule.kind,
+    job.rule.issuer ? "torrent/" + job.rule.issuer : undefined,
+  ];
+  const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
+  const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.includes("update acquisition_steps set state=$2")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[3] &&
+          row.key === params[4] &&
+          row.revision === params[5],
+      );
+      const guarded = ["stopped", "failed", ...(sql.includes("'bound'") ? ["bound"] : [])];
+      if (!step || guarded.includes(step.state)) return { rows: [], rowCount: 0 };
+      step.state = String(params[1]);
+      step.progress = Number(params[2]);
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("select a.id,t.data,a.season,a.unit from assets")) {
+      durable.bindSelects++;
+      if (asset.id !== params[0] || asset.state !== "needs_source")
+        return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ id: asset.id, data: title, season: asset.season, unit: asset.unit }],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes("select s.request,r.title,r.season,r.units,d.pack,d.release from searches")) {
+      approvals.push(params);
+      if (JSON.stringify(params) !== JSON.stringify(expectedApproval))
+        return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            title: title.id,
+            season: asset.season,
+            units: [asset.unit],
+            pack: false,
+            release: {},
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.includes("update assets set state='queued'")) {
+      if (
+        asset.id !== params[0] ||
+        asset.state !== "needs_source" ||
+        sources.some((source) => source.hash === params[1])
+      )
+        return { rows: [], rowCount: 0 };
+      asset.state = "queued";
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("insert into sources(asset,hash")) {
+      if (sources.some((source) => source.asset === params[0] || source.hash === params[1]))
+        throw Error("DUPLICATE");
+      sources.push({
+        asset: String(params[0]),
+        hash: String(params[1]),
+        source_name: String(params[2]),
+        size_bytes: String(params[3]),
+        evidence: params[4],
+        volume_number: (params[5] ?? null) as number | null,
+        edition_id: (params[6] ?? null) as string | null,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    throw Error("UNEXPECTED_SQL: " + sql);
+  };
+  const state = {
+    pool: { query },
+    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
+      durable.txCount++;
+      const snapshot = {
+        state: asset.state,
+        sources: structuredClone(sources),
+        steps: structuredClone(steps),
+      };
+      try {
+        return await fn({ query });
+      } catch (error) {
+        asset.state = snapshot.state;
+        sources.splice(0, sources.length, ...snapshot.sources);
+        steps.splice(0, steps.length, ...snapshot.steps);
+        throw error;
+      }
+    },
+  } as unknown as State;
+  return { state, durable };
+}
+
+function syntheticStorage(fixture: ReturnType<typeof syntheticMovieFixture>, corrupt?: "hash" | "bytes") {
+  const published: { name: string; source: string; bytes: number; hash: string; parts: string[] }[] =
+    [];
+  const intakeNames: string[] = [];
+  const storage = {
+    verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+    publishLarge: async (
+      parts: string[],
+      name: string,
+      source: string,
+      bytes: number,
+      hash: string,
+      subfolder: string[] = [],
+    ) => {
+      published.push({ name, source, bytes, hash, parts: [...parts, ...subfolder] });
+      return "virtual/" + [...parts, name].join("/");
+    },
+    intake: async (name: string) => {
+      intakeNames.push(name);
+      if (corrupt === "bytes" && name === fixture.published)
+        return { path: "virtual/" + name, bytes: fixture.movie.length + 1 };
+      if (corrupt === "hash" && name === fixture.published)
+        return { path: "virtual/" + name + ".corrupt", bytes: fixture.movie.length };
+      const data = fixture.virtualFiles.get("virtual/" + name);
+      if (!data) throw Error("MISSING_FIXTURE: " + name);
+      return { path: "virtual/" + name, bytes: data.length };
+    },
+  } as unknown as Storage;
+  return { storage, published, intakeNames };
+}
+
+function syntheticQb(state: string, files: TorrentFile[]) {
+  const calls: string[] = [];
+  let currentState = state;
+  let currentFiles = files;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      return { t: { state: currentState }, files: structuredClone(currentFiles) };
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+    stage: async () => {
+      calls.push("stage");
+    },
+    start: async () => {
+      calls.push("start");
+    },
+    selection: async () => {
+      calls.push("selection");
+    },
+  } as unknown as QBittorrent;
+  return {
+    qb,
+    calls,
+    set(nextState: string, nextFiles: TorrentFile[]) {
+      currentState = nextState;
+      currentFiles = nextFiles;
+    },
+  };
+}
+
+test("restart from qBittorrent checking completes checksum bind with approval and sidecar, and repeated delivery is idempotent", async () => {
+  const fixture = syntheticMovieFixture();
+  const { job, title, movie, hash, published, virtualFiles } = fixture;
+  const selected: TorrentFile = {
+    name: "pack/02.mkv",
+    index: 1,
+    size: movie.length,
+    priority: 1,
+    progress: 1,
+  };
+  const files: TorrentFile[] = [
+    { name: "pack/01.mkv", index: 0, size: movie.length, priority: 0, progress: 1 },
+    selected,
+    { name: "pack/03.mkv", index: 2, size: movie.length, priority: 0, progress: 0 },
+  ];
+  const { state, durable } = syntheticDurableState(job, title);
+  const { storage, published: publications, intakeNames } = syntheticStorage(fixture);
+  const qbControl = syntheticQb("checkingResumeData", files);
+  const acquisition = new Acquisition(state, storage, qbControl.qb);
+  let activeCalls = 0;
+  const active = async () => {
+    activeCalls++;
+    return true;
+  };
+
+  await withSyntheticRuntime(virtualFiles, async (inspectCalls) => {
+    assert.equal(await acquisition.transfer(job, active), "pending");
+    assert.deepEqual(qbControl.calls, ["managed"]);
+    assert.equal(publications.length, 0);
+    assert.equal(intakeNames.length, 0);
+    assert.deepEqual(durable.steps.map((step) => step.state), ["downloading"]);
+    assert.equal(durable.bindSelects, 0);
+    assert.equal(durable.txCount, 0);
+    assert.equal(activeCalls, 0);
+
+    qbControl.set("stoppedUP", files);
+    assert.equal(await acquisition.transfer(job, active), "bound");
+    assert.equal(activeCalls, 2);
+    assert.deepEqual(qbControl.calls, ["managed", "managed", "stop"]);
+    assert.deepEqual(publications, [
+      {
+        name: published,
+        source: "02.mkv",
+        bytes: movie.length,
+        hash,
+        parts: ["Downloads", "Complete", "pack"],
+      },
+    ]);
+    assert.ok(intakeNames.includes("proof.json"));
+    assert.ok(intakeNames.includes("en.srt"));
+    assert.ok(intakeNames.includes("es-419.srt"));
+    assert.ok(!intakeNames.some((name) => /0[13]\.mkv/.test(name)));
+    assert.deepEqual(durable.steps.map((step) => step.state), ["checking"]);
+    assert.equal(durable.asset.state, "queued");
+    assert.equal(durable.sources.length, 1);
+    const proof = virtualFiles.get("virtual/proof.json");
+    assert.ok(proof);
+    assert.deepEqual(durable.sources[0], {
+      asset: job.asset,
+      hash,
+      source_name: published,
+      size_bytes: String(movie.length),
+      evidence: JSON.parse(proof.toString("utf8")),
+      volume_number: null,
+      edition_id: null,
+    });
+    assert.deepEqual(durable.approvals, [
+      [job.request, job.revision, job.key, job.actor, "movie", "torrent/Synthetic Studio"],
+    ]);
+    assert.equal(inspectCalls.length, 2);
+    assert.deepEqual(inspectCalls[0], ["virtual/" + published, []]);
+    assert.equal((inspectCalls[1][1] as unknown[]).length, 2);
+
+    // The worker marks the bound step after transfer returns; redelivery must not
+    // duplicate the approved source or move that durable step back to checking.
+    durable.steps[0].state = "bound";
+    durable.steps[0].progress = movie.length;
+    const sourcesBefore = structuredClone(durable.sources);
+    await assert.rejects(acquisition.transfer(job, active), /NOT_REQUESTED/);
+    assert.deepEqual(durable.sources, sourcesBefore);
+    assert.equal(durable.asset.state, "queued");
+    assert.equal(durable.steps[0].state, "bound");
+    assert.equal(durable.steps[0].progress, movie.length);
+    assert.equal(durable.approvals.length, 1);
+    assert.equal(publications.length, 2);
+    assert.deepEqual(publications[1], publications[0]);
+    assert.equal(durable.bindSelects, 2);
+  });
+});
+
+test("completed torrent checksum mismatch never binds or mutates the durable asset", async () => {
+  for (const corrupt of ["hash", "bytes"] as const) {
+    const fixture = syntheticMovieFixture();
+    const { job, title, movie, virtualFiles } = fixture;
+    const files: TorrentFile[] = [
+      {
+        name: "pack/02.mkv",
+        index: 1,
+        size: movie.length,
+        priority: 1,
+        progress: 1,
+      },
+    ];
+    const { state, durable } = syntheticDurableState(job, title);
+    const { storage, published } = syntheticStorage(fixture, corrupt);
+    const qbControl = syntheticQb("stoppedUP", files);
+    const acquisition = new Acquisition(state, storage, qbControl.qb);
+
+    await withSyntheticRuntime(virtualFiles, async (inspectCalls) => {
+      await assert.rejects(acquisition.transfer(job, async () => true), /CHECKSUM/);
+      assert.deepEqual(qbControl.calls, ["managed", "stop"]);
+      assert.equal(published.length, 1);
+      assert.equal(durable.bindSelects, 0);
+      assert.equal(durable.txCount, 0);
+      assert.equal(durable.approvals.length, 0);
+      assert.equal(durable.asset.state, "needs_source");
+      assert.deepEqual(durable.sources, []);
+      assert.deepEqual(durable.steps.map((step) => step.state), ["checking"]);
+      assert.equal(inspectCalls.length, 0);
+    });
+  }
+});
+
+test("completed torrent rejects unconfirmed selection or wrong manifest before stopping and binding", async () => {
+  const fixture = syntheticMovieFixture();
+  const { job, title, movie, virtualFiles } = fixture;
+  for (const { files, error } of [
+    {
+      files: [
+        { name: "pack/01.mkv", index: 0, size: movie.length, priority: 1, progress: 1 },
+        { name: "pack/02.mkv", index: 1, size: movie.length, priority: 0, progress: 1 },
+      ],
+      error: /SELECTION_NOT_CONFIRMED/,
+    },
+    {
+      files: [
+        { name: "pack/other.mkv", index: 1, size: movie.length, priority: 1, progress: 1 },
+      ],
+      error: /BAD_MANIFEST/,
+    },
+    {
+      files: [{ name: "pack/02.mkv", index: 1, size: movie.length + 1, priority: 1, progress: 1 }],
+      error: /BAD_MANIFEST/,
+    },
+  ]) {
+    const { state, durable } = syntheticDurableState(job, title);
+    const { storage, published, intakeNames } = syntheticStorage(fixture);
+    const qbControl = syntheticQb("stoppedUP", files);
+    const acquisition = new Acquisition(state, storage, qbControl.qb);
+    await withSyntheticRuntime(virtualFiles, async () => {
+      await assert.rejects(acquisition.transfer(job, async () => true), error);
+      assert.deepEqual(qbControl.calls, ["managed"]);
+      assert.equal(published.length, 0);
+      assert.equal(intakeNames.length, 0);
+      assert.equal(durable.bindSelects, 0);
+      assert.equal(durable.txCount, 0);
+      assert.equal(durable.asset.state, "needs_source");
+      assert.deepEqual(durable.sources, []);
+      assert.deepEqual(durable.steps.map((step) => step.state), ["downloading"]);
+    });
   }
 });
