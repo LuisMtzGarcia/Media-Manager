@@ -142,6 +142,9 @@ test("movie collection upgrades are advisory, strictly better, and preserve Crit
   assert.ok((upgrade.candidate?.quality ?? 0) > installedScore);
   assert.match(upgrade.reason, /no automatic replacement/);
   assert.match(upgrade.reason, /existing media and progress are preserved/);
+  assert.match(upgrade.reason, /Installed release: Transformers 2007 1080p WEB-DL/);
+  assert.match(upgrade.reason, /Candidate: Transformers 2007 2160p HDR10/);
+  assert.ok(upgrade.reason.includes(upgrade.candidate?.key.slice(0, 12) ?? "missing-key"));
   assert.ok(upgrade.warnings.some((warning) => /permissions and authorization/.test(warning)));
 
   const real = decide({ data: film, season: 1, units: [1] }, [candidate])[0];
@@ -175,6 +178,42 @@ test("movie collection upgrades are advisory, strictly better, and preserve Crit
   });
   assert.equal(unknownInstalled.recommendations.length, 0);
   assert.ok(unknownInstalled.notes.some((note) => /metadata is missing/.test(note)));
+  assert.ok(unknownInstalled.notes.some((note) => /Add release name, size or bitrate evidence/.test(note)));
+
+  const equalQuality = evaluateQuality(film, equalHit).quality;
+  const notBetter = recommendCollection({
+    title: film,
+    units: [1],
+    owned: [{ unit: 1, quality: equalQuality }],
+    discovered: [equalHit],
+  });
+  assert.equal(notBetter.recommendations.length, 0);
+  assert.ok(
+    notBetter.notes.some(
+      (note) =>
+        /no strictly better compatible candidate/.test(note) &&
+        note.includes("installed quality " + equalQuality) &&
+        note.includes("best compatible quality"),
+    ),
+  );
+
+  const pendingHeld = recommendCollection({
+    title: title("demo-manga"),
+    units: [1],
+    owned: [{ unit: 1, state: "held" }],
+    discovered: [],
+  });
+  assert.deepEqual(pendingHeld.pendingUnits, [1]);
+  assert.deepEqual(pendingHeld.missingUnits, []);
+  assert.ok(
+    pendingHeld.notes.some(
+      (note) =>
+        /Unit 1 is already pending; no duplicate recommendation/.test(note) &&
+        /Current state: held/.test(note) &&
+        /Resolve the hold before retrying/.test(note),
+    ),
+  );
+  assert.ok(pendingHeld.recommendations.every((row) => row.advisory && !row.automatic));
 
   const criterion = hit("criterion", "Transformers 2007 Criterion 1080p", { bytes: gb(10) });
   const criterionAdvice = recommendCollection({

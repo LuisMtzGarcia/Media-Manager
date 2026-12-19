@@ -180,6 +180,7 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
   const notes: string[] = [];
   const installed = new Map<number, OwnedEntry>();
   const pending = new Set<number>();
+  const pendingStates = new Map<number, string>();
   for (const entry of input.owned ?? []) {
     if (!positiveInteger(entry.unit)) continue;
     const state = entryState(entry);
@@ -191,17 +192,31 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
         const newQuality = finiteQuality(entry.quality);
         if ((newQuality ?? -1) > (oldQuality ?? -1)) installed.set(entry.unit, entry);
       }
-    } else if (state === "pending") pending.add(entry.unit);
+    } else if (state === "pending") {
+      pending.add(entry.unit);
+      if (!pendingStates.has(entry.unit))
+        pendingStates.set(entry.unit, (entry.state ?? "pending").trim().toLowerCase());
+    }
   }
+  const effectivePending = new Set([...pending].filter((unit) => !installed.has(unit)));
   const installedUnits = [...installed.keys()].sort((a, b) => a - b);
-  const pendingUnits = [...pending].filter((unit) => desired.includes(unit)).sort((a, b) => a - b);
-  const missingUnits = desired.filter((unit) => !installed.has(unit) && !pending.has(unit));
+  const pendingUnits = [...effectivePending]
+    .filter((unit) => desired.includes(unit))
+    .sort((a, b) => a - b);
+  const missingUnits = desired.filter((unit) => !installed.has(unit) && !effectivePending.has(unit));
   const discovered = input.discovered ?? [];
   const recommendations: CollectionRecommendation[] = [];
 
   for (const unit of desired) {
-    if (pending.has(unit)) {
-      notes.push("Unit " + unit + " is already pending; no duplicate recommendation.");
+    if (effectivePending.has(unit)) {
+      const pendingState = pendingStates.get(unit);
+      notes.push(
+        "Unit " +
+          unit +
+          " is already pending; no duplicate recommendation." +
+          (pendingState && pendingState !== "pending" ? " Current state: " + pendingState + "." : "") +
+          (pendingState === "held" ? " Resolve the hold before retrying." : ""),
+      );
       continue;
     }
     const target: Target = {
@@ -211,7 +226,8 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
       ...(input.edition ? { edition: input.edition } : {}),
       ...(input.requested ? { requested: input.requested } : {}),
     };
-    const verdicts = decide(target, discovered).filter(
+    const allVerdicts = decide(target, discovered);
+    const verdicts = allVerdicts.filter(
       (verdict): verdict is Verdict & { outcome: "review" | "eligible" } =>
         usable(verdict) && verdict.units.includes(unit),
     );
@@ -246,11 +262,30 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
             unit +
             " is missing; candidate " +
             best.hit.name.slice(0, 100) +
-            " is available for review. Advisory only; no transfer or approval was started.",
+            " is available for review." +
+            (best.hit.grant
+              ? " Existing authorization still requires explicit approval."
+              : " Verify permissions and authorization first.") +
+            " Advisory only; no transfer or approval was started.",
           candidate: candidateInfo(best),
           warnings: candidateWarnings(best),
         });
       } else {
+        const rejected = allVerdicts.filter((verdict) => verdict.outcome === "reject").length;
+        const uncovered = allVerdicts.filter(
+          (verdict) => verdict.outcome !== "reject" && !verdict.units.includes(unit),
+        ).length;
+        const gaps = [
+          ...(rejected ? [rejected + " rejected or incompatible"] : []),
+          ...(uncovered ? [uncovered + " did not cover unit " + unit] : []),
+        ];
+        const detail = discovered.length
+          ? " Reviewed " +
+            discovered.length +
+            " stored candidate(s)" +
+            (gaps.length ? ": " + gaps.join(", ") : " for unit coverage") +
+            "."
+          : " No stored candidates were found for this unit.";
         recommendations.push({
           unit,
           kind: "missing",
@@ -260,7 +295,9 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
           reason:
             "Unit " +
             unit +
-            " is missing and no compatible candidate was found. Search again later. Advisory only.",
+            " is missing and no compatible candidate was found." +
+            detail +
+            " Search again later or check /searches and /results. Advisory only.",
           warnings: ["No automatic discovery or acquisition was started."],
         });
       }
@@ -270,18 +307,37 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
     const entry = installed.get(unit)!;
     const installedScore = installedQuality(input.title, entry, input.edition);
     if (installedScore === undefined) {
-      notes.push("Unit " + unit + ": installed quality metadata is missing; upgrade not recommended.");
+      notes.push(
+        "Unit " +
+          unit +
+          ": installed quality metadata is missing; upgrade not recommended. Add release name, size or bitrate evidence before expecting upgrade advice.",
+      );
       continue;
     }
     const usableCandidates = verdicts.filter(compatible);
     const better = usableCandidates.find((verdict) => verdict.quality > installedScore);
     if (!better) {
-      const skipped = discovered.length
-        ? "no strictly better compatible candidate"
-        : "no discovered candidates";
-      notes.push("Unit " + unit + ": retained installed release (" + skipped + ").");
+      let retained: string;
+      if (!discovered.length) retained = "no discovered candidates";
+      else if (!usableCandidates.length) retained = "no compatible candidate covers this unit";
+      else {
+        const top = usableCandidates[0];
+        retained =
+          "no strictly better compatible candidate (installed quality " +
+          installedScore +
+          ", best compatible quality " +
+          top.quality +
+          ")";
+      }
+      notes.push("Unit " + unit + ": retained installed release (" + retained + ").");
       continue;
     }
+    const installedRelease = [
+      entry.name ? entry.name.slice(0, 100) : "",
+      entry.edition ? "edition " + entry.edition.slice(0, 60) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     recommendations.push({
       unit,
       kind: "upgrade",
@@ -295,7 +351,17 @@ export function recommendCollection(input: CollectionInput): CollectionAdvice {
         better.quality +
         " (" +
         better.ranking.summary +
-        "). Advisory review only; existing media and progress are preserved and no automatic replacement occurs.",
+        ")." +
+        (installedRelease ? " Installed release: " + installedRelease + "." : "") +
+        " Candidate: " +
+        better.hit.name.slice(0, 100) +
+        " · key " +
+        better.key.slice(0, 12) +
+        " · " +
+        better.outcome +
+        " · " +
+        (better.hit.grant ? "authorized; explicit confirmation still required" : "authorization required") +
+        ". Advisory review only; existing media and progress are preserved and no automatic replacement occurs.",
       candidate: candidateInfo(better),
       installed: {
         unit,
@@ -416,7 +482,9 @@ export function recommendEditionCollection(input: EditionCollectionInput): Editi
           automatic: false,
           requiresConfirmation: true,
           reason:
-            "Unit " + unit + " is missing and no eligible released edition is available. Advisory only.",
+            "Unit " +
+            unit +
+            " is missing and no eligible released edition is available (future, special or wrong-language editions are not offered). Advisory only.",
         });
       }
       continue;
@@ -434,7 +502,7 @@ export function recommendEditionCollection(input: EditionCollectionInput): Editi
         reason:
           "Installed quality for unit " +
           unit +
-          " is unknown; cannot recommend an upgrade safely.",
+          " is unknown; cannot recommend an upgrade safely. Record the installed edition or quality evidence before retrying.",
       });
       continue;
     }
@@ -458,12 +526,23 @@ export function recommendEditionCollection(input: EditionCollectionInput): Editi
           bestEdition.quality +
           " above installed quality " +
           installedEntry.quality +
+          (installedEntry.edition
+            ? " (installed edition " + installedEntry.edition + ")"
+            : " (installed edition not recorded)") +
           ". Advisory review only; existing files and reading progress are preserved and no automatic replacement occurs.",
       });
     } else {
       unchanged.push(unit);
       if (bestEdition.quality < installedEntry.quality)
-        notes.push("Unit " + unit + ": higher-quality installed edition retained; no downgrade.");
+        notes.push(
+          "Unit " +
+            unit +
+            ": higher-quality installed edition retained (installed quality " +
+            installedEntry.quality +
+            ", best eligible " +
+            bestEdition.quality +
+            "); no downgrade.",
+        );
     }
   }
 

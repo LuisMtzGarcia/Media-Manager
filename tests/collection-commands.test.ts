@@ -373,12 +373,17 @@ test("local and Telegram collection commands are bounded, advisory and leak no p
     /Read-only advice only: no download, approval, replacement or deletion is started/,
   );
   assert.match(local.text, /Desired 1-4 · installed 1 · pending 2 · missing 3-4/);
-  assert.match(local.text, /Upgrade unit 1:/);
+  assert.match(
+    local.text,
+    /Upgrade unit 1: installed Harbor Lights S02E01 720p WEB-DL\.mkv · quality \d+ candidate Harbor Lights S02E01 2160p HDR10 BluRay · key [a-f0-9]{12} · review · quality \d+/,
+  );
   assert.match(local.text, /no automatic replacement/);
   assert.match(local.text, /existing media and progress are preserved/);
   assert.match(local.text, /candidate Harbor Lights S02E03 1080p WEB-DL/);
+  assert.match(local.text, /Verify permissions and authorization before acquisition/);
   assert.match(local.text, /Missing unit 4:/);
   assert.match(local.text, /no compatible candidate/);
+  assert.match(local.text, /Reviewed 2 stored candidate\(s\): 2 rejected or incompatible/);
   assert.match(local.text, /Unit 2 is already pending; no duplicate recommendation/);
   assert.ok(!/Upgrade unit 2|Missing unit 2/.test(local.text));
   for (const marker of [PRIVATE_SOURCE, PRIVATE_REF, PRIVATE_HASH])
@@ -601,6 +606,99 @@ test("collection input validation rejects malformed commands and ambiguous title
   assert.ok(command.test("/collection Harbor Lights"));
   assert.ok(command.test("/collection"));
   assert.ok(!command.test("/collectionx Harbor Lights"));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection advice handles season words, empty seasons, held units and malformed edition dates", async () => {
+  const state = new MemoryState();
+  state.titles.set("season-title", {
+    id: "season-title",
+    name: "A Season to Remember",
+    year: 2026,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("empty-seasons", {
+    id: "empty-seasons",
+    name: "Empty Seasons",
+    year: 2026,
+    kind: "tv",
+    aliases: [],
+    seasons: [],
+  });
+  state.titles.set("held-show", {
+    id: "held-show",
+    name: "Held Show",
+    year: 2026,
+    kind: "tv",
+    aliases: [],
+    seasons: [{ released: 2 }],
+  });
+  const heldRequest = state.addRequest("local", "held-show", 1, [1]);
+  state.addSearch(heldRequest, 1, 10);
+  state.addAsset({
+    title: "held-show",
+    season: 1,
+    unit: 1,
+    state: "held",
+    bytes: "1000",
+  });
+  const mangaRequest = state.addRequest("local", "demo-manga", 1, [1]);
+  state.addSearch(mangaRequest, 1, 10);
+  const mangaVolume = state.addAsset({
+    title: "demo-manga",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "7000000",
+  });
+  state.addSource(mangaVolume.id, "synthetic/Paper Comet v1.cbz", "v1");
+  state.editions.push(
+    {
+      title: "demo-manga",
+      id: "v1",
+      format: "volume",
+      language: "en",
+      quality: 80,
+      volume_number: 1,
+      first_unit: 1,
+      last_unit: 1,
+      released: "2021-01-01",
+    },
+    {
+      title: "demo-manga",
+      id: "bad-date",
+      format: "volume",
+      language: "en",
+      quality: 99,
+      volume_number: 2,
+      first_unit: 2,
+      last_unit: 2,
+      released: "2020-13-99",
+    },
+  );
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const seasonal = await requests.handle("local", "season-word-1", "/collection A Season to Remember");
+  assert.match(seasonal.text, /A Season to Remember \(2026, movie\) · season 1 · advisory only/);
+  assert.match(seasonal.text, /Missing unit 1:/);
+  const empty = await requests.handle("local", "empty-seasons-1", "/collection Empty Seasons");
+  assert.match(empty.text, /Empty Seasons \(2026, tv\) has no listed seasons/);
+  assert.ok(!/Available seasons: 1-0/.test(empty.text));
+  const held = await requests.handle("local", "held-unit-1", "/collection Held Show");
+  assert.match(
+    held.text,
+    /Desired 1-2 · installed none · pending 1 · missing 2/,
+  );
+  assert.match(
+    held.text,
+    /Unit 1 is already pending; no duplicate recommendation\. Current state: held\. Resolve the hold before retrying\./,
+  );
+  assert.match(held.text, /Missing unit 2:/);
+  const dated = await requests.handle("local", "bad-date-1", "/collection Paper Comet");
+  assert.match(dated.text, /1 stored edition row\(s\) had unusable metadata and were ignored/);
+  assert.ok(!dated.text.includes("bad-date"));
   assert.equal(state.domainSnapshot(), before);
   assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
 });
