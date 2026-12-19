@@ -132,7 +132,7 @@ function readySnapshot(): Snapshot {
       ],
     },
     komga: {
-      server: { bindAddress: "0.0.0.0", port: 25601, claimed: true },
+      server: { bindAddress: "127.0.0.1", port: 25601, claimed: true },
       launcher: { scanCron: "disabled", checkNewVersion: false },
       libraries: [komgaLibrary("Comics"), komgaLibrary("Manga")],
     },
@@ -368,7 +368,7 @@ test("jellyfin startup and library failures", () => {
 });
 
 test("komga private failures", () => {
-  for (const bindAddress of ["8.8.8.8", "example.com", "::", "10.0.0.0/8", "192.168.1.256"]) {
+  for (const bindAddress of ["0.0.0.0", "8.8.8.8", "example.com", "::", "10.0.0.0/8", "192.168.1.256"]) {
     expectFailed(
       mutate((snapshot) => {
         snapshot.komga.server.bindAddress = bindAddress;

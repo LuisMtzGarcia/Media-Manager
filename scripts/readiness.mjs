@@ -1,4 +1,5 @@
 // Offline read-only readiness check for Jellyfin/Komga private access and safe startup.
+// Checks configuration only, not reachability, firewall rules, or live network exposure.
 // Usage: node scripts/readiness.mjs < snapshot.json
 // Reads a bounded synthetic settings snapshot from stdin and writes a JSON report to stdout.
 // Exit 0 = ready, 1 = checks failed, 2 = invalid input. No filesystem, network or service access.
@@ -151,7 +152,7 @@ function isAllowedLocalAddress(value) {
 }
 
 function isAllowedBindAddress(value) {
-  return value === "127.0.0.1" || value === "0.0.0.0" || isRfc1918(value);
+  return value === "127.0.0.1" || isRfc1918(value);
 }
 
 function isExactNameSet(names, expected) {
