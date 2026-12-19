@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { bounded, type MetadataProvider } from "./providers";
-import type { Title } from "./catalog";
+import { distance, normalize, type Title } from "./catalog";
 
 const filmTypes = new Set(["Q11424", "Q24869", "Q202866", "Q17517379", "Q917641", "Q506240"]);
 const id = z.string().regex(/^Q[1-9]\d{0,11}$/);
@@ -49,6 +49,45 @@ function splitYear(query: string): { base: string; year?: number } {
   return { base, year };
 }
 
+// Compact natural spellings can omit a word break and one repeated final letter
+// ("raygun" for Ray Gunn). Keep lookup variants small and stop at the first term
+// that yields a credible film match so public requests stay bounded.
+function variants(query: string): string[] {
+  const terms = [query];
+  if (!/^[\p{L}\p{N}]{5,24}$/u.test(query)) return terms;
+  const seen = new Set([query.toLowerCase()]);
+  const add = (value: string) => {
+    const key = value.toLowerCase();
+    if (terms.length < 6 && !seen.has(key)) {
+      seen.add(key);
+      terms.push(value);
+    }
+  };
+  const chars = Array.from(query);
+  const last = chars.at(-1)?.toLowerCase();
+  const previous = chars.at(-2)?.toLowerCase();
+  if (chars.length > 2 && last === previous) add(query.slice(0, -1));
+  const positions = Array.from({ length: chars.length - 1 }, (_, i) => i + 1).sort(
+    (a, b) => Math.abs(a - chars.length / 2) - Math.abs(b - chars.length / 2) || a - b,
+  );
+  for (const p of positions) add(`${query.slice(0, p)} ${query.slice(p)}`);
+  return terms;
+}
+function similarTitle(query: string, title: Title) {
+  const needle = normalize(query);
+  if (!needle) return false;
+  const repeated = (value: string) => value.length > 1 && value.at(-1) === value.at(-2);
+  const collapse = (value: string) => (repeated(value) ? value.slice(0, -1) : value);
+  return [title.name, ...title.aliases].some((name) => {
+    const candidate = normalize(name);
+    if (!candidate) return false;
+    return (
+      candidate === needle ||
+      collapse(candidate) === collapse(needle) ||
+      distance(needle, candidate) <= Math.floor(needle.length * 0.22)
+    );
+  });
+}
 // Public entity search is only a shortlist. Require film type and a release date on the same item.
 export class FilmMetadata implements MetadataProvider {
   constructor(private http: typeof fetch = fetch) {}
@@ -67,10 +106,8 @@ export class FilmMetadata implements MetadataProvider {
     if (data?.error) throw Error("PROVIDER_HTTP");
     return data;
   }
-  async search(query: string): Promise<Title[]> {
-    if (!query.trim() || query.length > 120) throw Error("INVALID_QUERY");
-    const { base, year } = splitYear(query.trim());
-    const result = await this.api({ action: "wbsearchentities", limit: "24", search: base });
+  private async retrieve(term: string, year?: number): Promise<Title[]> {
+    const result = await this.api({ action: "wbsearchentities", limit: "24", search: term });
     const keys = [
       ...new Set(
         z
@@ -122,12 +159,28 @@ export class FilmMetadata implements MetadataProvider {
         return row.success && row.data.value !== name ? [row.data.value] : [];
       });
       titles.push({
-        id: "wikidata:" + key,
+        id: `wikidata:${key}`,
         kind: "movie",
         name,
         year: release,
         aliases: [...new Set(other)].slice(0, 8),
       });
+    }
+    return titles;
+  }
+  async search(query: string): Promise<Title[]> {
+    if (!query.trim() || query.length > 120) throw Error("INVALID_QUERY");
+    const { base, year } = splitYear(query.trim());
+    const titles: Title[] = [];
+    const seen = new Set<string>();
+    for (const term of variants(base)) {
+      const found = await this.retrieve(term, year);
+      for (const title of found)
+        if (!seen.has(title.id)) {
+          seen.add(title.id);
+          titles.push(title);
+        }
+      if (found.some((title) => similarTitle(base, title))) break;
     }
     return titles;
   }

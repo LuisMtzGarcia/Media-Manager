@@ -24,6 +24,33 @@ export function metadataProvider(name: string): MetadataProvider {
       return new Metadata(name.toLowerCase());
   }
 }
+type MovieRequest = { query: string; local: string; subtitles?: string };
+// Natural movie requests keep the movie kind for ranking and retain an explicit
+// subtitle requirement for the confirmation prompt. Edition words stay in the query.
+export function movieRequest(raw: string): MovieRequest | undefined {
+  const text = raw.trim();
+  if (!/^(?:please\s+)?(?:download|get|find|fetch|add)\s+/i.test(text)) return;
+  const kind = text.match(/\b(movie|film)\b/i);
+  if (!kind) return;
+  let base = text.replace(/^(?:please\s+)?(?:download|get|find|fetch|add)\s+(?:the\s+)?/i, "");
+  let subtitles: string | undefined;
+  const withLanguage =
+    /\s*\bwith\s+((?:(?:latin\s+american|latino|latina|mexican|castilian)\s+)?(spanish|english))\s+(?:subs?|subtitles?)\b\.?/i;
+  const subsThenLanguage =
+    /\s*\bwith\s+(?:subs?|subtitles?)\s+(?:in\s+)?((?:(?:latin\s+american|latino|latina|mexican|castilian)\s+)?(spanish|english))\b\.?/i;
+  const sub = base.match(withLanguage) ?? base.match(subsThenLanguage);
+  if (sub) {
+    subtitles = `${/\bspanish\b/i.test(sub[2]) ? "Spanish" : "English"} subtitles required`;
+    base = base.replace(sub[0], " ").trim();
+  }
+  const query = base
+    .replace(/\b(?:movie|film)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,;:.!?-]+|[\s,;:.!?-]+$/g, "")
+    .trim();
+  if (!query || query.length > 120) return;
+  return { query, local: `${query} ${kind[1].toLowerCase()}`, subtitles };
+}
 export class Requests {
   constructor(
     private state: State,
@@ -46,6 +73,8 @@ export class Requests {
       .match(/^\/lookup\s+(movie|anime|manga|anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
     let found: string[] | undefined;
     let lookupError: string | undefined;
+    let movieError: string | undefined;
+    const movie = !lookup ? movieRequest(raw.trim()) : undefined;
     const followup =
       process.env.TMDB_TOKEN &&
       raw
@@ -53,7 +82,7 @@ export class Requests {
         .match(
           /^(?:(?:download|get)\s+)?(?:the\s+)?(next season|(?:first|second|third) season|season\s+(\d{1,3})|rest|continue|more|finish(?: the season)?)\s*[.!]?$/i,
         );
-    if (lookup || followup) {
+    if (lookup || followup || movie) {
       const cached = await this.state.pool.query(
         "select reply from messages where actor=$1 and mid=$2",
         [actor, mid],
@@ -99,6 +128,19 @@ export class Requests {
             : "Metadata provider unavailable.";
       }
     }
+    if (movie) {
+      const local = await this.state.search(this.state.pool as unknown as PoolClient, movie.local);
+      if (!local.length) {
+        try {
+          await enrich(this.state, this.provider("movie"), movie.query);
+        } catch (error) {
+          movieError =
+            error instanceof Error && /^(METRON_CONFIG|TMDB_CONFIG|RATE_LIMIT)$/.test(error.message)
+              ? error.message
+              : "Metadata provider unavailable.";
+        }
+      }
+    }
     return this.state.tx(async (db) => {
       await db.query("insert into conversations(actor) values($1) on conflict do nothing", [actor]);
       const ctx: Context = (
@@ -132,7 +174,8 @@ export class Requests {
             ).rows.map((r) => r.data),
           );
       } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
-      if (lookupError && found?.length) result.text += "\n" + lookupError;
+      if (lookupError && found?.length) result.text += `\n${lookupError}`;
+      if (movieError) result.text += `\n${movieError}`;
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
@@ -209,11 +252,14 @@ export class Requests {
         : more || one
           ? (ctx.season ?? 1)
           : 1;
-    const clean = text
-      .replace(explicit?.[0] ?? "", "")
-      .replace(one?.[0] ?? "", "")
-      .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
-      .trim();
+    const movie = movieRequest(text);
+    const clean = movie
+      ? movie.local
+      : text
+          .replace(explicit?.[0] ?? "", "")
+          .replace(one?.[0] ?? "", "")
+          .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
+          .trim();
     const contextual = next || more || ((explicit || one) && !clean);
     const items =
       selected ??
@@ -266,7 +312,8 @@ export class Requests {
             ? " · xkcd.com download (4-issue sampler, CC BY-NC)"
             : t.generated
               ? " · generated sample"
-              : " · search for sources"),
+              : " · search for sources") +
+          (movie?.subtitles ? " · " + movie.subtitles : ""),
       );
     }
     if (!choices.length) return { text: "No matching released units. Check the season or issue." };
