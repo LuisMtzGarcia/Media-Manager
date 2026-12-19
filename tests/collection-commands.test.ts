@@ -37,6 +37,8 @@ type AssetRow = {
   covered_by?: string | null;
 };
 type SourceRow = { asset: string; source_name: string; edition_id?: string | null };
+type StepRow = { asset: string; request: string; state: string };
+type PostTransferRow = { asset: string; request: string; state: string; error?: string | null };
 type EditionRow = {
   title: string;
   id: string;
@@ -65,6 +67,8 @@ class MemoryState {
   readonly discoveries: DiscoveryRow[] = [];
   readonly assets: AssetRow[] = [];
   readonly sources: SourceRow[] = [];
+  readonly steps: StepRow[] = [];
+  readonly postTransfers: PostTransferRow[] = [];
   readonly editions: EditionRow[] = [];
   readonly statements: { sql: string; params: unknown[] }[] = [];
   readonly pool = {
@@ -94,6 +98,8 @@ class MemoryState {
         discoveries: this.discoveries,
         assets: this.assets,
         sources: this.sources,
+        steps: this.steps,
+        postTransfers: this.postTransfers,
         editions: this.editions,
       }),
     );
@@ -155,6 +161,14 @@ class MemoryState {
     this.sources.push({ asset, source_name, ...(edition_id ? { edition_id } : {}) });
   }
 
+  addStep(asset: string, request: string, state: string) {
+    this.steps.push({ asset, request, state });
+  }
+
+  addPostTransfer(asset: string, request: string, state: string, error?: string) {
+    this.postTransfers.push({ asset, request, state, ...(error ? { error } : {}) });
+  }
+
   private ok(rows: unknown[] = [], rowCount = rows.length) {
     return { rows, rowCount };
   }
@@ -202,13 +216,21 @@ class MemoryState {
         .map(({ title }) => ({ data: title }));
       return this.ok(rows);
     }
-    if (lower.startsWith("select a.unit,a.state,a.bytes,s.source_name,s.edition_id from assets a")) {
+    if (lower.startsWith("select a.unit,a.state,a.bytes,s.source_name,s.edition_id")) {
       const actor = String(p[0]);
       const title = String(p[1]);
       const season = Number(p[2]);
       const limit = Number(p[3]);
       const requestScoped = /r\.actor=\$1/.test(sql);
       const followScoped = /f\.actor=\$1/.test(sql);
+      const ownedRequest = (requestId: string) =>
+        this.requests.some(
+          (request) =>
+            request.id === requestId &&
+            request.actor === actor &&
+            request.title === title &&
+            request.season === season,
+        );
       const rows = this.assets
         .filter(
           (asset) =>
@@ -235,12 +257,21 @@ class MemoryState {
         .slice(0, limit)
         .map((asset) => {
           const source = this.sources.find((entry) => entry.asset === (asset.covered_by ?? asset.id));
+          const step = this.steps.find(
+            (entry) => entry.asset === asset.id && ownedRequest(entry.request),
+          );
+          const post = this.postTransfers.find(
+            (entry) => entry.asset === asset.id && ownedRequest(entry.request),
+          );
           return {
             unit: asset.unit,
             state: asset.state,
             bytes: asset.bytes ?? null,
             source_name: source?.source_name ?? null,
             edition_id: source?.edition_id ?? null,
+            step_state: step?.state ?? null,
+            post_state: post?.state ?? null,
+            post_error: post?.error ?? null,
           };
         });
       return this.ok(rows);
@@ -699,6 +730,60 @@ test("collection advice handles season words, empty seasons, held units and malf
   const dated = await requests.handle("local", "bad-date-1", "/collection Paper Comet");
   assert.match(dated.text, /1 stored edition row\(s\) had unusable metadata and were ignored/);
   assert.ok(!dated.text.includes("bad-date"));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection reports owner-scoped staged held movie state without marking it missing or leaking to another actor", async () => {
+  const state = new MemoryState();
+  const owner = "telegram:42";
+  const other = "telegram:99";
+  const ownerRequest = state.addRequest(owner, "tmdb:1858", 1, [1]);
+  state.addSearch(ownerRequest, 1, 10);
+  const otherRequest = state.addRequest(other, "tmdb:1858", 1, [1]);
+  state.addSearch(otherRequest, 1, 10);
+  const asset = state.addAsset({
+    title: "tmdb:1858",
+    season: 1,
+    unit: 1,
+    state: "needs_source",
+    bytes: "0",
+  });
+  state.addStep(asset.id, ownerRequest, "prestaged");
+  state.addPostTransfer(asset.id, ownerRequest, "held", "RIGHTS_REVIEW");
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const ownerReply = await requests.handle(owner, "held-movie-1", "/collection tmdb:1858");
+  assert.match(ownerReply.text, /Transformers \(2007, movie\) · season 1 · advisory only/);
+  assert.match(ownerReply.text, /Desired 1 · installed none · pending 1 · missing none/);
+  assert.match(ownerReply.text, /No missing-unit or upgrade recommendations/);
+  assert.ok(!/Missing unit 1/.test(ownerReply.text));
+  assert.ok(!/no compatible candidate/.test(ownerReply.text));
+  assert.match(ownerReply.text, /Unit 1 is already pending; no duplicate recommendation/);
+  assert.match(
+    ownerReply.text,
+    /Transfer staged\/completed: acquisition step prestaged; post-transfer held/,
+  );
+  assert.match(ownerReply.text, /Hold reason: RIGHTS_REVIEW/);
+  assert.match(ownerReply.text, /Not missing; resolve the hold before retrying/);
+  const ownedSql = state.statements.find((entry) => /from assets a/i.test(entry.sql))?.sql ?? "";
+  assert.match(
+    ownedSql,
+    /left join acquisition_steps st on st\.asset=a\.id and exists \(select 1 from searches se join requests sr on sr\.id=se\.request where se\.request=st\.request and sr\.actor=\$1 and sr\.title=a\.title and sr\.season=a\.season\)/,
+  );
+  assert.match(
+    ownedSql,
+    /left join post_transfers pt on pt\.asset=a\.id and exists \(select 1 from searches se join requests pr on pr\.id=se\.request where se\.request=pt\.request and pr\.actor=\$1 and pr\.title=a\.title and pr\.season=a\.season\)/,
+  );
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+
+  const otherReply = await requests.handle(other, "held-movie-other-1", "/collection tmdb:1858");
+  assert.match(otherReply.text, /Desired 1 · installed none · pending none · missing 1/);
+  assert.match(otherReply.text, /Missing unit 1:/);
+  assert.ok(
+    !/prestaged|RIGHTS_REVIEW|post-transfer held|Transfer staged|already pending/.test(otherReply.text),
+  );
   assert.equal(state.domainSnapshot(), before);
   assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
 });
