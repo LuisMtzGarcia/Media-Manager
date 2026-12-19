@@ -1,8 +1,13 @@
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
-& "$PSScriptRoot\volume.ps1"
-$listener=Get-NetTCPConnection -LocalPort 25601 -State Listen
-if($listener.LocalAddress -ne '127.0.0.1' -or $listener.OwningProcess -ne (Get-Content .runtime/komga.pid)){throw 'Unexpected server'}
+. "$PSScriptRoot\service-recovery.ps1"
+& "$PSScriptRoot\volume.ps1" | Out-Null
+$javaPath=Join-Path $PWD '.tools\java\bin\java.exe'
+if(!(Test-Path -LiteralPath $javaPath -PathType Leaf)){throw 'Unexpected server'}
+$javaPath=(Resolve-Path -LiteralPath $javaPath).Path
+try{
+    $null=Assert-RecoveryServiceListener -Name 'Komga' -Port 25601 -PidFile (Join-Path $PWD '.runtime\komga.pid') -ExpectedPath $javaPath -RequiredTokens @('komga.jar','--server.port=25601') -RequirePidMatch
+}catch{throw 'Unexpected server'}
 $base='http://127.0.0.1:25601/api/v1'
 $email='manager@localhost.invalid'
 $secret=(Get-Content .env | Where-Object {$_ -like 'KOMGA_PASSWORD=*'}) -replace '^KOMGA_PASSWORD=',''

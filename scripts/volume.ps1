@@ -1,22 +1,32 @@
 param([switch]$Enroll)
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
-$drive=Get-Volume -DriveLetter D
-$disk=Get-Partition -DriveLetter D | Get-Disk
-if($drive.FileSystemLabel -cne 'ExtHDD' -or $drive.FileSystem -ne 'exFAT' -or $disk.BusType -ne 'USB' -or $disk.FriendlyName -notlike 'TOSHIBA*' -or !$disk.SerialNumber -or !$drive.UniqueId -or $drive.HealthStatus -ne 'Healthy'){throw 'Unexpected volume'}
-$identity=[Text.Encoding]::UTF8.GetBytes("$($drive.UniqueId)|$($disk.SerialNumber)|$($drive.Size)")
-$hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($identity))
+. "$PSScriptRoot\service-recovery.ps1"
+try{$drive=Get-Volume -DriveLetter D -ErrorAction Stop}catch{throw 'Storage drive D: unavailable'}
+try{$disk=Get-Partition -DriveLetter D -ErrorAction Stop | Get-Disk -ErrorAction Stop}catch{throw 'Storage disk for D: unavailable'}
+if(!(Test-RecoveryVolumeShape -Drive $drive -Disk $disk)){throw 'Unexpected volume'}
+$hash=Get-RecoveryVolumeHash -UniqueId ([string]$drive.UniqueId) -SerialNumber ([string]$disk.SerialNumber) -Size $drive.Size
 $root='D:\MediaManager'
-if($Enroll -and !(Test-Path .runtime/volume.json)){
-    if(Test-Path $root){throw 'Existing unmanaged root. Refusing enrollment.'}
+$stateFile=Join-Path $PWD '.runtime\volume.json'
+if($Enroll -and !(Test-Path -LiteralPath $stateFile)){
+    if(Test-Path -LiteralPath $root){throw 'Existing unmanaged root. Refusing enrollment.'}
+    $nodePath=Join-Path $PWD '.tools\node-v24.24.0-win-x64\node.exe'
+    if(!(Test-Path -LiteralPath $nodePath)){throw 'Bundled node unavailable for enrollment'}
     $marker=[guid]::NewGuid().ToString()
     New-Item -Type Directory -Path $root | Out-Null
     [IO.File]::WriteAllText("$root\.volume",$marker)
-    $dev=& "$PWD\.tools\node-v24.24.0-win-x64\node.exe" -p "require('node:fs').statSync('D:/MediaManager').dev"
-    @{hash=$hash;marker=$marker;dev=$dev} | ConvertTo-Json | Set-Content .runtime/volume.json
+    $dev=& $nodePath -p "require('node:fs').statSync('D:/MediaManager').dev"
+    if($LASTEXITCODE -or [string]::IsNullOrWhiteSpace([string]$dev)){throw 'Volume device check failed'}
+    @{hash=$hash;marker=$marker;dev=$dev} | ConvertTo-Json | Set-Content -LiteralPath $stateFile
 }
-$expected=Get-Content -Raw .runtime/volume.json | ConvertFrom-Json
-if($hash -cne $expected.hash -or (Get-Item -LiteralPath $root).LinkType -or [IO.File]::ReadAllText("$root\.volume") -cne $expected.marker){throw 'Volume mismatch'}
+if(!(Test-Path -LiteralPath $stateFile -PathType Leaf)){throw 'Volume not enrolled'}
+try{$expected=Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json}catch{throw 'Invalid volume enrollment'}
+$rootItem=Get-Item -LiteralPath $root -ErrorAction SilentlyContinue
+if($null -eq $rootItem){throw 'Volume mismatch'}
+$markerPath=Join-Path $root '.volume'
+if(!(Test-Path -LiteralPath $markerPath -PathType Leaf)){throw 'Volume mismatch'}
+$marker=[IO.File]::ReadAllText($markerPath)
+if(!(Test-RecoveryVolumeEnrollment -Hash $hash -ExpectedHash ([string]$expected.hash) -Marker $marker -ExpectedMarker ([string]$expected.marker) -LinkType ([string]$rootItem.LinkType))){throw 'Volume mismatch'}
 if($Enroll){
     foreach($path in 'Downloads','Downloads\Incomplete','Downloads\Complete','Processing','Quarantine','Library','Library\Movies','Library\TV Shows','Library\Anime Movies','Library\Anime Shows','Library\Comics','Library\Manga','Artwork'){
         $folder=Join-Path $root $path
