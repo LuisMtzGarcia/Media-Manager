@@ -123,7 +123,9 @@ export class Acquisition implements Transport {
       return;
     }
     const { files, t } = existing;
-    if (!files.length || /metaDL|checking/i.test(t.state)) {
+    // Verification is active work; stale byte progress must not look like a stall after restart.
+    if (/checking/i.test(t.state)) return;
+    if (!files.length || /metaDL/i.test(t.state)) {
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }

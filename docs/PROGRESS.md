@@ -199,3 +199,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-18 Pipeline QA integrated on master at be3eb05. Eight offline tests cover movie and TV handoff, duplicate candidates and edition ranking. Rebuilt TypeScript and passed 60/60 offline tests on master. Live import and playback remain unverified.
 
 2026-12-18 Offline service readiness integrated through bad3d27. TypeScript build and 66/66 offline tests passed. Komga wildcard bind fails private bind check. No live exposure or firewall verification.
+
+2026-12-18 Integrated f8d5672. qBittorrent verification stays pending after restart. Metadata and missing-file stall checks retained. TypeScript and offline suite passed. Live restart and library import unverified.
