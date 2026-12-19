@@ -1,12 +1,13 @@
 import type { PoolClient } from "pg";
+import { collectionCommand } from "./collection-commands";
 import { identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 
 export const instructions =
-  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /stage ID KEY CONFIRM or /providers. Use the request ID or its first 8 characters.";
+  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
 export const command =
-  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|stage|providers)(?:\s|$)/i;
+  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|stage|providers|collection)(?:\s|$)/i;
 
 function stagingProgress(row: { state: string; progress: unknown; error?: string | null }) {
   const bytes = Number(row.progress);
@@ -174,6 +175,7 @@ export function describe(
     .slice(0, long ? 2900 : 380);
 }
 export async function control(db: PoolClient, actor: string, input: string): Promise<string> {
+  if (/^\/collection(?:\s|$)/i.test(input.trim())) return collectionCommand(db, actor, input);
   const tokens = input.trim().toLowerCase().split(/\s+/);
   const [op, id = "", key = ""] = tokens;
   if (op === "/stage") {

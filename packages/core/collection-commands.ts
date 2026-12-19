@@ -1,0 +1,645 @@
+import type { PoolClient } from "pg";
+import { label, normalize, parse, resolve, type Kind, type Title } from "./catalog";
+import {
+  type CollectionAdvice,
+  type CollectionRecommendation,
+  type EditionCollectionAdvice,
+  type OwnedEntry,
+  recommendCollection,
+  recommendEditionCollection,
+} from "./collection";
+import type { EditionInput } from "./releases";
+import type { Hit } from "./selection";
+
+// Collection chat advice is owner-scoped and strictly read-only. Every query is
+// bounded, every actor-owned table is filtered by the requesting actor, and the
+// pure collection helpers remain advisory: nothing is approved or downloaded.
+export const collectionUsage =
+  "Use /collection TITLE [season N] (N 1-200) for read-only collection recommendations. TITLE may be a catalog ID or name.";
+
+export const collectionLimits = {
+  input: 500,
+  titleQuery: 120,
+  season: 200,
+  units: 500,
+  owned: 500,
+  discoveries: 80,
+  editions: 500,
+  recommendations: 8,
+  notes: 6,
+  editionRows: 4,
+  outputChars: 3200,
+} as const;
+
+type ParsedCommand = { title: string; season: number };
+type LoadedOwned = {
+  owned: OwnedEntry[];
+  installed: { unit: number; edition?: string }[];
+  skipped: number;
+};
+
+const kinds = new Set<Kind>(["movie", "tv", "anime", "animeMovie", "comic", "manga"]);
+const editionFormats = new Set<EditionInput["format"]>([
+  "issue",
+  "chapter",
+  "volume",
+  "variant",
+  "annual",
+  "collection",
+]);
+
+function hasControl(value: string) {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function stripControl(value: string) {
+  let cleaned = "";
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    cleaned += code < 32 || code === 127 ? " " : character;
+  }
+  return cleaned;
+}
+
+function text(value: unknown, max: number) {
+  if (typeof value !== "string") return undefined;
+  const cleaned = stripControl(value).trim();
+  return cleaned ? cleaned.slice(0, max) : undefined;
+}
+
+function clip(value: string, max: number) {
+  const cleaned = stripControl(value).replace(/\s+/g, " ").trim();
+  return cleaned.length <= max ? cleaned : cleaned.slice(0, Math.max(0, max - 3)).trimEnd() + "...";
+}
+
+function positiveInteger(value: unknown, max = 2_000_000_000) {
+  const number = typeof value === "number" ? value : undefined;
+  return number !== undefined && Number.isSafeInteger(number) && number > 0 && number <= max
+    ? number
+    : undefined;
+}
+
+function nonNegativeInteger(value: unknown, max = 2_000_000_000) {
+  const number = typeof value === "number" ? value : undefined;
+  return number !== undefined && Number.isSafeInteger(number) && number >= 0 && number <= max
+    ? number
+    : undefined;
+}
+
+function finiteNumber(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= min && number <= max ? number : undefined;
+}
+
+function uniqueUnits(values: unknown[]) {
+  return [
+    ...new Set(
+      values
+        .map((value) => positiveInteger(value))
+        .filter((value): value is number => value !== undefined),
+    ),
+  ].sort((a, b) => a - b);
+}
+
+function parseTitle(raw: unknown): Title | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const id = text(value.id, 120);
+  const name = text(value.name, 200);
+  const kind = text(value.kind, 20) as Kind | undefined;
+  const year = positiveInteger(value.year, 9999);
+  if (!id || !name || !kind || !kinds.has(kind) || !year) return undefined;
+  if (value.retired === true) return undefined;
+  const title: Title = {
+    id,
+    name,
+    year,
+    kind,
+    aliases: Array.isArray(value.aliases)
+      ? value.aliases
+          .map((alias) => text(alias, 180))
+          .filter((alias): alias is string => !!alias)
+          .slice(0, 50)
+      : [],
+  };
+  const units = Array.isArray(value.units)
+    ? uniqueUnits(value.units).slice(0, collectionLimits.units)
+    : [];
+  if (units.length) title.units = units;
+  const released = nonNegativeInteger(value.released, 100_000);
+  if (released !== undefined) title.released = released;
+  if (Array.isArray(value.seasons)) {
+    title.seasons = value.seasons.slice(0, collectionLimits.season).map((season) => {
+      if (!season || typeof season !== "object" || Array.isArray(season)) return { released: 0 };
+      const info = season as Record<string, unknown>;
+      const units = Array.isArray(info.units)
+        ? uniqueUnits(info.units).slice(0, collectionLimits.units)
+        : [];
+      const total = nonNegativeInteger(info.total, 100_000);
+      return {
+        released: nonNegativeInteger(info.released, 100_000) ?? 0,
+        ...(total !== undefined ? { total } : {}),
+        ...(units.length ? { units } : {}),
+      };
+    });
+  }
+  if (Array.isArray(value.firstVolume)) {
+    const firstVolume = uniqueUnits(value.firstVolume).slice(0, collectionLimits.units);
+    if (firstVolume.length) title.firstVolume = firstVolume;
+  }
+  if (Array.isArray(value.absoluteOffsets)) {
+    const offsets = value.absoluteOffsets
+      .map((offset) => nonNegativeInteger(offset, 100_000))
+      .filter((offset): offset is number => offset !== undefined)
+      .slice(0, collectionLimits.season);
+    if (offsets.length) title.absoluteOffsets = offsets;
+  }
+  if (value.volumesOnly === true) title.volumesOnly = true;
+  if (value.generated === true) title.generated = true;
+  return title;
+}
+
+function parseCommand(input: string): ParsedCommand | undefined {
+  const raw = input.trim();
+  if (!raw || raw.length > collectionLimits.input || hasControl(raw)) return undefined;
+  const match = raw.match(/^\/collection(?:\s+(.*))?$/i);
+  if (!match) return undefined;
+  let rest = (match[1] ?? "").trim().replace(/\s+/g, " ");
+  if (!rest) return undefined;
+  let season = 1;
+  const seasonMatch = rest.match(/\s+season\s+(\S+)$/i);
+  if (seasonMatch) {
+    if (!/^\d{1,3}$/.test(seasonMatch[1])) return undefined;
+    season = Number(seasonMatch[1]);
+    if (!Number.isSafeInteger(season) || season < 1 || season > collectionLimits.season)
+      return undefined;
+    rest = rest.slice(0, seasonMatch.index).trim();
+  } else if (/\s+season(?:\s|$)/i.test(rest)) {
+    return undefined;
+  }
+  if (!rest || rest.length > collectionLimits.titleQuery) return undefined;
+  return { title: rest, season };
+}
+
+function desiredUnits(title: Title, season: number) {
+  if (title.kind === "movie" || title.kind === "animeMovie") return { units: [1], limited: false };
+  const info = title.seasons?.[season - 1];
+  const explicit = uniqueUnits(info?.units ?? title.units ?? []);
+  if (explicit.length) {
+    return {
+      units: explicit.slice(0, collectionLimits.units),
+      limited: explicit.length > collectionLimits.units,
+    };
+  }
+  const released = nonNegativeInteger(info?.released ?? title.released ?? 0, 1_000_000) ?? 0;
+  const count = Math.min(released, collectionLimits.units);
+  return {
+    units: Array.from({ length: count }, (_, index) => index + 1),
+    limited: released > count,
+  };
+}
+
+function parseHit(raw: unknown): Hit | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const provider = text(value.provider, 60);
+  const ref = text(value.ref, 240);
+  const name = text(value.name, 200);
+  if (!provider || !ref || !name) return undefined;
+  const hit: Hit = { provider, ref, name };
+  const optionalText = (key: string, max: number) => {
+    const parsed = text(value[key], max);
+    if (parsed) (hit as Record<string, unknown>)[key] = parsed;
+  };
+  optionalText("infoHash", 128);
+  optionalText("issuer", 120);
+  optionalText("language", 40);
+  optionalText("origin", 80);
+  optionalText("grant", 128);
+  optionalText("source", 120);
+  optionalText("description", 2048);
+  optionalText("edition", 120);
+  for (const key of [
+    "bytes",
+    "seeds",
+    "selected",
+    "quality",
+    "bitrateKbps",
+    "runtimeMinutes",
+  ] as const) {
+    const parsed = finiteNumber(value[key]);
+    if (parsed !== undefined) hit[key] = parsed;
+  }
+  if (typeof value.extra === "boolean") hit.extra = value.extra;
+  for (const key of ["files", "mirrors"] as const) {
+    if (Array.isArray(value[key])) {
+      const list = value[key]
+        .map((entry) => text(entry, 240))
+        .filter((entry): entry is string => !!entry)
+        .slice(0, 25);
+      if (list.length) hit[key] = list;
+    }
+  }
+  if (Array.isArray(value.coverage)) {
+    const coverage = uniqueUnits(value.coverage).slice(0, collectionLimits.units);
+    if (coverage.length) hit.coverage = coverage;
+  }
+  if (value.volume && typeof value.volume === "object" && !Array.isArray(value.volume)) {
+    const volume = value.volume as Record<string, unknown>;
+    const number = positiveInteger(volume.number);
+    const first = positiveInteger(volume.first);
+    const last = positiveInteger(volume.last);
+    if (number && first && last && last >= first && last - first <= collectionLimits.units)
+      hit.volume = { first, last, number };
+  }
+  return hit;
+}
+
+function parseOwnedRows(rows: unknown[]): LoadedOwned {
+  const owned: OwnedEntry[] = [];
+  const installed: { unit: number; edition?: string }[] = [];
+  let skipped = 0;
+  const seen = new Set<number>();
+  for (const raw of rows.slice(0, collectionLimits.owned)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      skipped++;
+      continue;
+    }
+    const row = raw as Record<string, unknown>;
+    const unit = positiveInteger(row.unit);
+    if (!unit || seen.has(unit)) {
+      skipped++;
+      continue;
+    }
+    seen.add(unit);
+    const state = text(row.state, 40) ?? "available";
+    const bytes = finiteNumber(row.bytes);
+    const source = text(row.source_name, 300);
+    const name = source?.split(/[\\/]/).pop()?.trim().slice(0, 200);
+    const edition = text(row.edition_id, 90);
+    const entry: OwnedEntry = {
+      unit,
+      state,
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(name ? { name } : {}),
+      ...(edition ? { edition } : {}),
+    };
+    owned.push(entry);
+    if (state.trim().toLowerCase() === "available")
+      installed.push({ unit, ...(edition ? { edition } : {}) });
+  }
+  return { owned, installed, skipped };
+}
+
+function parseEditions(rows: unknown[]) {
+  const editions: EditionInput[] = [];
+  let skipped = 0;
+  for (const raw of rows.slice(0, collectionLimits.editions)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      skipped++;
+      continue;
+    }
+    const row = raw as Record<string, unknown>;
+    const id = text(row.id, 90);
+    const format = text(row.format, 20) as EditionInput["format"] | undefined;
+    const language = text(row.language, 12);
+    const quality = nonNegativeInteger(row.quality, 100);
+    const start = positiveInteger(row.start, 100_000);
+    const finish = positiveInteger(row.finish, 100_000);
+    const released = text(row.released, 10);
+    const volume =
+      row.volume === undefined || row.volume === null ? undefined : positiveInteger(row.volume, 100_000);
+    if (
+      !id ||
+      !/^[A-Za-z0-9._-]{1,90}$/.test(id) ||
+      !format ||
+      !editionFormats.has(format) ||
+      !language ||
+      !/^[a-z]{2}(-[A-Z]{2})?$/.test(language) ||
+      quality === undefined ||
+      !start ||
+      !finish ||
+      finish < start ||
+      finish - start > collectionLimits.units ||
+      !released ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(released) ||
+      (format === "volume" && !volume) ||
+      (format !== "volume" && format !== "collection" && start !== finish)
+    ) {
+      skipped++;
+      continue;
+    }
+    editions.push({
+      id,
+      format,
+      language,
+      quality,
+      start,
+      end: finish,
+      released,
+      ...(volume ? { volume } : {}),
+    });
+  }
+  return { editions, skipped };
+}
+
+function formatUnits(values: number[]) {
+  const units = uniqueUnits(values);
+  if (!units.length) return "none";
+  const ranges: string[] = [];
+  let start = units[0];
+  let previous = start;
+  for (const unit of units.slice(1)) {
+    if (unit === previous + 1) {
+      previous = unit;
+      continue;
+    }
+    ranges.push(start === previous ? String(start) : start + "-" + previous);
+    start = previous = unit;
+  }
+  ranges.push(start === previous ? String(start) : start + "-" + previous);
+  const joined = ranges.join(",");
+  return joined.length <= 100 ? joined : joined.slice(0, 97) + "...";
+}
+
+function recommendationLine(recommendation: CollectionRecommendation) {
+  const candidate = recommendation.candidate;
+  if (recommendation.kind === "missing") {
+    if (!candidate)
+      return "Missing unit " + recommendation.unit + ": " + clip(recommendation.reason, 240);
+    return (
+      "Missing unit " +
+      recommendation.unit +
+      ": candidate " +
+      clip(candidate.name, 80) +
+      " · key " +
+      candidate.key.slice(0, 12) +
+      " · " +
+      candidate.outcome +
+      " · quality " +
+      candidate.quality +
+      " · " +
+      clip(candidate.rankingSummary, 100) +
+      " · " +
+      (candidate.authorizationRequired
+        ? "authorization required"
+        : "authorized; confirmation still required") +
+      " · advisory only."
+    );
+  }
+  return (
+    "Upgrade unit " +
+    recommendation.unit +
+    ": " +
+    clip(recommendation.reason, 260) +
+    (recommendation.warnings.length ? " · " + clip(recommendation.warnings.join(" "), 160) : "")
+  );
+}
+
+function editionLines(advice: EditionCollectionAdvice) {
+  const lines: string[] = [];
+  if (advice.missing.length || advice.upgrades.length || advice.requiresReview.length)
+    lines.push(
+      "Editions: missing " +
+        advice.missing.length +
+        " · upgrades " +
+        advice.upgrades.length +
+        " · review " +
+        advice.requiresReview.length +
+        " · unchanged " +
+        advice.unchanged.length,
+    );
+  for (const missing of advice.missing.slice(0, collectionLimits.editionRows))
+    lines.push(
+      "Edition missing unit " +
+        missing.unit +
+        ": " +
+        (missing.edition
+          ? "eligible edition " +
+            clip(missing.edition.id, 90) +
+            " (quality " +
+            missing.edition.quality +
+            ") for review. Advisory only."
+          : clip(missing.reason, 220)),
+    );
+  for (const upgrade of advice.upgrades.slice(0, collectionLimits.editionRows))
+    lines.push("Edition upgrade unit " + upgrade.unit + ": " + clip(upgrade.reason, 260));
+  for (const review of advice.requiresReview.slice(0, collectionLimits.editionRows))
+    lines.push("Edition review unit " + review.unit + ": " + clip(review.reason, 220));
+  const hidden =
+    Math.max(0, advice.missing.length - collectionLimits.editionRows) +
+    Math.max(0, advice.upgrades.length - collectionLimits.editionRows) +
+    Math.max(0, advice.requiresReview.length - collectionLimits.editionRows);
+  if (hidden) lines.push("... and " + hidden + " more edition item(s) not shown.");
+  return lines;
+}
+
+function selectNotes(notes: string[]) {
+  const priority = notes.filter((note) =>
+    /unknown|missing|cannot|pending|skipped|retained|unusable|limited/i.test(note),
+  );
+  const rest = notes.filter((note) => !priority.includes(note));
+  return [...priority, ...rest].slice(0, collectionLimits.notes);
+}
+
+function boundOutput(lines: string[]) {
+  const output: string[] = [];
+  let size = 0;
+  for (const line of lines) {
+    const clipped = clip(line, 460);
+    const cost = clipped.length + (output.length ? 1 : 0);
+    if (size + cost > collectionLimits.outputChars - 40) {
+      output.push("... output truncated at limit.");
+      break;
+    }
+    output.push(clipped);
+    size += cost;
+  }
+  const result = output.join("\n");
+  return result.length <= collectionLimits.outputChars
+    ? result
+    : result.slice(0, collectionLimits.outputChars);
+}
+
+function optionsReply(options: Title[]) {
+  return [
+    "Multiple catalog titles match. Use /collection <id> [season N]:",
+    ...options
+      .slice(0, 5)
+      .map((title, index) => index + 1 + ". " + clip(label(title), 160) + " · " + clip(title.id, 120)),
+  ].join("\n");
+}
+
+async function resolveTitle(db: PoolClient, query: string) {
+  const exact = await db.query<{ data: unknown }>(
+    "select data from titles where id=$1 and data->>'retired' is null limit 1",
+    [query],
+  );
+  const exactTitle = parseTitle(exact.rows[0]?.data);
+  if (exactTitle && exactTitle.id === query) return { title: exactTitle };
+  const needle = normalize(parse(query).query);
+  if (!needle || needle.length > collectionLimits.titleQuery) return {};
+  const rows = await db.query<{ data: unknown }>(
+    "select t.data from titles t join (select title,max(similarity(name,$1)) score from aliases where name % $1 or name=$1 group by title order by score desc,title limit 20) a on a.title=t.id where t.data->>'retired' is null order by a.score desc,t.id limit 20",
+    [needle],
+  );
+  const candidates = rows.rows
+    .slice(0, 20)
+    .map((row) => parseTitle(row.data))
+    .filter((title): title is Title => !!title);
+  const resolved = resolve(query, candidates);
+  if (resolved.length === 1) return { title: resolved[0] };
+  if (resolved.length > 1) return { options: resolved.slice(0, 5) };
+  return {};
+}
+
+export async function collectionCommand(db: PoolClient, actor: string, input: string): Promise<string> {
+  if (typeof actor !== "string" || !actor || actor.length > 200 || hasControl(actor))
+    return "Collection advice unavailable.";
+  const parsed = parseCommand(input);
+  if (!parsed) return collectionUsage;
+  const found = await resolveTitle(db, parsed.title);
+  if (found.options?.length) return optionsReply(found.options);
+  if (!found.title) return "No matching catalog title. " + collectionUsage;
+  const title = found.title;
+  if (title.seasons) {
+    if (parsed.season > title.seasons.length)
+      return (
+        "Season " +
+        parsed.season +
+        " is not listed for " +
+        clip(label(title), 160) +
+        ". Available seasons: 1-" +
+        title.seasons.length +
+        "."
+      );
+  } else if (parsed.season !== 1) {
+    return clip(label(title), 160) + " has no season " + parsed.season + ".";
+  }
+  const desired = desiredUnits(title, parsed.season);
+  if (!desired.units.length)
+    return (
+      "No released units are listed for " +
+      clip(label(title), 160) +
+      " season " +
+      parsed.season +
+      ". Advisory only; nothing was changed."
+    );
+
+  const ownedRows = await db.query(
+    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
+    [actor, title.id, parsed.season, collectionLimits.owned],
+  );
+  const loaded = parseOwnedRows(ownedRows.rows);
+
+  const discoveryRows = await db.query(
+    "select d.release from discoveries d join searches s on s.request=d.request join requests r on r.id=s.request where r.actor=$1 and r.title=$2 and r.season=$3 and d.attempt=s.attempt and not d.rejected and coalesce(d.decision->>'outcome','')<>'reject' order by s.changed desc,d.priority,d.key limit $4",
+    [actor, title.id, parsed.season, collectionLimits.discoveries],
+  );
+  const discovered: Hit[] = [];
+  let skippedDiscoveries = 0;
+  for (const row of discoveryRows.rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      skippedDiscoveries++;
+      continue;
+    }
+    const hit = parseHit((row as { release?: unknown }).release);
+    if (hit) discovered.push(hit);
+    else skippedDiscoveries++;
+  }
+
+  const editionRows =
+    title.kind === "comic" || title.kind === "manga"
+      ? await db.query(
+          "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish,to_char(released,'YYYY-MM-DD') as released from editions where title=$1 order by first_unit,id limit $2",
+          [title.id, collectionLimits.editions],
+        )
+      : { rows: [] };
+  const parsedEditions = parseEditions(editionRows.rows);
+
+  let advice: CollectionAdvice;
+  let editionAdvice: EditionCollectionAdvice | undefined;
+  try {
+    advice = recommendCollection({
+      title,
+      season: parsed.season,
+      units: desired.units,
+      owned: loaded.owned,
+      discovered,
+    });
+    if (parsedEditions.editions.length)
+      editionAdvice = recommendEditionCollection({
+        editions: parsedEditions.editions,
+        installed: loaded.installed,
+        units: desired.units,
+        manga: title.kind === "manga",
+      });
+  } catch {
+    return "Collection advice unavailable for this title. No changes were made.";
+  }
+
+  const extraNotes: string[] = [];
+  if (desired.limited)
+    extraNotes.push(
+      "Desired units were limited to the first " + collectionLimits.units + " released units.",
+    );
+  if (loaded.skipped)
+    extraNotes.push(
+      loaded.skipped + " stored owned-unit row(s) had unusable metadata and were ignored.",
+    );
+  if (skippedDiscoveries)
+    extraNotes.push(
+      skippedDiscoveries + " stored discovery candidate(s) had unusable metadata and were ignored.",
+    );
+  if (parsedEditions.skipped)
+    extraNotes.push(
+      parsedEditions.skipped + " stored edition row(s) had unusable metadata and were ignored.",
+    );
+  if (ownedRows.rows.length >= collectionLimits.owned)
+    extraNotes.push("Owned-unit inspection was limited to " + collectionLimits.owned + " rows.");
+  if (discoveryRows.rows.length >= collectionLimits.discoveries)
+    extraNotes.push(
+      "Candidate inspection was limited to the first " +
+        collectionLimits.discoveries +
+        " stored discoveries.",
+    );
+  if (editionRows.rows.length >= collectionLimits.editions)
+    extraNotes.push("Edition inspection was limited to " + collectionLimits.editions + " rows.");
+
+  const lines = [
+    clip(label(title), 220) + " · season " + parsed.season + " · advisory only",
+    "Read-only advice only: no download, approval, replacement or deletion is started.",
+    "Desired " +
+      formatUnits(advice.desiredUnits) +
+      " · installed " +
+      formatUnits(advice.installedUnits) +
+      " · pending " +
+      formatUnits(advice.pendingUnits) +
+      " · missing " +
+      formatUnits(advice.missingUnits),
+  ];
+  if (advice.recommendations.length) {
+    lines.push("Recommendations (" + advice.recommendations.length + "):");
+    for (const recommendation of advice.recommendations.slice(0, collectionLimits.recommendations))
+      lines.push(recommendationLine(recommendation));
+    const hidden = advice.recommendations.length - collectionLimits.recommendations;
+    if (hidden > 0) lines.push("... and " + hidden + " more recommendation(s) not shown.");
+  } else {
+    lines.push("No missing-unit or upgrade recommendations.");
+  }
+  if (editionAdvice) lines.push(...editionLines(editionAdvice));
+  const allNotes = [...advice.notes, ...(editionAdvice?.notes ?? []), ...extraNotes];
+  const shownNotes = selectNotes(allNotes);
+  if (shownNotes.length) {
+    lines.push("Notes:");
+    for (const note of shownNotes) lines.push("- " + clip(note, 240));
+    if (allNotes.length > shownNotes.length)
+      lines.push("... and " + (allNotes.length - shownNotes.length) + " more note(s) not shown.");
+  }
+  return boundOutput(lines);
+}

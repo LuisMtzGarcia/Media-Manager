@@ -81,6 +81,12 @@ const PENDING_STATES = new Set([
   "staging",
   "pending",
   "transferring",
+  "queued",
+  "running",
+  "published",
+  "retry",
+  "held",
+  "covered",
 ]);
 
 function positiveInteger(value: number) {
