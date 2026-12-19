@@ -221,3 +221,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-19 Integrated 0c968b6 and c7ac313 after fair rotation fix. TypeScript, 141/141 offline tests and isolated PostgreSQL migration twice passed. Live worker handoff not verified.
 
 2026-12-19 Integrated private PostgreSQL backup and restore verification d73c3f9 and 9381f3e. Cleanup preserves unexpected targets without forced disconnects. TypeScript, 11/11 backup tests on Windows PowerShell and bundled pwsh, full offline suite passed. No live backup or restore. Before live acceptance review trusted dump provenance, same-cluster isolation, writer quiescence and native adapter checklist in BACKUP-RECOVERY.md.
+
+2026-12-19 Integrated 629251d and 0c9bb60. Lead verified 4/4 isolated PostgreSQL post-transfer tests with mocked media I/O, TypeScript and 158/158 tracked offline tests. Collection chat command live acceptance pending. Untracked QA subtitle regression excluded.

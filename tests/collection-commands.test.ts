@@ -1,0 +1,635 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PoolClient } from "pg";
+import { catalog, normalize, resolve, type Title } from "../packages/core/catalog";
+import { collectionLimits, collectionUsage } from "../packages/core/collection-commands";
+import { command, control } from "../packages/core/controls";
+import { Requests, type Reply } from "../packages/core/requests";
+import type { Hit } from "../packages/core/selection";
+import type { State } from "../packages/core/state";
+
+type RequestRow = { id: string; actor: string; title: string; season: number; units: number[] };
+type FollowRow = {
+  actor: string;
+  title: string;
+  season: number;
+  requested: number[];
+  downloaded: number[];
+  watched: number[];
+};
+type SearchRow = { request: string; attempt: number; changed: number; phase: string };
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: unknown;
+  decision: { outcome?: string } | null;
+  attempt: number;
+  priority: number;
+  rejected: boolean;
+};
+type AssetRow = {
+  id: string;
+  title: string;
+  season: number;
+  unit: number;
+  state: string;
+  bytes?: string | number | null;
+  covered_by?: string | null;
+};
+type SourceRow = { asset: string; source_name: string; edition_id?: string | null };
+type EditionRow = {
+  title: string;
+  id: string;
+  format: string;
+  language: string;
+  quality: number;
+  volume_number?: number | null;
+  first_unit: number;
+  last_unit: number;
+  released: string;
+};
+
+const PRIVATE_SOURCE = "PRIVATE_SOURCE_TOKEN_9f3";
+const PRIVATE_REF = "PRIVATE_REF_TOKEN_9f3";
+const PRIVATE_HASH = "PRIVATE_HASH_TOKEN_9f3";
+
+// In-memory PostgreSQL stand-in for collection command tests. Only synthetic
+// rows are stored and no network, filesystem or live service is touched.
+class MemoryState {
+  readonly titles = new Map<string, Title>(catalog.map((entry) => [entry.id, structuredClone(entry)]));
+  readonly conversations = new Map<string, Record<string, unknown>>();
+  readonly messages = new Map<string, Reply>();
+  readonly requests: RequestRow[] = [];
+  readonly follows: FollowRow[] = [];
+  readonly searches = new Map<string, SearchRow>();
+  readonly discoveries: DiscoveryRow[] = [];
+  readonly assets: AssetRow[] = [];
+  readonly sources: SourceRow[] = [];
+  readonly editions: EditionRow[] = [];
+  readonly statements: { sql: string; params: unknown[] }[] = [];
+  readonly pool = {
+    query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+  };
+
+  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
+    return fn({
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    } as unknown as PoolClient);
+  }
+
+  async search(_db: PoolClient, text: string) {
+    return resolve(
+      text,
+      [...this.titles.values()].filter((entry) => !entry.retired),
+    );
+  }
+
+  domainSnapshot() {
+    return JSON.stringify(
+      structuredClone({
+        titles: [...this.titles.entries()],
+        requests: this.requests,
+        follows: this.follows,
+        searches: [...this.searches.entries()],
+        discoveries: this.discoveries,
+        assets: this.assets,
+        sources: this.sources,
+        editions: this.editions,
+      }),
+    );
+  }
+
+  domainStatements() {
+    return this.statements.filter((entry) => !/conversations|messages/i.test(entry.sql));
+  }
+
+  addRequest(actor: string, title: string, season: number, units: number[]) {
+    const id = crypto.randomUUID();
+    this.requests.push({ id, actor, title, season, units });
+    return id;
+  }
+
+  addFollow(
+    actor: string,
+    title: string,
+    season: number,
+    requested: number[],
+    downloaded: number[] = [],
+    watched: number[] = [],
+  ) {
+    this.follows.push({ actor, title, season, requested, downloaded, watched });
+  }
+
+  addSearch(request: string, attempt = 1, changed = 1) {
+    const row = { request, attempt, changed, phase: "review" };
+    this.searches.set(request, row);
+    return row;
+  }
+
+  addDiscovery(
+    request: string,
+    key: string,
+    release: unknown,
+    decision: { outcome?: string } | null,
+    priority = 0,
+    extra: { attempt?: number; rejected?: boolean } = {},
+  ) {
+    this.discoveries.push({
+      request,
+      key,
+      release,
+      decision,
+      attempt: extra.attempt ?? 1,
+      priority,
+      rejected: extra.rejected ?? false,
+    });
+  }
+
+  addAsset(row: Omit<AssetRow, "id"> & { id?: string }) {
+    const asset = { ...row, id: row.id ?? crypto.randomUUID() };
+    this.assets.push(asset);
+    return asset;
+  }
+
+  addSource(asset: string, source_name: string, edition_id?: string) {
+    this.sources.push({ asset, source_name, ...(edition_id ? { edition_id } : {}) });
+  }
+
+  private ok(rows: unknown[] = [], rowCount = rows.length) {
+    return { rows, rowCount };
+  }
+
+  private async query(sqlText: string, params: unknown[] = []) {
+    const sql = sqlText.replace(/\s+/g, " ").trim();
+    const lower = sql.toLowerCase();
+    const p = params;
+    this.statements.push({ sql, params: [...p] });
+    if (lower.startsWith("insert into conversations")) {
+      const actor = String(p[0]);
+      if (!this.conversations.has(actor)) this.conversations.set(actor, {});
+      return this.ok([], 0);
+    }
+    if (lower.startsWith("select context from conversations")) {
+      return this.ok([{ context: structuredClone(this.conversations.get(String(p[0])) ?? {}) }]);
+    }
+    if (lower.startsWith("update conversations set context")) {
+      this.conversations.set(String(p[1]), structuredClone(p[0] as Record<string, unknown>));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select reply from messages")) {
+      const key = `${String(p[0])}|${String(p[1])}`;
+      const reply = this.messages.get(key);
+      return reply ? this.ok([{ reply: structuredClone(reply) }]) : this.ok([], 0);
+    }
+    if (lower.startsWith("insert into messages values")) {
+      this.messages.set(`${String(p[0])}|${String(p[1])}`, structuredClone(p[2] as Reply));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select data from titles where id=$1")) {
+      const title = this.titles.get(String(p[0]));
+      return title && !title.retired ? this.ok([{ data: title }]) : this.ok([], 0);
+    }
+    if (lower.startsWith("select t.data from titles t join")) {
+      const needle = String(p[0]);
+      const rows = [...this.titles.values()]
+        .filter((title) => !title.retired)
+        .flatMap((title) => {
+          const names = [title.name, ...title.aliases].map(normalize);
+          return names.includes(needle) ? [{ title }] : [];
+        })
+        .sort((a, b) => a.title.id.localeCompare(b.title.id))
+        .slice(0, 20)
+        .map(({ title }) => ({ data: title }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select a.unit,a.state,a.bytes,s.source_name,s.edition_id from assets a")) {
+      const actor = String(p[0]);
+      const title = String(p[1]);
+      const season = Number(p[2]);
+      const limit = Number(p[3]);
+      const requestScoped = /r\.actor=\$1/.test(sql);
+      const followScoped = /f\.actor=\$1/.test(sql);
+      const rows = this.assets
+        .filter(
+          (asset) =>
+            asset.title === title &&
+            asset.season === season &&
+            (this.requests.some(
+              (request) =>
+                (!requestScoped || request.actor === actor) &&
+                request.title === title &&
+                request.season === season &&
+                request.units.includes(asset.unit),
+            ) ||
+              this.follows.some(
+                (follow) =>
+                  (!followScoped || follow.actor === actor) &&
+                  follow.title === title &&
+                  follow.season === season &&
+                  (follow.requested.includes(asset.unit) ||
+                    follow.downloaded.includes(asset.unit) ||
+                    follow.watched.includes(asset.unit)),
+              )),
+        )
+        .sort((a, b) => a.unit - b.unit)
+        .slice(0, limit)
+        .map((asset) => {
+          const source = this.sources.find((entry) => entry.asset === (asset.covered_by ?? asset.id));
+          return {
+            unit: asset.unit,
+            state: asset.state,
+            bytes: asset.bytes ?? null,
+            source_name: source?.source_name ?? null,
+            edition_id: source?.edition_id ?? null,
+          };
+        });
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select d.release from discoveries d")) {
+      const actor = String(p[0]);
+      const title = String(p[1]);
+      const season = Number(p[2]);
+      const limit = Number(p[3]);
+      const scoped = /r\.actor=\$1/.test(sql);
+      const rows = this.discoveries
+        .flatMap((discovery) => {
+          const search = this.searches.get(discovery.request);
+          const request = this.requests.find((entry) => entry.id === discovery.request);
+          if (!search || !request) return [];
+          if (scoped && request.actor !== actor) return [];
+          if (request.title !== title || request.season !== season) return [];
+          if (discovery.attempt !== search.attempt) return [];
+          if (discovery.rejected) return [];
+          if ((discovery.decision?.outcome ?? "") === "reject") return [];
+          return [{ changed: search.changed, discovery }];
+        })
+        .sort(
+          (a, b) =>
+            b.changed - a.changed ||
+            a.discovery.priority - b.discovery.priority ||
+            a.discovery.key.localeCompare(b.discovery.key),
+        )
+        .slice(0, limit)
+        .map(({ discovery }) => ({ release: discovery.release }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select id,format,language,quality,volume_number as volume")) {
+      const title = String(p[0]);
+      const limit = Number(p[1]);
+      const rows = this.editions
+        .filter((edition) => edition.title === title)
+        .sort((a, b) => a.first_unit - b.first_unit || a.id.localeCompare(b.id))
+        .slice(0, limit)
+        .map((edition) => ({
+          id: edition.id,
+          format: edition.format,
+          language: edition.language,
+          quality: edition.quality,
+          volume: edition.volume_number ?? null,
+          start: edition.first_unit,
+          finish: edition.last_unit,
+          released: edition.released,
+        }));
+      return this.ok(rows);
+    }
+    throw Error("unexpected sql: " + sql);
+  }
+}
+
+const hit = (name: string, ref: string, extra: Partial<Hit> = {}): Hit => ({
+  provider: "prowlarr",
+  origin: "1337x",
+  ref: PRIVATE_REF + ":" + ref,
+  name,
+  seeds: 12,
+  ...extra,
+});
+
+function seedTv(state: MemoryState, actor: string) {
+  const request = state.addRequest(actor, "demo-tv", 2, [1]);
+  state.addFollow(actor, "demo-tv", 2, [2]);
+  state.addSearch(request, 1, 20);
+  const available = state.addAsset({
+    title: "demo-tv",
+    season: 2,
+    unit: 1,
+    state: "available",
+    bytes: "5000000000",
+  });
+  state.addSource(available.id, PRIVATE_SOURCE + "/Harbor Lights S02E01 720p WEB-DL.mkv");
+  state.addAsset({
+    title: "demo-tv",
+    season: 2,
+    unit: 2,
+    state: "running",
+    bytes: "1234567",
+  });
+  state.addDiscovery(
+    request,
+    "111111111111",
+    hit("Harbor Lights S02E01 2160p HDR10 BluRay", "upgrade", {
+      infoHash: PRIVATE_HASH + "a",
+      bytes: 20 * 1024 ** 3,
+      description: "Video Bitrate: 18 Mbps",
+    }),
+    { outcome: "review" },
+    0,
+  );
+  state.addDiscovery(
+    request,
+    "333333333333",
+    hit("Harbor Lights S02E03 1080p WEB-DL", "missing", {
+      infoHash: PRIVATE_HASH + "b",
+      bytes: 4 * 1024 ** 3,
+    }),
+    { outcome: "review" },
+    1,
+  );
+  state.addDiscovery(
+    request,
+    "444444444444",
+    hit("Harbor Lights S02E04 1080p WEB-DL", "rejected", {
+      infoHash: PRIVATE_HASH + "c",
+    }),
+    { outcome: "review" },
+    2,
+    { rejected: true },
+  );
+}
+
+test("local and Telegram collection commands are bounded, advisory and leak no private metadata", async () => {
+  const state = new MemoryState();
+  seedTv(state, "local");
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const local = await requests.handle(
+    "local",
+    "local-collection-1",
+    "/collection Harbor Lights season 2",
+  );
+  assert.match(local.text, /Harbor Lights \(2026, tv\) · season 2 · advisory only/);
+  assert.match(
+    local.text,
+    /Read-only advice only: no download, approval, replacement or deletion is started/,
+  );
+  assert.match(local.text, /Desired 1-4 · installed 1 · pending 2 · missing 3-4/);
+  assert.match(local.text, /Upgrade unit 1:/);
+  assert.match(local.text, /no automatic replacement/);
+  assert.match(local.text, /existing media and progress are preserved/);
+  assert.match(local.text, /candidate Harbor Lights S02E03 1080p WEB-DL/);
+  assert.match(local.text, /Missing unit 4:/);
+  assert.match(local.text, /no compatible candidate/);
+  assert.match(local.text, /Unit 2 is already pending; no duplicate recommendation/);
+  assert.ok(!/Upgrade unit 2|Missing unit 2/.test(local.text));
+  for (const marker of [PRIVATE_SOURCE, PRIVATE_REF, PRIVATE_HASH])
+    assert.ok(!local.text.includes(marker), "private metadata must not appear in advice");
+  assert.equal(state.domainSnapshot(), before, "local command must not mutate domain data");
+  assert.ok(
+    state.domainStatements().every((entry) => /^select /i.test(entry.sql)),
+    "collection-related queries must be read-only SELECTs",
+  );
+  const ownedSql = state.statements.find((entry) => /from assets a/i.test(entry.sql))?.sql ?? "";
+  assert.match(ownedSql, /r\.actor=\$1/);
+  assert.match(ownedSql, /f\.actor=\$1/);
+  assert.match(ownedSql, /a\.title=\$2 and a\.season=\$3/);
+  assert.match(ownedSql, /limit \$4/);
+  const discoverySql =
+    state.statements.find((entry) => /from discoveries d/i.test(entry.sql))?.sql ?? "";
+  assert.match(discoverySql, /r\.actor=\$1 and r\.title=\$2 and r\.season=\$3/);
+  assert.match(discoverySql, /d\.attempt=s\.attempt/);
+  assert.match(discoverySql, /not d\.rejected/);
+  assert.match(discoverySql, /limit \$4/);
+
+  // Telegram entry path uses the same read-only command with its own actor scope.
+  const telegramState = new MemoryState();
+  seedTv(telegramState, "telegram:42");
+  const telegramBefore = telegramState.domainSnapshot();
+  const telegram = new Requests(telegramState as unknown as State);
+  const reply = await telegram.handle("telegram:42", "tg-collection-1", "/collection demo-tv season 2");
+  assert.match(reply.text, /Upgrade unit 1:/);
+  assert.match(reply.text, /Missing unit 3: candidate Harbor Lights S02E03 1080p WEB-DL/);
+  assert.ok(!reply.text.includes(PRIVATE_SOURCE));
+  assert.equal(telegramState.domainSnapshot(), telegramBefore);
+  assert.ok(telegramState.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const replay = await telegram.handle("telegram:42", "tg-collection-1", "/collection demo-tv season 2");
+  assert.deepEqual(replay, reply);
+  assert.equal(telegramState.domainSnapshot(), telegramBefore);
+});
+
+test("collection commands isolate actors, follows and discoveries across local and Telegram", async () => {
+  const state = new MemoryState();
+  seedTv(state, "telegram:42");
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const otherTelegram = await requests.handle(
+    "telegram:99",
+    "tg-other-1",
+    "/collection Harbor Lights season 2",
+  );
+  assert.match(otherTelegram.text, /Desired 1-4 · installed none · pending none · missing 1-4/);
+  assert.ok(!otherTelegram.text.includes("Harbor Lights S02E03"));
+  assert.ok(!/Upgrade unit/.test(otherTelegram.text));
+  assert.ok(!/key [a-f0-9]{12}/.test(otherTelegram.text));
+  for (const marker of [PRIVATE_SOURCE, PRIVATE_REF, PRIVATE_HASH])
+    assert.ok(!otherTelegram.text.includes(marker));
+  const ownedQuery = state.statements.findLast((entry) => /from assets a/i.test(entry.sql));
+  assert.equal(ownedQuery?.params[0], "telegram:99");
+  const discoveryQuery = state.statements.findLast((entry) => /from discoveries d/i.test(entry.sql));
+  assert.equal(discoveryQuery?.params[0], "telegram:99");
+  const otherLocal = await requests.handle("local", "local-other-1", "/collection demo-tv season 2");
+  assert.match(otherLocal.text, /installed none · pending none · missing 1-4/);
+  assert.ok(!otherLocal.text.includes("Harbor Lights S02E03"));
+  assert.equal(state.domainSnapshot(), before);
+});
+
+test("edition advice distinguishes upgrade reasons and unknown installed evidence", async () => {
+  const state = new MemoryState();
+  const request = state.addRequest("local", "demo-manga", 1, [1, 3]);
+  state.addSearch(request, 1, 10);
+  const volume = state.addAsset({
+    title: "demo-manga",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "7000000",
+  });
+  state.addSource(volume.id, PRIVATE_SOURCE + "/Paper Comet v1.cbz", "v1");
+  state.addAsset({
+    title: "demo-manga",
+    season: 1,
+    unit: 3,
+    state: "available",
+    bytes: "7100000",
+  });
+  state.editions.push(
+    {
+      title: "demo-manga",
+      id: "c1",
+      format: "chapter",
+      language: "en",
+      quality: 65,
+      volume_number: null,
+      first_unit: 1,
+      last_unit: 1,
+      released: "2020-01-01",
+    },
+    {
+      title: "demo-manga",
+      id: "v1",
+      format: "volume",
+      language: "en",
+      quality: 80,
+      volume_number: 1,
+      first_unit: 1,
+      last_unit: 3,
+      released: "2021-01-01",
+    },
+    {
+      title: "demo-manga",
+      id: "v1-deluxe",
+      format: "volume",
+      language: "en",
+      quality: 95,
+      volume_number: 1,
+      first_unit: 1,
+      last_unit: 3,
+      released: "2022-01-01",
+    },
+  );
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const reply = await requests.handle("local", "edition-1", "/collection demo-manga");
+  assert.match(reply.text, /Paper Comet \(2026, manga\) · season 1 · advisory only/);
+  assert.match(reply.text, /Edition upgrade unit 1: .*v1-deluxe.*quality 95.*installed quality 80/);
+  assert.match(reply.text, /existing files and reading progress are preserved/);
+  assert.match(reply.text, /Edition missing unit 2: eligible edition v1-deluxe \(quality 95\)/);
+  assert.match(reply.text, /Edition review unit 3: Installed quality for unit 3 is unknown/);
+  assert.match(reply.text, /Unit 3: installed quality metadata is missing; upgrade not recommended/);
+  assert.ok(!reply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const editionSql = state.statements.find((entry) => /from editions where title=\$1/i.test(entry.sql));
+  assert.ok(editionSql);
+  assert.deepEqual(editionSql?.params, ["demo-manga", collectionLimits.editions]);
+});
+
+test("collection advice reports evidence gaps and ignores unusable stored discoveries", async () => {
+  const state = new MemoryState();
+  const request = state.addRequest("local", "demo-tv", 2, [1]);
+  state.addSearch(request, 1, 10);
+  state.addAsset({
+    title: "demo-tv",
+    season: 2,
+    unit: 1,
+    state: "available",
+    bytes: "4000000000",
+  });
+  state.addDiscovery(request, "000-malformed", null, { outcome: "review" }, -1);
+  const candidate = hit("Harbor Lights S02E03 1080p WEB-DL", "valid", {
+    infoHash: PRIVATE_HASH + "d",
+    bytes: 4 * 1024 ** 3,
+  });
+  for (let index = 0; index < collectionLimits.discoveries; index++)
+    state.addDiscovery(
+      request,
+      "candidate-" + String(index).padStart(4, "0"),
+      candidate,
+      { outcome: "review" },
+      index,
+    );
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const reply = await requests.handle("local", "gap-1", "/collection demo-tv season 2");
+  assert.match(reply.text, /Unit 1: installed quality metadata is missing; upgrade not recommended/);
+  assert.ok(!/Upgrade unit 1/.test(reply.text));
+  assert.match(reply.text, /stored discovery candidate\(s\) had unusable metadata and were ignored/);
+  assert.match(reply.text, /Candidate inspection was limited to the first 80 stored discoveries/);
+  assert.match(reply.text, /Missing unit 3: candidate Harbor Lights S02E03 1080p WEB-DL/);
+  assert.match(reply.text, /Missing unit 4:/);
+  assert.ok(reply.text.length <= collectionLimits.outputChars);
+  assert.equal(state.domainSnapshot(), before);
+  const discoveryQuery = state.statements.findLast((entry) => /from discoveries d/i.test(entry.sql));
+  assert.equal(discoveryQuery?.params[3], collectionLimits.discoveries);
+});
+
+test("collection input validation rejects malformed commands and ambiguous titles without writes", async () => {
+  const state = new MemoryState();
+  state.titles.set("retired-title", {
+    id: "retired-title",
+    name: "Retired Title",
+    year: 2020,
+    kind: "movie",
+    aliases: [],
+    retired: true,
+  });
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  for (const input of [
+    "/collection",
+    "/collection   ",
+    "/collection demo-tv season 0",
+    "/collection demo-tv season 201",
+    "/collection demo-tv season abc",
+    "/collection demo-tv season 2 extra",
+    "/collection demo-tv\nseason 2",
+    "/collection " + "x".repeat(collectionLimits.titleQuery + 1),
+  ]) {
+    const reply = await requests.handle("local", crypto.randomUUID(), input);
+    assert.equal(reply.text, collectionUsage, input);
+  }
+  assert.equal(
+    await control(state.pool as unknown as PoolClient, "", "/collection demo-tv"),
+    "Collection advice unavailable.",
+  );
+  assert.equal(
+    await control(state.pool as unknown as PoolClient, "local", "/collection " + "x".repeat(600)),
+    collectionUsage,
+  );
+  const missing = await requests.handle("local", "missing-1", "/collection does-not-exist");
+  assert.match(missing.text, /No matching catalog title/);
+  const retired = await requests.handle("local", "retired-1", "/collection retired-title");
+  assert.match(retired.text, /No matching catalog title/);
+  const season = await requests.handle("local", "season-1", "/collection demo-tv season 3");
+  assert.match(
+    season.text,
+    /Season 3 is not listed for Harbor Lights \(2026, tv\)\. Available seasons: 1-2\./,
+  );
+  const ambiguous = await requests.handle("local", "ambiguous-1", "/collection Transformers");
+  assert.match(ambiguous.text, /Multiple catalog titles match/);
+  assert.match(ambiguous.text, /tmdb:1858/);
+  assert.match(ambiguous.text, /tmdb:1857/);
+  assert.ok(command.test("/collection Harbor Lights"));
+  assert.ok(command.test("/collection"));
+  assert.ok(!command.test("/collectionx Harbor Lights"));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection limits cap desired units, queries and output for oversized titles", async () => {
+  const state = new MemoryState();
+  state.titles.set("huge-run", {
+    id: "huge-run",
+    name: "Huge Run",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 100000,
+  });
+  const before = state.domainSnapshot();
+  const reply = await control(state.pool as unknown as PoolClient, "local", "/collection huge-run");
+  assert.match(reply, /Desired 1-500 · installed none · pending none · missing 1-500/);
+  assert.match(reply, /more recommendation\(s\) not shown/);
+  assert.match(reply, /Desired units were limited to the first 500 released units/);
+  assert.ok(reply.length <= collectionLimits.outputChars);
+  assert.ok(reply.split("\n").length < 30);
+  assert.equal(state.domainSnapshot(), before);
+  const ownedQuery = state.statements.find((entry) => /from assets a/i.test(entry.sql));
+  assert.equal(ownedQuery?.params[3], collectionLimits.owned);
+  const discoveryQuery = state.statements.find((entry) => /from discoveries d/i.test(entry.sql));
+  assert.equal(discoveryQuery?.params[3], collectionLimits.discoveries);
+  const editionQuery = state.statements.find((entry) =>
+    /from editions where title=\$1/i.test(entry.sql),
+  );
+  assert.equal(editionQuery?.params[1], collectionLimits.editions);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});

@@ -197,6 +197,7 @@ export class Requests {
           instructions,
           "Try Download xkcd to fetch three real comics from xkcd.com for personal reading.",
           "Try Download Harbor Lights episode 2 for a generated video.",
+          "Use /collection Harbor Lights season 2 for read-only missing-unit and upgrade advice.",
           "Review the offer, then reply yes or cancel.",
           "Use /status for your requests or ask How much storage do I have?",
         ].join("\n"),
