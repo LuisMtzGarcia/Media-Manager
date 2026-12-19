@@ -16,6 +16,7 @@ import { downloadXkcd } from "./xkcd";
 import { isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
+import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
@@ -189,6 +190,7 @@ export class Pipeline {
     }
   }
   async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
+    await suppressStalePostAlerts(this.state);
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
     const pending = (
       await this.state.pool.query(
