@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const libraryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
+const syntheticPidFile =
+  process.platform === "win32"
+    ? "C:\\__mm_service_recovery_memory__\\service.pid"
+    : "/__mm_service_recovery_memory__/service.pid";
 
 function psQuote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -40,22 +43,22 @@ function findPowerShell(): string {
 const shell = findPowerShell();
 
 function runPowerShell(script: string): string {
-  const directory = mkdtempSync(join(tmpdir(), "mm-service-recovery-driver-"));
-  try {
-    const driver = join(directory, "driver.ps1");
-    writeFileSync(driver, `\uFEFF${script}`, "utf8");
-    const args = ["-NoProfile", "-NonInteractive"];
-    if (process.platform === "win32") args.push("-ExecutionPolicy", "Bypass");
-    args.push("-File", driver);
-    const result = spawnSync(shell, args, { encoding: "utf8", timeout: 30000 });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, `PowerShell failed (status ${result.status}): ${result.stderr}`);
-    const marker = result.stdout.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
-    assert.ok(marker, `Missing RESULT marker. stdout=${result.stdout} stderr=${result.stderr}`);
-    return marker.slice("RESULT:".length);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  const args = ["-NoProfile", "-NonInteractive"];
+  if (process.platform === "win32") args.push("-ExecutionPolicy", "Bypass");
+  args.push(
+    "-Command",
+    "[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::OutputEncoding=[Text.Encoding]::UTF8; . ([scriptblock]::Create([Console]::In.ReadToEnd()))",
+  );
+  const result = spawnSync(shell, args, {
+    encoding: "utf8",
+    input: script,
+    timeout: 30000,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, `PowerShell failed (status ${result.status}): ${result.stderr}`);
+  const marker = result.stdout.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
+  assert.ok(marker, `Missing RESULT marker. stdout=${result.stdout} stderr=${result.stderr}`);
+  return marker.slice("RESULT:".length);
 }
 
 function driverPrefix(): string {
@@ -64,6 +67,32 @@ function driverPrefix(): string {
     "$ProgressPreference='SilentlyContinue'",
     `. ${psQuote(libraryPath)}`,
   ].join("\n");
+}
+
+function inMemoryPidPrefix(): string {
+  return `$global:__mmPidStore=@{}
+function Read-RecoveryPidFile {
+  param([Parameter(Mandatory=$true)][string]$Path)
+  if(-not $global:__mmPidStore.ContainsKey($Path)){
+    return [pscustomobject]@{ Exists=$false; Valid=$false; Value=$null }
+  }
+  $processId=ConvertFrom-RecoveryPidText ([string]$global:__mmPidStore[$Path])
+  if($null -eq $processId){
+    return [pscustomobject]@{ Exists=$true; Valid=$false; Value=$null }
+  }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId }
+}
+function Write-RecoveryPidFile {
+  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
+  $global:__mmPidStore[$Path]=([string]$ProcessId)+[Environment]::NewLine
+}
+function Remove-RecoveryPidFileIfMatch {
+  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
+  $info=Read-RecoveryPidFile -Path $Path
+  if($info.Exists -and $info.Valid -and $info.Value -eq $ProcessId){
+    [void]$global:__mmPidStore.Remove($Path)
+  }
+}`;
 }
 
 test("pid parsing and identity helpers reject malformed, stale and unrelated processes", () => {
@@ -363,39 +392,36 @@ function defaultScenario(): Required<Omit<Scenario, "initialPidText" | "probeFat
 
 function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
   const scenario = { ...defaultScenario(), ...overrides };
-  const directory = mkdtempSync(join(tmpdir(), "mm-service-recovery-"));
-  try {
-    const pidFile = join(directory, "service.pid");
-    if (scenario.initialPidText !== null && scenario.initialPidText !== undefined) {
-      writeFileSync(pidFile, scenario.initialPidText, "utf8");
-    }
-    const fixture = {
-      name: scenario.name,
-      port: scenario.port,
-      expectedPath: scenario.expectedPath,
-      requiredTokens: scenario.requiredTokens,
-      commandLine: scenario.commandLine,
-      attempts: scenario.attempts,
-      delay: scenario.delay,
-      consecutive: scenario.consecutive,
-      stopAttempts: scenario.stopAttempts,
-      stopDelay: scenario.stopDelay,
-      useProbe: scenario.useProbe,
-      initialProcesses: scenario.initialProcesses,
-      initialListeners: scenario.initialListeners,
-      startMode: scenario.startMode,
-      startListenerAfterCalls: scenario.startListenerAfterCalls,
-      orphanListenAfterCalls: scenario.orphanListenAfterCalls,
-      orphanExitAfterChecks: scenario.orphanExitAfterChecks,
-      probeFailures: scenario.probeFailures,
-      probeFatal: scenario.probeFatal,
-      stopStuck: scenario.stopStuck,
-      pidFile,
-    };
-    const script = `${driverPrefix()}
+  const fixture = {
+    name: scenario.name,
+    port: scenario.port,
+    expectedPath: scenario.expectedPath,
+    requiredTokens: scenario.requiredTokens,
+    commandLine: scenario.commandLine,
+    attempts: scenario.attempts,
+    delay: scenario.delay,
+    consecutive: scenario.consecutive,
+    stopAttempts: scenario.stopAttempts,
+    stopDelay: scenario.stopDelay,
+    useProbe: scenario.useProbe,
+    initialProcesses: scenario.initialProcesses,
+    initialListeners: scenario.initialListeners,
+    initialPidText: scenario.initialPidText,
+    startMode: scenario.startMode,
+    startListenerAfterCalls: scenario.startListenerAfterCalls,
+    orphanListenAfterCalls: scenario.orphanListenAfterCalls,
+    orphanExitAfterChecks: scenario.orphanExitAfterChecks,
+    probeFailures: scenario.probeFailures,
+    probeFatal: scenario.probeFatal,
+    stopStuck: scenario.stopStuck,
+    pidFile: syntheticPidFile,
+  };
+  const script = `${driverPrefix()}
+${inMemoryPidPrefix()}
 $fixture = ConvertFrom-Json @'
 ${JSON.stringify(fixture)}
 '@
+if($null -ne $fixture.initialPidText){ $global:__mmPidStore[[string]$fixture.pidFile]=[string]$fixture.initialPidText }
 $state = @{
   processes = @()
   listeners = @()
@@ -537,7 +563,7 @@ try{
 }
 $pidInfo=Read-RecoveryPidFile -Path $state.pidFile
 $rawPid=$null
-if(Test-Path -LiteralPath $state.pidFile){ $rawPid=[IO.File]::ReadAllText($state.pidFile) }
+if($global:__mmPidStore.ContainsKey($state.pidFile)){ $rawPid=[string]$global:__mmPidStore[$state.pidFile] }
 $processes=@()
 foreach($p in $state.processes){ $processes += [ordered]@{ id=[int]$p.Id; path=[string]$p.Path; commandLine=[string]$p.CommandLine } }
 $listeners=@()
@@ -556,10 +582,7 @@ $output=[ordered]@{
 }
 Write-Output ('RESULT:' + (ConvertTo-Json $output -Compress -Depth 10))
 `;
-    return JSON.parse(runPowerShell(script)) as ScenarioOutput;
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+  return JSON.parse(runPowerShell(script)) as ScenarioOutput;
 }
 
 const executable = defaultScenario().expectedPath;
@@ -863,20 +886,20 @@ test("process-only service supports stable checks and bounded adoption or startu
 
 test("listener assertion requires managed loopback owner and matching PID when requested", () => {
   const script = `${driverPrefix()}
+${inMemoryPidPrefix()}
 function Run-Assertion {
   param($listeners, $processes, $pidText, [bool]$requirePid)
-  $temp=[IO.Path]::Combine([IO.Path]::GetTempPath(), 'mm-assert-'+[guid]::NewGuid().ToString('N')+'.pid')
+  $pidPath=${psQuote(syntheticPidFile)}
+  $global:__mmPidStore=@{}
+  if($null -ne $pidText){ $global:__mmPidStore[$pidPath]=[string]$pidText }
+  $adapters=@{
+    GetListeners={ param($port) return @($listeners) }.GetNewClosure()
+    GetProcess={ param($id) foreach($p in @($processes)){ if([int]$p.Id -eq [int]$id){ return $p } }; return $null }.GetNewClosure()
+  }
   try{
-    if($null -ne $pidText){[IO.File]::WriteAllText($temp,[string]$pidText)}
-    $adapters=@{
-      GetListeners={ param($port) return @($listeners) }.GetNewClosure()
-      GetProcess={ param($id) foreach($p in @($processes)){ if([int]$p.Id -eq [int]$id){ return $p } }; return $null }.GetNewClosure()
-    }
-    try{
-      $listenerPid=Assert-RecoveryServiceListener -Name 'unit' -Port 18080 -PidFile $temp -ExpectedPath 'C:\\svc\\svc.exe' -RequiredTokens @('service') -Adapters $adapters -RequirePidMatch:$requirePid
-      return [ordered]@{ ok=$true; pid=[int]$listenerPid; error=$null }
-    }catch{ return [ordered]@{ ok=$false; pid=$null; error=$_.Exception.Message } }
-  }finally{ if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force} }
+    $listenerPid=Assert-RecoveryServiceListener -Name 'unit' -Port 18080 -PidFile $pidPath -ExpectedPath 'C:\\svc\\svc.exe' -RequiredTokens @('service') -Adapters $adapters -RequirePidMatch:$requirePid
+    return [ordered]@{ ok=$true; pid=[int]$listenerPid; error=$null }
+  }catch{ return [ordered]@{ ok=$false; pid=$null; error=$_.Exception.Message } }
 }
 $managed=[pscustomobject]@{Id=100;Path='C:\\svc\\svc.exe';CommandLine='svc.exe service'}
 $foreign=[pscustomobject]@{Id=200;Path='C:\\other\\svc.exe';CommandLine='svc.exe service'}
