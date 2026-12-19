@@ -563,6 +563,26 @@ class MemoryDB {
     }
     if (
       low.startsWith(
+        "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
+      )
+    ) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== STAGING.preparing
+      )
+        return this.ok([], 0);
+      row.state = STAGING.staged;
+      row.progress = Number(params[4]);
+      row.error = null;
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (
+      low.startsWith(
         "update acquisition_steps set state='predownloading',progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
       )
     ) {
@@ -1297,4 +1317,116 @@ test("terminal prestaged rows do not starve active staging and SQL reads request
   assert.match(startSql, /r\.actor=\$6/);
   assert.doesNotMatch(startSql, /s\.units|s\.actor/);
   assert.equal(qb.starts, 1);
+});
+
+test("preparing adopts an existing complete managed single MKV stoppedUP without start or add", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "adopt-complete");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  qb.ready(
+    [video(0, { progress: 1, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })],
+    "stoppedUP",
+  );
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.staged);
+  assert.equal(step.progress, 5000);
+  assert.equal(step.error, null);
+  assert.equal(qb.state, "stoppedUP");
+  assert.equal(qb.adds.length, 0);
+  assert.equal(qb.starts, 0);
+  assert.equal(qb.stops, 0);
+  assert.equal(qb.priorities.length, 0);
+  assert.equal(storage.verifies.length >= 2, true);
+  assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
+  assert.equal(db.trusted.size, 0);
+  const calls = qb.calls.length;
+  assert.equal(await staging.reconcile(), 0);
+  assert.equal(qb.calls.length, calls);
+  assert.equal(qb.adds.length, 0);
+  assert.equal(qb.starts, 0);
+});
+
+test("partial stoppedUP fails closed without start or add", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "adopt-partial");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  qb.ready(
+    [video(0, { progress: 0.5, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })],
+    "stoppedUP",
+  );
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.failed);
+  assert.equal(step.error, "STAGING_INCOMPLETE");
+  assert.equal(qb.adds.length, 0);
+  assert.equal(qb.starts, 0);
+  assert.equal(qb.priorities.length, 0);
+  assert.ok(qb.stops >= 1);
+  assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
+});
+
+test("stoppedUP with wrong priorities fails closed without start or add", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "adopt-priority");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  qb.ready(
+    [video(0, { progress: 1, priority: 0 }), subtitle(1, { progress: 1, priority: 1 })],
+    "stoppedUP",
+  );
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.failed);
+  assert.equal(step.error, "SELECTION_NOT_CONFIRMED");
+  assert.equal(qb.adds.length, 0);
+  assert.equal(qb.starts, 0);
+  assert.equal(qb.priorities.length, 0);
+  assert.ok(qb.stops >= 1);
+  assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
+});
+
+test("stoppedUP revoked before adoption transition stops without start or add", async () => {
+  const db = new MemoryDB();
+  const { requests } = await stageAuthorized(db, "adopt-revoked");
+  db.trusted.add("telegram:42|movie|prowlarr/SyntheticSource");
+  db.discoveries.get(REQ + "|" + KEY)!.accepted = true;
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH, {
+    onInfo: async (count) => {
+      if (count === 1) {
+        const reply = await requests.handle(
+          "telegram:42",
+          "adopt-revoke-msg",
+          `/revoke ${short} ${keyShort}`,
+        );
+        assert.match(reply.text, /Revoked prowlarr\/SyntheticSource for movie/);
+      }
+    },
+  });
+  qb.ready(
+    [video(0, { progress: 1, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })],
+    "stoppedUP",
+  );
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.stopped);
+  assert.equal(step.error, "REVOKED");
+  assert.equal(qb.adds.length, 0);
+  assert.equal(qb.starts, 0);
+  assert.equal(qb.priorities.length, 0);
+  assert.ok(qb.stops >= 1);
+  assert.equal(db.trusted.size, 0);
+  assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
 });

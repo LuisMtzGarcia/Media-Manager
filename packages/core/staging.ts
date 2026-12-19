@@ -279,6 +279,26 @@ export class Staging {
     if (!files.length) throw Error("STAGING_UNSAFE_METADATA");
     const feature = selectFeature(files);
     if (row.state === STAGING.preparing) {
+      if (tstate === "stoppedUP") {
+        if (String(existing.t?.hash ?? "") !== hash) throw Error("UNMANAGED_TORRENT");
+        if (!feature.path.toLowerCase().endsWith(".mkv")) throw Error("STAGING_UNSUPPORTED");
+        if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
+        const chosen = files.find((file) => file.index === feature.index);
+        if (!chosen || chosen.progress !== 1) throw Error("STAGING_INCOMPLETE");
+        try {
+          await this.storage.verify();
+        } catch (e) {
+          await this.setActiveError(row, stagingError(e));
+          return;
+        }
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        const updated = await this.state.pool.query(
+          "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
+          [row.asset, row.request, row.key, row.revision, feature.size],
+        );
+        if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
+        return;
+      }
       if (STOPPED.has(tstate)) {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
