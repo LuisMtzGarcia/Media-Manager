@@ -465,6 +465,121 @@ test("komga startup and library failures", () => {
   );
 });
 
+test("ambiguous or malformed snapshot values fail closed", () => {
+  const marker = "SECRET_READINESS_MARKER_7f3a9c";
+
+  function expectInvalid(input: string): void {
+    const result = run(input);
+    assert.equal(result.status, 2);
+    const output = parseOutput(result);
+    assert.deepEqual(output, { ready: false, error: "INVALID_INPUT", checks: [], failed: [] });
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout.includes(marker), false);
+    assert.equal(result.stderr.includes(marker), false);
+  }
+
+  const baseJson = JSON.stringify(readySnapshot());
+
+  const duplicateTop = baseJson.replace(
+    '"remoteAccess":false',
+    `"remoteAccess":"${marker}","remoteAccess":false`,
+  );
+  assert.ok(duplicateTop.includes(marker));
+  expectInvalid(duplicateTop);
+
+  const duplicateEscaped = baseJson.replace(
+    '"remoteAccess":false',
+    '"remoteAccess":true,"\\u0072emoteAccess":false',
+  );
+  expectInvalid(duplicateEscaped);
+
+  const duplicateNested = baseJson.replace(
+    '"bindAddress":"127.0.0.1"',
+    '"bindAddress":"0.0.0.0","bindAddress":"127.0.0.1"',
+  );
+  expectInvalid(duplicateNested);
+
+  const negativeZeroRefresh = baseJson.replace('"autoRefreshDays":0', '"autoRefreshDays":-0');
+  expectInvalid(negativeZeroRefresh);
+
+  const negativeZeroTriggers = baseJson.replace('"scanTaskTriggers":0', '"scanTaskTriggers":-0');
+  expectInvalid(negativeZeroTriggers);
+});
+
+test("non-ASCII lookalike or whitespace settings fail", () => {
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.libraries[0].scanInterval = "d\u0131SABLED";
+    }),
+    ["komga.libraries.scans"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.libraries[1].scanInterval = "di\u017fabled";
+    }),
+    ["komga.libraries.scans"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.libraries[0].scanInterval = "\u00a0disabled\u00a0";
+    }),
+    ["komga.libraries.scans"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.launcher.scanCron = "\u00a0disabled\u00a0";
+    }),
+    ["komga.startup.scanCron"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.launcher.scanCron = "-\u00a0";
+    }),
+    ["komga.startup.scanCron"],
+  );
+
+  const asciiWhitespace = readySnapshot();
+  asciiWhitespace.komga.launcher.scanCron = "\tDisabled\n";
+  asciiWhitespace.komga.libraries[0].scanInterval = "\nDISABLED\t";
+  expectReady(asciiWhitespace);
+});
+
+test("unsafe library path aliases fail while legitimate Windows paths pass", () => {
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.jellyfin.libraries[0].locations = ["D:\\MediaManager\\Library\\Movies\\\\\\\\"];
+    }),
+    ["jellyfin.libraries.paths"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.libraries[0].root = "D:\\MediaManager\\Library\\Comics\\\\";
+    }),
+    ["komga.libraries.paths"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.jellyfin.libraries[1].locations = ["D:\\MediaManager\\Library\\TV Shows\\..\\TV Shows"];
+    }),
+    ["jellyfin.libraries.paths"],
+  );
+  expectFailed(
+    mutate((snapshot) => {
+      snapshot.komga.libraries[1].root = "D:\\MediaManager\\Library\\Manga\\.";
+    }),
+    ["komga.libraries.paths"],
+  );
+
+  const legitimate = readySnapshot();
+  for (const library of legitimate.jellyfin.libraries) {
+    library.locations = [`${library.locations[0].toUpperCase()}\\`];
+  }
+  for (const library of legitimate.komga.libraries) {
+    library.root = `${library.root.toUpperCase()}\\`;
+  }
+  expectReady(legitimate);
+});
+
 test("invalid inputs exit 2 with INVALID_INPUT and never echo raw input", () => {
   const marker = "SECRET_READINESS_MARKER_7f3a9c";
 

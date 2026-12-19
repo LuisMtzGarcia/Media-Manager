@@ -20,7 +20,21 @@ function hasExactKeys(value, keys) {
 }
 
 function isFiniteNumber(value) {
-  return typeof value === "number" && Number.isFinite(value);
+  return typeof value === "number" && Number.isFinite(value) && !Object.is(value, -0);
+}
+
+function trimAsciiWhitespace(value) {
+  return value.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "");
+}
+
+function asciiLower(value) {
+  let result = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code > 0x7f) return null;
+    result += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : value[index];
+  }
+  return result;
 }
 
 function isStringArray(value) {
@@ -127,9 +141,124 @@ function validSnapshot(snapshot) {
   );
 }
 
+function jsonHasDuplicateKeys(text) {
+  let index = 0;
+  const length = text.length;
+
+  function skipWhitespace() {
+    while (index < length) {
+      const code = text.charCodeAt(index);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) index += 1;
+      else break;
+    }
+  }
+
+  function readString() {
+    const start = index;
+    if (text[index] !== '"') throw new Error("invalid JSON string");
+    index += 1;
+    while (index < length) {
+      const char = text[index];
+      if (char === "\\") {
+        index += 2;
+      } else if (char === '"') {
+        index += 1;
+        return JSON.parse(text.slice(start, index));
+      } else {
+        index += 1;
+      }
+    }
+    throw new Error("unterminated JSON string");
+  }
+
+  function scanArray() {
+    index += 1;
+    skipWhitespace();
+    if (text[index] === "]") {
+      index += 1;
+      return false;
+    }
+    while (true) {
+      if (scanValue()) return true;
+      skipWhitespace();
+      if (text[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (text[index] === "]") {
+        index += 1;
+        return false;
+      }
+      throw new Error("invalid JSON array");
+    }
+  }
+
+  function scanObject() {
+    index += 1;
+    skipWhitespace();
+    if (text[index] === "}") {
+      index += 1;
+      return false;
+    }
+    const keys = new Set();
+    while (true) {
+      skipWhitespace();
+      const key = readString();
+      if (keys.has(key)) return true;
+      keys.add(key);
+      skipWhitespace();
+      if (text[index] !== ":") throw new Error("invalid JSON object");
+      index += 1;
+      if (scanValue()) return true;
+      skipWhitespace();
+      if (text[index] === ",") {
+        index += 1;
+        continue;
+      }
+      if (text[index] === "}") {
+        index += 1;
+        return false;
+      }
+      throw new Error("invalid JSON object");
+    }
+  }
+
+  function scanValue() {
+    skipWhitespace();
+    const char = text[index];
+    if (char === "{") return scanObject();
+    if (char === "[") return scanArray();
+    if (char === '"') {
+      readString();
+      return false;
+    }
+    while (index < length) {
+      const current = text[index];
+      if (
+        current === " " ||
+        current === "\t" ||
+        current === "\n" ||
+        current === "\r" ||
+        current === "," ||
+        current === "]" ||
+        current === "}"
+      ) {
+        break;
+      }
+      index += 1;
+    }
+    return false;
+  }
+
+  skipWhitespace();
+  const duplicate = scanValue();
+  skipWhitespace();
+  if (index !== length) throw new Error("trailing JSON values");
+  return duplicate;
+}
+
 function parseIpv4Literal(value) {
-  const match =
-    /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(value);
+  const match = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(value);
   if (!match) return null;
   const octets = match.slice(1).map(Number);
   if (octets.some((octet) => octet > 255)) return null;
@@ -141,9 +270,7 @@ function isRfc1918(value) {
   if (!octets) return false;
   const [first, second] = octets;
   return (
-    first === 10 ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168)
+    first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)
   );
 }
 
@@ -165,12 +292,22 @@ function isExactNameSet(names, expected) {
   return expected.every((name) => seen.has(name));
 }
 
-function normalizePath(value) {
-  return value.replace(/\\+$/, "").toLowerCase();
+function normalizeLibraryPath(value) {
+  if (typeof value !== "string") return null;
+  let candidate = value;
+  if (candidate.endsWith("\\")) candidate = candidate.slice(0, -1);
+  if (candidate.endsWith("\\")) return null;
+  return asciiLower(candidate);
 }
 
 function expectedLibraryPath(name) {
-  return normalizePath(`D:\\MediaManager\\Library\\${name}`);
+  return normalizeLibraryPath(`D:\\MediaManager\\Library\\${name}`);
+}
+
+function libraryPathMatches(value, name) {
+  const normalized = normalizeLibraryPath(value);
+  const expected = expectedLibraryPath(name);
+  return normalized !== null && expected !== null && normalized === expected;
 }
 
 function jellyfinPathsMatch(libraries) {
@@ -178,16 +315,20 @@ function jellyfinPathsMatch(libraries) {
     (library) =>
       JELLYFIN_LIBRARY_NAMES.includes(library.name) &&
       library.locations.length === 1 &&
-      normalizePath(library.locations[0]) === expectedLibraryPath(library.name),
+      libraryPathMatches(library.locations[0], library.name),
   );
 }
 
 function komgaPathsMatch(libraries) {
   return libraries.every(
     (library) =>
-      KOMGA_LIBRARY_NAMES.includes(library.name) &&
-      normalizePath(library.root) === expectedLibraryPath(library.name),
+      KOMGA_LIBRARY_NAMES.includes(library.name) && libraryPathMatches(library.root, library.name),
   );
+}
+
+function isDisabledValue(value) {
+  const normalized = asciiLower(trimAsciiWhitespace(value));
+  return normalized === "disabled";
 }
 
 function makeCheck(id, passed) {
@@ -199,13 +340,10 @@ function evaluate(snapshot) {
   const { network, startup, libraries: jellyfinLibraries } = jellyfin;
   const { server, launcher, libraries: komgaLibraries } = komga;
 
-  const scanCron = launcher.scanCron.trim().toLowerCase();
+  const scanCron = asciiLower(trimAsciiWhitespace(launcher.scanCron));
 
   const checks = [
-    makeCheck(
-      "jellyfin.port",
-      network.internalHttpPort === 18096 && network.publicHttpPort === 18096,
-    ),
+    makeCheck("jellyfin.port", network.internalHttpPort === 18096 && network.publicHttpPort === 18096),
     makeCheck("jellyfin.private.remoteAccess", network.remoteAccess === false),
     makeCheck("jellyfin.private.upnp", network.upnp === false),
     makeCheck("jellyfin.private.autoDiscovery", network.autoDiscovery === false),
@@ -261,7 +399,7 @@ function evaluate(snapshot) {
       komgaLibraries.every(
         (library) =>
           library.scanOnStartup === false &&
-          library.scanInterval.trim().toUpperCase() === "DISABLED" &&
+          isDisabledValue(library.scanInterval) &&
           library.emptyTrashAfterScan === false,
       ),
     ),
@@ -309,6 +447,10 @@ function finishInput(rawBytes) {
 
   let snapshot;
   try {
+    if (jsonHasDuplicateKeys(text)) {
+      writeOutput({ ready: false, error: "INVALID_INPUT", checks: [], failed: [] }, 2);
+      return;
+    }
     snapshot = JSON.parse(text);
   } catch {
     writeOutput({ ready: false, error: "INVALID_INPUT", checks: [], failed: [] }, 2);
