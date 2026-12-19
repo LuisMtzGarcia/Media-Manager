@@ -215,3 +215,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-19 Isolated staging reached prestaged. Confirmed one complete 6,337,952,299-byte MKV, qBittorrent stopped, local SHA-256 measured. 1080p H.264, English audio, two English subtitle tracks, no Spanish track. Held pending matching Spanish subtitles. No publication or playback. Integrated quality-first selection 3ad0ba5, built TypeScript and passed 105 offline tests.
 
 2026-12-19 Service recovery integrated through c373688. Lead verified 18/18 under Windows PowerShell and bundled pwsh with in-memory PID and stdin tests. Real PID I/O and live service restart matrix remain untested. Existing Jellyfin launcher edit preserved.
+
+2026-12-19 Integrated 300ffc8 ranking evidence and advisory collection helpers. TypeScript, 23 focused tests and 131/131 full offline tests passed. No automatic replacements or live acceptance.

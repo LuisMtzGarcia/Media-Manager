@@ -1,0 +1,476 @@
+import type { Title } from "./catalog";
+import { chooseEditions, type EditionInput } from "./releases";
+import {
+  decide,
+  evaluateQuality,
+  type Hit,
+  type Target,
+  type Verdict,
+} from "./selection";
+
+// Every collection recommendation is advisory. These pure helpers never approve,
+// download, delete, replace, or change stored library state.
+
+export type OwnedEntry = {
+  unit: number;
+  state?: string;
+  name?: string;
+  quality?: number;
+  edition?: string;
+  bytes?: number;
+  source?: string;
+  bitrateKbps?: number;
+  description?: string;
+  runtimeMinutes?: number;
+};
+
+export type CandidateInfo = {
+  key: string;
+  name: string;
+  outcome: "review" | "eligible";
+  quality: number;
+  rankingSummary: string;
+  grant: boolean;
+  authorizationRequired: boolean;
+};
+
+export type CollectionRecommendation = {
+  unit: number;
+  kind: "missing" | "upgrade";
+  advisory: true;
+  automatic: false;
+  requiresConfirmation: true;
+  reason: string;
+  candidate?: CandidateInfo;
+  installed?: {
+    unit: number;
+    quality?: number;
+    name?: string;
+    edition?: string;
+  };
+  warnings: string[];
+};
+
+export type CollectionAdvice = {
+  advisory: true;
+  automatic: false;
+  titleId: string;
+  season: number;
+  desiredUnits: number[];
+  installedUnits: number[];
+  pendingUnits: number[];
+  missingUnits: number[];
+  notes: string[];
+  recommendations: CollectionRecommendation[];
+};
+
+export type CollectionInput = {
+  title: Title;
+  season?: number;
+  units?: number[];
+  edition?: string;
+  requested?: number[];
+  owned?: OwnedEntry[];
+  discovered?: Hit[];
+};
+
+const PENDING_STATES = new Set([
+  "processing",
+  "downloading",
+  "checking",
+  "staging",
+  "pending",
+  "transferring",
+]);
+
+function positiveInteger(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function uniqueUnits(values: number[] | undefined) {
+  return [...new Set((values ?? []).filter(positiveInteger))].sort((a, b) => a - b);
+}
+
+function desiredUnits(input: CollectionInput, season: number) {
+  if (input.units) return uniqueUnits(input.units);
+  if (input.title.kind === "movie" || input.title.kind === "animeMovie") return [1];
+  const info = input.title.seasons?.[season - 1];
+  const explicit = uniqueUnits(info?.units ?? input.title.units);
+  if (explicit.length) return explicit;
+  const released = info?.released ?? input.title.released ?? 0;
+  return Array.from({ length: Math.max(0, released) }, (_, index) => index + 1);
+}
+
+function entryState(entry: OwnedEntry) {
+  const state = (entry.state ?? "available").trim().toLowerCase();
+  if (state === "available") return "installed";
+  if (PENDING_STATES.has(state)) return "pending";
+  return "missing";
+}
+
+function finiteQuality(value: number | undefined) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function installedQuality(title: Title, entry: OwnedEntry, edition?: string) {
+  const explicit = finiteQuality(entry.quality);
+  if (explicit !== undefined) return explicit;
+  if (!entry.name) return undefined;
+  const pseudo: Hit = {
+    provider: "library",
+    ref: "installed:" + entry.unit,
+    name: entry.name,
+    bytes: entry.bytes,
+    source: entry.source,
+    bitrateKbps: entry.bitrateKbps,
+    description: entry.description,
+    edition: entry.edition,
+    runtimeMinutes: entry.runtimeMinutes,
+  };
+  return evaluateQuality(title, pseudo, edition).quality;
+}
+
+function usable(verdict: Verdict): verdict is Verdict & { outcome: "review" | "eligible" } {
+  return verdict.outcome !== "reject";
+}
+
+function candidateInfo(verdict: Verdict & { outcome: "review" | "eligible" }): CandidateInfo {
+  return {
+    key: verdict.key,
+    name: verdict.hit.name,
+    outcome: verdict.outcome,
+    quality: verdict.quality,
+    rankingSummary: verdict.ranking.summary,
+    grant: !!verdict.hit.grant,
+    authorizationRequired: !verdict.hit.grant,
+  };
+}
+
+function cutBlocked(title: Title, verdict: Verdict, edition?: string) {
+  if (title.kind !== "movie" || !edition?.trim()) return false;
+  const cut = verdict.ranking.evidence?.cut;
+  if (!cut) return false;
+  if (cut.state === "conflict" || cut.state === "ambiguous") return true;
+  if (cut.state !== "unknown") return false;
+  // Criterion remains the documented pinnacle even when the cut is unlabeled,
+  // but the advisory warns the owner to review the edition before approving.
+  return verdict.ranking.band !== "criterion" && verdict.ranking.band !== "criterion-4k";
+}
+
+function candidateWarnings(verdict: Verdict & { outcome: "review" | "eligible" }) {
+  const warnings: string[] = [];
+  if (!verdict.hit.grant) warnings.push("Verify permissions and authorization before acquisition.");
+  else warnings.push("Existing authorization still requires explicit approval; nothing is replaced.");
+  if (verdict.ranking.band === "criterion" || verdict.ranking.band === "criterion-4k")
+    warnings.push("Criterion release; review edition/cut before approving.");
+  else if (verdict.ranking.evidence?.cut.state === "match")
+    warnings.push("Review the matched edition/cut before approving.");
+  return warnings;
+}
+
+export function recommendCollection(input: CollectionInput): CollectionAdvice {
+  const season = positiveInteger(input.season ?? 1) ? (input.season ?? 1) : 1;
+  const desired = desiredUnits(input, season);
+  const notes: string[] = [];
+  const installed = new Map<number, OwnedEntry>();
+  const pending = new Set<number>();
+  for (const entry of input.owned ?? []) {
+    if (!positiveInteger(entry.unit)) continue;
+    const state = entryState(entry);
+    if (state === "installed") {
+      const old = installed.get(entry.unit);
+      if (!old) installed.set(entry.unit, entry);
+      else {
+        const oldQuality = finiteQuality(old.quality);
+        const newQuality = finiteQuality(entry.quality);
+        if ((newQuality ?? -1) > (oldQuality ?? -1)) installed.set(entry.unit, entry);
+      }
+    } else if (state === "pending") pending.add(entry.unit);
+  }
+  const installedUnits = [...installed.keys()].sort((a, b) => a - b);
+  const pendingUnits = [...pending].filter((unit) => desired.includes(unit)).sort((a, b) => a - b);
+  const missingUnits = desired.filter((unit) => !installed.has(unit) && !pending.has(unit));
+  const discovered = input.discovered ?? [];
+  const recommendations: CollectionRecommendation[] = [];
+
+  for (const unit of desired) {
+    if (pending.has(unit)) {
+      notes.push("Unit " + unit + " is already pending; no duplicate recommendation.");
+      continue;
+    }
+    const target: Target = {
+      data: input.title,
+      season,
+      units: [unit],
+      ...(input.edition ? { edition: input.edition } : {}),
+      ...(input.requested ? { requested: input.requested } : {}),
+    };
+    const verdicts = decide(target, discovered).filter(
+      (verdict): verdict is Verdict & { outcome: "review" | "eligible" } =>
+        usable(verdict) && verdict.units.includes(unit),
+    );
+    const compatible = (verdict: Verdict & { outcome: "review" | "eligible" }) => {
+      if (cutBlocked(input.title, verdict, input.edition)) {
+        const cut = verdict.ranking.evidence?.cut;
+        notes.push(
+          "Unit " +
+            unit +
+            ": skipped " +
+            verdict.hit.name.slice(0, 80) +
+            " (" +
+            (cut?.label ?? "edition not confirmed") +
+            ").",
+        );
+        return false;
+      }
+      return true;
+    };
+
+    if (!installed.has(unit)) {
+      const best = verdicts.find(compatible);
+      if (best) {
+        recommendations.push({
+          unit,
+          kind: "missing",
+          advisory: true,
+          automatic: false,
+          requiresConfirmation: true,
+          reason:
+            "Unit " +
+            unit +
+            " is missing; candidate " +
+            best.hit.name.slice(0, 100) +
+            " is available for review. Advisory only; no transfer or approval was started.",
+          candidate: candidateInfo(best),
+          warnings: candidateWarnings(best),
+        });
+      } else {
+        recommendations.push({
+          unit,
+          kind: "missing",
+          advisory: true,
+          automatic: false,
+          requiresConfirmation: true,
+          reason:
+            "Unit " +
+            unit +
+            " is missing and no compatible candidate was found. Search again later. Advisory only.",
+          warnings: ["No automatic discovery or acquisition was started."],
+        });
+      }
+      continue;
+    }
+
+    const entry = installed.get(unit)!;
+    const installedScore = installedQuality(input.title, entry, input.edition);
+    if (installedScore === undefined) {
+      notes.push("Unit " + unit + ": installed quality metadata is missing; upgrade not recommended.");
+      continue;
+    }
+    const usableCandidates = verdicts.filter(compatible);
+    const better = usableCandidates.find((verdict) => verdict.quality > installedScore);
+    if (!better) {
+      const skipped = discovered.length
+        ? "no strictly better compatible candidate"
+        : "no discovered candidates";
+      notes.push("Unit " + unit + ": retained installed release (" + skipped + ").");
+      continue;
+    }
+    recommendations.push({
+      unit,
+      kind: "upgrade",
+      advisory: true,
+      automatic: false,
+      requiresConfirmation: true,
+      reason:
+        "Installed quality " +
+        installedScore +
+        " is below candidate quality " +
+        better.quality +
+        " (" +
+        better.ranking.summary +
+        "). Advisory review only; existing media and progress are preserved and no automatic replacement occurs.",
+      candidate: candidateInfo(better),
+      installed: {
+        unit,
+        quality: installedScore,
+        ...(entry.name ? { name: entry.name } : {}),
+        ...(entry.edition ? { edition: entry.edition } : {}),
+      },
+      warnings: candidateWarnings(better),
+    });
+  }
+
+  return {
+    advisory: true,
+    automatic: false,
+    titleId: input.title.id,
+    season,
+    desiredUnits: desired,
+    installedUnits,
+    pendingUnits,
+    missingUnits,
+    notes,
+    recommendations,
+  };
+}
+
+export type EditionCollectionInput = {
+  editions: EditionInput[];
+  installed?: { unit: number; edition?: string; quality?: number }[];
+  units?: number[];
+  manga: boolean;
+  day?: string;
+};
+
+export type EditionUpgrade = {
+  unit: number;
+  installedEdition?: string;
+  installedQuality?: number;
+  edition: EditionInput;
+  advisory: true;
+  automatic: false;
+  requiresConfirmation: true;
+  reason: string;
+};
+
+export type EditionMissing = {
+  unit: number;
+  edition?: EditionInput;
+  advisory: true;
+  automatic: false;
+  requiresConfirmation: true;
+  reason: string;
+};
+
+export type EditionCollectionAdvice = {
+  advisory: true;
+  automatic: false;
+  desiredUnits: number[];
+  availableUnits: number[];
+  installedUnits: number[];
+  missing: EditionMissing[];
+  upgrades: EditionUpgrade[];
+  requiresReview: { unit: number; advisory: true; automatic: false; reason: string }[];
+  unchanged: number[];
+  notes: string[];
+};
+
+function defaultDay() {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Mexico_City" }).format(new Date());
+}
+
+export function recommendEditionCollection(input: EditionCollectionInput): EditionCollectionAdvice {
+  const day = input.day ?? defaultDay();
+  const best = chooseEditions(input.editions, input.manga, day);
+  const byId = new Map(input.editions.map((edition) => [edition.id, edition]));
+  const availableUnits = [...best.keys()].sort((a, b) => a - b);
+  const desired = input.units ? uniqueUnits(input.units) : availableUnits;
+  const installed = new Map<number, { edition?: string; quality?: number }>();
+  for (const entry of input.installed ?? []) {
+    if (!positiveInteger(entry.unit)) continue;
+    const editionQuality = entry.edition ? byId.get(entry.edition)?.quality : undefined;
+    const quality = finiteQuality(entry.quality) ?? finiteQuality(editionQuality);
+    const old = installed.get(entry.unit);
+    if (!old) installed.set(entry.unit, { edition: entry.edition, quality });
+    else if ((quality ?? -1) > (old.quality ?? -1))
+      installed.set(entry.unit, { edition: entry.edition ?? old.edition, quality: quality ?? old.quality });
+  }
+  const notes: string[] = [];
+  const missing: EditionMissing[] = [];
+  const upgrades: EditionUpgrade[] = [];
+  const requiresReview: EditionCollectionAdvice["requiresReview"] = [];
+  const unchanged: number[] = [];
+
+  for (const unit of desired) {
+    const installedEntry = installed.get(unit);
+    const bestId = best.get(unit);
+    const bestEdition = bestId ? byId.get(bestId) : undefined;
+    if (!installedEntry) {
+      if (bestEdition) {
+        missing.push({
+          unit,
+          edition: bestEdition,
+          advisory: true,
+          automatic: false,
+          requiresConfirmation: true,
+          reason:
+            "Unit " +
+            unit +
+            " is missing; eligible edition " +
+            bestEdition.id +
+            " (quality " +
+            bestEdition.quality +
+            ") is available for review. Advisory only; no download or replacement was started.",
+        });
+      } else {
+        missing.push({
+          unit,
+          advisory: true,
+          automatic: false,
+          requiresConfirmation: true,
+          reason:
+            "Unit " + unit + " is missing and no eligible released edition is available. Advisory only.",
+        });
+      }
+      continue;
+    }
+    if (!bestEdition) {
+      unchanged.push(unit);
+      notes.push("Unit " + unit + ": no eligible released edition found; retained installed edition.");
+      continue;
+    }
+    if (installedEntry.quality === undefined) {
+      requiresReview.push({
+        unit,
+        advisory: true,
+        automatic: false,
+        reason:
+          "Installed quality for unit " +
+          unit +
+          " is unknown; cannot recommend an upgrade safely.",
+      });
+      continue;
+    }
+    if (bestEdition.id === installedEntry.edition) {
+      unchanged.push(unit);
+      continue;
+    }
+    if (bestEdition.quality > installedEntry.quality) {
+      upgrades.push({
+        unit,
+        ...(installedEntry.edition ? { installedEdition: installedEntry.edition } : {}),
+        installedQuality: installedEntry.quality,
+        edition: bestEdition,
+        advisory: true,
+        automatic: false,
+        requiresConfirmation: true,
+        reason:
+          "Eligible edition " +
+          bestEdition.id +
+          " has quality " +
+          bestEdition.quality +
+          " above installed quality " +
+          installedEntry.quality +
+          ". Advisory review only; existing files and reading progress are preserved and no automatic replacement occurs.",
+      });
+    } else {
+      unchanged.push(unit);
+      if (bestEdition.quality < installedEntry.quality)
+        notes.push("Unit " + unit + ": higher-quality installed edition retained; no downgrade.");
+    }
+  }
+
+  return {
+    advisory: true,
+    automatic: false,
+    desiredUnits: desired,
+    availableUnits,
+    installedUnits: [...installed.keys()].sort((a, b) => a - b),
+    missing,
+    upgrades,
+    requiresReview,
+    unchanged: [...new Set(unchanged)].sort((a, b) => a - b),
+    notes,
+  };
+}

@@ -31,6 +31,7 @@ type DiscoveryRow = {
     reasons: string[];
     units: number[];
     quality: number;
+    ranking?: { summary: string; band: string; reasons: string[] };
   };
   priority: number;
   attempt: number;
@@ -796,4 +797,257 @@ test("quality-first movie selection prompts approval for the best release withou
   assert.equal(step.state, "bound");
   assert.equal(step.key, top.key);
   assert.equal(state.searches.get(request)?.phase, "transferring");
+});
+
+test("movie ranking uses explicit bitrate, reliable source and noisy tags independently of subtitles", () => {
+  const hit = (ref: string, name: string, extra: Partial<Hit> = {}): Hit => ({
+    provider: "prowlarr",
+    origin: "1337x",
+    ref,
+    name,
+    seeds: 10,
+    ...extra,
+  });
+  const gb = (n: number) => n * 1024 ** 3;
+
+  const lowBitrate = hit("bitrate:low", "Transformers 2007 1080p WEB-DL", {
+    bytes: gb(12),
+    description: "Video\nVideo Bitrate: 4 Mbps\nAudio: 640 kbps",
+  });
+  const highBitrate = hit("bitrate:high", "Transformers 2007 1080p WEB-DL", {
+    bytes: gb(12),
+    description: "Video\nVideo Bitrate: 14 Mbps\nAudio: 640 kbps",
+  });
+  const bitrateRanked = decide(target, [lowBitrate, highBitrate]);
+  assert.equal(bitrateRanked[0].hit.ref, "bitrate:high");
+  assert.equal(bitrateRanked[0].ranking.evidence?.bitrateOrigin, "description");
+  assert.equal(bitrateRanked[0].ranking.evidence?.bitrateKbps, 14000);
+  assert.match(bitrateRanked[0].ranking.summary, /explicit 14 Mbps/);
+  assert.ok(
+    bitrateRanked[0].reasons.includes(
+      "ranking: " + bitrateRanked[0].ranking.summary,
+    ),
+  );
+
+  const subtitleBitrate = hit("bitrate:subs", "Transformers 2007 1080p WEB-DL", {
+    bytes: gb(12),
+    description: "Subtitles: English 20 Mbps\nAudio: 640 kbps",
+  });
+  const [ignoredSubtitle] = decide(target, [subtitleBitrate]);
+  assert.equal(ignoredSubtitle.ranking.evidence?.bitrateOrigin, undefined);
+  assert.equal(ignoredSubtitle.ranking.evidence?.proxyOrigin, "size");
+
+  const metadataBitrate = hit("bitrate:meta", "Transformers 2007 1080p BluRay", {
+    bytes: gb(1),
+    source: "BluRay",
+    bitrateKbps: 20000,
+    description: "Video Bitrate: 2 Mbps",
+  });
+  const [metadata] = decide(target, [metadataBitrate]);
+  assert.equal(metadata.ranking.evidence?.source, "bluray");
+  assert.equal(metadata.ranking.evidence?.sourceOrigin, "metadata");
+  assert.equal(metadata.ranking.evidence?.bitrateOrigin, "metadata");
+  assert.equal(metadata.ranking.evidence?.bitrateKbps, 20000);
+
+  const descriptionSource = hit("source:desc", "Transformers 2007 1080p WEB-DL", {
+    bytes: gb(10),
+    description: "Source: BluRay\nVideo Bitrate: 10 Mbps",
+  });
+  const [described] = decide(target, [descriptionSource]);
+  assert.equal(described.ranking.evidence?.source, "bluray");
+  assert.equal(described.ranking.evidence?.sourceOrigin, "description");
+
+  const bluray = hit("source:bluray", "Transformers 2007 1080p BluRay", {
+    bytes: gb(10),
+    bitrateKbps: 10000,
+  });
+  const web = hit("source:web", "Transformers 2007 1080p WEB-DL", {
+    bytes: gb(10),
+    bitrateKbps: 10000,
+  });
+  const sourceOrder = decide(target, [web, bluray]);
+  assert.deepEqual(
+    sourceOrder.map((row) => row.ranking.evidence?.source),
+    ["bluray", "webdl"],
+  );
+  assert.ok(sourceOrder[0].quality > sourceOrder[1].quality);
+
+  const noisy = hit("noise:negative", "Transformers 2007 1080p 1920x1080 NOT 2160p HDRip", {
+    bytes: gb(20),
+    bitrateKbps: 50000,
+  });
+  const restored = hit("noise:restored", "Transformers 2007 4K Restored 1080p", {
+    bytes: gb(20),
+  });
+  const realHdr = hit("noise:hdr", "Transformers 2007 2160p HDR10", { bytes: gb(20) });
+  const noisyRanked = decide(target, [realHdr, noisy, restored]);
+  assert.equal(noisyRanked[0].hit.ref, "noise:hdr");
+  const noisyRow = noisyRanked.find((row) => row.hit.ref === "noise:negative");
+  const restoredRow = noisyRanked.find((row) => row.hit.ref === "noise:restored");
+  assert.equal(noisyRow?.ranking.evidence?.resolution, "1080p");
+  assert.equal(noisyRow?.ranking.evidence?.uhd, false);
+  assert.equal(noisyRow?.ranking.evidence?.hdr, false);
+  assert.equal(restoredRow?.ranking.evidence?.resolution, "1080p");
+  assert.equal(restoredRow?.ranking.evidence?.uhd, false);
+
+  const subtitleFree = hit("subtitle:free", "Transformers 2007 2160p HDR10", {
+    bytes: gb(20),
+    description: "Video Bitrate: 20 Mbps\nSubtitles: English, Spanish",
+  });
+  const subtitleMissing = {
+    ...subtitleFree,
+    ref: "subtitle:missing",
+    infoHash: "1".repeat(40),
+    subtitles: [],
+    subtitleReady: false,
+    subtitleReview: "SUBTITLE_REVIEW",
+  } as unknown as Hit;
+  const subtitlePresent = {
+    ...subtitleFree,
+    ref: "subtitle:present",
+    infoHash: "2".repeat(40),
+    subtitles: ["en", "es-419"],
+    subtitleReady: true,
+  } as unknown as Hit;
+  const [withoutSubtitles] = decide(target, [subtitleMissing]);
+  const [withSubtitles] = decide(target, [subtitlePresent]);
+  assert.equal(withoutSubtitles.quality, withSubtitles.quality);
+  assert.equal(withoutSubtitles.ranking.summary, withSubtitles.ranking.summary);
+  assert.equal(withoutSubtitles.ranking.evidence?.bitrateKbps, 20000);
+
+  const missing = decide(target, [
+    { provider: "nyaa", ref: "meta:missing", name: "Transformers 2007" },
+  ])[0];
+  assert.ok(Number.isFinite(missing.quality));
+  assert.equal(missing.ranking.evidence?.proxyOrigin, "missing");
+  assert.equal(missing.ranking.evidence?.sourceOrigin, "missing");
+  assert.ok(missing.ranking.evidence?.missing.includes("bitrate/size"));
+  assert.ok(missing.ranking.evidence?.missing.includes("size"));
+  assert.match(missing.ranking.summary, /bitrate\/size unknown/);
+});
+
+test("movie ranking avoids ambiguous titles and cut substitutions while preserving Criterion", () => {
+  const hit = (ref: string, name: string, extra: Partial<Hit> = {}): Hit => ({
+    provider: "prowlarr",
+    ref,
+    name,
+    seeds: 10,
+    ...extra,
+  });
+  const gb = (n: number) => n * 1024 ** 3;
+
+  const titleRanked = decide(target, [
+    hit("title:prime", "Transformers Prime 2007 2160p HDR10", { bytes: gb(30) }),
+    hit("title:years", "Transformers 2007 2017 2160p HDR10", { bytes: gb(30) }),
+    hit("title:valid", "Transformers 2007 1920x1080 1080p WEB-DL", { bytes: gb(8) }),
+  ]);
+  const ambiguousTitle = titleRanked.find((row) => row.hit.ref === "title:prime");
+  const ambiguousYear = titleRanked.find((row) => row.hit.ref === "title:years");
+  const validTitle = titleRanked.find((row) => row.hit.ref === "title:valid");
+  assert.equal(ambiguousTitle?.outcome, "reject");
+  assert.ok(ambiguousTitle?.reasons.includes("ambiguous title"));
+  assert.equal(ambiguousYear?.outcome, "reject");
+  assert.ok(ambiguousYear?.reasons.includes("ambiguous year"));
+  assert.equal(validTitle?.outcome, "review");
+  assert.ok(!validTitle?.reasons.includes("wrong year or run"));
+
+  const editionTarget = { ...target, edition: "Director's Cut" };
+  const editionRanked = decide(editionTarget, [
+    hit("cut:match", "Transformers 2007 Directors Cut 1080p WEB-DL", { bytes: gb(10) }),
+    hit("cut:theatrical", "Transformers 2007 Theatrical Cut 2160p HDR10", { bytes: gb(30) }),
+    hit("cut:unlabeled", "Transformers 2007 2160p HDR10", { bytes: gb(30) }),
+    hit("cut:ambiguous", "Transformers 2007 Final Cut Theatrical Cut 2160p HDR10", {
+      bytes: gb(30),
+    }),
+    hit("cut:negated", "Transformers 2007 Theatrical Cut Not Final Cut 2160p HDR10", {
+      bytes: gb(30),
+    }),
+  ]);
+  assert.equal(editionRanked[0].hit.ref, "cut:match");
+  assert.equal(editionRanked[0].ranking.evidence?.cut.state, "match");
+  assert.equal(editionRanked[0].ranking.band, "edition-match");
+  const theatrical = editionRanked.find((row) => row.hit.ref === "cut:theatrical");
+  const unlabeled = editionRanked.find((row) => row.hit.ref === "cut:unlabeled");
+  const ambiguousCut = editionRanked.find((row) => row.hit.ref === "cut:ambiguous");
+  const negatedCut = editionRanked.find((row) => row.hit.ref === "cut:negated");
+  assert.equal(theatrical?.ranking.evidence?.cut.state, "conflict");
+  assert.ok(theatrical?.reasons.includes("alternate cut (theatrical)"));
+  assert.equal(unlabeled?.ranking.evidence?.cut.state, "unknown");
+  assert.ok(unlabeled?.reasons.includes("requested edition not confirmed"));
+  assert.equal(ambiguousCut?.ranking.evidence?.cut.state, "ambiguous");
+  assert.equal(ambiguousCut?.ranking.band, "edition-ambiguous");
+  assert.equal(ambiguousCut?.outcome, "reject");
+  assert.ok(ambiguousCut?.reasons.includes("ambiguous alternate cut"));
+  assert.equal(negatedCut?.ranking.evidence?.cut.state, "conflict");
+  assert.ok(editionRanked.indexOf(theatrical!) > editionRanked.indexOf(unlabeled!));
+
+  const criterionTarget = { ...target, edition: "Final Cut" };
+  const criterionRanked = decide(criterionTarget, [
+    hit("criterion:1080", "Transformers 2007 Criterion 1080p", { bytes: gb(10) }),
+    hit("cut:final", "Transformers 2007 Final Cut 2160p HDR10", { bytes: gb(30) }),
+  ]);
+  assert.equal(criterionRanked[0].hit.ref, "criterion:1080");
+  assert.equal(criterionRanked[0].ranking.band, "criterion");
+
+  const series = catalog.find((entry) => entry.id === "demo-tv");
+  const comic = catalog.find((entry) => entry.id === "demo");
+  const manga = catalog.find((entry) => entry.id === "demo-manga");
+  assert.ok(series && comic && manga);
+  const tvRanked = decide(
+    { data: series, season: 2, units: [2] },
+    [
+      hit("tv:1", "Harbor Lights S02E02 2160p HDR10", { bytes: gb(2) }),
+      hit("tv:2", "Harbor Lights S02E02 720p", { bytes: gb(1) }),
+    ],
+  );
+  assert.equal(tvRanked.length, 2);
+  assert.ok(tvRanked.every((row) => row.outcome === "review"));
+  const comicRanked = decide(
+    { data: comic, season: 1, units: [1] },
+    [hit("comic:digital", "Signal Harbor #1 Digital"), hit("comic:scan", "Signal Harbor #1")],
+  );
+  assert.equal(comicRanked[0].hit.ref, "comic:digital");
+  const mangaRanked = decide(
+    { data: manga, season: 1, units: [1] },
+    [hit("manga:scan", "Paper Comet c001"), hit("manga:digital", "Paper Comet c001 Digital")],
+  );
+  assert.equal(mangaRanked[0].hit.ref, "manga:digital");
+});
+
+test("real Searches.run persists movie ranking evidence and explanation without transferring", async () => {
+  const { state, request, searches, transfers } = setup(
+    [],
+    [
+      {
+        provider: "prowlarr",
+        origin: "1337x",
+        ref: "1:description-low",
+        name: "Transformers 2007 1080p WEB-DL",
+        infoHash: "3".repeat(40),
+        bytes: 12 * 1024 ** 3,
+        seeds: 20,
+        description: "Video Bitrate: 4 Mbps",
+      },
+      {
+        provider: "prowlarr",
+        origin: "1337x",
+        ref: "1:description-high",
+        name: "Transformers 2007 1080p WEB-DL",
+        infoHash: "4".repeat(40),
+        bytes: 12 * 1024 ** 3,
+        seeds: 20,
+        description: "Video Bitrate: 14 Mbps",
+      },
+    ],
+  );
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.deepEqual(transfers, []);
+  const rows = [...state.discoveries.values()].sort((a, b) => a.priority - b.priority);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].release.ref, "1:description-high");
+  assert.equal(rows[0].decision.outcome, "review");
+  assert.match(rows[0].decision.ranking?.summary ?? "", /explicit 14 Mbps/);
+  assert.ok((rows[0].decision.reasons ?? []).some((reason) => reason.startsWith("ranking: ")));
+  assert.equal(rows[1].release.ref, "1:description-low");
 });

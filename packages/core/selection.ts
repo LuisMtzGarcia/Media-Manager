@@ -1,5 +1,11 @@
 import { digest } from "./state";
 import { normalize, type Title } from "./catalog";
+import {
+  checkMovieTitle,
+  parseReleaseEvidence,
+  rankMovieRelease,
+  type RankingExplanation,
+} from "./ranking";
 
 export type Target = {
   data: Title;
@@ -28,6 +34,12 @@ export type Hit = {
   extra?: boolean;
   volume?: { first: number; last: number; number: number };
   quality?: number;
+  // Reliable release metadata for ranking. Subtitle availability is never an input.
+  source?: string;
+  bitrateKbps?: number;
+  description?: string;
+  edition?: string;
+  runtimeMinutes?: number;
 };
 export type Verdict = {
   key: string;
@@ -36,6 +48,7 @@ export type Verdict = {
   outcome: "reject" | "review" | "eligible";
   reasons: string[];
   quality: number;
+  ranking: RankingExplanation;
 };
 export function queries(target: Target) {
   const { data: t, season, units } = target;
@@ -97,66 +110,65 @@ export function fingerprint(h: Hit) {
     ]),
   ).slice(0, 24);
 }
-function matchesEdition(name: string, edition: string) {
-  const needle = edition
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[._'’]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!needle) return false;
-  const hay =
-    " " +
-    name
-      .normalize("NFKC")
-      .toLowerCase()
-      .replace(/[._'’]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim() +
-    " ";
-  return needle.split(" ").every((token) => hay.includes(" " + token + " "));
+export function evaluateQuality(t: Title, h: Hit, edition?: string) {
+  return qualityDetails(h, t, edition);
 }
-function quality(h: Hit, t: Title, edition?: string) {
-  if (h.grant && h.quality !== undefined) return h.quality;
-  const n = h.name.toLowerCase(),
-    anime = t.kind.startsWith("anime");
+function qualityDetails(
+  h: Hit,
+  t: Title,
+  edition?: string,
+): { quality: number; ranking: RankingExplanation } {
+  if (h.grant && h.quality !== undefined) {
+    const evidence = parseReleaseEvidence(h, edition);
+    const cutNote = edition?.trim() ? " · " + evidence.cut.label : "";
+    return {
+      quality: h.quality,
+      ranking: {
+        score: h.quality,
+        band: "grant",
+        summary: "owner manifest quality " + h.quality + cutNote,
+        reasons: [
+          "authorized manifest quality supplied by owner",
+          ...(edition?.trim() && evidence.cut.state !== "match" ? [evidence.cut.label] : []),
+        ],
+        evidence,
+      },
+    };
+  }
+  if (t.kind === "movie" || t.kind === "tv") {
+    const ranking = rankMovieRelease(t, h, edition);
+    return { quality: ranking.score, ranking };
+  }
+  const n = h.name.toLowerCase();
   const res = /2160p|\b4k\b/.test(n) ? 4 : /1080p/.test(n) ? 3 : /720p/.test(n) ? 2 : 1;
   const remux = /\bremux\b/.test(n),
     bd = /\b(?:blu[- .]?ray|bd|bdrip)\b/.test(n);
-  if (t.kind === "manga")
-    return (/digital/i.test(n) ? 40 : 0) + (/\bv(?:ol)?\.?\s*\d/i.test(n) ? 20 : 0);
-  if (t.kind === "comic") return /digital/i.test(n) ? 10 : 0;
-  if (anime)
-    return (
-      (remux ? 0 : bd ? 400 : /web/.test(n) ? 300 : 200) + res * 10 + Number(/atmos/.test(n))
-    );
-  const criterion = /(?:^|[^a-z0-9])criterion(?:[^a-z0-9]|$)/i.test(n);
-  const uhd =
-    /2160p/.test(n) ||
-    (/\b4k\b/.test(n) && !/\b4k\b[\s._-]*(?:restor|remaster)/.test(n));
-  const videoRes = uhd ? 4 : /1080p/.test(n) ? 3 : /720p/.test(n) ? 2 : 1;
-  const hdr =
-    uhd && /\bhdr(?:10)?\+?\b|\b(?:dv|dovi)\b|dolby[\s._-]*vision/.test(n);
-  const sub =
-    videoRes * 100 +
-    Number(remux) * 50 +
-    Number(/\b(dv|dovi|dolby vision)\b/.test(n)) * 10 +
-    Number(/atmos/.test(n));
-  const bytes =
-    typeof h.bytes === "number" && Number.isFinite(h.bytes) ? Math.max(0, h.bytes) : 0;
-  const tech = hdr
-    ? 2_000_000_000 + sub
-    : Math.min(Math.floor(bytes / 2 ** 20), 1_000_000) * 1000 + sub;
-  const band = criterion
-    ? uhd
-      ? 15_000_000_000
-      : 12_000_000_000
-    : edition
-      ? matchesEdition(h.name, edition)
-        ? 9_000_000_000
-        : 6_000_000_000
-      : 0;
-  return band + tech;
+  let score: number;
+  let summary: string;
+  if (t.kind === "manga") {
+    score = (/digital/i.test(n) ? 40 : 0) + (/\bv(?:ol)?\.?\s*\d/i.test(n) ? 20 : 0);
+    summary = "manga · " + (/digital/i.test(n) ? "digital" : "scan") + " edition";
+  } else if (t.kind === "comic") {
+    score = /digital/i.test(n) ? 10 : 0;
+    summary = "comic · " + (score ? "digital" : "standard") + " edition";
+  } else {
+    score =
+      (remux ? 0 : bd ? 400 : /web/.test(n) ? 300 : 200) + res * 10 + Number(/atmos/.test(n));
+    summary =
+      "anime · " +
+      (remux ? "remux" : bd ? "BD" : /web/.test(n) ? "web" : "encode") +
+      " · " +
+      (res === 4 ? "2160p" : res === 3 ? "1080p" : res === 2 ? "720p" : "SD");
+  }
+  return {
+    quality: score,
+    ranking: {
+      score,
+      band: "other",
+      summary,
+      reasons: ["non-movie policy unchanged"],
+    },
+  };
 }
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
@@ -177,20 +189,37 @@ function inspect(target: Target, h: Hit): Verdict {
     episodic = !!(t.kind === "anime" || t.kind === "tv");
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
+  const qualityInfo = qualityDetails(h, t, target.edition);
+  const cut = qualityInfo.ranking.evidence?.cut;
+  const savedCut =
+    t.kind === "movie" &&
+    !!target.edition?.trim() &&
+    cut &&
+    ["conflict", "ambiguous", "unknown"].includes(cut.state);
   let match: number[] = [];
   if (h.grant && h.coverage) match = units.filter((n) => h.coverage?.includes(n));
   else {
-    if (!title) bad("different title");
+    if (t.kind === "movie") {
+      const check = checkMovieTitle(name, [t.name, ...t.aliases], t.year);
+      if (!title && !check.matched) bad("different title");
+      if (check.issue) bad(check.issue);
+      if (check.verifyYear) reasons.push("verify year");
+    } else {
+      if (!title) bad("different title");
+      const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
+      if (!episodic && t.kind !== "manga" && year && year !== t.year) bad("wrong year or run");
+      if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
+    }
     if (
       /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
         name,
       )
     )
       bad("special or unrelated edition");
-    const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
-    if (!episodic && t.kind !== "manga" && year && year !== t.year) bad("wrong year or run");
-    if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
-    if (/colored|colour|director.s cut|extended|alternate cut|omnibus|tpb/i.test(name))
+    if (
+      /colored|colour|director.s cut|extended|alternate cut|omnibus|tpb/i.test(name) &&
+      !(t.kind === "movie" && cut?.state === "match")
+    )
       reasons.push("alternate edition");
     if (video) {
       if (/\b(camrip|hdcam|telesync|cam)\b/i.test(name)) bad("ineligible video source");
@@ -245,12 +274,23 @@ function inspect(target: Target, h: Hit): Verdict {
     reasons.push("needs authorized file manifest");
   }
   if (h.grant && !match.length) bad("no requested units");
+  if (t.kind === "movie" && !!target.edition?.trim() && cut?.state === "ambiguous")
+    bad("ambiguous alternate cut");
+  if (savedCut && cut) {
+    if (cut.state === "conflict")
+      reasons.push("alternate cut (" + cut.release.join("/") + ")");
+    else if (cut.state === "ambiguous") {
+      if (!reasons.includes("ambiguous alternate cut")) reasons.push("ambiguous alternate cut");
+    } else if (cut.state === "unknown") reasons.push("requested edition not confirmed");
+  }
+  reasons.push("ranking: " + qualityInfo.ranking.summary);
   return {
     hit: h,
     key: fingerprint(h),
     units: match,
     outcome: reject ? "reject" : h.grant ? "eligible" : "review",
-    quality: quality(h, t, target.edition),
+    quality: qualityInfo.quality,
+    ranking: qualityInfo.ranking,
     reasons,
   };
 }
