@@ -5,6 +5,7 @@ import { type Hit, type Target, decide, fingerprint, identity } from "./selectio
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
+import { STAGING } from "./staging";
 
 type Search = Target & {
   request: string;
@@ -188,6 +189,11 @@ export class Searches {
       );
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
+      const step = (
+        await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
+      ).rows[0];
+      if (step && [STAGING.preparing, STAGING.downloading, STAGING.stopping].includes(step.state))
+        return;
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
@@ -197,7 +203,7 @@ export class Searches {
         if (busy.rowCount) return;
       }
       const inserted = await db.query(
-        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
         [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
@@ -221,7 +227,14 @@ export class Searches {
         state: row.state,
       };
     });
-    if (!job) return this.set(s, "transferring", "Another request is handling this unit.", 30, false);
+    if (!job)
+      return this.set(
+        s,
+        "transferring",
+        "Another transfer or pre-verification staging step is handling this unit.",
+        30,
+        false,
+      );
     const active = async () => {
       const row = await this.state.pool.query(
         "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",

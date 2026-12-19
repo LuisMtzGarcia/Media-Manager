@@ -1,11 +1,128 @@
 import type { PoolClient } from "pg";
 import { identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
+import { isStagingState, STAGING, stagingUsage } from "./staging";
 
 export const instructions =
-  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID or /providers. Use the request ID or its first 8 characters.";
+  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /stage ID KEY CONFIRM or /providers. Use the request ID or its first 8 characters.";
 export const command =
-  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|providers)(?:\s|$)/i;
+  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|stage|providers)(?:\s|$)/i;
+
+function stagingProgress(row: { state: string; progress: unknown; error?: string | null }) {
+  const bytes = Number(row.progress);
+  return (
+    "Progress: " +
+    row.state +
+    " · " +
+    (Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0) +
+    " bytes" +
+    (row.error ? " · " + row.error : "")
+  );
+}
+const stagingNotice =
+  "Downloads to Downloads/Incomplete only. No approval, trust, grant, subtitle evidence, binding or publication is created.";
+type StageSearch = {
+  request: string;
+  actor: string;
+  title: string;
+  season: number;
+  units: number[];
+  kind: string;
+  phase: string;
+  attempt: number;
+  revision: number;
+};
+async function stageMovie(db: PoolClient, s: StageSearch, id: string, key: string): Promise<string> {
+  if (s.kind !== "movie") return "Pre-verification staging is limited to movie torrent discoveries.";
+  if (!Array.isArray(s.units) || s.units.length !== 1)
+    return "Pre-verification staging requires one movie unit.";
+  if (s.phase === "cancelled" || s.phase === "expired")
+    return "Search is closed for staging. Use /retry " + id + " before authorizing new work.";
+  if (s.phase === "complete" || s.phase === "processing")
+    return "Search is already closed. Use /results " + id + " for progress.";
+  const found = await db.query(
+    "select * from discoveries where request=$1 and key like $2 and attempt=$3 order by key limit 2",
+    [s.request, key + "%", s.attempt],
+  );
+  if (found.rowCount !== 1) return "Result unavailable. Refresh /results before selecting.";
+  const row = found.rows[0];
+  if (row.rejected || row.decision?.outcome === "reject")
+    return "Rejected or incompatible discovery cannot be staged.";
+  const hash = row.release?.infoHash;
+  if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
+    return "Only a stored torrent discovery with an exact info hash can be staged.";
+  const asset = (
+    await db.query("select id,state from assets where title=$1 and season=$2 and unit=$3 for update", [
+      s.title,
+      s.season,
+      s.units[0],
+    ])
+  ).rows[0];
+  if (!asset) return "Request has no pending movie unit.";
+  if (asset.state !== "needs_source") return "Movie unit is not awaiting a source.";
+  const existing = (
+    await db.query(
+      "select request,key,state,progress,error from acquisition_steps where asset=$1 for update",
+      [asset.id],
+    )
+  ).rows[0];
+  const label = row.key.slice(0, 12);
+  if (existing) {
+    if (!isStagingState(existing.state)) return "Another transfer step already exists for this unit.";
+    if (existing.request !== s.request || existing.key !== row.key)
+      return "Another discovery is already attached to pre-verification staging for this unit.";
+    if (
+      existing.state === STAGING.preparing ||
+      existing.state === STAGING.downloading ||
+      existing.state === STAGING.staged ||
+      existing.state === STAGING.stopping
+    )
+      return (
+        "Pre-verification staging already authorized for " +
+        label +
+        ".\n" +
+        stagingProgress(existing) +
+        "\n" +
+        stagingNotice
+      );
+    if (existing.state !== STAGING.stopped && existing.state !== STAGING.failed)
+      return "Another transfer step already exists for this unit.";
+    await db.query(
+      "update acquisition_steps set state='preparing',revision=$4,progress=0,error=null,failures=0,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3",
+      [asset.id, s.request, row.key, s.revision],
+    );
+    await journal(db, s.request, "STAGING_AUTHORIZED", row.key + " restarted after " + existing.state);
+    return (
+      "Pre-verification staging re-authorized once for " +
+      label +
+      ".\n" +
+      stagingNotice +
+      "\nProgress: preparing · 0 bytes. Use /results " +
+      id +
+      " for updates."
+    );
+  }
+  await db.query(
+    "insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at) values($1,$2,$3,'preparing',$4,0,null,now(),now())",
+    [asset.id, s.request, row.key, s.revision],
+  );
+  await journal(db, s.request, "STAGING_AUTHORIZED", row.key);
+  return (
+    "Pre-verification staging authorized once for " +
+    label +
+    ".\n" +
+    stagingNotice +
+    "\nProgress: preparing · 0 bytes. Use /results " +
+    id +
+    " for updates; /cancel " +
+    id +
+    " or /revoke " +
+    id +
+    " " +
+    key +
+    " stops managed staging."
+  );
+}
 export async function journal(db: PoolClient, id: string, code: string, detail: string, alert = false) {
   await db.query("insert into search_log(request,code,detail) values($1,$2,$3)", [
     id,
@@ -57,7 +174,14 @@ export function describe(
     .slice(0, long ? 2900 : 380);
 }
 export async function control(db: PoolClient, actor: string, input: string): Promise<string> {
-  const [op, id = "", key = ""] = input.toLowerCase().split(/\s+/);
+  const tokens = input.trim().toLowerCase().split(/\s+/);
+  const [op, id = "", key = ""] = tokens;
+  if (op === "/stage") {
+    if (!/^[a-f0-9-]{8,36}$/.test(id)) return stagingUsage;
+    if (tokens.length === 2) return stagingUsage;
+    if (!/^[0-9a-f]{12,24}$/.test(key)) return stagingUsage;
+    if (tokens.length > 4 || (tokens.length === 4 && tokens[3] !== "confirm")) return stagingUsage;
+  }
   if (op === "/providers") {
     const rows = await db.query(
       "select provider,last_success,last_error,paused_until from discovery_health order by provider",
@@ -93,6 +217,16 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   if (searches.rowCount !== 1) return "Use a unique request ID from /searches.";
   const s = searches.rows[0],
     request = s.request;
+  if (op === "/stage") {
+    if (tokens.length === 3) {
+      const progress = await db.query(
+        "select a.key,a.state,a.progress,a.error from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.request=$1 and a.key like $2 and d.attempt=$3 and a.state in ('preparing','predownloading','prestaged','prestop','prestopped','prefailed') order by a.key limit 2",
+        [request, key + "%", s.attempt],
+      );
+      return stagingUsage + (progress.rowCount === 1 ? "\n" + stagingProgress(progress.rows[0]) : "");
+    }
+    return stageMovie(db, s as StageSearch, id, key);
+  }
   if (op === "/history" || op === "/results") {
     const offset = /^\d{1,4}$/.test(key) ? Math.max(0, Number(key) - 1) * 6 : 0;
     if (op === "/history") {
@@ -125,6 +259,10 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     if (terminal) return "Search is already closed.";
     await db.query(
       "update searches set phase='cancelled',summary='Search cancelled',revision=revision+1,changed=now() where request=$1",
+      [request],
+    );
+    await db.query(
+      "update acquisition_steps set state='prestop',error='CANCELLED',changed=now() where request=$1 and state in ('preparing','predownloading','prestaged')",
       [request],
     );
     await db.query("update search_alerts set sent=now() where request=$1 and sent is null", [request]);
@@ -196,19 +334,31 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       )
     );
   }
-  if (op === "/revoke" && source) {
-    await db.query("delete from trusted_sources where actor=$1 and kind=$2 and identity=$3", [
-      actor,
-      s.kind,
-      source,
-    ]);
-    await journal(db, request, "REVOKED", source);
-    return "Revoked " + source + " for " + s.kind + ".";
+  if (op === "/revoke") {
+    await db.query(
+      "update acquisition_steps set state='prestop',error='REVOKED',changed=now() where request=$1 and key=$2 and state in ('preparing','predownloading','prestaged')",
+      [request, row.key],
+    );
+    if (source) {
+      await db.query("delete from trusted_sources where actor=$1 and kind=$2 and identity=$3", [
+        actor,
+        s.kind,
+        source,
+      ]);
+      await journal(db, request, "REVOKED", source);
+      return "Revoked " + source + " for " + s.kind + ".";
+    }
+    await journal(db, request, "REVOKED", row.key);
+    return "Revoked pre-verification staging for " + key.slice(0, 12) + ".";
   }
   if (terminal) return "Search closed. Retry before changing a selection.";
   if (op === "/reject") {
     await db.query(
       "update discoveries set rejected=true,accepted=false,pack=false where request=$1 and key=$2",
+      [request, row.key],
+    );
+    await db.query(
+      "update acquisition_steps set state='prestop',error='REJECTED',changed=now() where request=$1 and key=$2 and state in ('preparing','predownloading','prestaged')",
       [request, row.key],
     );
     return refresh("Rejected " + key + ".");
