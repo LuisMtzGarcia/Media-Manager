@@ -60,7 +60,7 @@ The startup scripts and library are Windows-specific today. Moving to a Linux NA
 
 ## Offline verification
 
-New tests live in `tests/service-recovery.test.ts`. They dot-source the production library through PowerShell and inject in-memory process, listener, probe, stop, and sleep adapters; PID files use temporary synthetic files outside the repository and are removed after each scenario. No real service, port, drive, media, network, or host setting is touched.
+New tests live in `tests/service-recovery.test.ts`. Each scenario sends a PowerShell driver script to the chosen shell over stdin, which dot-sources the production library and injects in-memory process, listener, probe, stop, and sleep adapters. PID reads, writes, and removals are overridden with in-memory mocks keyed by a synthetic path, so no temporary or real PID files are created; real disk I/O is not exercised or tested. No real service, port, drive, media, network, or host setting is touched.
 
 Covered cases include malformed/stale/reused PID parsing, executable/command-line identity, loopback/multiple-owner listener checks, healthy adoption with PID repair, foreign/exposed/duplicate preservation, orphan adoption/exit/recovery, early launch exit, bounded retry success/failure and exact attempt caps, fatal probe behavior for existing versus new processes, foreign listener cleanup of only the partial launch, stuck partial cleanup failure, non-listener stable checks, listener assertion, volume shape/hash/enrollment negatives, and PowerShell parser checks for every changed script.
 
