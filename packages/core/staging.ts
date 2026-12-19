@@ -1,0 +1,369 @@
+import { capacity, component, Storage } from "./storage";
+import { QBittorrent } from "./transfer";
+import type { State } from "./state";
+import { log } from "./log";
+
+export const STAGING = {
+  preparing: "preparing",
+  downloading: "predownloading",
+  staged: "prestaged",
+  stopping: "prestop",
+  stopped: "prestopped",
+  failed: "prefailed",
+} as const;
+
+export const stagingUsage =
+  "Use /stage ID KEY CONFIRM to authorize one-time pre-verification staging of a stored, non-rejected movie torrent discovery. It downloads one unambiguous feature video to Downloads/Incomplete only; it does not create approval, trust, a grant, subtitle evidence, a binding or publication. Progress appears here and in /results ID. /cancel ID or /revoke ID KEY stops managed staging.";
+
+export function isStagingState(state: unknown) {
+  return typeof state === "string" && Object.values(STAGING).some((value) => value === state);
+}
+
+export type StageFile = {
+  name: string;
+  index: number;
+  priority: number;
+  progress?: number;
+  size: number;
+};
+
+const MAX_FILES = 200;
+const VIDEO = /\.(?:mkv|mp4)$/i;
+const SUBTITLE = /\.(?:srt|ass|ssa|vtt|sub|idx|sup)$/i;
+const SIDE_MARKER =
+  /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
+
+function validatedPath(name: unknown) {
+  if (typeof name !== "string" || !name || name.length > 480) throw Error("UNSAFE_PATH");
+  const parts = name.split(/[\\/]/);
+  if (!parts.length) throw Error("UNSAFE_PATH");
+  for (const part of parts) {
+    if (part === "." || part === "..") throw Error("UNSAFE_PATH");
+    component(part);
+  }
+  return parts.join("/");
+}
+
+export function selectFeature(files: readonly StageFile[]) {
+  if (!Array.isArray(files) || !files.length || files.length > MAX_FILES)
+    throw Error("STAGING_UNEXPECTED_FILES");
+  const indexes = new Set<number>();
+  const paths = new Set<string>();
+  let video: { index: number; name: string; path: string; size: number } | undefined;
+  for (const item of files) {
+    if (!item || typeof item !== "object") throw Error("STAGING_UNSAFE_METADATA");
+    const path = validatedPath(item.name);
+    if (
+      !Number.isSafeInteger(item.index) ||
+      item.index < 0 ||
+      !Number.isSafeInteger(item.size) ||
+      item.size <= 0 ||
+      !Number.isSafeInteger(item.priority) ||
+      item.priority < 0 ||
+      (item.progress !== undefined &&
+        (typeof item.progress !== "number" ||
+          !Number.isFinite(item.progress) ||
+          item.progress < 0 ||
+          item.progress > 1))
+    )
+      throw Error("STAGING_UNSAFE_METADATA");
+    const lower = path.toLowerCase();
+    if (indexes.has(item.index) || paths.has(lower)) throw Error("STAGING_UNSAFE_METADATA");
+    indexes.add(item.index);
+    paths.add(lower);
+    if (VIDEO.test(lower)) {
+      if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
+      if (SIDE_MARKER.test(path)) throw Error("STAGING_NOT_FEATURE");
+      video = { index: item.index, name: item.name, path, size: item.size };
+    } else if (!SUBTITLE.test(lower)) {
+      throw Error("STAGING_UNEXPECTED_FILES");
+    }
+  }
+  if (!video) throw Error("STAGING_NO_VIDEO");
+  return video;
+}
+
+function prioritiesConfirmed(files: readonly StageFile[], wanted: number) {
+  return files.every((file) => (file.index === wanted) === file.priority > 0);
+}
+
+type StagingRow = {
+  asset: string;
+  request: string;
+  key: string;
+  state: string;
+  progress: number | string;
+  revision: number;
+  error: string | null;
+  phase: string;
+  expired: boolean;
+  attempt: number;
+  srevision: number;
+  units: number[];
+  actor: string;
+  title: string;
+  season: number;
+  unit: number;
+  kind: string;
+  retired: string | null;
+  generated: string | null;
+  hash: string;
+  outcome: string | null;
+  dattempt: number;
+  rejected: boolean;
+  asset_state: string;
+};
+
+const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
+const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
+const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
+
+export function stagingError(error: unknown) {
+  return error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+    ? error.message
+    : "STAGING_FAILED";
+}
+
+export class Staging {
+  constructor(
+    readonly state: State,
+    readonly storage = new Storage(),
+    readonly qb = new QBittorrent(),
+  ) {}
+
+  private blocked(row: StagingRow) {
+    if (row.phase === "cancelled") return "CANCELLED";
+    if (row.phase === "expired" || row.expired) return "EXPIRED";
+    if (row.phase === "complete" || row.phase === "processing") return "SEARCH_CHANGED";
+    if (Number(row.revision) !== Number(row.srevision)) return "SEARCH_CHANGED";
+    if (row.rejected || row.outcome === "reject") return "REJECTED";
+    if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
+    if (row.kind !== "movie") return "WRONG_KIND";
+    if (row.retired === "true" || row.generated === "true") return "NOT_ELIGIBLE";
+    if (row.asset_state !== "needs_source") return "SEARCH_CHANGED";
+    if (!Array.isArray(row.units) || row.units.length !== 1 || Number(row.units[0]) !== Number(row.unit))
+      return "WRONG_UNIT";
+    if (typeof row.hash !== "string" || !/^[a-f0-9]{40}$/.test(row.hash)) return "BAD_MANIFEST";
+    return undefined;
+  }
+
+  private async authorized(row: StagingRow, hash: string) {
+    const result = await this.state.pool.query(
+      `select 1 as ok
+       from acquisition_steps a
+       join searches s on s.request=a.request
+       join requests r on r.id=s.request
+       join titles t on t.id=r.title
+       join assets ast on ast.id=a.asset
+       join discoveries d on d.request=a.request and d.key=a.key
+       where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$4
+         and a.state in ('preparing','predownloading')
+         and s.revision=$4
+         and s.phase not in ('cancelled','expired','complete','processing')
+         and s.expires>now()
+         and d.attempt=s.attempt and not d.rejected
+         and coalesce(d.decision->>'outcome','')<>'reject'
+         and d.release->>'infoHash'=$5
+         and t.data->>'kind'='movie'
+         and coalesce(t.data->>'retired','')<>'true'
+         and coalesce(t.data->>'generated','')<>'true'
+         and r.actor=$6
+         and ast.title=r.title and ast.season=r.season and ast.unit=any(r.units)
+         and ast.state='needs_source' and cardinality(r.units)=1`,
+      [row.asset, row.request, row.key, row.revision, hash, row.actor],
+    );
+    return !!result.rowCount;
+  }
+
+  private async setActiveError(row: StagingRow, code: string | null) {
+    await this.state.pool.query(
+      "update acquisition_steps set error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      [row.asset, row.request, row.key, row.revision, code, row.state],
+    );
+  }
+
+  private async markStopped(row: StagingRow, reason: string) {
+    await this.state.pool.query(
+      "update acquisition_steps set state='prestopped',error=case when state='prestop' and error is not null then error else $5 end,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('preparing','predownloading','prestaged','prestop')",
+      [row.asset, row.request, row.key, row.revision, reason],
+    );
+  }
+
+  private async stopManaged(row: StagingRow, reason: string) {
+    try {
+      await this.qb.stop(this.storage, row.hash);
+    } catch (e) {
+      const code = stagingError(e);
+      if (code === "TORRENT_MISSING") {
+        // Nothing managed remains to stop.
+      } else if (code === "UNMANAGED_TORRENT") {
+        await this.markStopped(row, "UNMANAGED_TORRENT");
+        return;
+      } else {
+        log("STAGING_STOP_FAILED", row.request, "staging");
+        return;
+      }
+    }
+    await this.markStopped(row, reason);
+  }
+
+  private async fail(row: StagingRow, code: string) {
+    let stopError: string | undefined;
+    try {
+      await this.qb.stop(this.storage, row.hash);
+    } catch (e) {
+      stopError = stagingError(e);
+    }
+    if (stopError && !["TORRENT_MISSING", "UNMANAGED_TORRENT", "QBIT_CONFIG"].includes(stopError)) {
+      await this.setActiveError(row, code);
+      return;
+    }
+    await this.state.pool.query(
+      "update acquisition_steps set state='prefailed',error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('preparing','predownloading')",
+      [row.asset, row.request, row.key, row.revision, code],
+    );
+  }
+
+  private async transitionToDownload(row: StagingRow, progress: number) {
+    const updated = await this.state.pool.query(
+      "update acquisition_steps set state='predownloading',progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
+      [row.asset, row.request, row.key, row.revision, progress],
+    );
+    if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
+  }
+
+  private async updateProgress(row: StagingRow, progress: number) {
+    const updated = await this.state.pool.query(
+      "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=case when $5>progress then now() else progress_at end where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
+      [row.asset, row.request, row.key, row.revision, progress],
+    );
+    if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
+  }
+
+  private async advance(row: StagingRow) {
+    const hash = row.hash;
+    const active = () => this.authorized(row, hash);
+    try {
+      await this.storage.verify();
+    } catch (e) {
+      await this.setActiveError(row, stagingError(e));
+      return;
+    }
+    const existing = await this.qb.managed(this.storage, hash).catch((e) => {
+      if (stagingError(e) === "TORRENT_MISSING") return null;
+      throw e;
+    });
+    if (!existing) {
+      if (row.state !== STAGING.preparing) throw Error("TORRENT_MISSING");
+      if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+      await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
+      await this.setActiveError(row, null);
+      return;
+    }
+    const tstate = String(existing.t?.state ?? "");
+    const files = existing.files as StageFile[];
+    if (!Array.isArray(files)) throw Error("STAGING_UNSAFE_METADATA");
+    if (/^(?:error|missingFiles)$/i.test(tstate)) throw Error("STAGING_TORRENT_ERROR");
+    if (WAITING.test(tstate)) {
+      await this.setActiveError(row, null);
+      return;
+    }
+    if (!files.length) throw Error("STAGING_UNSAFE_METADATA");
+    const feature = selectFeature(files);
+    if (row.state === STAGING.preparing) {
+      if (STOPPED.has(tstate)) {
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        const disk = await this.storage.verify();
+        capacity(disk.free, feature.size * 2);
+        await this.qb.start(this.storage, hash, [feature.index], active);
+        const chosen = files.find((file) => file.index === feature.index) as StageFile;
+        await this.transitionToDownload(row, Math.floor((chosen.progress ?? 0) * feature.size));
+        return;
+      }
+      if (RUNNING.test(tstate)) {
+        if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        const chosen = files.find((file) => file.index === feature.index) as StageFile;
+        await this.transitionToDownload(row, Math.floor((chosen.progress ?? 0) * feature.size));
+        return;
+      }
+      throw Error("STAGING_UNEXPECTED_STATE");
+    }
+    if (row.state === STAGING.downloading) {
+      if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
+      const chosen = files.find((file) => file.index === feature.index) as StageFile;
+      const progress = chosen.progress ?? 0;
+      const bytes = Math.floor(progress * feature.size);
+      if (chosen.progress === 1) {
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        try {
+          await this.qb.stop(this.storage, hash);
+        } catch (e) {
+          if (stagingError(e) !== "TORRENT_MISSING") throw e;
+        }
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        const updated = await this.state.pool.query(
+          "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
+          [row.asset, row.request, row.key, row.revision, feature.size],
+        );
+        if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
+        return;
+      }
+      if (STOPPED.has(tstate)) {
+        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        const disk = await this.storage.verify();
+        capacity(disk.free, feature.size * 2);
+        await this.qb.start(this.storage, hash, [feature.index], active);
+        await this.updateProgress(row, bytes);
+        return;
+      }
+      if (RUNNING.test(tstate)) {
+        await this.updateProgress(row, bytes);
+        return;
+      }
+      throw Error("STAGING_UNEXPECTED_STATE");
+    }
+    throw Error("STAGING_UNEXPECTED_STATE");
+  }
+
+  async reconcile() {
+    const rows = (
+      await this.state.pool.query(
+        `select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,
+                s.phase,s.expires<=now() expired,s.attempt,s.revision as srevision,r.units,r.actor,
+                r.title,r.season,ast.unit,t.data->>'kind' as kind,
+                t.data->>'retired' as retired,t.data->>'generated' as generated,
+                d.release->>'infoHash' as hash,d.decision->>'outcome' as outcome,
+                d.attempt as dattempt,d.rejected,ast.state as asset_state
+         from acquisition_steps a
+         join searches s on s.request=a.request
+         join requests r on r.id=s.request
+         join titles t on t.id=r.title
+         join assets ast on ast.id=a.asset
+         join discoveries d on d.request=a.request and d.key=a.key
+         where a.state in ('preparing','predownloading','prestop')
+         order by a.changed,a.asset limit 25`,
+      )
+    ).rows as StagingRow[];
+    for (const row of rows) {
+      if (row.state === STAGING.stopping) {
+        await this.stopManaged(row, row.error || "REVOKED");
+        continue;
+      }
+      const reason = this.blocked(row);
+      if (reason) {
+        await this.stopManaged(row, reason);
+        continue;
+      }
+      if (row.state === STAGING.staged) continue;
+      try {
+        await this.advance(row);
+      } catch (e) {
+        const code = stagingError(e);
+        if (code === "SEARCH_CHANGED") await this.stopManaged(row, code);
+        else await this.fail(row, code);
+      }
+    }
+    return rows.length;
+  }
+}

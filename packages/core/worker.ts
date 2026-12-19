@@ -8,6 +8,7 @@ import { generateVideo, Jellyfin } from "./video";
 import { Worker, Queue } from "bullmq";
 import { Searches } from "./search";
 import { Acquisition } from "./acquire";
+import { Staging } from "./staging";
 
 import { setTimeout as wait } from "node:timers/promises";
 import { downloadXkcd } from "./xkcd";
@@ -243,6 +244,7 @@ export class Pipeline {
   }
   async run(once: boolean) {
     const acquisition = new Acquisition(this.state, this.storage);
+    const staging = new Staging(this.state, this.storage);
     const searches = new Searches(this.state, acquisition);
     const name = searchQueueName;
     const searchQueue = new Queue(name, { connection: connection() });
@@ -295,6 +297,7 @@ export class Pipeline {
         try {
           await this.dispatch();
           await acquisition.reconcile();
+          await staging.reconcile();
           for (const { request } of await searches.due())
             await searchQueue.add(
               "discover",
