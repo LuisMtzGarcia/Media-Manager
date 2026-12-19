@@ -44,6 +44,10 @@ function validatedPath(name: unknown) {
   return parts.join("/");
 }
 
+export function safeStagedPath(name: unknown) {
+  return validatedPath(name);
+}
+
 export function selectFeature(files: readonly StageFile[]) {
   if (!Array.isArray(files) || !files.length || files.length > MAX_FILES)
     throw Error("STAGING_UNEXPECTED_FILES");
@@ -85,6 +89,10 @@ export function selectFeature(files: readonly StageFile[]) {
 
 function prioritiesConfirmed(files: readonly StageFile[], wanted: number) {
   return files.every((file) => (file.index === wanted) === file.priority > 0);
+}
+
+export function selectionConfirmed(files: readonly StageFile[], wanted: number) {
+  return prioritiesConfirmed(files, wanted);
 }
 
 type StagingRow = {

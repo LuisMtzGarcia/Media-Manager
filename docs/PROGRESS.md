@@ -217,3 +217,5 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-19 Service recovery integrated through c373688. Lead verified 18/18 under Windows PowerShell and bundled pwsh with in-memory PID and stdin tests. Real PID I/O and live service restart matrix remain untested. Existing Jellyfin launcher edit preserved.
 
 2026-12-19 Integrated 300ffc8 ranking evidence and advisory collection helpers. TypeScript, 23 focused tests and 131/131 full offline tests passed. No automatic replacements or live acceptance.
+
+2026-12-19 Integrated 0c968b6 and c7ac313 after fair rotation fix. TypeScript, 141/141 offline tests and isolated PostgreSQL migration twice passed. Live worker handoff not verified.

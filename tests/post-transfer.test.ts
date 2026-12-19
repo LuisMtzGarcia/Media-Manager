@@ -1,0 +1,1767 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PoolClient } from "pg";
+import { Readable } from "node:stream";
+import fsModule = require("node:fs");
+import fspModule = require("node:fs/promises");
+import videoModule = require("../packages/core/video");
+import type { Title } from "../packages/core/catalog";
+import { control } from "../packages/core/controls";
+import { PostTransfer, assessQuality, claimedVideoWidth, summarizeVideo } from "../packages/core/post-transfer";
+import { Staging, STAGING, type StageFile } from "../packages/core/staging";
+import { digest, type State } from "../packages/core/state";
+import type { Storage } from "../packages/core/storage";
+import type { QBittorrent } from "../packages/core/transfer";
+
+const HASH = "c".repeat(40);
+const KEY = "abcdef012345" + "6789abcdef01";
+const REQ = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const ASSET = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const TITLE = "wikidata:Q900001";
+const ACTOR = "telegram:42";
+const STAGED = "Synthetic Feature (2021)/Synthetic.Feature.2021.1080p.mkv";
+const INCOMPLETE = "virtual/Downloads/Incomplete/" + STAGED;
+const MOVIE = Buffer.from("synthetic movie bytes for autonomous post transfer verification");
+const MOVIE_HASH = digest(MOVIE);
+const SEARCH_REVISION = 3;
+const SHORT = REQ.slice(0, 8);
+const KEY_SHORT = KEY.slice(0, 12);
+
+const EN_SRT =
+  "1\n00:00:01,000 --> 00:00:05,000\nFirst line\n\n2\n00:00:45,000 --> 00:00:50,000\nLast line\n";
+const ES_SRT =
+  "1\n00:00:01,000 --> 00:00:05,000\nPrimera linea\n\n2\n00:00:45,000 --> 00:00:50,000\nUltima linea\n";
+
+function replaceProperty<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
+  const old = target[key];
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => Object.defineProperty(target, key, { value: old, configurable: true, writable: true });
+}
+
+type RequestRow = { id: string; actor: string; title: string; season: number; units: number[] };
+type SearchRow = {
+  request: string;
+  phase: string;
+  attempt: number;
+  revision: number;
+  changed: number;
+  expires: number;
+  summary: string;
+  enabled: boolean;
+};
+type AssetRow = {
+  id: string;
+  title: string;
+  season: number;
+  unit: number;
+  state: string;
+  hash: string | null;
+};
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: Record<string, unknown>;
+  decision: Record<string, unknown>;
+  attempt: number;
+  rejected: boolean;
+  accepted: boolean;
+  pack: boolean;
+  priority: number;
+};
+type StepRow = {
+  asset: string;
+  request: string;
+  key: string;
+  state: string;
+  progress: number;
+  revision: number;
+  error: string | null;
+  changed: number;
+  progress_at: number;
+  failures: number;
+};
+type PostRow = {
+  asset: string;
+  request: string;
+  key: string;
+  revision: number;
+  state: string;
+  path: string | null;
+  file_index: number | null;
+  bytes: number | null;
+  hash: string | null;
+  evidence: Record<string, unknown> | null;
+  error: string | null;
+  attempts: number;
+  changed: number;
+  measured_at: number | null;
+  handed_at: number | null;
+};
+type SourceRow = {
+  asset: string;
+  hash: string;
+  source_name: string;
+  size_bytes: string;
+  evidence: unknown;
+  volume_number: number | null;
+  edition_id: string | null;
+};
+
+class MemoryDB {
+  clock = 0;
+  titles = new Map<string, Title & { retired?: boolean; generated?: boolean }>();
+  requests = new Map<string, RequestRow>();
+  searches = new Map<string, SearchRow>();
+  assets = new Map<string, AssetRow>();
+  discoveries = new Map<string, DiscoveryRow>();
+  steps = new Map<string, StepRow>();
+  post = new Map<string, PostRow>();
+  trusted = new Set<string>();
+  sources: SourceRow[] = [];
+  logs: { request: string; code: string; detail: string }[] = [];
+  alerts: { request: string; body: string }[] = [];
+  queries: string[] = [];
+  locks = new Set<string>();
+
+  constructor() {
+    this.titles.set(TITLE, {
+      id: TITLE,
+      name: "Synthetic Feature",
+      year: 2021,
+      kind: "movie",
+      aliases: [],
+    });
+    this.requests.set(REQ, { id: REQ, actor: ACTOR, title: TITLE, season: 1, units: [1] });
+    this.searches.set(REQ, {
+      request: REQ,
+      phase: "review",
+      attempt: 1,
+      revision: SEARCH_REVISION,
+      changed: 0,
+      expires: Date.now() + 86400000,
+      summary: "Review source",
+      enabled: true,
+    });
+    this.assets.set(ASSET, {
+      id: ASSET,
+      title: TITLE,
+      season: 1,
+      unit: 1,
+      state: "needs_source",
+      hash: null,
+    });
+    this.discoveries.set(REQ + "|" + KEY, {
+      request: REQ,
+      key: KEY,
+      release: {
+        provider: "prowlarr",
+        ref: "1:hash",
+        name: "Synthetic Feature 2021 1080p",
+        origin: "1337x",
+        infoHash: HASH,
+        bytes: MOVIE.length,
+        seeds: 5,
+        issuer: "SyntheticSource",
+        grant: "f".repeat(64),
+      },
+      decision: { key: KEY, outcome: "review", reasons: ["needs authorized file manifest"] },
+      attempt: 1,
+      rejected: false,
+      accepted: true,
+      pack: false,
+      priority: 0,
+    });
+    this.steps.set(ASSET, {
+      asset: ASSET,
+      request: REQ,
+      key: KEY,
+      state: STAGING.staged,
+      progress: MOVIE.length,
+      revision: SEARCH_REVISION,
+      error: null,
+      changed: 0,
+      progress_at: 0,
+      failures: 0,
+    });
+  }
+  tick() {
+    return ++this.clock;
+  }
+  ok(rows: unknown[] = [], rowCount = rows.length) {
+    return { rows, rowCount };
+  }
+  private stateList(sql: string) {
+    const match = sql.match(/state in \(([^)]+)\)/i);
+    return match ? [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]) : [];
+  }
+  private searchView(request: string, s: SearchRow) {
+    const req = this.requests.get(request);
+    const title = req ? this.titles.get(req.title) : undefined;
+    if (!req || !title) return undefined;
+    return {
+      ...s,
+      actor: req.actor,
+      season: req.season,
+      title: req.title,
+      units: [...req.units],
+      catalog_year: String(title.year),
+      name: title.name,
+      kind: title.kind,
+    };
+  }
+  private stagingRow(step: StepRow) {
+    const search = this.searches.get(step.request);
+    const req = this.requests.get(step.request);
+    const title = req ? this.titles.get(req.title) : undefined;
+    const asset = this.assets.get(step.asset);
+    const discovery = this.discoveries.get(step.request + "|" + step.key);
+    if (!search || !req || !title || !asset || !discovery) return undefined;
+    return {
+      asset: step.asset,
+      request: step.request,
+      key: step.key,
+      state: step.state,
+      progress: step.progress,
+      revision: step.revision,
+      error: step.error,
+      phase: search.phase,
+      expired: search.expires <= Date.now(),
+      attempt: search.attempt,
+      srevision: search.revision,
+      units: [...req.units],
+      actor: req.actor,
+      title: req.title,
+      season: req.season,
+      unit: asset.unit,
+      kind: title.kind,
+      retired: title.retired ? "true" : null,
+      generated: title.generated ? "true" : null,
+      hash: discovery.release?.infoHash,
+      outcome: discovery.decision?.outcome ?? null,
+      dattempt: discovery.attempt,
+      rejected: discovery.rejected,
+      asset_state: asset.state,
+    };
+  }
+  private postRow(step: StepRow) {
+    const row = this.stagingRow(step);
+    if (!row) return undefined;
+    const pt = this.post.get(step.asset);
+    const discovery = this.discoveries.get(step.request + "|" + step.key)!;
+    const req = this.requests.get(step.request)!;
+    const title = this.titles.get(req.title)!;
+    const release = discovery.release as Record<string, unknown>;
+    const identity = release.issuer ? `${release.provider}/${release.issuer}` : "";
+    return {
+      asset: step.asset,
+      request: step.request,
+      key: step.key,
+      revision: step.revision,
+      step_state: step.state,
+      progress: step.progress,
+      step_error: step.error,
+      phase: row.phase,
+      expired: row.expired,
+      attempt: row.attempt,
+      srevision: row.srevision,
+      enabled: this.searches.get(step.request)!.enabled,
+      actor: req.actor,
+      title_id: req.title,
+      season: req.season,
+      units: [...req.units],
+      unit: this.assets.get(step.asset)!.unit,
+      asset_title: this.assets.get(step.asset)!.title,
+      asset_season: this.assets.get(step.asset)!.season,
+      asset_state: this.assets.get(step.asset)!.state,
+      title_data: structuredClone(title),
+      release: structuredClone(release),
+      decision: structuredClone(discovery.decision),
+      dattempt: discovery.attempt,
+      rejected: discovery.rejected,
+      accepted: discovery.accepted,
+      pack: discovery.pack,
+      trusted: !!identity && this.trusted.has([req.actor, title.kind, identity].join("|")),
+      post_state: pt?.state ?? null,
+      post_path: pt?.path ?? null,
+      post_index: pt?.file_index ?? null,
+      post_bytes: pt?.bytes ?? null,
+      post_hash: pt?.hash ?? null,
+      post_evidence: pt?.evidence ?? null,
+      post_error: pt?.error ?? null,
+      post_revision: pt?.revision ?? null,
+      post_request: pt?.request ?? null,
+      post_key: pt?.key ?? null,
+    };
+  }
+  query = async (sqlText: string, params: unknown[] = []) => {
+    const sql = sqlText.replace(/\s+/g, " ").trim();
+    const low = sql.toLowerCase();
+    this.queries.push(sql);
+    if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year")) {
+      const [actor, pattern] = [String(params[0]), String(params[1])];
+      const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern;
+      const rows = [...this.searches.entries()]
+        .filter(([request, search]) => {
+          const req = this.requests.get(request);
+          return req?.actor === actor && request.startsWith(prefix) && search;
+        })
+        .sort((a, b) => b[1].changed - a[1].changed)
+        .slice(0, 15)
+        .map(([request, search]) => this.searchView(request, search))
+        .filter(Boolean);
+      return this.ok(rows);
+    }
+    if (low.startsWith("select data from titles where id=$1")) {
+      const title = this.titles.get(String(params[0]));
+      return title ? this.ok([{ data: structuredClone(title) }]) : this.ok([], 0);
+    }
+    if (low.startsWith("insert into search_log(request,code,detail)")) {
+      this.logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("insert into search_alerts(request,body)")) {
+      this.alerts.push({ request: String(params[0]), body: String(params[1]) });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update search_alerts set sent=now()")) return this.ok([], 1);
+    if (low.startsWith("update searches set phase='cancelled'")) {
+      const row = this.searches.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.phase = "cancelled";
+      row.revision++;
+      row.summary = "Search cancelled";
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update searches set phase=$2,due=now(),changed=now(),revision=revision+1")) {
+      const row = this.searches.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.phase = String(params[1]);
+      row.summary = String(params[2]);
+      row.changed = this.tick();
+      row.revision++;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update searches set enabled=true where request=$1")) {
+      const row = this.searches.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.enabled = true;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.accepted = true;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set rejected=true")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.rejected = true;
+      row.accepted = false;
+      row.pack = false;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("delete from trusted_sources where actor=$1 and kind=$2 and identity=$3")) {
+      const existed = this.trusted.delete([params[0], params[1], params[2]].join("|"));
+      return this.ok([], existed ? 1 : 0);
+    }
+    if (
+      low.startsWith("update acquisition_steps set state='prestop',error='cancelled',changed=now() where request=$1 and state in") ||
+      low.startsWith("update acquisition_steps set state='prestop',error='revoked',changed=now() where request=$1 and key=$2 and state in") ||
+      low.startsWith("update acquisition_steps set state='prestop',error='rejected',changed=now() where request=$1 and key=$2 and state in")
+    ) {
+      const states = this.stateList(sql);
+      const isRequest = low.includes("where request=$1 and state in");
+      const code = low.includes("error='cancelled'") ? "CANCELLED" : low.includes("error='revoked'") ? "REVOKED" : "REJECTED";
+      let changed = false;
+      for (const step of this.steps.values()) {
+        if (
+          (isRequest ? step.request === params[0] : step.request === params[0] && step.key === params[1]) &&
+          states.includes(step.state)
+        ) {
+          step.state = STAGING.stopping;
+          step.error = code;
+          step.changed = this.tick();
+          changed = true;
+        }
+      }
+      return this.ok([], changed ? 1 : 0);
+    }
+    if (
+      low.startsWith("select * from discoveries where request=$1 and key like $2 and (attempt=$3 or $4) limit 2")
+    ) {
+      const prefix = String(params[1]).replace(/%$/, "");
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === params[0] &&
+            row.key.startsWith(prefix) &&
+            (row.attempt === Number(params[2]) || !!params[3]),
+        )
+        .slice(0, 2)
+        .map((row) => structuredClone(row));
+      return this.ok(rows);
+    }
+    if (
+      low.startsWith("update acquisition_steps set state='preparing',revision=$4") ||
+      low.startsWith("update acquisition_steps set error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6")
+    ) {
+      const row = this.steps.get(String(params[0]));
+      if (!row || row.request !== params[1] || row.key !== params[2] || row.revision !== Number(params[3]))
+        return this.ok([], 0);
+      if (low.startsWith("update acquisition_steps set state='preparing',revision=$4")) {
+        row.state = STAGING.preparing;
+        row.revision = Number(params[3]);
+        row.progress = 0;
+        row.error = null;
+        row.failures = 0;
+        row.changed = this.tick();
+        row.progress_at = this.tick();
+        return this.ok([], 1);
+      }
+      if (row.state !== params[5]) return this.ok([], 0);
+      row.error = (params[4] as string | null) ?? null;
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at)")) {
+      if (this.steps.has(String(params[0]))) throw Error("DUPLICATE_STEP");
+      this.steps.set(String(params[0]), {
+        asset: String(params[0]),
+        request: String(params[1]),
+        key: String(params[2]),
+        state: STAGING.preparing,
+        progress: 0,
+        revision: Number(params[3]),
+        error: null,
+        changed: this.tick(),
+        progress_at: this.tick(),
+        failures: 0,
+      });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,")) {
+      const states = this.stateList(sql);
+      const rows = [...this.steps.values()]
+        .filter((step) => states.includes(step.state))
+        .map((step) => this.stagingRow(step))
+        .filter(Boolean)
+        .sort((a, b) => {
+          const left = this.steps.get(a!.asset)?.changed ?? 0;
+          const right = this.steps.get(b!.asset)?.changed ?? 0;
+          return left - right || a!.asset.localeCompare(b!.asset);
+        })
+        .slice(0, 25);
+      return this.ok(rows);
+    }
+    if (low.startsWith("select 1 as ok from acquisition_steps a")) {
+      const step = this.steps.get(String(params[0]));
+      if (
+        !step ||
+        step.request !== params[1] ||
+        step.key !== params[2] ||
+        step.revision !== Number(params[3]) ||
+        !["preparing", "predownloading"].includes(step.state)
+      )
+        return this.ok([], 0);
+      const search = this.searches.get(step.request);
+      const req = this.requests.get(step.request);
+      const title = req ? this.titles.get(req.title) : undefined;
+      const asset = this.assets.get(step.asset);
+      const discovery = this.discoveries.get(step.request + "|" + step.key);
+      if (
+        !search ||
+        !req ||
+        !title ||
+        !asset ||
+        !discovery ||
+        search.revision !== Number(params[3]) ||
+        ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
+        search.expires <= Date.now() ||
+        discovery.attempt !== search.attempt ||
+        discovery.rejected ||
+        discovery.decision?.outcome === "reject" ||
+        discovery.release?.infoHash !== params[4] ||
+        title.kind !== "movie" ||
+        title.retired ||
+        title.generated ||
+        req.actor !== params[5] ||
+        asset.title !== req.title ||
+        asset.season !== req.season ||
+        !req.units.includes(asset.unit) ||
+        asset.state !== "needs_source" ||
+        req.units.length !== 1
+      )
+        return this.ok([], 0);
+      return this.ok([{ ok: 1 }], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='prestopped',error=case when state='prestop'")) {
+      const states = ["preparing", "predownloading", "prestaged", "prestop"];
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        !states.includes(row.state)
+      )
+        return this.ok([], 0);
+      const preserve = row.state === STAGING.stopping && row.error !== null;
+      row.state = STAGING.stopped;
+      row.error = preserve ? row.error : String(params[4]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='prefailed',error=$5")) {
+      const states = this.stateList(sql);
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        !states.includes(row.state)
+      )
+        return this.ok([], 0);
+      row.state = STAGING.failed;
+      row.error = String(params[4]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='predownloading',progress=$5")) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== STAGING.preparing
+      )
+        return this.ok([], 0);
+      row.state = STAGING.downloading;
+      row.progress = Number(params[4]);
+      row.error = null;
+      row.changed = this.tick();
+      row.progress_at = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set progress=$5,error=null")) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== STAGING.downloading
+      )
+        return this.ok([], 0);
+      const next = Number(params[4]);
+      if (next > row.progress) row.progress_at = this.tick();
+      row.progress = next;
+      row.error = null;
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='prestaged',progress=$5")) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== STAGING.downloading
+      )
+        return this.ok([], 0);
+      row.state = STAGING.staged;
+      row.progress = Number(params[4]);
+      row.error = null;
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("insert into post_transfers(asset,request,key,revision,state,changed)")) {
+      if (!this.post.has(String(params[0]))) {
+        this.post.set(String(params[0]), {
+          asset: String(params[0]),
+          request: String(params[1]),
+          key: String(params[2]),
+          revision: Number(params[3]),
+          state: "pending",
+          path: null,
+          file_index: null,
+          bytes: null,
+          hash: null,
+          evidence: null,
+          error: null,
+          attempts: 0,
+          changed: this.tick(),
+          measured_at: null,
+          handed_at: null,
+        });
+      }
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set revision=$2,changed=now() where asset=$1 and state='prestaged'")) {
+      const row = this.steps.get(String(params[0]));
+      if (!row || row.state !== STAGING.staged) return this.ok([], 0);
+      row.revision = Number(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set revision=$2,changed=now() where asset=$1")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.revision = Number(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set request=$2,key=$3,revision=$4,state='pending'")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      Object.assign(row, {
+        request: String(params[1]),
+        key: String(params[2]),
+        revision: Number(params[3]),
+        state: "pending",
+        path: null,
+        file_index: null,
+        bytes: null,
+        hash: null,
+        evidence: null,
+        error: null,
+        attempts: 0,
+        changed: this.tick(),
+        measured_at: null,
+        handed_at: null,
+      });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set path=$2,file_index=$3,bytes=$4,state='working'")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      Object.assign(row, {
+        path: String(params[1]),
+        file_index: Number(params[2]),
+        bytes: Number(params[3]),
+        state: "working",
+        error: null,
+        changed: this.tick(),
+      });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set hash=$2,bytes=$3,evidence=$4")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.hash = String(params[1]);
+      row.bytes = Number(params[2]);
+      row.evidence = structuredClone(params[3] as Record<string, unknown>);
+      row.changed = this.tick();
+      if (row.measured_at === null) row.measured_at = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set evidence=$2,changed=now() where asset=$1")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.evidence = structuredClone(params[1] as Record<string, unknown>);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set state='held',error=$2,hash=null,evidence=null")) {
+      const row = this.post.get(String(params[0]));
+      if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
+      row.state = "held";
+      row.error = String(params[1]);
+      row.hash = null;
+      row.evidence = null;
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set state='held',error=$2,changed=now() where asset=$1 and state not in")) {
+      const row = this.post.get(String(params[0]));
+      if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
+      row.state = "held";
+      row.error = String(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set state='handed',error=null,handed_at=now()")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.state = "handed";
+      row.error = null;
+      row.handed_at = this.tick();
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='bound'")) {
+      const row = this.steps.get(String(params[0]));
+      if (!row || row.state !== STAGING.staged) return this.ok([], 0);
+      row.state = "bound";
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in")) {
+      const row = this.post.get(String(params[0]));
+      if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
+      row.state = "stopped";
+      row.error = String(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update acquisition_steps set state='prestopped',error=$2,changed=now() where asset=$1 and state='prestaged'")) {
+      const row = this.steps.get(String(params[0]));
+      if (!row || row.state !== STAGING.staged) return this.ok([], 0);
+      row.state = STAGING.stopped;
+      row.error = String(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("select a.state as state,a.hash as hash,s.hash as source_hash from assets a")) {
+      const asset = this.assets.get(String(params[0]));
+      if (!asset) return this.ok([], 0);
+      const source = this.sources.find((row) => row.asset === asset.id);
+      return this.ok([{ state: asset.state, hash: asset.hash, source_hash: source?.hash ?? null }]);
+    }
+    if (low.startsWith("select id from assets where hash=$1 and id<>$2 union all select asset as id from sources where hash=$1 and asset<>$2 limit 1")) {
+      const hash = String(params[0]);
+      const asset = String(params[1]);
+      const otherAsset = [...this.assets.values()].find((row) => row.hash === hash && row.id !== asset);
+      const otherSource = this.sources.find((row) => row.hash === hash && row.asset !== asset);
+      const rows = [];
+      if (otherAsset) rows.push({ id: otherAsset.id });
+      else if (otherSource) rows.push({ id: otherSource.asset });
+      return this.ok(rows.slice(0, 1));
+    }
+    if (low.startsWith("select a.asset as asset,a.request as request,a.key as key,a.revision as revision,")) {
+      const one = low.includes("where a.asset=$1");
+      const steps = [...this.steps.values()]
+        .filter((step) => (one ? step.asset === params[0] : step.state === STAGING.staged))
+        .sort((a, b) => {
+          const left = this.post.get(a.asset)?.changed ?? a.changed;
+          const right = this.post.get(b.asset)?.changed ?? b.changed;
+          return left - right || a.asset.localeCompare(b.asset);
+        })
+        .slice(0, one ? 1 : 25);
+      const rows = steps.map((step) => this.postRow(step)).filter(Boolean);
+      return this.ok(rows);
+    }
+    if (low.startsWith("select pt.asset as asset,pt.state as post_state,a.state as step_state,")) {
+      const rows = [];
+      for (const pt of this.post.values()) {
+        if (!["pending", "working", "held"].includes(pt.state)) continue;
+        const step = this.steps.get(pt.asset);
+        const search = step ? this.searches.get(step.request) : undefined;
+        const req = step ? this.requests.get(step.request) : undefined;
+        const title = req ? this.titles.get(req.title) : undefined;
+        const asset = this.assets.get(pt.asset);
+        const discovery = step ? this.discoveries.get(step.request + "|" + step.key) : undefined;
+        if (!step || !search || !req || !title || !asset || !discovery) continue;
+        rows.push({
+          asset: pt.asset,
+          post_state: pt.state,
+          step_state: step.state,
+          step_error: step.error,
+          phase: search.phase,
+          expired: search.expires <= Date.now(),
+          attempt: search.attempt,
+          srevision: search.revision,
+          revision: step.revision,
+          dattempt: discovery.attempt,
+          rejected: discovery.rejected,
+          decision: structuredClone(discovery.decision),
+          title_data: structuredClone(title),
+          release: structuredClone(discovery.release),
+          units: [...req.units],
+          unit: asset.unit,
+        });
+      }
+      return this.ok(rows);
+    }
+    if (low.startsWith("select a.id,t.data,a.season,a.unit from assets a join titles t")) {
+      const asset = this.assets.get(String(params[0]));
+      if (!asset || asset.state !== "needs_source") return this.ok([], 0);
+      const title = this.titles.get(asset.title);
+      if (!title) return this.ok([], 0);
+      return this.ok([{ id: asset.id, data: structuredClone(title), season: asset.season, unit: asset.unit }]);
+    }
+    if (low.startsWith("select s.request,r.title,r.season,r.units,d.pack,d.release from searches s")) {
+      const [request, revision, key, actor, kind, identity] = [
+        String(params[0]),
+        Number(params[1]),
+        String(params[2]),
+        String(params[3]),
+        String(params[4]),
+        params[5] as string | undefined,
+      ];
+      const search = this.searches.get(request);
+      const req = this.requests.get(request);
+      const discovery = this.discoveries.get(request + "|" + key);
+      if (
+        !search ||
+        !req ||
+        !discovery ||
+        search.revision !== revision ||
+        !search.enabled ||
+        search.phase === "cancelled" ||
+        search.expires <= Date.now() ||
+        req.actor !== actor ||
+        discovery.rejected ||
+        !(
+          discovery.accepted ||
+          (identity !== undefined && this.trusted.has([actor, kind, identity].join("|")))
+        )
+      )
+        return this.ok([], 0);
+      return this.ok(
+        [
+          {
+            title: req.title,
+            season: req.season,
+            units: [...req.units],
+            pack: discovery.pack,
+            release: structuredClone(discovery.release),
+          },
+        ],
+        1,
+      );
+    }
+    if (low.startsWith("update assets set state='queued'")) {
+      const asset = this.assets.get(String(params[0]));
+      const expected = String(params[1]);
+      if (
+        !asset ||
+        asset.state !== "needs_source" ||
+        [...this.assets.values()].some((row) => row.id !== asset.id && row.hash === expected) ||
+        this.sources.some((row) => row.hash === expected)
+      )
+        return this.ok([], 0);
+      asset.state = "queued";
+      return this.ok([], 1);
+    }
+    if (low.startsWith("insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id)")) {
+      if (this.sources.some((row) => row.asset === params[0] || row.hash === params[1]))
+        throw Error("DUPLICATE");
+      this.sources.push({
+        asset: String(params[0]),
+        hash: String(params[1]),
+        source_name: String(params[2]),
+        size_bytes: String(params[3]),
+        evidence: structuredClone(params[4]),
+        volume_number: (params[5] ?? null) as number | null,
+        edition_id: (params[6] ?? null) as string | null,
+      });
+      return this.ok([], 1);
+    }
+    throw Error("UNEXPECTED_SQL: " + sql);
+  };
+  pool = {
+    query: this.query,
+    connect: async () => {
+      const owned = new Set<string>();
+      return {
+        query: async (sqlText: string, params: unknown[] = []) => {
+          const sql = sqlText.replace(/\s+/g, " ").trim();
+          if (sql.toLowerCase().startsWith("select pg_try_advisory_lock")) {
+            const key = String(params[0]);
+            if (this.locks.has(key)) return this.ok([{ ok: false }]);
+            this.locks.add(key);
+            owned.add(key);
+            return this.ok([{ ok: true }]);
+          }
+          return this.query(sqlText, params);
+        },
+        release: () => {
+          for (const key of owned) this.locks.delete(key);
+          owned.clear();
+        },
+      };
+    },
+  };
+  tx = async <T>(fn: (db: PoolClient) => Promise<T>): Promise<T> => {
+    const snapshot = {
+      assets: new Map([...this.assets].map(([k, v]) => [k, structuredClone(v)])),
+      sources: structuredClone(this.sources),
+      steps: new Map([...this.steps].map(([k, v]) => [k, structuredClone(v)])),
+      post: new Map([...this.post].map(([k, v]) => [k, structuredClone(v)])),
+    };
+    try {
+      return await fn({ query: this.query } as unknown as PoolClient);
+    } catch (error) {
+      this.assets = snapshot.assets;
+      this.sources = snapshot.sources;
+      this.steps = snapshot.steps;
+      this.post = snapshot.post;
+      throw error;
+    }
+  };
+  asState() {
+    return this as unknown as State;
+  }
+  control(actor: string, command: string) {
+    return control({ query: this.query } as unknown as PoolClient, actor, command);
+  }
+}
+
+function fakeQb() {
+  let present = false;
+  let state = "metaDL";
+  let files: StageFile[] = [];
+  const calls: string[] = [];
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      if (!present) throw Error("TORRENT_MISSING");
+      return { t: { state }, files: structuredClone(files) };
+    },
+    stage: async () => {
+      calls.push("stage");
+      present = true;
+      state = "metaDL";
+      files = [];
+    },
+    start: async (_storage: unknown, _hash: string, wanted: number[]) => {
+      calls.push("start");
+      state = "downloading";
+      files = files.map((file) => ({ ...file, priority: wanted.includes(file.index) ? 1 : 0 }));
+    },
+    stop: async () => {
+      calls.push("stop");
+      if (!present) throw Error("TORRENT_MISSING");
+      state = "stoppedDL";
+    },
+  } as unknown as QBittorrent;
+  return {
+    qb,
+    calls,
+    get state() {
+      return state;
+    },
+    get files() {
+      return files;
+    },
+    set(filesNext: StageFile[], stateNext = "stoppedDL", presentNext = true) {
+      present = presentNext;
+      state = stateNext;
+      files = structuredClone(filesNext);
+    },
+  };
+}
+
+const videoFile = (overrides: Partial<StageFile> = {}): StageFile => ({
+  name: STAGED,
+  index: 0,
+  priority: 1,
+  progress: 1,
+  size: MOVIE.length,
+  ...overrides,
+});
+const subtitleFile = (overrides: Partial<StageFile> = {}): StageFile => ({
+  name: "Synthetic Feature (2021)/en.srt",
+  index: 1,
+  priority: 0,
+  progress: 0,
+  size: 50,
+  ...overrides,
+});
+
+type RuntimeOptions = {
+  files: Map<string, Buffer>;
+  report?: () => unknown;
+};
+
+function runtime(t: test.TestContext, options: RuntimeOptions) {
+  const inspectCalls: { file: string; tracks: unknown[] }[] = [];
+  const restoreRead = replaceProperty(
+    fspModule,
+    "readFile",
+    (async (path: unknown, encoding?: unknown) => {
+      const data = options.files.get(String(path));
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      const enc =
+        typeof encoding === "string" ? encoding : (encoding as { encoding?: BufferEncoding })?.encoding;
+      return enc ? data.toString(enc as BufferEncoding) : Buffer.from(data);
+    }) as typeof fspModule.readFile,
+  );
+  const restoreStream = replaceProperty(fsModule, "createReadStream", ((path: unknown) => {
+    const data = options.files.get(String(path));
+    if (!data) {
+      return new Readable({
+        read() {
+          this.destroy(Object.assign(Error("ENOENT"), { code: "ENOENT" }));
+        },
+      });
+    }
+    return Readable.from([Buffer.from(data)]);
+  }) as unknown as typeof fsModule.createReadStream);
+  const defaultReport = () => ({
+    action: "preserve",
+    profile: "none",
+    duration: 60,
+    width: 1920,
+    height: 1080,
+    codec: "h264",
+    pq: false,
+    audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }],
+    embedded: [{ language: "eng", forced: false, codec: "subrip" }],
+    subtitles: { ready: false },
+    mediaInfo: ["AVC", "AAC"],
+    mkvTracks: 3,
+    ready: false,
+  });
+  const restoreInspect = replaceProperty(
+    videoModule,
+    "inspectVideo",
+    (async (file: string, tracks: unknown[]) => {
+      inspectCalls.push({ file, tracks: structuredClone(tracks) });
+      const report = structuredClone({
+        ...defaultReport(),
+        ...((options.report?.() ?? {}) as Record<string, unknown>),
+      });
+      report.ready = tracks.length === 2;
+      return report;
+    }) as unknown as typeof videoModule.inspectVideo,
+  );
+  t.after(() => {
+    restoreInspect();
+    restoreStream();
+    restoreRead();
+  });
+  return {
+    inspectCalls,
+    restoreInspect,
+    restoreStream,
+    restoreRead,
+  };
+}
+
+function fakeStorage(files: Map<string, Buffer>) {
+  let offline = false;
+  let onCopy: ((dest: string) => void | Promise<void>) | undefined;
+  const copies: { name: string; source: string; hash: string; bytes: number }[] = [];
+  const intakes: string[] = [];
+  const verifyCalls: number[] = [];
+  const storage = {
+    verify: async () => {
+      verifyCalls.push(1);
+      if (offline) throw Error("VOLUME_OFFLINE");
+      return { free: 100 * 2 ** 30, total: 200 * 2 ** 30 };
+    },
+    dir: async (parts: string[]) => {
+      if (offline) throw Error("VOLUME_OFFLINE");
+      for (const part of parts) {
+        if (!part || part === "." || part === ".." || /[\\/:*?"<>|]/.test(part))
+          throw Error("UNSAFE_PATH");
+      }
+      return ["virtual", ...parts].join("/");
+    },
+    staged: async (parts: string[], name: string) => {
+      if (offline) throw Error("VOLUME_OFFLINE");
+      await storage.verify();
+      const path = ["virtual", ...parts, name].join("/");
+      const data = files.get(path);
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      return { path, bytes: data.length };
+    },
+    intake: async (name: string) => {
+      if (offline) throw Error("VOLUME_OFFLINE");
+      await storage.verify();
+      intakes.push(name);
+      const path = ["virtual", "Downloads", "Complete", name].join("/");
+      const data = files.get(path);
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      return { path, bytes: data.length };
+    },
+    publishLarge: async (
+      parts: string[],
+      name: string,
+      source: string,
+      bytes: number,
+      hash: string,
+      subfolder?: string[],
+    ) => {
+      if (offline) throw Error("VOLUME_OFFLINE");
+      await storage.verify();
+      const target = ["virtual", ...parts, name].join("/");
+      const existing = files.get(target);
+      const valid = () => {
+        if (!existing) return false;
+        if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+        return true;
+      };
+      if (valid()) return target;
+      const from = subfolder
+        ? ["virtual", "Downloads", "Incomplete", ...subfolder, source].join("/")
+        : ["virtual", "Downloads", "Complete", source].join("/");
+      const data = files.get(from);
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      if (data.length !== bytes) throw Error("CHECKSUM");
+      await onCopy?.(target);
+      if (digest(data) !== hash) throw Error("CHECKSUM");
+      copies.push({ name, source: from, hash, bytes });
+      files.set(target, Buffer.from(data));
+      return target;
+    },
+  } as unknown as Storage;
+  return {
+    storage,
+    copies,
+    intakes,
+    verifyCalls,
+    setOffline(value: boolean) {
+      offline = value;
+    },
+    setOnCopy(fn: ((dest: string) => void | Promise<void>) | undefined) {
+      onCopy = fn;
+    },
+  };
+}
+
+function addSubtitles(
+  files: Map<string, Buffer>,
+  options: { name?: string; sidecarHash?: string; en?: string; es?: string } = {},
+) {
+  const en = Buffer.from(options.en ?? EN_SRT);
+  const es = Buffer.from(options.es ?? ES_SRT);
+  const complete = ["virtual", "Downloads", "Complete"];
+  files.set([...complete, "en.srt"].join("/"), en);
+  files.set([...complete, "es-419.srt"].join("/"), es);
+  const sidecar = {
+    verifiedFor: options.sidecarHash ?? MOVIE_HASH,
+    tracks: [
+      {
+        name: "en.srt",
+        hash: digest(en),
+        language: "en",
+        full: true,
+        forced: false,
+        verifiedDriftMs: 0,
+      },
+      {
+        name: "es-419.srt",
+        hash: digest(es),
+        language: "es-MX",
+        full: true,
+        forced: false,
+        verifiedDriftMs: 0,
+      },
+    ],
+  };
+  files.set(
+    [...complete, (options.name ?? MOVIE_HASH) + ".json"].join("/"),
+    Buffer.from(JSON.stringify(sidecar)),
+  );
+}
+
+function fixture(
+  t: test.TestContext,
+  options: {
+    authorized?: boolean;
+    enabled?: boolean;
+    accepted?: boolean;
+    releaseName?: string;
+    subtitles?: boolean;
+    probe?: () => unknown;
+    stagedBytes?: Buffer;
+    qbFiles?: StageFile[];
+    stepState?: string;
+    offline?: boolean;
+    existingFiles?: Map<string, Buffer>;
+  } = {},
+) {
+  const db = new MemoryDB();
+  const files = options.existingFiles ?? new Map<string, Buffer>();
+  const movie = options.stagedBytes ?? MOVIE;
+  files.set(INCOMPLETE, movie);
+  if (options.subtitles !== false) addSubtitles(files);
+  if (options.releaseName)
+    (db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name = options.releaseName;
+  if (options.enabled === false) db.searches.get(REQ)!.enabled = false;
+  if (options.accepted === false) db.discoveries.get(REQ + "|" + KEY)!.accepted = false;
+  if (options.authorized === false) {
+    db.searches.get(REQ)!.enabled = false;
+    db.discoveries.get(REQ + "|" + KEY)!.accepted = false;
+  }
+  if (options.stepState) {
+    db.steps.get(ASSET)!.state = options.stepState;
+    if (options.stepState === STAGING.preparing) {
+      db.steps.get(ASSET)!.progress = 0;
+    }
+  }
+  const runtimeEnv = runtime(t, { files, report: options.probe });
+  const storageEnv = fakeStorage(files);
+  if (options.offline) storageEnv.setOffline(true);
+  const qbEnv = fakeQb();
+  qbEnv.set(options.qbFiles ?? [videoFile(), subtitleFile()], "stoppedDL");
+  const staging = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
+  const post = new PostTransfer(db.asState(), storageEnv.storage, qbEnv.qb);
+  return { db, files, runtime: runtimeEnv, storage: storageEnv, qb: qbEnv, staging, post };
+}
+
+test("pure quality evidence compares release claims with measured video metadata", () => {
+  const technical = summarizeVideo({
+    action: "preserve",
+    profile: "none",
+    duration: 120,
+    width: 1920,
+    height: 800,
+    codec: "hevc",
+    pq: false,
+    audio: [{ language: "eng", codec: "eac3", delivery: "native Atmos candidate" }],
+    embedded: [{ language: "eng", forced: false, codec: "subrip" }],
+    mediaInfo: ["HEVC"],
+    mkvTracks: 2,
+  });
+  assert.deepEqual(claimedVideoWidth("Synthetic Feature 2021 1080p"), {
+    height: 1080,
+    minWidth: 1920,
+  });
+  assert.equal(claimedVideoWidth("Synthetic Feature 2021 4K Restoration"), null);
+  assert.equal(assessQuality("Synthetic Feature 2021 1080p", technical).ok, true);
+  const mismatch = assessQuality("Synthetic Feature 2021 2160p", technical);
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, "QUALITY_REVIEW");
+  assert.match(mismatch.detail ?? "", /claims 2160p/);
+  const missing = assessQuality("Synthetic Feature 2021 1080p", summarizeVideo({}));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, "QUALITY_REVIEW");
+  const dv = assessQuality("Synthetic Feature 2021 1080p", {
+    ...technical,
+    action: "review enhancement-layer loss",
+  });
+  assert.equal(dv.ok, false);
+  assert.equal(dv.code, "DV_REVIEW");
+});
+
+test("real staging reaches prestaged then autonomous post-transfer measures evidence and binds verified ingestion", async (t) => {
+  const db = new MemoryDB();
+  db.steps.get(ASSET)!.state = STAGING.preparing;
+  db.steps.get(ASSET)!.progress = 0;
+  const files = new Map<string, Buffer>([[INCOMPLETE, MOVIE]]);
+  addSubtitles(files);
+  runtime(t, { files });
+  const storageEnv = fakeStorage(files);
+  const qbEnv = fakeQb();
+  const staging = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
+  const post = new PostTransfer(db.asState(), storageEnv.storage, qbEnv.qb);
+
+  await staging.reconcile();
+  qbEnv.set([videoFile({ progress: 0, priority: 1 }), subtitleFile()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  qbEnv.set([videoFile({ progress: 1, priority: 1 }), subtitleFile()], "downloading");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.staged);
+  assert.equal(db.steps.get(ASSET)!.progress, MOVIE.length);
+  assert.equal(db.post.size, 0);
+
+  await post.reconcile();
+  const row = db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
+  assert.equal(row.hash, MOVIE_HASH);
+  assert.equal(row.bytes, MOVIE.length);
+  assert.equal(row.path, STAGED);
+  assert.equal(row.file_index, 0);
+  assert.equal(row.handed_at !== null, true);
+  const evidence = row.evidence as Record<string, unknown>;
+  assert.equal(evidence.sha256, MOVIE_HASH);
+  assert.equal(evidence.bytes, MOVIE.length);
+  assert.equal((evidence.selection as Record<string, unknown>).path, STAGED);
+  assert.equal((evidence.technical as Record<string, unknown>).width, 1920);
+  assert.equal((evidence.technical as Record<string, unknown>).codec, "h264");
+  assert.equal((evidence.quality as Record<string, unknown>).ok, true);
+  assert.equal((evidence.identity as Record<string, unknown>).ok, true);
+  assert.equal((evidence.subtitle as Record<string, unknown>).status, "verified");
+  assert.equal(db.assets.get(ASSET)!.state, "queued");
+  assert.equal(db.sources.length, 1);
+  assert.equal(db.sources[0].asset, ASSET);
+  assert.equal(db.sources[0].hash, MOVIE_HASH);
+  assert.equal(db.sources[0].source_name, MOVIE_HASH + ".mkv");
+  assert.equal(db.steps.get(ASSET)!.state, "bound");
+  assert.ok(files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"));
+  assert.equal(storageEnv.copies.length, 1);
+  assert.equal(storageEnv.copies[0].source, INCOMPLETE);
+  // The staged original is preserved.
+  assert.deepEqual(files.get(INCOMPLETE), MOVIE);
+
+  const copies = storageEnv.copies.length;
+  const verifyBefore = storageEnv.verifyCalls.length;
+  assert.equal(await post.reconcile(), 0);
+  assert.equal(db.sources.length, 1);
+  assert.equal(storageEnv.copies.length, copies);
+  assert.equal(storageEnv.verifyCalls.length, verifyBefore);
+  assert.equal(db.post.get(ASSET)!.state, "handed");
+});
+
+test("missing rights holds without implicit trust and repair proceeds without re-measuring", async (t) => {
+  const env = fixture(t, { authorized: false });
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "RIGHTS_REVIEW");
+  assert.equal(row.hash, MOVIE_HASH);
+  assert.equal(row.bytes, MOVIE.length);
+  assert.equal(env.db.trusted.size, 0);
+  assert.equal(env.db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
+  assert.equal(env.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.storage.copies.length, 0);
+  assert.equal(env.runtime.inspectCalls.length, 0);
+
+  // A recognized issuer is not trusted by name alone.
+  env.runtime.inspectCalls.length = 0;
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.error, "RIGHTS_REVIEW");
+  assert.equal(env.db.trusted.size, 0);
+
+  await env.db.control(ACTOR, "/approve " + SHORT + " " + KEY_SHORT);
+  await env.db.control(ACTOR, "/acquire " + SHORT);
+  const streams = env.runtime.inspectCalls.length;
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.runtime.inspectCalls.length, streams + 3);
+});
+
+test("trusted source without one-time approval can hand off, but revoked trust stops without binding", async (t) => {
+  const env = fixture(t, { accepted: false, enabled: true });
+  env.db.trusted.add(ACTOR + "|movie|prowlarr/SyntheticSource");
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+
+  const second = fixture(t, { accepted: false, enabled: true });
+  second.db.trusted.add(ACTOR + "|movie|prowlarr/SyntheticSource");
+  // Hold rights by disabling acquisition after measurement, then revoke trust through control.
+  second.db.searches.get(REQ)!.enabled = false;
+  await second.post.reconcile();
+  assert.equal(second.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  await second.db.control(ACTOR, "/revoke " + SHORT + " " + KEY_SHORT);
+  assert.equal(second.db.trusted.size, 0);
+  assert.equal(second.db.steps.get(ASSET)!.state, STAGING.stopping);
+  await second.staging.reconcile();
+  await second.post.reconcile();
+  const post = second.db.post.get(ASSET)!;
+  assert.equal(post.state, "stopped");
+  assert.equal(post.error, "REVOKED");
+  assert.equal(second.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(second.db.sources.length, 0);
+  assert.equal(second.storage.copies.length, 0);
+});
+
+test("missing or invalid subtitle evidence holds and repair is revalidated before handoff", async (t) => {
+  const env = fixture(t, { subtitles: false });
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SUBTITLE_REVIEW");
+  assert.equal(row.hash, MOVIE_HASH);
+  const evidence = row.evidence as Record<string, unknown>;
+  assert.equal((evidence.technical as Record<string, unknown>).height, 1080);
+  assert.equal((evidence.subtitle as Record<string, unknown>).status, "missing");
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.storage.copies.length, 0);
+
+  // Stale evidence bound to another hash is preserved and held.
+  addSubtitles(env.files, { sidecarHash: "a".repeat(64) });
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "STALE_EVIDENCE");
+  assert.equal(env.db.sources.length, 0);
+
+  // Replace with evidence for the exact bytes but missing Latin American/generic Spanish.
+  const complete = "virtual/Downloads/Complete/";
+  env.files.delete(complete + MOVIE_HASH + ".json");
+  const en = Buffer.from(EN_SRT);
+  const de = Buffer.from(ES_SRT);
+  env.files.set(complete + "en.srt", en);
+  env.files.set(complete + "es-419.srt", de);
+  env.files.set(
+    complete + MOVIE_HASH + ".json",
+    Buffer.from(
+      JSON.stringify({
+        verifiedFor: MOVIE_HASH,
+        tracks: [
+          { name: "en.srt", hash: digest(en), language: "en", full: true, forced: false, verifiedDriftMs: 0 },
+          { name: "es-419.srt", hash: digest(de), language: "fr", full: true, forced: false, verifiedDriftMs: 0 },
+        ],
+      }),
+    ),
+  );
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SUBTITLE_REVIEW");
+  assert.equal(env.db.sources.length, 0);
+
+  // Repair with valid English and Latin American Spanish SRTs under a conventional proof name.
+  env.files.delete(complete + MOVIE_HASH + ".json");
+  addSubtitles(env.files);
+  const proof = env.files.get(complete + MOVIE_HASH + ".json")!;
+  env.files.delete(complete + MOVIE_HASH + ".json");
+  env.files.set(complete + "proof.json", proof);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal((row.evidence as Record<string, unknown>).sha256, MOVIE_HASH);
+  assert.equal(
+    ((row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>).sidecar,
+    "proof.json",
+  );
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(
+    (env.db.sources[0].evidence as { verifiedFor: string }).verifiedFor,
+    MOVIE_HASH,
+  );
+  // Original subtitle evidence is retained unchanged in Complete.
+  assert.deepEqual(env.files.get(complete + "proof.json"), proof);
+});
+
+test("identity, selection and quality failures hold safely and can be repaired", async (t) => {
+  const wrongYear = fixture(t, { releaseName: "Synthetic Feature 2020 1080p" });
+  await wrongYear.post.reconcile();
+  let row = wrongYear.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "IDENTITY_REVIEW");
+  assert.equal(wrongYear.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(wrongYear.db.sources.length, 0);
+  // Repairing identity evidence reuses the measured hash and proceeds.
+  (wrongYear.db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name =
+    "Synthetic Feature 2021 1080p";
+  await wrongYear.post.reconcile();
+  assert.equal(wrongYear.db.post.get(ASSET)!.state, "handed");
+
+  // Selection metadata drift after prestaged is refused before any ingestion.
+  const drift = fixture(t);
+  drift.qb.set([videoFile({ priority: 0 }), subtitleFile({ priority: 1 })], "stoppedDL");
+  await drift.post.reconcile();
+  row = drift.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SELECTION_REVIEW");
+  assert.equal(drift.db.sources.length, 0);
+  assert.equal(drift.storage.copies.length, 0);
+  drift.qb.set([videoFile(), subtitleFile()], "stoppedDL");
+  await drift.post.reconcile();
+  assert.equal(drift.db.post.get(ASSET)!.state, "handed");
+
+  // Resolution claims must match measured metadata.
+  const probe = { width: 1280, height: 720 };
+  const quality = fixture(t, { probe: () => ({ ...probe }) });
+  await quality.post.reconcile();
+  row = quality.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "QUALITY_REVIEW");
+  const evidence = row.evidence as Record<string, unknown>;
+  assert.equal((evidence.technical as Record<string, unknown>).width, 1280);
+  assert.equal((evidence.quality as Record<string, unknown>).ok, false);
+  assert.equal(quality.db.sources.length, 0);
+  // A failed probe is also a hold, and probes again on repair without losing the hash.
+  let failProbe = true;
+  const failedProbe = fixture(t, {
+    probe: () => {
+      if (failProbe) throw Error("PROBE_DISAGREEMENT");
+      return { width: 1920, height: 1080 };
+    },
+  });
+  await failedProbe.post.reconcile();
+  row = failedProbe.db.post.get(ASSET)!;
+  assert.equal(row.error, "QUALITY_REVIEW");
+  assert.equal(row.hash, MOVIE_HASH);
+  assert.equal(failedProbe.db.sources.length, 0);
+  failProbe = false;
+  await failedProbe.post.reconcile();
+  row = failedProbe.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.ok(failedProbe.runtime.inspectCalls.length >= 3);
+
+  // Tampering after measurement is detected by the verified copy, clears stale measurement,
+  // and repair re-measures the changed bytes before handoff.
+  const tampered = fixture(t, { authorized: false });
+  await tampered.post.reconcile();
+  assert.equal(tampered.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  assert.equal(tampered.db.post.get(ASSET)!.hash, MOVIE_HASH);
+  const changedMovie = Buffer.concat([MOVIE.subarray(0, MOVIE.length - 1), Buffer.from("!")]);
+  const changedHash = digest(changedMovie);
+  tampered.files.set(INCOMPLETE, changedMovie);
+  tampered.db.discoveries.get(REQ + "|" + KEY)!.accepted = true;
+  tampered.db.searches.get(REQ)!.enabled = true;
+  await tampered.post.reconcile();
+  row = tampered.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "CHECKSUM");
+  assert.equal(row.hash, null);
+  assert.equal(row.evidence, null);
+  assert.equal(tampered.db.sources.length, 0);
+  addSubtitles(tampered.files, { name: changedHash, sidecarHash: changedHash });
+  await tampered.post.reconcile();
+  row = tampered.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.hash, changedHash);
+  assert.equal(tampered.db.sources.length, 1);
+});
+
+test("duplicate content and conflicting destinations are held without overwriting", async (t) => {
+  const duplicate = fixture(t);
+  duplicate.db.discoveries.get(REQ + "|" + KEY)!.release.name = "Synthetic Feature 2021 1080p";
+  // Existing library source holds the same measured bytes for another asset.
+  const other = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  duplicate.db.assets.set(other, {
+    id: other,
+    title: TITLE,
+    season: 1,
+    unit: 2,
+    state: "available",
+    hash: MOVIE_HASH,
+  });
+  await duplicate.post.reconcile();
+  let row = duplicate.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "DUPLICATE");
+  assert.equal(row.hash, MOVIE_HASH);
+  assert.equal(duplicate.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(duplicate.db.sources.length, 0);
+  assert.equal(duplicate.storage.copies.length, 0);
+  // Removing the duplicate lets the exact measured evidence continue.
+  duplicate.db.assets.delete(other);
+  await duplicate.post.reconcile();
+  assert.equal(duplicate.db.post.get(ASSET)!.state, "handed");
+
+  const conflict = fixture(t);
+  const complete = "virtual/Downloads/Complete/";
+  const existing = Buffer.from("different existing file");
+  conflict.files.set(complete + MOVIE_HASH + ".mkv", existing);
+  await conflict.post.reconcile();
+  row = conflict.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "CONFLICT");
+  assert.equal(conflict.db.sources.length, 0);
+  assert.deepEqual(conflict.files.get(complete + MOVIE_HASH + ".mkv"), existing);
+});
+
+test("cancellation, rejection and drive outage are safe through replay and recovery", async (t) => {
+  const beforeCancel = fixture(t, { authorized: false });
+  await beforeCancel.post.reconcile();
+  assert.equal(beforeCancel.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  await beforeCancel.db.control(ACTOR, "/cancel " + SHORT);
+  assert.equal(beforeCancel.db.searches.get(REQ)!.phase, "cancelled");
+  await beforeCancel.staging.reconcile();
+  await beforeCancel.post.reconcile();
+  let row = beforeCancel.db.post.get(ASSET)!;
+  assert.equal(row.state, "stopped");
+  assert.equal(row.error, "CANCELLED");
+  assert.equal(beforeCancel.db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(beforeCancel.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(beforeCancel.db.sources.length, 0);
+  assert.equal(beforeCancel.storage.copies.length, 0);
+
+  // Revocation race: cancel arrives while the authorized copy is in progress.
+  const racing = fixture(t);
+  racing.storage.setOnCopy(async () => {
+    await racing.db.control(ACTOR, "/cancel " + SHORT);
+  });
+  await racing.post.reconcile();
+  row = racing.db.post.get(ASSET)!;
+  assert.equal(row.state, "stopped");
+  assert.equal(row.error, "CANCELLED");
+  assert.equal(racing.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(racing.db.sources.length, 0);
+  assert.equal(racing.db.steps.get(ASSET)!.state, STAGING.stopping);
+
+  // Rejection after measurement stops the prepared selection without ingestion.
+  const rejected = fixture(t, { authorized: false });
+  await rejected.post.reconcile();
+  rejected.db.discoveries.get(REQ + "|" + KEY)!.accepted = true;
+  rejected.db.searches.get(REQ)!.enabled = true;
+  await rejected.db.control(ACTOR, "/reject " + SHORT + " " + KEY_SHORT);
+  await rejected.staging.reconcile();
+  await rejected.post.reconcile();
+  row = rejected.db.post.get(ASSET)!;
+  assert.equal(row.state, "stopped");
+  assert.equal(row.error, "REJECTED");
+  assert.equal(rejected.db.sources.length, 0);
+  assert.equal(rejected.storage.copies.length, 0);
+
+  // Drive outage preserves evidence and retries safely when the volume returns.
+  const outage = fixture(t, { offline: true });
+  await outage.post.reconcile();
+  row = outage.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "VOLUME_OFFLINE");
+  assert.equal(outage.db.sources.length, 0);
+  assert.equal(outage.storage.copies.length, 0);
+  outage.storage.setOffline(false);
+  await outage.post.reconcile();
+  row = outage.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(outage.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(outage.db.sources.length, 1);
+});
+
+test("held rows rotate fairly so more than 25 early holds cannot starve newer eligible work", async (t) => {
+  const env = fixture(t);
+  env.db.clock = 5000;
+  env.db.steps.get(ASSET)!.changed = 1000;
+  const baseRelease = structuredClone(env.db.discoveries.get(REQ + "|" + KEY)!.release);
+  const heldAssets: string[] = [];
+  for (let i = 1; i <= 26; i++) {
+    const request = "11111111-1111-4111-8111-" + String(i).padStart(12, "0");
+    const asset = "22222222-2222-4222-8222-" + String(i).padStart(12, "0");
+    const key = "aaaa00000000" + i.toString(16).padStart(12, "0");
+    env.db.requests.set(request, { id: request, actor: ACTOR, title: TITLE, season: 1, units: [i] });
+    env.db.searches.set(request, {
+      request,
+      phase: "review",
+      attempt: 1,
+      revision: SEARCH_REVISION,
+      changed: 0,
+      expires: Date.now() + 86400000,
+      summary: "Review source",
+      enabled: true,
+    });
+    env.db.assets.set(asset, {
+      id: asset,
+      title: TITLE,
+      season: 1,
+      unit: i,
+      state: "needs_source",
+      hash: null,
+    });
+    env.db.discoveries.set(request + "|" + key, {
+      request,
+      key,
+      release: structuredClone(baseRelease),
+      decision: { key, outcome: "review", reasons: ["needs authorized file manifest"] },
+      attempt: 1,
+      rejected: false,
+      accepted: false,
+      pack: false,
+      priority: 0,
+    });
+    env.db.steps.set(asset, {
+      asset,
+      request,
+      key,
+      state: STAGING.staged,
+      progress: MOVIE.length,
+      revision: SEARCH_REVISION,
+      error: null,
+      changed: i,
+      progress_at: 0,
+      failures: 0,
+    });
+    env.db.post.set(asset, {
+      asset,
+      request,
+      key,
+      revision: SEARCH_REVISION,
+      state: "held",
+      path: STAGED,
+      file_index: 0,
+      bytes: MOVIE.length,
+      hash: MOVIE_HASH,
+      evidence: {
+        version: 1,
+        sha256: MOVIE_HASH,
+        bytes: MOVIE.length,
+        selection: {
+          path: STAGED,
+          index: 0,
+          infoHash: HASH,
+          releaseName: "Synthetic Feature 2021 1080p",
+        },
+        identity: { ok: true, detail: "catalog title and year matched release name", title: TITLE, year: 2021 },
+        technical: null,
+        claims: null,
+        quality: null,
+        subtitle: null,
+      },
+      error: "RIGHTS_REVIEW",
+      attempts: 0,
+      changed: i,
+      measured_at: i,
+      handed_at: null,
+    });
+    heldAssets.push(asset);
+  }
+
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET), undefined);
+  assert.equal(env.db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.runtime.inspectCalls.length, 0);
+
+  await env.post.reconcile();
+  const eligible = env.db.post.get(ASSET)!;
+  assert.equal(eligible.state, "handed", eligible.error ?? "no error");
+  assert.equal(eligible.error, null);
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.db.sources[0].asset, ASSET);
+  for (const asset of heldAssets) {
+    const held = env.db.post.get(asset)!;
+    assert.equal(held.state, "held");
+    assert.ok(["RIGHTS_REVIEW", "DUPLICATE"].includes(held.error ?? ""));
+    assert.equal(env.db.assets.get(asset)!.state, "needs_source");
+  }
+});
+
+test("concurrent reconciliation is serialized and crashed handoff replay is idempotent", async (t) => {
+  const env = fixture(t);
+  let releaseCopy: (() => void) | undefined;
+  const entered = new Promise<void>((resolve) => {
+    env.storage.setOnCopy(async () => {
+      resolve();
+      await new Promise<void>((done) => {
+        releaseCopy = done;
+      });
+    });
+  });
+  const first = env.post.reconcile();
+  await entered;
+  const secondPost = new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb);
+  await secondPost.reconcile();
+  assert.equal(env.db.sources.length, 0);
+  releaseCopy?.();
+  await first;
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+
+  // Crash after bind committed but before post_transfers/handoff markers update.
+  const crashed = fixture(t);
+  await crashed.post.reconcile();
+  assert.equal(crashed.db.post.get(ASSET)!.state, "handed");
+  // Simulate the persisted pre-crash state: bind effects are durable but post row is still working.
+  crashed.db.post.get(ASSET)!.state = "working";
+  crashed.db.post.get(ASSET)!.handed_at = null;
+  crashed.db.steps.get(ASSET)!.state = STAGING.staged;
+  const sourceCount = crashed.db.sources.length;
+  const copyCount = crashed.storage.copies.length;
+  await new PostTransfer(crashed.db.asState(), crashed.storage.storage, crashed.qb.qb).reconcile();
+  assert.equal(crashed.db.post.get(ASSET)!.state, "handed");
+  assert.equal(crashed.db.steps.get(ASSET)!.state, "bound");
+  assert.equal(crashed.db.sources.length, sourceCount);
+  assert.equal(crashed.storage.copies.length, copyCount);
+
+  // Crash before bind leaves no source; replay measures and binds once.
+  const retry = fixture(t);
+  await retry.post.reconcile();
+  assert.equal(retry.db.sources.length, 1);
+  const copies = retry.storage.copies.length;
+  retry.db.post.get(ASSET)!.state = "working";
+  retry.db.steps.get(ASSET)!.state = STAGING.staged;
+  // Restore pre-bind asset state and remove source to represent an interrupted handoff.
+  retry.db.assets.get(ASSET)!.state = "needs_source";
+  retry.db.sources.length = 0;
+  await retry.post.reconcile();
+  assert.equal(retry.db.post.get(ASSET)!.state, "handed");
+  assert.equal(retry.db.sources.length, 1);
+  assert.equal(retry.storage.copies.length, copies);
+});
