@@ -152,6 +152,7 @@ class MemoryDB {
       catalog_year: String(t.year),
       name: t.name,
       kind: t.kind,
+      expired: s.expires <= Date.now(),
     };
   }
   query = async (sqlText: string, params: unknown[] = []) => {
@@ -277,7 +278,9 @@ class MemoryDB {
       return row ? this.ok([{ id: row.id, state: row.state }]) : this.ok([], 0);
     }
     if (
-      low.startsWith("select request,key,state,progress,error from acquisition_steps where asset=$1")
+      low.startsWith(
+        "select request,key,state,progress,error,revision from acquisition_steps where asset=$1",
+      )
     ) {
       const row = this.steps.get(String(params[0]));
       return row
@@ -288,9 +291,38 @@ class MemoryDB {
               state: row.state,
               progress: row.progress,
               error: row.error,
+              revision: row.revision,
             },
           ])
         : this.ok([], 0);
+    }
+    if (low.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.accepted = true;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set accepted=false where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.accepted = false;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set accepted=false where request=$1")) {
+      let changed = 0;
+      for (const row of this.discoveries.values())
+        if (row.request === params[0] && row.accepted) {
+          row.accepted = false;
+          changed++;
+        }
+      return this.ok([], changed);
+    }
+    if (
+      low.startsWith(
+        "select state,error,request,key,revision,evidence from post_transfers where asset=$1",
+      )
+    ) {
+      return this.ok([], 0);
     }
     if (
       low.startsWith(
@@ -893,7 +925,10 @@ test("stage command requires explicit owner-scoped current nonrejected movie dis
 
   const confirmed = await ask(`/stage ${short} ${keyShort} CONFIRM`, "telegram:42", "stage-mid");
   assert.match(confirmed.text, /Pre-verification staging authorized once/);
-  assert.match(confirmed.text, /No approval, trust, grant, subtitle evidence, binding or publication/);
+  assert.match(
+    confirmed.text,
+    /No standing trust, other source, pack, subtitle, checksum, identity or quality bypass/,
+  );
   assert.match(confirmed.text, /Progress: preparing · 0 bytes/);
   assert.equal(stepCount(), 1);
   const step = db.steps.get(ASSET)!;
@@ -907,10 +942,12 @@ test("stage command requires explicit owner-scoped current nonrejected movie dis
     },
     { request: REQ, key: KEY, state: STAGING.preparing, progress: 0, revision: SEARCH_REVISION },
   );
-  assert.equal(discovery.accepted, false);
+  assert.equal(discovery.accepted, true);
+  assert.equal(discovery.pack, false);
   assert.equal(db.trusted.size, 0);
   assert.equal(db.logs.filter((entry) => entry.code === "STAGING_AUTHORIZED").length, 1);
   assert.equal(search.revision, SEARCH_REVISION);
+  assert.equal(search.enabled, false);
   const again = await ask(`/stage ${short} ${keyShort} CONFIRM`);
   assert.match(again.text, /already authorized/);
   assert.match(again.text, /Progress: preparing · 0 bytes/);
@@ -985,7 +1022,7 @@ test("metadata-only staging selects one feature, confirms priorities and downloa
   assert.equal(staged.error, null);
   assert.equal(db.assets.get(ASSET)!.state, "needs_source");
   assert.equal(db.sources.length, 0);
-  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, true);
   assert.equal(db.trusted.size, 0);
   assert.equal(db.searches.get(REQ)!.phase, "review");
   assert.equal(db.searches.get(REQ)!.revision, SEARCH_REVISION);
@@ -1080,6 +1117,7 @@ test("cancellation rechecks before start and stops managed staging without publi
   assert.equal(qb.starts, 0);
   assert.ok(qb.stops >= 1);
   assert.equal(db.searches.get(REQ)!.phase, "cancelled");
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
   const step = db.steps.get(ASSET)!;
   assert.equal(step.state, STAGING.stopped);
   assert.equal(step.error, "CANCELLED");
@@ -1104,6 +1142,7 @@ test("cancellation during download stops managed staging and keeps Incomplete by
 
   const reply = await requests.handle("telegram:42", "cancel-download-msg", `/cancel ${short}`);
   assert.match(reply.text, /Active managed transfers will stop/);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
   assert.equal(db.steps.get(ASSET)!.state, STAGING.stopping);
   assert.equal(db.steps.get(ASSET)!.error, "CANCELLED");
   const stopsBefore = qb.stops;
@@ -1145,6 +1184,7 @@ test("revocation stops managed staging before start and during download", async 
     );
     assert.match(reply.text, /Revoked prowlarr\/SyntheticSource for movie/);
     assert.equal(db.trusted.size, 0);
+    assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
     assert.equal(db.steps.get(ASSET)!.state, STAGING.stopping);
     assert.equal(db.steps.get(ASSET)!.error, "REVOKED");
     const startsBefore = qb.starts;
@@ -1173,11 +1213,43 @@ test("revocation without a standing issuer still stops staged discovery", async 
     `/revoke ${short} ${keyShort}`,
   );
   assert.match(reply.text, /Revoked pre-verification staging/);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
   assert.equal(db.steps.get(ASSET)!.error, "REVOKED");
   await staging.reconcile();
   assert.equal(db.steps.get(ASSET)!.state, STAGING.stopped);
   assert.equal(qb.starts, 0);
   assert.ok(qb.stops >= 1);
+});
+
+test("revocation with a known issuer but no standing trust still stops staged authorization", async () => {
+  const db = new MemoryDB();
+  const { requests } = await stageAuthorized(db, "revoke-no-trust");
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, true);
+  assert.equal(db.trusted.size, 0);
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready([video(), subtitle()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  const reply = await requests.handle(
+    "telegram:42",
+    "revoke-no-trust-msg",
+    `/revoke ${short} ${keyShort}`,
+  );
+  assert.match(reply.text, /Revoked pre-verification staging/);
+  assert.doesNotMatch(reply.text, /Revoked prowlarr\//);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
+  assert.equal(db.trusted.size, 0);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.stopping);
+  assert.equal(db.steps.get(ASSET)!.error, "REVOKED");
+  const starts = qb.starts;
+  await staging.reconcile();
+  assert.equal(qb.starts, starts);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
 });
 
 test("rejection stops managed staging and unsafe metadata is refused after stopping", async () => {
@@ -1342,8 +1414,10 @@ test("preparing adopts an existing complete managed single MKV stoppedUP without
   assert.equal(storage.verifies.length >= 2, true);
   assert.equal(db.assets.get(ASSET)!.state, "needs_source");
   assert.equal(db.sources.length, 0);
-  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, false);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, true);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.pack, false);
   assert.equal(db.trusted.size, 0);
+  assert.equal(db.searches.get(REQ)!.enabled, false);
   const calls = qb.calls.length;
   assert.equal(await staging.reconcile(), 0);
   assert.equal(qb.calls.length, calls);

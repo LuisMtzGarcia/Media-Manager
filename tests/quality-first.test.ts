@@ -366,6 +366,13 @@ class MemoryState {
       if (asset?.state !== "needs_source") return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
     }
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state='prestaged'")) {
+      const rows = [...this.steps.values()]
+        .filter((step) => step.request === String(p[0]) && step.state === "prestaged")
+        .slice(0, 1)
+        .map(() => ({ "?column?": 1 }));
+      return this.ok(rows);
+    }
     if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
       const step = this.steps.get(String(p[0]));
       return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
@@ -393,8 +400,7 @@ class MemoryState {
         });
         return this.ok([], 1);
       }
-      if (!["failed", "stopped", "prestaged", "prestopped", "prefailed"].includes(existing.state))
-        return this.ok([], 0);
+      if (!["failed", "stopped"].includes(existing.state)) return this.ok([], 0);
       Object.assign(existing, {
         request,
         key,
@@ -797,6 +803,68 @@ test("quality-first movie selection prompts approval for the best release withou
   assert.equal(step.state, "bound");
   assert.equal(step.key, top.key);
   assert.equal(state.searches.get(request)?.phase, "transferring");
+});
+
+test("staged movie selection cannot be changed or bypassed by refresh, approval or retry", async () => {
+  const topRule = movieGrant("Transformers 2007 2160p HDR10", "top.mkv", 20 * 1024 ** 3, "a".repeat(64));
+  const lowerRule = movieGrant(
+    "Transformers 2007 1080p WEB-DL",
+    "lower.mkv",
+    40 * 1024 ** 3,
+    "b".repeat(64),
+  );
+  const { state, request, transfers, searches, collectCalls } = setup([topRule, lowerRule]);
+  await searches.run(request);
+  const search = state.searches.get(request);
+  assert.ok(search);
+  assert.equal(search.phase, "review");
+  assert.equal(transfers.length, 0);
+  const top = [...state.discoveries.values()].find((row) => row.priority === 0);
+  const lower = [...state.discoveries.values()].find((row) => row.priority === 1);
+  assert.ok(top && lower);
+  const asset = [...state.assets.values()][0];
+  top.accepted = true;
+  state.steps.set(asset.id, {
+    asset: asset.id,
+    request,
+    key: top.key,
+    state: "prestaged",
+    revision: search.revision,
+    progress: 20 * 1024 ** 3,
+    progress_at: new Date(),
+    error: null,
+    failures: 0,
+  });
+  const collectBefore = collectCalls();
+  const attemptBefore = search.attempt;
+  search.due = new Date(0);
+  await searches.run(request);
+  assert.equal(collectCalls(), collectBefore);
+  assert.equal(search.attempt, attemptBefore);
+  assert.equal(search.phase, "review");
+  assert.equal(transfers.length, 0);
+  assert.equal(state.steps.get(asset.id)!.key, top.key);
+
+  assert.match(
+    await control(state.pool as unknown as PoolClient, "local", "/approve " + request + " " + lower.key),
+    /^Approved /,
+  );
+  assert.equal(lower.accepted, true);
+  assert.ok(search.due.getTime() <= Date.now());
+  await searches.run(request);
+  assert.equal(transfers.length, 0);
+  assert.equal(state.steps.get(asset.id)!.key, top.key);
+  assert.equal(state.steps.get(asset.id)!.state, "prestaged");
+
+  assert.equal(
+    await control(state.pool as unknown as PoolClient, "local", "/retry " + request),
+    "Search queued again.",
+  );
+  await searches.run(request);
+  assert.equal(collectCalls(), collectBefore);
+  assert.equal(transfers.length, 0);
+  assert.equal(state.steps.get(asset.id)!.key, top.key);
+  assert.equal(state.steps.get(asset.id)!.state, "prestaged");
 });
 
 test("movie ranking uses explicit bitrate, reliable source and noisy tags independently of subtitles", () => {

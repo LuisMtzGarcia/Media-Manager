@@ -227,6 +227,7 @@ export class Acquisition implements Transport {
       actor: job.actor,
       kind: g.kind,
       identity: g.issuer ? v.type + "/" + g.issuer : undefined,
+      hash: v.type === "torrent" ? v.hash : undefined,
     });
     return "bound";
   }

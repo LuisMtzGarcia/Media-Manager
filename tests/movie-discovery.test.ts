@@ -239,6 +239,16 @@ class MemoryState {
         },
       ]);
     }
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state='prestaged'")) {
+      const rows = this.acquisitionSteps
+        .filter(
+          (step) =>
+            (step as { request?: string; state?: string }).request === String(p[0]) &&
+            (step as { state?: string }).state === "prestaged",
+        )
+        .map(() => ({ "?column?": 1 }));
+      return this.ok(rows);
+    }
     if (
       lower.startsWith("select 1 from searches where request=$1 and revision=$2") ||
       lower.startsWith("select request from searches where request=$1 and revision=$2")
