@@ -239,13 +239,14 @@ class MemoryState {
         },
       ]);
     }
-    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state='prestaged'")) {
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
+      const match = lower.match(/state in \(([^)]+)\)/);
+      const states = match ? [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]) : [];
       const rows = this.acquisitionSteps
-        .filter(
-          (step) =>
-            (step as { request?: string; state?: string }).request === String(p[0]) &&
-            (step as { state?: string }).state === "prestaged",
-        )
+        .filter((step) => {
+          const row = step as { request?: string; state?: string };
+          return row.request === String(p[0]) && states.includes(row.state ?? "");
+        })
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
     }
@@ -288,6 +289,7 @@ class MemoryState {
         const mapKey = `${request}|${row.key}`;
         const existing = this.discoveries.get(mapKey);
         if (existing) {
+          if (existing.release.infoHash !== row.release.infoHash) existing.accepted = false;
           existing.attempt = attempt;
           existing.priority = row.priority;
           existing.release = row.release;
