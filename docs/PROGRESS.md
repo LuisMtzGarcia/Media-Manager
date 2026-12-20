@@ -225,3 +225,6 @@ Configured 1337x.to through a private loopback FlareSolverr 3.5.2 proxy (pinned 
 2026-12-19 Integrated 629251d and 0c9bb60. Lead verified 4/4 isolated PostgreSQL post-transfer tests with mocked media I/O, TypeScript and 158/158 tracked offline tests. Collection chat command live acceptance pending. Untracked QA subtitle regression excluded.
 
 2026-12-19 Connectivity session. Live migrations 0100 and 0101 applied. Device Setup and Komga relay verified from PC. Live collection linked completed managed MKV without re-download, SHA matched and held for source approval. No publication, Telegram pairing or physical device test. Added bounded qBittorrent session renewal and verified live read after simulated expired session. TypeScript and 187 offline tests passed. Backup work deferred.
+
+### Single approval for staged movies
+Integrated through 511e979 on master. Exact release confirmation covers staging through publication without enabling other sources. TypeScript, 195 offline tests, 5 isolated PostgreSQL tests and an additional isolated completed-file approval through handoff check passed. Restarted worker and verified health. Existing completed selection moved from rights review to subtitle review without another transfer. Subtitle configuration remains deferred.
