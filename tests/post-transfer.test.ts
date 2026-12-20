@@ -777,6 +777,32 @@ class MemoryDB {
       }
       return this.ok([], 1);
     }
+    if (low.startsWith("update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'")) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[2] ||
+        row.key !== params[3] ||
+        row.state !== STAGING.staged
+      )
+        return this.ok([], 0);
+      row.revision = Number(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')")) {
+      const row = this.post.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[2] ||
+        row.key !== params[3] ||
+        ["handed", "stopped"].includes(row.state)
+      )
+        return this.ok([], 0);
+      row.revision = Number(params[1]);
+      row.changed = this.tick();
+      return this.ok([], 1);
+    }
     if (low.startsWith("update acquisition_steps set revision=$2,changed=now() where asset=$1 and state='prestaged'")) {
       const row = this.steps.get(String(params[0]));
       if (!row || row.state !== STAGING.staged) return this.ok([], 0);
@@ -1627,25 +1653,60 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   assert.equal(changed.db.sources.length, 1);
   assert.equal(changed.storage.copies.length, 1);
 
-  for (const operation of ["/approve", "/retry"] as const) {
-    const drifted = fixture(t, { authorized: false });
-    await drifted.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
-    const before = drifted.db.searches.get(REQ)!.revision;
-    const reply =
-      operation === "/approve"
-        ? await drifted.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`)
-        : await drifted.db.control(ACTOR, `/retry ${SHORT}`);
-    assert.match(reply, operation === "/approve" ? /Approved/ : /Search queued again/);
-    assert.equal(drifted.db.searches.get(REQ)!.revision, before + 1);
-    await drifted.post.reconcile();
-    const row = drifted.db.post.get(ASSET)!;
-    assert.equal(row.state, "stopped");
-    assert.equal(row.error, "SEARCH_CHANGED");
-    assert.equal(drifted.db.steps.get(ASSET)!.state, STAGING.stopped);
-    assert.equal(drifted.db.steps.get(ASSET)!.error, "SEARCH_CHANGED");
-    assert.equal(drifted.db.sources.length, 0);
-    assert.equal(drifted.storage.copies.length, 0);
-  }
+  const approved = fixture(t, { authorized: false });
+  await approved.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  const approvedRevision = approved.db.searches.get(REQ)!.revision;
+  assert.match(
+    await approved.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`),
+    /Approved/,
+  );
+  assert.equal(approved.db.searches.get(REQ)!.revision, approvedRevision + 1);
+  await approved.post.reconcile();
+  assert.equal(approved.db.post.get(ASSET)!.state, "handed");
+  assert.equal(approved.db.post.get(ASSET)!.error, null);
+  assert.equal(approved.db.post.get(ASSET)!.revision, approvedRevision + 1);
+  assert.equal(approved.db.steps.get(ASSET)!.state, "bound");
+  assert.equal(approved.db.steps.get(ASSET)!.key, KEY);
+  assert.equal(approved.db.steps.get(ASSET)!.revision, approvedRevision + 1);
+  assert.equal(approved.db.sources.length, 1);
+  assert.equal(approved.storage.copies.length, 1);
+
+  const retried = fixture(t, { authorized: false });
+  await retried.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  const retryRevision = retried.db.searches.get(REQ)!.revision;
+  assert.match(await retried.db.control(ACTOR, `/retry ${SHORT}`), /Search queued again/);
+  assert.equal(retried.db.searches.get(REQ)!.revision, retryRevision + 1);
+  await retried.post.reconcile();
+  assert.equal(retried.db.post.get(ASSET)!.state, "stopped");
+  assert.equal(retried.db.post.get(ASSET)!.error, "SEARCH_CHANGED");
+  assert.equal(retried.db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(retried.db.steps.get(ASSET)!.error, "SEARCH_CHANGED");
+  assert.equal(retried.db.sources.length, 0);
+  assert.equal(retried.storage.copies.length, 0);
+
+  const refreshed = fixture(t, { authorized: false, subtitles: false });
+  await refreshed.post.reconcile();
+  assert.equal(refreshed.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  refreshed.db.trusted.add(ACTOR + "|movie|prowlarr/SyntheticSource");
+  refreshed.db.searches.get(REQ)!.enabled = true;
+  refreshed.db.searches.get(REQ)!.phase = "transferring";
+  refreshed.db.searches.get(REQ)!.revision = SEARCH_REVISION + 1;
+  await refreshed.post.reconcile();
+  assert.equal(refreshed.db.post.get(ASSET)!.state, "held");
+  assert.equal(refreshed.db.post.get(ASSET)!.error, "SUBTITLE_REVIEW");
+  assert.equal(refreshed.db.steps.get(ASSET)!.revision, SEARCH_REVISION + 1);
+  assert.equal(refreshed.db.post.get(ASSET)!.revision, SEARCH_REVISION + 1);
+  assert.equal(refreshed.db.sources.length, 0);
+  refreshed.db.trusted.clear();
+  refreshed.db.discoveries.get(REQ + "|" + KEY)!.accepted = false;
+  refreshed.db.searches.get(REQ)!.revision = SEARCH_REVISION + 2;
+  await refreshed.post.reconcile();
+  assert.equal(refreshed.db.post.get(ASSET)!.state, "held");
+  assert.equal(refreshed.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
+  assert.equal(refreshed.db.steps.get(ASSET)!.revision, SEARCH_REVISION + 2);
+  assert.equal(refreshed.db.post.get(ASSET)!.revision, SEARCH_REVISION + 2);
+  assert.equal(refreshed.db.sources.length, 0);
+  assert.equal(refreshed.storage.copies.length, 0);
 
   const identity = fixture(t, {
     authorized: false,

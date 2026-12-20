@@ -204,6 +204,7 @@ class MemoryState {
         const mapKey = `${request}|${row.key}`;
         const existing = this.discoveries.get(mapKey);
         if (existing) {
+          if ((existing.release as Hit).infoHash !== row.release.infoHash) existing.accepted = false;
           existing.attempt = attempt;
           existing.priority = row.priority;
           existing.release = row.release;
@@ -366,9 +367,11 @@ class MemoryState {
       if (asset?.state !== "needs_source") return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
     }
-    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state='prestaged'")) {
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
+      const match = lower.match(/state in \(([^)]+)\)/);
+      const states = match ? [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]) : [];
       const rows = [...this.steps.values()]
-        .filter((step) => step.request === String(p[0]) && step.state === "prestaged")
+        .filter((step) => step.request === String(p[0]) && states.includes(step.state))
         .slice(0, 1)
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
@@ -400,7 +403,8 @@ class MemoryState {
         });
         return this.ok([], 1);
       }
-      if (!["failed", "stopped"].includes(existing.state)) return this.ok([], 0);
+      if (!["failed", "stopped", "prestaged", "prestopped", "prefailed"].includes(existing.state))
+        return this.ok([], 0);
       Object.assign(existing, {
         request,
         key,
@@ -865,6 +869,169 @@ test("staged movie selection cannot be changed or bypassed by refresh, approval 
   assert.equal(transfers.length, 0);
   assert.equal(state.steps.get(asset.id)!.key, top.key);
   assert.equal(state.steps.get(asset.id)!.state, "prestaged");
+});
+
+test("preparing and predownloading staging block search refresh, preserve expiry and stop in-flight discovery upserts", async () => {
+  const topRule = movieGrant(
+    "Transformers 2007 2160p HDR10",
+    "top.mkv",
+    20 * 1024 ** 3,
+    "a".repeat(64),
+  );
+  for (const state of ["preparing", "predownloading"] as const) {
+    const { state: memory, request, transfers, searches, collectCalls } = setup([topRule], [], {
+      trusted: true,
+    });
+    const asset = [...memory.assets.values()][0];
+    const search = memory.searches.get(request);
+    assert.ok(search);
+    memory.steps.set(asset.id, {
+      asset: asset.id,
+      request,
+      key: "staged-key",
+      state,
+      revision: search.revision,
+      progress: 0,
+      progress_at: new Date(),
+      error: null,
+      failures: 0,
+    });
+    search.due = new Date(0);
+    await searches.run(request);
+    assert.equal(collectCalls(), 0);
+    assert.equal(transfers.length, 0);
+    assert.equal(memory.steps.get(asset.id)!.state, state);
+    assert.equal(memory.steps.get(asset.id)!.key, "staged-key");
+    assert.equal(search.attempt, 0);
+    assert.equal(memory.discoveries.size, 0);
+    assert.equal(search.phase, "searching");
+
+    search.expires = new Date(Date.now() - 1000);
+    search.due = new Date(0);
+    await searches.run(request);
+    assert.equal(search.phase, "expired");
+    assert.equal(memory.steps.get(asset.id)!.state, state);
+  }
+
+  const race = setup([topRule], [], { trusted: true });
+  const asset = [...race.state.assets.values()][0];
+  const search = race.state.searches.get(race.request);
+  assert.ok(search);
+  const hit = authorizedHits(target, [topRule])[0];
+  const internal = race.searches as unknown as {
+    discovery: { collect: () => Promise<{ hits: Hit[]; notes: string[] }> };
+  };
+  internal.discovery.collect = async () => {
+    race.state.steps.set(asset.id, {
+      asset: asset.id,
+      request: race.request,
+      key: "race-stage-key",
+      state: "preparing",
+      revision: search.revision,
+      progress: 0,
+      progress_at: new Date(),
+      error: null,
+      failures: 0,
+    });
+    return { hits: [hit], notes: ["prowlarr · in-flight stage race"] };
+  };
+  await race.searches.run(race.request);
+  assert.equal(race.transfers.length, 0);
+  assert.equal(race.state.steps.get(asset.id)!.state, "preparing");
+  assert.equal(race.state.steps.get(asset.id)!.key, "race-stage-key");
+  assert.equal(search.attempt, 0);
+  assert.equal(race.state.discoveries.size, 0);
+  assert.equal(search.phase, "searching");
+});
+
+test("normal downloading steps resume while stopped staging states still block fallback", async () => {
+  const topRule = movieGrant(
+    "Transformers 2007 2160p HDR10",
+    "top.mkv",
+    20 * 1024 ** 3,
+    "a".repeat(64),
+  );
+  const env = setup([topRule], [], { trusted: true });
+  await env.searches.run(env.request);
+  assert.equal(env.transfers.length, 1);
+  const search = env.state.searches.get(env.request);
+  assert.ok(search);
+  const asset = [...env.state.assets.values()][0];
+  const step = env.state.steps.get(asset.id);
+  assert.ok(step);
+  assert.equal(step.state, "bound");
+
+  for (const resumed of ["planned", "downloading"] as const) {
+    env.state.steps.get(asset.id)!.state = resumed;
+    search.phase = "transferring";
+    search.due = new Date(0);
+    env.transfers.length = 0;
+    await env.searches.run(env.request);
+    assert.equal(env.transfers.length, 1);
+    assert.equal(env.state.steps.get(asset.id)!.state, "bound");
+    assert.equal(env.state.steps.get(asset.id)!.key, step.key);
+  }
+
+  env.state.steps.get(asset.id)!.state = "prestopped";
+  search.phase = "transferring";
+  search.due = new Date(0);
+  env.transfers.length = 0;
+  await env.searches.run(env.request);
+  assert.equal(env.transfers.length, 0);
+  assert.equal(env.state.steps.get(asset.id)!.state, "prestopped");
+});
+
+test("discovery upsert clears accepted for changed hashes and preserves explicit rejection or revocation", async () => {
+  const rule = movieGrant(
+    "Transformers 2007 2160p HDR10",
+    "top.mkv",
+    20 * 1024 ** 3,
+    "a".repeat(64),
+  );
+  const env = setup([], []);
+  const base = authorizedHits(target, [rule])[0];
+  const first = { ...base, infoHash: "a".repeat(40) };
+  let collected: Hit = first;
+  const internal = env.searches as unknown as {
+    discovery: { collect: () => Promise<{ hits: Hit[]; notes: string[] }> };
+  };
+  internal.discovery.collect = async () => ({
+    hits: [collected],
+    notes: ["prowlarr · hash identity"],
+  });
+  await env.searches.run(env.request);
+  assert.equal(env.state.discoveries.size, 1);
+  const [discovery] = [...env.state.discoveries.values()];
+  const key = discovery.key;
+  assert.equal(discovery.release.infoHash, "a".repeat(40));
+  assert.equal(discovery.accepted, false);
+  discovery.accepted = true;
+  const search = env.state.searches.get(env.request);
+  assert.ok(search);
+  collected = { ...base, infoHash: "b".repeat(40) };
+  search.due = new Date(0);
+  await env.searches.run(env.request);
+  const updated = env.state.discoveries.get(`${env.request}|${key}`);
+  assert.ok(updated);
+  assert.equal(updated.key, key);
+  assert.equal(updated.release.infoHash, "b".repeat(40));
+  assert.equal(updated.accepted, false);
+  assert.equal(env.state.steps.size, 0);
+  assert.equal(env.transfers.length, 0);
+
+  updated.rejected = true;
+  search.due = new Date(0);
+  await env.searches.run(env.request);
+  assert.equal(updated.rejected, true);
+  assert.equal(updated.accepted, false);
+
+  updated.rejected = false;
+  updated.accepted = true;
+  updated.accepted = false;
+  search.due = new Date(0);
+  await env.searches.run(env.request);
+  assert.equal(updated.accepted, false);
+  assert.equal(updated.rejected, false);
 });
 
 test("movie ranking uses explicit bitrate, reliable source and noisy tags independently of subtitles", () => {

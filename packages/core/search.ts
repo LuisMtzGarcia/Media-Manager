@@ -5,6 +5,7 @@ import { type Hit, type Target, decide, fingerprint, identity } from "./selectio
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
+import { isStagingState } from "./staging";
 
 type Search = Target & {
   request: string;
@@ -85,15 +86,26 @@ export class Searches {
       decision,
       priority,
     }));
-    const done = await this.change(s, async (db) => {
+    const done = await this.state.tx(async (db) => {
+      const found = await db.query(
+        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        [s.request, s.revision],
+      );
+      if (!found.rowCount) return false;
+      const staged = await db.query(
+        "select 1 from acquisition_steps where request=$1 and state in ('preparing','predownloading','prestaged','prestop') limit 1",
+        [s.request],
+      );
+      if (staged.rowCount) return false;
       await db.query("update searches set attempt=attempt+1,changed=now() where request=$1", [
         s.request,
       ]);
       await db.query(
-        "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision",
+        "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision,accepted=case when (discoveries.release->>'infoHash') is distinct from (excluded.release->>'infoHash') then false else discoveries.accepted end",
         [s.request, s.attempt + 1, JSON.stringify(payload)],
       );
       for (const n of notes) await journal(db, s.request, "QUERY", n);
+      return true;
     });
     if (done) s.attempt++;
     return done;
@@ -194,7 +206,7 @@ export class Searches {
       const step = (
         await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
       ).rows[0];
-      if (step && !["failed", "stopped"].includes(step.state)) return;
+      if (step && isStagingState(step.state)) return;
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
@@ -204,7 +216,7 @@ export class Searches {
         if (busy.rowCount) return;
       }
       const inserted = await db.query(
-        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped')",
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
         [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
@@ -352,7 +364,7 @@ export class Searches {
           0,
         );
       const staged = await client.query(
-        "select 1 from acquisition_steps where request=$1 and state='prestaged' limit 1",
+        "select 1 from acquisition_steps where request=$1 and state in ('preparing','predownloading','prestaged','prestop') limit 1",
         [id],
       );
       if (staged.rowCount) return;

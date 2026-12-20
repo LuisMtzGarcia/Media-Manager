@@ -756,8 +756,31 @@ export class PostTransfer {
       return;
     }
     if (Number(row.revision) !== Number(row.srevision)) {
-      await this.stopped(row.asset, "SEARCH_CHANGED", true);
-      return;
+      // Approval, trust and acquisition refresh the search revision without changing the
+      // exact staged selection. Retry, cancellation, revocation and refreshed discovery
+      // rounds do not qualify.
+      if (!["transferring", "review"].includes(row.phase)) {
+        await this.stopped(row.asset, "SEARCH_CHANGED", true);
+        return;
+      }
+      const refreshed = await this.state.tx(async (db) => {
+        const step = await db.query(
+          "update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'",
+          [row.asset, row.srevision, row.request, row.key],
+        );
+        if (!step.rowCount) return false;
+        await db.query(
+          "update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
+          [row.asset, row.srevision, row.request, row.key],
+        );
+        return true;
+      });
+      if (!refreshed) {
+        await this.stopped(row.asset, "SEARCH_CHANGED", true);
+        return;
+      }
+      row.revision = row.srevision;
+      post.revision = Number(row.srevision);
     }
 
     let selection = await this.selection(row, post);
