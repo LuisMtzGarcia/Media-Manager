@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Title } from "../packages/core/catalog";
 import { discoverBookUnits } from "../packages/core/book-feed";
+import { parseNyaaFeed } from "../packages/core/book-feed-nyaa";
 import { BOOK_FEED_REQUEST_LIMIT } from "../packages/core/book-feed-request";
+import { searchUrl } from "../packages/core/discovery";
 
 const xml = (value: string) =>
   value
@@ -16,17 +18,11 @@ function nyaaItem(title: string, category = "3_1") {
   const id = nextId++;
   const hash = id.toString(16).padStart(40, "0");
   return (
-    "<item><title>" +
-    xml(title) +
-    "</title><guid>https://nyaa.si/view/" +
-    id +
-    "</guid><link>https://nyaa.si/download/" +
-    id +
-    ".torrent</link><nyaa:infoHash>" +
-    hash +
-    "</nyaa:infoHash><nyaa:categoryId>" +
-    category +
-    "</nyaa:categoryId><nyaa:size>45.2 MiB</nyaa:size><nyaa:seeders>12</nyaa:seeders><nyaa:leechers>1</nyaa:leechers><nyaa:downloads>90</nyaa:downloads></item>"
+    `<item><title>${xml(title)}</title><guid isPermaLink="true">https://nyaa.si/view/${id}</guid>` +
+    `<link>https://nyaa.si/download/${id}.torrent</link><pubDate>Sun, 21 Dec 2026 10:00:00 -0000</pubDate>` +
+    `<nyaa:infoHash>${hash}</nyaa:infoHash><nyaa:categoryId>${category}</nyaa:categoryId>` +
+    `<nyaa:category>Literature - English-translated</nyaa:category><nyaa:size>45.2 MiB</nyaa:size>` +
+    `<nyaa:seeders>12</nyaa:seeders><nyaa:leechers>1</nyaa:leechers><nyaa:downloads>90</nyaa:downloads></item>`
   );
 }
 function nyaaFeed(items: string[]) {
@@ -35,11 +31,9 @@ function nyaaFeed(items: string[]) {
 
 function comicItem(title: string, slug: string) {
   return (
-    "<item><title>" +
-    xml(title) +
-    "</title><link>https://getcomics.org/dc/" +
-    slug +
-    "/</link><description>Size : 45 MB</description><dc:creator>Admin</dc:creator></item>"
+    `<item><title>${xml(title)}</title><link>https://getcomics.org/dc/${slug}/</link>` +
+    `<pubDate>Sun, 21 Dec 2026 10:00:00 +0000</pubDate><dc:creator><![CDATA[Admin]]></dc:creator>` +
+    `<description><![CDATA[<p>Size : 45 MB</p>]]></description></item>`
   );
 }
 function comicFeed(items: string[]) {
@@ -73,6 +67,7 @@ const absoluteBatman: Title = {
 
 test("discovers recent English Nyaa manga chapters and rejects near misses", async () => {
   const feed = nyaaFeed([
+    nyaaItem("[Vitreous] Kagurabachi - Chapter 120 [English]", "3_2"),
     nyaaItem("[TitanScans] Kagurabachi - Chapter 101 [English]"),
     nyaaItem("[Viz Media] Kagurabachi - Ch. 100 [English] [Digital]"),
     nyaaItem("[ScanGroup] Kagurabachi c099 [English]"),
@@ -93,6 +88,13 @@ test("discovers recent English Nyaa manga chapters and rejects near misses", asy
     nyaaItem("[RAW] Kagurabachi - Chapter 94 [English]"),
     nyaaItem("[Batch] Kagurabachi - Chapter 94 [English]"),
     nyaaItem("[ScanGroup] Kagurabachi - Chapter 94 [RAW]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 86A [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 85v2 [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 86-B [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 79 Part 2 [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 83 Chapter 84 [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - Ch. 82 [Ch. 83] [English]"),
+    nyaaItem("[ScanGroup] Kagurabachi - c81 c82 [English]"),
     nyaaItem("[ScanGroup] Kagurabachi - Chapter 93 [English]", "3_2"),
     nyaaItem("[ScanGroup] Kagurabachi: Samurai Curse - Chapter 1 [English]"),
     nyaaItem("[ScanGroup] Kagurabachi Gaiden - Chapter 1 [English]"),
@@ -107,6 +109,8 @@ test("discovers recent English Nyaa manga chapters and rejects near misses", asy
   const units = await discoverBookUnits(kagurabachi, http);
   assert.deepEqual(units, [87, 89, 91, 98, 99, 100, 101]);
   assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, searchUrl("nyaa", "Kagurabachi", "3_1", true));
+  assert.equal(calls[1].url, searchUrl("nyaa", "カグラバチ", "3_1", true));
   for (const call of calls) {
     const url = new URL(call.url);
     assert.equal(url.origin, "https://nyaa.si");
@@ -131,7 +135,17 @@ test("discovers recent single GetComics issues and rejects ranges, packs and var
     comicItem("Absolute Batman #7 – 2024", "absolute-batman-7"),
     comicItem("Absolute Batman #6 (2024) [Webrip]", "absolute-batman-6"),
     comicItem("Absolute Batman Issue #5 (2024)", "absolute-batman-5"),
+    comicItem("Absolute Batman #12 (2025)", "absolute-batman-12-2025"),
+    comicItem("Absolute Batman #20 (2026) (Digital)", "absolute-batman-20-2026"),
     comicItem("Absolute Batman #010 (2024) (Digital)", "absolute-batman-10-dup"),
+    comicItem("Absolute Batman (2025) #28 (2025)", "absolute-batman-2025-run-28"),
+    comicItem("Absolute Batman #29 (2023)", "absolute-batman-29-2023"),
+    comicItem("Absolute Batman #30 (2024) (Reboot)", "absolute-batman-30-reboot"),
+    comicItem("Absolute Batman #14B (2024)", "absolute-batman-14b"),
+    comicItem("Absolute Batman #14.A (2024)", "absolute-batman-14-a"),
+    comicItem("Absolute Batman #14-B (2024)", "absolute-batman-14-b"),
+    comicItem("Absolute Batman #14 Part 2 (2024)", "absolute-batman-14-part-2"),
+    comicItem("Absolute Batman #15.2 (2024)", "absolute-batman-15-2"),
     comicItem("Absolute Batman #11-13 (2024) (Digital)", "absolute-batman-11-13"),
     comicItem("Absolute Batman #1-10 (2024) (Digital)", "absolute-batman-1-10"),
     comicItem("Absolute Batman #14 & #15 (2024)", "absolute-batman-14-15"),
@@ -155,8 +169,9 @@ test("discovers recent single GetComics issues and rejects ranges, packs and var
     return new Response(feed, { status: 200 });
   });
   const units = await discoverBookUnits(absoluteBatman, http);
-  assert.deepEqual(units, [5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(units, [5, 6, 7, 8, 9, 10, 12, 20]);
   assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, searchUrl("getcomics", "Absolute Batman", "1_2", true));
   const url = new URL(calls[0].url);
   assert.equal(url.origin, "https://getcomics.org");
   assert.equal(url.searchParams.get("s"), "Absolute Batman");
@@ -180,21 +195,47 @@ test("matches aliases and distinct series runs without accepting sequels", async
     comicItem("The Superior Spider-Man #2 (2013)", "the-superior-spider-man-2"),
     comicItem("Superior Spider-Man Team-Up #3 (2013)", "team-up-3"),
     comicItem("Amazing Spider-Man #4 (2013)", "amazing-4"),
-    comicItem("Superior Spider-Man #5 (2023)", "superior-5-2023"),
+    comicItem("Superior Spider-Man #5 (2012)", "superior-5-2012"),
+    comicItem("Superior Spider-Man (2023) #6 (2023)", "superior-2023-run-6"),
   ]);
   const { http } = recorder(() => new Response(feed, { status: 200 }));
   assert.deepEqual(await discoverBookUnits(superior, http), [1, 2]);
 });
 
+test("Nyaa RSS category filtering is keyed by listing identity, not row index", () => {
+  const body = nyaaFeed([
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 60 [English]", "3_2"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 61 [English]", "3_1"),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 62 [English]", ""),
+    nyaaItem("[ScanGroup] Kagurabachi - Chapter 63 [English]", "3_1"),
+  ]);
+  assert.deepEqual(
+    parseNyaaFeed(body).map((hit) => hit.name),
+    ["[ScanGroup] Kagurabachi - Chapter 61 [English]", "[ScanGroup] Kagurabachi - Chapter 63 [English]"],
+  );
+});
+
 test("falls back from failed RSS feeds to bounded HTML listings for both providers", async () => {
+  const nyaaRow = (id: string, title: string, category?: string) =>
+    "<tr>" +
+    (category
+      ? `<td class="text-center"><a href="/?c=${category}" title="Literature - English-translated">Literature</a></td>`
+      : "<td><span>metadata</span></td>") +
+    `<td colspan="2"><a href="/view/${id}" title="${title}">${title}</a></td></tr>`;
   const nyaaPage =
-    '<html><body><table><tr><td><a href="/?c=3_1">Literature - English-translated</a></td><td><a href="/view/2001" title="[Group] Kagurabachi - Chapter 50 [English]">[Group] Kagurabachi - Chapter 50 [English]</a></td></tr><tr><td><a href="/?c=3_1">Literature - English-translated</a></td><td><a href="/view/2002" title="[Group] Kagurabachi - Chapter 51-52 [English]">[Group] Kagurabachi - Chapter 51-52 [English]</a></td></tr></table></body></html>';
+    "<html><body><table><tbody>" +
+    nyaaRow("2001", "[Group] Kagurabachi - Chapter 50 [English]", "3_1") +
+    nyaaRow("2002", "[Group] Kagurabachi - Chapter 51-52 [English]", "3_1") +
+    nyaaRow("2003", "[Group] Kagurabachi - Chapter 52 [English]", "3_2") +
+    nyaaRow("2004", "[Spanish] Kagurabachi - Chapter 53 [English]", "3_1") +
+    nyaaRow("2005", "[Group] Kagurabachi - Chapter 54 [English]") +
+    "</tbody></table></body></html>";
   const nyaa = recorder((url) =>
     new URL(url).searchParams.get("page") === "rss"
       ? new Response("upstream unavailable", { status: 503 })
       : new Response(nyaaPage, { status: 200 }),
   );
-  assert.deepEqual(await discoverBookUnits({ ...kagurabachi, aliases: [] }, nyaa.http), [50]);
+  assert.deepEqual(await discoverBookUnits({ ...kagurabachi, aliases: [] }, nyaa.http), [50, 54]);
   assert.equal(nyaa.calls.length, 2);
   assert.equal(new URL(nyaa.calls[0].url).searchParams.get("page"), "rss");
   assert.equal(new URL(nyaa.calls[1].url).searchParams.get("page"), null);
