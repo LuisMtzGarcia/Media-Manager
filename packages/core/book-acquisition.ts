@@ -1,6 +1,12 @@
 import { lstat, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Entry } from "yauzl";
+import {
+  bookFileParts,
+  canonicalBookFile,
+  nyaaMixedPack,
+  packChapters,
+} from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
@@ -28,6 +34,9 @@ export type BookPlan = {
   provider: string;
   identity?: string;
   infoHash?: string;
+  // Exact individual CBZ path selected from a multi-file Nyaa pack. When
+  // absent, a single-file Nyaa torrent is expected instead.
+  file?: string;
   ids?: string[];
   english?: true;
 };
@@ -208,16 +217,7 @@ export function bookEnglishEvidence(release: Hit) {
 }
 
 function bookPath(value: unknown) {
-  if (typeof value !== "string" || !value || value.length > 480) return;
-  const parts = value.replaceAll("\\", "/").split("/");
-  if (!parts.length) return;
-  try {
-    for (const part of parts) component(part);
-  } catch {
-    return;
-  }
-  if (!parts.at(-1)?.toLowerCase().endsWith(".cbz")) return;
-  return parts;
+  return bookFileParts(value);
 }
 
 function pixelIds(hit: Hit) {
@@ -283,8 +283,29 @@ export function bookOffer(
     if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
   }
   if (!matchesTitle(target, release.name)) return;
-  const unit = exactIssueUnit(target.data.kind, release.name);
-  if (!unit || !target.units.includes(unit)) return;
+  const mixedPack = target.data.kind === "manga" && nyaaMixedPack(release.name, target.data);
+  let unit = mixedPack ? undefined : exactIssueUnit(target.data.kind, release.name);
+  let selectedFile: string | undefined;
+  if (mixedPack) {
+    // A mixed volume/chapter pack is selectable only through one unambiguous
+    // individual chapter file. Volume files, ranges, unrelated files and
+    // duplicate chapter files never become candidates.
+    if (!isNyaa(release)) return;
+    if (!Array.isArray(release.files) || release.files.length < 2) return;
+    const chapters = packChapters(target.data, release.files);
+    const requested = [...new Set(target.units.map(Number))]
+      .filter((n) => Number.isSafeInteger(n) && n > 0)
+      .sort((a, b) => a - b);
+    for (const n of requested) {
+      const files = chapters.get(n);
+      if (!files || files.length !== 1) continue;
+      if (!bookPath(files[0])) continue;
+      unit = n;
+      selectedFile = files[0];
+      break;
+    }
+    if (!unit || !selectedFile) return;
+  } else if (!unit || !target.units.includes(unit)) return;
   const base = {
     book: true as const,
     title: target.data.id,
@@ -301,11 +322,19 @@ export function bookOffer(
   };
   if (isNyaa(release)) {
     if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
-    if (release.files !== undefined) {
+    if (release.files !== undefined && !mixedPack) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
       if (!bookPath(release.files[0])) return;
     }
-    return { plan: { ...base, source: "nyaa", infoHash: release.infoHash }, unit };
+    return {
+      plan: {
+        ...base,
+        source: "nyaa",
+        infoHash: release.infoHash,
+        ...(selectedFile ? { file: selectedFile } : {}),
+      },
+      unit,
+    };
   }
   if (release.provider === "getcomics") {
     const ids = pixelIds(release);
@@ -371,6 +400,80 @@ async function hasComicInfo(data: Buffer) {
 type Download = { data: Buffer; bytes: number };
 type PixelInfo = { name: string; bytes: number; sha256: string };
 
+const packQueues = new Map<string, Promise<void>>();
+
+async function serialPack<T>(hash: string, run: () => Promise<T>): Promise<T> {
+  const previous = packQueues.get(hash) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  packQueues.set(hash, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+    if (packQueues.get(hash) === tail) packQueues.delete(hash);
+  }
+}
+
+type ManagedFile = {
+  name: string;
+  index: number;
+  size: number;
+  priority?: number;
+  progress?: number;
+};
+
+function managedPackFile(files: unknown, expected: string): ManagedFile {
+  if (!Array.isArray(files) || !files.length || files.length > 5000) throw Error("UNSUPPORTED_PACK");
+  const indexes = new Set<number>();
+  const paths = new Set<string>();
+  let selected: ManagedFile | undefined;
+  for (const raw of files) {
+    if (!raw || typeof raw !== "object") throw Error("BAD_MANIFEST");
+    const file = raw as Record<string, unknown>;
+    if (typeof file.name !== "string") throw Error("BAD_MANIFEST");
+    const canonical = canonicalBookFile(file.name);
+    if (!canonical || canonical.length > 480) throw Error("BAD_MANIFEST");
+    const parts = canonical.split("/");
+    if (!parts.length || parts.some((part) => !part)) throw Error("BAD_MANIFEST");
+    try {
+      for (const part of parts) component(part);
+    } catch {
+      throw Error("BAD_MANIFEST");
+    }
+    if (
+      !Number.isSafeInteger(file.index) ||
+      (file.index as number) < 0 ||
+      (file.index as number) > 2147483647 ||
+      !Number.isSafeInteger(file.size) ||
+      (file.size as number) < 1
+    )
+      throw Error("BAD_MANIFEST");
+    const index = file.index as number;
+    if (indexes.has(index)) throw Error("BAD_MANIFEST");
+    indexes.add(index);
+    const key = canonical.toLowerCase();
+    if (paths.has(key)) throw Error("BAD_MANIFEST");
+    paths.add(key);
+    if (canonical === expected) {
+      if (selected) throw Error("BAD_MANIFEST");
+      selected = {
+        name: file.name,
+        index,
+        size: file.size as number,
+        ...(typeof file.priority === "number" ? { priority: file.priority } : {}),
+        ...(typeof file.progress === "number" ? { progress: file.progress } : {}),
+      };
+    }
+  }
+  if (!selected || !bookPath(selected.name) || selected.size > MAX_BYTES) throw Error("BAD_MANIFEST");
+  return selected;
+}
+
 export class BookAcquisition {
   constructor(
     readonly state: State,
@@ -407,6 +510,26 @@ export class BookAcquisition {
   ): Promise<Download | undefined> {
     if (!plan.infoHash || !HEX40.test(plan.infoHash)) throw Error("BAD_MANIFEST");
     const hash = plan.infoHash;
+    const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
+    if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
+    const run = () => this.nyaaManaged(job, hash, expected, active);
+    if (expected === undefined) return run();
+    return serialPack(hash, () =>
+      this.state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+          "book-pack:" + hash,
+        ]);
+        return run();
+      }),
+    );
+  }
+
+  private async nyaaManaged(
+    job: Job,
+    hash: string,
+    expected: string | undefined,
+    active: () => Promise<boolean>,
+  ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
       if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
       throw e;
@@ -419,6 +542,7 @@ export class BookAcquisition {
       return;
     }
     const { files, t } = existing;
+    if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
     const state = String((t as { state?: unknown } | undefined)?.state ?? "");
     if (WAITING.test(state)) {
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
@@ -429,26 +553,39 @@ export class BookAcquisition {
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
-    if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
-    const file = files[0];
-    const parts = bookPath(file?.name);
+    let file: ManagedFile;
+    if (expected !== undefined) {
+      file = managedPackFile(files, expected);
+    } else {
+      if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
+      const only = files[0] as Record<string, unknown> | undefined;
+      const parts = bookPath(only?.name);
+      if (!parts) throw Error("BAD_MANIFEST");
+      if (
+        !Number.isSafeInteger(only?.index) ||
+        (only?.index as number) < 0 ||
+        !Number.isSafeInteger(only?.size) ||
+        (only?.size as number) < 1 ||
+        (only?.size as number) > MAX_BYTES
+      )
+        throw Error("BAD_MANIFEST");
+      file = {
+        name: only?.name as string,
+        index: only?.index as number,
+        size: only?.size as number,
+        ...(typeof only?.priority === "number" ? { priority: only.priority } : {}),
+        ...(typeof only?.progress === "number" ? { progress: only.progress } : {}),
+      };
+    }
+    const parts = bookPath(file.name);
     if (!parts) throw Error("BAD_MANIFEST");
-    if (
-      !Number.isSafeInteger(file.index) ||
-      file.index < 0 ||
-      !Number.isSafeInteger(file.size) ||
-      file.size < 1 ||
-      file.size > MAX_BYTES
-    )
-      throw Error("BAD_MANIFEST");
-    selectPack(files, [file.index]);
+    selectPack(files as { name: string; index: number; size: number }[], [file.index]);
     const progress =
       typeof file.progress === "number" && Number.isFinite(file.progress)
         ? Math.min(1, Math.max(0, file.progress))
         : 0;
-    const confirmed = hasSelection(files, file.index);
+    const confirmed = hasSelection(files as { index: number; priority?: number }[], file.index);
     if (progress === 1 && confirmed) {
-      if (typeof t?.hash === "string" && t.hash !== hash) throw Error("BAD_MANIFEST");
       await this.stopHash(hash);
       const dir = await this.storage.dir(["Downloads", "Incomplete"]);
       const path = join(dir, ...parts);

@@ -66,7 +66,16 @@ export function chooseEditions(items: EditionInput[], manga: boolean, day = toda
   const list = eligible.map((x) => ({ ...x, volume: x.format === "volume", language: "en" }));
   return coverage(list, []).chosen;
 }
-export type BookUnitDiscovery = (title: Title, http: typeof fetch) => Promise<number[]>;
+export type BookFeedSnapshot = {
+  units: number[];
+  standalone: number[];
+  pack: number[];
+  pack_complete?: boolean;
+};
+export type BookUnitDiscovery = (
+  title: Title,
+  http: typeof fetch,
+) => Promise<number[] | BookFeedSnapshot>;
 export type ScheduledUnits = {
   request?: string;
   units: number[];
@@ -133,11 +142,15 @@ export async function scheduleUnits(
   await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
   return { request, units, available, discover, status };
 }
-type BookDiscoveryModule = { discoverBookUnits?: BookUnitDiscovery };
+type BookDiscoveryModule = {
+  discoverBookUnits?: BookUnitDiscovery;
+  discoverBookFeed?: BookUnitDiscovery;
+};
 async function loadBookDiscovery(): Promise<BookUnitDiscovery | undefined> {
   const specifier = "./book-feed.js";
   try {
     const module = (await import(specifier)) as BookDiscoveryModule;
+    if (typeof module.discoverBookFeed === "function") return module.discoverBookFeed;
     return typeof module.discoverBookUnits === "function" ? module.discoverBookUnits : undefined;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -145,7 +158,7 @@ async function loadBookDiscovery(): Promise<BookUnitDiscovery | undefined> {
     throw error;
   }
 }
-function discoveredUnits(input: unknown) {
+function unitSet(input: unknown) {
   if (!Array.isArray(input)) throw Error("BAD_BOOK_FEED");
   const units = new Set<number>();
   for (const value of input) {
@@ -159,6 +172,25 @@ function discoveredUnits(input: unknown) {
     units.add(value);
   }
   return [...units].sort((a, b) => a - b);
+}
+function discoveredFeed(input: unknown): BookFeedSnapshot {
+  if (Array.isArray(input)) {
+    const units = unitSet(input);
+    return { units, standalone: units, pack: [], pack_complete: true };
+  }
+  if (!input || typeof input !== "object") throw Error("BAD_BOOK_FEED");
+  const value = input as Record<string, unknown>;
+  const units = unitSet(value.units);
+  const standalone = value.standalone === undefined ? units : unitSet(value.standalone);
+  const pack = value.pack === undefined ? [] : unitSet(value.pack);
+  if (value.pack_complete !== undefined && typeof value.pack_complete !== "boolean")
+    throw Error("BAD_BOOK_FEED");
+  return {
+    units,
+    standalone,
+    pack,
+    pack_complete: value.pack_complete !== false,
+  };
 }
 // Only explicit exact catalog units or a finite released count are reliable.
 // Gaps are never inferred and empty/unknown metadata falls back to a safe scan baseline.
@@ -189,6 +221,7 @@ type BookMonitorRow = {
   seen: number[] | null;
   complete: boolean;
   auto_acquire: boolean;
+  packs_baselined: boolean | null;
 };
 export async function recordProgress(
   state: State,
@@ -318,7 +351,7 @@ export class Releases {
   private async applyBookCheck(
     db: PoolClient,
     row: BookDueRow,
-    units: number[] | undefined,
+    snapshot: BookFeedSnapshot | undefined,
     failure?: string,
   ) {
     const key = [row.actor, row.title, row.season];
@@ -335,13 +368,13 @@ export class Releases {
     );
     const monitor: BookMonitorRow | undefined = (
       await db.query(
-        "select state,seen,complete,auto_acquire from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        "select state,seen,complete,auto_acquire,packs_baselined from book_monitors where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
     if (!monitor || !["pending", "active"].includes(monitor.state)) return;
     const t = row.data;
-    if (failure || (!t.finished && units === undefined)) {
+    if (failure || (!t.finished && snapshot === undefined)) {
       await db.query(
         "update book_monitors set checked=now(),error=$4 where actor=$1 and title=$2 and season=$3",
         [...key, failure ?? "BOOK_FEED_UNAVAILABLE"],
@@ -360,12 +393,17 @@ export class Releases {
         key,
       );
       await db.query(
-        "update book_monitors set state='finished',complete=false,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+        "update book_monitors set state='finished',complete=false,packs_baselined=true,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
         [...key, [...new Set([...seen, ...complete])].sort((a, b) => a - b)],
       );
       return;
     }
-    const feed = units ?? [];
+    const feed = snapshot?.units ?? [];
+    const standalone = new Set(snapshot?.standalone ?? feed);
+    // Existing mixed-pack contents are baselined once per monitor so upgrading
+    // active monitors cannot flood historical chapters. Units also seen on
+    // standalone listings are never hidden by that pack baseline.
+    const packOnly = new Set((snapshot?.pack ?? []).filter((unit) => !standalone.has(unit)));
     const pending = monitor.state === "pending";
     const known = new Set([
       ...((follow.requested as number[] | null) ?? []).map(Number),
@@ -377,6 +415,9 @@ export class Releases {
       for (const unit of known) baseline.add(unit);
       if (catalog) for (const unit of catalog) baseline.add(unit);
       else for (const unit of feed) baseline.add(unit);
+    }
+    if (!monitor.packs_baselined && !monitor.complete) {
+      for (const unit of packOnly) baseline.add(unit);
     }
     const candidates = monitor.complete
       ? feed
@@ -398,8 +439,11 @@ export class Releases {
       ).request;
     }
     const merged = [...new Set([...baseline, ...feed])].sort((a, b) => a - b);
+    const packComplete = snapshot?.pack_complete !== false;
     await db.query(
-      "update book_monitors set state='active',seen=$4,complete=false,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+      packComplete
+        ? "update book_monitors set state='active',seen=$4,complete=false,packs_baselined=true,checked=now(),error=null where actor=$1 and title=$2 and season=$3"
+        : "update book_monitors set state='active',seen=$4,complete=false,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
       [...key, merged],
     );
     if (!request)
@@ -436,11 +480,11 @@ export class Releases {
     }
     let checked = 0;
     for (const group of groups.values()) {
-      let units: number[] | undefined;
+      let snapshot: BookFeedSnapshot | undefined;
       let failure: string | undefined;
       if (!group.title.finished) {
         try {
-          units = discoveredUnits(await discover(group.title, this.http));
+          snapshot = discoveredFeed(await discover(group.title, this.http));
         } catch (error) {
           failure =
             error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
@@ -451,7 +495,7 @@ export class Releases {
       }
       for (const row of group.rows) {
         try {
-          await this.state.tx(async (db) => this.applyBookCheck(db, row, units, failure));
+          await this.state.tx(async (db) => this.applyBookCheck(db, row, snapshot, failure));
           checked++;
         } catch {
           await this.state.event("METADATA_FAILED", undefined, "book-feed");

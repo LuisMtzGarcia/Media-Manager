@@ -172,6 +172,9 @@ function fakeQbit() {
     set(next: { state: string; files: TorrentFile[] }) {
       managed = structuredClone(next);
     },
+    peek() {
+      return managed ? structuredClone(managed) : null;
+    },
   };
 }
 
@@ -1410,6 +1413,422 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
       assert.equal(fixture.sources.length, 0);
     });
   }
+});
+
+test("mixed Nyaa pack offers select one exact chapter file and keep ambiguous or missing files in review", () => {
+  const packHash = "c".repeat(40);
+  const hit = (files: string[]): Hit => ({
+    provider: "nyaa",
+    ref: "/view/77",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files,
+    bytes: 1024,
+  });
+  const files = [
+    "Paper Comet v01.cbz (101.2 MiB)",
+    "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+    "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    "Other Series c001.cbz (3.3 MiB)",
+  ];
+  const release = hit(files);
+  const [decision] = decide(mangaTarget, [release]);
+  assert.equal(decision.outcome, "review");
+  assert.deepEqual(decision.units, [1]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
+  assert.equal(offer.plan.source, "nyaa");
+  assert.equal(offer.plan.infoHash, packHash);
+  assert.equal(offer.plan.file, "Paper Comet c001 (2026) (Digital) (Group).cbz");
+  assert.equal(offer.plan.identity, "nyaa/Group");
+
+  // Missing exact chapter file, duplicate chapter files, volume-only files,
+  // unknown files and malformed names never produce an inferred offer.
+  const invalid = [
+    files.filter((file) => !file.includes("c001 (2026)")),
+    [...files, "Paper Comet c001 (2026) (Digital) (Other).cbz (3.9 MiB)"],
+    ["Paper Comet v01.cbz (101.2 MiB)", "Paper Comet v02.cbz (102.2 MiB)"],
+    ["Paper Comet v01.cbz", "Paper Comet c001-002.cbz"],
+    ["Paper Comet c002.cbz", "Other Series c001.cbz"],
+  ];
+  for (const candidate of invalid) {
+    const item = hit(candidate);
+    const [verdict] = decide(mangaTarget, [item]);
+    assert.equal(bookOffer(mangaTarget, item, verdict), undefined);
+    assert.equal(bookDecision(mangaTarget, verdict).outcome, "review");
+  }
+});
+
+test("Searches approves one exact chapter from a mixed Nyaa pack without pack rights or trust", async () => {
+  const packHash = "d".repeat(40);
+  const pack: Hit = {
+    provider: "nyaa",
+    ref: "/view/78",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet v01.cbz (101.2 MiB)",
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const { state, request, transfers, searches } = searchFixture(mangaTitle, pack);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.equal(transfers.length, 0);
+  const discovery = [...state.discoveries.values()][0];
+  assert.ok(discovery);
+  assert.equal(discovery.pack, false);
+  assert.equal(state.trusted.size, 0);
+  assert.match(
+    await control(
+      state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${request} ${discovery.key}`,
+    ),
+    /^Approved /,
+  );
+  assert.equal(discovery.accepted, true);
+  assert.equal(discovery.pack, false);
+  assert.equal(state.trusted.size, 0);
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.source, "nyaa");
+  assert.equal(plan.infoHash, packHash);
+  assert.equal(plan.unit, 1);
+  assert.equal(plan.file, "Paper Comet c001 (2026) (Digital) (Group).cbz");
+  assert.equal(plan.identity, "nyaa/Group");
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+});
+
+test("Nyaa mixed pack acquisition selects only the exact managed file and preserves prior completed files", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const normalized = await normalizeBook(book, mangaTitle, 1, true);
+  const hash = digest(normalized);
+  const originalHash = digest(book);
+  const packHash = "e".repeat(40);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/79",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet v01.cbz (101.2 MiB)",
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+      "Other Series c001.cbz (3.3 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, "Paper Comet c001 (2026) (Digital) (Group).cbz");
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const selectedName = "Paper Comet c001 (2026) (Digital) (Group).cbz";
+  const priorName = "Paper Comet c002 (2026) (Digital) (Group).cbz";
+  const priorBytes = Buffer.from("already completed unrelated chapter file");
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", selectedName), book],
+    [join("virtual", "Downloads", "Incomplete", priorName), priorBytes],
+  ]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  const baseFiles: TorrentFile[] = [
+    { name: "Paper Comet v01.cbz", index: 0, size: 900, priority: 0, progress: 0 },
+    { name: selectedName, index: 1, size: book.length, priority: 0, progress: 0 },
+    { name: priorName, index: 2, size: priorBytes.length, priority: 0, progress: 1 },
+    { name: "Other Series c001.cbz", index: 3, size: 800, priority: 0, progress: 0 },
+  ];
+  await withVirtualFs(files, async () => {
+    qbit.set({ state: "stoppedDL", files: baseFiles });
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.deepEqual(qbit.calls, [
+      ["managed", packHash],
+      ["start", packHash, [1]],
+    ]);
+    assert.equal(fixture.step.state, "downloading");
+    const afterStart = qbit.peek();
+    assert.ok(afterStart);
+    assert.deepEqual(
+      afterStart.files.map((file) => [file.index, file.priority, file.progress]),
+      [
+        [0, 0, 0],
+        [1, 1, 0],
+        [2, 0, 1],
+        [3, 0, 0],
+      ],
+    );
+    assert.equal(afterStart.files[2].progress, 1, "prior completed file progress is preserved");
+
+    // qBittorrent still reports the previous completed file as priority 0/progress 1.
+    qbit.set({
+      state: "downloading",
+      files: baseFiles.map((file) =>
+        file.index === 1 ? { ...file, priority: 1, progress: 1 } : { ...file, priority: 0 },
+      ),
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
+    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.asset.state, "queued");
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], hash);
+    assert.equal(fixture.sources[0][3], normalized.length);
+    assert.deepEqual(
+      published.map((item) => item.name),
+      [hash + ".cbz"],
+    );
+    assert.notEqual(hash, originalHash);
+    assert.equal(quarantine.length, 0);
+    assert.equal(files.get(join("virtual", "Downloads", "Incomplete", selectedName))!.equals(book), true);
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Incomplete", priorName))!.equals(priorBytes),
+      true,
+      "previously completed pack file remains untouched",
+    );
+    assert.deepEqual(fixture.approvals, [
+      [fixture.request, 1, fixture.key, "local", "manga", "nyaa/Group", packHash],
+    ]);
+  });
+});
+
+test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed priorities", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const packHash = "f".repeat(40);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/80",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet v01.cbz (101.2 MiB)",
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const selectedName = "Paper Comet c001 (2026) (Digital) (Group).cbz";
+  const base = (): TorrentFile[] => [
+    { name: "Paper Comet v01.cbz", index: 0, size: 900, priority: 0, progress: 0 },
+    { name: selectedName, index: 1, size: book.length, priority: 0, progress: 0 },
+    { name: "Paper Comet c002 (2026) (Digital) (Group).cbz", index: 2, size: 800, priority: 0, progress: 0 },
+  ];
+  const cases: { name: string; files: TorrentFile[] }[] = [
+    {
+      name: "missing exact path",
+      files: base().map((file) =>
+        file.index === 1 ? { ...file, name: "Paper Comet c003.cbz" } : file,
+      ),
+    },
+    {
+      name: "duplicate index",
+      files: base().map((file) => (file.index === 2 ? { ...file, index: 1 } : file)),
+    },
+    {
+      name: "duplicate path",
+      files: base().map((file) => (file.index === 2 ? { ...file, name: selectedName } : file)),
+    },
+    {
+      name: "unsafe path",
+      files: base().map((file) =>
+        file.index === 1 ? { ...file, name: "../evil.cbz" } : file,
+      ),
+    },
+    {
+      name: "zero size",
+      files: base().map((file) => (file.index === 1 ? { ...file, size: 0 } : file)),
+    },
+    {
+      name: "oversized selected file",
+      files: base().map((file) =>
+        file.index === 1 ? { ...file, size: 128 * 1024 ** 2 + 1 } : file,
+      ),
+    },
+  ];
+  for (const item of cases) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const key = join("virtual", "Downloads", "Incomplete", selectedName);
+    const map = new Map<string, Buffer>([[key, book]]);
+    const { storage, published } = virtualStorage(map);
+    const qbit = fakeQbit();
+    qbit.set({ state: "stoppedDL", files: item.files });
+    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    await withVirtualFs(map, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /BAD_MANIFEST/,
+        item.name,
+      );
+      assert.equal(
+        qbit.calls.some((call) => Array.isArray(call) && call[0] === "start"),
+        false,
+        item.name + " must not start download",
+      );
+      assert.equal(published.length, 0, item.name + " must not publish");
+    });
+  }
+
+  // Metadata hash must equal the approved hash.
+  {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const map = new Map<string, Buffer>();
+    const { storage } = virtualStorage(map);
+    const wrongHashQb = {
+      managed: async () => ({
+        t: { state: "stoppedDL", hash: "0".repeat(40) },
+        files: base(),
+      }),
+      stage: async () => {},
+      start: async () => {
+        throw Error("MUST_NOT_START");
+      },
+      stop: async () => {},
+    } as unknown as QBittorrent;
+    const acquisition = new BookAcquisition(fixture.state, storage, wrongHashQb);
+    await withVirtualFs(map, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /BAD_MANIFEST/,
+      );
+    });
+  }
+
+  // Downloading state with wrong priorities must never be accepted as confirmed.
+  {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const key = join("virtual", "Downloads", "Incomplete", selectedName);
+    const map = new Map<string, Buffer>([[key, book]]);
+    const { storage, published } = virtualStorage(map);
+    const qbit = fakeQbit();
+    qbit.set({ state: "stoppedDL", files: base() });
+    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(map, async () => {
+      assert.equal(await acquisition.transfer(job, async () => true), "pending");
+      qbit.set({
+        state: "downloading",
+        files: base().map((file) =>
+          file.index === 1
+            ? { ...file, priority: 0, progress: 0.5 }
+            : { ...file, priority: 1, progress: 0.1 },
+        ),
+      });
+      await assert.rejects(
+        acquisition.transfer(refreshJob(job, fixture), async () => true),
+        /SELECTION_NOT_CONFIRMED/,
+      );
+      assert.equal(published.length, 0);
+    });
+  }
+});
+
+test("concurrent mixed pack jobs for one hash never race file priorities", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const packHash = "a".repeat(40);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/81",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const firstPlan = bookOffer(
+    mangaTarget,
+    release,
+    decide(mangaTarget, [release])[0],
+  )?.plan;
+  const target2: Target = { data: mangaTitle, season: 1, units: [2] };
+  const secondPlan = bookOffer(
+    target2,
+    release,
+    decide(target2, [release])[0],
+  )?.plan;
+  assert.ok(firstPlan && secondPlan);
+  assert.equal(firstPlan.file, "Paper Comet c001 (2026) (Digital) (Group).cbz");
+  assert.equal(secondPlan.file, "Paper Comet c002 (2026) (Digital) (Group).cbz");
+  let active = 0;
+  let maxActive = 0;
+  const starts: number[][] = [];
+  let state = "stoppedDL";
+  const files: TorrentFile[] = [
+    { name: firstPlan.file!, index: 0, size: book.length, priority: 0, progress: 0 },
+    { name: secondPlan.file!, index: 1, size: book.length, priority: 0, progress: 0 },
+  ];
+  const qb = {
+    managed: async (_storage: Storage, hash: string) => ({
+      t: { state, hash },
+      files: structuredClone(files),
+    }),
+    stage: async () => {},
+    start: async (_storage: Storage, _hash: string, wanted: number[]) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      starts.push([...wanted]);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      for (const file of files) file.priority = wanted.includes(file.index) ? 1 : 0;
+      state = "downloading";
+      active--;
+    },
+    stop: async () => {
+      state = "stoppedUP";
+    },
+  } as unknown as QBittorrent;
+  const firstFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const secondFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    unit: 2,
+  });
+  const map = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", firstPlan.file!), book],
+    [join("virtual", "Downloads", "Incomplete", secondPlan.file!), book],
+  ]);
+  const { storage } = virtualStorage(map);
+  const first = new BookAcquisition(firstFixture.state, storage, qb);
+  const second = new BookAcquisition(secondFixture.state, storage, qb);
+  await withVirtualFs(map, async () => {
+    const results = await Promise.allSettled([
+      first.transfer(bookJob(firstPlan, firstFixture), async () => true),
+      second.transfer(bookJob(secondPlan, secondFixture), async () => true),
+    ]);
+    assert.equal(maxActive, 1, "only one priority mutation/start runs at a time");
+    assert.deepEqual(starts, [[0]], "second job must not change priorities while first downloads");
+    assert.equal(results[0].status, "fulfilled");
+    assert.equal(results[1].status, "rejected");
+    if (results[1].status === "rejected") {
+      assert.match(String(results[1].reason), /SELECTION_NOT_CONFIRMED/);
+    }
+  });
 });
 
 test("GetComics direct PixelDrain verifies /info hash_sha256 before normalization and binds normalized bytes", async () => {

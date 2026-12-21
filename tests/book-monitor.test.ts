@@ -42,6 +42,7 @@ type MonitorRow = {
   seen: number[];
   complete: boolean;
   autoAcquire: boolean;
+  packsBaselined: boolean;
   checked: Date | null;
   error: string | null;
 };
@@ -433,6 +434,7 @@ class MemoryDB {
           seen: [],
           complete: false,
           autoAcquire: false,
+          packsBaselined: false,
           checked: null,
           error: null,
         });
@@ -452,6 +454,7 @@ class MemoryDB {
         seen: [],
         complete: false,
         autoAcquire: false,
+        packsBaselined: false,
         checked: now,
         error: null,
       });
@@ -471,6 +474,7 @@ class MemoryDB {
         seen: [...(p[3] as number[])],
         complete: false,
         autoAcquire: false,
+        packsBaselined: true,
         checked: now,
         error: null,
       });
@@ -498,10 +502,29 @@ class MemoryDB {
         seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
         complete,
         autoAcquire: true,
+        packsBaselined: existing?.packsBaselined ?? false,
         checked: null,
         error: null,
       });
       return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select state,seen,complete,auto_acquire,packs_baselined from book_monitors where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([
+            {
+              state: monitor.state,
+              seen: [...monitor.seen],
+              complete: monitor.complete,
+              auto_acquire: monitor.autoAcquire,
+              packs_baselined: monitor.packsBaselined,
+            },
+          ], 1)
+        : this.ok([], 0);
     }
     if (lower.startsWith("select state,seen,complete,auto_acquire from book_monitors where actor=$1")) {
       const monitor = this.monitor(...key());
@@ -545,12 +568,15 @@ class MemoryDB {
       monitor.error = String(p[3]);
       return this.ok([], 1);
     }
-    if (lower.startsWith("update book_monitors set state='finished',complete=false,seen=$4")) {
+    if (
+      lower.startsWith("update book_monitors set state='finished',complete=false,packs_baselined=true,seen=$4")
+    ) {
       const monitor = this.monitor(...key());
       if (!monitor) return this.ok([], 0);
       monitor.state = "finished";
       monitor.complete = false;
       monitor.autoAcquire = false;
+      monitor.packsBaselined = true;
       monitor.seen = [...(p[3] as number[])];
       monitor.checked = now;
       monitor.error = null;
@@ -562,6 +588,7 @@ class MemoryDB {
       monitor.state = "active";
       monitor.seen = [...(p[3] as number[])];
       monitor.complete = false;
+      if (lower.includes("packs_baselined=true")) monitor.packsBaselined = true;
       monitor.checked = now;
       monitor.error = null;
       return this.ok([], 1);
@@ -1461,6 +1488,7 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
     seen: [],
     complete: false,
     autoAcquire: false,
+    packsBaselined: false,
     checked: null,
     error: null,
   });
@@ -1485,4 +1513,166 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
   const explicitRelease = db.requests.find((row) => row.title === title.id && row.units.includes(6));
   assert.ok(explicitRelease);
   assert.equal(db.searches.get(explicitRelease.id)?.enabled, true);
+});
+
+test("active monitor upgrade baselines existing mixed-pack files then notices only new files across replay and restart", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:kagurabachi-monitor",
+    name: "Kagurabachi Monitor",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    released: 3,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Kagurabachi Monitor");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.monitor("local", title.id)?.packsBaselined, false);
+  // Simulate a pre-upgrade active row at the migration default.
+  const row = db.monitor("local", title.id);
+  assert.ok(row);
+  row.packsBaselined = false;
+  const packHistory = Array.from({ length: 55 }, (_, i) => 66 + i);
+  let snapshot = {
+    units: [1, 2, 3, ...packHistory],
+    standalone: [1, 2, 3],
+    pack: packHistory,
+  };
+  let calls = 0;
+  const discovery = async () => {
+    calls++;
+    return {
+      units: [...snapshot.units],
+      standalone: [...snapshot.standalone],
+      pack: [...snapshot.pack],
+    };
+  };
+  let releases = new Releases(db.asState(), fetch, discovery);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 1);
+  assert.equal(db.requests.length, 1, "historical pack files must not be requested on upgrade");
+  assert.equal(db.monitor("local", title.id)?.packsBaselined, true);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory]);
+  assert.equal(db.assets.some((asset) => asset.title === title.id && asset.unit >= 66), false);
+
+  // Replay of the same pack contents is silent.
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 2);
+  assert.equal(db.requests.length, 1);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory]);
+
+  // A process restart uses persisted state, not in-memory pack snapshots.
+  const withNewChapter = [...packHistory, 121];
+  snapshot = { units: withNewChapter, standalone: [], pack: withNewChapter };
+  releases = new Releases(db.asState(), fetch, discovery);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 3);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121], "only the newly listed chapter file is exact");
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 120), undefined, "historical pack chapters stay baseline");
+  assert.equal(db.searches.get(db.requests[1].id)?.enabled, true);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory, 121]);
+
+  // The same chapter on a standalone listing and mixed pack is scheduled once.
+  const both = [...packHistory, 121, 122];
+  snapshot = { units: both, standalone: [122], pack: both };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 4);
+  assert.equal(db.requests.length, 3);
+  assert.deepEqual(db.requests[2]?.units, [122]);
+  assert.deepEqual(
+    db.requests.filter((entry) => entry.units.includes(122)).map((entry) => entry.units),
+    [[122]],
+  );
+
+  // Replaying after restart remains idempotent.
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 3);
+});
+
+test("incomplete pack detail keeps the upgrade baseline open until a successful scan", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:incomplete-pack",
+    name: "Incomplete Pack",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Incomplete Pack");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
+  let snapshot = {
+    units: [1, 2],
+    standalone: [1, 2],
+    pack: [] as number[],
+    pack_complete: false,
+  };
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return { ...snapshot };
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.monitor("local", title.id)?.packsBaselined, false);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2]);
+
+  snapshot = {
+    units: [1, 2, ...historical],
+    standalone: [1, 2],
+    pack: historical,
+    pack_complete: true,
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 2);
+  assert.equal(db.requests.length, 1, "historical pack contents stay baseline after a failed detail scan");
+  assert.equal(db.monitor("local", title.id)?.packsBaselined, true);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, ...historical]);
+});
+
+test("upgrade baselines pack-only history while noticing a new standalone chapter on first scan", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:lantern-monitor",
+    name: "Lantern Monitor",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Lantern Monitor");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
+  const snapshot = {
+    units: [1, 2, ...historical, 121],
+    standalone: [1, 2, 121],
+    pack: [1, 2, ...historical, 121],
+  };
+  const releases = new Releases(db.asState(), fetch, async () => snapshot);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2, "only the standalone new chapter is scheduled");
+  assert.deepEqual(db.requests[1]?.units, [121]);
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 66), undefined);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, ...historical, 121]);
+  assert.equal(db.monitor("local", title.id)?.packsBaselined, true);
 });
