@@ -162,7 +162,11 @@ export function details(h: Hit, body: string): Hit {
       u.origin === "https://getcomics.org" &&
       !u.search &&
       !u.hash &&
-      /^\/dls\/[A-Za-z0-9_-]{4,128}$/.test(u.pathname) &&
+      // Live /dls/ buttons can carry slash-separated base64-style tokens with
+      // +, : and = padding. Keep segments opaque and bounded; no query, hash,
+      // credentials or traversal characters.
+      /^\/dls\/(?:[A-Za-z0-9_+:=-]{1,128}\/)*[A-Za-z0-9_+:=-]{4,256}$/.test(u.pathname) &&
+      u.pathname.length <= 512 &&
       /^pixeldrain$/i.test(plain(text(n)).trim())
     )
       buttons.add(u.href);
