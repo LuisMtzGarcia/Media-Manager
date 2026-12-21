@@ -493,6 +493,169 @@ test("simulated Telegram /collection uses real isolated SQL, owner scoping, repl
   });
 });
 
+test("isolated /collection counts verified owner volume coverage, isolates actors and keeps sparse chapters", {
+  skip: SKIP,
+}, async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    await state.migrate();
+    const owner = "telegram:42";
+    const other = "telegram:99";
+    const peer = "telegram:77";
+    const volumeTitle: Title = {
+      id: "live-volume-manga",
+      name: "Synthetic Volume Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      units: [1, 2, 3, 4, 5, 6, 7, 8],
+      released: 8,
+      volumesOnly: true,
+      firstVolume: [1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    const sparseTitle: Title = {
+      id: "live-sparse-manga",
+      name: "Synthetic Sparse Chapters",
+      year: 2021,
+      kind: "manga",
+      aliases: [],
+      units: [1, 3],
+      released: 2,
+      volumesOnly: true,
+    };
+    const parent = crypto.randomUUID();
+    const sparseParent = crypto.randomUUID();
+    await state.tx(async (db) => {
+      await state.put(db, volumeTitle);
+      await state.put(db, sparseTitle);
+      await db.query("insert into requests(actor,title,season,units) values($1,$2,1,$3)", [
+        owner,
+        volumeTitle.id,
+        [1, 2, 3],
+      ]);
+      await db.query(
+        "insert into follows(actor,title,season,requested,downloaded) values($1,$2,1,$3,$4)",
+        [owner, volumeTitle.id, [1, 2, 3], [1, 2, 3]],
+      );
+      await db.query("insert into requests(actor,title,season,units) values($1,$2,1,$3)", [
+        peer,
+        volumeTitle.id,
+        [5],
+      ]);
+      await db.query("insert into requests(actor,title,season,units) values($1,$2,1,$3)", [
+        owner,
+        sparseTitle.id,
+        [1],
+      ]);
+      await db.query(
+        "insert into assets(id,title,season,unit,state,bytes) values($1,$2,1,1,'available',50000000)",
+        [parent, volumeTitle.id],
+      );
+      for (let unit = 2; unit <= 8; unit++)
+        await db.query(
+          "insert into assets(id,title,season,unit,state,bytes,covered_by) values($1,$2,1,$3,'available',50000000,$4)",
+          [crypto.randomUUID(), volumeTitle.id, unit, parent],
+        );
+      await db.query(
+        "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id) values($1,$2,$3,$4,$5,$6,$7)",
+        [
+          parent,
+          "d".repeat(64),
+          PRIVATE_SOURCE + "/Volume Ledger v01.cbz",
+          50_000_000,
+          {},
+          1,
+          "viz-en-v01",
+        ],
+      );
+      await db.query(
+        "insert into editions(title,id,format,language,quality,first_unit,last_unit,released,volume_number) values($1,'viz-en-v01','volume','en',85,1,8,'2020-01-01',1),($1,'viz-en-v02','volume','en',95,9,16,'2022-01-01',2)",
+        [volumeTitle.id],
+      );
+      await db.query(
+        "insert into assets(id,title,season,unit,state,bytes) values($1,$2,1,1,'available',40000000)",
+        [sparseParent, sparseTitle.id],
+      );
+      await db.query(
+        "insert into assets(id,title,season,unit,state,bytes,covered_by) values($1,$2,1,3,'available',40000000,$3)",
+        [crypto.randomUUID(), sparseTitle.id, sparseParent],
+      );
+      await db.query(
+        "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id) values($1,$2,$3,$4,$5,$6,$7)",
+        [
+          sparseParent,
+          "e".repeat(64),
+          PRIVATE_SOURCE + "/Sparse Chapters v01.cbz",
+          40_000_000,
+          {},
+          1,
+          "sparse-v1",
+        ],
+      );
+      await db.query(
+        "insert into editions(title,id,format,language,quality,first_unit,last_unit,released,volume_number) values($1,'sparse-v1','volume','en',80,1,3,'2021-01-01',1)",
+        [sparseTitle.id],
+      );
+    });
+    const before = await domainSnapshot(state);
+    const requests = new Requests(state);
+
+    const ownerReply = await requests.handle(
+      owner,
+      "live-volume-owner-1",
+      "/collection live-volume-manga",
+    );
+    assert.match(
+      ownerReply.text,
+      /Synthetic Volume Ledger \(2020, manga\) · season 1 · advisory only/,
+    );
+    assert.match(ownerReply.text, /Desired 1-8 · installed 1-8 · pending none · missing none/);
+    assert.match(
+      ownerReply.text,
+      /Requested 1-3 · accessible volume coverage 1-8 \(adds 4-8\)\./,
+    );
+    assert.match(ownerReply.text, /No missing-unit or upgrade recommendations\./);
+    assert.match(ownerReply.text, /Editions: missing 0 · upgrades 0 · review 0 · unchanged 8/);
+    assert.ok(!/Missing unit|Edition missing|Edition upgrade/.test(ownerReply.text));
+    assert.ok(!ownerReply.text.includes("viz-en-v02"));
+    assert.ok(!ownerReply.text.includes(PRIVATE_SOURCE));
+
+    const otherReply = await requests.handle(
+      other,
+      "live-volume-other-1",
+      "/collection live-volume-manga",
+    );
+    assert.match(otherReply.text, /Desired 1-8 · installed none · pending none · missing 1-8/);
+    assert.ok(!/Requested |accessible volume coverage/.test(otherReply.text));
+    assert.ok(!otherReply.text.includes(PRIVATE_SOURCE));
+
+    const peerReply = await requests.handle(
+      peer,
+      "live-volume-peer-1",
+      "/collection live-volume-manga",
+    );
+    assert.match(peerReply.text, /Desired 1-8 · installed 5 · pending none · missing 1-4,6-8/);
+    assert.ok(!/Requested |accessible volume coverage/.test(peerReply.text));
+    assert.ok(!peerReply.text.includes(PRIVATE_SOURCE));
+
+    const sparseReply = await requests.handle(
+      owner,
+      "live-sparse-owner-1",
+      "/collection live-sparse-manga",
+    );
+    assert.match(sparseReply.text, /Desired 1,3 · installed 1,3 · pending none · missing none/);
+    assert.match(sparseReply.text, /Requested 1 · accessible volume coverage 1,3 \(adds 3\)\./);
+    assert.match(sparseReply.text, /Editions: missing 0 · upgrades 0 · review 0 · unchanged 2/);
+    assert.ok(
+      !/Missing unit 2|Missing unit 3|Edition missing unit 2|Edition missing unit 3/.test(
+        sparseReply.text,
+      ),
+    );
+    assert.ok(!sparseReply.text.includes(PRIVATE_SOURCE));
+    assert.equal(await domainSnapshot(state), before);
+  });
+});
+
 test("temporary collection schema teardown runs after SQL failure and never drops shared schemas", {
   skip: SKIP,
 }, async () => {

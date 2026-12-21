@@ -225,8 +225,6 @@ class MemoryState {
       const title = String(p[1]);
       const season = Number(p[2]);
       const limit = Number(p[3]);
-      const requestScoped = /r\.actor=\$1/.test(sql);
-      const followScoped = /f\.actor=\$1/.test(sql);
       const ownedRequest = (requestId: string) =>
         this.requests.some(
           (request) =>
@@ -235,32 +233,50 @@ class MemoryState {
             request.title === title &&
             request.season === season,
         );
+      const parentOf = (asset: AssetRow) =>
+        asset.covered_by
+          ? this.assets.find(
+              (entry) =>
+                entry.id === asset.covered_by &&
+                entry.title === asset.title &&
+                entry.season === asset.season,
+            )
+          : undefined;
+      const followed = (unit: number) =>
+        this.follows.some(
+          (follow) =>
+            follow.actor === actor &&
+            follow.title === title &&
+            follow.season === season &&
+            (follow.requested.includes(unit) ||
+              follow.downloaded.includes(unit) ||
+              follow.watched.includes(unit)),
+        );
+      const requested = (unit: number) =>
+        this.requests.some(
+          (request) =>
+            request.actor === actor &&
+            request.title === title &&
+            request.season === season &&
+            request.units.includes(unit),
+        );
+      const direct = (asset: AssetRow) => requested(asset.unit) || followed(asset.unit);
       const rows = this.assets
-        .filter(
-          (asset) =>
-            asset.title === title &&
-            asset.season === season &&
-            (this.requests.some(
-              (request) =>
-                (!requestScoped || request.actor === actor) &&
-                request.title === title &&
-                request.season === season &&
-                request.units.includes(asset.unit),
-            ) ||
-              this.follows.some(
-                (follow) =>
-                  (!followScoped || follow.actor === actor) &&
-                  follow.title === title &&
-                  follow.season === season &&
-                  (follow.requested.includes(asset.unit) ||
-                    follow.downloaded.includes(asset.unit) ||
-                    follow.watched.includes(asset.unit)),
-              )),
-        )
+        .filter((asset) => {
+          if (asset.title !== title || asset.season !== season) return false;
+          const parent = parentOf(asset);
+          return (
+            direct(asset) ||
+            (!!parent && (requested(parent.unit) || followed(parent.unit)))
+          );
+        })
         .sort((a, b) => a.unit - b.unit)
         .slice(0, limit)
         .map((asset) => {
-          const source = this.sources.find((entry) => entry.asset === (asset.covered_by ?? asset.id));
+          const parent = parentOf(asset);
+          const source = this.sources.find(
+            (entry) => entry.asset === (parent?.id ?? asset.id),
+          );
           const step = this.steps.find(
             (entry) => entry.asset === asset.id && ownedRequest(entry.request),
           );
@@ -276,6 +292,7 @@ class MemoryState {
             step_state: step?.state ?? null,
             post_state: post?.state ?? null,
             post_error: post?.error ?? null,
+            direct_owned: direct(asset),
           };
         });
       return this.ok(rows);
@@ -917,6 +934,298 @@ test("collection advice shows installed sparse issues with unknown counts and ex
   assert.equal(state.domainSnapshot(), beforeEditions);
   const latestOwnedQuery = state.statements.findLast((entry) => /from assets a/i.test(entry.sql));
   assert.equal(latestOwnedQuery?.params[0], other);
+});
+
+test("collection reports verified owner volume coverage, deduplicates advice and isolates actors", async () => {
+  const state = new MemoryState();
+  const owner = "telegram:42";
+  const other = "telegram:99";
+  const peer = "telegram:77";
+  state.titles.set("spirit-ledger", {
+    id: "spirit-ledger",
+    name: "Spirit Ledger",
+    year: 1990,
+    kind: "manga",
+    aliases: [],
+    units: [1, 2, 3, 4, 5, 6, 7, 8],
+    released: 8,
+    volumesOnly: true,
+    firstVolume: [1, 2, 3, 4, 5, 6, 7, 8],
+  });
+  const ownerRequest = state.addRequest(owner, "spirit-ledger", 1, [1, 2, 3]);
+  state.addFollow(owner, "spirit-ledger", 1, [1, 2, 3], [1, 2, 3]);
+  state.addSearch(ownerRequest, 1, 10);
+  const peerRequest = state.addRequest(peer, "spirit-ledger", 1, [5]);
+  state.addSearch(peerRequest, 1, 10);
+  const parent = state.addAsset({
+    title: "spirit-ledger",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "50000000",
+  });
+  for (let unit = 2; unit <= 8; unit++)
+    state.addAsset({
+      title: "spirit-ledger",
+      season: 1,
+      unit,
+      state: "available",
+      bytes: "50000000",
+      covered_by: parent.id,
+    });
+  state.addSource(parent.id, PRIVATE_SOURCE + "/Spirit Ledger v01.cbz", "viz-en-v01");
+  state.editions.push(
+    {
+      title: "spirit-ledger",
+      id: "viz-en-v01",
+      format: "volume",
+      language: "en",
+      quality: 85,
+      volume_number: 1,
+      first_unit: 1,
+      last_unit: 8,
+      released: "2010-01-01",
+    },
+    {
+      title: "spirit-ledger",
+      id: "viz-en-v02",
+      format: "volume",
+      language: "en",
+      quality: 95,
+      volume_number: 2,
+      first_unit: 9,
+      last_unit: 16,
+      released: "2012-01-01",
+    },
+  );
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+
+  const ownerReply = await requests.handle(owner, "volume-owner-1", "/collection spirit-ledger");
+  assert.match(ownerReply.text, /Spirit Ledger \(1990, manga\) · season 1 · advisory only/);
+  assert.match(ownerReply.text, /Desired 1-8 · installed 1-8 · pending none · missing none/);
+  assert.match(
+    ownerReply.text,
+    /Requested 1-3 · accessible volume coverage 1-8 \(adds 4-8\)\./,
+  );
+  assert.match(ownerReply.text, /No missing-unit or upgrade recommendations\./);
+  assert.match(ownerReply.text, /Editions: missing 0 · upgrades 0 · review 0 · unchanged 8/);
+  assert.ok(!/Missing unit|Edition missing|Edition upgrade/.test(ownerReply.text));
+  assert.ok(!ownerReply.text.includes("viz-en-v02"));
+  assert.ok(!ownerReply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const ownedSql = state.statements.find((entry) => /from assets a/i.test(entry.sql))?.sql ?? "";
+  assert.match(
+    ownedSql,
+    /left join assets p on p\.id=a\.covered_by and p\.title=a\.title and p\.season=a\.season/,
+  );
+  assert.match(ownedSql, /left join sources s on s\.asset=coalesce\(p\.id,a\.id\)/);
+  assert.match(ownedSql, /p\.id is not null and p\.unit=any\(r\.units\)/);
+  assert.match(ownedSql, /p\.id is not null and \(p\.unit=any\(f\.requested\)/);
+
+  const otherReply = await requests.handle(other, "volume-other-1", "/collection spirit-ledger");
+  assert.match(otherReply.text, /Desired 1-8 · installed none · pending none · missing 1-8/);
+  assert.ok(!/Requested |accessible volume coverage/.test(otherReply.text));
+  assert.ok(!otherReply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+
+  const peerReply = await requests.handle(peer, "volume-peer-1", "/collection spirit-ledger");
+  assert.match(peerReply.text, /Desired 1-8 · installed 5 · pending none · missing 1-4,6-8/);
+  assert.ok(!/Requested |accessible volume coverage/.test(peerReply.text));
+  assert.ok(!peerReply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection keeps sparse volume chapters sparse and never infers coverage from filenames or unrelated editions", async () => {
+  const state = new MemoryState();
+  const owner = "telegram:42";
+  const sparseRequest = state.addRequest(owner, "sparse-manga", 1, [1]);
+  state.addSearch(sparseRequest, 1, 10);
+  state.titles.set("sparse-manga", {
+    id: "sparse-manga",
+    name: "Sparse Manga",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    units: [1, 3],
+    released: 2,
+    volumesOnly: true,
+  });
+  const sparseParent = state.addAsset({
+    title: "sparse-manga",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addAsset({
+    title: "sparse-manga",
+    season: 1,
+    unit: 3,
+    state: "available",
+    bytes: "50000000",
+    covered_by: sparseParent.id,
+  });
+  state.addSource(sparseParent.id, PRIVATE_SOURCE + "/Sparse Manga v01.cbz", "sparse-v1");
+  state.editions.push({
+    title: "sparse-manga",
+    id: "sparse-v1",
+    format: "volume",
+    language: "en",
+    quality: 80,
+    volume_number: 1,
+    first_unit: 1,
+    last_unit: 3,
+    released: "2020-01-01",
+  });
+
+  const filenameRequest = state.addRequest(owner, "filename-manga", 1, [1, 2]);
+  state.addSearch(filenameRequest, 1, 10);
+  state.titles.set("filename-manga", {
+    id: "filename-manga",
+    name: "Filename Manga",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    units: [1, 2, 3, 4],
+    released: 4,
+  });
+  const filenameOne = state.addAsset({
+    title: "filename-manga",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addAsset({
+    title: "filename-manga",
+    season: 1,
+    unit: 2,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addAsset({
+    title: "filename-manga",
+    season: 1,
+    unit: 3,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addAsset({
+    title: "filename-manga",
+    season: 1,
+    unit: 4,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addSource(filenameOne.id, PRIVATE_SOURCE + "/Filename Manga v01 1-4.cbz", "filename-v1");
+  state.editions.push({
+    title: "filename-manga",
+    id: "filename-v1",
+    format: "volume",
+    language: "en",
+    quality: 80,
+    volume_number: 1,
+    first_unit: 1,
+    last_unit: 4,
+    released: "2020-01-01",
+  });
+
+  const unrelatedRequest = state.addRequest(owner, "unrelated-manga", 1, [1]);
+  state.addSearch(unrelatedRequest, 1, 10);
+  state.titles.set("unrelated-manga", {
+    id: "unrelated-manga",
+    name: "Unrelated Manga",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    units: [1, 2],
+    released: 2,
+  });
+  const unrelatedParent = state.addAsset({
+    title: "unrelated-manga",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addAsset({
+    title: "unrelated-manga",
+    season: 1,
+    unit: 2,
+    state: "available",
+    bytes: "50000000",
+    covered_by: unrelatedParent.id,
+  });
+  state.addSource(unrelatedParent.id, PRIVATE_SOURCE + "/Unrelated Manga.cbz", "unrelated-v2");
+  state.editions.push(
+    {
+      title: "unrelated-manga",
+      id: "unrelated-v1",
+      format: "volume",
+      language: "en",
+      quality: 80,
+      volume_number: 1,
+      first_unit: 1,
+      last_unit: 2,
+      released: "2020-01-01",
+    },
+    {
+      title: "unrelated-manga",
+      id: "unrelated-v2",
+      format: "volume",
+      language: "en",
+      quality: 99,
+      volume_number: 2,
+      first_unit: 3,
+      last_unit: 4,
+      released: "2021-01-01",
+    },
+  );
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+
+  const sparse = await requests.handle(owner, "sparse-volume-1", "/collection sparse-manga");
+  assert.match(sparse.text, /Desired 1,3 · installed 1,3 · pending none · missing none/);
+  assert.match(
+    sparse.text,
+    /Requested 1 · accessible volume coverage 1,3 \(adds 3\)\./,
+  );
+  assert.match(sparse.text, /Editions: missing 0 · upgrades 0 · review 0 · unchanged 2/);
+  assert.ok(!/Missing unit 2|Edition missing unit 2|Missing unit 3|Edition missing unit 3/.test(sparse.text));
+  assert.ok(!sparse.text.includes(PRIVATE_SOURCE));
+
+  const filename = await requests.handle(
+    owner,
+    "filename-volume-1",
+    "/collection filename-manga",
+  );
+  assert.match(filename.text, /Desired 1-4 · installed 1-2 · pending none · missing 3-4/);
+  assert.ok(!/accessible volume coverage|Requested /.test(filename.text));
+  assert.match(filename.text, /Missing unit 3:/);
+  assert.ok(!filename.text.includes(PRIVATE_SOURCE));
+
+  const unrelated = await requests.handle(
+    owner,
+    "unrelated-volume-1",
+    "/collection unrelated-manga",
+  );
+  assert.match(unrelated.text, /Desired 1-2 · installed 1-2 · pending none · missing none/);
+  assert.match(
+    unrelated.text,
+    /Requested 1 · accessible volume coverage 1-2 \(adds 2\)\./,
+  );
+  assert.match(unrelated.text, /Editions: missing 0 · upgrades 0 · review 2 · unchanged 0/);
+  assert.match(unrelated.text, /Edition review unit 1: Installed quality for unit 1 is unknown/);
+  assert.match(unrelated.text, /Edition review unit 2: Installed quality for unit 2 is unknown/);
+  assert.ok(!/Edition missing|Edition upgrade/.test(unrelated.text));
+  assert.ok(!unrelated.text.includes("unrelated-v2"));
+  assert.ok(!unrelated.text.includes(PRIVATE_SOURCE));
+
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
 });
 
 test("collection limits cap desired units, queries and output for oversized titles", async () => {
