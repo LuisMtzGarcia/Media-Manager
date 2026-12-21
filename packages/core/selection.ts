@@ -50,6 +50,17 @@ export type Verdict = {
   quality: number;
   ranking: RankingExplanation;
 };
+// Indexers often normalize titles to plain words. Keep one bounded movie
+// variant that drops internal apostrophes and turns commas into word spaces.
+function movieTitleVariant(name: string) {
+  return name
+    .normalize("NFKC")
+    .replace(/(?<=[\p{L}\p{N}])['\u2018\u2019`](?=[\p{L}\p{N}])/gu, "")
+    .replace(/,/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function queries(target: Target) {
   const { data: t, season, units } = target;
   const n = Math.min(...units),
@@ -76,9 +87,21 @@ export function queries(target: Target) {
   const suffix = groups[t.kind];
   const aliases = [...new Set(t.aliases.filter((a) => a.trim() && a !== t.name))].sort().slice(0, 4);
   const edition = target.edition?.trim();
+  const original = t.name.replace(/\s+/g, " ").trim();
+  const variant = t.kind === "movie" ? movieTitleVariant(t.name) : "";
+  const stripped = variant && variant !== original ? variant : "";
   const list = [
     ...(edition ? [[t.name, edition], ...aliases.map((a) => [a, edition])] : []),
-    ...suffix.slice(0, 3).map((x) => [t.name, x]),
+    ...suffix
+      .slice(0, 3)
+      .flatMap((x, index) =>
+        index === 0 && stripped
+          ? [
+              [t.name, x],
+              [stripped, x],
+            ]
+          : [[t.name, x]],
+      ),
     ...aliases.map((a) => [a, ""]),
     ...suffix.slice(3).map((x) => [t.name, x]),
     ...aliases.map((a) => [a, suffix[0]]),

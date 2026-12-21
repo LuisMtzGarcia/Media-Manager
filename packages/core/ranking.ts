@@ -126,10 +126,10 @@ function stripNoise(text: string) {
   let result = text;
   // A tag explicitly negated next to a label is not evidence for that label.
   result = result.replace(
-    /\b(?:not|no|non|never|without|fake|faux)\s+(?:a\s+|an\s+|the\s+)?(?:real\s+)?(?:2160p|4320p|1080p|720p|480p|576p|4k|8k|hdr10\+?|hdr|sdr|dv|dovi|dolby\s+vision|remux|blu\s*ray|bluray|web\s*-?\s*dl|webrip|atmos|criterion|final\s+cut|directors?\s+cut|theatrical(?:\s+cut)?|extended(?:\s+cut)?|unrated(?:\s+cut)?|redux|assembly\s+cut|ultimate\s+(?:cut|edition)|special\s+edition|imax|open\s+matte|alternate\s+(?:cut|version))\b/g,
+    /\b(?:not|no|non|never|without|fake|faux)\s+(?:a\s+|an\s+|the\s+)?(?:real\s+)?(?:2160p|4320p|1080p|720p|480p|576p|4k|8k|uhd|hdr10\+?|hdr|sdr|dv|dovi|dolby\s+vision|remux|blu\s*ray|bluray|web\s*-?\s*dl|webrip|atmos|criterion|final\s+cut|directors?\s+cut|theatrical(?:\s+cut)?|extended(?:\s+cut)?|unrated(?:\s+cut)?|redux|assembly\s+cut|ultimate\s+(?:cut|edition)|special\s+edition|imax|open\s+matte|alternate\s+(?:cut|version))\b/g,
     " ",
   );
-  result = result.replace(/\bnon[-\s]*(?:criterion|4k|2160p|1080p|hdr|remux)\b/g, " ");
+  result = result.replace(/\bnon[-\s]*(?:criterion|4k|2160p|1080p|hdr|remux|uhd)\b/g, " ");
   return result;
 }
 
@@ -214,12 +214,25 @@ const TECH_TOKENS = new Set([
   "proper",
 ]);
 
+// Punctuation-normalized releases can split a contraction across a space
+// ("Don t" for "Don't"). Merge those remnants so all apostrophe spellings share
+// one canonical token while keeping every other word boundary intact.
+const APOSTROPHE_SUFFIXES = new Set(["t", "s", "d", "m", "re", "ve", "ll"]);
+
 function textTokens(value: string) {
-  return lower(value)
+  const raw = lower(value)
     .replace(/&/g, " and ")
     .replace(/\b\d{3,4}\s*[x×]\s*\d{3,4}\b/g, " ")
     .split(/[^a-z0-9+]+/)
     .filter(Boolean);
+  const tokens: string[] = [];
+  for (const token of raw) {
+    const previous = tokens[tokens.length - 1];
+    if (previous && APOSTROPHE_SUFFIXES.has(token) && /[a-z]$/.test(previous))
+      tokens[tokens.length - 1] = previous + token;
+    else tokens.push(token);
+  }
+  return tokens;
 }
 
 export type MovieTitleCheck = {
@@ -429,11 +442,14 @@ function parseResolution(text: string) {
   // 4K restoration/remaster labels are not proof of a 4K encode.
   value = value.replace(/\b(?:4k|8k)\b[\s._-]*(?:restor|remaster|scan|transfer)[a-z]*/g, " ");
   const tags: number[] = [];
-  for (const match of value.matchAll(/\b(4320p|2160p|1080p|720p|576p|480p|4k|8k)\b/g)) {
+  for (const match of value.matchAll(/\b(4320p|2160p|1080p|720p|576p|480p|4k|8k|uhd)\b/g)) {
     const tag = match[1];
-    tags.push(tag === "8k" ? 4320 : tag === "4k" ? 2160 : Number(tag.slice(0, -1)));
+    tags.push(
+      tag === "8k" ? 4320 : tag === "4k" || tag === "uhd" ? 2160 : Number(tag.slice(0, -1)),
+    );
   }
-  const upscaled = /\b(?:upscal|upconver|fake|faux)[a-z]*\s+(?:to\s+)?(?:4k|2160p|8k)\b/i.test(value);
+  const upscaled =
+    /\b(?:upscal|upconver|fake|faux)[a-z]*\s+(?:to\s+)?(?:4k|2160p|8k|uhd)\b/i.test(value);
   if (upscaled) return { resolution: 1080, label: "upscaled/ambiguous", ambiguous: true };
   if (!tags.length) return { resolution: 0, label: "unknown resolution", ambiguous: false };
   const unique = [...new Set(tags)];
