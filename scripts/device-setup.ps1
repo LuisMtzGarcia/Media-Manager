@@ -342,12 +342,19 @@ function Show-DeviceSetup {
         Write-DeviceSetupMessage '  iPad/Tachimanga: http://<PC-LAN-IP>:25601/ or fixed relay http://192.168.1.108:25601/ (needs LAN listener/relay + firewall)'
     }
     Write-DeviceSetupMessage ''
-    Write-DeviceSetupMessage 'Pair and verify (tick only what you actually observe on the device):'
-    Write-DeviceSetupMessage '  Telegram (PC): create a new dedicated @BotFather bot (never reuse one with an active webhook) -> [1] Telegram.cmd, enter the token only at the masked prompt -> in the bot private chat tap Start and send the exact /pair <code> line within five minutes -> wait for Connected, keep the window open, send /help. Never share the code or token; no inbound port or router forwarding is needed.'
-    Write-DeviceSetupMessage '  Apple TV - Infuse (Jellyfin): add http://<PC-LAN-IP>:18096/ and sign in with a dedicated non-admin viewer (never admin/manager) -> confirm expected libraries/items appear (presence only, not playback) -> open a known small sample (e.g. Harbor Lights S01E01) and seek briefly -> confirm it plays on the Apple TV and record what the TV shows (do not assume 4K/HDR/Dolby Vision/Atmos).'
-    Write-DeviceSetupMessage '  iPad Mini - Tachimanga (Komga): add http://<PC-LAN-IP>:25601/ or fixed relay http://192.168.1.108:25601/ (relay window open, PC owns 192.168.1.108, iPad on 192.168.1.0/24) with a dedicated non-admin viewer (never admin/manager) -> confirm Comics/Manga items appear (presence only, not reading) -> open an existing sample and turn a page -> confirm it reads on the iPad (reading-progress sync unverified).'
+    Write-DeviceSetupMessage 'Telegram pairing (choose [1] to open Telegram.cmd):'
+    Write-DeviceSetupMessage '  1. Create a new dedicated bot with @BotFather; never reuse an existing bot or one with an active webhook.'
+    Write-DeviceSetupMessage '  2. Paste the bot token only at the Telegram.cmd masked prompt. This screen never reads or prints tokens, passwords or pairing codes.'
+    Write-DeviceSetupMessage '  3. In the private chat with that bot tap Start and send the exact /pair <code> line shown by Telegram.cmd within five minutes.'
+    Write-DeviceSetupMessage '  4. Keep the Telegram window open and send /help to check. BOT_ACTIVE means another listener window is already open.'
+    Write-DeviceSetupMessage '  5. If pairing expires, reopen Telegram.cmd for a fresh code. No inbound port or router forwarding is needed.'
+    Write-DeviceSetupMessage ''
+    Write-DeviceSetupMessage 'Device sign-in and verification (dedicated non-admin viewer accounts only; never use admin/manager credentials on devices):'
+    Write-DeviceSetupMessage '  Apple TV - Infuse (Jellyfin): add http://<PC-LAN-IP>:18096/ and sign in with a dedicated non-admin viewer -> confirm expected libraries/items appear (presence only, not playback) -> open a known small sample (e.g. Harbor Lights S01E01) and seek briefly -> confirm it plays on the Apple TV and record what the TV shows (do not assume 4K/HDR/Dolby Vision/Atmos).'
+    Write-DeviceSetupMessage '  iPad Mini - Tachimanga (Komga): add http://<PC-LAN-IP>:25601/ or fixed relay http://192.168.1.108:25601/ (relay window open, PC owns 192.168.1.108, iPad on 192.168.1.0/24) with a dedicated non-admin viewer -> confirm Comics/Manga items appear (presence only, not reading) -> open an existing sample and turn a page -> confirm it reads on the iPad (reading-progress sync unverified).'
     Write-DeviceSetupMessage '  If a LAN listener is Loopback only or a PC LAN probe fails, start the PC services first (Media Manager.cmd or scripts/start.ps1) or get owner approval for private binding/firewall; never use 127.0.0.1 on another device.'
-    Write-DeviceSetupMessage '  Device Setup changes no service, firewall, router or credential settings and reads no .env/token contents. Keep .env and .runtime/telegram.env private.'
+    Write-DeviceSetupMessage '  Keep .env and .runtime/telegram.env private; this launcher does not read or display their contents.'
+    Write-DeviceSetupMessage 'If a service is not reachable, start the PC services first with Media Manager.cmd or scripts/start.ps1. Device Setup changes no service, firewall or router settings.'
 }
 
 function Test-DeviceSetupFile {

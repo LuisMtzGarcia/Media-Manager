@@ -656,7 +656,10 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
     assert.match(output, /http:\/\/192\.168\.1\.108:25601\//);
     assert.match(output, /\/pair <code>/);
     assert.match(output, /five minutes/);
-    assert.match(output, /Telegram \(PC\): create a new dedicated @BotFather bot/);
+    assert.match(output, /\[1\] Open Telegram\.cmd/);
+    assert.match(output, /\[2\] Open Komga LAN Relay\.cmd/);
+    assert.match(output, /\[3\] Open Jellyfin web UI/);
+    assert.match(output, /\[4\] Open Komga web UI/);
     assert.match(
       output,
       /Apple TV - Infuse \(Jellyfin\):.*confirm expected libraries\/items appear \(presence only, not playback\).*confirm it plays on the Apple TV/,
@@ -665,10 +668,6 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
       output,
       /iPad Mini - Tachimanga \(Komga\):.*confirm Comics\/Manga items appear \(presence only, not reading\).*confirm it reads on the iPad/,
     );
-    assert.match(output, /\[1\] Open Telegram\.cmd/);
-    assert.match(output, /\[2\] Open Komga LAN Relay\.cmd/);
-    assert.match(output, /\[3\] Open Jellyfin web UI/);
-    assert.match(output, /\[4\] Open Komga web UI/);
     assert.match(output, /nothing opens until you choose/i);
     assert.match(output, /Unknown choice: x/);
     assert.ok(!output.includes("sentinel-komga-secret-1"));
