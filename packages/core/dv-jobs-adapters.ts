@@ -40,7 +40,7 @@ async function loadAdapter(specifier: string, fallback: string): Promise<Record<
 }
 
 export async function loadDvEngine(): Promise<DvEngine> {
-  const specifier: string = "./dv-engine";
+  const specifier: string = "./dv-engine.js";
   const loaded = await loadAdapter(specifier, "DV_ENGINE_MISSING");
   if (typeof loaded.inspectDv !== "function" || typeof loaded.convertDv !== "function")
     throw Error("DV_ADAPTER_INVALID");
@@ -48,7 +48,7 @@ export async function loadDvEngine(): Promise<DvEngine> {
 }
 
 export async function loadDvVerify(): Promise<DvVerify> {
-  const specifier: string = "./dv-verify";
+  const specifier: string = "./dv-verify.js";
   const loaded = await loadAdapter(specifier, "DV_VERIFY_MISSING");
   if (typeof loaded.verifyDv !== "function") throw Error("DV_ADAPTER_INVALID");
   return loaded as unknown as DvVerify;
