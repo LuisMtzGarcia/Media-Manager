@@ -591,6 +591,43 @@ export async function verifyDv(
     }
     if (issues.length > 0) return result();
 
+    const expectedRpuPath = scratchPath(workDir, "source-expected.rpu");
+    const candidateRpuPath = scratchPath(workDir, "candidate.rpu");
+    scratchFiles.push(expectedRpuPath);
+    try {
+      await tools.extractNormalizedRpu(source, expectedRpuPath);
+    } catch {
+      issues.push("rpu: source mode-2 normalized extraction failed");
+      return result();
+    }
+    const sequenceHash = async (
+      label: "expected" | "candidate",
+      rpuPath: string,
+    ): Promise<{ bytes: number; sha256: string } | undefined> => {
+      let evidence: unknown;
+      try {
+        evidence = await tools.rpuSequenceHash(rpuPath);
+      } catch {
+        issues.push(`rpu: ${label} sequence hash failed`);
+        return undefined;
+      }
+      if (!isRecord(evidence) || !isPositiveInt(evidence.bytes) || !isHex64(evidence.sha256)) {
+        issues.push(`rpu: ${label} sequence hash evidence is malformed`);
+        return undefined;
+      }
+      return { bytes: evidence.bytes, sha256: evidence.sha256 };
+    };
+    const expectedSequence = await sequenceHash("expected", expectedRpuPath);
+    const candidateSequence = await sequenceHash("candidate", candidateRpuPath);
+    if (!expectedSequence || !candidateSequence || issues.length > 0) return result();
+    if (
+      expectedSequence.bytes !== candidateSequence.bytes ||
+      expectedSequence.sha256 !== candidateSequence.sha256
+    ) {
+      issues.push("rpu: ordered RPU sequence differs between mode-2 normalized source and candidate");
+      return result();
+    }
+
     const readTimestamps = async (
       label: "source" | "candidate",
       file: string,

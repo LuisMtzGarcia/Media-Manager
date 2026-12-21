@@ -402,6 +402,20 @@ test("local adapters invoke real tool binaries through argument arrays with boun
   const extractCall = calls.find((call) => call.tool === "dovi" && call.args[0] === "extract-rpu");
   assert.deepEqual(extractCall?.args, ["extract-rpu", "-i", weird, "-o", "C:\\work\\source.rpu"]);
 
+  await tools.extractNormalizedRpu(weird, "C:\\work\\source-expected.rpu");
+  const normalizedCall = calls.find((call) => call.tool === "dovi" && call.args[0] === "-m");
+  assert.deepEqual(normalizedCall?.args, [
+    "-m",
+    "2",
+    "extract-rpu",
+    "-i",
+    weird,
+    "-o",
+    "C:\\work\\source-expected.rpu",
+  ]);
+  assert.ok(normalizedCall && normalizedCall.timeoutMs > 0 && normalizedCall.timeoutMs <= 20 * 60_000);
+  assert.ok(normalizedCall && normalizedCall.maxBuffer <= 64 * 1024 ** 2);
+
   const summary = await tools.rpuSummary("C:\\work\\source.rpu");
   assert.equal(summary.frames, 2);
   const frameInfo = await tools.rpuFrameInfo("C:\\work\\source.rpu", 1);
@@ -458,6 +472,14 @@ test("local adapters fail closed with generic errors and bounded arguments", asy
   await assert.rejects(
     () => tools.rpuFrameInfo("C:\\work\\source.rpu", -1),
     (error: unknown) => error instanceof DvToolError,
+  );
+  await assert.rejects(
+    () => tools.extractNormalizedRpu("C:\\media\\source.mkv", "C:\\work\\expected.rpu"),
+    (error: unknown) => error instanceof DvToolError && error.message === "DV verification tool failed",
+  );
+  await assert.rejects(
+    () => tools.rpuSequenceHash("Z:\\opencode-dv-missing-rpu-sequence.bin"),
+    (error: unknown) => error instanceof DvToolError && !String(error).includes("opencode"),
   );
   await assert.rejects(
     () => tools.timestamps("C:\\media\\source.mkv", [{ id: -1, out: "C:\\work\\bad" }]),

@@ -136,6 +136,9 @@ interface Env {
   sourceInspection: Inspection;
   candidateInspection: Inspection;
   extractFail: Set<string>;
+  normalizedFail: Set<string>;
+  rpuHashFail: Set<string>;
+  rpuHashValue: (label: "expected" | "candidate") => { bytes: number; sha256: string };
   summaryFail: Set<string>;
   summaryValue: (label: "source" | "candidate") => RpuSummary;
   frameInfoFail: Set<string>;
@@ -176,6 +179,9 @@ function makeEnv(): Env {
     sourceInspection: makeInspection("source"),
     candidateInspection: makeInspection("candidate"),
     extractFail: new Set(),
+    normalizedFail: new Set(),
+    rpuHashFail: new Set(),
+    rpuHashValue: () => ({ bytes: 1024, sha256: "1".repeat(64) }),
     summaryFail: new Set(),
     summaryValue: () => ({
       frames: FRAME_COUNT,
@@ -204,6 +210,16 @@ function makeEnv(): Env {
       async extractRpu(file, out) {
         env.calls.push({ method: "extractRpu", args: [file, out] });
         if (env.extractFail.has(labelOf(file))) throw new DvToolError();
+      },
+      async extractNormalizedRpu(file, out) {
+        env.calls.push({ method: "extractNormalizedRpu", args: [file, out] });
+        if (env.normalizedFail.has(labelOf(file))) throw new DvToolError();
+      },
+      async rpuSequenceHash(rpu) {
+        const label = rpu.includes("expected") ? "expected" : "candidate";
+        env.calls.push({ method: "rpuSequenceHash", args: [rpu] });
+        if (env.rpuHashFail.has(label)) throw new DvToolError();
+        return env.rpuHashValue(label);
       },
       async rpuSummary(rpu) {
         const label = labelOf(rpu);
@@ -280,6 +296,8 @@ test("complete synthetic evidence verifies Profile 7 to 8.1 with ordered RPU and
       [
         "inspect",
         "extractRpu",
+        "extractNormalizedRpu",
+        "rpuSequenceHash",
         "rpuSummary",
         "rpuFrameInfo",
         "timestamps",
@@ -299,6 +317,9 @@ test("complete synthetic evidence verifies Profile 7 to 8.1 with ordered RPU and
     "rpuSummary",
     "rpuFrameInfo",
     "rpuFrameInfo",
+    "extractNormalizedRpu",
+    "rpuSequenceHash",
+    "rpuSequenceHash",
     "timestamps",
     "timestamps",
     "packetHashes",
@@ -315,9 +336,10 @@ test("complete synthetic evidence verifies Profile 7 to 8.1 with ordered RPU and
     join(workDir, "dv-verify-source.rpu"),
     join(workDir, "dv-verify-candidate.rpu"),
   ]);
-  assert.equal(env.removed.length, 8);
+  assert.equal(env.removed.length, 9);
   assert.ok(env.removed.every((path) => path.startsWith(workDir)));
   assert.ok(env.removed.includes(join(workDir, "dv-verify-source.rpu")));
+  assert.ok(env.removed.includes(join(workDir, "dv-verify-source-expected.rpu")));
   assert.ok(env.removed.includes(join(workDir, "dv-verify-candidate.rpu")));
   assert.ok(!env.removed.includes(source) && !env.removed.includes(candidate));
 });
@@ -768,6 +790,110 @@ test("RPU extraction, summary, profile, enhancement evidence, count and CM confl
       env.removed.every((path) => path.startsWith(workDir)),
       item.name,
     );
+  }
+});
+
+test("full ordered mode-2 RPU sequence comparison rejects swapped interior RPUs with identical endpoints and counts", async () => {
+  const env = makeEnv();
+  // Endpoint profiles, frame count, valid RPU count and CM version all agree,
+  // but the complete ordered RPU sequence hash differs for a swapped interior frame.
+  env.rpuHashValue = (label) => ({
+    bytes: 2048,
+    sha256: label === "expected" ? "a".repeat(64) : "b".repeat(64),
+  });
+  const result = await run(env);
+  assert.equal(result.verified, false);
+  assert.match(result.issues.join(" | "), /rpu: ordered RPU sequence differs/);
+  const normalized = env.calls.find((call) => call.method === "extractNormalizedRpu");
+  assert.deepEqual(normalized?.args, [source, join(workDir, "dv-verify-source-expected.rpu")]);
+  const hashed = env.calls
+    .filter((call) => call.method === "rpuSequenceHash")
+    .map((call) => call.args[0]);
+  assert.deepEqual(hashed, [
+    join(workDir, "dv-verify-source-expected.rpu"),
+    join(workDir, "dv-verify-candidate.rpu"),
+  ]);
+  assert.ok(env.removed.includes(join(workDir, "dv-verify-source-expected.rpu")));
+  assert.ok(env.removed.every((path) => path.startsWith(workDir)));
+  assert.ok(!env.calls.some((call) => call.method === "frameHashes"));
+});
+
+test("missing, failed or malformed expected RPU sequence evidence fails closed", async () => {
+  const cases: { name: string; mutate: (env: Env) => void; issue: RegExp }[] = [
+    {
+      name: "mode-2 normalized extraction unavailable",
+      mutate: (env) => {
+        env.normalizedFail.add("source");
+      },
+      issue: /rpu: source mode-2 normalized extraction failed/,
+    },
+    {
+      name: "expected sequence hash unavailable",
+      mutate: (env) => {
+        env.rpuHashFail.add("expected");
+      },
+      issue: /rpu: expected sequence hash failed/,
+    },
+    {
+      name: "candidate sequence hash unavailable",
+      mutate: (env) => {
+        env.rpuHashFail.add("candidate");
+      },
+      issue: /rpu: candidate sequence hash failed/,
+    },
+    {
+      name: "expected sequence empty",
+      mutate: (env) => {
+        env.rpuHashValue = (label) => ({
+          bytes: label === "expected" ? 0 : 1024,
+          sha256: "1".repeat(64),
+        });
+      },
+      issue: /rpu: expected sequence hash evidence is malformed/,
+    },
+    {
+      name: "candidate sequence hash malformed",
+      mutate: (env) => {
+        env.rpuHashValue = (label) => ({
+          bytes: 1024,
+          sha256: label === "candidate" ? "nothex" : "1".repeat(64),
+        });
+      },
+      issue: /rpu: candidate sequence hash evidence is malformed/,
+    },
+    {
+      name: "same bytes different ordered hash",
+      mutate: (env) => {
+        env.rpuHashValue = (label) => ({
+          bytes: 2048,
+          sha256: label === "expected" ? "a".repeat(64) : "b".repeat(64),
+        });
+      },
+      issue: /rpu: ordered RPU sequence differs/,
+    },
+    {
+      name: "same hash different sequence length",
+      mutate: (env) => {
+        env.rpuHashValue = (label) => ({
+          bytes: label === "expected" ? 2048 : 2047,
+          sha256: "1".repeat(64),
+        });
+      },
+      issue: /rpu: ordered RPU sequence differs/,
+    },
+  ];
+  for (const item of cases) {
+    const env = makeEnv();
+    item.mutate(env);
+    const result = await run(env);
+    assert.equal(result.verified, false, item.name);
+    assert.match(result.issues.join(" | "), item.issue, item.name);
+    assert.ok(env.removed.includes(join(workDir, "dv-verify-source-expected.rpu")), item.name);
+    assert.ok(
+      env.removed.every((path) => path.startsWith(workDir)),
+      item.name,
+    );
+    assert.ok(!env.calls.some((call) => call.method === "frameHashes"), item.name);
   }
 });
 

@@ -101,9 +101,15 @@ export interface TimestampSpec {
   id: number;
   out: string;
 }
+export interface RpuSequenceHash {
+  bytes: number;
+  sha256: string;
+}
 export interface DvTools {
   inspect(file: string): Promise<Inspection>;
   extractRpu(file: string, out: string): Promise<void>;
+  extractNormalizedRpu(file: string, out: string): Promise<void>;
+  rpuSequenceHash(rpu: string): Promise<RpuSequenceHash>;
   rpuSummary(rpu: string): Promise<RpuSummary>;
   rpuFrameInfo(rpu: string, frame: number): Promise<RpuFrameInfo>;
   frameHashes(file: string): Promise<FrameHashes>;
@@ -124,6 +130,7 @@ const MAX_FRAME_HASH_BYTES = 256 * 1024 ** 2;
 const MAX_STREAM_HASH_BYTES = 8 * 1024 ** 2;
 const MAX_RPU_SUMMARY_BYTES = 8 * 1024 ** 2;
 const MAX_RPU_FRAME_BYTES = 16 * 1024 ** 2;
+const MAX_RPU_SEQUENCE_BYTES = 2 * 1024 ** 3;
 const MAX_PROBE_BYTES = 64 * 1024 ** 2;
 
 const TOOLS: Record<ToolName, string> = {
@@ -839,6 +846,42 @@ export function createLocalDvTools(options: { run?: DvRunner } = {}): DvTools {
         timeoutMs: 20 * 60_000,
         maxBuffer: MAX_RPU_SUMMARY_BYTES,
       });
+    },
+    async extractNormalizedRpu(file, out) {
+      await run("dovi", ["-m", "2", "extract-rpu", "-i", file, "-o", out], {
+        timeoutMs: 20 * 60_000,
+        maxBuffer: MAX_RPU_SUMMARY_BYTES,
+      });
+    },
+    async rpuSequenceHash(rpu) {
+      let stats: Awaited<ReturnType<typeof lstat>>;
+      try {
+        stats = await lstat(rpu);
+      } catch {
+        throw new DvToolError();
+      }
+      if (
+        !stats.isFile() ||
+        stats.isSymbolicLink() ||
+        stats.size <= 0 ||
+        stats.size > MAX_RPU_SEQUENCE_BYTES
+      )
+        throw new DvToolError();
+      const hash = createHash("sha256");
+      let bytes = 0;
+      try {
+        for await (const chunk of createReadStream(rpu, { highWaterMark: 1024 ** 2 })) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          bytes += buffer.byteLength;
+          if (bytes > MAX_RPU_SEQUENCE_BYTES) throw new DvToolError();
+          hash.update(buffer);
+        }
+      } catch (error) {
+        if (error instanceof DvToolError) throw error;
+        throw new DvToolError();
+      }
+      if (bytes <= 0 || bytes !== stats.size) throw new DvToolError();
+      return { bytes, sha256: hash.digest("hex") };
     },
     async rpuSummary(rpu) {
       const result = await run("dovi", ["info", "-i", rpu, "-s"], {
