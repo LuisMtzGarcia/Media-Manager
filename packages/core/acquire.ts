@@ -7,6 +7,7 @@ import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
 import { bind } from "./intake";
 import { prepareArchive } from "./archives";
+import { BookAcquisition, isBookPlan } from "./book-acquisition";
 import type { Grant } from "./grants";
 import type { Job, Transport } from "./search";
 import { log } from "./log";
@@ -59,13 +60,17 @@ export function stalled(progress: number, previous: number, since: Date, now = D
   return progress <= previous && now - since.getTime() >= 1800000;
 }
 export class Acquisition implements Transport {
+  private readonly books: BookAcquisition;
   constructor(
     readonly state: State,
     readonly storage = new Storage(),
     readonly qb = new QBittorrent(),
     private http: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.books = new BookAcquisition(state, storage, qb, http);
+  }
   async stop(job: Job) {
+    if (isBookPlan(job.rule)) return this.books.stop(job);
     if (job.rule.via.type === "torrent") await this.stopHash(job.rule.via.hash);
   }
   private async stopHash(hash: string) {
@@ -102,7 +107,9 @@ export class Acquisition implements Transport {
     v: Extract<Grant["via"], { type: "torrent" }>,
     active: () => Promise<boolean>,
   ) {
-    const g = job.rule;
+    const selected = job.rule;
+    if (isBookPlan(selected)) throw Error("BAD_MANIFEST");
+    const g = selected;
     const existing = await this.qb.managed(this.storage, v.hash).catch((e) => {
       if (e.message === "TORRENT_MISSING") return null;
       throw e;
@@ -157,7 +164,9 @@ export class Acquisition implements Transport {
     return;
   }
   async transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound"> {
-    const g = job.rule,
+    const selected = job.rule;
+    if (isBookPlan(selected)) return this.books.transfer(job, active);
+    const g = selected,
       v = g.via;
     const { free } = await this.storage.verify();
     capacity(free, g.bytes * 3 + (g.archive ? 192 * 1024 ** 2 : 0));
