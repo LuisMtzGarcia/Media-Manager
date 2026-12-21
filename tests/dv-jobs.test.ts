@@ -11,7 +11,14 @@ import type {
   DvVerify,
 } from "../packages/core/dv-jobs-adapters";
 import { contained, type DvFs, type DvStat } from "../packages/core/dv-jobs-fs";
-import { DV_APPROVAL_TTL_MS, DV_LEASE_TTL_MS, DvJobs, dvCommand } from "../packages/core/dv-jobs";
+import {
+  DV_APPROVAL_TTL_MS,
+  DV_LEASE_TTL_MS,
+  DvJobs,
+  type DvJobsOptions,
+  type DvTimers,
+  dvCommand,
+} from "../packages/core/dv-jobs";
 import type { State } from "../packages/core/state";
 import type { Storage } from "../packages/core/storage";
 
@@ -131,6 +138,8 @@ class FakeState {
   private eventId = 0;
   private chain: Promise<void> = Promise.resolve();
   private nextId = 0;
+  queryLog: { sql: string; params: unknown[] }[] = [];
+  beforeQuery?: (sql: string, params: unknown[]) => Promise<void> | void;
 
   private id() {
     this.nextId += 1;
@@ -149,6 +158,8 @@ class FakeState {
 
   async query(sqlText: string, params: unknown[] = []): Promise<QueryResult> {
     const low = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
+    this.queryLog.push({ sql: low, params: structuredClone(params) });
+    if (this.beforeQuery) await this.beforeQuery(low, params);
     if (low.startsWith("insert into dv_jobs(")) {
       if ([...this.jobs.values()].some((row) => row.dedup_key === params[0])) return this.ok();
       const row: Record<string, unknown> = {
@@ -255,6 +266,16 @@ class FakeState {
       row.changed = params[3];
       return this.ok([row]);
     }
+    if (low.startsWith("update dv_jobs set lease_expires=$3,changed=$4")) {
+      const row = this.find(params[0]);
+      if (!row || row.state !== params[1] || row.lease_token !== params[4]) return this.ok();
+      const expires = row.lease_expires ? Date.parse(String(row.lease_expires)) : NaN;
+      const now = Date.parse(String(params[3]));
+      if (!(Number.isFinite(expires) && expires > now)) return this.ok();
+      row.lease_expires = params[2];
+      row.changed = params[3];
+      return this.ok([row]);
+    }
     if (low.startsWith("update dv_jobs set work_dir=$2")) {
       const row = this.find(params[0]);
       if (row?.state !== "running" || row.lease_token !== params[3]) return this.ok();
@@ -265,6 +286,11 @@ class FakeState {
     if (low.startsWith("update dv_jobs set state=$2,approval=$3")) {
       const row = this.find(params[0]);
       if (!row || row.state !== params[12] || row.lease_token !== params[13]) return this.ok();
+      if (low.includes("lease_expires>$12")) {
+        const expires = row.lease_expires ? Date.parse(String(row.lease_expires)) : NaN;
+        const now = Date.parse(String(params[11]));
+        if (!(Number.isFinite(expires) && expires > now)) return this.ok();
+      }
       row.state = params[1];
       row.approval = params[2];
       row.error = params[3];
@@ -458,18 +484,66 @@ function runtime() {
     setVerify: (fn: typeof defaultVerify) => {
       verifyFn = fn;
     },
-    newJobs: () =>
+    newJobs: (options: DvJobsOptions = {}) =>
       new DvJobs(state as unknown as State, storage as unknown as Storage, {
         engine,
         verify: verifier,
         fs,
         now: () => clock.now,
+        ...options,
       }),
   };
 }
 
-async function prepared(rt: ReturnType<typeof runtime>) {
-  const jobs = rt.newJobs();
+class FakeTimers {
+  private nextId = 0;
+  private active = new Map<number, { at: number; fn: () => void }>();
+  readonly api: DvTimers;
+
+  constructor(private readonly clock: { now: number }) {
+    this.api = {
+      setTimeout: (fn, ms) => {
+        this.nextId += 1;
+        this.active.set(this.nextId, { at: this.clock.now + ms, fn });
+        return this.nextId;
+      },
+      clearTimeout: (handle) => {
+        this.active.delete(handle as number);
+      },
+    };
+  }
+
+  get size() {
+    return this.active.size;
+  }
+
+  async advance(ms: number) {
+    const target = this.clock.now + ms;
+    for (;;) {
+      const ready = [...this.active.entries()]
+        .filter(([, timer]) => timer.at <= target)
+        .sort((left, right) => left[1].at - right[1].at || left[0] - right[0]);
+      const next = ready[0];
+      if (!next) break;
+      const [id, timer] = next;
+      this.active.delete(id);
+      this.clock.now = Math.max(this.clock.now, timer.at);
+      timer.fn();
+      await settle();
+    }
+    this.clock.now = Math.max(this.clock.now, target);
+    await settle();
+  }
+}
+
+async function settle() {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+const RENEW_PREFIX = "update dv_jobs set lease_expires=$3,changed=$4";
+
+async function prepared(rt: ReturnType<typeof runtime>, options: DvJobsOptions = {}) {
+  const jobs = rt.newJobs(options);
   const proposed = await jobs.propose(SOURCE);
   const jobId = proposed.job.id;
   const approved = await jobs.approve(jobId, proposed.job.recipeHash);
@@ -892,6 +966,478 @@ test("expired approval invalidates a verified decision during verify", async () 
   assert.ok(candidatePath);
   assert.ok(rt.fs.files.has(candidatePath));
   assert.equal((await jobs.approve(jobId, recipeHash)).state, "approved");
+});
+
+test("lease renews across long run and verify, blocks stale takeover and clears timers", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, { timers: timers.api });
+  const other = rt.newJobs({ timers: timers.api });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let releaseConvert!: () => void;
+  const releaseConvertPromise = new Promise<void>((done) => {
+    releaseConvert = done;
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    assert.equal((await rt.fs.readdir(workDir)).length, 0);
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await releaseConvertPromise;
+    const output = join(workDir, "long-run-candidate.mkv");
+    rt.fs.addFile(output, Buffer.from("long-run-candidate"));
+    return {
+      output,
+      outputHash: await rt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const start = rt.clock.now;
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, new Date(start + DV_LEASE_TTL_MS).toISOString());
+  await timers.advance(DV_LEASE_TTL_MS);
+  const renewalsDuringRun = rt.state.queryLog.filter((entry) =>
+    entry.sql.startsWith(RENEW_PREFIX),
+  ).length;
+  assert.equal(renewalsDuringRun, 3);
+  assert.equal(
+    rt.state.jobs.get(jobId)?.lease_expires,
+    new Date(start + DV_LEASE_TTL_MS * 2).toISOString(),
+  );
+  assert.equal((await jobs.status(jobId)).state, "running");
+  await rejects(other.run(jobId), "DV_BUSY");
+  await rejects(other.restart(jobId), "DV_ACTIVE");
+  releaseConvert();
+  const converted = await running;
+  assert.equal(converted.state, "converted");
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.calls.convert.length, 1);
+
+  let verifyStartedResolve!: () => void;
+  const verifyStarted = new Promise<void>((done) => {
+    verifyStartedResolve = done;
+  });
+  let releaseVerify!: () => void;
+  const releaseVerifyPromise = new Promise<void>((done) => {
+    releaseVerify = done;
+  });
+  rt.setVerify(async (source, candidate, workDir) => {
+    verifyStartedResolve();
+    await releaseVerifyPromise;
+    return rt.defaultVerify(source, candidate, workDir);
+  });
+  const verifying = jobs.verify(jobId);
+  await verifyStarted;
+  const verifyStart = rt.clock.now;
+  await timers.advance(DV_LEASE_TTL_MS);
+  const renewalsDuringVerify =
+    rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length - renewalsDuringRun;
+  assert.equal(renewalsDuringVerify, 3);
+  assert.equal(
+    rt.state.jobs.get(jobId)?.lease_expires,
+    new Date(verifyStart + DV_LEASE_TTL_MS * 2).toISOString(),
+  );
+  assert.equal((await jobs.status(jobId)).state, "verifying");
+  await rejects(other.verify(jobId), "DV_BUSY");
+  await rejects(other.restart(jobId), "DV_ACTIVE");
+  releaseVerify();
+  const verified = await verifying;
+  assert.equal(verified.state, "verified");
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.calls.verify.length, 1);
+});
+
+test("lease renewal never overlaps and stops scheduling while a renewal is in flight", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, { timers: timers.api });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let releaseConvert!: () => void;
+  const releaseConvertPromise = new Promise<void>((done) => {
+    releaseConvert = done;
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await releaseConvertPromise;
+    const output = join(workDir, "overlap-candidate.mkv");
+    rt.fs.addFile(output, Buffer.from("overlap-candidate"));
+    return {
+      output,
+      outputHash: await rt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  let renewalEnteredResolve!: () => void;
+  const renewalEntered = new Promise<void>((done) => {
+    renewalEnteredResolve = done;
+  });
+  let releaseRenewal!: () => void;
+  const renewalGate = new Promise<void>((done) => {
+    releaseRenewal = done;
+  });
+  let entered = 0;
+  rt.state.beforeQuery = async (sql) => {
+    if (!sql.startsWith(RENEW_PREFIX)) return;
+    entered += 1;
+    if (entered === 1) {
+      renewalEnteredResolve();
+      await renewalGate;
+    }
+  };
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const advancing = timers.advance(DV_LEASE_TTL_MS / 3);
+  await renewalEntered;
+  assert.equal(entered, 1);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
+  releaseRenewal();
+  await advancing;
+  assert.equal(entered, 1);
+  assert.equal(timers.size, 1);
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(entered, 2);
+  assert.equal(timers.size, 1);
+  releaseConvert();
+  const converted = await running;
+  assert.equal(converted.state, "converted");
+  assert.equal(timers.size, 0);
+});
+
+test("expired lease cannot renew or resurrect and settles late run failure", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, { timers: timers.api });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let releaseConvert!: () => void;
+  const releaseConvertPromise = new Promise<void>((done) => {
+    releaseConvert = done;
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await releaseConvertPromise;
+    const output = join(workDir, "expired-candidate.mkv");
+    rt.fs.addFile(output, Buffer.from("expired-candidate"));
+    return {
+      output,
+      outputHash: await rt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
+  assert.ok(initialExpires);
+  rt.clock.now += DV_LEASE_TTL_MS + 1000;
+  await timers.advance(0);
+  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 0);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(timers.size, 0);
+  releaseConvert();
+  await rejects(running, "DV_LEASE_LOST");
+  const settled = await jobs.status(jobId);
+  assert.equal(settled.state, "failed");
+  assert.equal(settled.error, "DV_LEASE_LOST");
+  assert.equal(settled.approvalValid, true);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(rt.state.jobs.get(jobId)?.candidate_path, null);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  const restarted = await jobs.restart(jobId);
+  assert.equal(restarted.state, "approved");
+});
+
+test("stale lease token fails the fenced renewal without extending or overwriting", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, { timers: timers.api });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let releaseConvert!: () => void;
+  const releaseConvertPromise = new Promise<void>((done) => {
+    releaseConvert = done;
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await releaseConvertPromise;
+    const output = join(workDir, "stale-candidate.mkv");
+    rt.fs.addFile(output, Buffer.from("stale-candidate"));
+    return {
+      output,
+      outputHash: await rt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const row = rt.state.jobs.get(jobId);
+  assert.ok(row);
+  const initialExpires = row.lease_expires;
+  let swapped = false;
+  rt.state.beforeQuery = (sql) => {
+    if (!sql.startsWith(RENEW_PREFIX) || swapped) return;
+    swapped = true;
+    row.lease_token = "11111111-1111-4111-8111-111111111111";
+  };
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(swapped, true);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(timers.size, 0);
+  releaseConvert();
+  await rejects(running, "DV_LEASE_LOST");
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, "11111111-1111-4111-8111-111111111111");
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(rt.state.jobs.get(jobId)?.state, "running");
+  assert.equal(timers.size, 0);
+  assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+});
+
+test("approval expiry during run renewal or commit fails closed and clears approval", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId, recipeHash } = await prepared(rt, {
+    timers: timers.api,
+    approvalTtlMs: 150_000,
+  });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let releaseConvert!: () => void;
+  const releaseConvertPromise = new Promise<void>((done) => {
+    releaseConvert = done;
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await releaseConvertPromise;
+    const output = join(workDir, "approval-expired-candidate.mkv");
+    rt.fs.addFile(output, Buffer.from("approval-expired-candidate"));
+    return {
+      output,
+      outputHash: await rt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 0);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(timers.size, 0);
+  releaseConvert();
+  await rejects(running, "DV_APPROVAL_EXPIRED");
+  const failed = await jobs.status(jobId);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.error, "DV_APPROVAL_EXPIRED");
+  assert.equal(failed.approval, null);
+  assert.equal(failed.approvalValid, false);
+  assert.equal(failed.approvalStatus, "DV_APPROVAL_REQUIRED");
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(rt.state.jobs.get(jobId)?.candidate_path, null);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  assert.equal((await jobs.approve(jobId, recipeHash)).state, "approved");
+
+  const boundaryRt = runtime();
+  const boundaryTimers = new FakeTimers(boundaryRt.clock);
+  const boundary = await prepared(boundaryRt, {
+    timers: boundaryTimers.api,
+    approvalTtlMs: 150_000,
+  });
+  boundaryRt.setConvert(async (source, workDir, expectedHash) => {
+    boundaryRt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    boundaryRt.clock.now += 150_001;
+    const output = join(workDir, "boundary-candidate.mkv");
+    boundaryRt.fs.addFile(output, Buffer.from("boundary-candidate"));
+    return {
+      output,
+      outputHash: await boundaryRt.fs.hash(output),
+      inspection: {
+        profile: "8.1",
+        layer: "none",
+        sourceHash: expectedHash,
+        eligible: false,
+        losses: [],
+        tools: { ...TOOLS },
+      },
+    };
+  });
+  await rejects(boundary.jobs.run(boundary.jobId), "DV_APPROVAL_EXPIRED");
+  const boundaryFailed = await boundary.jobs.status(boundary.jobId);
+  assert.equal(boundaryFailed.state, "failed");
+  assert.equal(boundaryFailed.error, "DV_APPROVAL_EXPIRED");
+  assert.equal(boundaryFailed.approval, null);
+  assert.equal(boundaryFailed.verifiedAt, null);
+  assert.equal(boundaryRt.state.jobs.get(boundary.jobId)?.lease_token, null);
+  assert.equal(boundaryRt.state.jobs.get(boundary.jobId)?.lease_expires, null);
+  assert.equal(boundaryTimers.size, 0);
+  assert.equal(boundaryRt.calls.convert.length, 1);
+  assert.equal(boundaryRt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+});
+
+test("approval expiry during long verify renewal quarantines and clears approval", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, {
+    timers: timers.api,
+    approvalTtlMs: 300_000,
+  });
+  const converted = await jobs.run(jobId);
+  assert.equal(converted.state, "converted");
+  assert.equal(timers.size, 0);
+  const candidate = converted.candidatePath;
+  assert.ok(candidate);
+  const candidateBytes = Buffer.from(rt.fs.files.get(candidate) ?? []);
+  let verifyStartedResolve!: () => void;
+  const verifyStarted = new Promise<void>((done) => {
+    verifyStartedResolve = done;
+  });
+  let releaseVerify!: () => void;
+  const releaseVerifyPromise = new Promise<void>((done) => {
+    releaseVerify = done;
+  });
+  rt.setVerify(async (source, candidatePath, workDir) => {
+    verifyStartedResolve();
+    await releaseVerifyPromise;
+    return rt.defaultVerify(source, candidatePath, workDir);
+  });
+  const verifying = jobs.verify(jobId);
+  await verifyStarted;
+  const start = rt.clock.now;
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
+  assert.equal(
+    rt.state.jobs.get(jobId)?.lease_expires,
+    new Date(start + DV_LEASE_TTL_MS + DV_LEASE_TTL_MS / 3).toISOString(),
+  );
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(rt.state.queryLog.filter((entry) => entry.sql.startsWith(RENEW_PREFIX)).length, 1);
+  assert.equal(
+    rt.state.jobs.get(jobId)?.lease_expires,
+    new Date(start + DV_LEASE_TTL_MS + DV_LEASE_TTL_MS / 3).toISOString(),
+  );
+  assert.equal(timers.size, 0);
+  releaseVerify();
+  await rejects(verifying, "DV_APPROVAL_EXPIRED");
+  const quarantined = await jobs.status(jobId);
+  assert.equal(quarantined.state, "quarantined");
+  assert.equal(quarantined.error, "DV_APPROVAL_EXPIRED");
+  assert.equal(quarantined.approval, null);
+  assert.equal(quarantined.approvalValid, false);
+  assert.equal(quarantined.approvalStatus, "DV_APPROVAL_REQUIRED");
+  assert.equal(quarantined.verification?.verified, false);
+  assert.ok(quarantined.verification?.issues.includes("DV_APPROVAL_EXPIRED"));
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.ok(rt.fs.files.get(candidate)?.equals(candidateBytes));
+  assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
+  assert.equal(timers.size, 0);
+});
+
+test("transient renewal failure retries, then conversion failure settles and clears timer", async () => {
+  const rt = runtime();
+  const timers = new FakeTimers(rt.clock);
+  const { jobs, jobId } = await prepared(rt, { timers: timers.api });
+  let convertStartedResolve!: () => void;
+  const convertStarted = new Promise<void>((done) => {
+    convertStartedResolve = done;
+  });
+  let failConvert!: () => void;
+  const failConvertPromise = new Promise<void>((_, reject) => {
+    failConvert = () => reject(Error("synthetic conversion failure"));
+  });
+  rt.setConvert(async (source, workDir, expectedHash) => {
+    rt.calls.convert.push({ source, workDir: resolve(workDir), expectedHash });
+    convertStartedResolve();
+    await failConvertPromise;
+    throw Error("unreachable");
+  });
+  const running = jobs.run(jobId);
+  await convertStarted;
+  const initialExpires = rt.state.jobs.get(jobId)?.lease_expires;
+  let failedOnce = false;
+  rt.state.beforeQuery = (sql) => {
+    if (!sql.startsWith(RENEW_PREFIX) || failedOnce) return;
+    failedOnce = true;
+    throw Error("synthetic transient renewal failure");
+  };
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(failedOnce, true);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, initialExpires);
+  assert.equal(timers.size, 1);
+  await timers.advance(DV_LEASE_TTL_MS / 3);
+  assert.equal(
+    rt.state.jobs.get(jobId)?.lease_expires,
+    new Date(rt.clock.now + DV_LEASE_TTL_MS).toISOString(),
+  );
+  assert.equal(timers.size, 1);
+  failConvert();
+  await rejects(running, "DV_CONVERT_FAILED");
+  const failed = await jobs.status(jobId);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.error, "DV_CONVERT_FAILED");
+  assert.equal(failed.approvalValid, true);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_token, null);
+  assert.equal(rt.state.jobs.get(jobId)?.lease_expires, null);
+  assert.equal(timers.size, 0);
+  assert.equal(rt.fs.files.get(SOURCE)?.equals(SOURCE_BYTES), true);
 });
 
 test("manual CLI dispatch exposes inspect propose approve run status verify restart", async () => {
