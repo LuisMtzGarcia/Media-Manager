@@ -335,6 +335,9 @@ interface Scenario {
   probeFailures?: number;
   probeFatal?: string | null;
   stopStuck?: boolean;
+  allowedListenerAddresses?: string[] | null;
+  matcher?: "rejectExtra" | null;
+  startListenerAddress?: string;
 }
 
 interface ScenarioOutput {
@@ -359,9 +362,13 @@ interface ScenarioOutput {
   pidFile: { exists: boolean; valid: boolean; value: number | null; raw: string | null };
 }
 
-function defaultScenario(): Required<Omit<Scenario, "initialPidText" | "probeFatal">> & {
+function defaultScenario(): Required<
+  Omit<Scenario, "initialPidText" | "probeFatal" | "allowedListenerAddresses" | "matcher">
+> & {
   initialPidText: string | null;
   probeFatal: string | null;
+  allowedListenerAddresses: string[] | null;
+  matcher: "rejectExtra" | null;
 } {
   const isWindows = process.platform === "win32";
   const exe = isWindows ? "C:\\svc\\svc.exe" : "/svc/svc.exe";
@@ -387,6 +394,9 @@ function defaultScenario(): Required<Omit<Scenario, "initialPidText" | "probeFat
     probeFailures: 0,
     probeFatal: null,
     stopStuck: false,
+    allowedListenerAddresses: null,
+    matcher: null,
+    startListenerAddress: "127.0.0.1",
   };
 }
 
@@ -414,6 +424,9 @@ function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
     probeFailures: scenario.probeFailures,
     probeFatal: scenario.probeFatal,
     stopStuck: scenario.stopStuck,
+    allowedListenerAddresses: scenario.allowedListenerAddresses,
+    matcher: scenario.matcher,
+    startListenerAddress: scenario.startListenerAddress,
     pidFile: syntheticPidFile,
   };
   const script = `${driverPrefix()}
@@ -440,7 +453,9 @@ $state = @{
   probeFatal = [string]$fixture.probeFatal
   orphanExitAfter = [int]$fixture.orphanExitAfterChecks
   orphanTarget = 0
+  listenerAddress = [string]$fixture.startListenerAddress
 }
+if([string]::IsNullOrWhiteSpace([string]$state.listenerAddress)){ $state.listenerAddress='127.0.0.1' }
 foreach($p in @($fixture.initialProcesses)){
   if($null -ne $p){ $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine } }
 }
@@ -465,7 +480,7 @@ $adapters=@{
     param($port)
     $state.listenerCalls++
     if($state.listenerAfter -gt 0 -and $state.listenerCalls -ge $state.listenerAfter -and @($state.listeners).Count -eq 0 -and $state.listenerTarget -gt 0){
-      $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=[int]$state.listenerTarget }
+      $state.listeners += @{ LocalAddress=[string]$state.listenerAddress; OwningProcess=[int]$state.listenerTarget }
     }
     return @($state.listeners)
   }).GetNewClosure()
@@ -551,6 +566,12 @@ $params=@{
   StopAttempts=[int]$fixture.stopAttempts
   StopDelayMilliseconds=[int]$fixture.stopDelay
   Adapters=$adapters
+}
+if($null -ne $fixture.allowedListenerAddresses -and @($fixture.allowedListenerAddresses).Count -gt 0){
+  $params['AllowedListenerAddresses']=@($fixture.allowedListenerAddresses)
+}
+if([string]$fixture.matcher -eq 'rejectExtra'){
+  $params['ProcessMatcher']={ param($process) return ([string](Get-RecoveryField $process 'CommandLine') -notmatch '--bad') }.GetNewClosure()
 }
 if([bool]$fixture.useProbe){ $params.Probe=$probe }
 $outcome=[ordered]@{ ok=$false; error=$null; result=$null }
@@ -932,6 +953,156 @@ Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
   assert.match(output.absent.error ?? "", /not running/i);
 });
 
+test("fixed-address relay listeners require explicit private addresses and strict matching", () => {
+  const relayExe = "C:\\svc\\node.exe";
+  const relayCommandLine = '"C:\\svc\\node.exe" "C:\\repo\\scripts\\komga-relay.mjs"';
+  const relayScenario = {
+    name: "komga-relay",
+    port: 25601,
+    expectedPath: relayExe,
+    requiredTokens: ["komga-relay.mjs"],
+    commandLine: relayCommandLine,
+    allowedListenerAddresses: ["192.168.1.108"],
+    startListenerAddress: "192.168.1.108",
+  };
+  const adopted = runScenario({
+    ...relayScenario,
+    initialProcesses: [
+      { id: 300, path: relayExe, commandLine: relayCommandLine },
+      { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
+    ],
+    initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
+    initialPidText: "55",
+  });
+  assert.equal(adopted.ok, true, adopted.error ?? "");
+  assert.equal(adopted.result?.Status, "Adopted");
+  assert.equal(adopted.result?.ProcessId, 300);
+  assert.equal(adopted.result?.PidRepaired, true);
+  assert.deepEqual(adopted.actions, []);
+  assert.equal(adopted.pidFile.value, 300);
+
+  const loopbackRejected = runScenario({
+    ...relayScenario,
+    initialProcesses: [{ id: 300, path: relayExe, commandLine: relayCommandLine }],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 300 }],
+  });
+  assert.equal(loopbackRejected.ok, false);
+  assert.match(loopbackRejected.error ?? "", /not loopback/i);
+  assert.deepEqual(loopbackRejected.actions, []);
+  assert.equal(loopbackRejected.processes.length, 1);
+
+  const exposed = runScenario({
+    ...relayScenario,
+    initialProcesses: [
+      { id: 300, path: relayExe, commandLine: relayCommandLine },
+      { id: 200, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+    ],
+    initialListeners: [
+      { localAddress: "192.168.1.108", owningProcess: 300 },
+      { localAddress: "0.0.0.0", owningProcess: 200 },
+    ],
+  });
+  assert.equal(exposed.ok, false);
+  assert.match(exposed.error ?? "", /not loopback/i);
+  assert.deepEqual(exposed.actions, []);
+
+  const started = runScenario(relayScenario);
+  assert.equal(started.ok, true, started.error ?? "");
+  assert.equal(started.result?.Status, "Started");
+  assert.equal(started.result?.ProcessId, 9001);
+  assert.equal(started.listeners[0].localAddress, "192.168.1.108");
+  assert.ok(started.actions.includes("start:9001"));
+
+  for (const allowedListenerAddresses of [["0.0.0.0"], ["::"], ["8.8.8.8"], ["not-an-address"]]) {
+    const invalid = runScenario({ ...relayScenario, allowedListenerAddresses });
+    assert.equal(invalid.ok, false);
+    assert.match(invalid.error ?? "", /fixed loopback or private address/i);
+    assert.deepEqual(invalid.actions, []);
+  }
+
+  const extraArgument = {
+    ...relayScenario,
+    commandLine: `${relayCommandLine} --bad`,
+    initialProcesses: [{ id: 300, path: relayExe, commandLine: `${relayCommandLine} --bad` }],
+    initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
+  };
+  const rejectedMatcher = runScenario({ ...extraArgument, matcher: "rejectExtra" });
+  assert.equal(rejectedMatcher.ok, false);
+  assert.match(rejectedMatcher.error ?? "", /another process/i);
+  assert.deepEqual(rejectedMatcher.actions, []);
+  assert.equal(rejectedMatcher.processes.length, 1);
+
+  const withoutMatcher = runScenario({ ...extraArgument, matcher: null });
+  assert.equal(withoutMatcher.ok, true, withoutMatcher.error ?? "");
+  assert.equal(withoutMatcher.result?.Status, "Adopted");
+});
+
+test("bounded volume wait stops on verification, caps attempts and rejects invalid settings", () => {
+  const script = `${driverPrefix()}
+$result=[ordered]@{}
+$sleeps=New-Object System.Collections.ArrayList
+$sleep={ param($ms) [void]$sleeps.Add([int]$ms) }
+$calls=0
+$delayed=Wait-RecoveryVolume -Verify { param($attempt) $script:calls++; if($script:calls -lt 3){throw 'Storage drive D: unavailable'}; return $true } -WaitSeconds 10 -IntervalSeconds 5 -Sleep $sleep
+$result.delayed=[ordered]@{ ready=$delayed.Ready; attempts=$delayed.Attempts; detail=$delayed.Detail; calls=$calls; sleeps=@($sleeps | ForEach-Object { [int]$_ }) }
+$sleeps.Clear()
+$calls=0
+$failed=Wait-RecoveryVolume -Verify { param($attempt) $script:calls++; return $false } -WaitSeconds 10 -IntervalSeconds 5 -Sleep $sleep
+$result.failed=[ordered]@{ ready=$failed.Ready; attempts=$failed.Attempts; detail=$failed.Detail; calls=$calls; sleeps=@($sleeps | ForEach-Object { [int]$_ }) }
+$sleeps.Clear()
+$calls=0
+$immediate=Wait-RecoveryVolume -Verify { param($attempt) $script:calls++; throw 'Storage drive D: unavailable' } -WaitSeconds 0 -IntervalSeconds 5 -Sleep $sleep
+$result.immediate=[ordered]@{ ready=$immediate.Ready; attempts=$immediate.Attempts; detail=$immediate.Detail; calls=$calls; sleeps=@($sleeps | ForEach-Object { [int]$_ }) }
+$errors=@()
+try{ $null=Wait-RecoveryVolume -Verify { return $true } -WaitSeconds -1 }catch{ $errors+=$_.Exception.Message }
+try{ $null=Wait-RecoveryVolume -Verify { return $true } -WaitSeconds 5 -IntervalSeconds 0 }catch{ $errors+=$_.Exception.Message }
+$result.invalid=@($errors)
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    delayed: {
+      ready: boolean;
+      attempts: number;
+      detail: string | null;
+      calls: number;
+      sleeps: number[];
+    };
+    failed: { ready: boolean; attempts: number; detail: string | null; calls: number; sleeps: number[] };
+    immediate: {
+      ready: boolean;
+      attempts: number;
+      detail: string | null;
+      calls: number;
+      sleeps: number[];
+    };
+    invalid: string[];
+  };
+  assert.deepEqual(output.delayed, {
+    ready: true,
+    attempts: 3,
+    detail: "Storage drive D: unavailable",
+    calls: 3,
+    sleeps: [5000, 5000],
+  });
+  assert.deepEqual(output.failed, {
+    ready: false,
+    attempts: 3,
+    detail: "volume not verified",
+    calls: 3,
+    sleeps: [5000, 5000],
+  });
+  assert.deepEqual(output.immediate, {
+    ready: false,
+    attempts: 1,
+    detail: "Storage drive D: unavailable",
+    calls: 1,
+    sleeps: [],
+  });
+  assert.equal(output.invalid.length, 2);
+  assert.match(output.invalid[0], /WaitSeconds cannot be negative/);
+  assert.match(output.invalid[1], /IntervalSeconds must be at least 1/);
+});
+
 test("production PowerShell scripts parse cleanly with the test shell", () => {
   const scripts = [
     "service-recovery.ps1",
@@ -944,6 +1115,8 @@ test("production PowerShell scripts parse cleanly with the test shell", () => {
     "flaresolverr.ps1",
     "prowlarr.ps1",
     "infra.ps1",
+    "komga-relay.ps1",
+    "unattended-startup.ps1",
   ];
   const paths = scripts.map((name) => resolve(projectRoot, "scripts", name));
   for (const path of paths) assert.equal(existsSync(path), true, path);
