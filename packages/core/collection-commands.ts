@@ -35,6 +35,8 @@ type ParsedCommand = { title: string; season: number };
 type LoadedOwned = {
   owned: OwnedEntry[];
   installed: { unit: number; edition?: string }[];
+  requestedUnits: number[];
+  volumeCoveredUnits: number[];
   skipped: number;
 };
 
@@ -276,6 +278,8 @@ function parseHit(raw: unknown): Hit | undefined {
 function parseOwnedRows(rows: unknown[]): LoadedOwned {
   const owned: OwnedEntry[] = [];
   const installed: { unit: number; edition?: string }[] = [];
+  const requestedUnits = new Set<number>();
+  const volumeCoveredUnits = new Set<number>();
   let skipped = 0;
   const seen = new Set<number>();
   for (const raw of rows.slice(0, collectionLimits.owned)) {
@@ -290,6 +294,17 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
       continue;
     }
     seen.add(unit);
+    const directValue = row.direct_owned;
+    const direct =
+      directValue === undefined ||
+      directValue === null ||
+      directValue === true ||
+      directValue === 1 ||
+      directValue === "1" ||
+      directValue === "t" ||
+      directValue === "true";
+    if (direct) requestedUnits.add(unit);
+    else volumeCoveredUnits.add(unit);
     const state = text(row.state, 40) ?? "available";
     const bytes = finiteNumber(row.bytes);
     const source = text(row.source_name, 300);
@@ -312,7 +327,13 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
     if (state.trim().toLowerCase() === "available")
       installed.push({ unit, ...(edition ? { edition } : {}) });
   }
-  return { owned, installed, skipped };
+  return {
+    owned,
+    installed,
+    requestedUnits: [...requestedUnits].sort((a, b) => a - b),
+    volumeCoveredUnits: [...volumeCoveredUnits].sort((a, b) => a - b),
+    skipped,
+  };
 }
 
 function validDay(value: string) {
@@ -593,7 +614,7 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
     return clip(label(title), 160) + " has no season " + parsed.season + ".";
   }
   const ownedRows = await db.query(
-    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
+    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error,(exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) as direct_owned from assets a left join assets p on p.id=a.covered_by and p.title=a.title and p.season=a.season left join sources s on s.asset=coalesce(p.id,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and (a.unit=any(r.units) or (p.id is not null and p.unit=any(r.units)))) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched) or (p.id is not null and (p.unit=any(f.requested) or p.unit=any(f.downloaded) or p.unit=any(f.watched)))))) order by a.unit limit $4",
     [actor, title.id, parsed.season, collectionLimits.owned],
   );
   const loaded = parseOwnedRows(ownedRows.rows);
@@ -606,6 +627,25 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
         )
       : { rows: [] };
   const parsedEditions = parseEditions(editionRows.rows);
+  const editionById = new Map(parsedEditions.editions.map((entry) => [entry.id, entry]));
+  const relatedEdition = (edition: string | undefined, unit: number) => {
+    if (!edition) return undefined;
+    const match = editionById.get(edition);
+    return match && unit >= match.start && unit <= match.end ? match.id : undefined;
+  };
+  // Only attribute a stored source edition when that edition is present for
+  // this title and actually covers the unit; unrelated or malformed edition
+  // metadata never marks an unrelated edition as installed.
+  for (const entry of loaded.owned) {
+    const edition = relatedEdition(entry.edition, entry.unit);
+    if (edition) entry.edition = edition;
+    else delete entry.edition;
+  }
+  for (const entry of loaded.installed) {
+    const edition = relatedEdition(entry.edition, entry.unit);
+    if (edition) entry.edition = edition;
+    else delete entry.edition;
+  }
 
   let desired = desiredUnits(title, parsed.season);
   const releaseMetadata = hasReleaseMetadata(title, parsed.season);
@@ -710,6 +750,18 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       " · missing " +
       formatUnits(advice.missingUnits),
   ];
+  const installedCoverage = new Set(advice.installedUnits);
+  const volumeAdded = loaded.volumeCoveredUnits.filter((unit) => installedCoverage.has(unit));
+  if (volumeAdded.length)
+    lines.push(
+      "Requested " +
+        formatUnits(loaded.requestedUnits) +
+        " · accessible volume coverage " +
+        formatUnits(advice.installedUnits) +
+        " (adds " +
+        formatUnits(volumeAdded) +
+        ").",
+    );
   if (advice.recommendations.length) {
     lines.push("Recommendations (" + advice.recommendations.length + "):");
     for (const recommendation of advice.recommendations.slice(0, collectionLimits.recommendations))
