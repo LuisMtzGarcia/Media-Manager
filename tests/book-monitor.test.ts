@@ -1,0 +1,1488 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PoolClient } from "pg";
+import { catalog, normalize, parse, resolve, type Title } from "../packages/core/catalog";
+import { manifest } from "../packages/core/grants";
+import { Releases } from "../packages/core/releases";
+import { Requests, type Reply } from "../packages/core/requests";
+import { Searches, type Job } from "../packages/core/search";
+import type { State } from "../packages/core/state";
+
+type FollowRow = {
+  actor: string;
+  title: string;
+  season: number;
+  enabled: boolean;
+  requested: number[];
+  downloaded: number[];
+  watched: number[];
+  checked: Date | null;
+};
+type RequestRow = {
+  id: string;
+  actor: string;
+  title: string;
+  season: number;
+  units: number[];
+  created: Date;
+  notified: boolean;
+};
+type AssetRow = {
+  id: string;
+  title: string;
+  season: number;
+  unit: number;
+  state: string;
+};
+type MonitorRow = {
+  actor: string;
+  title: string;
+  season: number;
+  state: string;
+  seen: number[];
+  complete: boolean;
+  autoAcquire: boolean;
+  checked: Date | null;
+  error: string | null;
+};
+type SearchRow = {
+  request: string;
+  phase: string;
+  enabled: boolean;
+  due: Date;
+  expires: Date;
+  attempt: number;
+  revision: number;
+  changed: Date;
+  summary: string;
+};
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: Record<string, unknown>;
+  decision: Record<string, unknown>;
+  attempt: number;
+  priority: number;
+  rejected: boolean;
+  accepted: boolean;
+  pack: boolean;
+};
+type StepRow = {
+  asset: string;
+  request: string;
+  key: string;
+  state: string;
+  revision: number;
+  progress_at: Date;
+  progress: number;
+};
+
+// In-memory PostgreSQL stand-in for book monitor tests. Only synthetic rows
+// are stored; no network, live service, media, filesystem or credentials.
+class MemoryDB {
+  now = new Date("2026-12-21T12:00:00.000Z");
+  readonly titles = new Map<string, Title>(catalog.map((entry) => [entry.id, structuredClone(entry)]));
+  readonly aliases = new Map<string, Set<string>>();
+  readonly conversations = new Map<string, Record<string, unknown>>();
+  readonly messages = new Map<string, Reply>();
+  readonly follows: FollowRow[] = [];
+  readonly requests: RequestRow[] = [];
+  readonly assets: AssetRow[] = [];
+  readonly monitors = new Map<string, MonitorRow>();
+  readonly searches = new Map<string, SearchRow>();
+  readonly discoveries = new Map<string, DiscoveryRow>();
+  readonly steps = new Map<string, StepRow>();
+  readonly searchLog: { id: number; request: string; code: string; detail: string }[] = [];
+  readonly searchAlerts: { id: number; request: string; body: string }[] = [];
+  readonly trustedSources = new Set<string>();
+  readonly events: { code: string; trace?: string; provider?: string }[] = [];
+  readonly statements: { sql: string; params: unknown[] }[] = [];
+  private chain: Promise<unknown> = Promise.resolve();
+  private nextLog = 0;
+  private nextAlert = 0;
+
+  constructor() {
+    for (const title of this.titles.values())
+      for (const alias of [title.name, ...title.aliases]) this.addAlias(title.id, normalize(alias));
+  }
+
+  advance(ms: number) {
+    this.now = new Date(this.now.getTime() + ms);
+  }
+
+  private addAlias(title: string, alias: string) {
+    const set = this.aliases.get(title) ?? new Set<string>();
+    set.add(alias);
+    this.aliases.set(title, set);
+  }
+
+  follow(actor: string, title: string, season = 1) {
+    return this.follows.find(
+      (row) => row.actor === actor && row.title === title && row.season === season,
+    );
+  }
+
+  monitor(actor: string, title: string, season = 1) {
+    return this.monitors.get(`${actor}|${title}|${season}`);
+  }
+
+  asset(title: string, season: number, unit: number) {
+    return this.assets.find((row) => row.title === title && row.season === season && row.unit === unit);
+  }
+
+  readonly pool = {
+    query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    connect: async () => ({
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+      release: (_destroyed?: unknown) => {},
+    }),
+  };
+
+  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
+    const run = this.chain.then(() =>
+      fn({
+        query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+      } as unknown as PoolClient),
+    );
+    this.chain = run.catch(() => undefined);
+    return run;
+  }
+
+  async event(code: string, trace?: string, provider?: string) {
+    this.events.push({ code, trace, provider });
+  }
+
+  async put(_db: PoolClient, title: Title) {
+    this.titles.set(title.id, structuredClone(title));
+    for (const alias of [title.name, ...title.aliases]) this.addAlias(title.id, normalize(alias));
+  }
+
+  async search(_db: PoolClient, text: string) {
+    const needle = normalize(parse(text).query);
+    if (!needle || needle.length > 120) return [];
+    const candidates = [...this.titles.values()].filter(
+      (title) =>
+        !title.retired &&
+        [title.name, ...title.aliases].some((alias) => {
+          const normalized = normalize(alias);
+          return normalized === needle || normalized.startsWith(needle) || needle.startsWith(normalized);
+        }),
+    );
+    return resolve(text, candidates);
+  }
+
+  asState() {
+    return this as unknown as State;
+  }
+
+  private ok(rows: unknown[] = [], rowCount = rows.length) {
+    return { rows, rowCount };
+  }
+
+  private clone<T>(value: T): T {
+    return structuredClone(value);
+  }
+
+  private async query(sqlText: string, params: unknown[] = []) {
+    const sql = sqlText.replace(/\s+/g, " ").trim();
+    const lower = sql.toLowerCase();
+    const p = params;
+    this.statements.push({ sql, params: this.clone(p) });
+    const now = this.now;
+    const ago = (ms: number) => new Date(now.getTime() - ms);
+    const key = () => [String(p[0]), String(p[1]), Number(p[2])] as const;
+
+    if (lower.startsWith("insert into titles values")) {
+      this.titles.set(String(p[0]), this.clone(p[1] as Title));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into aliases values")) {
+      this.addAlias(String(p[0]), String(p[1]));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select data from titles where id=$1")) {
+      const title = this.titles.get(String(p[0]));
+      return title ? this.ok([{ data: this.clone(title) }], 1) : this.ok([], 0);
+    }
+
+    if (lower.startsWith("insert into conversations")) {
+      const actor = String(p[0]);
+      if (!this.conversations.has(actor)) this.conversations.set(actor, {});
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select context from conversations where actor=$1 for update")) {
+      const context = this.conversations.get(String(p[0]));
+      return context ? this.ok([{ context: this.clone(context) }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("update conversations set context=$1 where actor=$2")) {
+      this.conversations.set(String(p[1]), this.clone(p[0] as Record<string, unknown>));
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select reply from messages where actor=$1 and mid=$2")) {
+      const reply = this.messages.get(`${String(p[0])}|${String(p[1])}`);
+      return reply ? this.ok([{ reply: this.clone(reply) }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("insert into messages values($1,$2,$3)")) {
+      this.messages.set(`${String(p[0])}|${String(p[1])}`, this.clone(p[2] as Reply));
+      return this.ok([], 1);
+    }
+
+    if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
+      const [actor, title, season] = key();
+      if (!this.follow(actor, title, season))
+        this.follows.push({
+          actor,
+          title,
+          season,
+          enabled: false,
+          requested: [],
+          downloaded: [],
+          watched: [],
+          checked: now,
+        });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select requested from follows where actor=$1 and title=$2 and season=$3")) {
+      const follow = this.follow(...key());
+      return follow ? this.ok([{ requested: [...follow.requested] }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("select enabled from follows where actor=$1 and title=$2 and season=$3")) {
+      const follow = this.follow(...key());
+      return follow ? this.ok([{ enabled: follow.enabled }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("select enabled,requested,downloaded from follows where actor=$1")) {
+      const follow = this.follow(...key());
+      return follow
+        ? this.ok(
+            [
+              {
+                enabled: follow.enabled,
+                requested: [...follow.requested],
+                downloaded: [...follow.downloaded],
+              },
+            ],
+            1,
+          )
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("update follows set requested=requested||$4::int[],enabled=enabled or $5")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      const units = p[3] as number[];
+      follow.requested = [...new Set([...follow.requested, ...units])];
+      follow.enabled = follow.enabled || Boolean(p[4]);
+      follow.checked = now;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update follows set downloaded=array(select distinct unnest(downloaded||$4::int[]))")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.downloaded = [...new Set([...follow.downloaded, ...(p[3] as number[])])];
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update follows set enabled=false,checked=now() where actor=$1")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.enabled = false;
+      follow.checked = now;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update follows set enabled=true,checked=now() where actor=$1")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.enabled = true;
+      follow.checked = now;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update follows set enabled=true,checked=null where actor=$1")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.enabled = true;
+      follow.checked = null;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update follows set checked=now() where actor=$1")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.checked = now;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select f.actor,f.title,f.season,t.data from follows f join titles t on t.id=f.title where f.enabled",
+      )
+    ) {
+      const cutoff = ago(3600000);
+      const rows = this.follows
+        .filter((follow) => {
+          if (!follow.enabled) return false;
+          if (follow.checked && follow.checked.getTime() >= cutoff.getTime()) return false;
+          const title = this.titles.get(follow.title);
+          if (!title || title.retired || !["comic", "manga"].includes(title.kind)) return false;
+          const monitor = this.monitor(follow.actor, follow.title, follow.season);
+          return !!monitor && ["pending", "active"].includes(monitor.state);
+        })
+        .sort(
+          (a, b) =>
+            (a.checked?.getTime() ?? -Infinity) - (b.checked?.getTime() ?? -Infinity) ||
+            a.title.localeCompare(b.title) ||
+            a.actor.localeCompare(b.actor),
+        )
+        .slice(0, 30)
+        .map((follow) => ({
+          actor: follow.actor,
+          title: follow.title,
+          season: follow.season,
+          data: this.clone(this.titles.get(follow.title) as Title),
+        }));
+      return this.ok(rows);
+    }
+
+    if (lower.startsWith("insert into requests(actor,title,season,units) values($1,$2,$3,$4)")) {
+      const id = crypto.randomUUID();
+      this.requests.push({
+        id,
+        actor: String(p[0]),
+        title: String(p[1]),
+        season: Number(p[2]),
+        units: [...(p[3] as number[])],
+        created: now,
+        notified: false,
+      });
+      return this.ok([{ id }], 1);
+    }
+    if (lower.startsWith("select r.id,r.title,r.season,r.units,t.data from requests r join titles t")) {
+      const actor = String(p[0]);
+      const prefix = String(p[1]).replace(/%$/, "");
+      const rows = this.requests
+        .filter((row) => row.actor === actor && row.id.startsWith(prefix))
+        .slice(0, 2)
+        .flatMap((row) => {
+          const title = this.titles.get(row.title);
+          return title
+            ? [
+                {
+                  id: row.id,
+                  title: row.title,
+                  season: row.season,
+                  units: [...row.units],
+                  data: this.clone(title),
+                },
+              ]
+            : [];
+        });
+      return this.ok(rows);
+    }
+    if (lower.startsWith("insert into assets(title,season,unit,state) select")) {
+      const [title, season, units, state] = [String(p[0]), Number(p[1]), p[2] as number[], String(p[3])];
+      let count = 0;
+      for (const unit of units) {
+        if (this.asset(title, season, unit)) continue;
+        this.assets.push({ id: crypto.randomUUID(), title, season, unit, state });
+        count++;
+      }
+      return this.ok([], count);
+    }
+    if (lower.startsWith("select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])")) {
+      const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
+      return this.ok(
+        this.assets
+          .filter(
+            (asset) =>
+              asset.title === title && asset.season === season && units.includes(asset.unit),
+          )
+          .sort((a, b) => a.unit - b.unit)
+          .map((asset) => ({ unit: asset.unit, state: asset.state })),
+      );
+    }
+    if (lower.startsWith("insert into searches(request) values($1)")) {
+      const request = String(p[0]);
+      if (!this.searches.has(request))
+        this.searches.set(request, {
+          request,
+          phase: "searching",
+          enabled: false,
+          due: now,
+          expires: new Date(now.getTime() + 30 * 86400000),
+          attempt: 0,
+          revision: 0,
+          changed: now,
+          summary: "",
+        });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update searches set enabled=true where request=$1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.enabled = true;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into events(trace,code) values($1,'confirmed')")) {
+      this.events.push({ trace: String(p[0]), code: "CONFIRMED" });
+      return this.ok([], 1);
+    }
+
+    if (lower.startsWith("insert into book_monitors(actor,title,season,state) values($1,$2,$3,'pending')")) {
+      const [actor, title, season] = key();
+      if (!this.monitors.has(`${actor}|${title}|${season}`))
+        this.monitors.set(`${actor}|${title}|${season}`, {
+          actor,
+          title,
+          season,
+          state: "pending",
+          seen: [],
+          complete: false,
+          autoAcquire: false,
+          checked: null,
+          error: null,
+        });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped'",
+      )
+    ) {
+      const [actor, title, season] = key();
+      this.monitors.set(`${actor}|${title}|${season}`, {
+        actor,
+        title,
+        season,
+        state: "stopped",
+        seen: [],
+        complete: false,
+        autoAcquire: false,
+        checked: now,
+        error: null,
+      });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'finished'",
+      )
+    ) {
+      const [actor, title, season] = key();
+      this.monitors.set(`${actor}|${title}|${season}`, {
+        actor,
+        title,
+        season,
+        state: "finished",
+        seen: [...(p[3] as number[])],
+        complete: false,
+        autoAcquire: false,
+        checked: now,
+        error: null,
+      });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,",
+      )
+    ) {
+      const [actor, title, season] = key();
+      const mapKey = `${actor}|${title}|${season}`;
+      const existing = this.monitors.get(mapKey);
+      const complete = lower.includes("$5,true,true,null");
+      const preserve =
+        complete &&
+        lower.includes("case when") &&
+        existing &&
+        ["pending", "active"].includes(existing.state);
+      this.monitors.set(mapKey, {
+        actor,
+        title,
+        season,
+        state: preserve ? existing.state : String(p[3]),
+        seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
+        complete,
+        autoAcquire: true,
+        checked: null,
+        error: null,
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select state,seen,complete,auto_acquire from book_monitors where actor=$1")) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([
+            {
+              state: monitor.state,
+              seen: [...monitor.seen],
+              complete: monitor.complete,
+              auto_acquire: monitor.autoAcquire,
+            },
+          ], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("select state,auto_acquire from book_monitors where actor=$1")) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([{ state: monitor.state, auto_acquire: monitor.autoAcquire }], 1)
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update book_monitors set auto_acquire=true,checked=null,error=null where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.autoAcquire = true;
+      monitor.checked = null;
+      monitor.error = null;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select state from book_monitors where actor=$1")) {
+      const monitor = this.monitor(...key());
+      return monitor ? this.ok([{ state: monitor.state }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("update book_monitors set checked=now(),error=$4")) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.checked = now;
+      monitor.error = String(p[3]);
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update book_monitors set state='finished',complete=false,seen=$4")) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.state = "finished";
+      monitor.complete = false;
+      monitor.autoAcquire = false;
+      monitor.seen = [...(p[3] as number[])];
+      monitor.checked = now;
+      monitor.error = null;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update book_monitors set state='active',seen=$4,complete=false")) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.state = "active";
+      monitor.seen = [...(p[3] as number[])];
+      monitor.complete = false;
+      monitor.checked = now;
+      monitor.error = null;
+      return this.ok([], 1);
+    }
+
+    if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
+      const states = [...lower.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+      const rows = [...this.steps.values()]
+        .filter((step) => step.request === String(p[0]) && states.includes(step.state))
+        .slice(0, 1)
+        .map(() => ({ "?column?": 1 }));
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (
+        !search ||
+        !["searching", "transferring", "review", "waiting"].includes(search.phase) ||
+        !(search.due.getTime() <= now.getTime() || search.expires.getTime() <= now.getTime())
+      )
+        return this.ok([], 0);
+      const request = this.requests.find((row) => row.id === search.request);
+      const title = request ? this.titles.get(request.title) : undefined;
+      if (!request || !title) return this.ok([], 0);
+      const units = this.assets
+        .filter(
+          (asset) =>
+            asset.title === request.title &&
+            asset.season === request.season &&
+            request.units.includes(asset.unit) &&
+            asset.state === "needs_source",
+        )
+        .map((asset) => asset.unit)
+        .sort((a, b) => a - b);
+      return this.ok([
+        {
+          ...this.clone(search),
+          expired: search.expires.getTime() <= now.getTime(),
+          actor: request.actor,
+          data: this.clone(title),
+          season: request.season,
+          requested: [...request.units],
+          units,
+        },
+      ], 1);
+    }
+    if (lower.startsWith("select request from searches where request=$1 and revision=$2")) {
+      const search = this.searches.get(String(p[0]));
+      return search &&
+        search.revision === Number(p[1]) &&
+        search.phase !== "cancelled"
+        ? this.ok([{ request: search.request }], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("update searches set attempt=attempt+1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.attempt++;
+      search.changed = now;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into discoveries(request,key,release,decision,priority,attempt) select")) {
+      const request = String(p[0]);
+      const attempt = Number(p[1]);
+      const payload = JSON.parse(String(p[2])) as {
+        key: string;
+        release: Record<string, unknown>;
+        decision: Record<string, unknown>;
+        priority: number;
+      }[];
+      for (const row of payload) {
+        const existing = this.discoveries.get(`${request}|${row.key}`);
+        this.discoveries.set(`${request}|${row.key}`, {
+          request,
+          key: row.key,
+          release: this.clone(row.release),
+          decision: this.clone(row.decision),
+          attempt,
+          priority: row.priority,
+          rejected: existing?.rejected ?? false,
+          accepted: existing?.accepted ?? false,
+          pack: existing?.pack ?? false,
+        });
+      }
+      return this.ok([], payload.length);
+    }
+    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
+      const rows = [...this.discoveries.values()]
+        .filter((row) => row.request === String(p[0]) && row.rejected)
+        .map((row) => ({ key: row.key }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("insert into search_log(request,code,detail) values($1,$2,$3)")) {
+      this.searchLog.push({
+        id: ++this.nextLog,
+        request: String(p[0]),
+        code: String(p[1]),
+        detail: String(p[2]),
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into search_alerts(request,body) values($1,$2)")) {
+      this.searchAlerts.push({
+        id: ++this.nextAlert,
+        request: String(p[0]),
+        body: String(p[1]),
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select detail from search_log where request=$1 and code='query'")) {
+      const rows = this.searchLog
+        .filter((row) => row.request === String(p[0]) && row.code === "QUERY")
+        .slice(-10)
+        .reverse()
+        .map((row) => ({ detail: row.detail }));
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts",
+      )
+    ) {
+      const [request, attempt, actor, kind] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        String(p[3]),
+      ];
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === request &&
+            row.attempt === attempt &&
+            !row.rejected &&
+            row.decision.outcome !== "reject",
+        )
+        .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+        .map((row) => {
+          const identity = `${String(row.release.provider ?? "")}/${String(row.release.issuer ?? "")}`;
+          return {
+            ...this.clone(row),
+            trusted: this.trustedSources.has(`${actor}|${kind}|${identity}`),
+          };
+        });
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now()",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = new Date(now.getTime() + Number(p[3]) * 1000);
+      search.changed = now;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled",
+      )
+    ) {
+      const [request, revision, title, season, unit] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        Number(p[3]),
+        Number(p[4]),
+      ];
+      const search = this.searches.get(request);
+      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+        return this.ok([], 0);
+      const asset = this.asset(title, season, unit);
+      if (asset?.state !== "needs_source") return this.ok([], 0);
+      return this.ok([{ id: asset.id }], 1);
+    }
+    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+      const step = this.steps.get(String(p[0]));
+      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("insert into acquisition_steps(asset,request,key,state,revision) values")) {
+      const [asset, request, keyName, revision] = [
+        String(p[0]),
+        String(p[1]),
+        String(p[2]),
+        Number(p[3]),
+      ];
+      const existing = this.steps.get(asset);
+      if (
+        existing &&
+        !["failed", "stopped", "prestaged", "prestopped", "prefailed"].includes(existing.state)
+      )
+        return this.ok([], 0);
+      this.steps.set(asset, {
+        asset,
+        request,
+        key: keyName,
+        state: "planned",
+        revision,
+        progress_at: now,
+        progress: 0,
+      });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      return step &&
+        step.request === String(p[1]) &&
+        step.key === String(p[2]) &&
+        step.revision === Number(p[3])
+        ? this.ok([this.clone(step)], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("update acquisition_steps set state='bound',changed=now() where asset=$1")) {
+      const step = this.steps.get(String(p[0]));
+      if (!step) return this.ok([], 0);
+      step.state = "bound";
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled",
+      )
+    ) {
+      const [request, revision, keyName, actor, kind, identity] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        String(p[3]),
+        String(p[4]),
+        String(p[5]),
+      ];
+      const search = this.searches.get(request);
+      if (
+        !search ||
+        search.revision !== revision ||
+        !search.enabled ||
+        search.expires.getTime() <= now.getTime() ||
+        search.phase === "cancelled"
+      )
+        return this.ok([], 0);
+      const discovery = this.discoveries.get(`${request}|${keyName}`);
+      const trusted = this.trustedSources.has(`${actor}|${kind}|${identity}`);
+      if (!discovery || discovery.rejected || !(discovery.accepted || trusted)) return this.ok([], 0);
+      return this.ok([{ "?column?": 1 }], 1);
+    }
+    if (
+      lower.startsWith(
+        "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year",
+      )
+    ) {
+      const actor = String(p[0]);
+      const like = String(p[1]);
+      const matches = (value: string) =>
+        like === "%" ? true : like.endsWith("%") ? value.startsWith(like.slice(0, -1)) : value === like;
+      const rows = [...this.searches.values()]
+        .flatMap((search) => {
+          const request = this.requests.find((row) => row.id === search.request);
+          const title = request ? this.titles.get(request.title) : undefined;
+          if (!request || !title || request.actor !== actor || !matches(search.request)) return [];
+          return [
+            {
+              ...this.clone(search),
+              actor: request.actor,
+              season: request.season,
+              title: request.title,
+              units: [...request.units],
+              catalog_year: String(title.year),
+              name: title.name,
+              kind: title.kind,
+              expired: search.expires.getTime() <= now.getTime(),
+            },
+          ];
+        })
+        .sort((a, b) => b.changed.getTime() - a.changed.getTime())
+        .slice(0, 15);
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = now;
+      search.changed = now;
+      search.revision++;
+      if (search.expires.getTime() <= now.getTime())
+        search.expires = new Date(now.getTime() + 30 * 86400000);
+      return this.ok([], 1);
+    }
+
+    throw Error("unexpected synthetic SQL: " + sql);
+  }
+}
+
+async function ask(
+  requests: Requests,
+  text: string,
+  actor = "local",
+  mid = crypto.randomUUID(),
+) {
+  return requests.handle(actor, mid, text);
+}
+
+async function confirm(requests: Requests, titleName: string, actor = "local") {
+  const offer = await ask(requests, "Download " + titleName, actor);
+  assert.match(offer.text, /1/);
+  const accepted = await ask(requests, "yes", actor);
+  assert.ok(accepted.request);
+  return accepted.request;
+}
+
+function addTitle(db: MemoryDB, title: Title) {
+  db.titles.set(title.id, structuredClone(title));
+  for (const alias of [title.name, ...title.aliases]) {
+    const set = db.aliases.get(title.id) ?? new Set<string>();
+    set.add(normalize(alias));
+    db.aliases.set(title.id, set);
+  }
+}
+
+function bookGrant(title: Title, unit: number, issuer = "Synthetic Press") {
+  return manifest([
+    {
+      title: title.id,
+      year: title.year,
+      kind: title.kind,
+      season: 1,
+      unit,
+      issuer,
+      name: `${title.name} #${unit} (${title.year}) (Digital) (English)`,
+      authorized: true,
+      bytes: 1024 + unit,
+      sha256: "a".repeat(64),
+      via: { type: "local", file: `${title.id.replace(/[^a-z0-9]/gi, "-")}-${unit}.cbz` },
+    },
+  ])[0];
+}
+
+function bookTransport() {
+  const transfers: Job[] = [];
+  return {
+    transfers,
+    transport: {
+      async transfer(job: Job, active: () => Promise<boolean>) {
+        assert.equal(await active(), true);
+        transfers.push(job);
+        return "bound" as const;
+      },
+      async stop(_job: Job) {},
+    },
+  };
+}
+
+test("book follow baselines safely, schedules the exact new issue, and repeats idempotently", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:lantern",
+    name: "Lantern Diary",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+    released: 3,
+  };
+  addTitle(db, title);
+  const state = db.asState();
+  const requests = new Requests(state);
+  const original = await confirm(requests, "Lantern Diary");
+  assert.deepEqual(db.requests.find((row) => row.id === original)?.units, [1, 2, 3]);
+
+  const followed = await ask(requests, `/follow ${original.slice(0, 8)}`);
+  assert.match(followed.text, /Monitoring enabled\. Following Lantern Diary/);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  assert.equal(db.follow("local", title.id)?.checked, null, "explicit follow is immediately due");
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+
+  let feed = [1, 2, 3];
+  let calls = 0;
+  const releases = new Releases(state, async () => {
+    throw Error("NO_NETWORK");
+  }, async (queried, http) => {
+    calls++;
+    assert.equal(queried.id, title.id);
+    assert.equal(typeof http, "function");
+    return [...feed];
+  });
+
+  assert.equal(await releases.checkBooks(), 1, "first scan runs without waiting an hour");
+  assert.equal(calls, 1);
+  assert.equal(db.requests.length, 1, "baseline must not backfill already requested units");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+
+  db.advance(2 * 3600000);
+  feed = [1, 2, 3, 5, 5];
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  const newRequest = db.requests[1];
+  assert.deepEqual(newRequest.units, [5], "only exact feed units, never inferred gap 4");
+  assert.equal(newRequest.actor, "local");
+  assert.equal(db.asset(title.id, 1, 5)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 4), undefined);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, 5]);
+
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2, "repeated scan must not duplicate the new issue");
+  assert.equal(db.assets.filter((asset) => asset.title === title.id).length, 4);
+
+  db.advance(2 * 3600000);
+  feed = [1, 2, 3, 4, 5];
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(db.requests[2]?.units, [4], "late explicit unit is exact, not a watermark");
+
+  db.advance(2 * 3600000);
+  feed = [1, 2, 3, 4, 5, 6];
+  const concurrent = await Promise.all([releases.checkBooks(), releases.checkBooks()]);
+  assert.deepEqual(concurrent, [1, 1]);
+  assert.equal(db.requests.length, 4);
+  assert.deepEqual(
+    db.requests.filter((row) => row.units.includes(6)).map((row) => row.units),
+    [[6]],
+  );
+  assert.equal(calls, 6);
+});
+
+test("book follow was stopped by owner request id and remains silent", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:tide",
+    name: "Tide Ledger",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Tide Ledger");
+  assert.match((await ask(requests, `/follow ${request}`)).text, /Monitoring enabled/);
+  db.advance(2 * 3600000);
+  let feed = [1, 2];
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return [...feed];
+  });
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2]);
+
+  assert.match((await ask(requests, `/unfollow ${request.slice(0, 8)}`)).text, /Stopped monitoring/);
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+
+  db.advance(4 * 3600000);
+  feed = [1, 2, 3, 4];
+  assert.equal(await releases.checkBooks(), 0);
+  assert.equal(calls, 1, "stopped monitor must not call the feed again");
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.asset(title.id, 1, 3), undefined);
+
+  // Re-enabling is immediately due against the known catalog baseline, not a stale clock.
+  assert.match((await ask(requests, `/follow ${request}`)).text, /Monitoring enabled/);
+  assert.equal(db.follow("local", title.id)?.checked, null);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(db.requests[1]?.units, [3, 4]);
+  assert.equal(db.asset(title.id, 1, 3)?.state, "needs_source");
+  feed = [1, 2, 3, 4, 5];
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(db.requests[2]?.units, [5]);
+});
+
+test("book follow isolates owners, rejects foreign requests and ignores unrelated titles", async () => {
+  const db = new MemoryDB();
+  const shared: Title = {
+    id: "comic:shared",
+    name: "Shared Signal",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  const other: Title = {
+    id: "manga:other",
+    name: "Other Pages",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, shared);
+  addTitle(db, other);
+  const requests = new Requests(db.asState());
+  const localRequest = await confirm(requests, "Shared Signal", "local");
+  const telegramRequest = await confirm(requests, "Shared Signal", "telegram:42");
+  const otherRequest = await confirm(requests, "Other Pages", "local");
+
+  const foreign = await ask(requests, `/follow ${localRequest}`, "telegram:42");
+  assert.match(foreign.text, /No matching confirmed request/);
+  assert.equal(db.follow("telegram:42", shared.id)?.enabled, false);
+  assert.match((await ask(requests, `/follow ${localRequest}`, "local")).text, /Monitoring enabled/);
+  assert.equal(db.follow("local", shared.id)?.enabled, true);
+
+  // The second owner opts in with its own confirmed request before the baseline scan.
+  assert.match(
+    (await ask(requests, `/follow ${telegramRequest.slice(0, 8)}`, "telegram:42")).text,
+    /Monitoring enabled/,
+  );
+  assert.match((await ask(requests, `/follow ${localRequest}`, "local")).text, /Already following/);
+  let feed = new Map([
+    [shared.id, [1, 2]],
+    [other.id, [1, 2]],
+  ]);
+  const queried: string[] = [];
+  const releases = new Releases(db.asState(), fetch, async (title) => {
+    queried.push(title.id);
+    return [...(feed.get(title.id) ?? [])];
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 2);
+  assert.deepEqual(queried, [shared.id]);
+  assert.equal(db.requests.length, 3);
+
+  db.advance(2 * 3600000);
+  feed = new Map([
+    [shared.id, [1, 2, 3]],
+    [other.id, [1, 2, 3]],
+  ]);
+  assert.equal(await releases.checkBooks(), 2);
+  assert.deepEqual(queried, [shared.id, shared.id]);
+  const newForShared = db.requests.filter((row) => row.title === shared.id && row.units.includes(3));
+  assert.deepEqual(
+    newForShared.map((row) => [row.actor, row.units]).sort(),
+    [
+      ["local", [3]],
+      ["telegram:42", [3]],
+    ],
+  );
+  assert.equal(
+    db.requests.some((row) => row.title === other.id && row.units.includes(3)),
+    false,
+  );
+  assert.equal(db.asset(other.id, 1, 3), undefined);
+
+  db.advance(2 * 3600000);
+  feed = new Map([
+    [shared.id, [1, 2, 3]],
+    [other.id, [1, 2, 3]],
+  ]);
+  assert.equal(await releases.checkBooks(), 2);
+  assert.match((await ask(requests, `/unfollow ${localRequest}`, "local")).text, /Stopped monitoring/);
+  assert.equal(db.follow("local", shared.id)?.enabled, false);
+  assert.equal(db.follow("telegram:42", shared.id)?.enabled, true);
+  db.advance(2 * 3600000);
+  feed = new Map([
+    [shared.id, [1, 2, 3, 4]],
+    [other.id, [1, 2, 3]],
+  ]);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.asset(shared.id, 1, 4)?.state, "needs_source");
+  assert.deepEqual(
+    db.requests.filter((row) => row.units.includes(4)).map((row) => [row.actor, row.units]),
+    [["telegram:42", [4]]],
+  );
+  // Another owner's confirmed request cannot be followed with a title-only command.
+  assert.match(
+    (await ask(requests, `/follow ${otherRequest}`, "telegram:42")).text,
+    /No matching confirmed request/,
+  );
+  assert.match((await ask(requests, "/follow invalid", "local")).text, /request ID/);
+});
+
+test("finished series is finite and explicit complete requests only known units", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:complete",
+    name: "Complete Run",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    released: 5,
+    finished: true,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Complete Run");
+  assert.deepEqual(db.requests.find((row) => row.id === request)?.units, [1, 2, 3]);
+
+  const passive = await ask(requests, `/follow ${request}`);
+  assert.match(passive.text, /is finished/);
+  assert.match(passive.text, /complete/);
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.requests.length, 1);
+
+  const complete = await ask(requests, `/follow ${request} complete`);
+  assert.match(complete.text, /Complete request queued/);
+  assert.match(complete.text, /is finished; monitoring is not needed/);
+  assert.ok(complete.request);
+  assert.deepEqual(db.requests.find((row) => row.id === complete.request)?.units, [4, 5]);
+  assert.equal(db.asset(title.id, 1, 4)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 5)?.state, "needs_source");
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "finished");
+
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return [1, 2, 3, 4, 5];
+  });
+  db.advance(4 * 3600000);
+  assert.equal(await releases.checkBooks(), 0);
+  assert.equal(calls, 0, "finished series must not poll for more issues");
+  assert.equal(db.requests.length, 2);
+
+  // Existing chat continuation is also an explicit complete request for a finished run.
+  const offer = await ask(requests, "complete the series");
+  assert.match(offer.text, /Complete Run/);
+  assert.ok(!/\+ monitor/.test(offer.text), "finished series must not display ongoing monitor");
+  const accepted = await ask(requests, "yes");
+  assert.equal(accepted.request, undefined, "all known units were already requested");
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+});
+
+test("monitor releases keep normal acquisition permissions without extra confirmation", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:permissions",
+    name: "Permission Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Permission Pages");
+  assert.match((await ask(requests, `/follow ${request}`)).text, /Monitoring enabled/);
+
+  let feed = [1, 2];
+  const releases = new Releases(db.asState(), fetch, async () => feed);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  feed = [1, 2, 3];
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+
+  const releaseRequest = db.requests.find((row) => row.units.includes(3));
+  assert.ok(releaseRequest);
+  assert.equal(releaseRequest.actor, "local");
+  assert.equal(db.asset(title.id, 1, 3)?.state, "needs_source");
+  const search = db.searches.get(releaseRequest.id);
+  assert.ok(search);
+  assert.equal(search.enabled, true, "explicit /follow opts future releases into acquisition");
+  assert.equal(search.phase, "searching");
+  assert.equal(db.trustedSources.size, 0, "follow never grants trust");
+  assert.equal(db.discoveries.size, 0, "follow never accepts a release or grants pack rights");
+  assert.equal(
+    db.statements.some((entry) => /insert into (?:trusted_sources|sources|acquisition_steps)/i.test(entry.sql)),
+    false,
+  );
+  // No hidden auto-confirmation existed; normal chat confirmation created the first request.
+  assert.equal(db.requests.filter((row) => row.actor === "local").length, 2);
+});
+
+test("first scan uses reliable catalog baseline immediately and never infers gaps", async () => {
+  const db = new MemoryDB();
+  const requests = new Requests(db.asState());
+  const released: Title = {
+    id: "comic:released-baseline",
+    name: "Released Baseline",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 3,
+  };
+  const gapped: Title = {
+    id: "manga:gapped-baseline",
+    name: "Gapped Baseline",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    units: [1, 2, 4],
+  };
+  const unknown: Title = {
+    id: "comic:unknown-baseline",
+    name: "Unknown Baseline",
+    year: 2024,
+    kind: "comic",
+    aliases: [],
+  };
+  addTitle(db, released);
+  addTitle(db, gapped);
+  addTitle(db, unknown);
+  const releasedRequest = await confirm(requests, "Released Baseline");
+  const gappedOffer = await ask(requests, "Download Gapped Baseline");
+  assert.match(gappedOffer.text, /Gapped Baseline/);
+  const gappedRequest = (await ask(requests, "yes")).request;
+  assert.ok(gappedRequest);
+  assert.deepEqual(db.requests.find((row) => row.id === gappedRequest)?.units, [1, 2, 4]);
+  const unknownOffer = await ask(requests, "Download Unknown Baseline issue 1");
+  assert.match(unknownOffer.text, /#1/);
+  const unknownRequest = (await ask(requests, "yes")).request;
+  assert.ok(unknownRequest);
+  await ask(requests, `/follow ${releasedRequest}`);
+  await ask(requests, `/follow ${gappedRequest}`);
+  await ask(requests, `/follow ${unknownRequest}`);
+  assert.equal(db.follow("local", released.id)?.checked, null);
+  assert.equal(db.monitor("local", gapped.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", gapped.id)?.seen, [1, 2, 4]);
+  assert.equal(db.monitor("local", unknown.id)?.state, "pending");
+
+  const feeds = new Map<string, number[]>([
+    [released.id, [1, 2, 3, 4]],
+    [gapped.id, [1, 2, 4, 5]],
+    [unknown.id, [1, 2]],
+  ]);
+  const releases = new Releases(db.asState(), fetch, async (title) => [
+    ...(feeds.get(title.id) ?? []),
+  ]);
+  assert.equal(await releases.checkBooks(), 3);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === released.id && row.units.includes(4))?.units,
+    [4],
+  );
+  assert.equal(db.asset(released.id, 1, 4)?.state, "needs_source");
+  assert.equal(db.searches.get(db.requests.find((row) => row.title === released.id && row.units.includes(4))?.id ?? "")?.enabled, true);
+  assert.equal(
+    db.requests.some((row) => row.title === gapped.id && row.units.includes(3)),
+    false,
+  );
+  assert.equal(db.asset(gapped.id, 1, 3), undefined);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === gapped.id && row.units.includes(5))?.units,
+    [5],
+  );
+  assert.equal(db.requests.filter((row) => row.title === unknown.id).length, 1);
+  assert.deepEqual(db.monitor("local", unknown.id)?.seen, [1, 2]);
+  assert.equal(db.monitor("local", unknown.id)?.state, "active");
+
+  db.advance(2 * 3600000);
+  feeds.set(unknown.id, [1, 2, 3]);
+  assert.equal(await releases.checkBooks(), 3);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === unknown.id && row.units.includes(3))?.units,
+    [3],
+  );
+});
+
+test("trusted auto-enabled follow acquires without /acquire while untrusted needs approval", async () => {
+  const trusted = new MemoryDB();
+  const trustedTitle: Title = {
+    id: "comic:trusted",
+    name: "Trusted Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(trusted, trustedTitle);
+  trusted.trustedSources.add("local|comic|local/Synthetic Press");
+  const trustedRequests = new Requests(trusted.asState());
+  const trustedFollow = await confirm(trustedRequests, "Trusted Pages");
+  await ask(trustedRequests, `/follow ${trustedFollow}`);
+  const trustedReleases = new Releases(trusted.asState(), fetch, async () => [1, 2, 3]);
+  assert.equal(await trustedReleases.checkBooks(), 1);
+  const trustedRelease = trusted.requests.find(
+    (row) => row.title === trustedTitle.id && row.units.includes(3),
+  );
+  assert.ok(trustedRelease);
+  assert.equal(trusted.searches.get(trustedRelease.id)?.enabled, true);
+  const trustedRun = bookTransport();
+  const trustedSearches = new Searches(
+    trusted.asState(),
+    trustedRun.transport,
+    undefined,
+    async () => [bookGrant(trustedTitle, 3)],
+  );
+  await trustedSearches.run(trustedRelease.id);
+  assert.equal(trustedRun.transfers.length, 1, "trusted source transfers with follow opt-in only");
+  assert.equal(trustedRun.transfers[0].rule.unit, 3);
+  assert.equal(
+    trusted.steps.get(trusted.asset(trustedTitle.id, 1, 3)?.id ?? "")?.state,
+    "bound",
+  );
+  const trustedDiscovery = [...trusted.discoveries.values()][0];
+  assert.equal(trustedDiscovery?.accepted, false);
+  assert.equal(trustedDiscovery?.pack, false);
+
+  const untrusted = new MemoryDB();
+  const untrustedTitle: Title = {
+    id: "comic:untrusted",
+    name: "Untrusted Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(untrusted, untrustedTitle);
+  const untrustedRequests = new Requests(untrusted.asState());
+  const untrustedFollow = await confirm(untrustedRequests, "Untrusted Pages");
+  await ask(untrustedRequests, `/follow ${untrustedFollow}`);
+  const untrustedReleases = new Releases(untrusted.asState(), fetch, async () => [1, 2, 3]);
+  assert.equal(await untrustedReleases.checkBooks(), 1);
+  const untrustedRelease = untrusted.requests.find(
+    (row) => row.title === untrustedTitle.id && row.units.includes(3),
+  );
+  assert.ok(untrustedRelease);
+  assert.equal(untrusted.searches.get(untrustedRelease.id)?.enabled, true);
+  const untrustedRun = bookTransport();
+  const untrustedSearches = new Searches(
+    untrusted.asState(),
+    untrustedRun.transport,
+    undefined,
+    async () => [bookGrant(untrustedTitle, 3)],
+  );
+  await untrustedSearches.run(untrustedRelease.id);
+  assert.equal(untrustedRun.transfers.length, 0, "untrusted release must not auto-transfer");
+  assert.equal(untrusted.trustedSources.size, 0, "follow never grants trust");
+  assert.equal(untrusted.searches.get(untrustedRelease.id)?.phase, "review");
+  assert.match(untrusted.searches.get(untrustedRelease.id)?.summary ?? "", /Approve once/);
+  assert.equal(untrusted.steps.size, 0);
+  const untrustedDiscovery = [...untrusted.discoveries.values()][0];
+  assert.equal(untrustedDiscovery?.accepted, false);
+  assert.equal(untrustedDiscovery?.pack, false);
+});
+
+test("ordinary and legacy requests never auto-enable acquisition", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:ordinary",
+    name: "Ordinary Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 4,
+  };
+  addTitle(db, title);
+  db.trustedSources.add("local|comic|local/Synthetic Press");
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Ordinary Pages");
+  assert.deepEqual(db.requests.find((row) => row.id === request)?.units, [1, 2, 3]);
+  assert.equal(db.searches.get(request)?.enabled, false, "ordinary confirmation stays discovery only");
+  const continued = await ask(requests, "continue");
+  assert.match(continued.text, /\+ monitor/);
+  const continuedRequest = (await ask(requests, "yes")).request;
+  assert.ok(continuedRequest);
+  assert.deepEqual(db.requests.find((row) => row.id === continuedRequest)?.units, [4]);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  assert.equal(
+    db.searches.get(continuedRequest)?.enabled,
+    false,
+    "legacy chat continuation must not auto-enable acquisition",
+  );
+
+  const run = bookTransport();
+  const searches = new Searches(
+    db.asState(),
+    run.transport,
+    undefined,
+    async () => [bookGrant(title, 1), bookGrant(title, 2), bookGrant(title, 3)],
+  );
+  await searches.run(request);
+  assert.equal(run.transfers.length, 0);
+  assert.equal(db.searches.get(request)?.phase, "review");
+  assert.match(db.searches.get(request)?.summary ?? "", /Discovery only.*\/acquire/);
+  assert.match((await ask(requests, `/acquire ${request}`)).text, /Acquisition enabled/);
+  assert.equal(db.searches.get(request)?.enabled, true);
+  await searches.run(request);
+  assert.equal(run.transfers.length, 1, "ordinary trusted request transfers only after /acquire");
+
+  // Migration-seeded legacy monitor rows keep auto-acquire off.
+  db.monitors.set(`local|${title.id}|1`, {
+    actor: "local",
+    title: title.id,
+    season: 1,
+    state: "pending",
+    seen: [],
+    complete: false,
+    autoAcquire: false,
+    checked: null,
+    error: null,
+  });
+  const follow = db.follow("local", title.id);
+  assert.ok(follow);
+  follow.checked = null;
+  db.advance(2 * 3600000);
+  const releases = new Releases(db.asState(), fetch, async () => [1, 2, 3, 4, 5]);
+  assert.equal(await releases.checkBooks(), 1);
+  const legacyRelease = db.requests.find((row) => row.title === title.id && row.units.includes(5));
+  assert.ok(legacyRelease);
+  assert.equal(
+    db.searches.get(legacyRelease.id)?.enabled,
+    false,
+    "legacy monitor release remains disabled until explicit /acquire",
+  );
+  assert.match((await ask(requests, `/follow ${continuedRequest}`)).text, /Monitoring enabled/);
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+  assert.equal(db.follow("local", title.id)?.checked, null);
+  const explicitReleases = new Releases(db.asState(), fetch, async () => [1, 2, 3, 4, 5, 6]);
+  assert.equal(await explicitReleases.checkBooks(), 1);
+  const explicitRelease = db.requests.find((row) => row.title === title.id && row.units.includes(6));
+  assert.ok(explicitRelease);
+  assert.equal(db.searches.get(explicitRelease.id)?.enabled, true);
+});

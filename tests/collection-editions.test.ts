@@ -104,6 +104,27 @@ test("edition collection advice reports missing units and strict advisory upgrad
   );
 });
 
+test("edition collection advice keeps sparse issue units sparse and excludes future issues", () => {
+  const editions: EditionInput[] = [
+    issue("issue-1", 1, 80),
+    issue("issue-25", 25, 80),
+    issue("future-2", 2, 99, { released: "2030-01-01" }),
+  ];
+  const advice = recommendEditionCollection({
+    editions,
+    manga: false,
+    day: "2026-01-01",
+    units: [1, 25],
+    installed: [{ unit: 1, edition: "issue-1" }],
+  });
+  assert.deepEqual(advice.desiredUnits, [1, 25]);
+  assert.deepEqual(advice.availableUnits, [1, 25]);
+  assert.deepEqual(advice.missing.map((row) => row.unit), [25]);
+  assert.deepEqual(advice.unchanged, [1]);
+  assert.ok(advice.missing.every((row) => row.advisory && !row.automatic));
+  assert.ok(advice.missing.every((row) => row.edition?.id !== "future-2"));
+});
+
 test("manga edition collection advice respects eligible English volumes and keeps advisory boundaries", () => {
   const editions: EditionInput[] = [
     {

@@ -1,0 +1,447 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { type BookTitle, curatedComicTitles, searchCuratedComics } from "../packages/core/book-catalog";
+import type { Title } from "../packages/core/catalog";
+import { enrich, Metadata } from "../packages/core/providers";
+import type { State } from "../packages/core/state";
+
+const yuyu = {
+  id: 5380,
+  type: "manga",
+  status: "completed",
+  total_chapters: 176,
+  final_volume: 19,
+  published: {
+    start_date: "1990-11-20",
+    end_date: "1994-07-05",
+    start_date_is_estimated: false,
+    end_date_is_estimated: false,
+  },
+  canonical_url: "https://mangabaka.org/manga/5380/Yu-Yu-Hakusho",
+  titles: [
+    { title: "Yu Yu Hakusho", language: "en", is_primary: true },
+    { title: "Yuu☆Yuu☆Hakusho", language: "ja-Latn", is_primary: true },
+    { title: "幽☆遊☆白書", language: "ja", is_primary: true },
+    { title: "Yu degli spettri", language: "it", is_primary: true },
+  ],
+  cover: { raw: "https://images.mangabaka.dev/example/yu-yu-hakusho" },
+};
+
+const kagura = {
+  id: 708,
+  type: "manga",
+  status: "releasing",
+  total_chapters: 143,
+  final_volume: 10,
+  published: { start_date: "2023-09-18", end_date: null },
+  canonical_url: "https://mangabaka.org/manga/708/Kagurabachi",
+  titles: [
+    { title: "Kagurabachi", language: "en", is_primary: true },
+    { title: "Kagurabachi", language: "ja-Latn", is_primary: true },
+    { title: "カグラバチ", language: "ja", is_primary: true },
+    { title: "KAGURABACHI", language: "pt", is_primary: true },
+  ],
+  cover: { raw: "https://images.mangabaka.dev/example/kagurabachi" },
+};
+
+const kaguraBonus = {
+  id: 598209,
+  type: "manga",
+  status: "completed",
+  total_chapters: 1,
+  final_volume: null,
+  published: { start_date: "2026-02-24", end_date: "2026-02-24" },
+  titles: [
+    {
+      title: "Kagurabachi: Bonus Chapter - Soya Sazanami's Memories, Begone!",
+      language: "en",
+      is_primary: true,
+    },
+  ],
+  cover: { raw: "https://images.mangabaka.dev/example/bonus" },
+};
+
+function mangaHttp(rows: unknown[], expectedQuery: string) {
+  let calls = 0;
+  const http = async (input: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.mangabaka.org");
+    assert.equal(url.pathname, "/v2/series/search");
+    assert.equal(url.searchParams.get("q"), expectedQuery);
+    assert.equal(init?.redirect, "error");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("accept"), "application/json");
+    assert.equal(headers.get("authorization"), null);
+    return Response.json({ status: 200, data: rows });
+  };
+  return { http: http as typeof fetch, calls: () => calls };
+}
+
+test("manga lookup verifies Yu Yu Hakusho identity, aliases and finite original chapters", async () => {
+  const fake = mangaHttp(
+    [
+      {
+        id: 131923,
+        type: "manga",
+        status: "completed",
+        total_chapters: 3,
+        published: { start_date: "2013-12-14" },
+        titles: [{ title: "A Leisurely Report", language: "en", is_primary: true }],
+      },
+      yuyu,
+    ],
+    "Yu Yu Hakusho",
+  );
+  const titles = (await new Metadata("mangabaka", fake.http).search("Yu Yu Hakusho")) as BookTitle[];
+  assert.equal(fake.calls(), 1);
+  assert.equal(titles.length, 1);
+  const title = titles[0];
+  assert.equal(title.id, "mangabaka:5380");
+  assert.equal(title.name, "Yu Yu Hakusho");
+  assert.equal(title.year, 1990);
+  assert.equal(title.kind, "manga");
+  assert.equal(title.finished, true);
+  assert.equal(title.released, 175);
+  assert.ok(title.aliases.includes("YuYu Hakusho"));
+  assert.ok(title.aliases.includes("Yuu Yuu Hakusho"));
+  assert.ok(title.aliases.includes("Yuu☆Yuu☆Hakusho"));
+  assert.ok(title.aliases.includes("幽☆遊☆白書"));
+  assert.ok(!title.aliases.includes("Yu Yu Hakusho"));
+  assert.deepEqual(title.artwork, ["https://images.mangabaka.dev/example/yu-yu-hakusho"]);
+});
+
+test("manga lookup puts exact Kagurabachi first and omits ongoing totals and volumes", async () => {
+  const fake = mangaHttp([kaguraBonus, kagura], "Kagurabachi");
+  const titles = (await new Metadata("mangabaka", fake.http).search("Kagurabachi")) as BookTitle[];
+  assert.equal(titles[0].id, "mangabaka:708");
+  assert.equal(titles[0].name, "Kagurabachi");
+  assert.equal(titles[0].year, 2023);
+  assert.equal(titles[0].kind, "manga");
+  assert.equal(titles[0].finished, false);
+  assert.equal(titles[0].released, undefined);
+  assert.equal(Object.hasOwn(titles[0], "released"), false);
+  assert.ok(titles[0].aliases.includes("カグラバチ"));
+  assert.ok(titles[0].aliases.includes("KAGURABACHI"));
+  assert.ok(!titles[0].aliases.includes("Kagurabachi"));
+  assert.equal(titles[1].id, "mangabaka:598209");
+  assert.equal(titles[1].released, 1);
+});
+
+test("manga lookup accepts aliases and preserves the exact encoded query", async () => {
+  for (const query of ["YuYu Hakusho", "Yuu Yuu Hakusho", "Yuu☆Yuu☆Hakusho", "幽☆遊☆白書"]) {
+    const fake = mangaHttp([yuyu], query);
+    const titles = await new Metadata("mangabaka", fake.http).search(query);
+    assert.equal(titles[0].id, "mangabaka:5380");
+    assert.equal(fake.calls(), 1);
+  }
+});
+
+test("manga lookup only marks reliable completion states and finite chapter counts", async () => {
+  const rows = [
+    {
+      id: 1,
+      type: "manga",
+      status: "completed",
+      total_chapters: 12,
+      final_volume: 3,
+      published: { start_date: "2001-01-01" },
+      titles: [{ title: "Finished Twelve", language: "en", is_primary: false }],
+    },
+    {
+      id: 2,
+      type: "manga",
+      status: "releasing",
+      total_chapters: 143,
+      final_volume: 10,
+      published: { start_date: "2023-01-01" },
+      titles: [{ title: "Ongoing Many", language: "en", is_primary: true }],
+    },
+    {
+      id: 3,
+      type: "manga",
+      status: "completed",
+      total_chapters: null,
+      final_volume: 2,
+      published: { start_date: "1999-01-01" },
+      titles: [{ title: "Unknown Chapters", language: "en", is_primary: true }],
+    },
+    {
+      id: 4,
+      type: "manga",
+      status: "hiatus",
+      total_chapters: 20,
+      published: { start_date: "2010-01-01" },
+      titles: [{ title: "Hiatus Series", language: "en", is_primary: true }],
+    },
+    {
+      id: 5,
+      type: "novel",
+      status: "completed",
+      total_chapters: 9,
+      published: { start_date: "2010-01-01" },
+      titles: [{ title: "Finished Twelve Novel", language: "en", is_primary: true }],
+    },
+  ];
+  for (const query of ["Finished Twelve", "Ongoing Many", "Unknown Chapters", "Hiatus Series"]) {
+    const titles = (await new Metadata("mangabaka", mangaHttp(rows, query).http).search(
+      query,
+    )) as BookTitle[];
+    assert.equal(titles.length, 1);
+    assert.equal(titles[0].kind, "manga");
+  }
+  const finished = (await new Metadata("mangabaka", mangaHttp(rows, "Finished Twelve").http).search(
+    "Finished Twelve",
+  )) as BookTitle[];
+  assert.equal(finished[0].finished, true);
+  assert.equal(finished[0].released, 12);
+  const ongoing = (await new Metadata("mangabaka", mangaHttp(rows, "Ongoing Many").http).search(
+    "Ongoing Many",
+  )) as BookTitle[];
+  assert.equal(ongoing[0].finished, false);
+  assert.equal(Object.hasOwn(ongoing[0], "released"), false);
+  const unknown = (await new Metadata("mangabaka", mangaHttp(rows, "Unknown Chapters").http).search(
+    "Unknown Chapters",
+  )) as BookTitle[];
+  assert.equal(unknown[0].finished, true);
+  assert.equal(Object.hasOwn(unknown[0], "released"), false);
+  const hiatus = (await new Metadata("mangabaka", mangaHttp(rows, "Hiatus Series").http).search(
+    "Hiatus Series",
+  )) as BookTitle[];
+  assert.equal(Object.hasOwn(hiatus[0], "finished"), false);
+  assert.equal(Object.hasOwn(hiatus[0], "released"), false);
+});
+
+test("manga lookup reports negatives and provider failures without inventing matches", async () => {
+  const negative = await new Metadata("mangabaka", mangaHttp([yuyu], "Naruto").http).search("Naruto");
+  assert.deepEqual(negative, []);
+  assert.deepEqual(await new Metadata("mangabaka", mangaHttp([yuyu], "!!!").http).search("!!!"), []);
+  for (const [status, code] of [
+    [429, "RATE_LIMIT"],
+    [503, "PROVIDER_HTTP"],
+    [500, "PROVIDER_HTTP"],
+  ] as const) {
+    await assert.rejects(
+      new Metadata("mangabaka", async () => new Response("", { status })).search("Yu Yu Hakusho"),
+      new RegExp(code),
+    );
+  }
+  await assert.rejects(
+    new Metadata("mangabaka", async () => new Response("x".repeat(4 * 1024 ** 2 + 1))).search(
+      "Yu Yu Hakusho",
+    ),
+    /SIZE_LIMIT/,
+  );
+  await assert.rejects(
+    new Metadata("mangabaka", async () => Response.json({ data: "not-an-array" })).search(
+      "Yu Yu Hakusho",
+    ),
+  );
+  await assert.rejects(new Metadata("mangabaka").search("   "), /INVALID_QUERY/);
+  await assert.rejects(new Metadata("mangabaka").search("x".repeat(151)), /INVALID_QUERY/);
+  await assert.rejects(new Metadata("unknown").search("x"), /UNKNOWN_PROVIDER/);
+});
+
+test("credentialless metron lookup returns verified comics without a token or network call", async () => {
+  const previous = process.env.METRON_TOKEN;
+  delete process.env.METRON_TOKEN;
+  let calls = 0;
+  const offline = (async () => {
+    calls++;
+    throw Error("NETWORK_SHOULD_NOT_BE_CALLED");
+  }) as typeof fetch;
+  try {
+    const provider = new Metadata("metron", offline);
+    const dkr = (await provider.search("Batman The Dark Knight Returns")) as BookTitle[];
+    assert.equal(dkr.length, 1);
+    assert.equal(dkr[0].id, "comic:batman-the-dark-knight-returns");
+    assert.equal(dkr[0].name, "Batman: The Dark Knight Returns");
+    assert.equal(dkr[0].year, 1986);
+    assert.equal(dkr[0].kind, "comic");
+    assert.deepEqual(dkr[0].aliases, ["The Dark Knight Returns", "Batman: The Dark Knight"]);
+    assert.equal(dkr[0].finished, true);
+    assert.equal(dkr[0].released, 4);
+    for (const query of [
+      "The Dark Knight Returns",
+      "Batman: The Dark Knight Returns",
+      "Batman: The Dark Knight",
+      "Batman Dark Knight Returns",
+    ]) {
+      const found = await provider.search(query);
+      assert.equal(found[0].id, "comic:batman-the-dark-knight-returns", query);
+    }
+    const absolute = (await provider.search("Absolute Batman")) as BookTitle[];
+    assert.equal(absolute.length, 1);
+    assert.equal(absolute[0].id, "absolute");
+    assert.equal(absolute[0].name, "Absolute Batman");
+    assert.equal(absolute[0].year, 2024);
+    assert.equal(absolute[0].kind, "comic");
+    assert.deepEqual(absolute[0].aliases, []);
+    assert.equal(absolute[0].finished, false);
+    assert.equal(absolute[0].released, undefined);
+    assert.equal(Object.hasOwn(absolute[0], "released"), false);
+    for (const query of [
+      "Absolute Superman",
+      "Batman",
+      "Yu Yu Hakusho",
+      "The Dark Knight Returns: The Last Crusade",
+      "Absolute Batman 2099",
+    ]) {
+      assert.deepEqual(await provider.search(query), [], query);
+    }
+    await assert.rejects(provider.search("   "), /INVALID_QUERY/);
+    await assert.rejects(provider.search("x".repeat(151)), /INVALID_QUERY/);
+    assert.equal(calls, 0);
+    assert.deepEqual(
+      curatedComicTitles().map((t) => t.id),
+      ["comic:batman-the-dark-knight-returns", "absolute"],
+    );
+    assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
+    const copy = curatedComicTitles();
+    copy[0].aliases.push("mutated");
+    assert.ok(!curatedComicTitles()[0].aliases.includes("mutated"));
+  } finally {
+    if (previous === undefined) delete process.env.METRON_TOKEN;
+    else process.env.METRON_TOKEN = previous;
+  }
+});
+
+test("catalog refresh preserves validated units, progress, installed state and finished metadata when counts are omitted", async () => {
+  const old = {
+    id: "mangabaka:5380",
+    name: "Yu Yu Hakusho",
+    year: 1990,
+    kind: "manga",
+    aliases: ["Old Alias"],
+    units: [1, 25],
+    released: 2,
+    firstVolume: [1],
+    volumesOnly: true,
+    artwork: ["https://images.mangabaka.dev/example/old"],
+    finished: true,
+  };
+  const records = {
+    titles: new Map<string, Record<string, unknown>>([[old.id, structuredClone(old)]]),
+    assets: [{ id: "asset-1", title: old.id, season: 1, unit: 1, state: "available" }],
+    editions: [{ title: old.id, id: "ed-1", first_unit: 1, last_unit: 1 }],
+    progress: [{ actor: "local", title: old.id, season: 1, unit: 1, position: 7, completed: false }],
+    readingOrder: [{ title: old.id, unit: 1, edition: "ed-1" }],
+    releaseChecks: [{ title: old.id, season: 1, state: "finished" }],
+  };
+  const before = JSON.stringify({
+    assets: records.assets,
+    editions: records.editions,
+    progress: records.progress,
+    readingOrder: records.readingOrder,
+    releaseChecks: records.releaseChecks,
+  });
+  const statements: string[] = [];
+  const puts: unknown[] = [];
+  const state = {
+    async tx<T>(fn: (db: { query: (sql: string, params: unknown[]) => Promise<unknown> }) => Promise<T>) {
+      return fn({
+        query: async (sql: string, params: unknown[]) => {
+          statements.push(sql);
+          assert.match(sql, /^select data from titles where id=\$1$/);
+          const found = records.titles.get(String(params[0]));
+          return { rows: found ? [{ data: structuredClone(found) }] : [] };
+        },
+      });
+    },
+    async put(_db: unknown, title: Title) {
+      puts.push(structuredClone(title));
+      records.titles.set(title.id, structuredClone(title) as unknown as Record<string, unknown>);
+    },
+  };
+  const refreshed = {
+    id: old.id,
+    name: "Yu Yu Hakusho",
+    year: 1990,
+    kind: "manga",
+    aliases: ["New Alias"],
+    artwork: ["https://images.mangabaka.dev/example/new"],
+    released: undefined,
+    units: undefined,
+    finished: undefined,
+  } as unknown as Title;
+  const result = await enrich(
+    state as unknown as State,
+    { search: async () => [refreshed] },
+    "Yu Yu Hakusho",
+  );
+  assert.equal(puts.length, 1);
+  assert.ok(statements.every((sql) => /^select /i.test(sql)));
+  const saved = records.titles.get(old.id);
+  assert.ok(saved);
+  assert.deepEqual(saved.units, [1, 25]);
+  assert.equal(saved.released, 2);
+  assert.equal(saved.finished, true);
+  assert.deepEqual(saved.firstVolume, [1]);
+  assert.equal(saved.volumesOnly, true);
+  assert.deepEqual(saved.aliases, ["Old Alias", "New Alias"]);
+  assert.deepEqual(saved.artwork, ["https://images.mangabaka.dev/example/new"]);
+  assert.equal(records.assets.length, 1);
+  assert.equal(records.editions.length, 1);
+  assert.equal(records.progress[0].position, 7);
+  assert.equal(records.readingOrder[0].edition, "ed-1");
+  assert.equal(records.releaseChecks[0].state, "finished");
+  assert.equal(
+    JSON.stringify({
+      assets: records.assets,
+      editions: records.editions,
+      progress: records.progress,
+      readingOrder: records.readingOrder,
+      releaseChecks: records.releaseChecks,
+    }),
+    before,
+  );
+  assert.deepEqual(result, [{ id: old.id, name: old.name, year: old.year }]);
+});
+
+test("metron token lookup preserves the API path and adds only verified curated facts", async () => {
+  const previous = process.env.METRON_TOKEN;
+  process.env.METRON_TOKEN = "synthetic-token";
+  try {
+    const provider = new Metadata("metron", async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, "https://metron.cloud");
+      assert.equal(url.pathname, "/api/series/");
+      assert.equal(url.searchParams.get("q"), "Comic Query");
+      assert.equal(init?.redirect, "error");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("accept"), "application/json");
+      assert.equal(headers.get("authorization"), "Token synthetic-token");
+      return Response.json({
+        results: [
+          { id: 11, name: "Comic Query", year_began: 1999 },
+          { id: 22, name: "Absolute Batman", year_began: 2024 },
+          { id: 33, name: "Missing Year", year_began: null },
+        ],
+      });
+    });
+    const titles = (await provider.search("Comic Query")) as BookTitle[];
+    assert.deepEqual(
+      titles.map((t) => [t.id, t.name, t.year, t.kind]),
+      [
+        ["metron:11", "Comic Query", 1999, "comic"],
+        ["absolute", "Absolute Batman", 2024, "comic"],
+      ],
+    );
+    assert.equal(Object.hasOwn(titles[0], "finished"), false);
+    assert.equal(Object.hasOwn(titles[0], "released"), false);
+    assert.deepEqual(titles[0].aliases, []);
+    assert.equal(titles[1].finished, false);
+    assert.equal(Object.hasOwn(titles[1], "released"), false);
+    await assert.rejects(
+      new Metadata("metron", async () => new Response("", { status: 503 })).search("Comic Query"),
+      /PROVIDER_HTTP/,
+    );
+    await assert.rejects(
+      new Metadata("metron", async () => new Response("", { status: 429 })).search("Comic Query"),
+      /RATE_LIMIT/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.METRON_TOKEN;
+    else process.env.METRON_TOKEN = previous;
+  }
+});

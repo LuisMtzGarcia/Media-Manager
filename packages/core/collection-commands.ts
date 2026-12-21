@@ -8,7 +8,7 @@ import {
   recommendCollection,
   recommendEditionCollection,
 } from "./collection";
-import type { EditionInput } from "./releases";
+import { chooseEditions, type EditionInput } from "./releases";
 import type { Hit } from "./selection";
 
 // Collection chat advice is owner-scoped and strictly read-only. Every query is
@@ -205,6 +205,16 @@ function desiredUnits(title: Title, season: number) {
     units: Array.from({ length: count }, (_, index) => index + 1),
     limited: released > count,
   };
+}
+
+function hasReleaseMetadata(title: Title, season: number) {
+  if (title.kind === "movie" || title.kind === "animeMovie") return true;
+  const info = title.seasons?.[season - 1];
+  return (
+    uniqueUnits(info?.units ?? title.units ?? []).length > 0 ||
+    info?.released !== undefined ||
+    title.released !== undefined
+  );
 }
 
 function parseHit(raw: unknown): Hit | undefined {
@@ -582,8 +592,35 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   } else if (parsed.season !== 1) {
     return clip(label(title), 160) + " has no season " + parsed.season + ".";
   }
-  const desired = desiredUnits(title, parsed.season);
-  if (!desired.units.length)
+  const ownedRows = await db.query(
+    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
+    [actor, title.id, parsed.season, collectionLimits.owned],
+  );
+  const loaded = parseOwnedRows(ownedRows.rows);
+
+  const editionRows =
+    title.kind === "comic" || title.kind === "manga"
+      ? await db.query(
+          "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish,to_char(released,'YYYY-MM-DD') as released from editions where title=$1 order by first_unit,id limit $2",
+          [title.id, collectionLimits.editions],
+        )
+      : { rows: [] };
+  const parsedEditions = parseEditions(editionRows.rows);
+
+  let desired = desiredUnits(title, parsed.season);
+  const releaseMetadata = hasReleaseMetadata(title, parsed.season);
+  if (
+    !desired.units.length &&
+    (title.kind === "comic" || title.kind === "manga")
+  ) {
+    // Without a validated count, only sparse eligible English editions define
+    // known units. Never expand a range from an installed issue or latest number.
+    const eligible = [...chooseEditions(parsedEditions.editions, title.kind === "manga").keys()]
+      .sort((a, b) => a - b);
+    const units = eligible.slice(0, collectionLimits.units);
+    if (units.length) desired = { units, limited: eligible.length > units.length };
+  }
+  if (!desired.units.length && !loaded.owned.length)
     return (
       "No released units are listed for " +
       clip(label(title), 160) +
@@ -591,12 +628,6 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       parsed.season +
       ". Advisory only; nothing was changed."
     );
-
-  const ownedRows = await db.query(
-    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) order by a.unit limit $4",
-    [actor, title.id, parsed.season, collectionLimits.owned],
-  );
-  const loaded = parseOwnedRows(ownedRows.rows);
 
   const discoveryRows = await db.query(
     "select d.release from discoveries d join searches s on s.request=d.request join requests r on r.id=s.request where r.actor=$1 and r.title=$2 and r.season=$3 and d.attempt=s.attempt and not d.rejected and coalesce(d.decision->>'outcome','')<>'reject' order by s.changed desc,d.priority,d.key limit $4",
@@ -614,15 +645,6 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
     else skippedDiscoveries++;
   }
 
-  const editionRows =
-    title.kind === "comic" || title.kind === "manga"
-      ? await db.query(
-          "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish,to_char(released,'YYYY-MM-DD') as released from editions where title=$1 order by first_unit,id limit $2",
-          [title.id, collectionLimits.editions],
-        )
-      : { rows: [] };
-  const parsedEditions = parseEditions(editionRows.rows);
-
   let advice: CollectionAdvice;
   let editionAdvice: EditionCollectionAdvice | undefined;
   try {
@@ -633,7 +655,7 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       owned: loaded.owned,
       discovered,
     });
-    if (parsedEditions.editions.length)
+    if (parsedEditions.editions.length && desired.units.length)
       editionAdvice = recommendEditionCollection({
         editions: parsedEditions.editions,
         installed: loaded.installed,
@@ -645,6 +667,10 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   }
 
   const extraNotes: string[] = [];
+  if (!releaseMetadata && (title.kind === "comic" || title.kind === "manga"))
+    extraNotes.push(
+      "Release coverage has an unknown total; installed issues are not counted as validated releases and noncontiguous issue numbers do not imply missing ranges.",
+    );
   if (desired.limited)
     extraNotes.push(
       "Desired units were limited to the first " + collectionLimits.units + " released units.",
