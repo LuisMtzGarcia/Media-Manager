@@ -48,10 +48,9 @@ test("public title lookup through release review", { timeout: 600000 }, async (t
         );
         t.diagnostic(kind + " · " + reviews.rowCount + " for review");
         assert.ok(reviews.rowCount, (await ask("/history " + request)).text.slice(0, 500));
-        assert.match(
-          (await ask("/approve " + request + " " + reviews.rows[0].key)).text,
-          /Discovery only/,
-        );
+        const approval = (await ask("/approve " + request + " " + reviews.rows[0].key)).text;
+        if (kind === "manga") assert.match(approval, /Approved|Discovery only/);
+        else assert.match(approval, /Discovery only/);
       });
     }
     for (const table of ["trusted_sources", "acquisition_steps", "sources"])

@@ -477,6 +477,114 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.equal(bookDecision(earlierTarget, otherDecision).outcome, "reject");
 });
 
+test("acquisition enforces the discovery finished?:boolean policy for later-year comic offers", () => {
+  const series = (name: string, year: number): Title => ({
+    id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    name,
+    year,
+    kind: "comic",
+    aliases: [],
+  });
+  const check = (title: Title, name: string, unit: number) => {
+    const hit: Hit = {
+      provider: "getcomics",
+      ref: "/comics/policy/",
+      name,
+      issuer: "Shan-Empire",
+      mirrors: ["pixeldrain:Abs025"],
+      bytes: 2048,
+    };
+    const target: Target = { data: title, season: 1, units: [unit] };
+    const [decision] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, decision);
+    return { offer, decided: bookDecision(target, decision) };
+  };
+  const absolute = catalog.find((entry) => entry.id === "absolute")!;
+  const continueName = "Absolute Batman 025 (2026) (Digital) (Shan-Empire).cbz";
+  const finished = {
+    ...absolute,
+    finished: true,
+    ongoing: true,
+    status: "ongoing",
+  } as Title;
+  const blocked = check(finished, continueName, 25);
+  assert.equal(blocked.offer, undefined);
+  assert.equal(blocked.decided.outcome, "reject");
+  // Same-year issues remain valid for an explicitly finished run.
+  const sameYear = check(finished, "Absolute Batman 025 (2024) (Digital).cbz", 25);
+  assert.ok(sameYear.offer);
+  const ongoing = {
+    ...absolute,
+    finished: false,
+    ongoing: false,
+    status: "ended",
+  } as Title;
+  const allowed = check(ongoing, continueName, 25);
+  assert.ok(allowed.offer);
+  assert.equal(allowed.offer.unit, 25);
+  assert.equal(allowed.decided.outcome, "review");
+  assert.deepEqual(allowed.decided.units, [25]);
+  // Built-in catalog runs without explicit status use the recent unique-run fallback.
+  assert.ok(check(absolute, continueName, 25).offer);
+  assert.equal(
+    check(absolute, "Absolute Batman 025 (2027) (Digital) (Shan-Empire).cbz", 25).offer,
+    undefined,
+  );
+  const explicitRemote = check(ongoing, "Absolute Batman 025 (2027) (Digital).cbz", 25);
+  assert.ok(explicitRemote.offer);
+  // Earlier years never qualify, regardless of ongoing evidence.
+  assert.equal(
+    check(ongoing, "Absolute Batman 025 (2023) (Digital) (Shan-Empire).cbz", 25).offer,
+    undefined,
+  );
+  // Another catalog run is never matched by later-year issues.
+  const superior = catalog.find((entry) => entry.id === "superior-2013")!;
+  const multi = { ...superior, finished: false, ongoing: true } as Title;
+  const otherRun = check(multi, "Superior Spider-Man #1 (2026) (Digital)", 1);
+  assert.equal(otherRun.offer, undefined);
+  assert.equal(otherRun.decided.outcome, "reject");
+  // Unknown non-catalog later-year titles require explicit ongoing evidence.
+  const unknown = series("Nightwing", 2024);
+  const plainUnknown = check(unknown, "Nightwing 001 (2026) (Digital).cbz", 1);
+  assert.equal(plainUnknown.offer, undefined);
+  assert.equal(plainUnknown.decided.outcome, "reject");
+  for (const evidence of [
+    { finished: false },
+    { ongoing: true },
+    { status: "ongoing" },
+    { status: "continuing" },
+    { status: "running" },
+    { status: "present" },
+  ])
+    assert.ok(
+      check({ ...unknown, ...evidence } as Title, "Nightwing 001 (2026) (Digital).cbz", 1).offer,
+    );
+  assert.equal(
+    check(
+      { ...unknown, ongoing: true, status: "ongoing", finished: true } as Title,
+      "Nightwing 001 (2026) (Digital).cbz",
+      1,
+    ).offer,
+    undefined,
+  );
+  assert.equal(
+    check({ ...unknown, status: "ended" } as Title, "Nightwing 001 (2026) (Digital).cbz", 1).offer,
+    undefined,
+  );
+  const catalogCopy = { ...series("Absolute Batman", 2024), id: "copy-absolute" };
+  assert.equal(check(catalogCopy, continueName, 25).offer, undefined);
+  assert.ok(check({ ...catalogCopy, finished: false } as Title, continueName, 25).offer);
+  // Spin-offs, loose volumes, collections and variants stay rejected even when ongoing.
+  for (const name of [
+    "Absolute Batman: Beyond Ark-M #1 (2026)",
+    "Absolute Batman Beyond Ark-M #1 (2026)",
+    "Absolute Batman Vol. 1 #1 (2026)",
+    "Absolute Batman #1 (2026) Variant Cover",
+    "Absolute Batman TPB #1 (2026)",
+  ])
+    assert.equal(check({ ...absolute, finished: false } as Title, name, 1).offer, undefined);
+});
+
 class SearchMemory {
   readonly titles = new Map<string, Title>();
   readonly requests: { id: string; actor: string; title: string; season: number; units: number[] }[] =

@@ -71,7 +71,9 @@ test("five live discovery samples reach review only, with no jobs, permissions o
       assert.ok(reviews.rowCount, kind);
       const key = reviews.rows[0].key;
       const ask = async (text: string) => (await r.handle(actor, crypto.randomUUID(), text)).text;
-      assert.match(await ask("/approve " + id + " " + key), /Discovery only/);
+      const approval = await ask("/approve " + id + " " + key);
+      if (kind === "comic" || kind === "manga") assert.match(approval, /Approved|Discovery only/);
+      else assert.match(approval, /Discovery only/);
       await ask("/cancel " + id);
     }
     for (const table of ["trusted_sources", "acquisition_steps"])

@@ -73,6 +73,7 @@ const REJECT_REASONS = new Set([
   "volume one missing",
   "not English",
   "possible spin-off",
+  "spin-off or different title",
   "no requested units",
   "ambiguous alternate cut",
 ]);
@@ -96,13 +97,31 @@ function cleanReleaseName(name: string) {
     .trim();
 }
 
-function namesOf(title: Title) {
-  return new Set([title.name, ...title.aliases].map(normalize).filter(Boolean));
+function multipleRuns(title: Title) {
+  const names = new Set([title.name, ...title.aliases].map(normalize).filter(Boolean));
+  return catalog.some(
+    (other) =>
+      other.kind === title.kind &&
+      other.year !== title.year &&
+      [other.name, ...other.aliases].some((name) => names.has(normalize(name))),
+  );
 }
 
-function sameSeries(left: Title, right: Title) {
-  const rightNames = namesOf(right);
-  return [...namesOf(left)].some((name) => rightNames.has(name));
+function ongoingComic(title: Title, year: number) {
+  if (title.kind !== "comic" || title.retired || year <= title.year || multipleRuns(title)) return false;
+  const meta = title as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (typeof meta.finished === "boolean") return meta.finished === false;
+  if (meta.ongoing !== undefined) return meta.ongoing === true;
+  if (typeof meta.status === "string")
+    return /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim());
+  // Match discovery policy for built-in catalog titles without explicit status:
+  // only a recent known unique run is considered ongoing.
+  return (
+    year - title.year <= 2 &&
+    catalog.some(
+      (other) => other.id === title.id && other.year === title.year && other.kind === title.kind,
+    )
+  );
 }
 
 function releaseYear(cleaned: string) {
@@ -115,22 +134,19 @@ function yearAllowed(target: Target, cleaned: string) {
   const year = releaseYear(cleaned);
   if (!year || year === target.data.year) return true;
   if (year < target.data.year) return false;
-  // A later issue year belongs to an ongoing run unless the catalog already has
-  // a separate run of the same series published that year.
-  return !catalog.some(
-    (entry) =>
-      entry.id !== target.data.id &&
-      entry.kind === target.data.kind &&
-      entry.year === year &&
-      sameSeries(entry, target.data),
-  );
+  return ongoingComic(target.data, year);
 }
 
-function titleBoundary(series: string, alias: string) {
+function titleBoundary(kind: Title["kind"], series: string, alias: string) {
   if (!series.startsWith(alias)) return false;
   const rest = series.slice(alias.length);
   if (!rest) return true;
   if (/^\d/.test(rest)) return true;
+  if (kind === "comic")
+    return (
+      /^(?:digital|edition|colored)(?:\d|$)/.test(rest) ||
+      /^(?:digital|edition|colored)(?:issue|part|no|number|\d)/.test(rest)
+    );
   return (
     /^(?:c|ch|chapter|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
     /^(?:digital|edition|colored)(?:c|ch|chapter|v|vol|volume|issue|part|no|number|\d)/.test(rest)
@@ -144,7 +160,7 @@ function matchesTitle(target: Target, name: string) {
     .map(normalize)
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
-  if (!aliases.some((alias) => titleBoundary(series, alias))) return false;
+  if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
     const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
@@ -244,6 +260,19 @@ export function bookOffer(
       /(?:\(|\[)[^)\]]*\b(?:japanese|jpn|raws?|spanish|french|german|italian|portuguese|russian|chinese|korean)\b[^)\]]*(?:\)|\])/i.test(
         release.name,
       ))
+  )
+    return;
+  if (
+    /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
+      release.name,
+    )
+  )
+    return;
+  if (
+    target.data.kind === "comic" &&
+    /\b(?:tpb|trade paperback|omnibus|collected (?:edition|volume)|graphic novel|deluxe edition)\b/i.test(
+      release.name,
+    )
   )
     return;
   if (!decision) return;
