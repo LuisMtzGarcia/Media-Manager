@@ -76,7 +76,7 @@ export async function recordProgress(
   return state.tx(async (db) => {
     const row = (
       await db.query(
-        "select a.title,a.season,a.unit from assets a join follows f on f.title=a.title and f.season=a.season and a.unit=any(f.requested) where a.id=$1 and f.actor=$2 and a.state='available'",
+        "select a.title,a.season,a.unit from assets a join follows f on f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or exists(select 1 from assets p where p.id=a.covered_by and p.unit=any(f.requested))) where a.id=$1 and f.actor=$2 and a.state='available'",
         [id, actor],
       )
     ).rows[0];
