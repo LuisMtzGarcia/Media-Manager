@@ -80,12 +80,15 @@ export function rss(provider: "getcomics" | "nyaa", body: string, category?: str
         issuer: clean(r["dc:creator"]) || undefined,
       };
     const hash = String(r["nyaa:infoHash"]).toLowerCase();
+    const itemCategory =
+      typeof r["nyaa:categoryId"] === "string" ? r["nyaa:categoryId"] : "";
     if (!/^[a-f0-9]{40}$/.test(hash) || (category && category !== r["nyaa:categoryId"]))
       throw Error("LAYOUT_CHANGED");
     return {
       ...post(provider, r.guid, name, size(String(r["nyaa:size"]))),
       seeds: integer(r["nyaa:seeders"]),
       infoHash: hash,
+      ...(itemCategory === "3_1" ? { language: "en" } : {}),
     };
   });
 }
@@ -146,19 +149,34 @@ export function details(h: Hit, body: string): Hit {
     return { ...h, files, issuer: user ? attr(user, "href").slice(6) : undefined };
   }
   const mirrors = new Set<string>();
+  const buttons = new Set<string>();
   for (const n of nodes.filter((n) => n.tagName === "a")) {
     const href = attr(n, "href");
     if (!URL.canParse(href)) continue;
     const u = new URL(href);
-    if (u.protocol !== "https:") continue;
+    if (u.protocol !== "https:" || u.username || u.password) continue;
     if (/^(www\.)?pixeldrain\.com$/.test(u.hostname) && /^\/u\/[\w-]{4,32}$/.test(u.pathname))
       mirrors.add("pixeldrain:" + u.pathname.slice(3));
     else if (u.hostname === "mega.nz") mirrors.add("mega (manual)");
+    else if (
+      u.origin === "https://getcomics.org" &&
+      !u.search &&
+      !u.hash &&
+      /^\/dls\/[A-Za-z0-9_-]{4,128}$/.test(u.pathname) &&
+      /^pixeldrain$/i.test(plain(text(n)).trim())
+    )
+      buttons.add(u.href);
     else if (u.hostname === "getcomics.org" && /^(?:mirror )?download\b/i.test(plain(text(n))))
       mirrors.add("intermediate page");
   }
-  if (!mirrors.size) throw Error("LAYOUT_CHANGED");
-  return { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
+  if (!mirrors.size && !buttons.size) throw Error("LAYOUT_CHANGED");
+  const result = { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
+  if (buttons.size) pending.set(result, [...buttons].slice(0, 4));
+  return result;
+}
+const pending = new WeakMap<Hit, string[]>();
+export function pixeldrainButtons(h: Hit) {
+  return pending.get(h) ?? [];
 }
 export function magnetHash(value: string) {
   if (!/^magnet:\?/i.test(value)) return;

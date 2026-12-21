@@ -1,0 +1,537 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { catalog, type Title } from "../packages/core/catalog";
+import { Discovery } from "../packages/core/discovery";
+import { details, rss } from "../packages/core/listings";
+import { decide, type Hit } from "../packages/core/selection";
+import { digest } from "../packages/core/state";
+
+const comic = (name: string, ref = "/comics/" + name): Hit => ({
+  provider: "getcomics",
+  ref,
+  name,
+});
+const manga = (name: string, files?: string[]): Hit => ({
+  provider: "nyaa",
+  ref: "/view/123",
+  name,
+  infoHash: "a".repeat(40),
+  seeds: 4,
+  language: "en",
+  ...(files ? { files } : {}),
+});
+const series = (name: string, year: number, kind: Title["kind"] = "comic"): Title => ({
+  id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+  name,
+  year,
+  kind,
+  aliases: [],
+});
+
+test("comic year filtering accepts ongoing issues while keeping runs strict", () => {
+  const absolute = catalog.find((t) => t.id === "absolute");
+  assert.ok(absolute);
+  const target = { data: absolute, season: 1, units: [1, 25] };
+  const [ongoing] = decide(target, [comic("Absolute Batman #25 (2026)")]);
+  assert.equal(ongoing.outcome, "review");
+  assert.deepEqual(ongoing.units, [25]);
+  assert.ok(!ongoing.reasons.includes("wrong year or run"));
+  const [older] = decide(target, [comic("Absolute Batman #1 (2023)")]);
+  assert.equal(older.outcome, "reject");
+  assert.ok(older.reasons.includes("wrong year or run"));
+  const explicitFinished = {
+    ...absolute,
+    finished: true,
+    ongoing: true,
+    status: "ongoing",
+  } as Title;
+  const [finishedAbsolute] = decide(
+    { data: explicitFinished, season: 1, units: [25] },
+    [comic("Absolute Batman #25 (2026)")],
+  );
+  assert.equal(finishedAbsolute.outcome, "reject");
+  assert.ok(finishedAbsolute.reasons.includes("wrong year or run"));
+
+  const amazing = catalog.find((t) => t.id === "amazing");
+  assert.ok(amazing);
+  const explicitOngoingRun = {
+    ...amazing,
+    finished: false,
+    ongoing: false,
+    status: "ended",
+  } as Title;
+  const [olderOngoing] = decide(
+    { data: explicitOngoingRun, season: 1, units: [1] },
+    [comic("The Amazing Spider-Man #1 (2026)")],
+  );
+  assert.equal(olderOngoing.outcome, "review");
+  assert.deepEqual(olderOngoing.units, [1]);
+  assert.ok(!olderOngoing.reasons.includes("wrong year or run"));
+
+  const superior = catalog.find((t) => t.id === "superior-2013");
+  assert.ok(superior);
+  const [otherRun] = decide(
+    { data: superior, season: 1, units: [1] },
+    [comic("Superior Spider-Man #1 (2023)")],
+  );
+  assert.equal(otherRun.outcome, "reject");
+  assert.ok(otherRun.reasons.includes("wrong year or run"));
+  const [sameRun] = decide(
+    { data: superior, season: 1, units: [1] },
+    [comic("Superior Spider-Man #1 (2013)")],
+  );
+  assert.equal(sameRun.outcome, "review");
+  assert.deepEqual(sameRun.units, [1]);
+
+  const darkKnight = series("Batman: The Dark Knight Returns", 1986);
+  const [finished] = decide(
+    { data: darkKnight, season: 1, units: [1, 2, 3, 4] },
+    [comic("Batman - The Dark Knight Returns #1 - 4 (2026)")],
+  );
+  assert.equal(finished.outcome, "reject");
+  assert.ok(finished.reasons.includes("wrong year or run"));
+  const [unknownSameTitle] = decide(
+    { data: series("Nightwing", 2024), season: 1, units: [1] },
+    [comic("Nightwing #1 (2026)")],
+  );
+  assert.equal(unknownSameTitle.outcome, "reject");
+  assert.ok(unknownSameTitle.reasons.includes("wrong year or run"));
+  const [catalogCopy] = decide(
+    { data: series("Absolute Batman", 2024), season: 1, units: [25] },
+    [comic("Absolute Batman #25 (2026)")],
+  );
+  assert.equal(catalogCopy.outcome, "reject");
+  assert.ok(catalogCopy.reasons.includes("wrong year or run"));
+  const explicit = { ...series("Nightwing", 2024), ongoing: true } as Title;
+  const [explicitOngoing] = decide(
+    { data: explicit, season: 1, units: [1] },
+    [comic("Nightwing #1 (2026)")],
+  );
+  assert.equal(explicitOngoing.outcome, "review");
+  assert.deepEqual(explicitOngoing.units, [1]);
+});
+
+test("comic matching separates spin-offs, collections, variants and wrong series", () => {
+  const absolute = catalog.find((t) => t.id === "absolute");
+  assert.ok(absolute);
+  const rows = decide({ data: absolute, season: 1, units: [1, 25] }, [
+    comic("Absolute Batman: Beyond Ark-M #1 (2025)"),
+    comic("Absolute Batman Beyond Ark-M (2025)"),
+    comic("Absolute Batman Beyond Ark-M #1 (2025)"),
+    comic("Absolute Batman Vol. 1 #1-6 (2025)"),
+    comic("Absolute Batman, Vol. One (2025)"),
+    comic("Absolute Batman Vol. 1 TPB (2024)"),
+    comic("Absolute Batman TPB (2024)"),
+    comic("Absolute Batman #25 (2026) Variant Cover"),
+    comic("Absolute Superman #1 (2025)"),
+  ]);
+  assert.ok(rows.every((row) => row.outcome === "reject"), JSON.stringify(rows, null, 2));
+  for (const row of rows.filter((row) => row.hit.name.includes("Beyond Ark-M")))
+    assert.ok(row.reasons.includes("spin-off or different title"), row.hit.name);
+  const wrong = rows.find((row) => row.hit.name.includes("Superman"));
+  assert.ok(wrong?.reasons.includes("different title"));
+});
+
+test("Nyaa RSS sets English language only from validated categoryId 3_1", () => {
+  const hash = "b".repeat(40);
+  const feed = (categoryId?: string) =>
+    "<rss><channel><title>Nyaa</title><item><title>Paper Comet v01 (Digital) English</title>" +
+    "<guid>https://nyaa.si/view/123</guid><nyaa:infoHash>" +
+    hash +
+    "</nyaa:infoHash>" +
+    (categoryId === undefined ? "" : "<nyaa:categoryId>" + categoryId + "</nyaa:categoryId>") +
+    "<nyaa:seeders>5</nyaa:seeders><nyaa:size>1 GiB</nyaa:size></item></channel></rss>";
+  const [english] = rss("nyaa", feed("3_1"), "3_1");
+  assert.equal(english.language, "en");
+  const enriched = details(
+    english,
+    '<div class="torrent-file-list"><ul><li>Paper Comet v01.cbz</li></ul></div>',
+  );
+  assert.equal(enriched.language, "en");
+  assert.deepEqual(enriched.files, ["Paper Comet v01.cbz"]);
+  for (const categoryId of [undefined, "unknown", "3_2"]) {
+    const [row] = rss("nyaa", feed(categoryId));
+    assert.equal(row.language, undefined);
+    assert.ok(!("language" in row));
+  }
+  assert.throws(() => rss("nyaa", feed("3_2"), "3_1"), /LAYOUT_CHANGED/);
+  const [nonEnglishFiltered] = rss("nyaa", feed("3_2"), "3_2");
+  assert.equal(nonEnglishFiltered.language, undefined);
+  const nonEnglishDetail = details(
+    nonEnglishFiltered,
+    '<div class="torrent-file-list"><ul><li>Paper Comet v01.cbz</li></ul></div>',
+  );
+  assert.equal(nonEnglishDetail.language, undefined);
+  assert.ok(!("language" in nonEnglishDetail));
+});
+
+test("Paper Comet standalone chapter stays valid while Heroines is rejected", () => {
+  const paper = catalog.find((t) => t.id === "demo-manga");
+  assert.ok(paper);
+  const [heroines] = decide({ data: paper, season: 1, units: [1] }, [
+    manga("Paper Comet Heroines c001"),
+  ]);
+  assert.equal(heroines.outcome, "reject");
+  assert.ok(heroines.reasons.includes("possible spin-off"));
+  const [chapter] = decide({ data: paper, season: 1, units: [1] }, [manga("Paper Comet c001")]);
+  assert.equal(chapter.outcome, "review");
+  assert.deepEqual(chapter.units, [1]);
+  assert.ok(!chapter.reasons.includes("possible spin-off"));
+});
+
+test("real Dark Knight Returns issue range maps years and units", () => {
+  const title = series("Batman: The Dark Knight Returns", 1986);
+  const [row] = decide(
+    { data: title, season: 1, units: [1, 2, 3, 4, 5] },
+    [comic("Batman – The Dark Knight Returns #1 – 4 (1986)")],
+  );
+  assert.equal(row.outcome, "review");
+  assert.deepEqual(row.units, [1, 2, 3, 4]);
+  assert.ok(!row.reasons.includes("different title"));
+});
+
+test("real Nyaa manga packs keep unknown volume coverage unclaimed", () => {
+  const yuYu = series("YuYu Hakusho", 1990, "manga");
+  const [complete] = decide(
+    { data: yuYu, season: 1, units: [1, 2, 3] },
+    [manga("YuYu Hakusho (2003-2010) (Digital) (Rillant)")],
+  );
+  assert.equal(complete.outcome, "review");
+  assert.deepEqual(complete.units, []);
+  assert.ok(complete.reasons.includes("unit mapping required"));
+  assert.ok(!complete.reasons.includes("wrong year or run"));
+  assert.ok(!complete.reasons.includes("possible spin-off"));
+
+  const kagurabachi = series("Kagurabachi", 2024, "manga");
+  const pack = "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)";
+  const [unbacked] = decide(
+    { data: kagurabachi, season: 1, units: [1, 2, 66, 67, 68, 120] },
+    [manga(pack)],
+  );
+  assert.equal(unbacked.outcome, "review");
+  assert.deepEqual(unbacked.units, []);
+  assert.ok(unbacked.reasons.includes("verify chapter coverage"));
+  const files = [
+    "Kagurabachi v01.cbz (101.2 MiB)",
+    "Kagurabachi 66.cbz (7.1 MiB)",
+    "Kagurabachi 67.cbz (7.2 MiB)",
+    "Kagurabachi 68.cbz (7.3 MiB)",
+    "Kagurabachi 120 (2026) (Digital) (LuCaZ).cbz (7.3 MiB)",
+  ];
+  const [explicit] = decide(
+    { data: kagurabachi, season: 1, units: [1, 2, 66, 67, 68, 120] },
+    [manga(pack, files)],
+  );
+  assert.equal(explicit.outcome, "review");
+  assert.deepEqual(explicit.units, [66, 67, 68, 120]);
+  const [missing120] = decide(
+    { data: kagurabachi, season: 1, units: [1, 2, 66, 67, 68, 120] },
+    [
+      manga(pack, [
+        ...files.filter((file) => !file.includes("120")),
+        "Other Series 120.cbz (7.3 MiB)",
+      ]),
+    ],
+  );
+  assert.equal(missing120.outcome, "review");
+  assert.deepEqual(missing120.units, [66, 67, 68]);
+  const listed = details(
+    manga(pack),
+    '<div class="torrent-file-list"><ul><li>Kagurabachi 120 (2026) (Digital) (LuCaZ).cbz (7.3 MiB)</li></ul></div>',
+  );
+  const [fromList] = decide({ data: kagurabachi, season: 1, units: [120] }, [listed]);
+  assert.deepEqual(fromList.units, [120]);
+  const [volumeOnly] = decide(
+    { data: kagurabachi, season: 1, units: [1, 2, 3] },
+    [manga(pack)],
+  );
+  assert.equal(volumeOnly.outcome, "review");
+  assert.deepEqual(volumeOnly.units, []);
+  assert.ok(volumeOnly.reasons.includes("verify chapter coverage"));
+});
+
+test("GetComics PixelDrain labelled button resolves one bounded manual GET redirect", async () => {
+  const token = "opaque_secret_Token1234567890";
+  const html =
+    '<a class="button" href="https://getcomics.org/dls/' +
+    token +
+    '"><span>PIXELDRAIN</span></a><a href="https://example.org/sponsored">sponsor</a>';
+  const detail = details(comic("Absolute Batman #25 (2026)"), html);
+  assert.doesNotMatch(JSON.stringify(detail), new RegExp(token));
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const notes: string[] = [];
+  const d = new Discovery({} as never, (async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    });
+  }) as typeof fetch);
+  const resolved = await d.resolvePixeldrain(detail, (outcome) => notes.push(outcome));
+  assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://getcomics.org/dls/" + token);
+  assert.equal(calls[0].init?.method, "GET");
+  assert.equal(calls[0].init?.redirect, "manual");
+  assert.equal(calls[0].init?.credentials, "omit");
+  assert.equal(calls[0].init?.headers, undefined);
+  assert.deepEqual(notes, []);
+  assert.doesNotMatch(JSON.stringify(resolved), new RegExp(token));
+});
+
+test("GetComics button validation rejects deceptive labels, hosts and redirect targets", async () => {
+  const token = "opaque-secret-token-123456";
+  const cases = [
+    '<a href="https://getcomics.org/dls/' + token + '">MEGA</a>',
+    '<a href="https://evil.example/dls/' + token + '">PIXELDRAIN</a>',
+    '<a href="https://user:pass@getcomics.org/dls/' + token + '">PIXELDRAIN</a>',
+    '<a href="https://getcomics.org/dls/' + token + '?next=1">PIXELDRAIN</a>',
+  ];
+  for (const html of cases) {
+    assert.throws(() => details(comic("Absolute Batman #1 (2024)"), html), /LAYOUT_CHANGED/);
+  }
+  const detail = details(
+    comic("Absolute Batman #25 (2026)"),
+    '<a href="https://getcomics.org/dls/' + token + '">PIXELDRAIN</a>',
+  );
+  const badRedirects = [
+    new Response(null, {
+      status: 200,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    }),
+    new Response(null, {
+      status: 301,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    }),
+    new Response(null, {
+      status: 302,
+      headers: { location: "http://pixeldrain.com/u/AbCd1234" },
+    }),
+    new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com.evil.example/u/AbCd1234" },
+    }),
+    new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234?download=1" },
+    }),
+    new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/id/extra" },
+    }),
+    new Response(null, { status: 302, headers: { location: "/u/AbCd1234" } }),
+  ];
+  for (const response of badRedirects) {
+    let calls = 0;
+    const notes: string[] = [];
+    const d = new Discovery({} as never, (async () => {
+      calls++;
+      return response;
+    }) as typeof fetch);
+    const resolved = await d.resolvePixeldrain(detail, (outcome) => notes.push(outcome));
+    assert.deepEqual(resolved.mirrors, []);
+    assert.equal(calls, 1);
+    assert.ok(notes.length > 0);
+    assert.doesNotMatch(JSON.stringify({ resolved, notes }), new RegExp(token));
+  }
+});
+
+test("direct PixelDrain links remain mirrors alongside a validated button", async () => {
+  const detail = details(
+    comic("Absolute Batman #25 (2026)"),
+    '<a href="https://pixeldrain.com/u/Existing1">mirror</a><a href="https://getcomics.org/dls/token12345">PIXELDRAIN</a>',
+  );
+  assert.deepEqual(detail.mirrors, ["pixeldrain:Existing1"]);
+  const calls: string[] = [];
+  const d = new Discovery({} as never, (async (input) => {
+    calls.push(String(input));
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/Button123" },
+    });
+  }) as typeof fetch);
+  const resolved = await d.resolvePixeldrain(detail);
+  assert.deepEqual(resolved.mirrors, ["pixeldrain:Button123", "pixeldrain:Existing1"]);
+  assert.equal(calls.length, 1);
+});
+
+function fakeDiscoveryState(
+  options: { cooldown?: boolean; budget?: boolean; delay?: number } = {},
+) {
+  const calls: { sql: string; params?: unknown[] }[] = [];
+  const cache = new Map<string, unknown>();
+  const successes: unknown[][] = [];
+  const failures: unknown[][] = [];
+  let alerts = 0;
+  const handle = async (sql: string, params: unknown[] = []) => {
+    calls.push({ sql, params });
+    if (sql.startsWith("select payload from search_cache"))
+      return cache.has(String(params[0]))
+        ? { rowCount: 1, rows: [{ payload: cache.get(String(params[0])) }] }
+        : { rowCount: 0, rows: [] };
+    if (sql.startsWith("select 1 from discovery_health"))
+      return { rowCount: options.cooldown ? 1 : 0, rows: options.cooldown ? [{}] : [] };
+    if (sql.startsWith("insert into acquisition_budget"))
+      return {
+        rowCount: options.budget ? 0 : 1,
+        rows: options.budget ? [] : [{ used: 1 }],
+      };
+    if (sql.startsWith("insert into discovery_clock"))
+      return { rowCount: 1, rows: [{ delay: options.delay ?? 0 }] };
+    if (sql.startsWith("insert into discovery_health(provider,last_success)")) {
+      successes.push(params);
+      return { rowCount: 1, rows: [] };
+    }
+    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
+      failures.push(params);
+      return { rowCount: 1, rows: [{ failures: params[2] }] };
+    }
+    if (sql.startsWith("insert into search_cache")) {
+      cache.set(String(params[0]), JSON.parse(String(params[1])));
+      return { rowCount: 1, rows: [] };
+    }
+    if (sql.startsWith("delete from search_cache")) return { rowCount: 0, rows: [] };
+    if (sql.startsWith("insert into search_alerts")) {
+      alerts++;
+      return { rowCount: 1, rows: [] };
+    }
+    throw Error("UNEXPECTED_SQL " + sql);
+  };
+  return {
+    state: {
+      pool: { query: handle },
+      tx: async <T>(fn: (db: { query: typeof handle }) => Promise<T>) => fn({ query: handle }),
+    },
+    calls,
+    cache,
+    successes,
+    failures,
+    alerts: () => alerts,
+  };
+}
+
+test("detail cache version invalidates stale v1 entries before resolving buttons", async () => {
+  const url = "https://getcomics.org/comics/absolute-batman-25/";
+  const oldKey = digest("v1/getcomics-detail/" + url);
+  const mock = fakeDiscoveryState();
+  mock.cache.set(oldKey, [{ provider: "getcomics", ref: "/comics/stale/", name: "stale" }]);
+  let fetches = 0;
+  const d = new Discovery(mock.state as never, (async () => {
+    fetches++;
+    return new Response("<rss></rss>", { status: 200 });
+  }) as unknown as typeof fetch);
+  const parsed = [comic("Absolute Batman #25 (2026)")];
+  const hits = await d.fetchPage("detail-request", "getcomics-detail", url, () => parsed);
+  assert.deepEqual(hits, parsed);
+  assert.equal(fetches, 1);
+  assert.equal(mock.successes.length, 1);
+  const stored = mock.calls.find((call) => call.sql.startsWith("insert into search_cache"));
+  assert.ok(stored);
+  assert.notEqual(stored.params?.[0], oldKey);
+  assert.equal(mock.cache.has(String(stored.params?.[0])), true);
+});
+
+test("transient PixelDrain redirect failures are not cached or marked healthy", async () => {
+  const url = "https://getcomics.org/comics/absolute-batman-25/";
+  const token = "opaque-secret-token-123456";
+  const html = '<a href="https://getcomics.org/dls/' + token + '">PIXELDRAIN</a>';
+  let mode: "network" | "503" = "network";
+  const httpCalls: string[] = [];
+  const mock = fakeDiscoveryState();
+  const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+    httpCalls.push(String(input));
+    if (String(input) === url) return new Response(html, { status: 200 });
+    if (mode === "network") throw new Error("connection reset");
+    return new Response(null, { status: 503 });
+  }) as typeof fetch);
+  const request = crypto.randomUUID();
+  const target = comic("Absolute Batman #25 (2026)", "/comics/absolute-batman-25/");
+  const fetchDetail = () =>
+    d.fetchPage(
+      request,
+      "getcomics-detail",
+      url,
+      async (body) => [
+        await d.resolvePixeldrain(details(target, body), undefined, {
+          request,
+          provider: "getcomics-detail",
+        }),
+      ],
+      { Authorization: "not-forwarded-to-buttons" },
+    );
+  await assert.rejects(fetchDetail(), /PROVIDER_HTTP/);
+  assert.equal(httpCalls.length, 2);
+  assert.equal(mock.successes.length, 0);
+  assert.equal(mock.cache.size, 0);
+  assert.ok(!mock.calls.some((call) => call.sql.startsWith("insert into search_cache")));
+  assert.equal(mock.failures.length, 1);
+  assert.deepEqual(mock.failures[0].slice(0, 2), ["getcomics-detail", "PROVIDER_HTTP"]);
+  const budgets = mock.calls.filter((call) =>
+    call.sql.startsWith("insert into acquisition_budget"),
+  );
+  const clocks = mock.calls.filter((call) => call.sql.startsWith("insert into discovery_clock"));
+  assert.equal(budgets.length, 2);
+  assert.equal(clocks.length, 2);
+  assert.deepEqual(budgets[1].params?.slice(0, 2), ["getcomics", request]);
+  assert.equal(clocks[1].params?.[0], "getcomics");
+
+  mode = "503";
+  mock.failures.length = 0;
+  await assert.rejects(fetchDetail(), /RATE_LIMIT/);
+  assert.equal(mock.successes.length, 0);
+  assert.equal(mock.cache.size, 0);
+  assert.equal(mock.failures.length, 1);
+  assert.deepEqual(mock.failures[0].slice(0, 2), ["getcomics-detail", "RATE_LIMIT"]);
+  assert.ok(Number(mock.failures[0][3]) >= 3600);
+});
+
+test("PixelDrain button resolution respects clock, budget and cooldown", async () => {
+  const token = "opaque-secret-token-123456";
+  const detail = details(
+    comic("Absolute Batman #25 (2026)"),
+    '<a href="https://getcomics.org/dls/' + token + '">PIXELDRAIN</a>',
+  );
+  const request = crypto.randomUUID();
+  for (const [option, code] of [
+    ["cooldown", "COOLDOWN"],
+    ["budget", "BUDGET"],
+  ] as const) {
+    const mock = fakeDiscoveryState({ [option]: true });
+    let fetches = 0;
+    const d = new Discovery(mock.state as never, (async () => {
+      fetches++;
+      return new Response(null, { status: 302 });
+    }) as unknown as typeof fetch);
+    await assert.rejects(
+      d.resolvePixeldrain(detail, undefined, { request, provider: "getcomics-detail" }),
+      new RegExp(code),
+    );
+    assert.equal(fetches, 0);
+    const cooldown = mock.calls.find((call) =>
+      call.sql.startsWith("select 1 from discovery_health"),
+    );
+    assert.ok(cooldown);
+    assert.deepEqual(cooldown.params, ["getcomics-detail", "getcomics"]);
+  }
+  const mock = fakeDiscoveryState({ delay: 25 });
+  let fetches = 0;
+  const d = new Discovery(mock.state as never, (async () => {
+    fetches++;
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    });
+  }) as unknown as typeof fetch);
+  const started = Date.now();
+  const resolved = await d.resolvePixeldrain(detail, undefined, {
+    request,
+    provider: "getcomics-detail",
+  });
+  assert.ok(Date.now() - started >= 20);
+  assert.equal(fetches, 1);
+  assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
+  const budget = mock.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"));
+  assert.deepEqual(budget?.params?.slice(0, 2), ["getcomics", request]);
+  const clock = mock.calls.find((call) => call.sql.startsWith("insert into discovery_clock"));
+  assert.equal(clock?.params?.[0], "getcomics");
+});
