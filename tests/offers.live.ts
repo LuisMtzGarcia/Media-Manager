@@ -5,7 +5,9 @@ import { Storage } from "../packages/core/storage";
 import { localEntries, offerFile, installSamples, samples } from "../packages/core/local-offers";
 import { Requests } from "../packages/core/requests";
 import { generateBook } from "../packages/core/books";
+import { normalizeBook } from "../packages/core/book-normalize";
 import { catalog } from "../packages/core/catalog";
+import { Releases } from "../packages/core/releases";
 import { Searches } from "../packages/core/search";
 import { Acquisition } from "../packages/core/acquire";
 import { Discovery } from "../packages/core/discovery";
@@ -165,4 +167,105 @@ test("owned movie offers import with missing or unverified subtitles while anime
     const animeOffer = await offerFile(s, storage, animeOwned.request, 1, anime.file, anime.proof);
     assert.equal(animeOffer.sha256, anime.sha256);
     assert.equal((await localEntries(s, animeOwned.request, animeOwned.title.id)).length, 1);
+  }));
+
+test("verified English volume offers cover requested chapters, require pack and bind as a volume", () =>
+  isolated(async (s) => {
+    const storage = new Storage();
+    const title = {
+      ...catalog[1],
+      id: "mangabaka:owned-volume",
+      name: "Reef Garden",
+      year: 2000,
+      kind: "manga" as const,
+      aliases: [],
+      generated: false,
+    };
+    await s.tx((db) => s.put(db, title));
+    await new Releases(s).importFeed([
+      {
+        title: title.id,
+        editions: [
+          {
+            id: "viz-en-v01",
+            format: "volume",
+            volume: 1,
+            language: "en",
+            quality: 90,
+            start: 1,
+            end: 8,
+            released: "2003-05-01",
+          },
+        ],
+      },
+    ]);
+    const r = new Requests(s);
+    const request = await s
+      .tx((db) =>
+        r.accept(db, "owner", { id: title.id, season: 1, units: [1, 2, 3], follow: false }),
+      )
+      .then((reply) => reply.request as string);
+    assert.ok(request);
+    const generated = await generateBook(
+      { ...catalog[1], id: "demo-manga", name: title.name, year: title.year, generated: true },
+      1,
+    );
+    const data = await normalizeBook(generated, title, 1, true);
+    const leaf = digest(data) + ".cbz";
+    await storage.publish(["Downloads", "Complete"], leaf, data);
+    await assert.rejects(offerFile(s, storage, request, 1, leaf), /VOLUME_MANIFEST_REQUIRED/);
+    await assert.rejects(
+      offerFile(s, storage, request, 1, leaf, "volume-unknown"),
+      /VOLUME_REQUIRED/,
+    );
+    const offered = await offerFile(s, storage, request, 1, leaf, "volume-viz-en-v01");
+    assert.equal(offered.sha256, digest(data));
+    const [entry] = await localEntries(s, request, title.id);
+    assert.equal(entry.sidecar, "volume-viz-en-v01");
+    const engine = new Searches(
+      s,
+      new Acquisition(s, storage),
+      new Discovery(s, async () => assert.fail("unexpected external request")),
+    );
+    const ask = (msg: string) => r.handle("owner", crypto.randomUUID(), msg);
+    await engine.run(request);
+    const key = (await s.pool.query("select key from discoveries where request=$1", [request]))
+      .rows[0].key;
+    assert.match((await ask("/results " + request)).text, /To allow extras use \/pack/);
+    await ask("/pack " + request + " " + key);
+    await engine.run(request);
+    assert.match((await ask("/results " + request)).text, /Approve once with \/approve/);
+    await ask("/approve " + request + " " + key);
+    await engine.run(request);
+    assert.match((await ask("/results " + request)).text, /\/acquire/);
+    await ask("/acquire " + request);
+    await engine.run(request);
+    const source = (
+      await s.pool.query(
+        "select asset,volume_number,edition_id,s.hash from sources s where s.asset in (select id from assets where title=$1 and unit=1)",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(source.volume_number, 1);
+    assert.equal(source.edition_id, "viz-en-v01");
+    assert.equal(source.hash, digest(data));
+    const states = (
+      await s.pool.query("select unit,state,covered_by from assets where title=$1 order by unit", [
+        title.id,
+      ])
+    ).rows;
+    assert.deepEqual(
+      states.map((row) => [row.unit, row.state]),
+      [
+        [1, "queued"],
+        [2, "covered"],
+        [3, "covered"],
+        [4, "covered"],
+        [5, "covered"],
+        [6, "covered"],
+        [7, "covered"],
+        [8, "covered"],
+      ],
+    );
+    assert.ok(states.slice(1).every((row) => row.covered_by === source.asset));
   }));

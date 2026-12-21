@@ -39,6 +39,26 @@ export async function localEntries(state: State, request: string, title: string)
   if (parsed.some((g) => g.title !== title || g.via.type !== "local")) throw Error("BAD_MANIFEST");
   return parsed;
 }
+type Volume = { volume_number: number; first_unit: number; last_unit: number };
+export async function verifiedVolume(
+  state: State,
+  title: Title,
+  unit: number,
+  sidecar?: string,
+): Promise<(Volume & { edition: string }) | undefined> {
+  if (!sidecar?.startsWith("volume-")) return undefined;
+  if (title.kind !== "manga") throw Error("BAD_MANIFEST");
+  const edition = sidecar.slice(7);
+  if (!/^[A-Za-z0-9._-]{1,90}$/.test(edition)) throw Error("BAD_MANIFEST");
+  const volume = (
+    await state.pool.query<Volume>(
+      "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 and $3 between first_unit and last_unit",
+      [title.id, edition, unit],
+    )
+  ).rows[0];
+  if (!volume) throw Error("VOLUME_REQUIRED");
+  return { ...volume, edition };
+}
 export async function offerFile(
   state: State,
   storage: Storage,
@@ -66,7 +86,9 @@ export async function offerFile(
   ).rows[0];
   if (!target) throw Error("NO_PENDING_SEARCH");
   const t: Title = target.data;
-  if (t.volumesOnly || sidecar?.startsWith("volume-")) throw Error("VOLUME_MANIFEST_REQUIRED");
+  if (t.kind !== "manga" && sidecar?.startsWith("volume-")) throw Error("BAD_MANIFEST");
+  const volume = await verifiedVolume(state, t, unit, sidecar);
+  if (t.volumesOnly && !volume) throw Error("VOLUME_MANIFEST_REQUIRED");
   const src = await storage.intake(file);
   const sha256 = await fileHash(src.path);
   if (!["movie", "comic", "manga"].includes(t.kind) && !sidecar) throw Error("BAD_MANIFEST");
@@ -82,7 +104,13 @@ export async function offerFile(
   const prepared = await prepare(
     storage,
     target,
-    { hash: sha256, size_bytes: String(src.bytes), source_name: file, evidence: proof },
+    {
+      hash: sha256,
+      size_bytes: String(src.bytes),
+      source_name: file,
+      evidence: proof,
+      ...(volume ? { volume_number: volume.volume_number } : {}),
+    },
     false,
   );
   const keepSidecar =
