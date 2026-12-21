@@ -843,13 +843,13 @@ export function createLocalDvTools(options: { run?: DvRunner } = {}): DvTools {
     },
     async extractRpu(file, out) {
       await run("dovi", ["extract-rpu", "-i", file, "-o", out], {
-        timeoutMs: 20 * 60_000,
+        timeoutMs: 3 * 60 * 60_000,
         maxBuffer: MAX_RPU_SUMMARY_BYTES,
       });
     },
     async extractNormalizedRpu(file, out) {
       await run("dovi", ["-m", "2", "extract-rpu", "-i", file, "-o", out], {
-        timeoutMs: 20 * 60_000,
+        timeoutMs: 3 * 60 * 60_000,
         maxBuffer: MAX_RPU_SUMMARY_BYTES,
       });
     },
@@ -924,7 +924,7 @@ export function createLocalDvTools(options: { run?: DvRunner } = {}): DvTools {
           "1",
           "-",
         ],
-        { timeoutMs: 45 * 60_000, maxBuffer: MAX_FRAME_HASH_BYTES },
+        { timeoutMs: 6 * 60 * 60_000, maxBuffer: MAX_FRAME_HASH_BYTES },
       );
       if (result.stderr.trim() !== "") throw new DvToolError();
       return parseFrameHashOutput(result.stdout);
@@ -950,7 +950,7 @@ export function createLocalDvTools(options: { run?: DvRunner } = {}): DvTools {
           "sha256",
           "-",
         ],
-        { timeoutMs: 30 * 60_000, maxBuffer: MAX_STREAM_HASH_BYTES },
+        { timeoutMs: 3 * 60 * 60_000, maxBuffer: MAX_STREAM_HASH_BYTES },
       );
       if (result.stderr.trim() !== "") throw new DvToolError();
       return parseStreamHashOutput(result.stdout);
@@ -962,7 +962,7 @@ export function createLocalDvTools(options: { run?: DvRunner } = {}): DvTools {
       await run(
         "mkvextract",
         [file, "timestamps_v2", ...specs.map((spec) => `${spec.id}:${spec.out}`)],
-        { timeoutMs: 15 * 60_000, maxBuffer: MAX_PROBE_BYTES },
+        { timeoutMs: 3 * 60 * 60_000, maxBuffer: MAX_PROBE_BYTES },
       );
       const values: number[][] = [];
       for (const spec of specs) {

@@ -413,7 +413,7 @@ test("local adapters invoke real tool binaries through argument arrays with boun
     "-o",
     "C:\\work\\source-expected.rpu",
   ]);
-  assert.ok(normalizedCall && normalizedCall.timeoutMs > 0 && normalizedCall.timeoutMs <= 20 * 60_000);
+  assert.ok(normalizedCall && normalizedCall.timeoutMs === 3 * 60 * 60_000);
   assert.ok(normalizedCall && normalizedCall.maxBuffer <= 64 * 1024 ** 2);
 
   const summary = await tools.rpuSummary("C:\\work\\source.rpu");

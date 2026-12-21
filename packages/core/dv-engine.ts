@@ -129,7 +129,7 @@ type AnalyzeResult = {
 const STAGING_ROOT = "D:\\MediaManager\\Processing";
 const DOVI_VERSION = "2.3.4";
 const MKVTOOLNIX_VERSION = "104.0";
-const LONG_TIMEOUT_MS = 30 * 60_000;
+const LONG_TIMEOUT_MS = 3 * 60 * 60_000;
 const SHORT_TIMEOUT_MS = 60_000;
 const MIB = 1024 ** 2;
 const FREE_SPACE_MARGIN = 1024 * MIB;
@@ -153,8 +153,8 @@ function toolPath(tool: DvToolName) {
 }
 
 function isLongCommand(tool: DvToolName, args: string[]) {
-  if (tool === "dovi_tool") return args.includes("convert") || args.includes("extract-rpu");
-  if (tool === "mkvextract") return args[1] === "tracks";
+  if (tool === "dovi_tool") return args.includes("convert") || args.includes("extract-rpu") || args.includes("export");
+  if (tool === "mkvextract") return args[0] !== "--version";
   if (tool === "mkvmerge") return args[0] !== "-J" && args[0] !== "--version";
   return false;
 }
