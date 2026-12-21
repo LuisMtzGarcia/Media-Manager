@@ -1,5 +1,5 @@
 import { command, control, instructions } from "./controls";
-import { Releases } from "./releases";
+import { Releases, scheduleUnits } from "./releases";
 import { FilmMetadata } from "./films";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
@@ -189,6 +189,7 @@ export class Requests {
     storage?: string,
     selected?: Title[],
   ): Promise<Reply> {
+    if (/^\/(?:un)?follow(?:\s|$)/i.test(text)) return this.monitorBook(db, actor, text);
     if (command.test(text)) return { text: await control(db, actor, text) };
     if (/^\/(start|help)$/i.test(text))
       return {
@@ -241,7 +242,7 @@ export class Requests {
     delete ctx.choices;
     const next = /\bnext season\b/i.test(text);
     const more =
-      /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|finish(?: the season)?)[.!]?$/i.test(
+      /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|complete(?: the (?:series|season|run))?|finish(?: the (?:season|series))?)[.!]?$/i.test(
         text,
       );
     const explicit = text.match(/\b(?:season\s+(\d+)|(first|second|third) season)\b/i);
@@ -298,7 +299,11 @@ export class Requests {
             ? all.filter((n) => n === Number(one[1]))
             : all;
       if (!units.length) continue;
-      const follow = more && !isXkcd(t) && ["comic", "manga", "anime", "tv"].includes(t.kind);
+      const follow =
+        more &&
+        !isXkcd(t) &&
+        ["comic", "manga", "anime", "tv"].includes(t.kind) &&
+        !(["comic", "manga"].includes(t.kind) && t.finished);
       choices.push({ id: t.id, season, units, follow });
       lines.push(
         choices.length +
@@ -327,62 +332,156 @@ export class Requests {
         " to confirm, or cancel.",
     };
   }
-  async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
-    const t = await title(db, o.id);
-    if (t.retired) return { text: "Catalog updated. Please search again." };
-    const key = [actor, t.id, o.season];
+  private async monitorBook(db: PoolClient, actor: string, text: string): Promise<Reply> {
+    const tokens = text.trim().split(/\s+/);
+    const op = tokens[0].toLowerCase();
+    const follow = op === "/follow";
+    let complete = false;
+    let id = tokens[1] ?? "";
+    if (follow && tokens.length === 3 && /^complete$/i.test(tokens[1])) {
+      complete = true;
+      id = tokens[2];
+    } else if (follow && tokens.length === 3 && /^complete$/i.test(tokens[2])) {
+      complete = true;
+    } else if (tokens.length !== 2) {
+      return { text: "Use /follow <request-id> [complete] or /unfollow <request-id>." };
+    }
+    if (!/^[a-f0-9-]{8,36}$/i.test(id))
+      return { text: "Use a confirmed request ID from /searches." };
+    const found = await db.query(
+      "select r.id,r.title,r.season,r.units,t.data from requests r join titles t on t.id=r.title where r.actor=$1 and r.id::text like $2 order by r.created limit 2",
+      [actor, id.toLowerCase() + "%"],
+    );
+    if (found.rowCount !== 1)
+      return {
+        text:
+          found.rowCount && found.rowCount > 1
+            ? "Request ID is ambiguous. Use a longer ID from /searches."
+            : "No matching confirmed request. Use /searches for your request ID.",
+      };
+    const row = found.rows[0];
+    const t: Title = row.data;
+    if (!["comic", "manga"].includes(t.kind))
+      return { text: "Following is only available for confirmed manga or comic requests." };
+    const key = [actor, row.title, row.season];
+    if (!follow) {
+      await db.query(
+        "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped',now()) on conflict(actor,title,season) do update set state='stopped',complete=false,checked=now(),error=null",
+        key,
+      );
+      return { text: "Stopped monitoring. " + label(t) };
+    }
+    const season = Number(row.season);
+    if (t.finished) {
+      if (!complete) {
+        return {
+          text:
+            label(t) +
+            " is finished. Use /follow " +
+            String(row.id).slice(0, 8) +
+            " complete to request all known units.",
+        };
+      }
+      const scheduled = await scheduleUnits(
+        db,
+        t,
+        actor,
+        season,
+        sample(t, season, true),
+        false,
+      );
+      await db.query(
+        "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'finished',$4,false,now()) on conflict(actor,title,season) do update set state='finished',seen=excluded.seen,complete=false,checked=now(),error=null",
+        [...key, scheduled.units],
+      );
+      return {
+        ...(scheduled.request ? { request: scheduled.request } : {}),
+        text:
+          (scheduled.units.length
+            ? "Complete request queued. "
+            : "Already requested. ") +
+          label(t) +
+          " is finished; monitoring is not needed.",
+      };
+    }
     await db.query(
       "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
       key,
     );
-    const progress = (
+    const current = (
       await db.query(
-        "select requested from follows where actor=$1 and title=$2 and season=$3 for update",
+        "select enabled from follows where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
-    const units = o.units.filter((n) => !progress.requested.includes(n));
-    await db.query(
-      "update follows set requested=requested||$4::int[],enabled=enabled or $5,checked=now() where actor=$1 and title=$2 and season=$3",
-      [...key, units, o.follow],
-    );
-    if (!units.length) return { text: "Already requested." + (o.follow ? " Monitoring enabled." : "") };
-    const request = (
-      await db.query("insert into requests(actor,title,season,units) values($1,$2,$3,$4) returning id", [
-        ...key,
-        units,
-      ])
-    ).rows[0].id;
-    const status = t.generated || isXkcd(t) ? "queued" : "needs_source";
-    await db.query(
-      "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
-      [t.id, o.season, units, status],
-    );
-    const known = await db.query(
-      "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
-      [t.id, o.season, units],
-    );
-    const available = known.rows.filter((x) => x.state === "available").map((x) => x.unit);
-    if (available.length)
+    const monitor = (
       await db.query(
-        "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
-        [...key, available],
+        "select state from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        key,
+      )
+    ).rows[0];
+    if (complete) {
+      const scheduled = await scheduleUnits(
+        db,
+        t,
+        actor,
+        season,
+        sample(t, season, true),
+        true,
       );
-    const discover = status === "needs_source" && known.rows.some((a) => a.state === "needs_source");
-    if (discover) await db.query("insert into searches(request) values($1)", [request]);
-    await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',true,now()) on conflict(actor,title,season) do update set state=case when book_monitors.state in ('pending','active') then book_monitors.state else 'pending' end,seen=case when book_monitors.state in ('pending','active') then book_monitors.seen else '{}' end,complete=true,checked=now(),error=null",
+        key,
+      );
+      return {
+        ...(scheduled.request ? { request: scheduled.request } : {}),
+        text:
+          (scheduled.units.length
+            ? "Complete request queued. "
+            : "Already requested. ") +
+          "Monitoring enabled. Following " +
+          label(t) +
+          ".",
+      };
+    }
+    if (current?.enabled && (monitor?.state === "active" || monitor?.state === "pending"))
+      return { text: "Already following " + label(t) + "." };
+    await db.query(
+      "update follows set enabled=true,checked=now() where actor=$1 and title=$2 and season=$3",
+      key,
+    );
+    await db.query(
+      "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',false,now()) on conflict(actor,title,season) do update set state='pending',seen='{}',complete=false,checked=now(),error=null",
+      key,
+    );
+    return { text: "Monitoring enabled. Following " + label(t) + "." };
+  }
+  async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
+    const t = await title(db, o.id);
+    if (t.retired) return { text: "Catalog updated. Please search again." };
+    const scheduled = await scheduleUnits(db, t, actor, o.season, o.units, o.follow);
+    if (!scheduled.units.length)
+      return { text: "Already requested." + (o.follow ? " Monitoring enabled." : "") };
     return {
-      request,
+      request: scheduled.request,
       text:
         label(t) +
         " · " +
-        units.join(", ") +
+        scheduled.units.join(", ") +
         " · " +
-        (available.length === units.length
+        (scheduled.available.length === scheduled.units.length
           ? "already in library"
           : t.generated || isXkcd(t)
             ? "queued"
-            : discover
+            : scheduled.discover
               ? "searching · use /searches for progress"
               : "already processing"),
     };
@@ -391,7 +490,7 @@ export class Requests {
     return this.state.tx(async (db) => {
       const rows = (
         await db.query(
-          "select f.*,t.data from follows f join titles t on t.id=f.title where f.enabled and f.checked<now()-interval '1 hour' order by checked limit 50 for update of f skip locked",
+          "select f.*,t.data from follows f join titles t on t.id=f.title where f.enabled and f.checked<now()-interval '1 hour' and not exists(select 1 from book_monitors m where m.actor=f.actor and m.title=f.title and m.season=f.season) order by checked limit 50 for update of f skip locked",
         )
       ).rows;
       for (const r of rows)

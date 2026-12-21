@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
+import type { PoolClient } from "pg";
 import { z } from "zod";
 import type { State } from "./state";
-import type { Title } from "./catalog";
+import { isXkcd, sample, type Title } from "./catalog";
 import { AnimeMetadata } from "./anime";
 import { bounded } from "./providers";
 import { coverage } from "./books";
@@ -65,6 +66,98 @@ export function chooseEditions(items: EditionInput[], manga: boolean, day = toda
   const list = eligible.map((x) => ({ ...x, volume: x.format === "volume", language: "en" }));
   return coverage(list, []).chosen;
 }
+export type BookUnitDiscovery = (title: Title, http: typeof fetch) => Promise<number[]>;
+export type ScheduledUnits = {
+  request?: string;
+  units: number[];
+  available: number[];
+  discover: boolean;
+  status: "queued" | "needs_source";
+};
+// Shared by confirmed chat requests and book monitor releases. Normal acquisition
+// still decides every source permission, approval and transfer.
+export async function scheduleUnits(
+  db: PoolClient,
+  t: Title,
+  actor: string,
+  season: number,
+  candidates: number[],
+  follow: boolean,
+): Promise<ScheduledUnits> {
+  const key = [actor, t.id, season];
+  await db.query(
+    "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
+    key,
+  );
+  const progress = (
+    await db.query(
+      "select requested from follows where actor=$1 and title=$2 and season=$3 for update",
+      key,
+    )
+  ).rows[0];
+  const units = candidates.filter((n) => !progress.requested.includes(n));
+  await db.query(
+    "update follows set requested=requested||$4::int[],enabled=enabled or $5,checked=now() where actor=$1 and title=$2 and season=$3",
+    [...key, units, follow],
+  );
+  const status = t.generated || isXkcd(t) ? "queued" : "needs_source";
+  if (!units.length) return { units, available: [], discover: false, status };
+  const request = (
+    await db.query("insert into requests(actor,title,season,units) values($1,$2,$3,$4) returning id", [
+      ...key,
+      units,
+    ])
+  ).rows[0].id as string;
+  await db.query(
+    "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
+    [t.id, season, units, status],
+  );
+  const known = await db.query(
+    "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+    [t.id, season, units],
+  );
+  const available = known.rows
+    .filter((x: { state: string }) => x.state === "available")
+    .map((x: { unit: number }) => x.unit);
+  if (available.length)
+    await db.query(
+      "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
+      [...key, available],
+    );
+  const discover = status === "needs_source" && known.rows.some((a: { state: string }) => a.state === "needs_source");
+  if (discover) await db.query("insert into searches(request) values($1)", [request]);
+  await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
+  return { request, units, available, discover, status };
+}
+type BookDiscoveryModule = { discoverBookUnits?: BookUnitDiscovery };
+async function loadBookDiscovery(): Promise<BookUnitDiscovery | undefined> {
+  const specifier = "./book-feed.js";
+  try {
+    const module = (await import(specifier)) as BookDiscoveryModule;
+    return typeof module.discoverBookUnits === "function" ? module.discoverBookUnits : undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") return undefined;
+    throw error;
+  }
+}
+function discoveredUnits(input: unknown) {
+  if (!Array.isArray(input)) throw Error("BAD_BOOK_FEED");
+  const units = new Set<number>();
+  for (const value of input) {
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 1 ||
+      value > 100000
+    )
+      throw Error("BAD_BOOK_FEED");
+    units.add(value);
+  }
+  return [...units].sort((a, b) => a - b);
+}
+type BookDueRow = { actor: string; title: string; season: number; data: Title };
+type BookMonitorRow = { state: string; seen: number[] | null; complete: boolean };
 export async function recordProgress(
   state: State,
   id: string,
@@ -98,6 +191,7 @@ export class Releases {
   constructor(
     private state: State,
     private http: typeof fetch = fetch,
+    private bookDiscovery?: BookUnitDiscovery,
   ) {}
   async importFeed(input: unknown) {
     const entries = feed.parse(input);
@@ -189,6 +283,134 @@ export class Releases {
     });
     return result;
   }
+  private async applyBookCheck(
+    db: PoolClient,
+    row: BookDueRow,
+    units: number[] | undefined,
+    failure?: string,
+  ) {
+    const key = [row.actor, row.title, row.season];
+    const follow = (
+      await db.query(
+        "select enabled,requested,downloaded from follows where actor=$1 and title=$2 and season=$3 for update",
+        key,
+      )
+    ).rows[0];
+    if (!follow?.enabled) return;
+    await db.query(
+      "insert into book_monitors(actor,title,season,state) values($1,$2,$3,'pending') on conflict(actor,title,season) do nothing",
+      key,
+    );
+    const monitor: BookMonitorRow | undefined = (
+      await db.query(
+        "select state,seen,complete from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        key,
+      )
+    ).rows[0];
+    if (!monitor || !["pending", "active"].includes(monitor.state)) return;
+    const t = row.data;
+    if (failure || (!t.finished && units === undefined)) {
+      await db.query(
+        "update book_monitors set checked=now(),error=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, failure ?? "BOOK_FEED_UNAVAILABLE"],
+      );
+      await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
+      return;
+    }
+    const seen = (monitor.seen ?? []).map(Number);
+    if (t.finished) {
+      // Finished series are finite. Only an explicit complete request expands known units.
+      const complete = monitor.complete ? sample(t, row.season, true) : [];
+      if (complete.length) await scheduleUnits(db, t, row.actor, row.season, complete, false);
+      await db.query(
+        "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "update book_monitors set state='finished',complete=false,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+        [...key, [...new Set([...seen, ...complete])].sort((a, b) => a - b)],
+      );
+      return;
+    }
+    const feed = units ?? [];
+    const pending = monitor.state === "pending";
+    const known = new Set([
+      ...((follow.requested as number[] | null) ?? []).map(Number),
+      ...((follow.downloaded as number[] | null) ?? []).map(Number),
+    ]);
+    const baseline = new Set([...seen, ...(pending ? [...known, ...feed] : [])]);
+    const candidates = monitor.complete
+      ? feed
+      : pending
+        ? []
+        : feed.filter((unit) => !baseline.has(unit) && !seen.includes(unit));
+    let request: string | undefined;
+    if (candidates.length) {
+      request = (await scheduleUnits(db, t, row.actor, row.season, candidates, true)).request;
+    }
+    const merged = [...new Set([...baseline, ...feed])].sort((a, b) => a - b);
+    await db.query(
+      "update book_monitors set state='active',seen=$4,complete=false,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+      [...key, merged],
+    );
+    if (!request)
+      await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
+  }
+  async checkBooks() {
+    const due = await this.state.pool.query<BookDueRow>(`
+      select f.actor,f.title,f.season,t.data from follows f join titles t on t.id=f.title
+      where f.enabled and t.data->>'kind' in ('comic','manga')
+        and t.data->>'retired' is null
+        and (f.checked is null or f.checked<now()-interval '1 hour')
+        and exists(select 1 from book_monitors m where m.actor=f.actor and m.title=f.title and m.season=f.season and m.state in ('pending','active'))
+      order by f.checked nulls first,f.title,f.actor limit 30`);
+    if (!due.rowCount) return 0;
+    const discover = this.bookDiscovery ?? (await loadBookDiscovery());
+    if (!discover) {
+      for (const row of due.rows) {
+        await this.state.pool.query(
+          "update follows set checked=now() where actor=$1 and title=$2 and season=$3",
+          [row.actor, row.title, row.season],
+        );
+        await this.state.pool.query(
+          "update book_monitors set checked=now(),error='BOOK_FEED_UNAVAILABLE' where actor=$1 and title=$2 and season=$3",
+          [row.actor, row.title, row.season],
+        );
+      }
+      return 0;
+    }
+    const groups = new Map<string, { title: Title; rows: BookDueRow[] }>();
+    for (const row of due.rows) {
+      const group = groups.get(row.title) ?? { title: row.data, rows: [] };
+      group.rows.push(row);
+      groups.set(row.title, group);
+    }
+    let checked = 0;
+    for (const group of groups.values()) {
+      let units: number[] | undefined;
+      let failure: string | undefined;
+      if (!group.title.finished) {
+        try {
+          units = discoveredUnits(await discover(group.title, this.http));
+        } catch (error) {
+          failure =
+            error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+              ? error.message
+              : "BOOK_FEED_FAILED";
+          await this.state.event("METADATA_FAILED", undefined, "book-feed");
+        }
+      }
+      for (const row of group.rows) {
+        try {
+          await this.state.tx(async (db) => this.applyBookCheck(db, row, units, failure));
+          checked++;
+        } catch {
+          await this.state.event("METADATA_FAILED", undefined, "book-feed");
+        }
+      }
+    }
+    return checked;
+  }
   async checkAnime() {
     const due = await this.state.pool.query<{ title: string }>(`
       select distinct f.title,c.checked from follows f
@@ -240,6 +462,11 @@ export class Releases {
       await this.checkAnime();
     } catch {
       await this.state.event("METADATA_FAILED", undefined, "anilist");
+    }
+    try {
+      await this.checkBooks();
+    } catch {
+      await this.state.event("METADATA_FAILED", undefined, "book-feed");
     }
     if (!process.env.TMDB_TOKEN) return;
     const rows = await this.state.pool.query(
