@@ -26,8 +26,12 @@ type Fixture = {
   transformOutputMkv?: (mkv: Record<string, unknown>, io: MemoryIo) => Record<string, unknown>;
   sourceRpu: unknown;
   outputRpu: unknown;
+  sourceRpuText?: string;
+  outputRpuText?: string;
   sourceSummary: string;
   outputSummary: string;
+  availableBytes: number;
+  failError?: string;
   sourceTimestamps: Record<number, string>;
   outputTimestamps: Record<number, string>;
   chaptersXml: string;
@@ -150,9 +154,27 @@ function makeProbe(dv?: Parameters<typeof dvSide>[0], videoExtras: Record<string
   };
 }
 
-function rpus(count: number, profile: number, elType?: string | null) {
+type CmKind = "29" | "40" | "both" | "none";
+
+function cmMetadata(kind: CmKind) {
+  return {
+    compressed: false,
+    cmv29_metadata:
+      kind === "29" || kind === "both"
+        ? { num_ext_blocks: 1, ext_metadata_blocks: [{ Level1: {} }] }
+        : null,
+    cmv40_metadata:
+      kind === "40" || kind === "both"
+        ? { num_ext_blocks: 1, ext_metadata_blocks: [{ Level8: {} }] }
+        : null,
+  };
+}
+
+function rpus(count: number, profile: number, elType?: string | null, cm: CmKind = "29") {
   return Array.from({ length: count }, () =>
-    elType === undefined ? { dovi_profile: profile } : { dovi_profile: profile, el_type: elType },
+    elType === undefined
+      ? { dovi_profile: profile, vdr_dm_data: cmMetadata(cm) }
+      : { dovi_profile: profile, el_type: elType, vdr_dm_data: cmMetadata(cm) },
   );
 }
 
@@ -186,6 +208,7 @@ function defaults(): Fixture {
     outputRpu: rpus(3, 8, null),
     sourceSummary: summary(3),
     outputSummary: summary(3),
+    availableBytes: 64 * 1024 ** 3,
     sourceTimestamps: { 0: VIDEO_TS, 1: AUDIO_TS, 2: SUB_TS },
     outputTimestamps: { 0: VIDEO_TS, 1: AUDIO_TS, 2: SUB_TS },
     chaptersXml: CHAPTERS_XML,
@@ -203,6 +226,11 @@ class MemoryIo implements DvIo {
   entries = new Map<string, Entry>();
   calls: { tool: DvToolName; args: string[] }[] = [];
   events: string[] = [];
+  availableBytes = 64 * 1024 ** 3;
+  chunkPattern: number[] = [];
+  readFileCalls: string[] = [];
+  streamFileCalls: string[] = [];
+  freeBytesCalls: string[] = [];
   handler: (
     tool: DvToolName,
     args: string[],
@@ -279,7 +307,30 @@ class MemoryIo implements DvIo {
   }
 
   async readFile(path: string) {
+    this.readFileCalls.push(path);
     return this.fileEntry(path).content.toString("utf8");
+  }
+
+  async *streamFile(path: string) {
+    this.streamFileCalls.push(path);
+    const text = this.fileEntry(path).content.toString("utf8");
+    if (!this.chunkPattern.length) {
+      yield text;
+      return;
+    }
+    let offset = 0;
+    let index = 0;
+    while (offset < text.length) {
+      const size = Math.max(1, this.chunkPattern[index % this.chunkPattern.length]);
+      yield text.slice(offset, offset + size);
+      offset += size;
+      index++;
+    }
+  }
+
+  async freeBytes(path: string) {
+    this.freeBytesCalls.push(path);
+    return this.availableBytes;
   }
 
   async unlink(path: string) {
@@ -321,7 +372,8 @@ function setup(overrides: Partial<Fixture> = {}) {
   const fixture = { ...defaults(), ...overrides };
   const sourceHash = sha256(fixture.sourceContent);
   const io = new MemoryIo(async (tool, args, current) => {
-    if (fixture.fail?.(tool, args, current)) throw new Error(`mock ${tool} failure`);
+    if (fixture.fail?.(tool, args, current))
+      throw new Error(fixture.failError ?? `mock ${tool} failure`);
     if (args.includes("--version") || args.includes("-version")) {
       if (tool === "ffprobe") return { stdout: fixture.versions.ffprobe, stderr: "" };
       if (tool === "dovi_tool") return { stdout: fixture.versions.dovi_tool, stderr: "" };
@@ -379,10 +431,11 @@ function setup(overrides: Partial<Fixture> = {}) {
         const input = args[args.indexOf("-i") + 1];
         const data = args[args.indexOf("-d") + 1];
         const out = data.slice("all=".length);
-        current.createFile(
-          out,
-          JSON.stringify(input.includes("verify-output") ? fixture.outputRpu : fixture.sourceRpu),
-        );
+        const isVerify = input.includes("verify-output");
+        const text = isVerify
+          ? (fixture.outputRpuText ?? JSON.stringify(fixture.outputRpu))
+          : (fixture.sourceRpuText ?? JSON.stringify(fixture.sourceRpu));
+        current.createFile(out, text);
         return { stdout: "", stderr: "" };
       }
       if (args[0] === "info") {
@@ -410,6 +463,7 @@ function setup(overrides: Partial<Fixture> = {}) {
     }
     throw new Error(`unhandled mock command ${tool} ${args.join(" ")}`);
   });
+  io.availableBytes = fixture.availableBytes;
   io.putFile(SOURCE, fixture.sourceContent);
   io.putDir(WORK);
   return { io, fixture, sourceHash };
@@ -549,7 +603,7 @@ test("inspect fails closed to unknown on ambiguous, unsupported or malformed Dol
         sourceRpu: rpus(3, 7, "MEL"),
       },
     ],
-    ["mixed MEL FEL", { sourceRpu: [{ dovi_profile: 7, el_type: "MEL" }, ...rpus(2, 7, "FEL")] }],
+    ["mixed MEL FEL", { sourceRpu: [...rpus(1, 7, "MEL"), ...rpus(2, 7, "FEL")] }],
     ["RPU count mismatch", { sourceRpu: rpus(2, 7, "MEL") }],
     ["RPU profile disagrees", { sourceRpu: rpus(3, 8, "MEL") }],
     ["RPU el_type unknown", { sourceRpu: rpus(3, 7, "UNKNOWN") }],
@@ -621,6 +675,254 @@ test("non-Matroska and structurally invalid probes fail closed", async () => {
     fail: (tool, args) => tool === "ffprobe" && args.includes("-show_streams"),
   });
   await assert.rejects(inspectDv(SOURCE, WORK, probeFail.io), /DV_PROBE_FAILED/);
+});
+
+test("export JSON is parsed as a bounded stream across arbitrary chunk boundaries", async () => {
+  for (const pattern of [[1], [2, 3, 5], [7], [13, 1, 29], [64]]) {
+    const { io, sourceHash } = setup();
+    io.chunkPattern = pattern;
+    const result = await inspectDv(SOURCE, WORK, io);
+    assert.equal(result.profile, "7", `chunk ${pattern.join(",")}`);
+    assert.equal(result.layer, "MEL", `chunk ${pattern.join(",")}`);
+    assert.equal(result.eligible, true, `chunk ${pattern.join(",")}`);
+    assert.equal(result.sourceHash, sourceHash);
+    assert.equal(
+      io.streamFileCalls.some((path) => path.endsWith(".dv-inspect-rpu.json")),
+      true,
+    );
+    assert.equal(
+      io.readFileCalls.some((path) => path.endsWith(".dv-inspect-rpu.json")),
+      false,
+    );
+    assert.deepEqual(io.filesUnder(WORK), []);
+  }
+
+  const convertRun = setup();
+  convertRun.io.chunkPattern = [3, 1, 4, 1, 5, 9];
+  const result = await convertDv(SOURCE, WORK, convertRun.sourceHash, convertRun.io);
+  assert.equal(result.inspection.profile, "7");
+  assert.equal(
+    convertRun.io.streamFileCalls.some((path) => path.endsWith("source.rpu.json")),
+    true,
+  );
+  assert.equal(
+    convertRun.io.streamFileCalls.some((path) => path.endsWith("verify-output.rpu.json")),
+    true,
+  );
+  assert.equal(
+    convertRun.io.readFileCalls.some(
+      (path) => path.endsWith("source.rpu.json") || path.endsWith("verify-output.rpu.json"),
+    ),
+    false,
+  );
+
+  const frames = rpus(3, 7, "MEL");
+  const escaped = frames.map((item) => ({
+    ...item,
+    note: 'brace } comma , quote \\" escaped \\\\ nested {"x":1}',
+  }));
+  for (const text of [
+    `\uFEFF${JSON.stringify(frames, null, 2)}\n`,
+    `{"rpus": ${JSON.stringify(frames, null, 1)}}`,
+    JSON.stringify(escaped),
+  ]) {
+    const wrapper = setup({ sourceRpuText: text, sourceSummary: "" });
+    wrapper.io.chunkPattern = [1, 2, 9];
+    const wrappedResult = await inspectDv(SOURCE, WORK, wrapper.io);
+    assert.equal(wrappedResult.profile, "7");
+    assert.equal(wrappedResult.layer, "MEL");
+    assert.equal(wrappedResult.eligible, true);
+  }
+});
+
+test("export stream rejects malformed, truncated, mixed and mis-counted frames", async () => {
+  const valid = rpus(3, 7, "MEL");
+  const frame = (overrides: Record<string, unknown>) => ({ ...valid[0], ...overrides });
+  const cases: [string, string][] = [
+    ["truncated", JSON.stringify(valid).slice(0, -1)],
+    ["trailing garbage", `${JSON.stringify(valid)} trailing`],
+    ["missing comma", JSON.stringify(valid).replace("},{", "}{")],
+    ["empty array", "[]"],
+    ["too few frames", JSON.stringify(valid.slice(0, 2))],
+    ["too many frames", JSON.stringify([...valid, valid[0]])],
+    ["non-object frame", JSON.stringify([1, 2, 3])],
+    ["mixed profile", JSON.stringify([valid[0], frame({ dovi_profile: 8 }), valid[2]])],
+    ["mixed layer", JSON.stringify([valid[0], frame({ el_type: "FEL" }), valid[2]])],
+    ["missing dm data", JSON.stringify([valid[0], { ...valid[1], vdr_dm_data: undefined }, valid[2]])],
+    [
+      "missing cm metadata",
+      JSON.stringify([valid[0], frame({ vdr_dm_data: cmMetadata("none") }), valid[2]]),
+    ],
+    [
+      "contradictory cm metadata shape",
+      JSON.stringify([
+        valid[0],
+        frame({
+          vdr_dm_data: {
+            cmv29_metadata: { num_ext_blocks: 2, ext_metadata_blocks: [{ Level1: {} }] },
+            cmv40_metadata: null,
+          },
+        }),
+        valid[2],
+      ]),
+    ],
+    [
+      "invalid cm metadata type",
+      JSON.stringify([
+        valid[0],
+        frame({ vdr_dm_data: { cmv29_metadata: 5, cmv40_metadata: null } }),
+        valid[2],
+      ]),
+    ],
+    [
+      "oversized frame",
+      `[${JSON.stringify({
+        ...valid[0],
+        padding: "x".repeat(2 * 1024 * 1024 + 1024),
+      })}]`,
+    ],
+  ];
+  for (const [name, sourceRpuText] of cases) {
+    const { io, sourceHash } = setup({ sourceRpuText, sourceSummary: "" });
+    io.chunkPattern = [3, 7, 1];
+    const result = await inspectDv(SOURCE, WORK, io);
+    assert.equal(result.profile, "unknown", name);
+    assert.equal(result.layer, "unknown", name);
+    assert.equal(result.eligible, false, name);
+    assert.equal(result.sourceHash, sourceHash, name);
+    assert.deepEqual(io.filesUnder(WORK), [], name);
+  }
+});
+
+test("CM coverage comes from export evidence while optional human summary lines are optional", async () => {
+  const cases: [string, Partial<Fixture>][] = [
+    ["summary lines absent", { sourceSummary: "", outputSummary: "" }],
+    ["summary partial", { sourceSummary: "Parsing RPU file...\nDone.\n", outputSummary: "" }],
+    ["CMv2.9 export", { sourceRpu: rpus(3, 7, "MEL", "29"), sourceSummary: "" }],
+    ["CMv4.0 export", { sourceRpu: rpus(3, 7, "MEL", "40"), sourceSummary: "" }],
+    [
+      "mixed CM export",
+      {
+        sourceRpu: [
+          ...rpus(1, 7, "MEL", "29"),
+          ...rpus(1, 7, "MEL", "40"),
+          ...rpus(1, 7, "MEL", "both"),
+        ],
+        sourceSummary: "",
+      },
+    ],
+    ["combined CM export", { sourceRpu: rpus(3, 7, "MEL", "both"), sourceSummary: "" }],
+    [
+      "inclusive human v2.9 count is not a contradiction",
+      {
+        sourceRpu: rpus(3, 7, "MEL", "both"),
+        sourceSummary: summary(3, 3, 3),
+      },
+    ],
+  ];
+  for (const [name, overrides] of cases) {
+    const { io, sourceHash } = setup(overrides);
+    io.chunkPattern = [5, 2, 11];
+    const result = await inspectDv(SOURCE, WORK, io);
+    assert.equal(result.profile, "7", name);
+    assert.equal(result.layer, "MEL", name);
+    assert.equal(result.eligible, true, name);
+    assert.equal(result.sourceHash, sourceHash, name);
+  }
+
+  const conversion = setup({ sourceSummary: "", outputSummary: "" });
+  const converted = await convertDv(SOURCE, WORK, conversion.sourceHash, conversion.io);
+  assert.equal(converted.inspection.profile, "7");
+  assert.equal(converted.inspection.layer, "MEL");
+
+  const infoUnavailable = setup({
+    fail: (tool, args) => tool === "dovi_tool" && args[0] === "info",
+    sourceSummary: "",
+  });
+  const infoResult = await inspectDv(SOURCE, WORK, infoUnavailable.io);
+  assert.equal(infoResult.profile, "7");
+  assert.equal(infoResult.layer, "MEL");
+  assert.equal(infoResult.eligible, true);
+});
+
+test("human summary contradictions fail closed when summary lines are present", async () => {
+  const cases: [string, Partial<Fixture>][] = [
+    ["valid RPU count", { sourceSummary: "Number of valid RPUs parsed: 2\n" }],
+    ["frame count", { sourceSummary: "Frames: 2\n" }],
+    ["v4 count on 2.9 export", { sourceSummary: "v4.0 count: 1\n" }],
+    ["v2.9 count mismatch", { sourceSummary: "v2.9 count: 2\n" }],
+    ["malformed count", { sourceSummary: "v4.0 count: many\n" }],
+    ["v4 DM claim on 2.9 export", { sourceSummary: "DM version: 2 (CM v4.0)\n" }],
+    [
+      "summary claims v2.9 only on v4 export",
+      { sourceRpu: rpus(3, 7, "MEL", "40"), sourceSummary: "DM version: 1 (CM v2.9)\n" },
+    ],
+    ["invalid RPU marker", { sourceSummary: "Found invalid RPU: Index 1\n" }],
+  ];
+  for (const [name, overrides] of cases) {
+    const { io } = setup(overrides);
+    const result = await inspectDv(SOURCE, WORK, io);
+    assert.equal(result.profile, "unknown", name);
+    assert.equal(result.layer, "unknown", name);
+    assert.equal(result.eligible, false, name);
+  }
+});
+
+test("free-space preflight refuses before extraction using conservative scratch needs", async () => {
+  const lowInspect = setup({ availableBytes: 1024 });
+  await assert.rejects(inspectDv(SOURCE, WORK, lowInspect.io), /DV_LOW_SPACE/);
+  assert.equal(
+    lowInspect.io.calls.some((call) => call.tool === "mkvextract" && call.args[1] === "tracks"),
+    false,
+  );
+  assert.equal(
+    lowInspect.io.calls.some((call) => call.tool === "dovi_tool" && call.args[0] === "extract-rpu"),
+    false,
+  );
+  assert.deepEqual(lowInspect.io.filesUnder(WORK), []);
+  assert.ok(lowInspect.io.freeBytesCalls.length > 0);
+
+  const lowConvert = setup({ availableBytes: 1024 });
+  await assert.rejects(convertDv(SOURCE, WORK, lowConvert.sourceHash, lowConvert.io), /DV_LOW_SPACE/);
+  assert.equal(
+    lowConvert.io.calls.some((call) => call.tool === "dovi_tool" && call.args.includes("convert")),
+    false,
+  );
+  assert.equal(
+    lowConvert.io.calls.some((call) => call.tool === "mkvmerge" && call.args[0] === "--output"),
+    false,
+  );
+  assert.deepEqual(lowConvert.io.filesUnder(WORK), []);
+  assert.equal(await lowConvert.io.hashFile(SOURCE), lowConvert.sourceHash);
+});
+
+test("tool failure errors strip raw stderr, stdout and paths", async () => {
+  const raw = "stderr: open C:\\private\\secret.mkv failed; raw stdout bytes";
+  const conversion = setup({
+    fail: (tool, args) => tool === "dovi_tool" && args.includes("convert"),
+    failError: raw,
+  });
+  await assert.rejects(
+    convertDv(SOURCE, WORK, conversion.sourceHash, conversion.io),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "DV_TOOL_FAILED:dovi_tool");
+      assert.equal(error.message.includes("secret"), false);
+      assert.equal(error.message.includes("stderr"), false);
+      return true;
+    },
+  );
+
+  const unavailable = setup({
+    fail: (tool, args) => tool === "ffprobe" && args.includes("-version"),
+    failError: raw,
+  });
+  await assert.rejects(inspectDv(SOURCE, WORK, unavailable.io), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, "DV_TOOL_UNAVAILABLE:DV_TOOL_FAILED:ffprobe");
+    assert.equal(error.message.includes("secret"), false);
+    return true;
+  });
 });
 
 test("inspect validates paths, staging root, emptiness, symlinks and tool availability", async () => {
@@ -880,7 +1182,7 @@ test("convert failures after preflight quarantine artifacts and never report suc
   });
   await assert.rejects(
     convertDv(SOURCE, WORK, convertFail.sourceHash, convertFail.io),
-    /mock dovi_tool failure/,
+    /DV_TOOL_FAILED:dovi_tool/,
   );
   assert.equal(
     convertFail.io.calls.some((call) => call.tool === "mkvmerge" && call.args[0] === "--output"),
@@ -895,7 +1197,10 @@ test("convert failures after preflight quarantine artifacts and never report suc
   const muxFail = setup({
     fail: (tool, args) => tool === "mkvmerge" && args[0] === "--output",
   });
-  await assert.rejects(convertDv(SOURCE, WORK, muxFail.sourceHash, muxFail.io), /mock mkvmerge failure/);
+  await assert.rejects(
+    convertDv(SOURCE, WORK, muxFail.sourceHash, muxFail.io),
+    /DV_TOOL_FAILED:mkvmerge/,
+  );
   assert.ok(muxFail.io.filesUnder(WORK).some((key) => win32.basename(key) === "converted.hevc"));
 
   const sourceChanged = setup({
@@ -920,7 +1225,7 @@ test("convert never overwrites an existing output and does not delete it on fail
       throw new Error("File exists");
     },
   });
-  await assert.rejects(convertDv(SOURCE, WORK, sourceHash, io), /File exists/);
+  await assert.rejects(convertDv(SOURCE, WORK, sourceHash, io), /DV_TOOL_FAILED:mkvmerge/);
   const candidates = io.filesUnder(WORK).filter((key) => win32.basename(key).startsWith("candidate-"));
   assert.equal(candidates.length, 1);
   assert.equal(await io.readFile(candidates[0]), "preexisting-candidate");

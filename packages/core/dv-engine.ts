@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, readdir, readFile, realpath, statfs, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export type DvProfile = "none" | "5" | "8.1" | "7" | "unknown";
 export type DvLayer = "MEL" | "FEL" | "none" | "unknown";
@@ -36,8 +37,10 @@ export type DvIo = {
   realpath(path: string): Promise<string>;
   readdir(path: string): Promise<string[]>;
   readFile(path: string): Promise<string>;
+  streamFile(path: string): AsyncIterable<string>;
   unlink(path: string): Promise<void>;
   hashFile(path: string): Promise<string>;
+  freeBytes(path: string): Promise<number>;
   run(tool: DvToolName, args: string[]): Promise<{ stdout: string; stderr: string }>;
 };
 
@@ -128,6 +131,9 @@ const DOVI_VERSION = "2.3.4";
 const MKVTOOLNIX_VERSION = "104.0";
 const LONG_TIMEOUT_MS = 30 * 60_000;
 const SHORT_TIMEOUT_MS = 60_000;
+const MIB = 1024 ** 2;
+const FREE_SPACE_MARGIN = 1024 * MIB;
+const MAX_FRAME_CHARS = 2 * MIB;
 
 const MEL_LOSSES = [
   "Profile 7 MEL enhancement layer is discarded by dovi_tool mode 2 convert --discard; the candidate is not lossless and does not equal the original.",
@@ -166,16 +172,31 @@ function runDefault(tool: DvToolName, args: string[]) {
       },
       (error, stdout, stderr) => {
         if (error) {
-          const detail = String(stderr || stdout || error.message)
-            .trim()
-            .slice(0, 2000);
-          fail(new Error(`DV_TOOL_FAILED:${tool}:${detail}`));
+          fail(new Error(`DV_TOOL_FAILED:${tool}`));
           return;
         }
         ok({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       },
     );
   });
+}
+
+async function runTool(io: DvIo, tool: DvToolName, args: string[]) {
+  try {
+    return await io.run(tool, args);
+  } catch {
+    throw new Error(`DV_TOOL_FAILED:${tool}`);
+  }
+}
+
+async function* streamFileDefault(path: string): AsyncIterable<string> {
+  const decoder = new StringDecoder("utf8");
+  for await (const chunk of createReadStream(path, { highWaterMark: 64 * 1024 })) {
+    const text = decoder.write(chunk);
+    if (text) yield text;
+  }
+  const tail = decoder.end();
+  if (tail) yield tail;
 }
 
 async function hashFileDefault(path: string) {
@@ -202,6 +223,7 @@ const defaultIo: DvIo = {
   realpath,
   readdir,
   readFile: (path) => readFile(path, "utf8"),
+  streamFile: streamFileDefault,
   async unlink(path) {
     try {
       await unlink(path);
@@ -210,6 +232,10 @@ const defaultIo: DvIo = {
     }
   },
   hashFile: hashFileDefault,
+  async freeBytes(path) {
+    const fs = await statfs(path);
+    return Math.max(0, Math.floor(fs.bavail * fs.bsize));
+  },
   run: runDefault,
 };
 
@@ -311,52 +337,316 @@ function parseOptionalPositiveInt(value: unknown): number | undefined | null {
   return parsed;
 }
 
-function parseRpuExport(
-  text: string,
-  expectedProfile: 5 | 7 | 8,
-  frameCount: number,
-): { elType?: "MEL" | "FEL" } | null {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  let list: unknown;
-  if (Array.isArray(json)) list = json;
-  else if (isRecord(json) && Array.isArray(json.rpus)) list = json.rpus;
-  else return null;
-  if (!Array.isArray(list) || !list.length || list.length !== frameCount) return null;
-  let elType: "MEL" | "FEL" | undefined;
-  for (const item of list) {
-    if (!isRecord(item)) return null;
-    const header = isRecord(item.header) ? item.header : undefined;
-    const profile = intField(item.dovi_profile ?? header?.dovi_profile);
-    if (profile !== expectedProfile) return null;
-    if (expectedProfile === 7) {
-      const rawEl = item.el_type ?? header?.el_type;
-      if (rawEl !== "MEL" && rawEl !== "FEL") return null;
-      if (elType !== undefined && elType !== rawEl) return null;
-      elType = rawEl;
+type RpuExportSignals = {
+  elType?: "MEL" | "FEL";
+  cm29OnlyFrames: number;
+  cm29AnyFrames: number;
+  cm40Frames: number;
+  cmVersion: string;
+};
+
+type ExportParseState = {
+  count: number;
+  elType?: "MEL" | "FEL";
+  cm29OnlyFrames: number;
+  cm29AnyFrames: number;
+  cm40Frames: number;
+};
+
+function cmPresent(value: unknown): boolean | null {
+  if (value === null || value === undefined) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (!isRecord(value)) return null;
+  if (!Object.keys(value).length) return false;
+  if ("ext_metadata_blocks" in value) {
+    if (!Array.isArray(value.ext_metadata_blocks)) return null;
+    if (!value.ext_metadata_blocks.length) {
+      if ("num_ext_blocks" in value) {
+        const count = intField(value.num_ext_blocks);
+        if (count !== 0) return null;
+      }
+      return false;
     }
+    if ("num_ext_blocks" in value) {
+      const count = intField(value.num_ext_blocks);
+      if (count === undefined || !Number.isInteger(count) || count !== value.ext_metadata_blocks.length)
+        return null;
+    }
+    return true;
   }
-  return elType ? { elType } : {};
+  if ("num_ext_blocks" in value) {
+    const count = intField(value.num_ext_blocks);
+    if (count === undefined || !Number.isInteger(count) || count < 0) return null;
+    if (count === 0) return false;
+  }
+  return true;
 }
 
-function parseRpuSummary(text: string, frameCount: number): { cmVersion: string } | null {
+function acceptRpuFrame(item: unknown, expectedProfile: 5 | 7 | 8, state: ExportParseState) {
+  if (!isRecord(item)) return false;
+  const header = isRecord(item.header) ? item.header : undefined;
+  const profile = intField(item.dovi_profile ?? header?.dovi_profile);
+  if (profile !== expectedProfile) return false;
+  if (expectedProfile === 7) {
+    const rawEl = item.el_type ?? header?.el_type;
+    if (rawEl !== "MEL" && rawEl !== "FEL") return false;
+    if (state.elType !== undefined && state.elType !== rawEl) return false;
+    state.elType = rawEl;
+  }
+  const dm = item.vdr_dm_data;
+  if (!isRecord(dm)) return false;
+  const cm29 = cmPresent(dm.cmv29_metadata);
+  const cm40 = cmPresent(dm.cmv40_metadata);
+  if (cm29 === null || cm40 === null) return false;
+  if (!cm29 && !cm40) return false;
+  if (cm29) state.cm29AnyFrames++;
+  if (cm40) state.cm40Frames++;
+  else state.cm29OnlyFrames++;
+  return true;
+}
+
+function isJsonWhitespace(ch: string) {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+async function parseRpuExportStream(
+  chunks: AsyncIterable<string>,
+  expectedProfile: 5 | 7 | 8,
+  frameCount: number,
+): Promise<RpuExportSignals | null> {
+  if (!Number.isSafeInteger(frameCount) || frameCount <= 0) return null;
+  const state: ExportParseState = {
+    count: 0,
+    cm29OnlyFrames: 0,
+    cm29AnyFrames: 0,
+    cm40Frames: 0,
+  };
+  let stage: "start" | "prefix" | "array" | "afterArray" | "done" = "start";
+  let prefix = "";
+  let wrapped = false;
+  let arrayState: "beforeFirst" | "expectValue" | "afterValue" = "beforeFirst";
+  let inObject = false;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let segments: string[] = [];
+  let segmentLength = 0;
+  let firstChunk = true;
+
+  const append = (text: string) => {
+    if (!text) return true;
+    segmentLength += text.length;
+    if (segmentLength > MAX_FRAME_CHARS) return false;
+    segments.push(text);
+    return true;
+  };
+  const finishFrame = () => {
+    const text = segments.join("");
+    segments = [];
+    segmentLength = 0;
+    let item: unknown;
+    try {
+      item = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    state.count++;
+    if (state.count > frameCount) return false;
+    return acceptRpuFrame(item, expectedProfile, state);
+  };
+
+  for await (const rawChunk of chunks) {
+    if (typeof rawChunk !== "string") return null;
+    let chunk = rawChunk;
+    if (!chunk.length) continue;
+    if (firstChunk) {
+      if (chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
+      firstChunk = false;
+      if (!chunk.length) continue;
+    }
+    let i = 0;
+    while (i < chunk.length) {
+      if (stage === "start") {
+        const ch = chunk[i];
+        if (isJsonWhitespace(ch)) {
+          i++;
+          continue;
+        }
+        if (ch === "[") {
+          wrapped = false;
+          stage = "array";
+          arrayState = "beforeFirst";
+          i++;
+          continue;
+        }
+        if (ch === "{") {
+          wrapped = true;
+          stage = "prefix";
+          prefix = "{";
+          i++;
+          continue;
+        }
+        return null;
+      }
+      if (stage === "prefix") {
+        const ch = chunk[i];
+        if (ch === "[") {
+          if (!/^\{\s*"rpus"\s*:\s*$/.test(prefix)) return null;
+          stage = "array";
+          arrayState = "beforeFirst";
+          i++;
+          continue;
+        }
+        prefix += ch;
+        if (prefix.length > 256) return null;
+        i++;
+        continue;
+      }
+      if (stage === "array") {
+        if (!inObject) {
+          const ch = chunk[i];
+          if (arrayState === "beforeFirst" || arrayState === "expectValue") {
+            if (isJsonWhitespace(ch)) {
+              i++;
+              continue;
+            }
+            if (arrayState === "beforeFirst" && ch === "]") {
+              stage = "afterArray";
+              i++;
+              continue;
+            }
+            if (ch === "{") {
+              inObject = true;
+              depth = 0;
+              inString = false;
+              escaped = false;
+              segments = [];
+              segmentLength = 0;
+              continue;
+            }
+            return null;
+          }
+          if (isJsonWhitespace(ch)) {
+            i++;
+            continue;
+          }
+          if (ch === ",") {
+            arrayState = "expectValue";
+            i++;
+            continue;
+          }
+          if (ch === "]") {
+            stage = "afterArray";
+            i++;
+            continue;
+          }
+          return null;
+        }
+        const segmentStart = i;
+        let closed = false;
+        while (i < chunk.length) {
+          const ch = chunk[i];
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (ch === "\\") escaped = true;
+            else if (ch === '"') inString = false;
+            i++;
+          } else if (ch === '"') {
+            inString = true;
+            i++;
+          } else if (ch === "{") {
+            depth++;
+            i++;
+          } else if (ch === "}") {
+            depth--;
+            i++;
+            if (depth === 0) {
+              if (!append(chunk.slice(segmentStart, i))) return null;
+              if (!finishFrame()) return null;
+              inObject = false;
+              arrayState = "afterValue";
+              closed = true;
+              break;
+            }
+          } else {
+            i++;
+          }
+        }
+        if (!closed && !append(chunk.slice(segmentStart))) return null;
+        continue;
+      }
+      if (stage === "afterArray") {
+        const ch = chunk[i];
+        if (isJsonWhitespace(ch)) {
+          i++;
+          continue;
+        }
+        if (wrapped && ch === "}") {
+          stage = "done";
+          i++;
+          continue;
+        }
+        return null;
+      }
+      if (stage === "done") {
+        if (!isJsonWhitespace(chunk[i])) return null;
+        i++;
+      }
+    }
+  }
+  if (inObject || depth !== 0 || inString || segments.length) return null;
+  if (wrapped ? stage !== "done" : stage !== "afterArray") return null;
+  if (state.count !== frameCount) return null;
+  return {
+    elType: state.elType,
+    cm29OnlyFrames: state.cm29OnlyFrames,
+    cm29AnyFrames: state.cm29AnyFrames,
+    cm40Frames: state.cm40Frames,
+    cmVersion: state.cm40Frames > 0 ? (state.cm29OnlyFrames > 0 ? "CMv2.9+CMv4.0" : "CMv4.0") : "CMv2.9",
+  };
+}
+
+function crossCheckRpuSummary(text: string, frameCount: number, exported: RpuExportSignals): boolean {
   if (/Found invalid RPU|Number of valid RPUs different|No RPU (?:found|was found)/i.test(text))
-    return null;
+    return false;
   const valid = text.match(/Number of valid RPUs parsed:\s*(\d+)/);
+  if (text.includes("Number of valid RPUs parsed:") && !valid) return false;
+  if (valid && Number(valid[1]) !== frameCount) return false;
   const frames = text.match(/^\s*Frames:\s*(\d+)\s*$/m);
+  if (/^\s*Frames:\s*/m.test(text) && !frames) return false;
+  if (frames && Number(frames[1]) !== frameCount) return false;
   const dm = text.match(/^\s*DM version:\s*(.+?)\s*$/m);
+  if (/^\s*DM version:\s*/m.test(text) && !dm) return false;
+  if (dm) {
+    const has29 = /2\.9/.test(dm[1]);
+    const has40 = /4\.0/.test(dm[1]);
+    if (!has29 && !has40) return false;
+    if (has40 && exported.cm40Frames === 0) return false;
+    if (!has40 && exported.cm40Frames > 0) return false;
+  }
   const count29 = text.match(/v2\.9 count:\s*(\d+)/);
   const count40 = text.match(/v4\.0 count:\s*(\d+)/);
-  if (!valid || Number(valid[1]) !== frameCount) return null;
-  if (!frames || Number(frames[1]) !== frameCount) return null;
-  if (!dm || !/(?:CM\s*v?\s*)?(?:2\.9|4\.0)/i.test(dm[1])) return null;
-  if (!count29 || !count40) return null;
-  if (Number(count29[1]) + Number(count40[1]) !== frameCount) return null;
-  return { cmVersion: dm[1].includes("2.9") ? "CMv2.9" : "CMv4.0" };
+  if (text.includes("v2.9 count:") && !count29) return false;
+  if (text.includes("v4.0 count:") && !count40) return false;
+  if (count29) {
+    const value = Number(count29[1]);
+    if (value !== exported.cm29OnlyFrames && value !== exported.cm29AnyFrames) return false;
+  }
+  if (count40 && Number(count40[1]) !== exported.cm40Frames) return false;
+  return true;
+}
+
+function requiredScratchBytes(sourceBytes: number, mode: "inspect" | "convert"): number | null {
+  if (!Number.isSafeInteger(sourceBytes) || sourceBytes <= 0) return null;
+  // Bounded conservative budget: source hevc <= source, RPU bin+JSON, converted hevc <= source,
+  // candidate mkv <= 1.1x source, verification hevc <= candidate, verification RPU copy, margin.
+  const rpuBudget = Math.max(512 * MIB, Math.ceil(sourceBytes * 0.25));
+  const candidate = Math.ceil(sourceBytes * 1.1);
+  const need =
+    mode === "inspect"
+      ? sourceBytes + rpuBudget + FREE_SPACE_MARGIN
+      : sourceBytes + sourceBytes + candidate + candidate + rpuBudget * 2 + FREE_SPACE_MARGIN;
+  return Number.isSafeInteger(need) ? need : null;
 }
 
 function hasTrackTags(trackTags: unknown, trackId: number): boolean {
@@ -372,7 +662,12 @@ function unknownResult(): AnalyzeResult {
   return { profile: "unknown", layer: "unknown", eligible: false, losses: [], videoProps: {} };
 }
 
-async function analyze(io: DvIo, file: string, paths: AnalyzePaths): Promise<AnalyzeResult> {
+async function analyze(
+  io: DvIo,
+  file: string,
+  paths: AnalyzePaths,
+  spaceMode?: "inspect" | "convert",
+): Promise<AnalyzeResult> {
   for (const path of [paths.raw, paths.timestamps, paths.rpuBin, paths.rpuJson]) {
     if (await io.lstat(path)) throw new Error("DV_CONFLICT");
   }
@@ -380,7 +675,7 @@ async function analyze(io: DvIo, file: string, paths: AnalyzePaths): Promise<Ana
   let mkvResult: { stdout: string; stderr: string };
   try {
     [probeResult, mkvResult] = await Promise.all([
-      io.run("ffprobe", [
+      runTool(io, "ffprobe", [
         "-v",
         "error",
         "-protocol_whitelist",
@@ -391,7 +686,7 @@ async function analyze(io: DvIo, file: string, paths: AnalyzePaths): Promise<Ana
         "json",
         file,
       ]),
-      io.run("mkvmerge", ["-J", file]),
+      runTool(io, "mkvmerge", ["-J", file]),
     ]);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -460,11 +755,26 @@ async function analyze(io: DvIo, file: string, paths: AnalyzePaths): Promise<Ana
     return unknownResult();
   }
 
+  if (spaceMode) {
+    // Caller verifies ExtHDD identity; the engine independently checks free bytes on the workdir volume.
+    const sourceStat = await io.lstat(file);
+    if (!sourceStat?.isFile || sourceStat.size <= 0) throw new Error("DV_SOURCE_UNSAFE");
+    const need = requiredScratchBytes(sourceStat.size, spaceMode);
+    if (need === null) throw new Error("DV_LOW_SPACE");
+    let free: number;
+    try {
+      free = await io.freeBytes(dirname(paths.raw));
+    } catch {
+      throw new Error("DV_LOW_SPACE");
+    }
+    if (!Number.isFinite(free) || free < need) throw new Error("DV_LOW_SPACE");
+  }
+
   let timestamps: number[];
   let rpuInfo: { cmVersion: string; elType?: "MEL" | "FEL" };
   try {
-    await io.run("mkvextract", [file, "tracks", `${videoId}:${paths.raw}`]);
-    await io.run("mkvextract", [file, "timestamps_v2", `${videoId}:${paths.timestamps}`]);
+    await runTool(io, "mkvextract", [file, "tracks", `${videoId}:${paths.raw}`]);
+    await runTool(io, "mkvextract", [file, "timestamps_v2", `${videoId}:${paths.timestamps}`]);
     const rawStat = await io.lstat(paths.raw);
     if (!rawStat?.isFile || rawStat.isSymbolicLink || rawStat.size <= 0)
       throw new Error("DV_RAW_MISSING");
@@ -476,17 +786,26 @@ async function analyze(io: DvIo, file: string, paths: AnalyzePaths): Promise<Ana
     if (probeFrames === null) throw new Error("DV_FRAME_INVALID");
     if (probeFrames !== undefined && probeFrames !== frameCount)
       throw new Error("DV_FRAME_DISAGREEMENT");
-    await io.run("dovi_tool", ["extract-rpu", "-i", paths.raw, "-o", paths.rpuBin]);
+    await runTool(io, "dovi_tool", ["extract-rpu", "-i", paths.raw, "-o", paths.rpuBin]);
     const rpuStat = await io.lstat(paths.rpuBin);
     if (!rpuStat?.isFile || rpuStat.isSymbolicLink || rpuStat.size <= 0)
       throw new Error("DV_RPU_MISSING");
-    await io.run("dovi_tool", ["export", "-i", paths.rpuBin, "-d", `all=${paths.rpuJson}`]);
-    const exported = parseRpuExport(await io.readFile(paths.rpuJson), expected, frameCount);
+    await runTool(io, "dovi_tool", ["export", "-i", paths.rpuBin, "-d", `all=${paths.rpuJson}`]);
+    const exported = await parseRpuExportStream(io.streamFile(paths.rpuJson), expected, frameCount);
     if (!exported) throw new Error("DV_RPU_EXPORT_INVALID");
-    const summary = await io.run("dovi_tool", ["info", "-i", paths.rpuBin, "-s"]);
-    const parsedSummary = parseRpuSummary(`${summary.stdout}\n${summary.stderr}`, frameCount);
-    if (!parsedSummary) throw new Error("DV_RPU_SUMMARY_INVALID");
-    rpuInfo = { ...parsedSummary, ...exported };
+    let summaryText = "";
+    try {
+      const summary = await runTool(io, "dovi_tool", ["info", "-i", paths.rpuBin, "-s"]);
+      summaryText = `${summary.stdout}\n${summary.stderr}`;
+    } catch {
+      summaryText = "";
+    }
+    if (summaryText && !crossCheckRpuSummary(summaryText, frameCount, exported))
+      throw new Error("DV_RPU_SUMMARY_CONTRADICTION");
+    rpuInfo = {
+      cmVersion: exported.cmVersion,
+      ...(exported.elType ? { elType: exported.elType } : {}),
+    };
   } catch {
     return unknownResult();
   }
@@ -544,10 +863,10 @@ function toolVersions(io: DvIo): Promise<ToolVersions> {
   return (async () => {
     try {
       const [ffprobe, dovi, extract, merge] = await Promise.all([
-        io.run("ffprobe", ["-version"]),
-        io.run("dovi_tool", ["--version"]),
-        io.run("mkvextract", ["--version"]),
-        io.run("mkvmerge", ["--version"]),
+        runTool(io, "ffprobe", ["-version"]),
+        runTool(io, "dovi_tool", ["--version"]),
+        runTool(io, "mkvextract", ["--version"]),
+        runTool(io, "mkvmerge", ["--version"]),
       ]);
       const ff = ffprobe.stdout.match(/ffprobe version\s+(\S+)/);
       const dv = dovi.stdout.match(/dovi_tool[^\d]*(\d+\.\d+\.\d+)/);
@@ -655,7 +974,7 @@ export async function inspectDv(
   const tools = await toolVersions(io);
   const paths = inspectPaths(prepared.workDirPath);
   try {
-    const result = await analyze(io, prepared.sourcePath, paths);
+    const result = await analyze(io, prepared.sourcePath, paths, "inspect");
     return toInspection(sourceHash, tools, result);
   } finally {
     await cleanupPaths(io, Object.values(paths));
@@ -962,7 +1281,7 @@ export async function convertDv(
 
   let sourceAnalysis: AnalyzeResult;
   try {
-    sourceAnalysis = await analyze(io, prepared.sourcePath, paths);
+    sourceAnalysis = await analyze(io, prepared.sourcePath, paths, "convert");
   } catch (error) {
     await cleanupPaths(io, created);
     throw error;
@@ -1003,15 +1322,19 @@ export async function convertDv(
   for (const track of nonVideo) {
     const path = sourceTrackTimestamps.get(track.id as number) as string;
     await expectAbsent(io, path);
-    await io.run("mkvextract", [prepared.sourcePath, "timestamps_v2", `${String(track.id)}:${path}`]);
+    await runTool(io, "mkvextract", [
+      prepared.sourcePath,
+      "timestamps_v2",
+      `${String(track.id)}:${path}`,
+    ]);
   }
   if (sourceChapters > 0) {
     await expectAbsent(io, chaptersSource);
-    await io.run("mkvextract", [prepared.sourcePath, "chapters", chaptersSource]);
+    await runTool(io, "mkvextract", [prepared.sourcePath, "chapters", chaptersSource]);
   }
 
   await expectAbsent(io, converted);
-  await io.run("dovi_tool", ["-m", "2", "convert", "--discard", "-i", paths.raw, "-o", converted]);
+  await runTool(io, "dovi_tool", ["-m", "2", "convert", "--discard", "-i", paths.raw, "-o", converted]);
   const convertedStat = await io.lstat(converted);
   if (!convertedStat?.isFile || convertedStat.isSymbolicLink || convertedStat.size <= 0)
     throw new Error("DV_CONVERT_OUTPUT_MISSING");
@@ -1030,7 +1353,7 @@ export async function convertDv(
     videoId,
     videoProps: sourceAnalysis.videoProps,
   });
-  await io.run("mkvmerge", muxArgs);
+  await runTool(io, "mkvmerge", muxArgs);
   const outputStat = await io.lstat(outputPath);
   if (!outputStat?.isFile || outputStat.isSymbolicLink || outputStat.size <= 0)
     failVerification("output-missing");
@@ -1052,11 +1375,11 @@ export async function convertDv(
     outputTrackTimestamps.set(sourceTrack.id as number, path);
     created.add(path);
     await expectAbsent(io, path);
-    await io.run("mkvextract", [outputPath, "timestamps_v2", `${String(outputTrack.id)}:${path}`]);
+    await runTool(io, "mkvextract", [outputPath, "timestamps_v2", `${String(outputTrack.id)}:${path}`]);
   }
   if (sourceChapters > 0) {
     await expectAbsent(io, chaptersOutput);
-    await io.run("mkvextract", [outputPath, "chapters", chaptersOutput]);
+    await runTool(io, "mkvextract", [outputPath, "chapters", chaptersOutput]);
   }
 
   await verifyConversion({
