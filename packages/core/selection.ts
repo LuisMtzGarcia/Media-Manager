@@ -204,7 +204,8 @@ function multipleRuns(t: Title) {
 }
 function ongoingComic(t: Title, year: number) {
   if (t.kind !== "comic" || t.retired || year <= t.year || multipleRuns(t)) return false;
-  const meta = t as Title & { ongoing?: boolean; status?: string };
+  const meta = t as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (typeof meta.finished === "boolean") return meta.finished === false;
   if (meta.ongoing !== undefined) return meta.ongoing === true;
   if (typeof meta.status === "string")
     return /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim());

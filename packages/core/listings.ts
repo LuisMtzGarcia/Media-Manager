@@ -80,12 +80,15 @@ export function rss(provider: "getcomics" | "nyaa", body: string, category?: str
         issuer: clean(r["dc:creator"]) || undefined,
       };
     const hash = String(r["nyaa:infoHash"]).toLowerCase();
+    const itemCategory =
+      typeof r["nyaa:categoryId"] === "string" ? r["nyaa:categoryId"] : "";
     if (!/^[a-f0-9]{40}$/.test(hash) || (category && category !== r["nyaa:categoryId"]))
       throw Error("LAYOUT_CHANGED");
     return {
       ...post(provider, r.guid, name, size(String(r["nyaa:size"]))),
       seeds: integer(r["nyaa:seeders"]),
       infoHash: hash,
+      ...(itemCategory === "3_1" ? { language: "en" } : {}),
     };
   });
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
-import { details } from "../packages/core/listings";
+import { details, rss } from "../packages/core/listings";
 import { decide, type Hit } from "../packages/core/selection";
 import { digest } from "../packages/core/state";
 
@@ -39,6 +39,34 @@ test("comic year filtering accepts ongoing issues while keeping runs strict", ()
   const [older] = decide(target, [comic("Absolute Batman #1 (2023)")]);
   assert.equal(older.outcome, "reject");
   assert.ok(older.reasons.includes("wrong year or run"));
+  const explicitFinished = {
+    ...absolute,
+    finished: true,
+    ongoing: true,
+    status: "ongoing",
+  } as Title;
+  const [finishedAbsolute] = decide(
+    { data: explicitFinished, season: 1, units: [25] },
+    [comic("Absolute Batman #25 (2026)")],
+  );
+  assert.equal(finishedAbsolute.outcome, "reject");
+  assert.ok(finishedAbsolute.reasons.includes("wrong year or run"));
+
+  const amazing = catalog.find((t) => t.id === "amazing");
+  assert.ok(amazing);
+  const explicitOngoingRun = {
+    ...amazing,
+    finished: false,
+    ongoing: false,
+    status: "ended",
+  } as Title;
+  const [olderOngoing] = decide(
+    { data: explicitOngoingRun, season: 1, units: [1] },
+    [comic("The Amazing Spider-Man #1 (2026)")],
+  );
+  assert.equal(olderOngoing.outcome, "review");
+  assert.deepEqual(olderOngoing.units, [1]);
+  assert.ok(!olderOngoing.reasons.includes("wrong year or run"));
 
   const superior = catalog.find((t) => t.id === "superior-2013");
   assert.ok(superior);
@@ -102,6 +130,39 @@ test("comic matching separates spin-offs, collections, variants and wrong series
     assert.ok(row.reasons.includes("spin-off or different title"), row.hit.name);
   const wrong = rows.find((row) => row.hit.name.includes("Superman"));
   assert.ok(wrong?.reasons.includes("different title"));
+});
+
+test("Nyaa RSS sets English language only from validated categoryId 3_1", () => {
+  const hash = "b".repeat(40);
+  const feed = (categoryId?: string) =>
+    "<rss><channel><title>Nyaa</title><item><title>Paper Comet v01 (Digital) English</title>" +
+    "<guid>https://nyaa.si/view/123</guid><nyaa:infoHash>" +
+    hash +
+    "</nyaa:infoHash>" +
+    (categoryId === undefined ? "" : "<nyaa:categoryId>" + categoryId + "</nyaa:categoryId>") +
+    "<nyaa:seeders>5</nyaa:seeders><nyaa:size>1 GiB</nyaa:size></item></channel></rss>";
+  const [english] = rss("nyaa", feed("3_1"), "3_1");
+  assert.equal(english.language, "en");
+  const enriched = details(
+    english,
+    '<div class="torrent-file-list"><ul><li>Paper Comet v01.cbz</li></ul></div>',
+  );
+  assert.equal(enriched.language, "en");
+  assert.deepEqual(enriched.files, ["Paper Comet v01.cbz"]);
+  for (const categoryId of [undefined, "unknown", "3_2"]) {
+    const [row] = rss("nyaa", feed(categoryId));
+    assert.equal(row.language, undefined);
+    assert.ok(!("language" in row));
+  }
+  assert.throws(() => rss("nyaa", feed("3_2"), "3_1"), /LAYOUT_CHANGED/);
+  const [nonEnglishFiltered] = rss("nyaa", feed("3_2"), "3_2");
+  assert.equal(nonEnglishFiltered.language, undefined);
+  const nonEnglishDetail = details(
+    nonEnglishFiltered,
+    '<div class="torrent-file-list"><ul><li>Paper Comet v01.cbz</li></ul></div>',
+  );
+  assert.equal(nonEnglishDetail.language, undefined);
+  assert.ok(!("language" in nonEnglishDetail));
 });
 
 test("Paper Comet standalone chapter stays valid while Heroines is rejected", () => {
