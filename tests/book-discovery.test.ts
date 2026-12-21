@@ -132,6 +132,63 @@ test("comic matching separates spin-offs, collections, variants and wrong series
   assert.ok(wrong?.reasons.includes("different title"));
 });
 
+test("bare comic issue headings require exact title or alias and one positive issue token", () => {
+  const absolute = catalog.find((t) => t.id === "absolute");
+  assert.ok(absolute);
+  const target = { data: absolute, season: 1, units: [25] };
+  for (const name of [
+    "Absolute Batman #25 (2026)",
+    "Absolute Batman 025 (2026) (Digital) (Shan-Empire).cbz",
+  ]) {
+    const [row] = decide(target, [comic(name)]);
+    assert.equal(row.outcome, "review", name);
+    assert.ok(!row.reasons.includes("spin-off or different title"), name);
+    assert.ok(!row.reasons.includes("wrong year or run"), name);
+  }
+  const [hashIssue] = decide(target, [comic("Absolute Batman #25 (2026)")]);
+  assert.deepEqual(hashIssue.units, [25]);
+  const [alias] = decide(
+    { data: series("Signal Harbour", 2026), season: 1, units: [1] },
+    [comic("Signal Harbour 1 (2026)")],
+  );
+  assert.equal(alias.outcome, "review");
+  assert.ok(!alias.reasons.includes("spin-off or different title"));
+  const [older] = decide(target, [comic("Absolute Batman 025 (2023) (Digital).cbz")]);
+  assert.equal(older.outcome, "reject");
+  assert.ok(older.reasons.includes("wrong year or run"));
+  const [finishedBare] = decide(
+    {
+      data: { ...absolute, finished: true, ongoing: true, status: "ongoing" } as Title,
+      season: 1,
+      units: [25],
+    },
+    [comic("Absolute Batman 025 (2026) (Digital).cbz")],
+  );
+  assert.equal(finishedBare.outcome, "reject");
+  assert.ok(finishedBare.reasons.includes("wrong year or run"));
+  for (const name of [
+    "Absolute Batman Beyond Ark-M 1 (2025)",
+    "Absolute Batman Annual 1 (2025)",
+    "Absolute Batman 2025 (2025)",
+    "Absolute Batman 025-026 (2026)",
+    "Absolute Batman 025 - 026 (2026)",
+    "Absolute Batman Vol. 1 025 (2026)",
+    "Absolute Batman 025 (2026) Cover B",
+    "Absolute Batman 025 (2026) Variant Cover",
+    "Absolute Batman TPB 025 (2026)",
+    "Absolute Batman Omnibus 1 (2026)",
+    "Absolute Superman 1 (2026)",
+  ]) {
+    const [row] = decide({ data: absolute, season: 1, units: [1, 25] }, [comic(name)]);
+    assert.equal(row.outcome, "reject", name);
+  }
+  const [spinOff] = decide(
+    { data: absolute, season: 1, units: [1, 25] },
+    [comic("Absolute Batman Beyond Ark-M 1 (2025)")],
+  );
+  assert.ok(spinOff.reasons.includes("spin-off or different title"));
+});
+
 test("Nyaa RSS sets English language only from validated categoryId 3_1", () => {
   const hash = "b".repeat(40);
   const feed = (categoryId?: string) =>

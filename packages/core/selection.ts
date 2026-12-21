@@ -216,6 +216,21 @@ function ongoingComic(t: Title, year: number) {
     catalog.some((other) => other.id === t.id && other.year === t.year && other.kind === t.kind)
   );
 }
+function bareComicHeading(name: string, aliases: string[]) {
+  const tokens = name.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu) ?? [];
+  const known = new Set(aliases);
+  let matched = 0;
+  let joined = "";
+  for (let index = 0; index < tokens.length; index++) {
+    joined += normalize(tokens[index]);
+    if (known.has(joined)) matched = index + 1;
+  }
+  if (!matched) return false;
+  const rest = tokens.slice(matched);
+  const issue = rest[0];
+  if (!issue || !/^0*[1-9]\d{0,4}$/.test(issue) || /^(?:19|20)\d{2}$/.test(issue)) return false;
+  return !rest.slice(1).some((token) => /^\d{1,5}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token));
+}
 function fileChapter(t: Title, file: string) {
   const aliases = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
@@ -299,10 +314,18 @@ function inspect(target: Target, h: Hit): Verdict {
       if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
       if (t.kind === "comic" && title) {
         const cut = name.indexOf("#");
-        const heading = (cut >= 0 ? name.slice(0, cut) : name)
-          .replace(/\b(?:19|20)\d{2}\b/g, " ")
-          .trim();
-        if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
+        if (cut >= 0) {
+          const heading = name
+            .slice(0, cut)
+            .replace(/\b(?:19|20)\d{2}\b/g, " ")
+            .trim();
+          if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
+        } else if (!bareComicHeading(name, aliases)) {
+          // GetComics file names may omit "#": "Absolute Batman 025 (2026)".
+          // The exact full title/alias must be followed by one standalone positive
+          // issue token; continuations, years, ranges, collections and variants fail.
+          bad("spin-off or different title");
+        }
       }
     }
     if (
@@ -318,6 +341,13 @@ function inspect(target: Target, h: Hit): Verdict {
       )
     )
       bad("collection instead of issues");
+    if (
+      t.kind === "comic" &&
+      /\b(?:virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|cover\s+[a-h]|[a-h]\s+cover)\b/i.test(
+        name,
+      )
+    )
+      bad("special or unrelated edition");
     if (
       /colored|colour|director.s cut|extended|alternate cut|omnibus|tpb/i.test(name) &&
       !(t.kind === "movie" && cut?.state === "match")

@@ -450,7 +450,8 @@ test("book offers require exact single authorized-compatible chapters and direct
   });
   const laterIssue = absolute("Absolute Batman 025 (2026) (Digital) (Shan-Empire).cbz");
   const [laterDecision] = decide(absoluteTarget, [laterIssue]);
-  assert.equal(laterDecision.outcome, "reject");
+  assert.equal(laterDecision.outcome, "review");
+  assert.ok(!laterDecision.reasons.includes("spin-off or different title"));
   const laterOffer = bookOffer(absoluteTarget, laterIssue, laterDecision);
   assert.ok(laterOffer);
   assert.equal(laterOffer.unit, 25);
@@ -1669,7 +1670,8 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
     bytes: raw.length,
   };
   const [decision] = decide(absoluteTarget, [release]);
-  assert.equal(decision.outcome, "reject");
+  assert.equal(decision.outcome, "review");
+  assert.ok(!decision.reasons.includes("spin-off or different title"));
   const offer = bookOffer(absoluteTarget, release, decision);
   assert.ok(offer);
   assert.equal(offer.unit, 25);
