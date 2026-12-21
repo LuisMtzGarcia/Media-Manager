@@ -202,6 +202,59 @@ function multipleRuns(t: Title) {
       [other.name, ...other.aliases].some((name) => names.has(normalize(name))),
   );
 }
+function ongoingComic(t: Title, year: number) {
+  if (t.kind !== "comic" || t.retired || year <= t.year || multipleRuns(t)) return false;
+  const meta = t as Title & { ongoing?: boolean; status?: string };
+  if (meta.ongoing !== undefined) return meta.ongoing === true;
+  if (typeof meta.status === "string")
+    return /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim());
+  // Built-in catalog titles carry no explicit status. Only allow a recent
+  // known unique run; unknown same-title releases and old finished runs fail.
+  return (
+    year - t.year <= 2 &&
+    catalog.some((other) => other.id === t.id && other.year === t.year && other.kind === t.kind)
+  );
+}
+function fileChapter(t: Title, file: string) {
+  const aliases = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  const cleaned = file
+    .normalize("NFKC")
+    .replace(/\(\s*\d+(?:\.\d+)?\s*[KMGT]?i?B\s*\)\s*$/i, " ")
+    .replace(/\s+\d+(?:\.\d+)?\s*[KMGT]?i?B\s*$/i, " ")
+    .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
+    .replace(/[._]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  const tokens = cleaned.split(" ");
+  for (const alias of aliases) {
+    let joined = "";
+    for (let i = 0; i < tokens.length; i++) {
+      joined = normalize(joined + " " + tokens[i]);
+      if (!joined || !alias.startsWith(joined)) break;
+      if (joined !== alias) continue;
+      const next = tokens[i + 1];
+      if (!next || /^v(?:ol(?:ume)?)?\.?\s*\d/i.test(next)) return undefined;
+      if (/^v(?:ol(?:ume)?)?\.?$/i.test(next)) return undefined;
+      const marker = next.match(/^(?:c|ch|chapter)\.?\s*(\d+)$/i);
+      if (marker) {
+        const number = Number(marker[1]);
+        return number >= 1 && number <= 100000 ? number : undefined;
+      }
+      if (/^(?:c|ch|chapter)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
+        const number = Number(tokens[i + 2]);
+        return number >= 1 && number <= 100000 ? number : undefined;
+      }
+      const bare = next.match(/^#?(\d{1,5})$/);
+      if (!bare) return undefined;
+      const number = Number(bare[1]);
+      return number >= 1 && number <= 100000 ? number : undefined;
+    }
+  }
+  return undefined;
+}
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
@@ -240,16 +293,15 @@ function inspect(target: Target, h: Hit): Verdict {
       if (!title) bad("different title");
       const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
       if (!episodic && t.kind !== "manga" && year && year !== t.year) {
-        const ongoing = t.kind === "comic" && year > t.year && !multipleRuns(t);
-        if (!ongoing) bad("wrong year or run");
+        if (!(t.kind === "comic" && ongoingComic(t, year))) bad("wrong year or run");
       }
       if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
-      if (t.kind === "comic" && title && name.includes("#")) {
-        const heading = name
-          .slice(0, name.indexOf("#"))
+      if (t.kind === "comic" && title) {
+        const cut = name.indexOf("#");
+        const heading = (cut >= 0 ? name.slice(0, cut) : name)
           .replace(/\b(?:19|20)\d{2}\b/g, " ")
           .trim();
-        if (normalize(heading) !== title) bad("spin-off or different title");
+        if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
       }
     }
     if (
@@ -317,7 +369,19 @@ function inspect(target: Target, h: Hit): Verdict {
         ranges = ranges.filter(([first, last]) => first >= 1 && last >= first && last <= 100000);
       }
       if (ranges.length) {
-        match = units.filter((x) => ranges.some(([first, last]) => x >= first && x <= last));
+        const mixed = t.kind === "manga" && !!vol;
+        const backed = mixed
+          ? new Set(
+              (h.files ?? [])
+                .map((file) => fileChapter(t, file))
+                .filter((n): n is number => n !== undefined),
+            )
+          : undefined;
+        match = units.filter(
+          (x) =>
+            ranges.some(([first, last]) => x >= first && x <= last) &&
+            (!backed || backed.has(x)),
+        );
         if (!match.length) {
           if (vol && t.kind === "manga") {
             if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
@@ -332,9 +396,12 @@ function inspect(target: Target, h: Hit): Verdict {
       if (t.kind === "manga") {
         if (h.language && h.language !== "en") bad("not English");
         if (!h.language) reasons.push("verify English pages");
-        const prefix = name.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
-        if (vol && !aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix))
-          bad("possible spin-off");
+        const prefix = name
+          .split(
+            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[/i,
+          )[0]
+          .replace(/\b(?:digital|colored|coloured|edition|scan|scanlation)\b/gi, " ");
+        if (!aliases.includes(normalize(prefix))) bad("possible spin-off");
       }
     }
     if (!match.length) reasons.push("unknown coverage");

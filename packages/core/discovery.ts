@@ -104,24 +104,23 @@ function web(body: string): Hit[] {
 export function failure(e: unknown) {
   return e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
 }
+// Transient redirect failures must not turn into cached detail hits or health
+// success. Gate/budget/cooldown errors propagate separately without recording a
+// provider failure.
+class TransientFailure extends Error {
+  constructor(
+    readonly code: string,
+    readonly retry = 0,
+  ) {
+    super(code);
+  }
+}
 export class Discovery {
   constructor(
     readonly state: State,
     private http: typeof fetch = fetch,
   ) {}
-  async fetchPage(
-    request: string,
-    provider: string,
-    url: string,
-    parse: (s: string) => Hit[] | Promise<Hit[]>,
-    headers: Record<string, string> = {},
-  ) {
-    const key = digest("v1/" + provider + "/" + url);
-    const old = await this.state.pool.query(
-      "select payload from search_cache where cache_key=$1 and expires>now()",
-      [key],
-    );
-    if (old.rowCount) return old.rows[0].payload as Hit[];
+  private async reserve(request: string, provider: string) {
     const host = provider === "nyaa-via-prowlarr" ? "nyaa" : provider.split("-")[0];
     const slot = await this.state.tx(async (db) => {
       const state = await db.query(
@@ -142,6 +141,36 @@ export class Discovery {
       ).rows[0].delay;
     });
     if (slot > 0) await wait(Math.ceil(Number(slot)));
+  }
+  private async recordFailure(provider: string, request: string, code: string, retry: number) {
+    const result = await this.state.pool.query(
+      "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
+      [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
+    );
+    if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED") {
+      log("LAYOUT_CHANGED", request, "discovery");
+      await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
+        request,
+        provider + " parser changed. Paused for one hour. Other providers will continue.",
+      ]);
+    }
+  }
+  async fetchPage(
+    request: string,
+    provider: string,
+    url: string,
+    parse: (s: string) => Hit[] | Promise<Hit[]>,
+    headers: Record<string, string> = {},
+  ) {
+    // Detail payloads gained resolved PixelDrain mirrors; never reuse v1 detail
+    // entries that predate button resolution.
+    const key = digest((provider.endsWith("-detail") ? "v2/" : "v1/") + provider + "/" + url);
+    const old = await this.state.pool.query(
+      "select payload from search_cache where cache_key=$1 and expires>now()",
+      [key],
+    );
+    if (old.rowCount) return old.rows[0].payload as Hit[];
+    await this.reserve(request, provider);
     let retry = 0;
     try {
       const response = await this.http(url, {
@@ -155,6 +184,7 @@ export class Discovery {
           3600,
           /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000 || 0,
         );
+        await response.body?.cancel().catch(() => undefined);
         throw Error(response.status === 403 ? "ACCESS_REQUIRED" : "RATE_LIMIT");
       }
       const text = (await bounded(response, 4 * 1024 ** 2)).toString();
@@ -165,7 +195,12 @@ export class Discovery {
       let hits: Hit[];
       try {
         hits = await parse(text);
-      } catch {
+      } catch (e) {
+        if (
+          e instanceof TransientFailure ||
+          (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET"))
+        )
+          throw e;
         throw Error("LAYOUT_CHANGED");
       }
       await this.state.tx(async (db) => {
@@ -181,29 +216,35 @@ export class Discovery {
       });
       return hits;
     } catch (e) {
-      const code = failure(e);
-      const result = await this.state.pool.query(
-        "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
-        [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
+      if (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET")) throw e;
+      const code = e instanceof TransientFailure ? e.code : failure(e);
+      await this.recordFailure(
+        provider,
+        request,
+        code,
+        e instanceof TransientFailure ? e.retry : retry,
       );
-      if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED") {
-        log("LAYOUT_CHANGED", request, "discovery");
-        await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
-          request,
-          provider + " parser changed. Paused for one hour. Other providers will continue.",
-        ]);
-      }
       throw e;
     }
   }
-  async resolvePixeldrain(hit: Hit, note?: (outcome: string) => void) {
+  async resolvePixeldrain(
+    hit: Hit,
+    note?: (outcome: string) => void,
+    options?: { request?: string; provider?: string },
+  ) {
     const pending = pixeldrainButtons(hit);
     if (!pending.length) return hit;
+    const provider = options?.provider ?? "getcomics-detail";
+    const request = options?.request;
     const mirrors = new Set(hit.mirrors ?? []);
     const deadline = Date.now() + 16000;
     for (const url of pending) {
+      if (request) await this.reserve(request, provider);
       const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
+      if (remaining <= 0) {
+        note?.("PROVIDER_HTTP");
+        throw new TransientFailure("PROVIDER_HTTP");
+      }
       try {
         const response = await this.http(url, {
           method: "GET",
@@ -211,12 +252,29 @@ export class Discovery {
           credentials: "omit",
           signal: AbortSignal.timeout(remaining),
         });
-        await response.body?.cancel().catch(() => undefined);
+        if ([403, 429, 503].includes(response.status)) {
+          const header = response.headers.get("retry-after") ?? "";
+          const retry = Math.max(
+            3600,
+            /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000 || 0,
+          );
+          await response.body?.cancel().catch(() => undefined);
+          const code = response.status === 403 ? "ACCESS_REQUIRED" : "RATE_LIMIT";
+          note?.(code);
+          throw new TransientFailure(code, retry);
+        }
+        if (response.status >= 500 || response.status === 408) {
+          await response.body?.cancel().catch(() => undefined);
+          note?.("PROVIDER_HTTP");
+          throw new TransientFailure("PROVIDER_HTTP");
+        }
         if (response.status !== 302) {
+          await response.body?.cancel().catch(() => undefined);
           note?.("BUTTON_REJECTED");
           continue;
         }
         const location = response.headers.get("location") ?? "";
+        await response.body?.cancel().catch(() => undefined);
         if (!URL.canParse(location)) {
           note?.("BUTTON_REJECTED");
           continue;
@@ -235,7 +293,9 @@ export class Discovery {
         }
         mirrors.add("pixeldrain:" + target.pathname.slice(3));
       } catch (e) {
+        if (e instanceof TransientFailure) throw e;
         note?.(failure(e));
+        throw new TransientFailure(failure(e));
       }
     }
     return { ...hit, mirrors: [...mirrors].sort().slice(0, 20) };
@@ -311,8 +371,10 @@ export class Discovery {
             site + "-detail",
             page(site, v.hit.ref),
             async (s) => [
-              await this.resolvePixeldrain(details(v.hit, s), (outcome) =>
-                record(site, "pixeldrain", outcome),
+              await this.resolvePixeldrain(
+                details(v.hit, s),
+                (outcome) => record(site, "pixeldrain", outcome),
+                { request, provider: site + "-detail" },
               ),
             ],
           );
