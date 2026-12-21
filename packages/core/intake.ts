@@ -2,7 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { Title } from "./catalog";
-import { bookPath, inspectBook } from "./books";
+import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
 import { component, fileHash, type Storage } from "./storage";
 import { inspectVideo } from "./video";
@@ -119,11 +119,12 @@ export function videoPath(t: Title, season: number, unit: number) {
     stem: slug + (episodic ? " - S" + num(season) + "E" + num(unit) : ""),
   };
 }
-export async function preview(storage: Storage, name: string) {
+export async function preview(storage: Storage, name: string, options?: { mangaVolume?: boolean }) {
   const { path, bytes } = await storage.intake(name);
-  if (/\.cbz$/i.test(name) && bytes <= 128 * 2 ** 20) {
+  const mangaVolume = options?.mangaVolume === true;
+  if (/\.cbz$/i.test(name) && bytes > 0 && bytes <= bookArchiveLimit(mangaVolume)) {
     const data = await readFile(path);
-    const { info, pages } = await inspectBook(data);
+    const { info, pages } = await inspectBook(data, { mangaVolume });
     return {
       hash: digest(data),
       bytes,
@@ -249,11 +250,13 @@ export async function prepare(storage: Storage, a: Target, source: Authorized, p
   if (bytes !== Number(source.size_bytes) || (await fileHash(path)) !== source.hash)
     throw Error("CHECKSUM");
   if (t.kind === "comic" || t.kind === "manga") {
-    if (bytes > 128 * 2 ** 20 || !source.source_name.toLowerCase().endsWith(".cbz"))
+    const mangaVolume =
+      t.kind === "manga" && (source.volume_number !== undefined || t.volumesOnly === true);
+    if (bytes > bookArchiveLimit(mangaVolume) || !source.source_name.toLowerCase().endsWith(".cbz"))
       throw Error("BAD_MANIFEST");
     const data = await readFile(path);
     if (digest(data) !== source.hash) throw Error("CHECKSUM");
-    const { info, cover, pages } = await inspectBook(data);
+    const { info, cover, pages } = await inspectBook(data, { mangaVolume });
     const number = source.volume_number ?? a.unit;
     validateIdentity(t, number, info);
     const dest = bookPath({ ...t, volumesOnly: !!source.volume_number }, number);
