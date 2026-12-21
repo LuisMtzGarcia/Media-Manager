@@ -443,13 +443,13 @@ test("natural Telegram movie request reaches review via real Searches.run withou
   assert.deepEqual(movieRequest(natural), {
     query: "raygun",
     local: "raygun movie",
-    subtitles: "Spanish subtitles required",
+    subtitles: "Spanish subtitles requested; movie imports first, subtitles sought later",
   });
 
   const offer = await requests.handle("telegram:42", "tg-offer", natural);
   assert.match(
     offer.text,
-    /Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles required/,
+    /Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles requested; movie imports first, subtitles sought later/,
   );
   assert.match(offer.text, /Reply yes to confirm, or cancel\./);
   assert.ok(!offer.text.includes("Ray Gun Virus"));

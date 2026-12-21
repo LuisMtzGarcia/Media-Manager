@@ -1,7 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
-import { bind, evidence, verifiedTracks } from "./intake";
+import { bind, evidence, requiredLanguages, type RequiredLanguage, verifiedTracks } from "./intake";
 import { log } from "./log";
 import { dismissPostAlerts, insertPostAlert, suppressStalePostAlerts } from "./post-alerts";
 import { inspectVideo } from "./video";
@@ -142,11 +142,16 @@ export type EvidenceDoc = {
   quality: { ok: boolean; code: string | null; detail: string | null } | null;
   subtitle: {
     sidecar: string;
-    status: string;
+    status: "verified" | "pending";
     detail?: string;
+    languages?: RequiredLanguage[];
     tracks?: SubtitleTrack[];
   } | null;
 };
+
+function subtitlesPending(evidence: Partial<EvidenceDoc> | null | undefined) {
+  return evidence?.subtitle?.status === "pending";
+}
 
 type Selection = {
   path: string;
@@ -231,8 +236,7 @@ function text(value: unknown, max: number) {
 export function claimedVideoWidth(name: string) {
   const low = name.toLowerCase();
   const height =
-    /\b2160p\b/.test(low) ||
-    (/\b4k\b/.test(low) && !/\b4k\b[\s._-]*(?:restor|remaster)/.test(low))
+    /\b2160p\b/.test(low) || (/\b4k\b/.test(low) && !/\b4k\b[\s._-]*(?:restor|remaster)/.test(low))
       ? 2160
       : /\b1080p\b/.test(low)
         ? 1080
@@ -250,18 +254,14 @@ export function summarizeVideo(report: unknown): Technical {
   const r = (report ?? {}) as Record<string, unknown>;
   const audio = Array.isArray(r.audio)
     ? (r.audio as Record<string, unknown>[]).slice(0, 20).map((item) => ({
-        ...(typeof item.language === "string"
-          ? { language: text(item.language, 20) }
-          : {}),
+        ...(typeof item.language === "string" ? { language: text(item.language, 20) } : {}),
         codec: text(item.codec, 30),
         delivery: text(item.delivery, 60),
       }))
     : [];
   const embedded = Array.isArray(r.embedded)
     ? (r.embedded as Record<string, unknown>[]).slice(0, 20).map((item) => ({
-        ...(typeof item.language === "string"
-          ? { language: text(item.language, 20) }
-          : {}),
+        ...(typeof item.language === "string" ? { language: text(item.language, 20) } : {}),
         forced: !!item.forced,
         codec: text(item.codec, 30),
       }))
@@ -311,7 +311,8 @@ export function assessQuality(releaseName: string, technical: Technical | null) 
     return {
       ok: false,
       code: "QUALITY_REVIEW",
-      detail: "release claims " + claim.height + "p but measured " + technical.width + "x" + technical.height,
+      detail:
+        "release claims " + claim.height + "p but measured " + technical.width + "x" + technical.height,
     };
   return { ok: true, code: null as string | null, detail: null as string | null };
 }
@@ -341,7 +342,25 @@ export class PostTransfer {
     };
   }
 
-  private stopReason(row: Pick<Row, "step_state" | "step_error" | "phase" | "expired" | "revision" | "srevision" | "rejected" | "decision" | "dattempt" | "attempt" | "title_data" | "units" | "unit" | "release">) {
+  private stopReason(
+    row: Pick<
+      Row,
+      | "step_state"
+      | "step_error"
+      | "phase"
+      | "expired"
+      | "revision"
+      | "srevision"
+      | "rejected"
+      | "decision"
+      | "dattempt"
+      | "attempt"
+      | "title_data"
+      | "units"
+      | "unit"
+      | "release"
+    >,
+  ) {
     if (["prestop", "prestopped", "prefailed"].includes(row.step_state))
       return row.step_error || "STOPPED";
     if (row.phase === "cancelled") return "CANCELLED";
@@ -351,11 +370,7 @@ export class PostTransfer {
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
     if (row.title_data.kind !== "movie") return "WRONG_KIND";
     if (row.title_data.retired || row.title_data.generated) return "NOT_ELIGIBLE";
-    if (
-      !Array.isArray(row.units) ||
-      row.units.length !== 1 ||
-      Number(row.units[0]) !== Number(row.unit)
-    )
+    if (!Array.isArray(row.units) || row.units.length !== 1 || Number(row.units[0]) !== Number(row.unit))
       return "WRONG_UNIT";
     const hash = row.release?.infoHash;
     if (typeof hash !== "string" || !HEX40.test(hash)) return "BAD_MANIFEST";
@@ -446,8 +461,7 @@ export class PostTransfer {
       const chosen = files.find((file) => file.index === feature.index);
       if (!chosen || chosen.progress !== 1)
         throw new HoldError("SELECTION_REVIEW", "selected feature is incomplete");
-      if (feature.size !== stepBytes)
-        throw new HoldError("IDENTITY_REVIEW", "selected size changed");
+      if (feature.size !== stepBytes) throw new HoldError("IDENTITY_REVIEW", "selected size changed");
       selected = { path: feature.path, index: feature.index, bytes: feature.size };
       if (post.path !== null) {
         let path: string;
@@ -534,10 +548,10 @@ export class PostTransfer {
     const after = JSON.stringify(next);
     post.evidence = next;
     if (before !== after)
-      await this.state.pool.query(
-        "update post_transfers set evidence=$2,changed=now() where asset=$1",
-        [asset, next],
-      );
+      await this.state.pool.query("update post_transfers set evidence=$2,changed=now() where asset=$1", [
+        asset,
+        next,
+      ]);
   }
 
   private async held(asset: string, request: string, code: string, clear = false) {
@@ -556,7 +570,7 @@ export class PostTransfer {
     await insertPostAlert(this.state, asset, request, "held", code);
   }
 
-  private async handed(asset: string, request: string) {
+  private async handed(asset: string, request: string, subtitlesArePending = false) {
     await this.state.pool.query(
       "update post_transfers set state='handed',error=null,handed_at=now(),changed=now() where asset=$1",
       [asset],
@@ -566,7 +580,7 @@ export class PostTransfer {
       [asset],
     );
     await dismissPostAlerts(this.state, asset, { state: "handed", code: null });
-    await insertPostAlert(this.state, asset, request, "handed", null);
+    await insertPostAlert(this.state, asset, request, "handed", null, subtitlesArePending);
   }
 
   private async stopped(asset: string, code: string, touchStep: boolean) {
@@ -629,6 +643,7 @@ export class PostTransfer {
     } catch (error) {
       if (errorCode(error, "") === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
     }
+    let skipped: { sidecar: string; code: string } | undefined;
     for (const sidecar of candidates) {
       let file: { path: string; bytes: number };
       try {
@@ -636,39 +651,23 @@ export class PostTransfer {
       } catch (error) {
         const code = errorCode(error, "SUBTITLE_REVIEW");
         if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
-        if (code === "ENOENT" || sidecar !== canonical) continue;
-        return {
-          code: "SUBTITLE_REVIEW",
-          detail: "subtitle evidence unavailable " + code,
-          evidence: { sidecar, status: "invalid" },
-        };
+        skipped ??= { sidecar, code: code === "ENOENT" ? "missing" : "unavailable" };
+        continue;
       }
       if (file.bytes > 16384) {
-        if (sidecar !== canonical) continue;
-        return {
-          code: "SUBTITLE_REVIEW",
-          detail: "subtitle evidence too large",
-          evidence: { sidecar, status: "invalid" },
-        };
+        skipped ??= { sidecar, code: "too_large" };
+        continue;
       }
       let parsed: ReturnType<typeof evidence.parse>;
       try {
         parsed = evidence.parse(JSON.parse(await readFile(file.path, "utf8")));
       } catch {
-        if (sidecar !== canonical) continue;
-        return {
-          code: "SUBTITLE_REVIEW",
-          detail: "invalid subtitle evidence",
-          evidence: { sidecar, status: "invalid" },
-        };
+        skipped ??= { sidecar, code: "invalid" };
+        continue;
       }
       if (parsed.verifiedFor !== hash) {
-        if (sidecar !== canonical) continue;
-        return {
-          code: "STALE_EVIDENCE",
-          detail: "subtitle evidence is bound to another hash",
-          evidence: { sidecar, status: "stale" },
-        };
+        skipped ??= { sidecar, code: "stale" };
+        continue;
       }
       let tracks: Awaited<ReturnType<typeof verifiedTracks>>;
       try {
@@ -676,42 +675,38 @@ export class PostTransfer {
       } catch (error) {
         const code = errorCode(error, "SUBTITLE_REVIEW");
         if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
-        if (sidecar !== canonical) continue;
-        return {
-          code: code === "STALE_EVIDENCE" ? "STALE_EVIDENCE" : "SUBTITLE_REVIEW",
-          detail: "subtitle evidence rejected: " + code,
-          evidence: { sidecar, status: "invalid" },
-        };
+        skipped ??= { sidecar, code: code === "STALE_EVIDENCE" ? "stale" : "unverified" };
+        continue;
       }
       const languages = new Set(tracks.map((track) => track.tag));
       if (!languages.has("en") || !(languages.has("es") || languages.has("es-419"))) {
-        if (sidecar !== canonical) continue;
-        return {
-          code: "SUBTITLE_REVIEW",
-          detail: "full English and Spanish subtitle evidence is required",
-          evidence: { sidecar, status: "invalid" },
-        };
+        skipped ??= { sidecar, code: "incomplete" };
+        continue;
       }
       return {
+        status: "verified" as const,
         sidecar,
         evidence: {
           sidecar,
-          status: "verified",
+          status: "verified" as const,
           tracks: parsed.tracks.map((track) => ({ ...track })),
         },
       };
     }
+    const recorded = skipped ?? { sidecar: canonical, code: "missing" };
     return {
-      code: "SUBTITLE_REVIEW" as const,
-      detail: "missing subtitle evidence " + canonical,
-      evidence: { sidecar: canonical, status: "missing" },
+      status: "pending" as const,
+      evidence: {
+        sidecar: recorded.sidecar,
+        status: "pending" as const,
+        languages: [...requiredLanguages],
+        detail: "subtitle evidence skipped: " + recorded.code,
+      },
     };
   }
 
   private async loadOne(asset: string) {
-    return (
-      await this.state.pool.query(SELECT_ONE, [asset])
-    ).rows[0] as Row | undefined;
+    return (await this.state.pool.query(SELECT_ONE, [asset])).rows[0] as Row | undefined;
   }
 
   private async process(row: Row) {
@@ -721,7 +716,13 @@ export class PostTransfer {
         "insert into post_transfers(asset,request,key,revision,state,changed) values($1,$2,$3,$4,'pending',now()) on conflict(asset) do nothing",
         [row.asset, row.request, row.key, row.revision],
       );
-      post = { ...post, state: POST_TRANSFER.pending, request: row.request, key: row.key, revision: Number(row.revision) };
+      post = {
+        ...post,
+        state: POST_TRANSFER.pending,
+        request: row.request,
+        key: row.key,
+        revision: Number(row.revision),
+      };
     }
     const stale =
       post.request !== row.request ||
@@ -732,7 +733,7 @@ export class PostTransfer {
     const asset = await this.assetState(row.asset);
     if (asset.state !== "needs_source") {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request);
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
         return;
       }
       const reason = this.stopReason(row);
@@ -744,7 +745,7 @@ export class PostTransfer {
     }
     if (asset.source_hash) {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request);
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
         return;
       }
       throw new HoldError("CONFLICT", "existing source differs");
@@ -920,25 +921,17 @@ export class PostTransfer {
     if (!quality.ok) throw new HoldError(quality.code ?? "QUALITY_REVIEW", quality.detail ?? undefined);
 
     const subtitle = await this.subtitle(hash, technical.duration);
-    if (
-      JSON.stringify(evidenceDoc.subtitle ?? null) !== JSON.stringify(subtitle.evidence ?? null)
-    ) {
+    if (JSON.stringify(evidenceDoc.subtitle ?? null) !== JSON.stringify(subtitle.evidence ?? null)) {
       evidenceDoc = { ...evidenceDoc, subtitle: subtitle.evidence };
       await this.setEvidence(row.asset, post, evidenceDoc);
     }
-    if ("code" in subtitle && subtitle.code)
-      throw new HoldError(subtitle.code, subtitle.detail);
-    if (!subtitle.sidecar || !("sidecar" in subtitle))
-      throw new HoldError("SUBTITLE_REVIEW", "subtitle evidence unavailable");
+    const pendingSubtitles = subtitle.status === "pending";
+    const subtitleSidecar = subtitle.status === "verified" ? subtitle.sidecar : undefined;
 
     const fresh = await this.loadOne(row.asset);
     if (!fresh) return;
     if (fresh.step_state !== "prestaged") {
-      await this.stopped(
-        row.asset,
-        fresh.step_error || this.stopReason(fresh) || "STOPPED",
-        false,
-      );
+      await this.stopped(row.asset, fresh.step_error || this.stopReason(fresh) || "STOPPED", false);
       return;
     }
     const changed = this.stopReason(fresh);
@@ -958,7 +951,7 @@ export class PostTransfer {
     const currentAsset = await this.assetState(row.asset);
     if (currentAsset.state !== "needs_source") {
       if (currentAsset.source_hash === hash) {
-        await this.handed(row.asset, row.request);
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
         return;
       }
       throw new HoldError("CONFLICT", "asset no longer awaits a source");
@@ -990,7 +983,7 @@ export class PostTransfer {
     }
 
     try {
-      await bind(this.state, this.storage, row.asset, completeName, hash, subtitle.sidecar, {
+      await bind(this.state, this.storage, row.asset, completeName, hash, subtitleSidecar, {
         request: row.request,
         key: row.key,
         revision: Number(row.revision),
@@ -1003,7 +996,7 @@ export class PostTransfer {
       const code = errorCode(error, "HANDOFF_FAILED");
       const current = await this.assetState(row.asset);
       if (current.state !== "needs_source" && current.source_hash === hash) {
-        await this.handed(row.asset, row.request);
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
         return;
       }
       if (code === "SEARCH_CHANGED") {
@@ -1044,7 +1037,7 @@ export class PostTransfer {
         throw new HoldError(code);
       throw new HoldError("HANDOFF_FAILED", code);
     }
-    await this.handed(row.asset, row.request);
+    await this.handed(row.asset, row.request, pendingSubtitles);
   }
 
   private async release(lock: { db?: PoolClient } | null) {
@@ -1061,10 +1054,7 @@ export class PostTransfer {
     if (typeof pool.connect !== "function") return { db: undefined };
     const db = await pool.connect();
     try {
-      const result = await db.query(
-        "select pg_try_advisory_lock(hashtextextended($1,57)) ok",
-        [asset],
-      );
+      const result = await db.query("select pg_try_advisory_lock(hashtextextended($1,57)) ok", [asset]);
       if (!result.rows[0]?.ok) {
         db.release();
         return null;
@@ -1074,7 +1064,8 @@ export class PostTransfer {
       db.release();
       if (errorCode(error, "") === "") {
         // Test doubles without advisory-lock support fall back to sequential reconciliation.
-        if (error instanceof Error && error.message.startsWith("UNEXPECTED_SQL")) return { db: undefined };
+        if (error instanceof Error && error.message.startsWith("UNEXPECTED_SQL"))
+          return { db: undefined };
       }
       throw error;
     }

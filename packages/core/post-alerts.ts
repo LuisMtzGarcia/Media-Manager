@@ -26,12 +26,19 @@ function safeCode(code: string | null | undefined) {
   return typeof code === "string" && /^[A-Z_]{3,40}$/.test(code) ? code : "REVIEW";
 }
 
-export function postAlertBody(request: string, state: PostAlertState, code?: string | null) {
+export function postAlertBody(
+  request: string,
+  state: PostAlertState,
+  code?: string | null,
+  options?: { subtitlesPending?: boolean },
+) {
   const id = safeRequest(request);
   if (state === "handed")
     return (
       id +
-      " · Post-transfer verification passed · handed off for library import. Not yet available in the library; library scan and availability notice are still pending."
+      (options?.subtitlesPending
+        ? " · Post-transfer checks passed · handed off for library import; subtitles pending for English and Spanish and will be sought later. Not yet available in the library; library scan and availability notice are still pending."
+        : " · Post-transfer verification passed · handed off for library import. Not yet available in the library; library scan and availability notice are still pending.")
     );
   if (state === "held") {
     const safe = safeCode(code);
@@ -55,10 +62,9 @@ export async function dismissPostAlerts(
   keep?: { state: PostAlertState; code: string | null },
 ) {
   if (!keep) {
-    await state.pool.query(
-      "update search_alerts set sent=now() where asset=$1 and sent is null",
-      [asset],
-    );
+    await state.pool.query("update search_alerts set sent=now() where asset=$1 and sent is null", [
+      asset,
+    ]);
     return;
   }
   await state.pool.query(
@@ -73,6 +79,7 @@ export async function insertPostAlert(
   request: string,
   kind: PostAlertState,
   code: string | null = null,
+  subtitlesPending = false,
 ) {
   await state.pool.query(
     `insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)
@@ -86,7 +93,7 @@ export async function insertPostAlert(
        and s.phase not in ('cancelled','expired')
        and r.actor is not null and r.actor<>''
      on conflict do nothing`,
-    [asset, postAlertBody(request, kind, code), request, kind, code],
+    [asset, postAlertBody(request, kind, code, { subtitlesPending }), request, kind, code],
   );
 }
 

@@ -7,7 +7,12 @@ import fspModule = require("node:fs/promises");
 import videoModule = require("../packages/core/video");
 import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
-import { PostTransfer, assessQuality, claimedVideoWidth, summarizeVideo } from "../packages/core/post-transfer";
+import {
+  PostTransfer,
+  assessQuality,
+  claimedVideoWidth,
+  summarizeVideo,
+} from "../packages/core/post-transfer";
 import { postAlertBody, suppressStalePostAlerts } from "../packages/core/post-alerts";
 import { Staging, STAGING, type StageFile } from "../packages/core/staging";
 import { digest, type State } from "../packages/core/state";
@@ -330,7 +335,11 @@ class MemoryDB {
       this.logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
       return this.ok([], 1);
     }
-    if (low.startsWith("insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)")) {
+    if (
+      low.startsWith(
+        "insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)",
+      )
+    ) {
       const [asset, body, request, kind, code] = [
         String(params[0]),
         String(params[1]),
@@ -377,8 +386,16 @@ class MemoryDB {
       this.alerts.push({ request: String(params[0]), body: String(params[1]) });
       return this.ok([], 1);
     }
-    if (low.startsWith("update search_alerts set sent=now() where asset=$1 and sent is null and (post_state is null")) {
-      const [asset, state, code] = [String(params[0]), String(params[1]), (params[2] ?? null) as string | null];
+    if (
+      low.startsWith(
+        "update search_alerts set sent=now() where asset=$1 and sent is null and (post_state is null",
+      )
+    ) {
+      const [asset, state, code] = [
+        String(params[0]),
+        String(params[1]),
+        (params[2] ?? null) as string | null,
+      ];
       for (const a of this.alerts)
         if (
           a.asset === asset &&
@@ -467,17 +484,29 @@ class MemoryDB {
       return this.ok([], existed ? 1 : 0);
     }
     if (
-      low.startsWith("update acquisition_steps set state='prestop',error='cancelled',changed=now() where request=$1 and state in") ||
-      low.startsWith("update acquisition_steps set state='prestop',error='revoked',changed=now() where request=$1 and key=$2 and state in") ||
-      low.startsWith("update acquisition_steps set state='prestop',error='rejected',changed=now() where request=$1 and key=$2 and state in")
+      low.startsWith(
+        "update acquisition_steps set state='prestop',error='cancelled',changed=now() where request=$1 and state in",
+      ) ||
+      low.startsWith(
+        "update acquisition_steps set state='prestop',error='revoked',changed=now() where request=$1 and key=$2 and state in",
+      ) ||
+      low.startsWith(
+        "update acquisition_steps set state='prestop',error='rejected',changed=now() where request=$1 and key=$2 and state in",
+      )
     ) {
       const states = this.stateList(sql);
       const isRequest = low.includes("where request=$1 and state in");
-      const code = low.includes("error='cancelled'") ? "CANCELLED" : low.includes("error='revoked'") ? "REVOKED" : "REJECTED";
+      const code = low.includes("error='cancelled'")
+        ? "CANCELLED"
+        : low.includes("error='revoked'")
+          ? "REVOKED"
+          : "REJECTED";
       let changed = false;
       for (const step of this.steps.values()) {
         if (
-          (isRequest ? step.request === params[0] : step.request === params[0] && step.key === params[1]) &&
+          (isRequest
+            ? step.request === params[0]
+            : step.request === params[0] && step.key === params[1]) &&
           states.includes(step.state)
         ) {
           step.state = STAGING.stopping;
@@ -489,7 +518,9 @@ class MemoryDB {
       return this.ok([], changed ? 1 : 0);
     }
     if (
-      low.startsWith("select * from discoveries where request=$1 and key like $2 and (attempt=$3 or $4) limit 2")
+      low.startsWith(
+        "select * from discoveries where request=$1 and key like $2 and (attempt=$3 or $4) limit 2",
+      )
     ) {
       const prefix = String(params[1]).replace(/%$/, "");
       const rows = [...this.discoveries.values()]
@@ -581,10 +612,17 @@ class MemoryDB {
     }
     if (
       low.startsWith("update acquisition_steps set state='preparing',revision=$4") ||
-      low.startsWith("update acquisition_steps set error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6")
+      low.startsWith(
+        "update acquisition_steps set error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      )
     ) {
       const row = this.steps.get(String(params[0]));
-      if (!row || row.request !== params[1] || row.key !== params[2] || row.revision !== Number(params[3]))
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3])
+      )
         return this.ok([], 0);
       if (low.startsWith("update acquisition_steps set state='preparing',revision=$4")) {
         row.state = STAGING.preparing;
@@ -601,7 +639,11 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at)")) {
+    if (
+      low.startsWith(
+        "insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at)",
+      )
+    ) {
       if (this.steps.has(String(params[0]))) throw Error("DUPLICATE_STEP");
       this.steps.set(String(params[0]), {
         asset: String(params[0]),
@@ -672,7 +714,9 @@ class MemoryDB {
         return this.ok([], 0);
       return this.ok([{ ok: 1 }], 1);
     }
-    if (low.startsWith("update acquisition_steps set state='prestopped',error=case when state='prestop'")) {
+    if (
+      low.startsWith("update acquisition_steps set state='prestopped',error=case when state='prestop'")
+    ) {
       const states = ["preparing", "predownloading", "prestaged", "prestop"];
       const row = this.steps.get(String(params[0]));
       if (
@@ -777,20 +821,23 @@ class MemoryDB {
       }
       return this.ok([], 1);
     }
-    if (low.startsWith("update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'")) {
-      const row = this.steps.get(String(params[0]));
-      if (
-        !row ||
-        row.request !== params[2] ||
-        row.key !== params[3] ||
-        row.state !== STAGING.staged
+    if (
+      low.startsWith(
+        "update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'",
       )
+    ) {
+      const row = this.steps.get(String(params[0]));
+      if (!row || row.request !== params[2] || row.key !== params[3] || row.state !== STAGING.staged)
         return this.ok([], 0);
       row.revision = Number(params[1]);
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')")) {
+    if (
+      low.startsWith(
+        "update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
+      )
+    ) {
       const row = this.post.get(String(params[0]));
       if (
         !row ||
@@ -803,7 +850,11 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update acquisition_steps set revision=$2,changed=now() where asset=$1 and state='prestaged'")) {
+    if (
+      low.startsWith(
+        "update acquisition_steps set revision=$2,changed=now() where asset=$1 and state='prestaged'",
+      )
+    ) {
       const row = this.steps.get(String(params[0]));
       if (!row || row.state !== STAGING.staged) return this.ok([], 0);
       row.revision = Number(params[1]);
@@ -878,7 +929,11 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update post_transfers set state='held',error=$2,changed=now() where asset=$1 and state not in")) {
+    if (
+      low.startsWith(
+        "update post_transfers set state='held',error=$2,changed=now() where asset=$1 and state not in",
+      )
+    ) {
       const row = this.post.get(String(params[0]));
       if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
       row.state = "held";
@@ -902,7 +957,11 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in")) {
+    if (
+      low.startsWith(
+        "update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in",
+      )
+    ) {
       const row = this.post.get(String(params[0]));
       if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
       row.state = "stopped";
@@ -910,7 +969,11 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update acquisition_steps set state='prestopped',error=$2,changed=now() where asset=$1 and state='prestaged'")) {
+    if (
+      low.startsWith(
+        "update acquisition_steps set state='prestopped',error=$2,changed=now() where asset=$1 and state='prestaged'",
+      )
+    ) {
       const row = this.steps.get(String(params[0]));
       if (!row || row.state !== STAGING.staged) return this.ok([], 0);
       row.state = STAGING.stopped;
@@ -924,7 +987,11 @@ class MemoryDB {
       const source = this.sources.find((row) => row.asset === asset.id);
       return this.ok([{ state: asset.state, hash: asset.hash, source_hash: source?.hash ?? null }]);
     }
-    if (low.startsWith("select id from assets where hash=$1 and id<>$2 union all select asset as id from sources where hash=$1 and asset<>$2 limit 1")) {
+    if (
+      low.startsWith(
+        "select id from assets where hash=$1 and id<>$2 union all select asset as id from sources where hash=$1 and asset<>$2 limit 1",
+      )
+    ) {
       const hash = String(params[0]);
       const asset = String(params[1]);
       const otherAsset = [...this.assets.values()].find((row) => row.hash === hash && row.id !== asset);
@@ -934,7 +1001,9 @@ class MemoryDB {
       else if (otherSource) rows.push({ id: otherSource.asset });
       return this.ok(rows.slice(0, 1));
     }
-    if (low.startsWith("select a.asset as asset,a.request as request,a.key as key,a.revision as revision,")) {
+    if (
+      low.startsWith("select a.asset as asset,a.request as request,a.key as key,a.revision as revision,")
+    ) {
       const one = low.includes("where a.asset=$1");
       const steps = [...this.steps.values()]
         .filter((step) => (one ? step.asset === params[0] : step.state === STAGING.staged))
@@ -984,7 +1053,9 @@ class MemoryDB {
       if (!asset || asset.state !== "needs_source") return this.ok([], 0);
       const title = this.titles.get(asset.title);
       if (!title) return this.ok([], 0);
-      return this.ok([{ id: asset.id, data: structuredClone(title), season: asset.season, unit: asset.unit }]);
+      return this.ok([
+        { id: asset.id, data: structuredClone(title), season: asset.season, unit: asset.unit },
+      ]);
     }
     if (
       low.startsWith(
@@ -1053,7 +1124,11 @@ class MemoryDB {
       asset.state = "queued";
       return this.ok([], 1);
     }
-    if (low.startsWith("insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id)")) {
+    if (
+      low.startsWith(
+        "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id)",
+      )
+    ) {
       if (this.sources.some((row) => row.asset === params[0] || row.hash === params[1]))
         throw Error("DUPLICATE");
       this.sources.push({
@@ -1186,17 +1261,16 @@ type RuntimeOptions = {
 
 function runtime(t: test.TestContext, options: RuntimeOptions) {
   const inspectCalls: { file: string; tracks: unknown[] }[] = [];
-  const restoreRead = replaceProperty(
-    fspModule,
-    "readFile",
-    (async (path: unknown, encoding?: unknown) => {
-      const data = options.files.get(String(path));
-      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
-      const enc =
-        typeof encoding === "string" ? encoding : (encoding as { encoding?: BufferEncoding })?.encoding;
-      return enc ? data.toString(enc as BufferEncoding) : Buffer.from(data);
-    }) as typeof fspModule.readFile,
-  );
+  const restoreRead = replaceProperty(fspModule, "readFile", (async (
+    path: unknown,
+    encoding?: unknown,
+  ) => {
+    const data = options.files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    const enc =
+      typeof encoding === "string" ? encoding : (encoding as { encoding?: BufferEncoding })?.encoding;
+    return enc ? data.toString(enc as BufferEncoding) : Buffer.from(data);
+  }) as typeof fspModule.readFile);
   const restoreStream = replaceProperty(fsModule, "createReadStream", ((path: unknown) => {
     const data = options.files.get(String(path));
     if (!data) {
@@ -1223,19 +1297,18 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
     mkvTracks: 3,
     ready: false,
   });
-  const restoreInspect = replaceProperty(
-    videoModule,
-    "inspectVideo",
-    (async (file: string, tracks: unknown[]) => {
-      inspectCalls.push({ file, tracks: structuredClone(tracks) });
-      const report = structuredClone({
-        ...defaultReport(),
-        ...((options.report?.() ?? {}) as Record<string, unknown>),
-      });
-      report.ready = tracks.length === 2;
-      return report;
-    }) as unknown as typeof videoModule.inspectVideo,
-  );
+  const restoreInspect = replaceProperty(videoModule, "inspectVideo", (async (
+    file: string,
+    tracks: unknown[],
+  ) => {
+    inspectCalls.push({ file, tracks: structuredClone(tracks) });
+    const report = structuredClone({
+      ...defaultReport(),
+      ...((options.report?.() ?? {}) as Record<string, unknown>),
+    });
+    report.ready = tracks.length === 2;
+    return report;
+  }) as unknown as typeof videoModule.inspectVideo);
   t.after(() => {
     restoreInspect();
     restoreStream();
@@ -1656,10 +1729,7 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   const approved = fixture(t, { authorized: false });
   await approved.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
   const approvedRevision = approved.db.searches.get(REQ)!.revision;
-  assert.match(
-    await approved.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`),
-    /Approved/,
-  );
+  assert.match(await approved.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`), /Approved/);
   assert.equal(approved.db.searches.get(REQ)!.revision, approvedRevision + 1);
   await approved.post.reconcile();
   assert.equal(approved.db.post.get(ASSET)!.state, "handed");
@@ -1684,7 +1754,11 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   assert.equal(retried.db.sources.length, 0);
   assert.equal(retried.storage.copies.length, 0);
 
-  const refreshed = fixture(t, { authorized: false, subtitles: false });
+  const refreshed = fixture(t, {
+    authorized: false,
+    subtitles: false,
+    probe: () => ({ width: 1280, height: 720 }),
+  });
   await refreshed.post.reconcile();
   assert.equal(refreshed.db.post.get(ASSET)!.error, "RIGHTS_REVIEW");
   refreshed.db.trusted.add(ACTOR + "|movie|prowlarr/SyntheticSource");
@@ -1693,7 +1767,7 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   refreshed.db.searches.get(REQ)!.revision = SEARCH_REVISION + 1;
   await refreshed.post.reconcile();
   assert.equal(refreshed.db.post.get(ASSET)!.state, "held");
-  assert.equal(refreshed.db.post.get(ASSET)!.error, "SUBTITLE_REVIEW");
+  assert.equal(refreshed.db.post.get(ASSET)!.error, "QUALITY_REVIEW");
   assert.equal(refreshed.db.steps.get(ASSET)!.revision, SEARCH_REVISION + 1);
   assert.equal(refreshed.db.post.get(ASSET)!.revision, SEARCH_REVISION + 1);
   assert.equal(refreshed.db.sources.length, 0);
@@ -1816,75 +1890,79 @@ test("trusted source without one-time approval can hand off, but revoked trust s
   assert.equal(second.storage.copies.length, 0);
 });
 
-test("missing or invalid subtitle evidence holds and repair is revalidated before handoff", async (t) => {
-  const env = fixture(t, { subtitles: false });
-  await env.post.reconcile();
-  let row = env.db.post.get(ASSET)!;
-  assert.equal(row.state, "held");
-  assert.equal(row.error, "SUBTITLE_REVIEW");
+test("missing, stale and invalid movie subtitle sidecars are skipped while handoff retains pending language work", async (t) => {
+  const missing = fixture(t, { subtitles: false });
+  await missing.post.reconcile();
+  let row = missing.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
   assert.equal(row.hash, MOVIE_HASH);
-  const evidence = row.evidence as Record<string, unknown>;
-  assert.equal((evidence.technical as Record<string, unknown>).height, 1080);
-  assert.equal((evidence.subtitle as Record<string, unknown>).status, "missing");
-  assert.equal(env.db.sources.length, 0);
-  assert.equal(env.storage.copies.length, 0);
-
-  // Stale evidence bound to another hash is preserved and held.
-  addSubtitles(env.files, { sidecarHash: "a".repeat(64) });
-  await env.post.reconcile();
-  row = env.db.post.get(ASSET)!;
-  assert.equal(row.state, "held");
-  assert.equal(row.error, "STALE_EVIDENCE");
-  assert.equal(env.db.sources.length, 0);
-
-  // Replace with evidence for the exact bytes but missing Latin American/generic Spanish.
-  const complete = "virtual/Downloads/Complete/";
-  env.files.delete(complete + MOVIE_HASH + ".json");
-  const en = Buffer.from(EN_SRT);
-  const de = Buffer.from(ES_SRT);
-  env.files.set(complete + "en.srt", en);
-  env.files.set(complete + "es-419.srt", de);
-  env.files.set(
-    complete + MOVIE_HASH + ".json",
-    Buffer.from(
-      JSON.stringify({
-        verifiedFor: MOVIE_HASH,
-        tracks: [
-          { name: "en.srt", hash: digest(en), language: "en", full: true, forced: false, verifiedDriftMs: 0 },
-          { name: "es-419.srt", hash: digest(de), language: "fr", full: true, forced: false, verifiedDriftMs: 0 },
-        ],
-      }),
-    ),
+  const missingEvidence = row.evidence as Record<string, unknown>;
+  assert.equal((missingEvidence.technical as Record<string, unknown>).height, 1080);
+  assert.equal((missingEvidence.identity as Record<string, unknown>).ok, true);
+  assert.equal((missingEvidence.quality as Record<string, unknown>).ok, true);
+  assert.deepEqual(missingEvidence.subtitle, {
+    sidecar: MOVIE_HASH + ".json",
+    status: "pending",
+    languages: ["en", "es"],
+    detail: "subtitle evidence skipped: missing",
+  });
+  assert.equal(missing.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(missing.db.sources.length, 1);
+  assert.deepEqual(missing.db.sources[0].evidence, {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor: MOVIE_HASH,
+      languages: ["en", "es"],
+    },
+  });
+  assert.equal(missing.storage.copies.length, 1);
+  const missingPending = missing.db.alerts.filter((alert) => alert.sent === null);
+  assert.equal(missingPending.length, 1);
+  assert.match(
+    missingPending[0].body,
+    /subtitles pending for English and Spanish and will be sought later/,
   );
-  await env.post.reconcile();
-  row = env.db.post.get(ASSET)!;
-  assert.equal(row.state, "held");
-  assert.equal(row.error, "SUBTITLE_REVIEW");
-  assert.equal(env.db.sources.length, 0);
 
-  // Repair with valid English and Latin American Spanish SRTs under a conventional proof name.
-  env.files.delete(complete + MOVIE_HASH + ".json");
-  addSubtitles(env.files);
-  const proof = env.files.get(complete + MOVIE_HASH + ".json")!;
-  env.files.delete(complete + MOVIE_HASH + ".json");
-  env.files.set(complete + "proof.json", proof);
-  await env.post.reconcile();
-  row = env.db.post.get(ASSET)!;
+  // Sidecars bound to another hash are skipped, never published or held.
+  const stale = fixture(t, { subtitles: false });
+  addSubtitles(stale.files, { sidecarHash: "a".repeat(64) });
+  await stale.post.reconcile();
+  row = stale.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
+  const staleSubtitle = (row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>;
+  assert.equal(staleSubtitle.status, "pending");
+  assert.match(String(staleSubtitle.detail), /stale/);
+  assert.equal(stale.db.sources.length, 1);
+  assert.deepEqual(stale.db.sources[0].evidence, {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor: MOVIE_HASH,
+      languages: ["en", "es"],
+    },
+  });
+  assert.equal(stale.storage.copies.length, 1);
+
+  // An invalid canonical sidecar is skipped so a valid alternative proof can still verify.
+  const recovered = fixture(t, { subtitles: false });
+  const complete = "virtual/Downloads/Complete/";
+  recovered.files.set(complete + MOVIE_HASH + ".json", Buffer.from("not-json"));
+  addSubtitles(recovered.files, { name: "proof" });
+  const proof = recovered.files.get(complete + "proof.json")!;
+  await recovered.post.reconcile();
+  row = recovered.db.post.get(ASSET)!;
   assert.equal(row.state, "handed", row.error ?? "no error");
   assert.equal(row.error, null);
-  assert.equal((row.evidence as Record<string, unknown>).sha256, MOVIE_HASH);
-  assert.equal(
-    ((row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>).sidecar,
-    "proof.json",
-  );
-  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
-  assert.equal(env.db.sources.length, 1);
-  assert.equal(
-    (env.db.sources[0].evidence as { verifiedFor: string }).verifiedFor,
-    MOVIE_HASH,
-  );
+  const recoveredEvidence = row.evidence as Record<string, unknown>;
+  assert.equal((recoveredEvidence.subtitle as Record<string, unknown>).status, "verified");
+  assert.equal((recoveredEvidence.subtitle as Record<string, unknown>).sidecar, "proof.json");
+  assert.equal(recovered.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(recovered.db.sources.length, 1);
+  assert.equal((recovered.db.sources[0].evidence as { verifiedFor: string }).verifiedFor, MOVIE_HASH);
+  assert.equal(((recovered.db.sources[0].evidence as { tracks?: unknown[] }).tracks ?? []).length, 2);
   // Original subtitle evidence is retained unchanged in Complete.
-  assert.deepEqual(env.files.get(complete + "proof.json"), proof);
+  assert.deepEqual(recovered.files.get(complete + "proof.json"), proof);
 });
 
 test("identity, selection and quality failures hold safely and can be repaired", async (t) => {
@@ -2139,7 +2217,12 @@ test("held rows rotate fairly so more than 25 early holds cannot starve newer el
           infoHash: HASH,
           releaseName: "Synthetic Feature 2021 1080p",
         },
-        identity: { ok: true, detail: "catalog title and year matched release name", title: TITLE, year: 2021 },
+        identity: {
+          ok: true,
+          detail: "catalog title and year matched release name",
+          title: TITLE,
+          year: 2021,
+        },
         technical: null,
         claims: null,
         quality: null,
@@ -2233,12 +2316,27 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
   const env = fixture(t, { subtitles: false });
   const pending = () => env.db.alerts.filter((a) => a.sent === null);
   await env.post.reconcile();
-  assert.equal(env.db.post.get(ASSET)!.state, "held");
-  assert.equal(env.db.post.get(ASSET)!.error, "SUBTITLE_REVIEW");
+  const handed = env.db.post.get(ASSET)!;
+  assert.equal(handed.state, "handed");
+  assert.equal(handed.error, null);
+  assert.equal((handed.evidence as Record<string, unknown>).sha256, MOVIE_HASH);
+  assert.equal(
+    ((handed.evidence as Record<string, unknown>).subtitle as Record<string, unknown>).status,
+    "pending",
+  );
+  assert.equal(env.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(env.db.sources.length, 1);
   assert.equal(pending().length, 1);
-  assert.match(pending()[0].body, /Post-transfer verification held · SUBTITLE_REVIEW\. Action:/);
+  assert.match(
+    pending()[0].body,
+    /Post-transfer checks passed · handed off for library import; subtitles pending for English and Spanish and will be sought later\./,
+  );
+  assert.match(pending()[0].body, /Not yet available in the library/);
   assert.equal(pending()[0].request, REQ);
-  assert.equal(env.db.alerts.every((a) => a.request === REQ), true);
+  assert.equal(
+    env.db.alerts.every((a) => a.request === REQ),
+    true,
+  );
 
   const before = env.db.alerts.length;
   await env.post.reconcile();
@@ -2246,15 +2344,21 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
   assert.equal(env.db.alerts.length, before);
   assert.equal(pending().length, 1);
 
+  // Later sidecar files do not rewrite the durable pending record or re-handoff this asset.
   addSubtitles(env.files);
-  await env.post.reconcile();
+  assert.equal(await env.post.reconcile(), 0);
   assert.equal(env.db.post.get(ASSET)!.state, "handed");
   assert.equal(env.db.assets.get(ASSET)!.state, "queued");
   assert.equal(env.db.sources.length, 1);
+  assert.deepEqual(env.db.sources[0].evidence, {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor: MOVIE_HASH,
+      languages: ["en", "es"],
+    },
+  });
   const delivered = pending();
   assert.equal(delivered.length, 1);
-  assert.match(delivered[0].body, /Post-transfer verification passed · handed off for library import\./);
-  assert.match(delivered[0].body, /Not yet available in the library/);
   for (const alert of env.db.alerts) {
     assert.equal(alert.body.includes(STAGED), false);
     assert.equal(alert.body.includes(MOVIE_HASH), false);
@@ -2262,7 +2366,6 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
     assert.equal(alert.body.includes("/"), false);
   }
   const beforeHanded = env.db.alerts.length;
-  await env.post.reconcile();
   await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
   assert.equal(env.db.alerts.length, beforeHanded);
   assert.equal(pending().length, 1);
@@ -2280,9 +2383,16 @@ test("post-transfer hold notifications contain only fixed safe text and actionab
   assert.equal(pending[0].body.includes("/private"), false);
   assert.equal(pending[0].body.includes("Synthetic"), false);
   assert.equal(postAlertBody(REQ, "held", "UNSAFE\nINJECTED secret").includes("INJECTED"), false);
-  assert.match(postAlertBody(REQ, "held", "SUBTITLE_REVIEW"), /repair English and Latin American Spanish/);
+  assert.match(
+    postAlertBody(REQ, "held", "SUBTITLE_REVIEW"),
+    /repair English and Latin American Spanish/,
+  );
   assert.match(postAlertBody(REQ, "working"), /not yet in the library/);
   assert.match(postAlertBody(REQ, "handed"), /Not yet available in the library/);
+  assert.match(
+    postAlertBody(REQ, "handed", null, { subtitlesPending: true }),
+    /subtitles pending for English and Spanish and will be sought later/,
+  );
 });
 
 test("pending post-transfer alerts are suppressed on cancellation and stale revisions", async (t) => {

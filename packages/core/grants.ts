@@ -73,7 +73,8 @@ const rule = z
     if (
       !book &&
       (r.archive ||
-        !r.sidecar?.endsWith(".json") ||
+        (r.kind !== "movie" && !r.sidecar) ||
+        (r.sidecar !== undefined && !r.sidecar.endsWith(".json")) ||
         r.via.type === "mega" ||
         r.via.type === "pixeldrain")
     )

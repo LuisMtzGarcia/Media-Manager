@@ -330,12 +330,17 @@ class MemoryState {
         .slice(0, 2);
       return this.ok(rows);
     }
-    if (lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false")) {
+    if (
+      lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false") ||
+      lower.startsWith("update discoveries set rejected=true where request=$1 and key=$2")
+    ) {
       const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
       if (!row) return this.ok([], 0);
       row.rejected = true;
-      row.accepted = false;
-      row.pack = false;
+      if (lower.includes("accepted=false")) {
+        row.accepted = false;
+        row.pack = false;
+      }
       return this.ok([], 1);
     }
     if (
@@ -669,8 +674,8 @@ test("movie discovery keeps a better review candidate ahead of a lower eligible 
   assert.equal(state.steps.size, 0);
 });
 
-for (const code of ["SUBTITLE_REVIEW", "STALE_EVIDENCE"]) {
-  test(`movie ${code} holds the selected release for repair and explicit retry without downgrading`, async () => {
+for (const code of ["QUALITY_REVIEW", "CHECKSUM"]) {
+  test(`movie ${code} failures stop the candidate and evaluate the next approved release`, async () => {
     const topRule = movieGrant(
       "Transformers 2007 2160p HDR10",
       "top.mkv",
@@ -695,16 +700,12 @@ for (const code of ["SUBTITLE_REVIEW", "STALE_EVIDENCE"]) {
     );
     const search = state.searches.get(request);
     assert.ok(search);
-    assert.equal(search.phase, "review");
-    assert.match(search.summary, /Transformers 2007 2160p HDR10/);
-    assert.match(search.summary, /Held for subtitle repair/);
-    assert.ok(search.summary.includes(code));
-    assert.match(search.summary, /\/retry [0-9a-f]{8}/);
-    assert.ok(search.due.getTime() > Date.now() + 29 * 86400 * 1000);
+    assert.equal(search.phase, "transferring");
+    assert.equal(search.summary, "Evaluating alternatives after " + code);
     const rows = [...state.discoveries.values()].sort((a, b) => a.priority - b.priority);
     assert.equal(rows.length, 2);
     assert.equal(rows[0].release.name, "Transformers 2007 2160p HDR10");
-    assert.equal(rows[0].rejected, false);
+    assert.equal(rows[0].rejected, true);
     assert.equal(rows[1].release.name, "Transformers 2007 1080p WEB-DL");
     assert.equal(rows[1].rejected, false);
     const [step] = [...state.steps.values()];
@@ -712,32 +713,24 @@ for (const code of ["SUBTITLE_REVIEW", "STALE_EVIDENCE"]) {
     assert.equal(step.state, "failed");
     assert.equal(step.error, code);
     assert.equal(state.searchAlerts.length, 1);
-    assert.match(state.searchAlerts[0].body, /held at the exact selected release for subtitle repair/);
+    assert.match(state.searchAlerts[0].body, /held\. Evaluating alternatives/);
     assert.ok(state.searchLog.some((entry) => entry.code === code));
-    assert.ok(!state.searchLog.some((entry) => entry.detail.includes("Evaluating alternatives")));
+    assert.ok(state.searchLog.some((entry) => entry.detail.includes("Evaluating alternatives")));
 
-    assert.deepEqual(await searches.due(), []);
-    await searches.run(request);
-    assert.equal(transfers.length, 1);
-
-    assert.equal(
-      await control(state.pool as unknown as PoolClient, "local", "/retry " + request),
-      "Search queued again.",
-    );
+    search.due = new Date(0);
     await searches.run(request);
     assert.deepEqual(
       transfers.map((job) => job.rule.name),
-      ["Transformers 2007 2160p HDR10", "Transformers 2007 2160p HDR10"],
+      ["Transformers 2007 2160p HDR10", "Transformers 2007 1080p WEB-DL"],
     );
     assert.equal(step.state, "bound");
-    assert.equal(step.key, rows[0].key);
+    assert.equal(step.key, rows[1].key);
     assert.equal(state.searches.get(request)?.phase, "transferring");
     assert.match(state.searches.get(request)?.summary ?? "", /Verified unit 1 queued for publication/);
-    assert.ok(rows.every((row) => !row.rejected));
   });
 }
 
-test("explicit rejection of the held movie release allows the next approved candidate", async () => {
+test("explicit rejection of the preferred movie release allows the next approved candidate", async () => {
   const topRule = movieGrant("Transformers 2007 2160p HDR10", "top.mkv", 20 * 1024 ** 3, "a".repeat(64));
   const lowerRule = movieGrant(
     "Transformers 2007 1080p WEB-DL",
@@ -745,13 +738,22 @@ test("explicit rejection of the held movie release allows the next approved cand
     40 * 1024 ** 3,
     "b".repeat(64),
   );
-  const { state, request, transfers, searches, failNext } = setup([topRule, lowerRule], [], {
-    trusted: true,
-  });
-  failNext("SUBTITLE_REVIEW");
+  const { state, request, transfers, searches } = setup([topRule, lowerRule]);
   await searches.run(request);
   const top = [...state.discoveries.values()].find((row) => row.priority === 0);
-  assert.ok(top);
+  const lower = [...state.discoveries.values()].find((row) => row.priority === 1);
+  assert.ok(top && lower);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.equal(transfers.length, 0);
+  assert.equal(top.rejected, false);
+  assert.match(
+    await control(state.pool as unknown as PoolClient, "local", "/approve " + request + " " + lower.key),
+    /^Approved /,
+  );
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.equal(transfers.length, 0);
+  assert.equal(top.rejected, false);
   const reply = await control(
     state.pool as unknown as PoolClient,
     "local",
@@ -762,12 +764,11 @@ test("explicit rejection of the held movie release allows the next approved cand
   assert.equal(top.rejected, true);
   assert.deepEqual(
     transfers.map((job) => job.rule.name),
-    ["Transformers 2007 2160p HDR10", "Transformers 2007 1080p WEB-DL"],
+    ["Transformers 2007 1080p WEB-DL"],
   );
   const [step] = [...state.steps.values()];
   assert.equal(step.state, "bound");
-  const lower = [...state.discoveries.values()].find((row) => row.priority === 1);
-  assert.equal(step.key, lower?.key);
+  assert.equal(step.key, lower.key);
   assert.equal(state.searches.get(request)?.summary, "Verified unit 1 queued for publication.");
 });
 

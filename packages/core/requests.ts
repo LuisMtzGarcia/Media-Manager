@@ -26,7 +26,7 @@ export function metadataProvider(name: string): MetadataProvider {
 }
 type MovieRequest = { query: string; local: string; subtitles?: string };
 // Natural movie requests keep the movie kind for ranking and retain an explicit
-// subtitle requirement for the confirmation prompt. Edition words stay in the query.
+// subtitle preference for later seeking after the movie imports. Edition words stay in the query.
 export function movieRequest(raw: string): MovieRequest | undefined {
   const text = raw.trim();
   if (!/^(?:please\s+)?(?:download|get|find|fetch|add)\s+/i.test(text)) return;
@@ -40,7 +40,7 @@ export function movieRequest(raw: string): MovieRequest | undefined {
     /\s*\bwith\s+(?:subs?|subtitles?)\s+(?:in\s+)?((?:(?:latin\s+american|latino|latina|mexican|castilian)\s+)?(spanish|english))\b\.?/i;
   const sub = base.match(withLanguage) ?? base.match(subsThenLanguage);
   if (sub) {
-    subtitles = `${/\bspanish\b/i.test(sub[2]) ? "Spanish" : "English"} subtitles required`;
+    subtitles = `${/\bspanish\b/i.test(sub[2]) ? "Spanish" : "English"} subtitles requested; movie imports first, subtitles sought later`;
     base = base.replace(sub[0], " ").trim();
   }
   const query = base

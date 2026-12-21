@@ -316,6 +316,7 @@ async function seedMovie(
     phase?: string;
     revision?: number;
     actor?: string;
+    resolution?: string;
   } = {},
 ): Promise<SeededMovie> {
   const actor = options.actor ?? `test:${crypto.randomUUID()}`;
@@ -326,7 +327,7 @@ async function seedMovie(
   const infoHash = digest(`hash:${crypto.randomUUID()}`).slice(0, 40);
   const request = crypto.randomUUID();
   const asset = crypto.randomUUID();
-  const releaseName = `${titleName} ${year} 1080p`;
+  const releaseName = `${titleName} ${year} ${options.resolution ?? "1080p"}`;
   const title: Title = { id: titleId, name: titleName, year, kind: "movie", aliases: [] };
   const release = {
     provider: "prowlarr",
@@ -529,6 +530,7 @@ test("staging, repeated reconciliation, restart, stale authorization and valid h
   await withSchema(async (state, schema) => {
     await assertIsolated(state, schema);
     const files = new Map<string, Buffer>([[INCOMPLETE, MOVIE]]);
+    addSubtitles(files);
     const runtimeEnv = runtime(t, files);
     const storageEnv = fakeStorage(files);
     const qbEnv = fakeQb();
@@ -616,30 +618,50 @@ test("staging, repeated reconciliation, restart, stale authorization and valid h
       handed_at: Date | null;
       evidence: Record<string, unknown>;
     };
-    assert.equal(postRow.state, "held");
-    assert.equal(postRow.error, "SUBTITLE_REVIEW");
+    assert.equal(postRow.state, "handed");
+    assert.equal(postRow.error, null);
     assert.equal(postRow.hash, MOVIE_HASH);
     assert.equal(Number(postRow.bytes), MOVIE.length);
-    assert.equal(postRow.handed_at, null);
+    assert.equal(postRow.path, STAGED);
+    assert.equal(postRow.file_index, 0);
+    assert.ok(postRow.handed_at);
     assert.equal(postRow.evidence.sha256, MOVIE_HASH);
     assert.equal((postRow.evidence.technical as Record<string, unknown>).width, 1920);
     assert.equal((postRow.evidence.quality as Record<string, unknown>).ok, true);
     assert.equal((postRow.evidence.identity as Record<string, unknown>).ok, true);
-    assert.equal((postRow.evidence.subtitle as Record<string, unknown>).status, "missing");
-    assert.equal(runtimeEnv.inspectCalls.length, 1);
-    assert.equal(storageEnv.copies.length, 0);
-    assert.equal(
-      Number((await state.pool.query("select count(*)::int as n from sources")).rows[0].n),
-      0,
-    );
+    const subtitle = postRow.evidence.subtitle as {
+      status: string;
+      sidecar: string;
+      tracks: unknown[];
+    };
+    assert.equal(subtitle.status, "verified");
+    assert.equal(subtitle.sidecar, `${MOVIE_HASH}.json`);
+    assert.equal(subtitle.tracks.length, 2);
+    const boundStep = (await state.pool.query("select state,error from acquisition_steps")).rows[0] as {
+      state: string;
+      error: string | null;
+    };
+    assert.equal(boundStep.state, "bound");
+    assert.equal(boundStep.error, null);
     assert.equal(
       (await state.pool.query("select state from assets where id=$1", [movie.asset])).rows[0].state,
-      "needs_source",
+      "queued",
     );
-
-    assert.equal(await post.reconcile(), 1);
-    assert.equal(runtimeEnv.inspectCalls.length, 1);
-    assert.equal(storageEnv.copies.length, 0);
+    const sources = await state.pool.query(
+      "select asset,hash,source_name,size_bytes,evidence from sources",
+    );
+    assert.equal(sources.rowCount, 1);
+    assert.equal(sources.rows[0].asset, movie.asset);
+    assert.equal(sources.rows[0].hash, MOVIE_HASH);
+    assert.equal(sources.rows[0].source_name, `${MOVIE_HASH}.mkv`);
+    assert.equal(Number(sources.rows[0].size_bytes), MOVIE.length);
+    assert.equal((sources.rows[0].evidence as { verifiedFor: string }).verifiedFor, MOVIE_HASH);
+    assert.equal(storageEnv.copies.length, 1);
+    assert.ok(files.has(`virtual/Downloads/Complete/${MOVIE_HASH}.mkv`));
+    assert.equal(runtimeEnv.inspectCalls.length, 3);
+    assert.equal(qbEnv.calls.filter((call) => call === "stage").length, 1);
+    assert.equal(await post.reconcile(), 0);
+    assert.equal(storageEnv.copies.length, 1);
     assert.equal(
       Number((await state.pool.query("select count(*)::int as n from post_transfers")).rows[0].n),
       1,
@@ -648,45 +670,7 @@ test("staging, repeated reconciliation, restart, stale authorization and valid h
     const restarted = new State(schema);
     try {
       const replay = new PostTransfer(restarted, storageEnv.storage, qbEnv.qb);
-      assert.equal(await replay.reconcile(), 1);
-      assert.equal(runtimeEnv.inspectCalls.length, 1);
-      assert.equal(storageEnv.copies.length, 0);
-      postRow = (
-        await restarted.pool.query(
-          "select state,error,hash,evidence from post_transfers where asset=$1",
-          [movie.asset],
-        )
-      ).rows[0] as typeof postRow;
-      assert.equal(postRow.state, "held");
-      assert.equal(postRow.error, "SUBTITLE_REVIEW");
-      assert.equal(postRow.hash, MOVIE_HASH);
-      assert.equal(storageEnv.copies.length, 0);
-
-      addSubtitles(files);
-      const locked = await restarted.pool.connect();
-      try {
-        const lockSchema = await locked.query("select current_schema() as schema");
-        assert.equal(lockSchema.rows[0].schema, schema);
-        const acquired = await locked.query(
-          "select pg_try_advisory_lock(hashtextextended($1,57)) as ok",
-          [movie.asset],
-        );
-        assert.equal(acquired.rows[0].ok, true);
-        assert.equal(await replay.reconcile(), 1);
-        postRow = (
-          await restarted.pool.query(
-            "select state,error,hash,evidence from post_transfers where asset=$1",
-            [movie.asset],
-          )
-        ).rows[0] as typeof postRow;
-        assert.equal(postRow.state, "held");
-        assert.equal(postRow.error, "SUBTITLE_REVIEW");
-        assert.equal(storageEnv.copies.length, 0);
-      } finally {
-        locked.release(true);
-      }
-
-      assert.equal(await replay.reconcile(), 1);
+      assert.equal(await replay.reconcile(), 0);
       postRow = (
         await restarted.pool.query(
           "select state,error,hash,bytes,path,file_index,handed_at,evidence from post_transfers where asset=$1",
@@ -696,45 +680,6 @@ test("staging, repeated reconciliation, restart, stale authorization and valid h
       assert.equal(postRow.state, "handed");
       assert.equal(postRow.error, null);
       assert.equal(postRow.hash, MOVIE_HASH);
-      assert.equal(Number(postRow.bytes), MOVIE.length);
-      assert.equal(postRow.path, STAGED);
-      assert.equal(postRow.file_index, 0);
-      assert.ok(postRow.handed_at);
-      const subtitle = postRow.evidence.subtitle as {
-        status: string;
-        sidecar: string;
-        tracks: unknown[];
-      };
-      assert.equal(subtitle.status, "verified");
-      assert.equal(subtitle.sidecar, `${MOVIE_HASH}.json`);
-      assert.equal(subtitle.tracks.length, 2);
-      const boundStep = (await restarted.pool.query("select state,error from acquisition_steps"))
-        .rows[0] as {
-        state: string;
-        error: string | null;
-      };
-      assert.equal(boundStep.state, "bound");
-      assert.equal(boundStep.error, null);
-      assert.equal(
-        (await restarted.pool.query("select state from assets where id=$1", [movie.asset])).rows[0]
-          .state,
-        "queued",
-      );
-      const sources = await restarted.pool.query(
-        "select asset,hash,source_name,size_bytes,evidence from sources",
-      );
-      assert.equal(sources.rowCount, 1);
-      assert.equal(sources.rows[0].asset, movie.asset);
-      assert.equal(sources.rows[0].hash, MOVIE_HASH);
-      assert.equal(sources.rows[0].source_name, `${MOVIE_HASH}.mkv`);
-      assert.equal(Number(sources.rows[0].size_bytes), MOVIE.length);
-      assert.equal((sources.rows[0].evidence as { verifiedFor: string }).verifiedFor, MOVIE_HASH);
-      assert.equal(storageEnv.copies.length, 1);
-      assert.ok(files.has(`virtual/Downloads/Complete/${MOVIE_HASH}.mkv`));
-      assert.equal(runtimeEnv.inspectCalls.length, 3);
-      assert.equal(qbEnv.calls.filter((call) => call === "stage").length, 1);
-
-      assert.equal(await replay.reconcile(), 0);
       assert.equal(storageEnv.copies.length, 1);
       assert.equal(
         Number((await restarted.pool.query("select count(*)::int as n from sources")).rows[0].n),
@@ -794,7 +739,12 @@ test("revoked trust after full measurement stops the prepared row without bindin
     const qbEnv = fakeQb();
     qbEnv.set([videoFile(), subtitleFile()], "stoppedDL");
 
-    const movie = await seedMovie(state, { accepted: false, enabled: true, revision: 3 });
+    const movie = await seedMovie(state, {
+      accepted: false,
+      enabled: true,
+      revision: 3,
+      resolution: "2160p",
+    });
     await prestage(state, movie);
     const post = new PostTransfer(state, storageEnv.storage, qbEnv.qb);
     assert.equal(await post.reconcile(), 1);
@@ -838,9 +788,10 @@ test("revoked trust after full measurement stops the prepared row without bindin
       ])
     ).rows[0] as typeof postRow;
     assert.equal(postRow.state, "held");
-    assert.equal(postRow.error, "SUBTITLE_REVIEW");
+    assert.equal(postRow.error, "QUALITY_REVIEW");
     assert.equal(postRow.hash, MOVIE_HASH);
     assert.equal((postRow.evidence.technical as Record<string, unknown>).width, 1920);
+    assert.equal((postRow.evidence.quality as Record<string, unknown>).ok, false);
     assert.equal(runtimeEnv.inspectCalls.length, 1);
     assert.equal(storageEnv.copies.length, 0);
     const stepAtMeasurement = (
@@ -919,6 +870,8 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
   await withSchema(async (state, schema) => {
     await assertIsolated(state, schema);
     const files = new Map<string, Buffer>([[INCOMPLETE, MOVIE]]);
+    const complete = "virtual/Downloads/Complete/";
+    files.set(complete + MOVIE_HASH + ".json", Buffer.from("not-json"));
     const runtimeEnv = runtime(t, files);
     const storageEnv = fakeStorage(files);
     const qbEnv = fakeQb();
@@ -950,43 +903,65 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
     assert.equal(alerts.length, 2);
     assert.equal(alerts.filter((row) => row.sent === null).length, 1);
     assert.equal(alerts[1].request, owner.request);
-    assert.equal(alerts[1].post_state, "held");
-    assert.equal(alerts[1].error_code, "SUBTITLE_REVIEW");
-    assert.match(alerts[1].body, /Post-transfer verification held .* SUBTITLE_REVIEW\. Action:/);
+    assert.equal(alerts[1].post_state, "handed");
+    assert.equal(alerts[1].error_code, null);
+    assert.match(
+      alerts[1].body,
+      /Post-transfer checks passed .* subtitles pending for English and Spanish and will be sought later/,
+    );
 
-    assert.equal(await post.reconcile(), 1);
+    assert.equal(await post.reconcile(), 0);
     const restarted = new State(schema);
     try {
       const replay = new PostTransfer(restarted, storageEnv.storage, qbEnv.qb);
-      assert.equal(await replay.reconcile(), 1);
+      assert.equal(await replay.reconcile(), 0);
       assert.equal(
         Number(
-          (await restarted.pool.query("select count(*)::int as n from search_alerts where asset=$1", [
-            owner.asset,
-          ])).rows[0].n,
+          (
+            await restarted.pool.query("select count(*)::int as n from search_alerts where asset=$1", [
+              owner.asset,
+            ])
+          ).rows[0].n,
         ),
         2,
       );
-      addSubtitles(files);
-      assert.equal(await replay.reconcile(), 1);
       const handed = (
-        await restarted.pool.query(
-          "select state,error from post_transfers where asset=$1",
-          [owner.asset],
-        )
-      ).rows[0] as { state: string; error: string | null };
+        await restarted.pool.query("select state,error,evidence from post_transfers where asset=$1", [
+          owner.asset,
+        ])
+      ).rows[0] as { state: string; error: string | null; evidence: Record<string, unknown> };
       assert.equal(handed.state, "handed");
       assert.equal(handed.error, null);
+      const ownerSubtitle = handed.evidence.subtitle as {
+        status: string;
+        languages: string[];
+        detail: string;
+      };
+      assert.equal(ownerSubtitle.status, "pending");
+      assert.deepEqual(ownerSubtitle.languages, ["en", "es"]);
+      assert.match(ownerSubtitle.detail, /skipped: invalid/);
+      const ownerSource = (
+        await restarted.pool.query("select evidence from sources where asset=$1", [owner.asset])
+      ).rows[0] as { evidence: unknown };
+      assert.deepEqual(ownerSource.evidence, {
+        pendingSubtitles: {
+          status: "pending",
+          verifiedFor: MOVIE_HASH,
+          languages: ["en", "es"],
+        },
+      });
       assert.equal(
-        (await restarted.pool.query("select state from assets where id=$1", [owner.asset]))
-          .rows[0].state,
+        (await restarted.pool.query("select state from assets where id=$1", [owner.asset])).rows[0]
+          .state,
         "queued",
       );
       assert.equal(
         Number(
-          (await restarted.pool.query("select count(*)::int as n from notices where request=$1", [
-            owner.request,
-          ])).rows[0].n,
+          (
+            await restarted.pool.query("select count(*)::int as n from notices where request=$1", [
+              owner.request,
+            ])
+          ).rows[0].n,
         ),
         0,
       );
@@ -1004,10 +979,14 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
       assert.equal(handedAlert.post_state, "handed");
       assert.equal(handedAlert.sent, null);
       assert.match(handedAlert.body, /handed off for library import/);
+      assert.match(
+        handedAlert.body,
+        /subtitles pending for English and Spanish and will be sought later/,
+      );
       assert.match(handedAlert.body, /Not yet available in the library/);
       assert.equal(handedAlert.body.includes(STAGED), false);
       assert.equal(handedAlert.body.includes(MOVIE_HASH), false);
-      assert.equal(runtimeEnv.inspectCalls.length >= 1, true);
+      assert.equal(runtimeEnv.inspectCalls.length, 3);
 
       const second = await seedMovie(state, {
         accepted: false,
@@ -1041,10 +1020,12 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
       await suppressStalePostAlerts(state);
       assert.equal(
         Number(
-          (await state.pool.query(
-            "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
-            [stale.asset],
-          )).rows[0].n,
+          (
+            await state.pool.query(
+              "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
+              [stale.asset],
+            )
+          ).rows[0].n,
         ),
         0,
       );
@@ -1063,10 +1044,12 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
       );
       assert.equal(
         Number(
-          (await state.pool.query(
-            "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
-            [cancelled.asset],
-          )).rows[0].n,
+          (
+            await state.pool.query(
+              "select count(*)::int as n from search_alerts where asset=$1 and sent is null",
+              [cancelled.asset],
+            )
+          ).rows[0].n,
         ),
         0,
       );
@@ -1076,10 +1059,7 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
         sent.push({ actor, body, request });
       });
       assert.equal(sent.length, 2);
-      assert.deepEqual(
-        sent.map((row) => row.actor).sort(),
-        ["telegram:1001", "telegram:2002"],
-      );
+      assert.deepEqual(sent.map((row) => row.actor).sort(), ["telegram:1001", "telegram:2002"]);
       const handedNotice = sent.find((row) => row.actor === "telegram:1001");
       assert.ok(handedNotice);
       assert.equal(handedNotice.request, owner.request);
@@ -1103,10 +1083,12 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
       assert.match(localChat.rows[0].body, /RIGHTS_REVIEW/);
       assert.equal(
         Number(
-          (await restarted.pool.query(
-            "select count(*)::int as n from search_alerts where asset=any($1::uuid[]) and sent is null",
-            [[owner.asset, second.asset, local.asset, stale.asset, cancelled.asset]],
-          )).rows[0].n,
+          (
+            await restarted.pool.query(
+              "select count(*)::int as n from search_alerts where asset=any($1::uuid[]) and sent is null",
+              [[owner.asset, second.asset, local.asset, stale.asset, cancelled.asset]],
+            )
+          ).rows[0].n,
         ),
         1,
       );
