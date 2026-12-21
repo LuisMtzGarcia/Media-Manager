@@ -125,6 +125,129 @@ function Test-DeviceSetupHttpReachable {
     return (Test-RecoveryHttpStatus -Url $Url -AllowedStatusCodes @(200) -TimeoutSeconds $TimeoutSeconds)
 }
 
+function Get-DeviceSetupListenerSnapshot {
+    param([Parameter(Mandatory=$true)][int]$Port)
+    try{
+        $items=@(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+        return [pscustomobject]@{ Inspected=$true; Listeners=@($items) }
+    }catch{
+        return [pscustomobject]@{ Inspected=$false; Listeners=@() }
+    }
+}
+
+function Get-DeviceSetupProcessInfo {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    return (Get-RecoveryNativeProcessInfo -ProcessId $ProcessId)
+}
+
+function Get-DeviceSetupListenerReadiness {
+    param(
+        $Listeners,
+        [bool]$Inspected=$true,
+        [Parameter(Mandatory=$true)][int]$Port,
+        [scriptblock]$GetProcess=$null,
+        [AllowNull()][AllowEmptyString()][string]$ExpectedRelayNodePath=$null
+    )
+    $loopback=@()
+    $privateLan=@()
+    $verifiedRelay=@()
+    $otherLan=@()
+    $wildcard=@()
+    $other=@()
+    foreach($listener in @($Listeners | Where-Object { $null -ne $_ })){
+        $address=[string](Get-RecoveryField $listener 'LocalAddress')
+        $label=$address+':'+[string]$Port
+        if(@('127.0.0.1','::1') -contains $address){
+            $loopback+=$label
+            continue
+        }
+        if(@('0.0.0.0','::') -contains $address){
+            $wildcard+=$label
+            continue
+        }
+        if(Test-DeviceSetupPrivateIPv4 -Address $address){
+            if($Port -eq 25601){
+                $isRelay=$false
+                if($null -ne $GetProcess -and -not [string]::IsNullOrWhiteSpace($ExpectedRelayNodePath)){
+                    $ownerRaw=Get-RecoveryField $listener 'OwningProcess'
+                    $ownerId=0
+                    if($null -ne $ownerRaw -and [int]::TryParse([string]$ownerRaw,[ref]$ownerId) -and $ownerId -gt 0){
+                        $process=$null
+                        try{$process=& $GetProcess $ownerId}catch{$process=$null}
+                        if(Test-KomgaRelayListener -Listener $listener -Process $process -ExpectedNodePath $ExpectedRelayNodePath){
+                            $isRelay=$true
+                        }
+                    }
+                }
+                if($isRelay){$verifiedRelay+=$label}else{$otherLan+=$label}
+            }else{
+                $privateLan+=$label
+            }
+            continue
+        }
+        $other+=$label
+    }
+    return [pscustomobject]@{
+        Port=$Port
+        Inspected=$Inspected
+        Loopback=@($loopback | Sort-Object -Unique)
+        PrivateLan=@($privateLan | Sort-Object -Unique)
+        VerifiedRelay=@($verifiedRelay | Sort-Object -Unique)
+        OtherLan=@($otherLan | Sort-Object -Unique)
+        Wildcard=@($wildcard | Sort-Object -Unique)
+        Other=@($other | Sort-Object -Unique)
+    }
+}
+
+function Format-DeviceSetupListenerStatus {
+    param(
+        [Parameter(Mandatory=$true)]$Readiness,
+        [Parameter(Mandatory=$true)][ValidateSet('Jellyfin','Komga')][string]$Service
+    )
+    if(-not [bool](Get-RecoveryField $Readiness 'Inspected')){return 'Listener check unavailable'}
+    $port=[int](Get-RecoveryField $Readiness 'Port')
+    $loopback=@(Get-RecoveryField $Readiness 'Loopback')
+    $privateLan=@(Get-RecoveryField $Readiness 'PrivateLan')
+    $verifiedRelay=@(Get-RecoveryField $Readiness 'VerifiedRelay')
+    $otherLan=@(Get-RecoveryField $Readiness 'OtherLan')
+    $wildcard=@(Get-RecoveryField $Readiness 'Wildcard')
+    $other=@(Get-RecoveryField $Readiness 'Other')
+    $total=$loopback.Count+$privateLan.Count+$verifiedRelay.Count+$otherLan.Count+$wildcard.Count+$other.Count
+    if($total -eq 0){return ('Not listening on port {0}' -f $port)}
+    $parts=@()
+    $hasNonLoopback=(($privateLan.Count+$verifiedRelay.Count+$otherLan.Count+$wildcard.Count+$other.Count) -gt 0)
+    if($loopback.Count -gt 0){
+        if($hasNonLoopback){
+            $parts+='Loopback ('+($loopback -join ', ')+')'
+        }else{
+            $parts+='Loopback only ('+($loopback -join ', ')+')'
+        }
+    }
+    if($Service -eq 'Jellyfin'){
+        if($privateLan.Count -gt 0){$parts+='LAN listener on '+($privateLan -join ', ')}
+        if($wildcard.Count -gt 0){$parts+='Wildcard listener '+($wildcard -join ', ')+' (review private binding)'}
+        if($other.Count -gt 0){$parts+='Other non-private listener '+($other -join ', ')+' (review)'}
+        $text=$parts -join '; '
+        if($loopback.Count -gt 0 -and -not $hasNonLoopback){
+            $text+=' - Apple TV/Infuse cannot connect until a private LAN listener exists'
+        }
+        return $text
+    }
+    if($verifiedRelay.Count -gt 0){
+        $relayNote='(verified managed relay)'
+        if($loopback.Count -eq 0){$relayNote='(verified managed relay; loopback Komga not listening)'}
+        $parts+='Fixed LAN relay '+($verifiedRelay -join ', ')+' '+$relayNote
+    }
+    if($otherLan.Count -gt 0){$parts+='Private LAN listener '+($otherLan -join ', ')+' (not verified as the managed fixed relay; review)'}
+    if($wildcard.Count -gt 0){$parts+='Wildcard listener '+($wildcard -join ', ')+' (review; keep Komga loopback-only or use the fixed relay)'}
+    if($other.Count -gt 0){$parts+='Other non-private listener '+($other -join ', ')+' (review)'}
+    $text=$parts -join '; '
+    if($loopback.Count -gt 0 -and -not $hasNonLoopback){
+        $text+=' - iPad/Tachimanga cannot connect until a private LAN listener or fixed relay exists'
+    }
+    return $text
+}
+
 function Get-DeviceSetupConfiguration {
     param(
         [Parameter(Mandatory=$true)][string]$RepositoryRoot,
@@ -133,6 +256,10 @@ function Get-DeviceSetupConfiguration {
     return [pscustomobject]@{
         RepositoryRoot=$RepositoryRoot
         ProbeTimeoutSeconds=$ProbeTimeoutSeconds
+        JellyfinPort=18096
+        KomgaPort=25601
+        KomgaRelayHost='192.168.1.108'
+        RelayExpectedNodePath=(Join-Path $RepositoryRoot '.tools\node-v24.24.0-win-x64\node.exe')
         JellyfinUrl='http://127.0.0.1:18096/'
         JellyfinHealthUrl='http://127.0.0.1:18096/health'
         KomgaUrl='http://127.0.0.1:25601/'
@@ -169,29 +296,50 @@ function Show-DeviceSetup {
     $komgaAvailable=Test-DeviceSetupHttpReachable -Url $Configuration.KomgaHealthUrl -TimeoutSeconds $Configuration.ProbeTimeoutSeconds
     $relayAvailable=Test-DeviceSetupHttpReachable -Url $Configuration.KomgaRelayHealthUrl -TimeoutSeconds $Configuration.ProbeTimeoutSeconds
     $addresses=@(Get-DeviceSetupPrivateLanAddresses)
+    $lanProbes=@()
+    foreach($address in $addresses){
+        $jellyfinLanAvailable=Test-DeviceSetupHttpReachable -Url ('http://{0}:{1}/health' -f $address,$Configuration.JellyfinPort) -TimeoutSeconds $Configuration.ProbeTimeoutSeconds
+        if($address -eq $Configuration.KomgaRelayHost){
+            $komgaLanAvailable=$relayAvailable
+        }else{
+            $komgaLanAvailable=Test-DeviceSetupHttpReachable -Url ('http://{0}:{1}/api/v1/claim' -f $address,$Configuration.KomgaPort) -TimeoutSeconds $Configuration.ProbeTimeoutSeconds
+        }
+        $lanProbes+=[pscustomobject]@{ Address=$address; JellyfinAvailable=$jellyfinLanAvailable; KomgaAvailable=$komgaLanAvailable }
+    }
+    $jellyfinSnapshot=Get-DeviceSetupListenerSnapshot -Port $Configuration.JellyfinPort
+    $komgaSnapshot=Get-DeviceSetupListenerSnapshot -Port $Configuration.KomgaPort
+    $jellyfinReadiness=Get-DeviceSetupListenerReadiness -Listeners (Get-RecoveryField $jellyfinSnapshot 'Listeners') -Inspected ([bool](Get-RecoveryField $jellyfinSnapshot 'Inspected')) -Port $Configuration.JellyfinPort
+    $komgaReadiness=Get-DeviceSetupListenerReadiness -Listeners (Get-RecoveryField $komgaSnapshot 'Listeners') -Inspected ([bool](Get-RecoveryField $komgaSnapshot 'Inspected')) -Port $Configuration.KomgaPort -GetProcess ${function:Get-DeviceSetupProcessInfo} -ExpectedRelayNodePath $Configuration.RelayExpectedNodePath
+    $jellyfinListenerText=Format-DeviceSetupListenerStatus -Readiness $jellyfinReadiness -Service 'Jellyfin'
+    $komgaListenerText=Format-DeviceSetupListenerStatus -Readiness $komgaReadiness -Service 'Komga'
     $checkedAt=(Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
     Write-DeviceSetupMessage 'Media Manager - Device Setup'
-    Write-DeviceSetupMessage ('Status checked {0} | bounded local HTTP probes ({1}s timeout each). Nothing was started or opened.' -f $checkedAt,$Configuration.ProbeTimeoutSeconds)
+    Write-DeviceSetupMessage ('Status checked {0} | read-only local checks; bounded HTTP probes ({1}s timeout each). Nothing was started or opened.' -f $checkedAt,$Configuration.ProbeTimeoutSeconds)
     Write-DeviceSetupMessage ''
-    Write-DeviceSetupMessage 'Service availability (probed from this PC only; does not prove device/LAN reachability or firewall rules):'
-    Write-DeviceSetupMessage ('  Jellyfin         {0}  [{1}]' -f $Configuration.JellyfinUrl,(Format-DeviceSetupAvailability $jellyfinAvailable))
-    Write-DeviceSetupMessage ('  Komga            {0}  [{1}]' -f $Configuration.KomgaUrl,(Format-DeviceSetupAvailability $komgaAvailable))
-    Write-DeviceSetupMessage ('  Komga LAN relay  {0}  [{1}]' -f $Configuration.KomgaRelayUrl,(Format-DeviceSetupAvailability $relayAvailable))
+    Write-DeviceSetupMessage 'PC-side readiness layers (each is separate; none proves another device can connect, see libraries, or play/read):'
+    Write-DeviceSetupMessage ('  PC loopback probe      Jellyfin  {0}  [{1}]' -f $Configuration.JellyfinUrl,(Format-DeviceSetupAvailability $jellyfinAvailable))
+    Write-DeviceSetupMessage ('  PC loopback probe      Komga     {0}  [{1}]' -f $Configuration.KomgaUrl,(Format-DeviceSetupAvailability $komgaAvailable))
+    Write-DeviceSetupMessage ('  LAN listener (PC)      Jellyfin  {0}' -f $jellyfinListenerText)
+    Write-DeviceSetupMessage ('  LAN listener (PC)      Komga     {0}' -f $komgaListenerText)
+    foreach($probe in $lanProbes){
+        Write-DeviceSetupMessage ('  PC probe to LAN IP     Jellyfin  http://{0}:{1}/  [{2}]  (from this PC only)' -f $probe.Address,$Configuration.JellyfinPort,(Format-DeviceSetupAvailability $probe.JellyfinAvailable))
+        Write-DeviceSetupMessage ('  PC probe to LAN IP     Komga     http://{0}:{1}/  [{2}]  (from this PC only)' -f $probe.Address,$Configuration.KomgaPort,(Format-DeviceSetupAvailability $probe.KomgaAvailable))
+    }
+    Write-DeviceSetupMessage ('  PC probe fixed relay   Komga     {0}  [{1}]  (from this PC only)' -f $Configuration.KomgaRelayUrl,(Format-DeviceSetupAvailability $relayAvailable))
+    Write-DeviceSetupMessage '  Another device -> PC   [NOT VERIFIED here - test on the physical Apple TV/iPad; firewall, Wi-Fi/VLAN and client isolation are untested]'
+    Write-DeviceSetupMessage '  Library presence       [NOT CHECKED by these unauthenticated probes - confirm expected items in the PC web UIs [3]/[4]; ./mm.ps1 diag health only shows service health]'
+    Write-DeviceSetupMessage '  Client acceptance      Infuse playback [NOT VERIFIED on Apple TV] | Tachimanga reading [NOT VERIFIED on iPad] - manual steps below'
     Write-DeviceSetupMessage ''
-    Write-DeviceSetupMessage 'App URLs:'
-    Write-DeviceSetupMessage ('  Jellyfin web UI on this PC: {0}' -f $Configuration.JellyfinUrl)
-    Write-DeviceSetupMessage ('  Komga on this PC: {0}' -f $Configuration.KomgaUrl)
-    Write-DeviceSetupMessage ('  Komga optional fixed LAN relay: {0} (only while the relay window is open; PC must own 192.168.1.108 and iPad must be on 192.168.1.0/24)' -f $Configuration.KomgaRelayUrl)
     if($addresses.Count -gt 0){
         foreach($address in $addresses){
-            Write-DeviceSetupMessage ('  Detected private LAN IPv4 on this PC: {0}' -f $address)
-            Write-DeviceSetupMessage ('  Jellyfin for Apple TV/Infuse: http://{0}:18096/ (only with owner-approved private LAN binding and firewall)' -f $address)
-            Write-DeviceSetupMessage ('  Komga for iPad/Tachimanga: http://{0}:25601/ (only with owner-approved private LAN binding and firewall; fixed relay is 192.168.1.108:25601)' -f $address)
+            Write-DeviceSetupMessage ('Detected private LAN IPv4 on this PC: {0}' -f $address)
+            Write-DeviceSetupMessage ('  Apple TV/Infuse: http://{0}:18096/ (needs owner-approved private LAN binding + firewall)' -f $address)
+            Write-DeviceSetupMessage ('  iPad/Tachimanga: http://{0}:25601/ or fixed relay http://192.168.1.108:25601/ (needs LAN listener/relay + firewall)' -f $address)
         }
     }else{
-        Write-DeviceSetupMessage '  Detected private LAN IPv4 on this PC: none detected (run ipconfig and replace <PC-LAN-IP>)'
-        Write-DeviceSetupMessage '  Jellyfin for Apple TV/Infuse: http://<PC-LAN-IP>:18096/ (only with owner-approved private LAN binding and firewall)'
-        Write-DeviceSetupMessage '  Komga for iPad/Tachimanga: http://<PC-LAN-IP>:25601/ (only with owner-approved private LAN binding and firewall; fixed relay is 192.168.1.108:25601)'
+        Write-DeviceSetupMessage 'Detected private LAN IPv4 on this PC: none detected (run ipconfig and replace <PC-LAN-IP>)'
+        Write-DeviceSetupMessage '  Apple TV/Infuse: http://<PC-LAN-IP>:18096/ (needs owner-approved private LAN binding + firewall)'
+        Write-DeviceSetupMessage '  iPad/Tachimanga: http://<PC-LAN-IP>:25601/ or fixed relay http://192.168.1.108:25601/ (needs LAN listener/relay + firewall)'
     }
     Write-DeviceSetupMessage ''
     Write-DeviceSetupMessage 'Telegram pairing (choose [1] to open Telegram.cmd):'
@@ -200,9 +348,11 @@ function Show-DeviceSetup {
     Write-DeviceSetupMessage '  3. In the private chat with that bot tap Start and send the exact /pair <code> line shown by Telegram.cmd within five minutes.'
     Write-DeviceSetupMessage '  4. Keep the Telegram window open and send /help to check. BOT_ACTIVE means another listener window is already open.'
     Write-DeviceSetupMessage '  5. If pairing expires, reopen Telegram.cmd for a fresh code. No inbound port or router forwarding is needed.'
-    Write-DeviceSetupMessage 'Device sign-in (dedicated non-admin viewer accounts only; never use admin/manager credentials on devices):'
-    Write-DeviceSetupMessage '  Apple TV (Infuse): Settings > Shares > Jellyfin, then http://<PC-LAN-IP>:18096/'
-    Write-DeviceSetupMessage '  iPad Mini (Tachimanga): add Komga at http://192.168.1.108:25601/ (fixed relay) or the owner-approved private LAN URL.'
+    Write-DeviceSetupMessage ''
+    Write-DeviceSetupMessage 'Device sign-in and verification (dedicated non-admin viewer accounts only; never use admin/manager credentials on devices):'
+    Write-DeviceSetupMessage '  Apple TV - Infuse (Jellyfin): add http://<PC-LAN-IP>:18096/ and sign in with a dedicated non-admin viewer -> confirm expected libraries/items appear (presence only, not playback) -> open a known small sample (e.g. Harbor Lights S01E01) and seek briefly -> confirm it plays on the Apple TV and record what the TV shows (do not assume 4K/HDR/Dolby Vision/Atmos).'
+    Write-DeviceSetupMessage '  iPad Mini - Tachimanga (Komga): add http://<PC-LAN-IP>:25601/ or fixed relay http://192.168.1.108:25601/ (relay window open, PC owns 192.168.1.108, iPad on 192.168.1.0/24) with a dedicated non-admin viewer -> confirm Comics/Manga items appear (presence only, not reading) -> open an existing sample and turn a page -> confirm it reads on the iPad (reading-progress sync unverified).'
+    Write-DeviceSetupMessage '  If a LAN listener is Loopback only or a PC LAN probe fails, start the PC services first (Media Manager.cmd or scripts/start.ps1) or get owner approval for private binding/firewall; never use 127.0.0.1 on another device.'
     Write-DeviceSetupMessage '  Keep .env and .runtime/telegram.env private; this launcher does not read or display their contents.'
     Write-DeviceSetupMessage 'If a service is not reachable, start the PC services first with Media Manager.cmd or scripts/start.ps1. Device Setup changes no service, firewall or router settings.'
 }
@@ -256,6 +406,7 @@ function Invoke-DeviceSetup {
         Write-DeviceSetupMessage '  [1] Open Telegram.cmd'
         Write-DeviceSetupMessage '  [2] Open Komga LAN Relay.cmd (optional fixed 192.168.1.108:25601 relay)'
         Write-DeviceSetupMessage ('  [3] Open Jellyfin web UI ({0})' -f $configuration.JellyfinUrl)
+        Write-DeviceSetupMessage ('  [4] Open Komga web UI ({0})' -f $configuration.KomgaUrl)
         Write-DeviceSetupMessage '  [R] Refresh status (or press Enter)'
         Write-DeviceSetupMessage '  [Q] Quit'
         $choice=Read-DeviceSetupInput -Prompt 'Choose an action'
@@ -279,8 +430,11 @@ function Invoke-DeviceSetup {
             }elseif($normalized -eq '3'){
                 Start-DeviceSetupWebUi -Url $configuration.JellyfinUrl
                 Write-DeviceSetupMessage ('Requested the Jellyfin web UI {0} in the default browser.' -f $configuration.JellyfinUrl)
+            }elseif($normalized -eq '4'){
+                Start-DeviceSetupWebUi -Url $configuration.KomgaUrl
+                Write-DeviceSetupMessage ('Requested the Komga web UI {0} in the default browser.' -f $configuration.KomgaUrl)
             }else{
-                Write-DeviceSetupMessage ('Unknown choice: {0}. Enter 1, 2, 3, R or Q.' -f $normalized)
+                Write-DeviceSetupMessage ('Unknown choice: {0}. Enter 1, 2, 3, 4, R or Q.' -f $normalized)
             }
         }catch{
             Write-DeviceSetupMessage ('Action failed: {0}' -f $_.Exception.Message)

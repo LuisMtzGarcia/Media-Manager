@@ -543,13 +543,30 @@ $global:__starts=New-Object System.Collections.ArrayList
 $global:__fileChecks=New-Object System.Collections.ArrayList
 $global:__prompts=New-Object System.Collections.ArrayList
 $global:__inputs=New-Object System.Collections.Queue
-foreach($value in @('1','2','3','x','','r','q')){ $global:__inputs.Enqueue($value) }
+foreach($value in @('1','2','3','4','x','','r','q')){ $global:__inputs.Enqueue($value) }
 $global:__available=@{
   'http://127.0.0.1:18096/health'=$true
   'http://127.0.0.1:25601/api/v1/claim'=$false
   'http://192.168.1.108:25601/api/v1/claim'=$true
+  'http://192.168.1.50:18096/health'=$true
+  'http://192.168.1.50:25601/api/v1/claim'=$false
 }
 $global:__lan=@('192.168.1.50')
+$relayNode='C:\\__mm_device_setup__\\repo\\.tools\\node-v24.24.0-win-x64\\node.exe'
+$global:__processes=@{
+  [int]300=[pscustomobject]@{Id=300;Path=$relayNode;CommandLine='"'+$relayNode+'" "C:\\__mm_device_setup__\\repo\\scripts\\komga-relay.mjs"'}
+}
+function Get-DeviceSetupListenerSnapshot {
+  param([Parameter(Mandatory=$true)][int]$Port)
+  if($Port -eq 18096){
+    return [pscustomobject]@{ Inspected=$true; Listeners=@([pscustomobject]@{LocalAddress='127.0.0.1';LocalPort=18096;OwningProcess=100}) }
+  }
+  if($Port -eq 25601){
+    return [pscustomobject]@{ Inspected=$true; Listeners=@([pscustomobject]@{LocalAddress='127.0.0.1';LocalPort=25601;OwningProcess=200},[pscustomobject]@{LocalAddress='192.168.1.108';LocalPort=25601;OwningProcess=300}) }
+  }
+  return [pscustomobject]@{ Inspected=$true; Listeners=@() }
+}
+function Get-DeviceSetupProcessInfo { param([Parameter(Mandatory=$true)][int]$ProcessId) if($global:__processes.ContainsKey([int]$ProcessId)){ return $global:__processes[[int]$ProcessId] }; return $null }
 function Write-DeviceSetupMessage { param([AllowEmptyString()][string]$Message='') [void]$global:__output.Add([string]$Message) }
 function Read-DeviceSetupInput { param([Parameter(Mandatory=$true)][string]$Prompt) [void]$global:__prompts.Add([string]$Prompt); if($global:__inputs.Count -eq 0){ return $null }; return [string]$global:__inputs.Dequeue() }
 function Test-DeviceSetupHttpReachable { param([Parameter(Mandatory=$true)][string]$Url,[int]$TimeoutSeconds=2) [void]$global:__probeCalls.Add([ordered]@{Url=$Url;Timeout=[int]$TimeoutSeconds}); if($global:__available.ContainsKey($Url)){ return [bool]$global:__available[$Url] }; return $false }
@@ -577,8 +594,8 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
 `,
     );
     const output = result.output;
-    assert.equal(result.prompts.length, 7);
-    assert.ok(result.probeCalls.length >= 12);
+    assert.equal(result.prompts.length, 8);
+    assert.equal(result.probeCalls.length, 40);
     assert.ok(result.probeCalls.every((call) => call.Timeout === 2));
     assert.deepEqual(
       new Set(result.probeCalls.map((call) => call.Url)),
@@ -586,6 +603,8 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
         "http://127.0.0.1:18096/health",
         "http://127.0.0.1:25601/api/v1/claim",
         "http://192.168.1.108:25601/api/v1/claim",
+        "http://192.168.1.50:18096/health",
+        "http://192.168.1.50:25601/api/v1/claim",
       ]),
     );
     assert.deepEqual(result.starts, [
@@ -598,14 +617,40 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
         WorkingDirectory: "C:\\__mm_device_setup__\\repo",
       },
       { Target: "http://127.0.0.1:18096/", WorkingDirectory: null },
+      { Target: "http://127.0.0.1:25601/", WorkingDirectory: null },
     ]);
     assert.deepEqual(result.fileChecks, [
       "C:\\__mm_device_setup__\\repo\\Telegram.cmd",
       "C:\\__mm_device_setup__\\repo\\Komga LAN Relay.cmd",
     ]);
-    assert.match(output, /Jellyfin\s+http:\/\/127\.0\.0\.1:18096\/\s+\[Available\]/);
-    assert.match(output, /Komga\s+http:\/\/127\.0\.0\.1:25601\/\s+\[Not reachable\]/);
-    assert.match(output, /Komga LAN relay\s+http:\/\/192\.168\.1\.108:25601\/\s+\[Available\]/);
+    assert.match(output, /PC loopback probe\s+Jellyfin\s+http:\/\/127\.0\.0\.1:18096\/\s+\[Available\]/);
+    assert.match(output, /PC loopback probe\s+Komga\s+http:\/\/127\.0\.0\.1:25601\/\s+\[Not reachable\]/);
+    assert.match(
+      output,
+      /LAN listener \(PC\)\s+Jellyfin\s+Loopback only \(127\.0\.0\.1:18096\) - Apple TV\/Infuse cannot connect until a private LAN listener exists/,
+    );
+    assert.match(
+      output,
+      /LAN listener \(PC\)\s+Komga\s+Loopback \(127\.0\.0\.1:25601\); Fixed LAN relay 192\.168\.1\.108:25601 \(verified managed relay\)/,
+    );
+    assert.match(
+      output,
+      /PC probe to LAN IP\s+Jellyfin\s+http:\/\/192\.168\.1\.50:18096\/\s+\[Available\]\s+\(from this PC only\)/,
+    );
+    assert.match(
+      output,
+      /PC probe to LAN IP\s+Komga\s+http:\/\/192\.168\.1\.50:25601\/\s+\[Not reachable\]\s+\(from this PC only\)/,
+    );
+    assert.match(
+      output,
+      /PC probe fixed relay\s+Komga\s+http:\/\/192\.168\.1\.108:25601\/\s+\[Available\]\s+\(from this PC only\)/,
+    );
+    assert.match(output, /Another device -> PC\s+\[NOT VERIFIED here/);
+    assert.match(output, /Library presence\s+\[NOT CHECKED by these unauthenticated probes/);
+    assert.match(
+      output,
+      /Client acceptance\s+Infuse playback \[NOT VERIFIED on Apple TV\] \| Tachimanga reading \[NOT VERIFIED on iPad\]/,
+    );
     assert.match(output, /http:\/\/192\.168\.1\.50:18096\//);
     assert.match(output, /http:\/\/192\.168\.1\.50:25601\//);
     assert.match(output, /http:\/\/192\.168\.1\.108:25601\//);
@@ -614,6 +659,15 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
     assert.match(output, /\[1\] Open Telegram\.cmd/);
     assert.match(output, /\[2\] Open Komga LAN Relay\.cmd/);
     assert.match(output, /\[3\] Open Jellyfin web UI/);
+    assert.match(output, /\[4\] Open Komga web UI/);
+    assert.match(
+      output,
+      /Apple TV - Infuse \(Jellyfin\):.*confirm expected libraries\/items appear \(presence only, not playback\).*confirm it plays on the Apple TV/,
+    );
+    assert.match(
+      output,
+      /iPad Mini - Tachimanga \(Komga\):.*confirm Comics\/Manga items appear \(presence only, not reading\).*confirm it reads on the iPad/,
+    );
     assert.match(output, /nothing opens until you choose/i);
     assert.match(output, /Unknown choice: x/);
     assert.ok(!output.includes("sentinel-komga-secret-1"));
@@ -637,6 +691,11 @@ $global:__starts=New-Object System.Collections.ArrayList
 $global:__fileChecks=New-Object System.Collections.ArrayList
 $global:__inputs=New-Object System.Collections.Queue
 foreach($value in @('1','bogus')){ $global:__inputs.Enqueue($value) }
+function Get-DeviceSetupListenerSnapshot {
+  param([Parameter(Mandatory=$true)][int]$Port)
+  return [pscustomobject]@{ Inspected=$true; Listeners=@([pscustomobject]@{LocalAddress='127.0.0.1';LocalPort=$Port;OwningProcess=100}) }
+}
+function Get-DeviceSetupProcessInfo { param([Parameter(Mandatory=$true)][int]$ProcessId) return $null }
 function Write-DeviceSetupMessage { param([AllowEmptyString()][string]$Message='') [void]$global:__output.Add([string]$Message) }
 function Read-DeviceSetupInput { param([Parameter(Mandatory=$true)][string]$Prompt) if($global:__inputs.Count -eq 0){ return $null }; return [string]$global:__inputs.Dequeue() }
 function Test-DeviceSetupHttpReachable { param([Parameter(Mandatory=$true)][string]$Url,[int]$TimeoutSeconds=2) [void]$global:__probeCalls.Add([ordered]@{Url=[string]$Url;Timeout=[int]$TimeoutSeconds}); return $false }
@@ -664,5 +723,130 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
     assert.match(result.output, /Unknown choice: bogus/);
     assert.match(result.output, /Input closed; exiting without opening anything\./);
     assert.match(result.output, /\[Not reachable\]/);
+    assert.match(result.output, /Loopback only \(127\.0\.0\.1:18096\) - Apple TV\/Infuse cannot connect/);
+    assert.match(result.output, /Loopback only \(127\.0\.0\.1:25601\) - iPad\/Tachimanga cannot connect/);
+    assert.match(result.output, /Another device -> PC\s+\[NOT VERIFIED here/);
+    assert.match(result.output, /Infuse playback \[NOT VERIFIED on Apple TV\] \| Tachimanga reading \[NOT VERIFIED on iPad\]/);
+    assert.ok(!/PC probe to LAN IP/.test(result.output));
+  });
+
+  test(`${label}: Device Setup listener readiness distinguishes loopback, private LAN, verified relay and wildcard`, () => {
+    const result = runDriver<{
+      scenarios: Record<
+        string,
+        {
+          loopback: string[];
+          privateLan: string[];
+          verifiedRelay: string[];
+          otherLan: string[];
+          wildcard: string[];
+          other: string[];
+          text: string;
+        }
+      >;
+    }>(
+      shell,
+      `
+$relayNode='C:\\__mm_device_setup__\\repo\\.tools\\node-v24.24.0-win-x64\\node.exe'
+$foreignNode='C:\\Program Files\\nodejs\\node.exe'
+$processes=@{
+  [int]300=[pscustomobject]@{Id=300;Path=$relayNode;CommandLine='"'+$relayNode+'" "C:\\__mm_device_setup__\\repo\\scripts\\komga-relay.mjs"'}
+  [int]200=[pscustomobject]@{Id=200;Path=$foreignNode;CommandLine='"C:\\Program Files\\nodejs\\node.exe" "C:\\repo\\scripts\\komga-relay.mjs"'}
+  [int]301=[pscustomobject]@{Id=301;Path=$relayNode;CommandLine='"'+$relayNode+'" "C:\\repo\\scripts\\other.mjs"'}
+}
+$getProcess={ param($id) if($processes.ContainsKey([int]$id)){ return $processes[[int]$id] }; return $null }
+function New-L([string]$address,[int]$port,[int]$owner){ return [pscustomobject]@{LocalAddress=$address;LocalPort=$port;OwningProcess=$owner} }
+function Describe([string]$service,[int]$port,$listeners,[bool]$inspected=$true){
+  $r=Get-DeviceSetupListenerReadiness -Listeners $listeners -Inspected $inspected -Port $port -GetProcess $getProcess -ExpectedRelayNodePath $relayNode
+  return [ordered]@{
+    loopback=@($r.Loopback)
+    privateLan=@($r.PrivateLan)
+    verifiedRelay=@($r.VerifiedRelay)
+    otherLan=@($r.OtherLan)
+    wildcard=@($r.Wildcard)
+    other=@($r.Other)
+    text=[string](Format-DeviceSetupListenerStatus -Readiness $r -Service $service)
+  }
+}
+$out=[ordered]@{
+  scenarios=[ordered]@{
+    jellyfinLoopback=Describe 'Jellyfin' 18096 @((New-L '127.0.0.1' 18096 100))
+    jellyfinLan=Describe 'Jellyfin' 18096 @((New-L '127.0.0.1' 18096 100),(New-L '192.168.1.50' 18096 100))
+    jellyfinLanOnly=Describe 'Jellyfin' 18096 @((New-L '192.168.1.50' 18096 100))
+    jellyfinWildcard=Describe 'Jellyfin' 18096 @((New-L '0.0.0.0' 18096 100))
+    jellyfinOther=Describe 'Jellyfin' 18096 @((New-L '8.8.8.8' 18096 100))
+    jellyfinNone=Describe 'Jellyfin' 18096 @()
+    jellyfinUninspected=Describe 'Jellyfin' 18096 @() $false
+    komgaLoopback=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100))
+    komgaRelayWithLoopback=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100),(New-L '192.168.1.108' 25601 300))
+    komgaRelayOnly=Describe 'Komga' 25601 @((New-L '192.168.1.108' 25601 300))
+    komgaForeignRelay=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100),(New-L '192.168.1.108' 25601 200))
+    komgaWrongRelayScript=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100),(New-L '192.168.1.108' 25601 301))
+    komgaOtherPrivate=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100),(New-L '192.168.1.50' 25601 100))
+    komgaWildcard=Describe 'Komga' 25601 @((New-L '127.0.0.1' 25601 100),(New-L '0.0.0.0' 25601 100))
+    komgaNone=Describe 'Komga' 25601 @()
+    komgaUninspected=Describe 'Komga' 25601 @() $false
+  }
+}
+Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
+`,
+    );
+    const s = result.scenarios;
+    assert.deepEqual(s.jellyfinLoopback.loopback, ["127.0.0.1:18096"]);
+    assert.deepEqual(s.jellyfinLoopback.privateLan, []);
+    assert.equal(
+      s.jellyfinLoopback.text,
+      "Loopback only (127.0.0.1:18096) - Apple TV/Infuse cannot connect until a private LAN listener exists",
+    );
+    assert.deepEqual(s.jellyfinLan.loopback, ["127.0.0.1:18096"]);
+    assert.deepEqual(s.jellyfinLan.privateLan, ["192.168.1.50:18096"]);
+    assert.equal(s.jellyfinLan.text, "Loopback (127.0.0.1:18096); LAN listener on 192.168.1.50:18096");
+    assert.deepEqual(s.jellyfinLanOnly.privateLan, ["192.168.1.50:18096"]);
+    assert.equal(s.jellyfinLanOnly.text, "LAN listener on 192.168.1.50:18096");
+    assert.deepEqual(s.jellyfinWildcard.wildcard, ["0.0.0.0:18096"]);
+    assert.equal(s.jellyfinWildcard.text, "Wildcard listener 0.0.0.0:18096 (review private binding)");
+    assert.deepEqual(s.jellyfinOther.other, ["8.8.8.8:18096"]);
+    assert.equal(s.jellyfinOther.text, "Other non-private listener 8.8.8.8:18096 (review)");
+    assert.equal(s.jellyfinNone.text, "Not listening on port 18096");
+    assert.equal(s.jellyfinUninspected.text, "Listener check unavailable");
+
+    assert.deepEqual(s.komgaLoopback.loopback, ["127.0.0.1:25601"]);
+    assert.equal(
+      s.komgaLoopback.text,
+      "Loopback only (127.0.0.1:25601) - iPad/Tachimanga cannot connect until a private LAN listener or fixed relay exists",
+    );
+    assert.deepEqual(s.komgaRelayWithLoopback.loopback, ["127.0.0.1:25601"]);
+    assert.deepEqual(s.komgaRelayWithLoopback.verifiedRelay, ["192.168.1.108:25601"]);
+    assert.deepEqual(s.komgaRelayWithLoopback.otherLan, []);
+    assert.equal(
+      s.komgaRelayWithLoopback.text,
+      "Loopback (127.0.0.1:25601); Fixed LAN relay 192.168.1.108:25601 (verified managed relay)",
+    );
+    assert.deepEqual(s.komgaRelayOnly.verifiedRelay, ["192.168.1.108:25601"]);
+    assert.equal(
+      s.komgaRelayOnly.text,
+      "Fixed LAN relay 192.168.1.108:25601 (verified managed relay; loopback Komga not listening)",
+    );
+    assert.deepEqual(s.komgaForeignRelay.verifiedRelay, []);
+    assert.deepEqual(s.komgaForeignRelay.otherLan, ["192.168.1.108:25601"]);
+    assert.equal(
+      s.komgaForeignRelay.text,
+      "Loopback (127.0.0.1:25601); Private LAN listener 192.168.1.108:25601 (not verified as the managed fixed relay; review)",
+    );
+    assert.deepEqual(s.komgaWrongRelayScript.verifiedRelay, []);
+    assert.deepEqual(s.komgaWrongRelayScript.otherLan, ["192.168.1.108:25601"]);
+    assert.equal(s.komgaWrongRelayScript.text, s.komgaForeignRelay.text);
+    assert.deepEqual(s.komgaOtherPrivate.otherLan, ["192.168.1.50:25601"]);
+    assert.equal(
+      s.komgaOtherPrivate.text,
+      "Loopback (127.0.0.1:25601); Private LAN listener 192.168.1.50:25601 (not verified as the managed fixed relay; review)",
+    );
+    assert.deepEqual(s.komgaWildcard.wildcard, ["0.0.0.0:25601"]);
+    assert.equal(
+      s.komgaWildcard.text,
+      "Loopback (127.0.0.1:25601); Wildcard listener 0.0.0.0:25601 (review; keep Komga loopback-only or use the fixed relay)",
+    );
+    assert.equal(s.komgaNone.text, "Not listening on port 25601");
+    assert.equal(s.komgaUninspected.text, "Listener check unavailable");
   });
 }
