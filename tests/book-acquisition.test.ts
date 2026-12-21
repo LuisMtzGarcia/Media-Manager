@@ -4,11 +4,17 @@ import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
 import { Readable } from "node:stream";
 import { join } from "node:path";
+import sharp from "sharp";
+import { unzipSync, zipSync } from "fflate";
+import type { PoolClient } from "pg";
+import { normalizeBook } from "../packages/core/book-normalize";
 import { generateBook, inspectBook } from "../packages/core/books";
 import { catalog, type Title } from "../packages/core/catalog";
+import { control } from "../packages/core/controls";
 import { digest, type State } from "../packages/core/state";
 import { decide, type Hit, type Target } from "../packages/core/selection";
 import {
+  bookDecision,
   bookOffer,
   BookAcquisition,
   isBookPlan,
@@ -29,7 +35,19 @@ const comicTitle = (() => {
 })();
 const mangaTarget: Target = { data: mangaTitle, season: 1, units: [1] };
 const comicTarget: Target = { data: comicTitle, season: 1, units: [1] };
+const absoluteTitle = catalog.find((entry) => entry.id === "absolute")!;
+const absoluteTarget: Target = { data: absoluteTitle, season: 1, units: [25] };
 const nyAAHash = "b".repeat(40);
+
+async function jpeg(color: string) {
+  return sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+}
+
+function cbz(files: Record<string, Uint8Array>) {
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
 
 function replacement(target: object, key: string, value: unknown) {
   const previous = Object.getOwnPropertyDescriptor(target, key);
@@ -172,13 +190,21 @@ type BookStep = {
 function fakeBookState(
   title: Title,
   release: Record<string, unknown>,
-  options: { accepted?: boolean; trusted?: string; enabled?: boolean } = {},
+  options: {
+    accepted?: boolean;
+    trusted?: string;
+    enabled?: boolean;
+    unit?: number;
+    units?: number[];
+  } = {},
 ) {
+  const unit = options.unit ?? 1;
+  const units = options.units ?? [unit];
   const asset = {
     id: "00000000-0000-4000-8000-000000000001",
     title: title.id,
     season: 1,
-    unit: 1,
+    unit,
     state: "needs_source",
   };
   const request = "11111111-1111-4111-8111-111111111111";
@@ -188,7 +214,7 @@ function fakeBookState(
     actor: "local",
     title: title.id,
     season: 1,
-    units: [1],
+    units,
     enabled: options.enabled ?? true,
     phase: "transferring",
     revision: 1,
@@ -243,7 +269,7 @@ function fakeBookState(
     }
     if (sql.startsWith("select a.id,t.data,a.season,a.unit from assets")) {
       if (asset.id !== params[0] || asset.state !== "needs_source") return ok([], 0);
-      return ok([{ id: asset.id, data: title, season: 1, unit: 1 }], 1);
+      return ok([{ id: asset.id, data: title, season: 1, unit: asset.unit }], 1);
     }
     if (
       sql.startsWith(
@@ -273,7 +299,7 @@ function fakeBookState(
           {
             title: title.id,
             season: 1,
-            units: [1],
+            units: [...search.units],
             pack: false,
             release,
             attempt: 1,
@@ -412,6 +438,43 @@ test("book offers require exact single authorized-compatible chapters and direct
     const [decision] = decide(comicTarget, [hit]);
     assert.equal(bookOffer(comicTarget, hit, decision), undefined);
   }
+
+  const absolute = (name: string, extra: Partial<Hit> = {}): Hit => ({
+    provider: "getcomics",
+    ref: "/comics/absolute-batman-25/",
+    name,
+    issuer: "Shan-Empire",
+    mirrors: ["pixeldrain:Abs025"],
+    bytes: 2048,
+    ...extra,
+  });
+  const laterIssue = absolute("Absolute Batman 025 (2026) (Digital) (Shan-Empire).cbz");
+  const [laterDecision] = decide(absoluteTarget, [laterIssue]);
+  assert.equal(laterDecision.outcome, "reject");
+  const laterOffer = bookOffer(absoluteTarget, laterIssue, laterDecision);
+  assert.ok(laterOffer);
+  assert.equal(laterOffer.unit, 25);
+  assert.equal(laterOffer.plan.year, 2024);
+  assert.equal(laterOffer.plan.source, "pixeldrain");
+  assert.equal(bookDecision(absoluteTarget, laterDecision).outcome, "review");
+  assert.deepEqual(bookDecision(absoluteTarget, laterDecision).units, [25]);
+  for (const hit of [
+    absolute("Absolute Batman 025 (2023) (Digital) (Shan-Empire).cbz"),
+    absolute("Absolute Batman 025-026 (2026) (Digital) (Shan-Empire).cbz"),
+    absolute("Absolute Batman Beyond 025 (2026) (Digital) (Shan-Empire).cbz"),
+    absolute("Absolute Batman 026 (2026) (Digital) (Shan-Empire).cbz"),
+    absolute("Absolute Batman 025 (2026) (Digital) (Shan-Empire).cbz", { extra: true }),
+  ]) {
+    const [decision] = decide(absoluteTarget, [hit]);
+    assert.equal(bookOffer(absoluteTarget, hit, decision), undefined);
+  }
+  // A separately catalogued later run is not mistaken for the ongoing earlier series.
+  const earlierRun = catalog.find((entry) => entry.id === "superior-2013")!;
+  const earlierTarget: Target = { data: earlierRun, season: 1, units: [1] };
+  const otherRun = comic("Superior Spider-Man #1 (2023) (Digital)");
+  const [otherDecision] = decide(earlierTarget, [otherRun]);
+  assert.equal(bookOffer(earlierTarget, otherRun, otherDecision), undefined);
+  assert.equal(bookDecision(earlierTarget, otherDecision).outcome, "reject");
 });
 
 class SearchMemory {
@@ -475,10 +538,10 @@ class SearchMemory {
     }),
   };
 
-  seed(title: Title, actor = "local") {
+  seed(title: Title, actor = "local", units = [1]) {
     this.titles.set(title.id, title);
     const request = crypto.randomUUID();
-    this.requests.push({ id: request, actor, title: title.id, season: 1, units: [1] });
+    this.requests.push({ id: request, actor, title: title.id, season: 1, units: [...units] });
     this.searches.set(request, {
       request,
       phase: "searching",
@@ -490,13 +553,14 @@ class SearchMemory {
       summary: "",
       enabled: false,
     });
-    this.assets.set(`${title.id}|1|1`, {
-      id: crypto.randomUUID(),
-      title: title.id,
-      season: 1,
-      unit: 1,
-      state: "needs_source",
-    });
+    for (const unit of units)
+      this.assets.set(`${title.id}|1|${unit}`, {
+        id: crypto.randomUUID(),
+        title: title.id,
+        season: 1,
+        unit,
+        state: "needs_source",
+      });
     return request;
   }
 
@@ -515,6 +579,79 @@ class SearchMemory {
       return search && search.revision === Number(p[1]) && search.phase !== "cancelled"
         ? this.ok([{ request: search.request }], 1)
         : this.ok([], 0);
+    }
+    if (lower.startsWith("select data from titles where id=$1")) {
+      const title = this.titles.get(String(p[0]));
+      return title ? this.ok([{ data: title }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year'")) {
+      const [actor, like] = [String(p[0]), String(p[1])];
+      const prefix = like.endsWith("%") ? like.slice(0, -1) : like;
+      return this.ok(
+        [...this.searches.values()]
+          .flatMap((search) => {
+            const request = this.requests.find((row) => row.id === search.request);
+            const title = request ? this.titles.get(request.title) : undefined;
+            if (!request || !title || request.actor !== actor || !search.request.startsWith(prefix))
+              return [];
+            return [
+              {
+                ...search,
+                actor: request.actor,
+                season: request.season,
+                title: request.title,
+                units: [...request.units],
+                catalog_year: String(title.year),
+                name: title.name,
+                kind: title.kind,
+                title_data: title,
+                expired: search.expires.getTime() <= Date.now(),
+              },
+            ];
+          })
+          .sort((a, b) => b.changed.getTime() - a.changed.getTime())
+          .slice(0, 15),
+      );
+    }
+    if (lower.startsWith("select * from discoveries where request=$1 and key like $2")) {
+      const [request, key, attempt, anyAttempt] = [
+        String(p[0]),
+        String(p[1]).replace(/%$/, ""),
+        Number(p[2]),
+        Boolean(p[3]),
+      ];
+      return this.ok(
+        [...this.discoveries.values()]
+          .filter(
+            (row) =>
+              row.request === request &&
+              row.key.startsWith(key) &&
+              (row.attempt === attempt || anyAttempt),
+          )
+          .slice(0, 2),
+      );
+    }
+    if (lower.startsWith("update searches set enabled=true where request=$1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.enabled = true;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update searches set phase=$2,due=now(),changed=now(),revision=revision+1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.revision++;
+      search.changed = new Date();
+      search.due = new Date();
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update discoveries set accepted=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row) return this.ok([], 0);
+      row.accepted = true;
+      return this.ok([], 1);
     }
     if (lower.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data")) {
       const search = this.searches.get(String(p[0]));
@@ -723,9 +860,9 @@ class SearchMemory {
   async event() {}
 }
 
-function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean } = {}) {
+function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[] } = {}) {
   const state = new SearchMemory();
-  const request = state.seed(title);
+  const request = state.seed(title, "local", options.units);
   if (options.trusted) {
     const identity = hit.issuer ? hit.provider + "/" + hit.issuer : "";
     if (identity) state.trusted.add(["local", title.kind, identity].join("|"));
@@ -758,12 +895,28 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
   const { state, request, transfers, searches } = searchFixture(mangaTitle, hit);
   await searches.run(request);
   assert.equal(state.searches.get(request)?.phase, "review");
-  assert.match(state.searches.get(request)?.summary ?? "", /Review source and permissions/);
+  assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
   assert.equal(transfers.length, 0);
   const discovery = [...state.discoveries.values()][0];
   assert.ok(discovery);
-  discovery.accepted = true;
-  state.searches.get(request)!.enabled = true;
+  const blockedTrust = await control(
+    state.pool as unknown as PoolClient,
+    "local",
+    "/trust " + request + " " + discovery.key,
+  );
+  assert.match(blockedTrust, /Discovery only/);
+  assert.equal(state.trusted.size, 0);
+  assert.match(
+    await control(
+      state.pool as unknown as PoolClient,
+      "local",
+      "/approve " + request + " " + discovery.key,
+    ),
+    /^Approved /,
+  );
+  assert.equal(discovery.accepted, true);
+  assert.equal(state.searches.get(request)?.enabled, true);
+  assert.equal(state.trusted.size, 0);
   await searches.run(request);
   assert.equal(transfers.length, 1);
   const plan = transfers[0].rule;
@@ -842,10 +995,116 @@ test("Searches preserves review for packs and forwards direct GetComics PixelDra
   assert.equal(plan.identity, "getcomics/getcomics-uploader");
 });
 
-test("Nyaa book acquisition uses managed metadata, selective download, actual SHA-256 and normal bind approval", async () => {
+test("book approvals reject packs, extras and unsafe sources while other media keep manifest permission", async () => {
+  function seed(title: Title, release: Hit, decision?: Record<string, unknown>) {
+    const state = new SearchMemory();
+    const request = state.seed(title);
+    state.searches.get(request)!.attempt = 1;
+    const key = "abcdef0123456789abcdef01";
+    state.discoveries.set(`${request}|${key}`, {
+      request,
+      key,
+      release,
+      decision: { key, outcome: "review", reasons: [], units: [1], ...decision },
+      priority: 0,
+      attempt: 1,
+      rejected: false,
+      accepted: false,
+      pack: false,
+    });
+    return { state, request, key };
+  }
+  const base: Hit = {
+    provider: "nyaa",
+    ref: "/view/2",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: 1024,
+  };
+  for (const hit of [
+    {
+      ...base,
+      name: "Paper Comet c001-c003 (2026) (Digital) (English)",
+      files: ["Paper Comet c001-c003.cbz"],
+    },
+    { ...base, extra: true },
+    { ...base, files: ["Paper Comet c001.cbz", "extra.cbz"] },
+    { ...base, files: ["Paper Comet c001.zip"] },
+    { ...base, seeds: 0 },
+  ]) {
+    const { state, request, key } = seed(mangaTitle, hit);
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", `/approve ${request} ${key}`),
+      /Discovery only/,
+    );
+    assert.equal(state.searches.get(request)?.enabled, false);
+    assert.equal(state.discoveries.get(`${request}|${key}`)?.accepted, false);
+  }
+  const unsafe: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["intermediate page"],
+    bytes: 2048,
+  };
+  const denied = seed(comicTitle, unsafe);
+  assert.match(
+    await control(
+      denied.state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${denied.request} ${denied.key}`,
+    ),
+    /Discovery only/,
+  );
+  assert.equal(denied.state.searches.get(denied.request)?.enabled, false);
+
+  const exact = seed(mangaTitle, base);
+  assert.match(
+    await control(
+      exact.state.pool as unknown as PoolClient,
+      "local",
+      `/pack ${exact.request} ${exact.key}`,
+    ),
+    /Discovery only/,
+  );
+  assert.equal(exact.state.discoveries.get(`${exact.request}|${exact.key}`)?.pack, false);
+
+  const movie = catalog.find((entry) => entry.id === "tmdb:1858")!;
+  const other: Hit = {
+    provider: "prowlarr",
+    ref: "1:abc",
+    name: "Transformers 2007 1080p WEB-DL",
+    infoHash: "c".repeat(40),
+    seeds: 5,
+    issuer: "Example",
+    bytes: 1024,
+  };
+  const movieState = seed(movie, other);
+  assert.match(
+    await control(
+      movieState.state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${movieState.request} ${movieState.key}`,
+    ),
+    /Discovery only\. Verify permissions/,
+  );
+  assert.equal(movieState.state.searches.get(movieState.request)?.enabled, false);
+  assert.equal(
+    movieState.state.discoveries.get(`${movieState.request}|${movieState.key}`)?.accepted,
+    false,
+  );
+});
+
+test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and preserves original", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
-  const hash = digest(book);
+  const normalized = await normalizeBook(book, mangaTitle, 1, true);
+  const hash = digest(normalized);
+  const originalHash = digest(book);
   const release: Hit = {
     provider: "nyaa",
     ref: "/view/1",
@@ -908,17 +1167,29 @@ test("Nyaa book acquisition uses managed metadata, selective download, actual SH
     assert.equal(fixture.sources[0][0], fixture.asset.id);
     assert.equal(fixture.sources[0][1], hash);
     assert.equal(fixture.sources[0][2], hash + ".cbz");
+    assert.equal(fixture.sources[0][3], normalized.length);
     assert.deepEqual(
       published.map((item) => item.name),
       [hash + ".cbz"],
+    );
+    assert.notEqual(hash, originalHash);
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(normalized),
+      true,
+    );
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"))!.equals(book),
+      true,
     );
     assert.equal(quarantine.length, 0);
     assert.deepEqual(fixture.approvals, [
       [fixture.request, 1, fixture.key, "local", "manga", "nyaa/uploader", nyAAHash],
     ]);
-    const info = await inspectBook(book);
+    const info = await inspectBook(normalized);
     assert.equal(info.info.Series, "Paper Comet");
     assert.equal(info.info.Number, 1);
+    assert.equal(info.info.Year, 2026);
+    assert.equal(info.info.LanguageISO, "en");
   });
 });
 
@@ -1032,10 +1303,12 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
   }
 });
 
-test("GetComics direct PixelDrain uses verified metadata, actual SHA-256 and normal bind", async () => {
+test("GetComics direct PixelDrain verifies /info hash_sha256 before normalization and binds normalized bytes", async () => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
-  const hash = digest(book);
+  const normalized = await normalizeBook(book, comicTitle, 1, true);
+  const hash = digest(normalized);
+  const originalHash = digest(book);
   const release: Hit = {
     provider: "getcomics",
     ref: "/comics/signal-harbor-1/",
@@ -1059,6 +1332,7 @@ test("GetComics direct PixelDrain uses verified metadata, actual SHA-256 and nor
         id: "Abcd1234",
         name: "Signal Harbor 001.cbz",
         size: book.length,
+        hash_sha256: originalHash,
       });
     if (url === "https://pixeldrain.com/api/file/Abcd1234")
       return new Response(book, {
@@ -1085,10 +1359,19 @@ test("GetComics direct PixelDrain uses verified metadata, actual SHA-256 and nor
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
     assert.equal(fixture.sources[0][2], hash + ".cbz");
+    assert.equal(fixture.sources[0][3], normalized.length);
     assert.deepEqual(
       published.map((item) => item.name),
       [hash + ".cbz"],
     );
+    assert.notEqual(hash, originalHash);
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(normalized),
+      true,
+    );
+    const part = [...files.keys()].find((path) => path.includes("Incomplete"));
+    assert.ok(part);
+    assert.equal(files.get(part)!.equals(book), true);
     assert.equal(quarantine.length, 0);
     assert.deepEqual(fixture.approvals, [
       [fixture.request, 1, fixture.key, "local", "comic", "getcomics/getcomics-uploader", null],
@@ -1096,7 +1379,7 @@ test("GetComics direct PixelDrain uses verified metadata, actual SHA-256 and nor
   });
 });
 
-test("GetComics PixelDrain rejects unsupported metadata before downloading and quarantines wrong identity", async () => {
+test("GetComics PixelDrain requires /info hash_sha256, checks original checksum and quarantines wrong identity", async () => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);
   const release: Hit = {
@@ -1119,7 +1402,12 @@ test("GetComics PixelDrain rejects unsupported metadata before downloading and q
     const http = async (input: string | URL | Request) => {
       const url = String(input);
       requests.push(url);
-      return Response.json({ id: "Abcd1234", name: "notes.txt", size: book.length });
+      return Response.json({
+        id: "Abcd1234",
+        name: "notes.txt",
+        size: book.length,
+        hash_sha256: digest(book),
+      });
     };
     const acquisition = new BookAcquisition(
       fixture.state,
@@ -1147,7 +1435,12 @@ test("GetComics PixelDrain rejects unsupported metadata before downloading and q
     const http = async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith("/info"))
-        return Response.json({ id: "Abcd1234", name: "Signal Harbor 001.cbz", size: wrong.length });
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: wrong.length,
+          hash_sha256: digest(wrong),
+        });
       return new Response(wrong, {
         status: 200,
         headers: { "content-type": "application/octet-stream" },
@@ -1173,4 +1466,292 @@ test("GetComics PixelDrain rejects unsupported metadata before downloading and q
       assert.equal(fixture.asset.state, "needs_source");
     });
   }
+
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage, published } = virtualStorage(files);
+    const requests: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      return Response.json({
+        id: "Abcd1234",
+        name: "Signal Harbor 001.cbz",
+        size: book.length,
+      });
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /BAD_MANIFEST/,
+      );
+      assert.deepEqual(requests, ["https://pixeldrain.com/api/file/Abcd1234/info"]);
+      assert.equal(published.length, 0);
+      assert.equal(fixture.sources.length, 0);
+    });
+  }
+
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const requests: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: "0".repeat(64),
+        });
+      return new Response(book, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /CHECKSUM/,
+      );
+      assert.deepEqual(requests, [
+        "https://pixeldrain.com/api/file/Abcd1234/info",
+        "https://pixeldrain.com/api/file/Abcd1234",
+      ]);
+      assert.deepEqual(
+        quarantine.map((item) => item.name),
+        [digest(book) + ".blocked"],
+      );
+      assert.equal(published.length, 0);
+      assert.equal(fixture.sources.length, 0);
+      assert.equal(fixture.asset.state, "needs_source");
+    });
+  }
+});
+
+test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {
+  const pages = [await jpeg("#102030"), await jpeg("#405060")];
+  const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";
+  const raw = cbz({
+    [`${base}/`]: new Uint8Array(0),
+    [`${base}/${base}-001.jpg`]: pages[0],
+    [`${base}/${base}-002.jpg`]: pages[1],
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/absolute-batman-25/",
+    name: base + ".cbz",
+    issuer: "Shan-Empire",
+    mirrors: ["pixeldrain:Abs025"],
+    bytes: raw.length,
+  };
+  const [decision] = decide(absoluteTarget, [release]);
+  assert.equal(decision.outcome, "reject");
+  const offer = bookOffer(absoluteTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.unit, 25);
+  assert.equal(offer.plan.year, 2024);
+  const searched = searchFixture(absoluteTitle, release, { units: [25] });
+  await searched.searches.run(searched.request);
+  assert.equal(searched.state.searches.get(searched.request)?.phase, "review");
+  assert.match(
+    searched.state.searches.get(searched.request)?.summary ?? "",
+    /Approve once with \/approve/,
+  );
+  const found = [...searched.state.discoveries.values()][0];
+  assert.ok(found);
+  assert.equal(found.decision.outcome, "review");
+  assert.deepEqual(found.decision.units, [25]);
+  assert.match(
+    await control(
+      searched.state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${searched.request} ${found.key}`,
+    ),
+    /^Approved /,
+  );
+  assert.equal(searched.state.searches.get(searched.request)?.enabled, true);
+  await searched.searches.run(searched.request);
+  assert.equal(searched.transfers.length, 1);
+  const approvedPlan = searched.transfers[0].rule;
+  assert.ok(isBookPlan(approvedPlan));
+  assert.equal(approvedPlan.unit, 25);
+  assert.equal(approvedPlan.year, 2024);
+  const expected = await normalizeBook(raw, absoluteTitle, 25, true);
+  const hash = digest(expected);
+  const fixture = fakeBookState(absoluteTitle, release as unknown as Record<string, unknown>, {
+    unit: 25,
+    units: [25],
+  });
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://pixeldrain.com/api/file/Abs025/info")
+      return Response.json({
+        id: "Abs025",
+        name: base + ".cbz",
+        size: raw.length,
+        hash_sha256: digest(raw),
+      });
+    if (url === "https://pixeldrain.com/api/file/Abs025")
+      return new Response(raw, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "bound");
+    assert.deepEqual(requests, [
+      "https://pixeldrain.com/api/file/Abs025/info",
+      "https://pixeldrain.com/api/file/Abs025",
+    ]);
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], hash);
+    assert.equal(fixture.sources[0][2], hash + ".cbz");
+    assert.equal(fixture.sources[0][3], expected.length);
+    assert.deepEqual(
+      published.map((item) => item.name),
+      [hash + ".cbz"],
+    );
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(expected),
+      true,
+    );
+    const part = [...files.keys()].find((path) => path.includes("Incomplete"));
+    assert.ok(part);
+    assert.equal(files.get(part)!.equals(raw), true);
+    assert.equal(quarantine.length, 0);
+    assert.deepEqual(fixture.approvals, [
+      [fixture.request, 1, fixture.key, "local", "comic", "getcomics/Shan-Empire", null],
+    ]);
+    const inspected = await inspectBook(expected);
+    assert.equal(inspected.info.Series, "Absolute Batman");
+    assert.equal(inspected.info.Number, 25);
+    assert.equal(inspected.info.Year, 2024);
+    assert.equal(inspected.info.LanguageISO, "en");
+    assert.deepEqual(Object.keys(unzipSync(expected)).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  });
+});
+
+test("manga CBZ lacking ComicInfo requires explicit external English evidence such as RSS 3_1", async () => {
+  const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
+  const raw = cbz({
+    "Paper Comet c001/Paper Comet c001-001.jpg": pages[0],
+    "Paper Comet c001/Paper Comet c001-002.jpg": pages[1],
+  });
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: raw.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  assert.equal(decision.outcome, "review");
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.english, undefined);
+
+  {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
+    const files = new Map<string, Buffer>([[path, raw]]);
+    const { storage, published, quarantine } = virtualStorage(files);
+    const qbit = fakeQbit();
+    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(files, async () => {
+      await acquisition.transfer(job, async () => true);
+      qbit.set({
+        state: "downloading",
+        files: [{ name: "Paper Comet c001.cbz", index: 0, size: raw.length, priority: 1, progress: 1 }],
+      });
+      await assert.rejects(
+        acquisition.transfer(refreshJob(job, fixture), async () => true),
+        /BAD_METADATA/,
+      );
+      assert.deepEqual(
+        quarantine.map((item) => item.name),
+        [digest(raw) + ".blocked"],
+      );
+      assert.equal(published.length, 0);
+      assert.equal(fixture.sources.length, 0);
+      assert.equal(files.get(path)!.equals(raw), true);
+    });
+  }
+
+  const evidenced: Hit = { ...release, language: "en" };
+  const [evidencedDecision] = decide(mangaTarget, [evidenced]);
+  assert.equal(evidencedDecision.outcome, "review");
+  const evidencedOffer = bookOffer(mangaTarget, evidenced, evidencedDecision);
+  assert.ok(evidencedOffer);
+  assert.equal(evidencedOffer.plan.english, true);
+  const explicit = bookOffer(mangaTarget, { ...release, english: true } as Hit, decision);
+  assert.ok(explicit);
+  assert.equal(explicit.plan.english, true);
+
+  const expected = await normalizeBook(raw, mangaTitle, 1, true);
+  const hash = digest(expected);
+  const fixture = fakeBookState(mangaTitle, evidenced as unknown as Record<string, unknown>);
+  const path = join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz");
+  const files = new Map<string, Buffer>([[path, raw]]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(evidencedOffer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    await acquisition.transfer(job, async () => true);
+    qbit.set({
+      state: "downloading",
+      files: [{ name: "Paper Comet c001.cbz", index: 0, size: raw.length, priority: 1, progress: 1 }],
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], hash);
+    assert.equal(fixture.sources[0][2], hash + ".cbz");
+    assert.equal(fixture.sources[0][3], expected.length);
+    assert.deepEqual(
+      published.map((item) => item.name),
+      [hash + ".cbz"],
+    );
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(expected),
+      true,
+    );
+    assert.equal(files.get(path)!.equals(raw), true);
+    assert.equal(quarantine.length, 0);
+    const inspected = await inspectBook(expected);
+    assert.equal(inspected.info.Series, "Paper Comet");
+    assert.equal(inspected.info.Number, 1);
+    assert.equal(inspected.info.Year, 2026);
+    assert.equal(inspected.info.LanguageISO, "en");
+  });
 });

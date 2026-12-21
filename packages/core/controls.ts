@@ -1,5 +1,7 @@
 import type { PoolClient } from "pg";
+import { bookOffer } from "./book-acquisition";
 import { collectionCommand } from "./collection-commands";
+import { type Title } from "./catalog";
 import { identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
@@ -317,7 +319,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   const list = op === "/searches";
   if (!list && !/^[a-f0-9-]{8,36}$/.test(id)) return instructions;
   const searches = await db.query(
-    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,s.expires<=now() as expired from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
+    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,t.data as title_data,s.expires<=now() as expired from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
     [actor, list ? "%" : id + "%"],
   );
   if (list)
@@ -487,6 +489,35 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     return refresh("Rejected " + key + ".");
   }
   if (row.rejected || row.decision.outcome === "reject") return "Incompatible or rejected release.";
+  if (op === "/approve" && !row.release.grant) {
+    if (s.kind !== "comic" && s.kind !== "manga")
+      return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
+    const data = (s.title_data ?? {
+      id: s.title,
+      name: s.name,
+      year: Number(s.catalog_year),
+      kind: s.kind,
+      aliases: [],
+    }) as Title;
+    const offer = bookOffer(
+      {
+        data,
+        season: Number(s.season),
+        units: Array.isArray(s.units) ? s.units.map(Number) : [],
+      },
+      row.release,
+      row.decision,
+      !!row.pack,
+    );
+    if (!offer)
+      return "Discovery only. Only an exact supported single book discovery without extras can be approved once.";
+    await db.query("update searches set enabled=true where request=$1", [request]);
+    await db.query("update discoveries set accepted=true where request=$1 and key=$2", [
+      request,
+      row.key,
+    ]);
+    return refresh("Approved " + key + " once and enabled acquisition for this exact book discovery.");
+  }
   if (!row.release.grant)
     return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
   if (op === "/trust" && !source)

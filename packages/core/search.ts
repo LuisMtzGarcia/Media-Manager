@@ -6,7 +6,7 @@ import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 import { isStagingState } from "./staging";
-import { bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
+import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
 
 type Search = Target & {
   request: string;
@@ -80,7 +80,9 @@ export class Searches {
     });
   }
   private async save(s: Search, hits: Hit[], notes: string[]) {
-    const rows = decide(s, hits).slice(0, 300);
+    const rows = decide(s, hits)
+      .map((verdict) => bookDecision(s, verdict))
+      .slice(0, 300);
     const payload = rows.map(({ hit, ...decision }, priority) => ({
       key: decision.key,
       release: hit,
@@ -180,12 +182,11 @@ export class Searches {
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
     const prompt = offer
       ? !(option.accepted || option.trusted)
-        ? "Review source and permissions with /why " +
+        ? "Review source with /why " +
           key +
-          ". Draft with /template " +
+          ". Approve once with /approve " +
           key +
-          " " +
-          s.units[0]
+          " to enable this request for this exact book discovery."
         : !s.enabled
           ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
           : ""

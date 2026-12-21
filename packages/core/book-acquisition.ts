@@ -1,12 +1,15 @@
 import { lstat, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { inspectBook } from "./books";
-import { normalize, type Title } from "./catalog";
+import type { Entry } from "yauzl";
+import { normalizeBook } from "./book-normalize";
+import { inspectBook, openBookZip } from "./books";
+import { catalog, normalize, type Title } from "./catalog";
 import { bind, validateIdentity } from "./intake";
+import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
 import { PixelDrain, QBittorrent, resume, selectPack } from "./transfer";
-import type { Hit, Target } from "./selection";
+import type { Hit, Target, Verdict } from "./selection";
 import type { Job } from "./search";
 
 export type BookKind = "comic" | "manga";
@@ -26,6 +29,7 @@ export type BookPlan = {
   identity?: string;
   infoHash?: string;
   ids?: string[];
+  english?: true;
 };
 
 export type BookOffer = { plan: BookPlan; unit: number };
@@ -36,17 +40,42 @@ type BookDecision = {
   outcome?: unknown;
 };
 
+type BookHit = Hit & { english?: unknown };
+
 export function isBookPlan(value: unknown): value is BookPlan {
   return !!value && typeof value === "object" && (value as { book?: unknown }).book === true;
 }
 
 const MAX_BYTES = 128 * 1024 ** 2;
 const HEX40 = /^[a-f0-9]{40}$/;
+const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
 const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
 const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
 const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
 const ERROR_STATE = /^(?:error|missingFiles)$/i;
+const NORMALIZE_ERRORS = new Set([
+  "BAD_METADATA",
+  "BAD_PAGE",
+  "UNSAFE_ARCHIVE",
+  "UNSAFE_IMAGE",
+  "ARCHIVE_LIMIT",
+  "BAD_MANIFEST",
+]);
+const REJECT_REASONS = new Set([
+  "different title",
+  "special or unrelated edition",
+  "ineligible video source",
+  "episodic release",
+  "wrong season",
+  "no requested episodes",
+  "collection instead of issues",
+  "volume one missing",
+  "not English",
+  "possible spin-off",
+  "no requested units",
+  "ambiguous alternate cut",
+]);
 
 function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
   return progress <= previous && now - since.getTime() >= 1800000;
@@ -61,36 +90,105 @@ function releaseName(name: string) {
     .trim();
 }
 
+function cleanReleaseName(name: string) {
+  return releaseName(name)
+    .replace(/\s+(?:cbz|cbr|zip|rar)$/i, "")
+    .trim();
+}
+
+function namesOf(title: Title) {
+  return new Set([title.name, ...title.aliases].map(normalize).filter(Boolean));
+}
+
+function sameSeries(left: Title, right: Title) {
+  const rightNames = namesOf(right);
+  return [...namesOf(left)].some((name) => rightNames.has(name));
+}
+
+function releaseYear(cleaned: string) {
+  const match = cleaned.match(/\b((?:19|20)\d{2})\b/);
+  return match ? Number(match[1]) : undefined;
+}
+
+function yearAllowed(target: Target, cleaned: string) {
+  if (target.data.kind !== "comic") return true;
+  const year = releaseYear(cleaned);
+  if (!year || year === target.data.year) return true;
+  if (year < target.data.year) return false;
+  // A later issue year belongs to an ongoing run unless the catalog already has
+  // a separate run of the same series published that year.
+  return !catalog.some(
+    (entry) =>
+      entry.id !== target.data.id &&
+      entry.kind === target.data.kind &&
+      entry.year === year &&
+      sameSeries(entry, target.data),
+  );
+}
+
+function titleBoundary(series: string, alias: string) {
+  if (!series.startsWith(alias)) return false;
+  const rest = series.slice(alias.length);
+  if (!rest) return true;
+  if (/^\d/.test(rest)) return true;
+  return (
+    /^(?:c|ch|chapter|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
+    /^(?:digital|edition|colored)(?:c|ch|chapter|v|vol|volume|issue|part|no|number|\d)/.test(rest)
+  );
+}
+
 function matchesTitle(target: Target, name: string) {
-  const cleaned = releaseName(name);
+  const cleaned = cleanReleaseName(name);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
     .map(normalize)
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
-  if (!aliases.some((alias) => series.startsWith(alias))) return false;
+  if (!aliases.some((alias) => titleBoundary(series, alias))) return false;
   if (target.data.kind === "manga") {
     const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
-  if (target.data.kind === "comic") {
-    const year = Number(cleaned.match(/\b((?:19|20)\d{2})\b/)?.[1]);
-    if (year && year !== target.data.year) return false;
-  }
+  if (target.data.kind === "comic" && !yearAllowed(target, cleaned)) return false;
   return true;
 }
 
-function exactChapter(kind: BookKind, name: string, unit: number) {
-  const cleaned = releaseName(name);
-  const pattern =
-    kind === "comic"
-      ? /#\s*(\d+)(?:\s*-\s*#?(\d+))?/gi
-      : /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
-  const matches = [...cleaned.matchAll(pattern)];
-  if (matches.length !== 1) return false;
-  const match = matches[0];
-  if (match[2] !== undefined) return false;
-  return Number(match[1]) === unit;
+function exactIssueUnit(kind: BookKind, name: string): number | undefined {
+  const cleaned = cleanReleaseName(name);
+  if (kind === "manga") {
+    const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
+    const matches = [...cleaned.matchAll(pattern)];
+    if (matches.length !== 1) return;
+    const match = matches[0];
+    if (match[2] !== undefined) return;
+    const unit = Number(match[1]);
+    return Number.isSafeInteger(unit) && unit > 0 ? unit : undefined;
+  }
+  if (/(?:^|[^\p{L}\p{N}])\d{1,4}\s*-\s*\d{1,4}(?=$|[^\p{L}\p{N}])/u.test(cleaned)) return;
+  const explicit = [...cleaned.matchAll(/#\s*0*(\d{1,5})(?!\d)/g)];
+  if (explicit.length) {
+    if (explicit.length !== 1) return;
+    const unit = Number(explicit[0][1]);
+    return Number.isSafeInteger(unit) && unit > 0 ? unit : undefined;
+  }
+  const labeled = [...cleaned.matchAll(/\b(?:issue|no|number)\.?\s*#?\s*0*(\d{1,5})(?!\d)/gi)];
+  if (labeled.length) {
+    if (labeled.length !== 1) return;
+    const unit = Number(labeled[0][1]);
+    return Number.isSafeInteger(unit) && unit > 0 ? unit : undefined;
+  }
+  const issues: number[] = [];
+  for (const token of cleaned.matchAll(/(?<![\p{L}\p{N}])0*(\d{1,5})(?![\p{L}\p{N}])/gu)) {
+    const raw = token[0];
+    if (raw.length === 4 && /^(?:19|20)\d{2}$/.test(raw)) continue;
+    const unit = Number(raw);
+    if (Number.isSafeInteger(unit) && unit > 0) issues.push(unit);
+  }
+  return issues.length === 1 ? issues[0] : undefined;
+}
+
+export function bookEnglishEvidence(release: Hit) {
+  return release.language === "en" || (release as BookHit).english === true;
 }
 
 function bookPath(value: unknown) {
@@ -148,16 +246,16 @@ export function bookOffer(
       ))
   )
     return;
-  if (!decision || decision.outcome === "reject") return;
-  if (
-    Array.isArray(decision.reasons) &&
-    decision.reasons.some((reason) => /alternate edition/i.test(String(reason)))
-  )
-    return;
-  if (!Array.isArray(decision.units) || decision.units.length !== 1) return;
-  const unit = decision.units[0];
-  if (!Number.isSafeInteger(unit) || unit < 1 || !target.units.includes(unit)) return;
-  if (!matchesTitle(target, release.name) || !exactChapter(target.data.kind, release.name, unit)) return;
+  if (!decision) return;
+  const reasons = Array.isArray(decision.reasons) ? decision.reasons.map(String) : [];
+  if (reasons.some((reason) => /alternate edition/i.test(reason))) return;
+  if (decision.outcome === "reject") {
+    if (!reasons.includes("wrong year or run")) return;
+    if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
+  }
+  if (!matchesTitle(target, release.name)) return;
+  const unit = exactIssueUnit(target.data.kind, release.name);
+  if (!unit || !target.units.includes(unit)) return;
   const base = {
     book: true as const,
     title: target.data.id,
@@ -168,6 +266,7 @@ export function bookOffer(
     name: release.name,
     ...(release.issuer ? { issuer: release.issuer } : {}),
     ...(release.quality !== undefined ? { quality: release.quality } : {}),
+    ...(bookEnglishEvidence(release) ? { english: true as const } : {}),
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
   };
@@ -186,11 +285,62 @@ export function bookOffer(
   }
 }
 
+export function bookDecision(target: Target, verdict: Verdict): Verdict {
+  if (target.data.kind !== "comic" && target.data.kind !== "manga") return verdict;
+  const offer = bookOffer(target, verdict.hit, verdict);
+  if (!offer) return verdict;
+  if (verdict.outcome === "review" && verdict.units.length === 1 && verdict.units[0] === offer.unit)
+    return verdict;
+  return {
+    ...verdict,
+    outcome: "review",
+    units: [offer.unit],
+    reasons: verdict.reasons.filter(
+      (reason) =>
+        reason !== "wrong year or run" &&
+        reason !== "unit mapping required" &&
+        reason !== "unknown coverage",
+    ),
+  };
+}
+
 function hasSelection(files: { index: number; priority?: number }[], wanted: number) {
   return files.every((file) => (file.index === wanted) === (file.priority ?? 0) > 0);
 }
 
+async function hasComicInfo(data: Buffer) {
+  const zip = await openBookZip(data);
+  let found = false;
+  let count = 0;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (error) reject(error);
+        else resolve();
+      };
+      zip.on("error", finish).once("end", () => finish());
+      zip.on("entry", (entry: Entry) => {
+        try {
+          if (++count > 1000) return finish(Error("UNSAFE_ARCHIVE"));
+          if (entry.fileName.toLowerCase().split("/").at(-1) === "comicinfo.xml") found = true;
+          zip.readEntry();
+        } catch (error) {
+          finish(error);
+        }
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
+  return found;
+}
+
 type Download = { data: Buffer; bytes: number };
+type PixelInfo = { name: string; bytes: number; sha256: string };
 
 export class BookAcquisition {
   constructor(
@@ -304,6 +454,18 @@ export class BookAcquisition {
     if (stalled(Math.floor(progress * file.size), job.progress, job.started)) throw Error("STALLED");
   }
 
+  private async pixelInfo(id: string): Promise<PixelInfo> {
+    const response = await this.http("https://pixeldrain.com/api/file/" + id + "/info", {
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+    const info = JSON.parse((await bounded(response, 65536)).toString()) as Record<string, unknown>;
+    if (info.abuse_type || info.availability === "unavailable") throw Error("PROVIDER_REFUSED");
+    const sha256 = typeof info.hash_sha256 === "string" ? info.hash_sha256.toLowerCase() : "";
+    if (!HEX64.test(sha256)) throw Error("BAD_MANIFEST");
+    return { name: String(info.name), bytes: Number(info.size), sha256 };
+  }
+
   private async downloadPixelDrain(
     plan: BookPlan,
     signal: AbortSignal,
@@ -326,10 +488,11 @@ export class BookAcquisition {
       for (const id of plan.ids) {
         signal.throwIfAborted();
         const source = new PixelDrain(id, this.http);
-        let info: { name: string; bytes: number };
+        let info: PixelInfo;
         try {
-          info = await source.inspect();
+          info = await this.pixelInfo(id);
         } catch (e) {
+          if (e instanceof Error && e.message === "BAD_MANIFEST") invalid = true;
           last = e;
           continue;
         }
@@ -381,6 +544,11 @@ export class BookAcquisition {
           await this.storage.verify();
           const data = await readFile(part);
           if (data.length !== total) throw Error("INTERRUPTED");
+          const sha256 = digest(data);
+          if (sha256 !== info.sha256) {
+            await this.quarantine(sha256, data);
+            throw Error("CHECKSUM");
+          }
           return { data, bytes: data.length };
         } catch (e) {
           if (
@@ -393,7 +561,8 @@ export class BookAcquisition {
         }
       }
       if (invalid && !last) throw Error("BAD_MANIFEST");
-      if (invalid && last instanceof Error && last.message === "BAD_MANIFEST") throw last;
+      if (last instanceof Error && ["BAD_MANIFEST", "CHECKSUM", "QUARANTINED"].includes(last.message))
+        throw last;
       throw Error("TRANSFER_INTERRUPTED");
     } finally {
       db.release(true);
@@ -404,18 +573,7 @@ export class BookAcquisition {
     await this.storage.publish(["Quarantine"], hash + ".blocked", data);
   }
 
-  private async validateBook(plan: BookPlan, data: Buffer, hash: string) {
-    if (data.length < 1 || data.length > MAX_BYTES) {
-      await this.quarantine(hash, data);
-      throw Error("BAD_MANIFEST");
-    }
-    let info: Awaited<ReturnType<typeof inspectBook>>["info"];
-    try {
-      ({ info } = await inspectBook(data));
-    } catch {
-      await this.quarantine(hash, data);
-      throw Error("QUARANTINED");
-    }
+  private async titleFor(plan: BookPlan, hash: string, data: Buffer) {
     const row = (await this.state.pool.query("select data from titles where id=$1", [plan.title]))
       .rows[0];
     const title = row?.data as Title | undefined;
@@ -429,12 +587,48 @@ export class BookAcquisition {
       await this.quarantine(hash, data);
       throw Error("BAD_METADATA");
     }
+    return title;
+  }
+
+  private async normalizeDownload(plan: BookPlan, data: Buffer, originalHash: string) {
+    const title = await this.titleFor(plan, originalHash, data);
+    let english = plan.english === true;
+    if (title.kind === "manga" && !english) {
+      let comicInfo: boolean;
+      try {
+        comicInfo = await hasComicInfo(data);
+      } catch {
+        await this.quarantine(originalHash, data);
+        throw Error("QUARANTINED");
+      }
+      if (!comicInfo) {
+        await this.quarantine(originalHash, data);
+        throw Error("BAD_METADATA");
+      }
+      english = true;
+    } else if (title.kind === "comic") {
+      english = true;
+    }
+    let normalized: Buffer;
     try {
+      normalized = await normalizeBook(data, title, plan.unit, english);
+    } catch (e) {
+      await this.quarantine(originalHash, data);
+      const code = e instanceof Error ? e.message : "";
+      throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
+    }
+    if (normalized.length < 1 || normalized.length > MAX_BYTES) {
+      await this.quarantine(originalHash, data);
+      throw Error("BAD_MANIFEST");
+    }
+    try {
+      const { info } = await inspectBook(normalized);
       validateIdentity(title, plan.unit, info);
     } catch {
-      await this.quarantine(hash, data);
+      await this.quarantine(originalHash, data);
       throw Error("BAD_METADATA");
     }
+    return { data: normalized, hash: digest(normalized) };
   }
 
   async transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound"> {
@@ -487,12 +681,12 @@ export class BookAcquisition {
     if (!downloaded) return "pending";
     if (!(await active())) throw Error("SEARCH_CHANGED");
     await this.mark(job, "checking", downloaded.bytes);
-    const sha256 = digest(downloaded.data);
-    await this.validateBook(plan, downloaded.data, sha256);
-    const name = sha256 + ".cbz";
-    await this.storage.publish(["Downloads", "Complete"], name, downloaded.data);
+    const originalHash = digest(downloaded.data);
+    const prepared = await this.normalizeDownload(plan, downloaded.data, originalHash);
+    const name = prepared.hash + ".cbz";
+    await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
     if (!(await active())) throw Error("SEARCH_CHANGED");
-    await bind(this.state, this.storage, job.asset, name, sha256, undefined, {
+    await bind(this.state, this.storage, job.asset, name, prepared.hash, undefined, {
       request: job.request,
       key: job.key,
       revision: job.revision,
