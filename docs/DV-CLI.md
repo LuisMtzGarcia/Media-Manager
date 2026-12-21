@@ -83,6 +83,12 @@ hashes and returns that verified result without converting again. Concurrent
 runs are refused. A failed conversion records `failed` with a bounded error code;
 partial output stays in its staging directory.
 
+While `running`, the lease is renewed periodically for the whole operation (see
+[Lease renewal and approval expiry](#lease-renewal-and-approval-expiry)). A
+successful conversion commits only while the same state, lease token, unexpired
+lease and approval are still valid; a superseded or expired lease fails with
+`DV_LEASE_LOST` and cannot overwrite newer work.
+
 ### `dv status <job-id>`
 
 Returns the durable job record, approval validity, verification evidence and up
@@ -96,7 +102,10 @@ candidate containment, candidate hash and then calls `verifyDv` in a new empty
 work directory. Requires `verified: true`, no issues, and matching source and
 output hashes, then records state `verified`. Any refusal, hash mismatch, tool
 change or expired approval records `quarantined` and fails closed. Candidate and
-source files are never moved or deleted.
+source files are never moved or deleted. Verification holds its own renewed
+lease for the entire operation; success requires that lease to remain unexpired
+and approval-valid at commit, and late results from a stale lease fail with
+`DV_LEASE_LOST` without changing the current row.
 
 ### `dv restart <job-id>`
 
@@ -114,6 +123,46 @@ Manual recovery after review:
 A retry always converts from the untouched source in a new unique empty work
 directory. A late result from a superseded lease fails with `DV_LEASE_LOST` and
 cannot overwrite the current row or candidate.
+
+## Lease renewal and approval expiry
+
+`run` and `verify` claim the job with a lease token and a 10-minute
+`DV_LEASE_TTL_MS` lease. While the operation is `running` or `verifying`, a
+periodic fenced heartbeat renews the lease every third of the TTL (200 seconds
+with the default) until the operation finishes or fails:
+
+- Each renewal runs transactionally: it locks the job, requires the same job ID,
+  `running`/`verifying` state, lease token, an unexpired current lease and a
+  still-valid approval binding/expiry, then updates `lease_expires` with a
+  conditional `UPDATE` fenced by `id`, `state`, `lease_token` and
+  `lease_expires > now`. An expired, superseded or mismatched lease is never
+  extended and cannot be resurrected by a late renewal.
+- Renewals never overlap: the next timer is scheduled only after the previous
+  renewal settles. A transient renewal error is retried at the next interval
+  while the last confirmed lease is still unexpired; once it reaches confirmed
+  expiry the lease is treated as lost and renewal stops immediately.
+- Every awaited operation step checks for lease loss. Completion and failure
+  always stop the heartbeat, wait for an in-flight renewal to settle and clear
+  its timer. Success commits require an unexpired, matching lease and current
+  approval in the final transaction; failure/quarantine settles the row and
+  clears the lease with the same token fence. A stale owner can only settle its
+  own still-matching row, never a newer owner's state or candidate.
+- While the heartbeat is active, `restart` refuses the lease as `DV_ACTIVE` and
+  concurrent `run`/`verify` refuse it as `DV_BUSY`; an expired lease only
+  becomes recoverable after renewals stop, the lease expires or the process
+  dies.
+
+Approval expiry and binding are checked at claim time, on every renewal and
+again inside the final commit transaction. If the approval expires or otherwise
+becomes invalid mid-operation, the operation fails closed: `run` records
+`failed` with `DV_APPROVAL_EXPIRED` (or the other approval problem), clears the
+approval and never records `converted`; `verify` records `quarantined` with the
+approval problem, clears the approval, keeps the candidate on disk and never
+records `verified`. A failure observed after approval expiry also clears the
+expired approval record. Exact re-approval of the unchanged recipe is required
+before a retry; an expired approval can never authorize conversion or
+verification, including for long-running operations that started while it was
+still valid.
 
 ## Safety boundaries
 

@@ -130,15 +130,36 @@ export type DvJobsOptions = {
   destination?: string;
   leaseTtlMs?: number;
   approvalTtlMs?: number;
+  timers?: DvTimers;
+};
+
+export type DvTimers = {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
 };
 
 const HASH = /^[a-f0-9]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_CODE = /^[A-Z_]{3,40}$/;
-const UPDATE_JOB = `update dv_jobs set state=$2,approval=$3,error=$4,work_dir=$5,candidate_path=$6,
+const SETTLE_JOB = `update dv_jobs set state=$2,approval=$3,error=$4,work_dir=$5,candidate_path=$6,
   output_hash=$7,verification=$8,verified_at=$9,lease_token=$10,lease_expires=$11,changed=$12
   where id=$1 and state=$13 and lease_token=$14 returning *`;
+const FINALIZE_JOB = `update dv_jobs set state=$2,approval=$3,error=$4,work_dir=$5,candidate_path=$6,
+  output_hash=$7,verification=$8,verified_at=$9,lease_token=$10,lease_expires=$11,changed=$12
+  where id=$1 and state=$13 and lease_token=$14 and lease_expires>$12 returning *`;
+const RENEW_LEASE = `update dv_jobs set lease_expires=$3,changed=$4
+  where id=$1 and state=$2 and lease_token=$5 and lease_expires>$4 returning *`;
+const nodeTimers: DvTimers = {
+  setTimeout: (callback, ms) => {
+    const handle = setTimeout(callback, ms);
+    handle.unref();
+    return handle;
+  },
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 const INVALIDATING = new Set([
+  "DV_APPROVAL_EXPIRED",
+  "DV_APPROVAL_REQUIRED",
   "DV_APPROVAL_STALE",
   "DV_INSPECTION_INVALID",
   "DV_INSPECT_FAILED",
@@ -248,6 +269,111 @@ function safeCode(error: unknown, fallback: string) {
   return fallback;
 }
 
+type LeaseRenewal =
+  | { status: "renewed"; leaseExpires: string }
+  | { status: "lost" }
+  | { status: "invalid"; problem: string };
+
+class LeaseHeartbeat {
+  private stopped = false;
+  private timer: unknown = null;
+  private inFlight: Promise<void> | null = null;
+  private loss: string | null = null;
+  private confirmedExpires: number;
+
+  constructor(
+    private readonly options: {
+      intervalMs: number;
+      leaseExpires: string | null;
+      now: () => number;
+      timers: DvTimers;
+      renew: () => Promise<LeaseRenewal>;
+    },
+  ) {
+    const parsed = options.leaseExpires ? Date.parse(options.leaseExpires) : NaN;
+    this.confirmedExpires = Number.isFinite(parsed) ? parsed : -Infinity;
+  }
+
+  get lossCode() {
+    return this.loss;
+  }
+
+  start() {
+    this.schedule();
+  }
+
+  assertHeld() {
+    const loss = this.loss;
+    if (loss) throw Error(loss);
+  }
+
+  async stop() {
+    this.stopped = true;
+    if (this.timer !== null) {
+      this.options.timers.clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.inFlight) await this.inFlight;
+  }
+
+  private schedule() {
+    if (this.stopped || this.timer !== null || this.inFlight) return;
+    this.timer = this.options.timers.setTimeout(() => {
+      this.timer = null;
+      this.tick();
+    }, this.options.intervalMs);
+  }
+
+  private tick() {
+    if (this.stopped || this.inFlight) return;
+    let run: Promise<void>;
+    run = this.renewOnce()
+      .catch(() => {})
+      .finally(() => {
+        if (this.inFlight === run) this.inFlight = null;
+        if (!this.stopped) this.schedule();
+      });
+    this.inFlight = run;
+  }
+
+  private async renewOnce() {
+    if (this.stopped) return;
+    if (this.options.now() >= this.confirmedExpires) {
+      this.lose("DV_LEASE_LOST");
+      return;
+    }
+    try {
+      const result = await this.options.renew();
+      if (this.stopped) return;
+      if (result.status === "lost") {
+        this.lose("DV_LEASE_LOST");
+        return;
+      }
+      if (result.status === "invalid") {
+        this.lose(result.problem);
+        return;
+      }
+      const next = Date.parse(result.leaseExpires);
+      if (!Number.isFinite(next)) {
+        this.lose("DV_LEASE_LOST");
+        return;
+      }
+      this.confirmedExpires = next;
+    } catch {
+      if (!this.stopped && this.options.now() >= this.confirmedExpires) this.lose("DV_LEASE_LOST");
+    }
+  }
+
+  private lose(code: string) {
+    if (!this.stopped && !this.loss) this.loss = code;
+    this.stopped = true;
+    if (this.timer !== null) {
+      this.options.timers.clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
 export class DvJobs {
   private engine?: DvEngine;
   private verifier?: DvVerify;
@@ -257,6 +383,8 @@ export class DvJobs {
   private readonly destination: string;
   private readonly leaseTtlMs: number;
   private readonly approvalTtlMs: number;
+  private readonly timers: DvTimers;
+  private readonly leaseRenewMs: number;
 
   constructor(
     private readonly state: State,
@@ -271,6 +399,44 @@ export class DvJobs {
     this.destination = options.destination ?? join(options.root ?? managedRoot, "Processing", "DV");
     this.leaseTtlMs = options.leaseTtlMs ?? DV_LEASE_TTL_MS;
     this.approvalTtlMs = options.approvalTtlMs ?? DV_APPROVAL_TTL_MS;
+    this.timers = options.timers ?? nodeTimers;
+    this.leaseRenewMs = Math.max(1, Math.floor(this.leaseTtlMs / 3));
+  }
+
+  private startLeaseHeartbeat(job: DvJob, state: "running" | "verifying", leaseToken: string) {
+    const heartbeat = new LeaseHeartbeat({
+      intervalMs: this.leaseRenewMs,
+      leaseExpires: job.leaseExpires,
+      now: this.nowFn,
+      timers: this.timers,
+      renew: () => this.renewLease(job, state, leaseToken),
+    });
+    heartbeat.start();
+    return heartbeat;
+  }
+
+  private async renewLease(
+    job: DvJob,
+    state: "running" | "verifying",
+    leaseToken: string,
+  ): Promise<LeaseRenewal> {
+    const nowMs = this.nowFn();
+    const now = new Date(nowMs).toISOString();
+    const leaseExpires = new Date(nowMs + this.leaseTtlMs).toISOString();
+    return this.state.tx(async (db): Promise<LeaseRenewal> => {
+      const current = await this.lockJob(db, job.id);
+      if (!current) return { status: "lost" };
+      const row = mapJob(current);
+      if (row.state !== state || row.leaseToken !== leaseToken) return { status: "lost" };
+      const expires = row.leaseExpires ? Date.parse(row.leaseExpires) : NaN;
+      if (!Number.isFinite(expires) || expires <= nowMs) return { status: "lost" };
+      const problem = this.approvalProblem(row);
+      if (problem) return { status: "invalid", problem };
+      const updated = await db.query(RENEW_LEASE, [row.id, state, leaseExpires, now, leaseToken]);
+      if (!updated.rowCount) return { status: "lost" };
+      const next = mapJob(updated.rows[0] as unknown as JobRow);
+      return { status: "renewed", leaseExpires: next.leaseExpires ?? leaseExpires };
+    });
   }
 
   private nowIso() {
@@ -601,33 +767,43 @@ export class DvJobs {
     }
     const claimed = claim.job;
     const leaseToken = claimed.leaseToken ?? "";
+    const heartbeat = this.startLeaseHeartbeat(claimed, "running", leaseToken);
     let candidatePath: string | null = null;
     let candidateHash: string | null = null;
     let lastWorkDir: string | null = null;
     try {
+      heartbeat.assertHeld();
       const info = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (info.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
       const inspectDir = await this.newWorkDir(claimed.id, info.bytes);
+      heartbeat.assertHeld();
       lastWorkDir = inspectDir;
       await this.setWorkDir(claimed, leaseToken, inspectDir);
+      heartbeat.assertHeld();
       const inspection = await this.inspectWith(
         engine,
         claimed.sourcePath,
         claimed.sourceHash,
         inspectDir,
       );
+      heartbeat.assertHeld();
       this.compareFresh(claimed, buildRecipe(inspection, this.destination));
       const afterInspect = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (afterInspect.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
       const convertDir = await this.newWorkDir(claimed.id, info.bytes);
+      heartbeat.assertHeld();
       lastWorkDir = convertDir;
       await this.setWorkDir(claimed, leaseToken, convertDir);
+      heartbeat.assertHeld();
       let result: DvConversion;
       try {
         result = await engine.convertDv(claimed.sourcePath, convertDir, claimed.sourceHash);
       } catch (error) {
         throw Error(safeCode(error, "DV_CONVERT_FAILED"));
       }
+      heartbeat.assertHeld();
       if (!result || typeof result !== "object" || typeof result.output !== "string")
         throw Error("DV_OUTPUT_UNSAFE");
       if (typeof result.outputHash !== "string" || !HASH.test(result.outputHash))
@@ -646,6 +822,7 @@ export class DvJobs {
       const real = await this.fs.realpath(candidate).catch(() => "");
       if (!samePath(candidate, real) || !contained(convertDir, real)) throw Error("DV_OUTPUT_UNSAFE");
       const outputHash = await this.fs.hash(candidate);
+      heartbeat.assertHeld();
       if (outputHash !== result.outputHash || outputHash === claimed.sourceHash)
         throw Error("DV_OUTPUT_HASH");
       const candidateInspection = validateInspection(result.inspection);
@@ -657,13 +834,25 @@ export class DvJobs {
       candidatePath = candidate;
       candidateHash = outputHash;
       const afterConvert = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (afterConvert.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
+      await heartbeat.stop();
+      heartbeat.assertHeld();
       const converted = await this.state.tx(async (db) => {
-        const now = this.nowIso();
-        const updated = await db.query(UPDATE_JOB, [
+        const nowMs = this.nowFn();
+        const now = new Date(nowMs).toISOString();
+        const current = await this.lockJob(db, claimed.id);
+        if (!current) throw Error("DV_LEASE_LOST");
+        const job = mapJob(current);
+        if (job.state !== "running" || job.leaseToken !== leaseToken) throw Error("DV_LEASE_LOST");
+        const expires = job.leaseExpires ? Date.parse(job.leaseExpires) : NaN;
+        if (!Number.isFinite(expires) || expires <= nowMs) throw Error("DV_LEASE_LOST");
+        const problem = this.approvalProblem(job);
+        if (problem) throw Error(problem);
+        const updated = await db.query(FINALIZE_JOB, [
           claimed.id,
           "converted",
-          JSON.stringify(claimed.approval),
+          job.approval ? JSON.stringify(job.approval) : null,
           null,
           convertDir,
           candidate,
@@ -691,15 +880,18 @@ export class DvJobs {
       });
       return this.view(converted);
     } catch (error) {
-      const code = safeCode(error, "DV_RUN_FAILED");
-      if (code === "DV_LEASE_LOST") throw Error("DV_LEASE_LOST");
-      const clearApproval = INVALIDATING.has(code);
+      const approvalIssue = this.approvalProblem(claimed);
+      const code = heartbeat.lossCode ?? approvalIssue ?? safeCode(error, "DV_RUN_FAILED");
+      await heartbeat.stop();
+      const clearApproval = INVALIDATING.has(code) || approvalIssue !== null;
       await this.failClaim(claimed, leaseToken, code, clearApproval, {
         candidatePath,
         candidateHash,
         workDir: lastWorkDir,
       });
       throw Error(code);
+    } finally {
+      await heartbeat.stop();
     }
   }
 
@@ -753,14 +945,17 @@ export class DvJobs {
     const claimed = claim.job;
     const leaseToken = claimed.leaseToken ?? "";
     const convertWorkDir = claimed.workDir;
+    const heartbeat = this.startLeaseHeartbeat(claimed, "verifying", leaseToken);
     let verifyWorkDir: string | null = null;
     let outcome:
       | { state: "verified"; record: DvVerificationRecord }
       | { state: "quarantined"; record: DvVerificationRecord; code: string; clear: boolean };
     try {
+      heartbeat.assertHeld();
       if (!claimed.candidatePath || !claimed.outputHash || !convertWorkDir)
         throw Error("DV_OUTPUT_UNSAFE");
       const info = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (info.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
       const storedRecipe = validateRecipe(claimed.recipe);
       if (
@@ -769,14 +964,17 @@ export class DvJobs {
       )
         throw Error("DV_RECIPE_MISMATCH");
       const inspectDir = await this.newWorkDir(claimed.id, info.bytes);
+      heartbeat.assertHeld();
       const freshInspection = await this.inspectWith(
         engine,
         claimed.sourcePath,
         claimed.sourceHash,
         inspectDir,
       );
+      heartbeat.assertHeld();
       this.compareFresh(claimed, buildRecipe(freshInspection, this.destination));
       const afterInspect = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (afterInspect.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
       const candidate = resolve(claimed.candidatePath);
       if (!contained(convertWorkDir, candidate) || !contained(this.root, candidate))
@@ -793,18 +991,23 @@ export class DvJobs {
       if (!samePath(candidate, real) || !contained(convertWorkDir, real))
         throw Error("DV_OUTPUT_UNSAFE");
       const beforeHash = await this.fs.hash(candidate);
+      heartbeat.assertHeld();
       if (beforeHash !== claimed.outputHash) throw Error("DV_OUTPUT_HASH");
       verifyWorkDir = await this.newWorkDir(claimed.id, info.bytes);
+      heartbeat.assertHeld();
       let rawResult: unknown;
       try {
         rawResult = await verifier.verifyDv(claimed.sourcePath, candidate, verifyWorkDir);
       } catch (error) {
         throw Error(safeCode(error, "DV_VERIFY_ERROR"));
       }
+      heartbeat.assertHeld();
       const result = validateVerification(rawResult);
       const afterSource = await this.sourceInfo(claimed.sourcePath);
+      heartbeat.assertHeld();
       if (afterSource.hash !== claimed.sourceHash) throw Error("DV_SOURCE_CHANGED");
       const afterCandidate = await this.fs.hash(candidate);
+      heartbeat.assertHeld();
       if (afterCandidate !== claimed.outputHash) throw Error("DV_OUTPUT_HASH");
       const issues = [...result.issues];
       if (result.sourceHash !== claimed.sourceHash) issues.push("SOURCE_HASH_MISMATCH");
@@ -832,7 +1035,7 @@ export class DvJobs {
         ? { state: "verified", record }
         : { state: "quarantined", record, code: "DV_VERIFY_FAILED", clear: false };
     } catch (error) {
-      const code = safeCode(error, "DV_VERIFY_ERROR");
+      const code = heartbeat.lossCode ?? safeCode(error, "DV_VERIFY_ERROR");
       const clear = INVALIDATING_VERIFY.has(code);
       const record: DvVerificationRecord = {
         verified: false,
@@ -848,14 +1051,37 @@ export class DvJobs {
         verifyWorkDir,
       };
       outcome = { state: "quarantined", record, code, clear };
+    } finally {
+      await heartbeat.stop();
     }
     const finalized = await this.state.tx(async (db) => {
-      const now = this.nowIso();
-      const state = outcome.state;
-      const record = outcome.record;
-      const error = outcome.state === "quarantined" ? outcome.code : null;
-      const approval = outcome.state === "quarantined" && outcome.clear ? null : claimed.approval;
-      const updated = await db.query(UPDATE_JOB, [
+      const nowMs = this.nowFn();
+      const now = new Date(nowMs).toISOString();
+      const current = await this.lockJob(db, claimed.id);
+      if (!current) throw Error("DV_LEASE_LOST");
+      const job = mapJob(current);
+      if (job.state !== "verifying" || job.leaseToken !== leaseToken) throw Error("DV_LEASE_LOST");
+      const expires = job.leaseExpires ? Date.parse(job.leaseExpires) : NaN;
+      const leaseActive = Number.isFinite(expires) && expires > nowMs;
+      let finalOutcome = outcome;
+      const problem = this.approvalProblem(job);
+      if (problem) {
+        const record: DvVerificationRecord = {
+          ...finalOutcome.record,
+          verified: false,
+          issues: finalOutcome.record.issues.includes(problem)
+            ? finalOutcome.record.issues
+            : [...finalOutcome.record.issues, problem],
+          checkedAt: now,
+        };
+        finalOutcome = { state: "quarantined", record, code: problem, clear: true };
+      }
+      if (finalOutcome.state === "verified" && !leaseActive) throw Error("DV_LEASE_LOST");
+      const state = finalOutcome.state;
+      const record = finalOutcome.record;
+      const error = state === "quarantined" ? finalOutcome.code : null;
+      const approval = state === "quarantined" && finalOutcome.clear ? null : job.approval;
+      const updated = await db.query(state === "verified" ? FINALIZE_JOB : SETTLE_JOB, [
         claimed.id,
         state,
         approval ? JSON.stringify(approval) : null,
@@ -864,7 +1090,7 @@ export class DvJobs {
         claimed.candidatePath,
         claimed.outputHash,
         JSON.stringify(record),
-        outcome.state === "verified" ? now : null,
+        state === "verified" ? now : null,
         null,
         null,
         now,
@@ -880,12 +1106,12 @@ export class DvJobs {
         issues: record.issues,
         verifyWorkDir,
         code: error,
-        clearApproval: outcome.state === "quarantined" ? outcome.clear : false,
+        clearApproval: state === "quarantined" ? finalOutcome.clear : false,
       });
-      return row;
+      return { row, outcome: finalOutcome };
     });
-    if (outcome.state === "quarantined") throw Error(outcome.code);
-    return this.view(finalized);
+    if (finalized.outcome.state === "quarantined") throw Error(finalized.outcome.code);
+    return this.view(finalized.row);
   }
 
   async status(jobId: string) {
@@ -1087,7 +1313,7 @@ export class DvJobs {
   ) {
     const recorded = await this.state.tx(async (db) => {
       const now = this.nowIso();
-      const updated = await db.query(UPDATE_JOB, [
+      const updated = await db.query(SETTLE_JOB, [
         job.id,
         "failed",
         clearApproval ? null : job.approval ? JSON.stringify(job.approval) : null,
