@@ -1,0 +1,138 @@
+import { XMLParser } from "fast-xml-parser";
+import { parse, type DefaultTreeAdapterTypes as Dom } from "parse5";
+import { html, rss } from "./listings";
+import type { Hit } from "./selection";
+import type { Title } from "./catalog";
+import {
+  isMultiUnitTail,
+  matchSeriesPrefix,
+  normalizeListing,
+  stripLeadingTags,
+  validUnit,
+  wrongLanguage,
+} from "./book-feed-match";
+
+const CHAPTER = /\b(?:chapters?|chaps?|ch\.?|c)\.?\s*#?\s*(\d+(?:\.\d+)?)/i;
+const NON_SINGLE =
+  /\b(?:batch|pack|complete|compilation|collection|omnibus|tankobon|all[-\s]?in[-\s]?one|vol(?:ume)?\.?\s*\d)\b/i;
+
+function attr(node: Dom.Element, key: string) {
+  return node.attrs.find((item) => item.name === key)?.value ?? "";
+}
+
+function elements(root: Dom.Node) {
+  const output: Dom.Element[] = [];
+  const stack: Dom.Node[] = [root];
+  let seen = 0;
+  while (stack.length) {
+    const node = stack.pop() as Dom.Node;
+    if (++seen > 60000) break;
+    if ("tagName" in node) output.push(node);
+    if ("childNodes" in node) for (const child of node.childNodes) stack.push(child);
+  }
+  return output;
+}
+
+function itemKeys(item: Record<string, unknown>) {
+  const keys: string[] = [];
+  const guid = typeof item.guid === "string" ? item.guid : "";
+  if (guid && URL.canParse(guid, "https://nyaa.si")) {
+    const url = new URL(guid, "https://nyaa.si");
+    if (url.origin === "https://nyaa.si" && /^\/view\/\d+$/.test(url.pathname))
+      keys.push("ref:" + url.pathname);
+  }
+  const hash = String(item["nyaa:infoHash"] ?? "").toLowerCase();
+  if (/^[a-f0-9]{40}$/.test(hash)) keys.push("hash:" + hash);
+  return keys;
+}
+
+export function parseNyaaFeed(body: string): Hit[] {
+  const rows = rss("nyaa", body);
+  const channel = new XMLParser({
+    processEntities: false,
+    parseTagValue: false,
+    ignoreAttributes: true,
+    trimValues: true,
+  }).parse(body)?.rss?.channel;
+  const items = [channel?.item ?? []].flat().slice(0, 100) as Record<string, unknown>[];
+  const categories = new Map<string, string>();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const category = String(item["nyaa:categoryId"] ?? "").trim();
+    for (const key of itemKeys(item)) categories.set(key, category);
+  }
+  return rows.filter((row) => {
+    const category =
+      categories.get("ref:" + row.ref) ??
+      (row.infoHash ? categories.get("hash:" + row.infoHash) : undefined);
+    return category === "3_1";
+  });
+}
+
+function htmlCategories(body: string) {
+  const categories = new Map<string, string>();
+  for (const row of elements(parse(body))) {
+    if (row.tagName !== "tr") continue;
+    const links = elements(row).filter((node) => node.tagName === "a");
+    const views = links.filter((link) => /^\/view\/\d+$/.test(attr(link, "href")));
+    if (!views.length) continue;
+    const linksText = links.map((link) => `${attr(link, "title")} ${attr(link, "href")}`).join(" ");
+    let category = "";
+    for (const link of links) {
+      const href = attr(link, "href");
+      if (!href || !URL.canParse(href, "https://nyaa.si")) continue;
+      const url = new URL(href, "https://nyaa.si");
+      if (url.origin !== "https://nyaa.si") continue;
+      const c = url.searchParams.get("c");
+      if (c) {
+        category = c;
+        break;
+      }
+    }
+    if (!category) {
+      if (/non-english-translated|literature\s*-\s*raw/i.test(linksText)) category = "non-3_1";
+      else if (/literature\s*-\s*english-translated/i.test(linksText)) category = "3_1";
+    }
+    for (const view of views) categories.set(attr(view, "href"), category);
+  }
+  return categories;
+}
+
+export function parseNyaaPage(body: string): Hit[] {
+  const rows = html("nyaa", body);
+  const categories = htmlCategories(body);
+  return rows.filter((row) => {
+    const category = categories.get(row.ref);
+    return !category || category === "3_1";
+  });
+}
+
+export function nyaaUnit(raw: string, title: Title): number | undefined {
+  const full = normalizeListing(raw);
+  if (!full || wrongLanguage(full) || NON_SINGLE.test(full)) return;
+  const name = stripLeadingTags(raw);
+  if (!name) return;
+  const match = CHAPTER.exec(name);
+  if (!match || match.index === undefined) return;
+  const unit = validUnit(match[1]);
+  if (unit === undefined) return;
+  const prefix = name
+    .slice(0, match.index)
+    .replace(/[\s,;:-]+$/g, "")
+    .trim();
+  const series = matchSeriesPrefix(prefix, title);
+  if (!series) return;
+  if (series.year !== undefined && series.year !== title.year) return;
+  const rest = name.slice(match.index + match[0].length);
+  if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return;
+  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return;
+  if (isMultiUnitTail(rest, title.year) || CHAPTER.test(rest)) return;
+  return unit;
+}
+
+export function nyaaUnits(hits: Hit[], title: Title) {
+  return hits.flatMap((hit) => {
+    const unit = nyaaUnit(hit.name, title);
+    return unit === undefined ? [] : [unit];
+  });
+}
