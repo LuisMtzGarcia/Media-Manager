@@ -70,6 +70,8 @@ class MemoryState {
   readonly steps: StepRow[] = [];
   readonly postTransfers: PostTransferRow[] = [];
   readonly editions: EditionRow[] = [];
+  readonly progress: { actor: string; title: string; season: number; unit: number; position: number; completed: boolean }[] = [];
+  readonly readingOrder: { title: string; unit: number; edition: string }[] = [];
   readonly statements: { sql: string; params: unknown[] }[] = [];
   readonly pool = {
     query: (sql: string, params: unknown[] = []) => this.query(sql, params),
@@ -101,6 +103,8 @@ class MemoryState {
         steps: this.steps,
         postTransfers: this.postTransfers,
         editions: this.editions,
+        progress: this.progress,
+        readingOrder: this.readingOrder,
       }),
     );
   }
@@ -786,6 +790,133 @@ test("collection reports owner-scoped staged held movie state without marking it
   );
   assert.equal(state.domainSnapshot(), before);
   assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection advice shows installed sparse issues with unknown counts and excludes future editions per actor", async () => {
+  const state = new MemoryState();
+  const owner = "telegram:42";
+  const other = "telegram:99";
+  const ownerRequest = state.addRequest(owner, "absolute", 1, [1]);
+  const otherRequest = state.addRequest(other, "absolute", 1, [25]);
+  state.addSearch(ownerRequest, 1, 10);
+  state.addSearch(otherRequest, 1, 10);
+  const installedOne = state.addAsset({
+    title: "absolute",
+    season: 1,
+    unit: 1,
+    state: "available",
+    bytes: "45000000",
+  });
+  state.addSource(installedOne.id, PRIVATE_SOURCE + "/Absolute Batman 001.cbz", "abs-1");
+  const otherInstalled = state.addAsset({
+    title: "absolute",
+    season: 1,
+    unit: 25,
+    state: "available",
+    bytes: "46000000",
+  });
+  state.addSource(otherInstalled.id, PRIVATE_SOURCE + "/Absolute Batman 025.cbz", "abs-25");
+  state.progress.push({
+    actor: owner,
+    title: "absolute",
+    season: 1,
+    unit: 1,
+    position: 3,
+    completed: false,
+  });
+  state.readingOrder.push({ title: "absolute", unit: 1, edition: "abs-1" });
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+
+  const missingMetadata = await requests.handle(owner, "absolute-no-editions-1", "/collection Absolute Batman");
+  assert.match(missingMetadata.text, /Absolute Batman \(2024, comic\) · season 1 · advisory only/);
+  assert.match(
+    missingMetadata.text,
+    /Desired none · installed 1 · pending none · missing none/,
+  );
+  assert.match(missingMetadata.text, /Release coverage has an unknown total/);
+  assert.match(missingMetadata.text, /installed issues are not counted as validated releases/);
+  assert.ok(!/No released units are listed/.test(missingMetadata.text));
+  assert.ok(!/Missing unit/.test(missingMetadata.text));
+  assert.ok(!missingMetadata.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const ownedQuery = state.statements.find((entry) => /from assets a/i.test(entry.sql));
+  assert.equal(ownedQuery?.params[0], owner);
+  assert.equal(ownedQuery?.params[3], collectionLimits.owned);
+
+  state.editions.push(
+    {
+      title: "absolute",
+      id: "abs-1",
+      format: "issue",
+      language: "en",
+      quality: 80,
+      volume_number: null,
+      first_unit: 1,
+      last_unit: 1,
+      released: "2024-10-09",
+    },
+    {
+      title: "absolute",
+      id: "abs-25",
+      format: "issue",
+      language: "en",
+      quality: 80,
+      volume_number: null,
+      first_unit: 25,
+      last_unit: 25,
+      released: "2025-01-01",
+    },
+    {
+      title: "absolute",
+      id: "abs-2-future",
+      format: "issue",
+      language: "en",
+      quality: 99,
+      volume_number: null,
+      first_unit: 2,
+      last_unit: 2,
+      released: "2999-01-01",
+    },
+    {
+      title: "absolute",
+      id: "abs-24-annual",
+      format: "annual",
+      language: "en",
+      quality: 99,
+      volume_number: null,
+      first_unit: 24,
+      last_unit: 24,
+      released: "2025-01-01",
+    },
+  );
+  const beforeEditions = state.domainSnapshot();
+  const sparse = await requests.handle(owner, "absolute-sparse-1", "/collection Absolute Batman");
+  assert.match(sparse.text, /Desired 1,25 · installed 1 · pending none · missing 25/);
+  assert.match(sparse.text, /Edition missing unit 25: eligible edition abs-25 \(quality 80\).*units 25 for review/);
+  assert.match(sparse.text, /Release coverage has an unknown total/);
+  assert.ok(!/missing 2\b|missing 2-24|2-24/.test(sparse.text));
+  assert.ok(!/Missing unit 2(?:-|:|\b)/.test(sparse.text));
+  assert.ok(!sparse.text.includes("abs-2-future"));
+  assert.ok(!sparse.text.includes("abs-24-annual"));
+  assert.ok(!sparse.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), beforeEditions);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const editionQuery = state.statements.findLast((entry) =>
+    /from editions where title=\$1/i.test(entry.sql),
+  );
+  assert.deepEqual(editionQuery?.params, ["absolute", collectionLimits.editions]);
+
+  const isolated = await requests.handle(other, "absolute-other-1", "/collection Absolute Batman");
+  assert.match(isolated.text, /Desired 1,25 · installed 25 · pending none · missing 1/);
+  assert.match(isolated.text, /Edition missing unit 1: eligible edition abs-1 \(quality 80\)/);
+  assert.ok(!/Missing unit 2(?:-|:|\b)|2-24/.test(isolated.text));
+  assert.ok(!isolated.text.includes("abs-2-future"));
+  assert.ok(!isolated.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), beforeEditions);
+  const latestOwnedQuery = state.statements.findLast((entry) => /from assets a/i.test(entry.sql));
+  assert.equal(latestOwnedQuery?.params[0], other);
 });
 
 test("collection limits cap desired units, queries and output for oversized titles", async () => {

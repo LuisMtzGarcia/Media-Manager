@@ -91,6 +91,17 @@ export class Metadata implements MetadataProvider {
     return items;
   }
 }
+function mergeTitle(old: Title | undefined, item: Title): Title {
+  // A refresh may omit release counts or completion flags. Keep every previously
+  // validated field unless the provider supplies a defined replacement; never
+  // invent counts or reset stored release progress, installed files or reading state.
+  const merged: Record<string, unknown> = { ...(old ?? {}) };
+  for (const [key, value] of Object.entries(item)) {
+    if (value !== undefined) merged[key] = value;
+  }
+  merged.aliases = [...new Set([...(old?.aliases ?? []), ...(item.aliases ?? [])])];
+  return merged as unknown as Title;
+}
 export async function enrich(state: State, source: MetadataProvider, query: string) {
   const items = await source.search(query);
   await state.tx(async (db) => {
@@ -98,11 +109,7 @@ export async function enrich(state: State, source: MetadataProvider, query: stri
       const old: Title | undefined = (await db.query("select data from titles where id=$1", [item.id]))
         .rows[0]?.data;
       if (old?.generated) throw Error("ID_CONFLICT");
-      await state.put(db, {
-        ...old,
-        ...item,
-        aliases: [...new Set([...(old?.aliases ?? []), ...item.aliases])],
-      });
+      await state.put(db, mergeTitle(old, item));
     }
   });
   return items.map(({ id, name, year }) => ({ id, name, year }));

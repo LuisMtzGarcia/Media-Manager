@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type BookTitle, curatedComicTitles, searchCuratedComics } from "../packages/core/book-catalog";
-import { Metadata } from "../packages/core/providers";
+import type { Title } from "../packages/core/catalog";
+import { enrich, Metadata } from "../packages/core/providers";
+import type { State } from "../packages/core/state";
 
 const yuyu = {
   id: 5380,
@@ -302,6 +304,98 @@ test("credentialless metron lookup returns verified comics without a token or ne
     if (previous === undefined) delete process.env.METRON_TOKEN;
     else process.env.METRON_TOKEN = previous;
   }
+});
+
+test("catalog refresh preserves validated units, progress, installed state and finished metadata when counts are omitted", async () => {
+  const old = {
+    id: "mangabaka:5380",
+    name: "Yu Yu Hakusho",
+    year: 1990,
+    kind: "manga",
+    aliases: ["Old Alias"],
+    units: [1, 25],
+    released: 2,
+    firstVolume: [1],
+    volumesOnly: true,
+    artwork: ["https://images.mangabaka.dev/example/old"],
+    finished: true,
+  };
+  const records = {
+    titles: new Map<string, Record<string, unknown>>([[old.id, structuredClone(old)]]),
+    assets: [{ id: "asset-1", title: old.id, season: 1, unit: 1, state: "available" }],
+    editions: [{ title: old.id, id: "ed-1", first_unit: 1, last_unit: 1 }],
+    progress: [{ actor: "local", title: old.id, season: 1, unit: 1, position: 7, completed: false }],
+    readingOrder: [{ title: old.id, unit: 1, edition: "ed-1" }],
+    releaseChecks: [{ title: old.id, season: 1, state: "finished" }],
+  };
+  const before = JSON.stringify({
+    assets: records.assets,
+    editions: records.editions,
+    progress: records.progress,
+    readingOrder: records.readingOrder,
+    releaseChecks: records.releaseChecks,
+  });
+  const statements: string[] = [];
+  const puts: unknown[] = [];
+  const state = {
+    async tx<T>(fn: (db: { query: (sql: string, params: unknown[]) => Promise<unknown> }) => Promise<T>) {
+      return fn({
+        query: async (sql: string, params: unknown[]) => {
+          statements.push(sql);
+          assert.match(sql, /^select data from titles where id=\$1$/);
+          const found = records.titles.get(String(params[0]));
+          return { rows: found ? [{ data: structuredClone(found) }] : [] };
+        },
+      });
+    },
+    async put(_db: unknown, title: Title) {
+      puts.push(structuredClone(title));
+      records.titles.set(title.id, structuredClone(title) as unknown as Record<string, unknown>);
+    },
+  };
+  const refreshed = {
+    id: old.id,
+    name: "Yu Yu Hakusho",
+    year: 1990,
+    kind: "manga",
+    aliases: ["New Alias"],
+    artwork: ["https://images.mangabaka.dev/example/new"],
+    released: undefined,
+    units: undefined,
+    finished: undefined,
+  } as unknown as Title;
+  const result = await enrich(
+    state as unknown as State,
+    { search: async () => [refreshed] },
+    "Yu Yu Hakusho",
+  );
+  assert.equal(puts.length, 1);
+  assert.ok(statements.every((sql) => /^select /i.test(sql)));
+  const saved = records.titles.get(old.id);
+  assert.ok(saved);
+  assert.deepEqual(saved.units, [1, 25]);
+  assert.equal(saved.released, 2);
+  assert.equal(saved.finished, true);
+  assert.deepEqual(saved.firstVolume, [1]);
+  assert.equal(saved.volumesOnly, true);
+  assert.deepEqual(saved.aliases, ["Old Alias", "New Alias"]);
+  assert.deepEqual(saved.artwork, ["https://images.mangabaka.dev/example/new"]);
+  assert.equal(records.assets.length, 1);
+  assert.equal(records.editions.length, 1);
+  assert.equal(records.progress[0].position, 7);
+  assert.equal(records.readingOrder[0].edition, "ed-1");
+  assert.equal(records.releaseChecks[0].state, "finished");
+  assert.equal(
+    JSON.stringify({
+      assets: records.assets,
+      editions: records.editions,
+      progress: records.progress,
+      readingOrder: records.readingOrder,
+      releaseChecks: records.releaseChecks,
+    }),
+    before,
+  );
+  assert.deepEqual(result, [{ id: old.id, name: old.name, year: old.year }]);
 });
 
 test("metron token lookup preserves the API path and adds only verified curated facts", async () => {
