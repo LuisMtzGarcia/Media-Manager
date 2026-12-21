@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PoolClient } from "pg";
 import { catalog, normalize, parse, resolve, type Title } from "../packages/core/catalog";
+import { manifest } from "../packages/core/grants";
 import { Releases } from "../packages/core/releases";
 import { Requests, type Reply } from "../packages/core/requests";
+import { Searches, type Job } from "../packages/core/search";
 import type { State } from "../packages/core/state";
 
 type FollowRow = {
@@ -14,7 +16,7 @@ type FollowRow = {
   requested: number[];
   downloaded: number[];
   watched: number[];
-  checked: Date;
+  checked: Date | null;
 };
 type RequestRow = {
   id: string;
@@ -39,10 +41,41 @@ type MonitorRow = {
   state: string;
   seen: number[];
   complete: boolean;
+  autoAcquire: boolean;
   checked: Date | null;
   error: string | null;
 };
-type SearchRow = { request: string; phase: string; enabled: boolean };
+type SearchRow = {
+  request: string;
+  phase: string;
+  enabled: boolean;
+  due: Date;
+  expires: Date;
+  attempt: number;
+  revision: number;
+  changed: Date;
+  summary: string;
+};
+type DiscoveryRow = {
+  request: string;
+  key: string;
+  release: Record<string, unknown>;
+  decision: Record<string, unknown>;
+  attempt: number;
+  priority: number;
+  rejected: boolean;
+  accepted: boolean;
+  pack: boolean;
+};
+type StepRow = {
+  asset: string;
+  request: string;
+  key: string;
+  state: string;
+  revision: number;
+  progress_at: Date;
+  progress: number;
+};
 
 // In-memory PostgreSQL stand-in for book monitor tests. Only synthetic rows
 // are stored; no network, live service, media, filesystem or credentials.
@@ -57,9 +90,16 @@ class MemoryDB {
   readonly assets: AssetRow[] = [];
   readonly monitors = new Map<string, MonitorRow>();
   readonly searches = new Map<string, SearchRow>();
+  readonly discoveries = new Map<string, DiscoveryRow>();
+  readonly steps = new Map<string, StepRow>();
+  readonly searchLog: { id: number; request: string; code: string; detail: string }[] = [];
+  readonly searchAlerts: { id: number; request: string; body: string }[] = [];
+  readonly trustedSources = new Set<string>();
   readonly events: { code: string; trace?: string; provider?: string }[] = [];
   readonly statements: { sql: string; params: unknown[] }[] = [];
   private chain: Promise<unknown> = Promise.resolve();
+  private nextLog = 0;
+  private nextAlert = 0;
 
   constructor() {
     for (const title of this.titles.values())
@@ -92,6 +132,10 @@ class MemoryDB {
 
   readonly pool = {
     query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    connect: async () => ({
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+      release: (_destroyed?: unknown) => {},
+    }),
   };
 
   async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
@@ -250,6 +294,13 @@ class MemoryDB {
       follow.checked = now;
       return this.ok([], 1);
     }
+    if (lower.startsWith("update follows set enabled=true,checked=null where actor=$1")) {
+      const follow = this.follow(...key());
+      if (!follow) return this.ok([], 0);
+      follow.enabled = true;
+      follow.checked = null;
+      return this.ok([], 1);
+    }
     if (lower.startsWith("update follows set checked=now() where actor=$1")) {
       const follow = this.follow(...key());
       if (!follow) return this.ok([], 0);
@@ -347,7 +398,23 @@ class MemoryDB {
     if (lower.startsWith("insert into searches(request) values($1)")) {
       const request = String(p[0]);
       if (!this.searches.has(request))
-        this.searches.set(request, { request, phase: "searching", enabled: false });
+        this.searches.set(request, {
+          request,
+          phase: "searching",
+          enabled: false,
+          due: now,
+          expires: new Date(now.getTime() + 30 * 86400000),
+          attempt: 0,
+          revision: 0,
+          changed: now,
+          summary: "",
+        });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update searches set enabled=true where request=$1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.enabled = true;
       return this.ok([], 1);
     }
     if (lower.startsWith("insert into events(trace,code) values($1,'confirmed')")) {
@@ -365,6 +432,7 @@ class MemoryDB {
           state: "pending",
           seen: [],
           complete: false,
+          autoAcquire: false,
           checked: null,
           error: null,
         });
@@ -383,6 +451,7 @@ class MemoryDB {
         state: "stopped",
         seen: [],
         complete: false,
+        autoAcquire: false,
         checked: now,
         error: null,
       });
@@ -401,6 +470,7 @@ class MemoryDB {
         state: "finished",
         seen: [...(p[3] as number[])],
         complete: false,
+        autoAcquire: false,
         checked: now,
         error: null,
       });
@@ -408,43 +478,32 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',true",
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,",
       )
     ) {
       const [actor, title, season] = key();
       const mapKey = `${actor}|${title}|${season}`;
       const existing = this.monitors.get(mapKey);
+      const complete = lower.includes("$5,true,true,null");
+      const preserve =
+        complete &&
+        lower.includes("case when") &&
+        existing &&
+        ["pending", "active"].includes(existing.state);
       this.monitors.set(mapKey, {
         actor,
         title,
         season,
-        state: existing && ["pending", "active"].includes(existing.state) ? existing.state : "pending",
-        seen: existing && ["pending", "active"].includes(existing.state) ? [...existing.seen] : [],
-        complete: true,
-        checked: now,
+        state: preserve ? existing.state : String(p[3]),
+        seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
+        complete,
+        autoAcquire: true,
+        checked: null,
         error: null,
       });
       return this.ok([], 1);
     }
-    if (
-      lower.startsWith(
-        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',false",
-      )
-    ) {
-      const [actor, title, season] = key();
-      this.monitors.set(`${actor}|${title}|${season}`, {
-        actor,
-        title,
-        season,
-        state: "pending",
-        seen: [],
-        complete: false,
-        checked: now,
-        error: null,
-      });
-      return this.ok([], 1);
-    }
-    if (lower.startsWith("select state,seen,complete from book_monitors where actor=$1")) {
+    if (lower.startsWith("select state,seen,complete,auto_acquire from book_monitors where actor=$1")) {
       const monitor = this.monitor(...key());
       return monitor
         ? this.ok([
@@ -452,9 +511,28 @@ class MemoryDB {
               state: monitor.state,
               seen: [...monitor.seen],
               complete: monitor.complete,
+              auto_acquire: monitor.autoAcquire,
             },
           ], 1)
         : this.ok([], 0);
+    }
+    if (lower.startsWith("select state,auto_acquire from book_monitors where actor=$1")) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([{ state: monitor.state, auto_acquire: monitor.autoAcquire }], 1)
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update book_monitors set auto_acquire=true,checked=null,error=null where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.autoAcquire = true;
+      monitor.checked = null;
+      monitor.error = null;
+      return this.ok([], 1);
     }
     if (lower.startsWith("select state from book_monitors where actor=$1")) {
       const monitor = this.monitor(...key());
@@ -472,6 +550,7 @@ class MemoryDB {
       if (!monitor) return this.ok([], 0);
       monitor.state = "finished";
       monitor.complete = false;
+      monitor.autoAcquire = false;
       monitor.seen = [...(p[3] as number[])];
       monitor.checked = now;
       monitor.error = null;
@@ -485,6 +564,307 @@ class MemoryDB {
       monitor.complete = false;
       monitor.checked = now;
       monitor.error = null;
+      return this.ok([], 1);
+    }
+
+    if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
+    if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
+      const states = [...lower.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+      const rows = [...this.steps.values()]
+        .filter((step) => step.request === String(p[0]) && states.includes(step.state))
+        .slice(0, 1)
+        .map(() => ({ "?column?": 1 }));
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (
+        !search ||
+        !["searching", "transferring", "review", "waiting"].includes(search.phase) ||
+        !(search.due.getTime() <= now.getTime() || search.expires.getTime() <= now.getTime())
+      )
+        return this.ok([], 0);
+      const request = this.requests.find((row) => row.id === search.request);
+      const title = request ? this.titles.get(request.title) : undefined;
+      if (!request || !title) return this.ok([], 0);
+      const units = this.assets
+        .filter(
+          (asset) =>
+            asset.title === request.title &&
+            asset.season === request.season &&
+            request.units.includes(asset.unit) &&
+            asset.state === "needs_source",
+        )
+        .map((asset) => asset.unit)
+        .sort((a, b) => a - b);
+      return this.ok([
+        {
+          ...this.clone(search),
+          expired: search.expires.getTime() <= now.getTime(),
+          actor: request.actor,
+          data: this.clone(title),
+          season: request.season,
+          requested: [...request.units],
+          units,
+        },
+      ], 1);
+    }
+    if (lower.startsWith("select request from searches where request=$1 and revision=$2")) {
+      const search = this.searches.get(String(p[0]));
+      return search &&
+        search.revision === Number(p[1]) &&
+        search.phase !== "cancelled"
+        ? this.ok([{ request: search.request }], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("update searches set attempt=attempt+1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.attempt++;
+      search.changed = now;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into discoveries(request,key,release,decision,priority,attempt) select")) {
+      const request = String(p[0]);
+      const attempt = Number(p[1]);
+      const payload = JSON.parse(String(p[2])) as {
+        key: string;
+        release: Record<string, unknown>;
+        decision: Record<string, unknown>;
+        priority: number;
+      }[];
+      for (const row of payload) {
+        const existing = this.discoveries.get(`${request}|${row.key}`);
+        this.discoveries.set(`${request}|${row.key}`, {
+          request,
+          key: row.key,
+          release: this.clone(row.release),
+          decision: this.clone(row.decision),
+          attempt,
+          priority: row.priority,
+          rejected: existing?.rejected ?? false,
+          accepted: existing?.accepted ?? false,
+          pack: existing?.pack ?? false,
+        });
+      }
+      return this.ok([], payload.length);
+    }
+    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
+      const rows = [...this.discoveries.values()]
+        .filter((row) => row.request === String(p[0]) && row.rejected)
+        .map((row) => ({ key: row.key }));
+      return this.ok(rows);
+    }
+    if (lower.startsWith("insert into search_log(request,code,detail) values($1,$2,$3)")) {
+      this.searchLog.push({
+        id: ++this.nextLog,
+        request: String(p[0]),
+        code: String(p[1]),
+        detail: String(p[2]),
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("insert into search_alerts(request,body) values($1,$2)")) {
+      this.searchAlerts.push({
+        id: ++this.nextAlert,
+        request: String(p[0]),
+        body: String(p[1]),
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("select detail from search_log where request=$1 and code='query'")) {
+      const rows = this.searchLog
+        .filter((row) => row.request === String(p[0]) && row.code === "QUERY")
+        .slice(-10)
+        .reverse()
+        .map((row) => ({ detail: row.detail }));
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts",
+      )
+    ) {
+      const [request, attempt, actor, kind] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        String(p[3]),
+      ];
+      const rows = [...this.discoveries.values()]
+        .filter(
+          (row) =>
+            row.request === request &&
+            row.attempt === attempt &&
+            !row.rejected &&
+            row.decision.outcome !== "reject",
+        )
+        .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+        .map((row) => {
+          const identity = `${String(row.release.provider ?? "")}/${String(row.release.issuer ?? "")}`;
+          return {
+            ...this.clone(row),
+            trusted: this.trustedSources.has(`${actor}|${kind}|${identity}`),
+          };
+        });
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now()",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = new Date(now.getTime() + Number(p[3]) * 1000);
+      search.changed = now;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled",
+      )
+    ) {
+      const [request, revision, title, season, unit] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        Number(p[3]),
+        Number(p[4]),
+      ];
+      const search = this.searches.get(request);
+      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+        return this.ok([], 0);
+      const asset = this.asset(title, season, unit);
+      if (asset?.state !== "needs_source") return this.ok([], 0);
+      return this.ok([{ id: asset.id }], 1);
+    }
+    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+      const step = this.steps.get(String(p[0]));
+      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("insert into acquisition_steps(asset,request,key,state,revision) values")) {
+      const [asset, request, keyName, revision] = [
+        String(p[0]),
+        String(p[1]),
+        String(p[2]),
+        Number(p[3]),
+      ];
+      const existing = this.steps.get(asset);
+      if (
+        existing &&
+        !["failed", "stopped", "prestaged", "prestopped", "prefailed"].includes(existing.state)
+      )
+        return this.ok([], 0);
+      this.steps.set(asset, {
+        asset,
+        request,
+        key: keyName,
+        state: "planned",
+        revision,
+        progress_at: now,
+        progress: 0,
+      });
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select * from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      return step &&
+        step.request === String(p[1]) &&
+        step.key === String(p[2]) &&
+        step.revision === Number(p[3])
+        ? this.ok([this.clone(step)], 1)
+        : this.ok([], 0);
+    }
+    if (lower.startsWith("update acquisition_steps set state='bound',changed=now() where asset=$1")) {
+      const step = this.steps.get(String(p[0]));
+      if (!step) return this.ok([], 0);
+      step.state = "bound";
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled",
+      )
+    ) {
+      const [request, revision, keyName, actor, kind, identity] = [
+        String(p[0]),
+        Number(p[1]),
+        String(p[2]),
+        String(p[3]),
+        String(p[4]),
+        String(p[5]),
+      ];
+      const search = this.searches.get(request);
+      if (
+        !search ||
+        search.revision !== revision ||
+        !search.enabled ||
+        search.expires.getTime() <= now.getTime() ||
+        search.phase === "cancelled"
+      )
+        return this.ok([], 0);
+      const discovery = this.discoveries.get(`${request}|${keyName}`);
+      const trusted = this.trustedSources.has(`${actor}|${kind}|${identity}`);
+      if (!discovery || discovery.rejected || !(discovery.accepted || trusted)) return this.ok([], 0);
+      return this.ok([{ "?column?": 1 }], 1);
+    }
+    if (
+      lower.startsWith(
+        "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year",
+      )
+    ) {
+      const actor = String(p[0]);
+      const like = String(p[1]);
+      const matches = (value: string) =>
+        like === "%" ? true : like.endsWith("%") ? value.startsWith(like.slice(0, -1)) : value === like;
+      const rows = [...this.searches.values()]
+        .flatMap((search) => {
+          const request = this.requests.find((row) => row.id === search.request);
+          const title = request ? this.titles.get(request.title) : undefined;
+          if (!request || !title || request.actor !== actor || !matches(search.request)) return [];
+          return [
+            {
+              ...this.clone(search),
+              actor: request.actor,
+              season: request.season,
+              title: request.title,
+              units: [...request.units],
+              catalog_year: String(title.year),
+              name: title.name,
+              kind: title.kind,
+              expired: search.expires.getTime() <= now.getTime(),
+            },
+          ];
+        })
+        .sort((a, b) => b.changed.getTime() - a.changed.getTime())
+        .slice(0, 15);
+      return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = String(p[1]);
+      search.summary = String(p[2]);
+      search.due = now;
+      search.changed = now;
+      search.revision++;
+      if (search.expires.getTime() <= now.getTime())
+        search.expires = new Date(now.getTime() + 30 * 86400000);
       return this.ok([], 1);
     }
 
@@ -518,6 +898,39 @@ function addTitle(db: MemoryDB, title: Title) {
   }
 }
 
+function bookGrant(title: Title, unit: number, issuer = "Synthetic Press") {
+  return manifest([
+    {
+      title: title.id,
+      year: title.year,
+      kind: title.kind,
+      season: 1,
+      unit,
+      issuer,
+      name: `${title.name} #${unit} (${title.year}) (Digital) (English)`,
+      authorized: true,
+      bytes: 1024 + unit,
+      sha256: "a".repeat(64),
+      via: { type: "local", file: `${title.id.replace(/[^a-z0-9]/gi, "-")}-${unit}.cbz` },
+    },
+  ])[0];
+}
+
+function bookTransport() {
+  const transfers: Job[] = [];
+  return {
+    transfers,
+    transport: {
+      async transfer(job: Job, active: () => Promise<boolean>) {
+        assert.equal(await active(), true);
+        transfers.push(job);
+        return "bound" as const;
+      },
+      async stop(_job: Job) {},
+    },
+  };
+}
+
 test("book follow baselines safely, schedules the exact new issue, and repeats idempotently", async () => {
   const db = new MemoryDB();
   const title: Title = {
@@ -537,7 +950,10 @@ test("book follow baselines safely, schedules the exact new issue, and repeats i
   const followed = await ask(requests, `/follow ${original.slice(0, 8)}`);
   assert.match(followed.text, /Monitoring enabled\. Following Lantern Diary/);
   assert.equal(db.follow("local", title.id)?.enabled, true);
-  assert.equal(db.monitor("local", title.id)?.state, "pending");
+  assert.equal(db.follow("local", title.id)?.checked, null, "explicit follow is immediately due");
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
 
   let feed = [1, 2, 3];
   let calls = 0;
@@ -550,8 +966,7 @@ test("book follow baselines safely, schedules the exact new issue, and repeats i
     return [...feed];
   });
 
-  db.advance(2 * 3600000);
-  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(await releases.checkBooks(), 1, "first scan runs without waiting an hour");
   assert.equal(calls, 1);
   assert.equal(db.requests.length, 1, "baseline must not backfill already requested units");
   assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
@@ -626,15 +1041,16 @@ test("book follow was stopped by owner request id and remains silent", async () 
   assert.equal(db.requests.length, 1);
   assert.equal(db.asset(title.id, 1, 3), undefined);
 
-  // Re-enabling starts a fresh safe baseline instead of backfilling stopped gaps.
+  // Re-enabling is immediately due against the known catalog baseline, not a stale clock.
   assert.match((await ask(requests, `/follow ${request}`)).text, /Monitoring enabled/);
-  db.advance(2 * 3600000);
+  assert.equal(db.follow("local", title.id)?.checked, null);
   assert.equal(await releases.checkBooks(), 1);
-  assert.equal(db.requests.length, 1);
+  assert.deepEqual(db.requests[1]?.units, [3, 4]);
+  assert.equal(db.asset(title.id, 1, 3)?.state, "needs_source");
   feed = [1, 2, 3, 4, 5];
   db.advance(2 * 3600000);
   assert.equal(await releases.checkBooks(), 1);
-  assert.deepEqual(db.requests[1]?.units, [5]);
+  assert.deepEqual(db.requests[2]?.units, [5]);
 });
 
 test("book follow isolates owners, rejects foreign requests and ignores unrelated titles", async () => {
@@ -818,12 +1234,255 @@ test("monitor releases keep normal acquisition permissions without extra confirm
   assert.equal(db.asset(title.id, 1, 3)?.state, "needs_source");
   const search = db.searches.get(releaseRequest.id);
   assert.ok(search);
-  assert.equal(search.enabled, false, "discovery stays disabled until normal /acquire approval");
+  assert.equal(search.enabled, true, "explicit /follow opts future releases into acquisition");
   assert.equal(search.phase, "searching");
+  assert.equal(db.trustedSources.size, 0, "follow never grants trust");
+  assert.equal(db.discoveries.size, 0, "follow never accepts a release or grants pack rights");
   assert.equal(
     db.statements.some((entry) => /insert into (?:trusted_sources|sources|acquisition_steps)/i.test(entry.sql)),
     false,
   );
   // No hidden auto-confirmation existed; normal chat confirmation created the first request.
   assert.equal(db.requests.filter((row) => row.actor === "local").length, 2);
+});
+
+test("first scan uses reliable catalog baseline immediately and never infers gaps", async () => {
+  const db = new MemoryDB();
+  const requests = new Requests(db.asState());
+  const released: Title = {
+    id: "comic:released-baseline",
+    name: "Released Baseline",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 3,
+  };
+  const gapped: Title = {
+    id: "manga:gapped-baseline",
+    name: "Gapped Baseline",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    units: [1, 2, 4],
+  };
+  const unknown: Title = {
+    id: "comic:unknown-baseline",
+    name: "Unknown Baseline",
+    year: 2024,
+    kind: "comic",
+    aliases: [],
+  };
+  addTitle(db, released);
+  addTitle(db, gapped);
+  addTitle(db, unknown);
+  const releasedRequest = await confirm(requests, "Released Baseline");
+  const gappedOffer = await ask(requests, "Download Gapped Baseline");
+  assert.match(gappedOffer.text, /Gapped Baseline/);
+  const gappedRequest = (await ask(requests, "yes")).request;
+  assert.ok(gappedRequest);
+  assert.deepEqual(db.requests.find((row) => row.id === gappedRequest)?.units, [1, 2, 4]);
+  const unknownOffer = await ask(requests, "Download Unknown Baseline issue 1");
+  assert.match(unknownOffer.text, /#1/);
+  const unknownRequest = (await ask(requests, "yes")).request;
+  assert.ok(unknownRequest);
+  await ask(requests, `/follow ${releasedRequest}`);
+  await ask(requests, `/follow ${gappedRequest}`);
+  await ask(requests, `/follow ${unknownRequest}`);
+  assert.equal(db.follow("local", released.id)?.checked, null);
+  assert.equal(db.monitor("local", gapped.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", gapped.id)?.seen, [1, 2, 4]);
+  assert.equal(db.monitor("local", unknown.id)?.state, "pending");
+
+  const feeds = new Map<string, number[]>([
+    [released.id, [1, 2, 3, 4]],
+    [gapped.id, [1, 2, 4, 5]],
+    [unknown.id, [1, 2]],
+  ]);
+  const releases = new Releases(db.asState(), fetch, async (title) => [
+    ...(feeds.get(title.id) ?? []),
+  ]);
+  assert.equal(await releases.checkBooks(), 3);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === released.id && row.units.includes(4))?.units,
+    [4],
+  );
+  assert.equal(db.asset(released.id, 1, 4)?.state, "needs_source");
+  assert.equal(db.searches.get(db.requests.find((row) => row.title === released.id && row.units.includes(4))?.id ?? "")?.enabled, true);
+  assert.equal(
+    db.requests.some((row) => row.title === gapped.id && row.units.includes(3)),
+    false,
+  );
+  assert.equal(db.asset(gapped.id, 1, 3), undefined);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === gapped.id && row.units.includes(5))?.units,
+    [5],
+  );
+  assert.equal(db.requests.filter((row) => row.title === unknown.id).length, 1);
+  assert.deepEqual(db.monitor("local", unknown.id)?.seen, [1, 2]);
+  assert.equal(db.monitor("local", unknown.id)?.state, "active");
+
+  db.advance(2 * 3600000);
+  feeds.set(unknown.id, [1, 2, 3]);
+  assert.equal(await releases.checkBooks(), 3);
+  assert.deepEqual(
+    db.requests.find((row) => row.title === unknown.id && row.units.includes(3))?.units,
+    [3],
+  );
+});
+
+test("trusted auto-enabled follow acquires without /acquire while untrusted needs approval", async () => {
+  const trusted = new MemoryDB();
+  const trustedTitle: Title = {
+    id: "comic:trusted",
+    name: "Trusted Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(trusted, trustedTitle);
+  trusted.trustedSources.add("local|comic|local/Synthetic Press");
+  const trustedRequests = new Requests(trusted.asState());
+  const trustedFollow = await confirm(trustedRequests, "Trusted Pages");
+  await ask(trustedRequests, `/follow ${trustedFollow}`);
+  const trustedReleases = new Releases(trusted.asState(), fetch, async () => [1, 2, 3]);
+  assert.equal(await trustedReleases.checkBooks(), 1);
+  const trustedRelease = trusted.requests.find(
+    (row) => row.title === trustedTitle.id && row.units.includes(3),
+  );
+  assert.ok(trustedRelease);
+  assert.equal(trusted.searches.get(trustedRelease.id)?.enabled, true);
+  const trustedRun = bookTransport();
+  const trustedSearches = new Searches(
+    trusted.asState(),
+    trustedRun.transport,
+    undefined,
+    async () => [bookGrant(trustedTitle, 3)],
+  );
+  await trustedSearches.run(trustedRelease.id);
+  assert.equal(trustedRun.transfers.length, 1, "trusted source transfers with follow opt-in only");
+  assert.equal(trustedRun.transfers[0].rule.unit, 3);
+  assert.equal(
+    trusted.steps.get(trusted.asset(trustedTitle.id, 1, 3)?.id ?? "")?.state,
+    "bound",
+  );
+  const trustedDiscovery = [...trusted.discoveries.values()][0];
+  assert.equal(trustedDiscovery?.accepted, false);
+  assert.equal(trustedDiscovery?.pack, false);
+
+  const untrusted = new MemoryDB();
+  const untrustedTitle: Title = {
+    id: "comic:untrusted",
+    name: "Untrusted Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(untrusted, untrustedTitle);
+  const untrustedRequests = new Requests(untrusted.asState());
+  const untrustedFollow = await confirm(untrustedRequests, "Untrusted Pages");
+  await ask(untrustedRequests, `/follow ${untrustedFollow}`);
+  const untrustedReleases = new Releases(untrusted.asState(), fetch, async () => [1, 2, 3]);
+  assert.equal(await untrustedReleases.checkBooks(), 1);
+  const untrustedRelease = untrusted.requests.find(
+    (row) => row.title === untrustedTitle.id && row.units.includes(3),
+  );
+  assert.ok(untrustedRelease);
+  assert.equal(untrusted.searches.get(untrustedRelease.id)?.enabled, true);
+  const untrustedRun = bookTransport();
+  const untrustedSearches = new Searches(
+    untrusted.asState(),
+    untrustedRun.transport,
+    undefined,
+    async () => [bookGrant(untrustedTitle, 3)],
+  );
+  await untrustedSearches.run(untrustedRelease.id);
+  assert.equal(untrustedRun.transfers.length, 0, "untrusted release must not auto-transfer");
+  assert.equal(untrusted.trustedSources.size, 0, "follow never grants trust");
+  assert.equal(untrusted.searches.get(untrustedRelease.id)?.phase, "review");
+  assert.match(untrusted.searches.get(untrustedRelease.id)?.summary ?? "", /Approve once/);
+  assert.equal(untrusted.steps.size, 0);
+  const untrustedDiscovery = [...untrusted.discoveries.values()][0];
+  assert.equal(untrustedDiscovery?.accepted, false);
+  assert.equal(untrustedDiscovery?.pack, false);
+});
+
+test("ordinary and legacy requests never auto-enable acquisition", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:ordinary",
+    name: "Ordinary Pages",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 4,
+  };
+  addTitle(db, title);
+  db.trustedSources.add("local|comic|local/Synthetic Press");
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Ordinary Pages");
+  assert.deepEqual(db.requests.find((row) => row.id === request)?.units, [1, 2, 3]);
+  assert.equal(db.searches.get(request)?.enabled, false, "ordinary confirmation stays discovery only");
+  const continued = await ask(requests, "continue");
+  assert.match(continued.text, /\+ monitor/);
+  const continuedRequest = (await ask(requests, "yes")).request;
+  assert.ok(continuedRequest);
+  assert.deepEqual(db.requests.find((row) => row.id === continuedRequest)?.units, [4]);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  assert.equal(
+    db.searches.get(continuedRequest)?.enabled,
+    false,
+    "legacy chat continuation must not auto-enable acquisition",
+  );
+
+  const run = bookTransport();
+  const searches = new Searches(
+    db.asState(),
+    run.transport,
+    undefined,
+    async () => [bookGrant(title, 1), bookGrant(title, 2), bookGrant(title, 3)],
+  );
+  await searches.run(request);
+  assert.equal(run.transfers.length, 0);
+  assert.equal(db.searches.get(request)?.phase, "review");
+  assert.match(db.searches.get(request)?.summary ?? "", /Discovery only.*\/acquire/);
+  assert.match((await ask(requests, `/acquire ${request}`)).text, /Acquisition enabled/);
+  assert.equal(db.searches.get(request)?.enabled, true);
+  await searches.run(request);
+  assert.equal(run.transfers.length, 1, "ordinary trusted request transfers only after /acquire");
+
+  // Migration-seeded legacy monitor rows keep auto-acquire off.
+  db.monitors.set(`local|${title.id}|1`, {
+    actor: "local",
+    title: title.id,
+    season: 1,
+    state: "pending",
+    seen: [],
+    complete: false,
+    autoAcquire: false,
+    checked: null,
+    error: null,
+  });
+  const follow = db.follow("local", title.id);
+  assert.ok(follow);
+  follow.checked = null;
+  db.advance(2 * 3600000);
+  const releases = new Releases(db.asState(), fetch, async () => [1, 2, 3, 4, 5]);
+  assert.equal(await releases.checkBooks(), 1);
+  const legacyRelease = db.requests.find((row) => row.title === title.id && row.units.includes(5));
+  assert.ok(legacyRelease);
+  assert.equal(
+    db.searches.get(legacyRelease.id)?.enabled,
+    false,
+    "legacy monitor release remains disabled until explicit /acquire",
+  );
+  assert.match((await ask(requests, `/follow ${continuedRequest}`)).text, /Monitoring enabled/);
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+  assert.equal(db.follow("local", title.id)?.checked, null);
+  const explicitReleases = new Releases(db.asState(), fetch, async () => [1, 2, 3, 4, 5, 6]);
+  assert.equal(await explicitReleases.checkBooks(), 1);
+  const explicitRelease = db.requests.find((row) => row.title === title.id && row.units.includes(6));
+  assert.ok(explicitRelease);
+  assert.equal(db.searches.get(explicitRelease.id)?.enabled, true);
 });

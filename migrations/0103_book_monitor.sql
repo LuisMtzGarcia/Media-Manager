@@ -7,6 +7,7 @@ CREATE TABLE book_monitors(
   state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'active', 'stopped', 'finished')),
   seen int[] NOT NULL DEFAULT '{}',
   complete boolean NOT NULL DEFAULT false,
+  auto_acquire boolean NOT NULL DEFAULT false,
   checked timestamptz,
   error text,
   PRIMARY KEY(actor, title, season)

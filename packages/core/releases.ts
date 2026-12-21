@@ -83,6 +83,7 @@ export async function scheduleUnits(
   season: number,
   candidates: number[],
   follow: boolean,
+  enableSearch = false,
 ): Promise<ScheduledUnits> {
   const key = [actor, t.id, season];
   await db.query(
@@ -125,7 +126,10 @@ export async function scheduleUnits(
       [...key, available],
     );
   const discover = status === "needs_source" && known.rows.some((a: { state: string }) => a.state === "needs_source");
-  if (discover) await db.query("insert into searches(request) values($1)", [request]);
+  if (discover) {
+    await db.query("insert into searches(request) values($1)", [request]);
+    if (enableSearch) await db.query("update searches set enabled=true where request=$1", [request]);
+  }
   await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
   return { request, units, available, discover, status };
 }
@@ -156,8 +160,36 @@ function discoveredUnits(input: unknown) {
   }
   return [...units].sort((a, b) => a - b);
 }
+// Only explicit exact catalog units or a finite released count are reliable.
+// Gaps are never inferred and empty/unknown metadata falls back to a safe scan baseline.
+export function knownBookBaseline(t: Title) {
+  if (Array.isArray(t.units)) {
+    const units = new Set<number>();
+    for (const unit of t.units) {
+      if (
+        typeof unit !== "number" ||
+        !Number.isSafeInteger(unit) ||
+        unit < 1 ||
+        unit > 100000
+      )
+        return undefined;
+      units.add(unit);
+    }
+    return units.size ? [...units].sort((a, b) => a - b) : undefined;
+  }
+  if (typeof t.released === "number") {
+    if (!Number.isSafeInteger(t.released) || t.released < 1 || t.released > 100000) return undefined;
+    return Array.from({ length: t.released }, (_, index) => index + 1);
+  }
+  return undefined;
+}
 type BookDueRow = { actor: string; title: string; season: number; data: Title };
-type BookMonitorRow = { state: string; seen: number[] | null; complete: boolean };
+type BookMonitorRow = {
+  state: string;
+  seen: number[] | null;
+  complete: boolean;
+  auto_acquire: boolean;
+};
 export async function recordProgress(
   state: State,
   id: string,
@@ -303,7 +335,7 @@ export class Releases {
     );
     const monitor: BookMonitorRow | undefined = (
       await db.query(
-        "select state,seen,complete from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        "select state,seen,complete,auto_acquire from book_monitors where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
@@ -321,7 +353,8 @@ export class Releases {
     if (t.finished) {
       // Finished series are finite. Only an explicit complete request expands known units.
       const complete = monitor.complete ? sample(t, row.season, true) : [];
-      if (complete.length) await scheduleUnits(db, t, row.actor, row.season, complete, false);
+      if (complete.length)
+        await scheduleUnits(db, t, row.actor, row.season, complete, false, monitor.auto_acquire);
       await db.query(
         "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
         key,
@@ -338,15 +371,31 @@ export class Releases {
       ...((follow.requested as number[] | null) ?? []).map(Number),
       ...((follow.downloaded as number[] | null) ?? []).map(Number),
     ]);
-    const baseline = new Set([...seen, ...(pending ? [...known, ...feed] : [])]);
+    const catalog = knownBookBaseline(t);
+    const baseline = new Set(seen);
+    if (pending) {
+      for (const unit of known) baseline.add(unit);
+      if (catalog) for (const unit of catalog) baseline.add(unit);
+      else for (const unit of feed) baseline.add(unit);
+    }
     const candidates = monitor.complete
       ? feed
-      : pending
+      : pending && !catalog
         ? []
-        : feed.filter((unit) => !baseline.has(unit) && !seen.includes(unit));
+        : feed.filter((unit) => !baseline.has(unit));
     let request: string | undefined;
     if (candidates.length) {
-      request = (await scheduleUnits(db, t, row.actor, row.season, candidates, true)).request;
+      request = (
+        await scheduleUnits(
+          db,
+          t,
+          row.actor,
+          row.season,
+          candidates,
+          true,
+          monitor.auto_acquire,
+        )
+      ).request;
     }
     const merged = [...new Set([...baseline, ...feed])].sort((a, b) => a - b);
     await db.query(

@@ -1,5 +1,5 @@
 import { command, control, instructions } from "./controls";
-import { Releases, scheduleUnits } from "./releases";
+import { Releases, knownBookBaseline, scheduleUnits } from "./releases";
 import { FilmMetadata } from "./films";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
@@ -370,7 +370,7 @@ export class Requests {
         key,
       );
       await db.query(
-        "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped',now()) on conflict(actor,title,season) do update set state='stopped',complete=false,checked=now(),error=null",
+        "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped',now()) on conflict(actor,title,season) do update set state='stopped',complete=false,auto_acquire=false,checked=now(),error=null",
         key,
       );
       return { text: "Stopped monitoring. " + label(t) };
@@ -393,6 +393,7 @@ export class Requests {
         season,
         sample(t, season, true),
         false,
+        true,
       );
       await db.query(
         "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
@@ -418,16 +419,27 @@ export class Requests {
     );
     const current = (
       await db.query(
-        "select enabled from follows where actor=$1 and title=$2 and season=$3 for update",
+        "select enabled,requested,downloaded from follows where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
     const monitor = (
       await db.query(
-        "select state from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        "select state,auto_acquire from book_monitors where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
+    const catalog = knownBookBaseline(t);
+    const baseline = catalog
+      ? [
+          ...new Set([
+            ...catalog,
+            ...((current?.requested as number[] | null) ?? []).map(Number),
+            ...((current?.downloaded as number[] | null) ?? []).map(Number),
+          ]),
+        ].sort((a, b) => a - b)
+      : [];
+    const state = catalog ? "active" : "pending";
     if (complete) {
       const scheduled = await scheduleUnits(
         db,
@@ -436,10 +448,15 @@ export class Requests {
         season,
         sample(t, season, true),
         true,
+        true,
       );
       await db.query(
-        "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',true,now()) on conflict(actor,title,season) do update set state=case when book_monitors.state in ('pending','active') then book_monitors.state else 'pending' end,seen=case when book_monitors.state in ('pending','active') then book_monitors.seen else '{}' end,complete=true,checked=now(),error=null",
+        "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
         key,
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,true,true,null) on conflict(actor,title,season) do update set state=case when book_monitors.state in ('pending','active') then book_monitors.state else excluded.state end,seen=case when book_monitors.state in ('pending','active') then book_monitors.seen else excluded.seen end,complete=true,auto_acquire=true,checked=null,error=null",
+        [...key, state, baseline],
       );
       return {
         ...(scheduled.request ? { request: scheduled.request } : {}),
@@ -452,15 +469,25 @@ export class Requests {
           ".",
       };
     }
-    if (current?.enabled && (monitor?.state === "active" || monitor?.state === "pending"))
-      return { text: "Already following " + label(t) + "." };
+    if (current?.enabled && (monitor?.state === "active" || monitor?.state === "pending")) {
+      if (monitor.auto_acquire) return { text: "Already following " + label(t) + "." };
+      await db.query(
+        "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "update book_monitors set auto_acquire=true,checked=null,error=null where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      return { text: "Monitoring enabled. Following " + label(t) + "." };
+    }
     await db.query(
-      "update follows set enabled=true,checked=now() where actor=$1 and title=$2 and season=$3",
+      "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
       key,
     );
     await db.query(
-      "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'pending','{}',false,now()) on conflict(actor,title,season) do update set state='pending',seen='{}',complete=false,checked=now(),error=null",
-      key,
+      "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,false,true,null) on conflict(actor,title,season) do update set state=excluded.state,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null",
+      [...key, state, baseline],
     );
     return { text: "Monitoring enabled. Following " + label(t) + "." };
   }
