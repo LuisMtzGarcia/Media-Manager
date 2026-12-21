@@ -3,14 +3,28 @@
 // scoped to a generated temporary schema; no public schema data, network,
 // credentials, media or shared runtime files are touched.
 import assert from "node:assert/strict";
+import fsModule = require("node:fs");
 import { readFile, readdir } from "node:fs/promises";
+import fspModule = require("node:fs/promises");
+import { Readable } from "node:stream";
+import { join } from "node:path";
 import test from "node:test";
+import sharp from "sharp";
+import { zipSync } from "fflate";
+import type { PoolClient } from "pg";
+import { Acquisition } from "../packages/core/acquire";
+import { inspectBook } from "../packages/core/books";
+import { normalizeBook } from "../packages/core/book-normalize";
 import { catalog, type Title } from "../packages/core/catalog";
-import { searchUrl } from "../packages/core/discovery";
+import { control } from "../packages/core/controls";
+import { Discovery, searchUrl } from "../packages/core/discovery";
 import { enrich, type MetadataProvider } from "../packages/core/providers";
 import { Releases, recordProgress } from "../packages/core/releases";
 import { Requests } from "../packages/core/requests";
+import { Searches } from "../packages/core/search";
 import { digest, State } from "../packages/core/state";
+import type { Storage } from "../packages/core/storage";
+import type { QBittorrent } from "../packages/core/transfer";
 
 const PRIVATE_SOURCE = "SYNTHETIC_PRIVATE_SOURCE_6c1";
 
@@ -128,20 +142,141 @@ function nyaaFeed(titles: string[]) {
     .join("")}</channel></rss>`;
 }
 
-function comicItem(title: string, slug: string) {
+function comicItem(title: string, slug: string, creator = "Admin") {
   return (
     `<item><title>${xml(title)}</title>` +
     `<link>https://getcomics.org/dc/${slug}/</link>` +
     `<pubDate>Sun, 21 Dec 2026 10:00:00 +0000</pubDate>` +
-    `<dc:creator><![CDATA[Admin]]></dc:creator>` +
+    `<dc:creator><![CDATA[${xml(creator)}]]></dc:creator>` +
     `<description><![CDATA[<p>Size : 45 MB</p>]]></description></item>`
   );
 }
 
 function comicFeed(titles: string[]) {
-  return `<rss><channel><title>GetComics</title>${titles
-    .map((title, index) => comicItem(title, "synthetic-" + (index + 1)))
+  return comicFeedEntries(titles.map((title, index) => ({ title, slug: "synthetic-" + (index + 1) })));
+}
+
+function comicFeedEntries(items: { title: string; slug: string; creator?: string }[]) {
+  return `<rss><channel><title>GetComics</title>${items
+    .map((item) => comicItem(item.title, item.slug, item.creator))
     .join("")}</channel></rss>`;
+}
+
+async function syntheticJpeg(color: string) {
+  return sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+}
+
+function syntheticCbz(files: Record<string, Uint8Array>) {
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+function replacement(target: object, key: string, value: unknown) {
+  const previous = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => {
+    if (previous) Object.defineProperty(target, key, previous);
+  };
+}
+
+async function withVirtualFs(files: Map<string, Buffer>, fn: () => Promise<void>) {
+  const restoreRead = replacement(fspModule, "readFile", async (path: unknown, options?: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    const encoding =
+      typeof options === "string" ? options : (options as { encoding?: BufferEncoding })?.encoding;
+    return encoding ? data.toString(encoding as BufferEncoding) : Buffer.from(data);
+  });
+  const restoreLstat = replacement(fspModule, "lstat", async (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return { isFile: () => true, isSymbolicLink: () => false, nlink: 1, size: data.length };
+  });
+  const restoreOpen = replacement(fspModule, "open", async (path: unknown, flags: unknown) => {
+    const key = String(path);
+    const create = typeof flags === "string" && /[wa+]/.test(flags);
+    if (!files.has(key)) {
+      if (!create) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      files.set(key, Buffer.alloc(0));
+    }
+    return {
+      stat: async () => ({ size: (files.get(key) ?? Buffer.alloc(0)).length }),
+      writeFile: async (data: Uint8Array) => {
+        files.set(key, Buffer.concat([files.get(key) ?? Buffer.alloc(0), Buffer.from(data)]));
+      },
+      sync: async () => {},
+      close: async () => {},
+    };
+  });
+  const restoreStream = replacement(fsModule, "createReadStream", (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) {
+      return new Readable({
+        read() {
+          this.destroy(Object.assign(Error("ENOENT"), { code: "ENOENT" }));
+        },
+      });
+    }
+    return Readable.from([Buffer.from(data)]);
+  });
+  try {
+    await fn();
+  } finally {
+    restoreStream();
+    restoreOpen();
+    restoreLstat();
+    restoreRead();
+  }
+}
+
+function virtualStorage(files: Map<string, Buffer>) {
+  const published: { parts: string[]; name: string; hash: string; bytes: number }[] = [];
+  const quarantine: { name: string; hash: string; bytes: number }[] = [];
+  const storage = {
+    verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+    dir: async (parts: string[]) => join("virtual", ...parts),
+    publish: async (parts: string[], name: string, bytes: Buffer) => {
+      const hash = digest(bytes);
+      const path = join("virtual", ...parts, name);
+      const existing = files.get(path);
+      if (existing && !existing.equals(bytes)) throw Error("CONFLICT");
+      files.set(path, Buffer.from(bytes));
+      if (parts[0] === "Quarantine") quarantine.push({ name, hash, bytes: bytes.length });
+      else published.push({ parts: [...parts], name, hash, bytes: bytes.length });
+      return path;
+    },
+    intake: async (name: string) => {
+      const path = join("virtual", "Downloads", "Complete", name);
+      const data = files.get(path);
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      return { path, bytes: data.length };
+    },
+  };
+  return { storage: storage as unknown as Storage, published, quarantine };
+}
+
+function readyBookQbit(raw: Buffer, name: string) {
+  const calls: unknown[] = [];
+  const qb = {
+    managed: async (_storage: Storage, hash: string) => {
+      calls.push(["managed", hash]);
+      return {
+        t: { state: "downloading", hash },
+        files: [{ name, index: 0, size: raw.length, priority: 1, progress: 1 }],
+      };
+    },
+    stage: async () => {
+      throw Error("UNEXPECTED_STAGE");
+    },
+    start: async () => {
+      throw Error("UNEXPECTED_START");
+    },
+    stop: async (_storage: Storage, hash: string) => {
+      calls.push(["stop", hash]);
+    },
+  } as unknown as QBittorrent;
+  return { qb, calls };
 }
 
 test("isolated /collection keeps sparse Absolute Batman issues gap-free, scopes actors and refresh preserves progress", async () => {
@@ -790,5 +925,645 @@ test("isolated /follow and live checkBooks deduplicate manga and comic releases,
     assert.equal(calls.length, callsBeforeUnfollow);
     assert.deepEqual(await requestUnits(comic.id), [[1, 2], [4], [3]]);
     assert.deepEqual(await requestUnits(manga.id), [[1, 2], [5], [4]]);
+  });
+});
+
+test("isolated /follow, discovery, one-time approval, PixelDrain acquisition and normal intake for Absolute Batman #25", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const absolute = structuredClone(catalog.find((title) => title.id === "absolute")!);
+    await state.tx((db) => state.put(db, absolute));
+    const requests = new Requests(state);
+    const ask = (actor: string, text: string) =>
+      requests.handle(actor, crypto.randomUUID(), text);
+    const offer = await ask("local", "Download Absolute Batman issue 1");
+    assert.match(offer.text, /Absolute Batman \(2024, comic\)/);
+    const accepted = await ask("local", "yes");
+    assert.ok(accepted.request);
+    const firstRequest = accepted.request;
+    assert.deepEqual(
+      (await state.pool.query("select units from requests where id=$1", [firstRequest])).rows[0]
+        .units,
+      [1],
+    );
+    assert.match(
+      (await ask("local", `/follow ${firstRequest.slice(0, 8)}`)).text,
+      /Monitoring enabled\. Following Absolute Batman \(2024, comic\)/,
+    );
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select actor,title,state,seen,auto_acquire from book_monitors where actor='local'",
+        )
+      ).rows,
+      [{ actor: "local", title: "absolute", state: "pending", seen: [], auto_acquire: true }],
+    );
+
+    const pages = [await syntheticJpeg("#102030"), await syntheticJpeg("#405060")];
+    const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";
+    const rawComic = syntheticCbz({
+      [`${base}/`]: new Uint8Array(0),
+      [`${base}/${base}-001.jpg`]: pages[0],
+      [`${base}/${base}-002.jpg`]: pages[1],
+    });
+    const expected = await normalizeBook(rawComic, absolute, 25, true);
+    const normalizedHash = digest(expected);
+    const originalHash = digest(rawComic);
+    let comicItems = Array.from({ length: 24 }, (_, index) => ({
+      title: `Absolute Batman #${index + 1} (2024)`,
+      slug: `absolute-batman-${index + 1}`,
+      creator: "Shan-Empire",
+    }));
+    const liveToken = "AbCd+Ef:Gh=Ij_Kl-Mn0123456789";
+    const liveDls = "https://getcomics.org/dls/opaqueSlug/" + liveToken;
+    const httpCalls: { url: string; init?: RequestInit }[] = [];
+    const http = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      httpCalls.push({ url, init });
+      const parsed = new URL(url);
+      if (
+        parsed.origin === "https://getcomics.org" &&
+        parsed.pathname === "/" &&
+        parsed.searchParams.get("feed") === "rss2"
+      ) {
+        return new Response(comicFeedEntries(comicItems), { status: 200 });
+      }
+      if (url === "https://getcomics.org/dc/absolute-batman-25/") {
+        return new Response(
+          '<a class="button" href="' + liveDls + '"><span>PIXELDRAIN</span></a>',
+          { status: 200 },
+        );
+      }
+      if (url === liveDls) {
+        assert.equal(init?.method, "GET");
+        assert.equal(init?.redirect, "manual");
+        assert.equal(init?.credentials, "omit");
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://pixeldrain.com/u/Abs025" },
+        });
+      }
+      if (url === "https://pixeldrain.com/api/file/Abs025/info") {
+        assert.equal(init?.redirect, "error");
+        return Response.json({
+          id: "Abs025",
+          name: base + ".cbz",
+          size: rawComic.length,
+          hash_sha256: originalHash,
+        });
+      }
+      if (url === "https://pixeldrain.com/api/file/Abs025") {
+        return new Response(rawComic, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+      throw Error("UNEXPECTED_HTTP " + url);
+    }) as typeof fetch;
+
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title='absolute'",
+      );
+    const requestUnits = async () =>
+      (
+        await state.pool.query(
+          "select units from requests where actor='local' and title='absolute' order by created,id",
+        )
+      ).rows.map((row) => row.units);
+    const assetUnits = async () =>
+      (
+        await state.pool.query("select unit,state from assets where title='absolute' order by unit")
+      ).rows;
+    const monitorState = async () =>
+      (
+        await state.pool.query(
+          "select state,seen from book_monitors where actor='local' and title='absolute'",
+        )
+      ).rows[0];
+
+    // Baseline scan consumes the historical listing without backfilling #2-#24.
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1]]);
+    assert.deepEqual(await assetUnits(), [{ unit: 1, state: "needs_source" }]);
+    assert.deepEqual(await monitorState(), {
+      state: "active",
+      seen: Array.from({ length: 24 }, (_, index) => index + 1),
+    });
+
+    comicItems = [
+      ...comicItems,
+      {
+        title: "Absolute Batman #25 (2026) (Digital)",
+        slug: "absolute-batman-25",
+        creator: "Shan-Empire",
+      },
+    ];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1], [25]]);
+    assert.deepEqual(await assetUnits(), [
+      { unit: 1, state: "needs_source" },
+      { unit: 25, state: "needs_source" },
+    ]);
+    const releaseRequest = (
+      await state.pool.query(
+        "select id from requests where actor='local' and title='absolute' and units='{25}'",
+      )
+    ).rows[0].id as string;
+    assert.deepEqual(
+      (await state.pool.query("select enabled from searches where request=$1", [releaseRequest]))
+        .rows[0],
+      { enabled: true },
+    );
+
+    // Repeating the scan deduplicates the new issue and never creates skipped units.
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1], [25]]);
+    assert.deepEqual(await assetUnits(), [
+      { unit: 1, state: "needs_source" },
+      { unit: 25, state: "needs_source" },
+    ]);
+
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const discovery = new Discovery(state, http);
+    const acquisition = new Acquisition(state, storage, undefined, http);
+    const searches = new Searches(state, acquisition, discovery, async () => []);
+    httpCalls.length = 0;
+    await searches.run(releaseRequest);
+    const review = (
+      await state.pool.query("select phase,summary,enabled from searches where request=$1", [
+        releaseRequest,
+      ])
+    ).rows[0];
+    assert.equal(review.phase, "review");
+    assert.equal(review.enabled, true);
+    assert.match(review.summary, /Approve once with \/approve/);
+    const found = (
+      await state.pool.query(
+        "select key,release,decision,accepted,pack,attempt from discoveries where request=$1 and decision->>'outcome'<>'reject'",
+        [releaseRequest],
+      )
+    ).rows;
+    assert.equal(found.length, 1);
+    assert.equal(found[0].accepted, false);
+    assert.equal(found[0].pack, false);
+    assert.equal(found[0].decision.outcome, "review");
+    assert.deepEqual(found[0].decision.units, [25]);
+    assert.deepEqual(found[0].release.mirrors, ["pixeldrain:Abs025"]);
+    assert.equal(found[0].release.provider, "getcomics");
+    assert.equal(found[0].release.issuer, "Shan-Empire");
+    assert.ok(
+      httpCalls.some((call) => call.url === "https://getcomics.org/dc/absolute-batman-25/"),
+    );
+    assert.ok(httpCalls.some((call) => call.url === liveDls));
+    assert.equal(JSON.stringify(found).includes(liveToken), false);
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from acquisition_steps")).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1], [25]]);
+
+    const approved = await control(
+      state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${releaseRequest} ${found[0].key}`,
+    );
+    assert.match(approved, /^Approved /);
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select enabled,phase,due<=now() as due from searches where request=$1",
+          [releaseRequest],
+        )
+      ).rows[0],
+      { enabled: true, phase: "transferring", due: true },
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select accepted from discoveries where request=$1 and key=$2",
+          [releaseRequest, found[0].key],
+        )
+      ).rows[0].accepted,
+      true,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+
+    httpCalls.length = 0;
+    await withVirtualFs(files, async () => {
+      await searches.run(releaseRequest);
+    });
+    const complete = (
+      await state.pool.query("select phase,summary from searches where request=$1", [
+        releaseRequest,
+      ])
+    ).rows[0];
+    assert.equal(complete.phase, "transferring");
+    assert.match(complete.summary, /Verified unit 25 queued for publication/);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select a.state,s.hash,s.source_name,s.size_bytes from assets a join sources s on s.asset=a.id where a.title='absolute' and a.unit=25",
+        )
+      ).rows.length,
+      1,
+    );
+    const source = (
+      await state.pool.query(
+        "select a.state,s.hash,s.source_name,s.size_bytes from assets a join sources s on s.asset=a.id where a.title='absolute' and a.unit=25",
+      )
+    ).rows[0];
+    assert.equal(source.state, "queued");
+    assert.equal(source.hash, normalizedHash);
+    assert.equal(source.source_name, normalizedHash + ".cbz");
+    assert.equal(Number(source.size_bytes), expected.length);
+    assert.deepEqual(quarantine, []);
+    assert.ok(
+      published.some(
+        (item) => item.name === normalizedHash + ".cbz" && item.parts.join("/") === "Downloads/Complete",
+      ),
+    );
+    const stored = files.get(join("virtual", "Downloads", "Complete", normalizedHash + ".cbz"));
+    assert.ok(stored);
+    assert.equal(stored!.equals(expected), true);
+    const info = await inspectBook(stored!);
+    assert.equal(info.info.Series, "Absolute Batman");
+    assert.equal(info.info.Number, 25);
+    assert.equal(info.info.Year, 2024);
+    assert.equal(info.info.LanguageISO, "en");
+    assert.equal(
+      httpCalls.filter((call) => call.url.startsWith("https://pixeldrain.com/")).length,
+      2,
+    );
+    assert.ok(httpCalls.some((call) => call.url === "https://pixeldrain.com/api/file/Abs025/info"));
+    assert.ok(httpCalls.some((call) => call.url === "https://pixeldrain.com/api/file/Abs025"));
+    assert.deepEqual(await assetUnits(), [
+      { unit: 1, state: "needs_source" },
+      { unit: 25, state: "queued" },
+    ]);
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+  });
+});
+
+test("isolated /follow, one-time approval and Nyaa acquisition preserve a single English chapter missing ComicInfo", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const lantern: Title = {
+      id: "manga:lantern-diary",
+      name: "Lantern Diary",
+      year: 2026,
+      kind: "manga",
+      aliases: [],
+      released: 2,
+    };
+    await state.tx((db) => state.put(db, lantern));
+    const requests = new Requests(state);
+    const ask = (actor: string, text: string) =>
+      requests.handle(actor, crypto.randomUUID(), text);
+    const offer = await ask("local", "Download Lantern Diary chapter 1");
+    assert.match(offer.text, /Lantern Diary \(2026, manga\)/);
+    const accepted = await ask("local", "yes");
+    assert.ok(accepted.request);
+    const firstRequest = accepted.request;
+    assert.match(
+      (await ask("local", `/follow ${firstRequest.slice(0, 8)}`)).text,
+      /Monitoring enabled\. Following Lantern Diary \(2026, manga\)/,
+    );
+    let mangaTitles = [
+      "[ScanGroup] Lantern Diary - Chapter 1 [English]",
+      "[ScanGroup] Lantern Diary - Chapter 2 [English]",
+    ];
+    const httpCalls: string[] = [];
+    const http = (async (input: string | URL | Request) => {
+      const url = String(input);
+      httpCalls.push(url);
+      const parsed = new URL(url);
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/") {
+        assert.equal(parsed.searchParams.get("c"), "3_1");
+        return new Response(nyaaFeed(mangaTitles), { status: 200 });
+      }
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/view/5002") {
+        return new Response(
+          '<div><b>Submitter:</b><a href="/user/uploader">uploader</a></div><div class="torrent-file-list"><ul><li>Lantern Diary c003.cbz</li></ul></div>',
+          { status: 200 },
+        );
+      }
+      throw Error("UNEXPECTED_HTTP " + url);
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title='manga:lantern-diary'",
+      );
+    const requestUnits = async () =>
+      (
+        await state.pool.query(
+          "select units from requests where actor='local' and title='manga:lantern-diary' order by created,id",
+        )
+      ).rows.map((row) => row.units);
+
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1]]);
+    mangaTitles = [
+      ...mangaTitles,
+      "[ScanGroup] Lantern Diary - Chapter 3 [English]",
+    ];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1], [3]]);
+    const releaseRequest = (
+      await state.pool.query(
+        "select id from requests where actor='local' and title='manga:lantern-diary' and units='{3}'",
+      )
+    ).rows[0].id as string;
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await requestUnits(), [[1], [3]]);
+
+    const pages = [await syntheticJpeg("#aabbcc"), await syntheticJpeg("#ccbbaa")];
+    const rawManga = syntheticCbz({
+      "Lantern Diary c003/Lantern Diary c003-001.jpg": pages[0],
+      "Lantern Diary c003/Lantern Diary c003-002.jpg": pages[1],
+    });
+    const expected = await normalizeBook(rawManga, lantern, 3, true);
+    const normalizedHash = digest(expected);
+    const files = new Map<string, Buffer>([
+      [join("virtual", "Downloads", "Incomplete", "Lantern Diary c003.cbz"), rawManga],
+    ]);
+    const { storage, published, quarantine } = virtualStorage(files);
+    const qbit = readyBookQbit(rawManga, "Lantern Diary c003.cbz");
+    const discovery = new Discovery(state, http);
+    const acquisition = new Acquisition(state, storage, qbit.qb, http);
+    const searches = new Searches(state, acquisition, discovery, async () => []);
+    httpCalls.length = 0;
+    await searches.run(releaseRequest);
+    const review = (
+      await state.pool.query("select phase,summary from searches where request=$1", [
+        releaseRequest,
+      ])
+    ).rows[0];
+    assert.equal(review.phase, "review");
+    assert.match(review.summary, /Approve once with \/approve/);
+    const found = (
+      await state.pool.query(
+        "select key,release,decision,accepted,pack from discoveries where request=$1 and decision->>'outcome'<>'reject'",
+        [releaseRequest],
+      )
+    ).rows;
+    assert.equal(found.length, 1);
+    assert.equal(found[0].accepted, false);
+    assert.equal(found[0].pack, false);
+    assert.equal(found[0].decision.outcome, "review");
+    assert.deepEqual(found[0].decision.units, [3]);
+    assert.equal(found[0].release.language, "en");
+    assert.deepEqual(found[0].release.files, ["Lantern Diary c003.cbz"]);
+    assert.equal(found[0].release.issuer, "uploader");
+    assert.ok(
+      httpCalls.some((call) => call === "https://nyaa.si/view/5002"),
+      "compiled discovery must load the Nyaa detail page",
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from acquisition_steps")).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+
+    const approved = await control(
+      state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${releaseRequest} ${found[0].key}`,
+    );
+    assert.match(approved, /^Approved /);
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+    httpCalls.length = 0;
+    await withVirtualFs(files, async () => {
+      await searches.run(releaseRequest);
+    });
+    const complete = (
+      await state.pool.query("select phase,summary from searches where request=$1", [
+        releaseRequest,
+      ])
+    ).rows[0];
+    assert.equal(complete.phase, "transferring");
+    assert.match(complete.summary, /Verified unit 3 queued for publication/);
+    const source = (
+      await state.pool.query(
+        "select a.state,s.hash,s.source_name,s.size_bytes from assets a join sources s on s.asset=a.id where a.title='manga:lantern-diary' and a.unit=3",
+      )
+    ).rows[0];
+    assert.equal(source.state, "queued");
+    assert.equal(source.hash, normalizedHash);
+    assert.equal(source.source_name, normalizedHash + ".cbz");
+    assert.equal(Number(source.size_bytes), expected.length);
+    assert.deepEqual(quarantine, []);
+    assert.deepEqual(
+      qbit.calls.filter((call) => Array.isArray(call) && call[0] === "stop"),
+      [["stop", found[0].release.infoHash]],
+    );
+    assert.equal(
+      files.get(join("virtual", "Downloads", "Incomplete", "Lantern Diary c003.cbz"))!.equals(rawManga),
+      true,
+    );
+    const stored = files.get(join("virtual", "Downloads", "Complete", normalizedHash + ".cbz"));
+    assert.ok(stored);
+    assert.equal(stored!.equals(expected), true);
+    assert.ok(
+      published.some(
+        (item) => item.name === normalizedHash + ".cbz" && item.parts.join("/") === "Downloads/Complete",
+      ),
+    );
+    const info = await inspectBook(stored!);
+    assert.equal(info.info.Series, "Lantern Diary");
+    assert.equal(info.info.Number, 3);
+    assert.equal(info.info.Year, 2026);
+    assert.equal(info.info.LanguageISO, "en");
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from trusted_sources")).rows[0].n,
+      0,
+    );
+  });
+});
+
+test("isolated trusted source auto-acquires a followed new issue without /approve or /acquire and grants no new trust", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const title: Title = {
+      id: "comic:night-watch",
+      name: "Night Watch",
+      year: 2026,
+      kind: "comic",
+      aliases: [],
+      released: 2,
+    };
+    await state.tx(async (db) => {
+      await state.put(db, title);
+      await db.query(
+        "insert into trusted_sources(actor,kind,identity) values('local','comic','getcomics/Trusted Press')",
+      );
+    });
+    const requests = new Requests(state);
+    const ask = (actor: string, text: string) =>
+      requests.handle(actor, crypto.randomUUID(), text);
+    const offer = await ask("local", "Download Night Watch issue 1");
+    assert.match(offer.text, /Night Watch \(2026, comic\)/);
+    const accepted = await ask("local", "yes");
+    assert.ok(accepted.request);
+    const firstRequest = accepted.request;
+    assert.match(
+      (await ask("local", `/follow ${firstRequest.slice(0, 8)}`)).text,
+      /Monitoring enabled\. Following Night Watch \(2026, comic\)/,
+    );
+    let comicItems = [
+      { title: "Night Watch #1 (2026) (Digital)", slug: "night-watch-1", creator: "Trusted Press" },
+      { title: "Night Watch #2 (2026) (Digital)", slug: "night-watch-2", creator: "Trusted Press" },
+    ];
+    const pages = [await syntheticJpeg("#334455"), await syntheticJpeg("#667788")];
+    const base = "Night Watch 003 (2026) (Digital) (Trusted Press)";
+    const rawComic = syntheticCbz({
+      [`${base}/`]: new Uint8Array(0),
+      [`${base}/${base}-001.jpg`]: pages[0],
+      [`${base}/${base}-002.jpg`]: pages[1],
+    });
+    const expected = await normalizeBook(rawComic, title, 3, true);
+    const normalizedHash = digest(expected);
+    const originalHash = digest(rawComic);
+    const httpCalls: string[] = [];
+    const http = (async (input: string | URL | Request) => {
+      const url = String(input);
+      httpCalls.push(url);
+      const parsed = new URL(url);
+      if (
+        parsed.origin === "https://getcomics.org" &&
+        parsed.pathname === "/" &&
+        parsed.searchParams.get("feed") === "rss2"
+      ) {
+        return new Response(comicFeedEntries(comicItems), { status: 200 });
+      }
+      if (url === "https://getcomics.org/dc/night-watch-3/") {
+        return new Response(
+          '<a class="button" href="https://getcomics.org/dls/TrustedToken12345"><span>PIXELDRAIN</span></a>',
+          { status: 200 },
+        );
+      }
+      if (url === "https://getcomics.org/dls/TrustedToken12345") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://pixeldrain.com/u/Trust3" },
+        });
+      }
+      if (url === "https://pixeldrain.com/api/file/Trust3/info") {
+        return Response.json({
+          id: "Trust3",
+          name: base + ".cbz",
+          size: rawComic.length,
+          hash_sha256: originalHash,
+        });
+      }
+      if (url === "https://pixeldrain.com/api/file/Trust3") {
+        return new Response(rawComic, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      }
+      throw Error("UNEXPECTED_HTTP " + url);
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title='comic:night-watch'",
+      );
+    assert.equal(await releases.checkBooks(), 1);
+    comicItems = [
+      ...comicItems,
+      {
+        title: "Night Watch #3 (2026) (Digital)",
+        slug: "night-watch-3",
+        creator: "Trusted Press",
+      },
+    ];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const releaseRequest = (
+      await state.pool.query(
+        "select id from requests where actor='local' and title='comic:night-watch' and units='{3}'",
+      )
+    ).rows[0].id as string;
+    assert.deepEqual(
+      (await state.pool.query("select enabled from searches where request=$1", [releaseRequest]))
+        .rows[0],
+      { enabled: true },
+    );
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const discovery = new Discovery(state, http);
+    const acquisition = new Acquisition(state, storage, undefined, http);
+    const searches = new Searches(state, acquisition, discovery, async () => []);
+    httpCalls.length = 0;
+    await withVirtualFs(files, async () => {
+      await searches.run(releaseRequest);
+    });
+    const search = (
+      await state.pool.query("select phase,summary from searches where request=$1", [
+        releaseRequest,
+      ])
+    ).rows[0];
+    assert.equal(search.phase, "transferring");
+    assert.match(search.summary, /Verified unit 3 queued for publication/);
+    const found = (
+      await state.pool.query(
+        "select release,decision,accepted,pack from discoveries where request=$1 and decision->>'outcome'<>'reject'",
+        [releaseRequest],
+      )
+    ).rows;
+    assert.equal(found.length, 1);
+    assert.equal(found[0].accepted, false);
+    assert.equal(found[0].pack, false);
+    assert.equal(found[0].decision.outcome, "review");
+    assert.deepEqual(found[0].decision.units, [3]);
+    assert.equal(found[0].release.issuer, "Trusted Press");
+    assert.ok(httpCalls.some((call) => call === "https://pixeldrain.com/api/file/Trust3/info"));
+    assert.ok(httpCalls.some((call) => call === "https://pixeldrain.com/api/file/Trust3"));
+    const source = (
+      await state.pool.query(
+        "select a.state,s.hash,s.source_name,s.size_bytes from assets a join sources s on s.asset=a.id where a.title='comic:night-watch' and a.unit=3",
+      )
+    ).rows[0];
+    assert.equal(source.state, "queued");
+    assert.equal(source.hash, normalizedHash);
+    assert.equal(source.source_name, normalizedHash + ".cbz");
+    assert.equal(Number(source.size_bytes), expected.length);
+    assert.deepEqual(quarantine, []);
+    assert.ok(
+      published.some(
+        (item) => item.name === normalizedHash + ".cbz" && item.parts.join("/") === "Downloads/Complete",
+      ),
+    );
+    assert.deepEqual(
+      (await state.pool.query("select actor,kind,identity from trusted_sources")).rows,
+      [{ actor: "local", kind: "comic", identity: "getcomics/Trusted Press" }],
+    );
   });
 });

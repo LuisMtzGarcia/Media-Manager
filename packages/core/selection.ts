@@ -1,5 +1,5 @@
 import { digest } from "./state";
-import { normalize, type Title } from "./catalog";
+import { catalog, normalize, type Title } from "./catalog";
 import {
   checkMovieTitle,
   parseReleaseEvidence,
@@ -193,6 +193,84 @@ function qualityDetails(
     },
   };
 }
+function multipleRuns(t: Title) {
+  const names = new Set([t.name, ...t.aliases].map(normalize).filter(Boolean));
+  return catalog.some(
+    (other) =>
+      other.kind === t.kind &&
+      other.year !== t.year &&
+      [other.name, ...other.aliases].some((name) => names.has(normalize(name))),
+  );
+}
+function ongoingComic(t: Title, year: number) {
+  if (t.kind !== "comic" || t.retired || year <= t.year || multipleRuns(t)) return false;
+  const meta = t as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (typeof meta.finished === "boolean") return meta.finished === false;
+  if (meta.ongoing !== undefined) return meta.ongoing === true;
+  if (typeof meta.status === "string")
+    return /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim());
+  // Built-in catalog titles carry no explicit status. Only allow a recent
+  // known unique run; unknown same-title releases and old finished runs fail.
+  return (
+    year - t.year <= 2 &&
+    catalog.some((other) => other.id === t.id && other.year === t.year && other.kind === t.kind)
+  );
+}
+function bareComicHeading(name: string, aliases: string[]) {
+  const tokens = name.match(/[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*/gu) ?? [];
+  const known = new Set(aliases);
+  let matched = 0;
+  let joined = "";
+  for (let index = 0; index < tokens.length; index++) {
+    joined += normalize(tokens[index]);
+    if (known.has(joined)) matched = index + 1;
+  }
+  if (!matched) return false;
+  const rest = tokens.slice(matched);
+  const issue = rest[0];
+  if (!issue || !/^0*[1-9]\d{0,4}$/.test(issue) || /^(?:19|20)\d{2}$/.test(issue)) return false;
+  return !rest.slice(1).some((token) => /^\d{1,5}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token));
+}
+function fileChapter(t: Title, file: string) {
+  const aliases = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  const cleaned = file
+    .normalize("NFKC")
+    .replace(/\(\s*\d+(?:\.\d+)?\s*[KMGT]?i?B\s*\)\s*$/i, " ")
+    .replace(/\s+\d+(?:\.\d+)?\s*[KMGT]?i?B\s*$/i, " ")
+    .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
+    .replace(/[._]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  const tokens = cleaned.split(" ");
+  for (const alias of aliases) {
+    let joined = "";
+    for (let i = 0; i < tokens.length; i++) {
+      joined = normalize(joined + " " + tokens[i]);
+      if (!joined || !alias.startsWith(joined)) break;
+      if (joined !== alias) continue;
+      const next = tokens[i + 1];
+      if (!next || /^v(?:ol(?:ume)?)?\.?\s*\d/i.test(next)) return undefined;
+      if (/^v(?:ol(?:ume)?)?\.?$/i.test(next)) return undefined;
+      const marker = next.match(/^(?:c|ch|chapter)\.?\s*(\d+)$/i);
+      if (marker) {
+        const number = Number(marker[1]);
+        return number >= 1 && number <= 100000 ? number : undefined;
+      }
+      if (/^(?:c|ch|chapter)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
+        const number = Number(tokens[i + 2]);
+        return number >= 1 && number <= 100000 ? number : undefined;
+      }
+      const bare = next.match(/^#?(\d{1,5})$/);
+      if (!bare) return undefined;
+      const number = Number(bare[1]);
+      return number >= 1 && number <= 100000 ? number : undefined;
+    }
+  }
+  return undefined;
+}
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
@@ -230,11 +308,42 @@ function inspect(target: Target, h: Hit): Verdict {
     } else {
       if (!title) bad("different title");
       const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
-      if (!episodic && t.kind !== "manga" && year && year !== t.year) bad("wrong year or run");
+      if (!episodic && t.kind !== "manga" && year && year !== t.year) {
+        if (!(t.kind === "comic" && ongoingComic(t, year))) bad("wrong year or run");
+      }
       if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
+      if (t.kind === "comic" && title) {
+        const cut = name.indexOf("#");
+        if (cut >= 0) {
+          const heading = name
+            .slice(0, cut)
+            .replace(/\b(?:19|20)\d{2}\b/g, " ")
+            .trim();
+          if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
+        } else if (!bareComicHeading(name, aliases)) {
+          // GetComics file names may omit "#": "Absolute Batman 025 (2026)".
+          // The exact full title/alias must be followed by one standalone positive
+          // issue token; continuations, years, ranges, collections and variants fail.
+          bad("spin-off or different title");
+        }
+      }
     }
     if (
       /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
+        name,
+      )
+    )
+      bad("special or unrelated edition");
+    if (
+      t.kind === "comic" &&
+      /\b(?:tpb|trade paperback|omnibus|collected (?:edition|volume)|graphic novel|deluxe edition)\b/i.test(
+        name,
+      )
+    )
+      bad("collection instead of issues");
+    if (
+      t.kind === "comic" &&
+      /\b(?:virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|cover\s+[a-h]|[a-h]\s+cover)\b/i.test(
         name,
       )
     )
@@ -270,14 +379,47 @@ function inspect(target: Target, h: Hit): Verdict {
       } else match = units;
       reasons.push("verify audio, video and both subtitles");
     } else {
-      const m = name.match(
-        t.kind === "comic"
-          ? /#\s*(\d+)(?:\s*-\s*#?(\d+))?/i
-          : /\b(?:c|ch|chapter)\s*(\d+)(?:\s*-\s*(?:c|ch)?(\d+))?/i,
-      );
-      const vol = name.match(/\bv(?:ol(?:ume)?)?\s*(\d+)(?:\s*-\s*v?(\d+))?/i);
-      if (m) match = units.filter((x) => x >= Number(m[1]) && x <= Number(m[2] ?? m[1]));
-      else if (vol) {
+      const vol = name.match(/\bv(?:ol(?:ume)?)?\.?\s*(\d+)(?:\s*-\s*v?(\d+))?/i);
+      let ranges: [number, number][] = [];
+      if (t.kind === "comic") {
+        const m = name.match(/#\s*(\d+)(?:\s*-\s*#?(\d+))?/i);
+        if (m) ranges.push([Number(m[1]), Number(m[2] ?? m[1])]);
+      } else {
+        for (const m of name.matchAll(
+          /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch)?\.?\s*(\d+))?/gi,
+        ))
+          ranges.push([Number(m[1]), Number(m[2] ?? m[1])]);
+        if (vol) {
+          const suffix = name.match(
+            /\bv(?:ol(?:ume)?)?\.?\s*\d+(?:\s*-\s*v?\d+)?((?:\s*,\s*\d+(?:\s*-\s*\d+)?)+)/i,
+          );
+          if (suffix)
+            for (const m of suffix[1].matchAll(/(\d+)(?:\s*-\s*(\d+))?/g))
+              ranges.push([Number(m[1]), Number(m[2] ?? m[1])]);
+        }
+        ranges = ranges.filter(([first, last]) => first >= 1 && last >= first && last <= 100000);
+      }
+      if (ranges.length) {
+        const mixed = t.kind === "manga" && !!vol;
+        const backed = mixed
+          ? new Set(
+              (h.files ?? [])
+                .map((file) => fileChapter(t, file))
+                .filter((n): n is number => n !== undefined),
+            )
+          : undefined;
+        match = units.filter(
+          (x) =>
+            ranges.some(([first, last]) => x >= first && x <= last) &&
+            (!backed || backed.has(x)),
+        );
+        if (!match.length) {
+          if (vol && t.kind === "manga") {
+            if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
+            reasons.push("verify chapter coverage");
+          } else bad("no requested units");
+        }
+      } else if (vol) {
         if (t.kind === "comic") bad("collection instead of issues");
         if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
         reasons.push("verify chapter coverage");
@@ -285,11 +427,13 @@ function inspect(target: Target, h: Hit): Verdict {
       if (t.kind === "manga") {
         if (h.language && h.language !== "en") bad("not English");
         if (!h.language) reasons.push("verify English pages");
-        const prefix = name.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
-        if (vol && !aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix))
-          bad("possible spin-off");
+        const prefix = name
+          .split(
+            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[/i,
+          )[0]
+          .replace(/\b(?:digital|colored|coloured|edition|scan|scanlation)\b/gi, " ");
+        if (!aliases.includes(normalize(prefix))) bad("possible spin-off");
       }
-      if (m && !match.length) bad("no requested units");
     }
     if (!match.length) reasons.push("unknown coverage");
     if (!h.issuer) reasons.push("unknown source");

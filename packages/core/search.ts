@@ -6,6 +6,7 @@ import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 import { isStagingState } from "./staging";
+import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
 
 type Search = Target & {
   request: string;
@@ -23,7 +24,7 @@ export type Job = {
   asset: string;
   revision: number;
   key: string;
-  rule: Grant;
+  rule: Grant | BookPlan;
   started: Date;
   progress: number;
   state: string;
@@ -79,7 +80,9 @@ export class Searches {
     });
   }
   private async save(s: Search, hits: Hit[], notes: string[]) {
-    const rows = decide(s, hits).slice(0, 300);
+    const rows = decide(s, hits)
+      .map((verdict) => bookDecision(s, verdict))
+      .slice(0, 300);
     const payload = rows.map(({ hit, ...decision }, priority) => ({
       key: decision.key,
       release: hit,
@@ -154,46 +157,69 @@ export class Searches {
     const eligible = choices.filter(
       (r) => r.release.grant && r.release.coverage.some((n: number) => s.units.includes(n)),
     );
+    const offers = new Map<string, BookOffer>();
+    if (s.data.kind === "comic" || s.data.kind === "manga") {
+      for (const r of choices) {
+        const offer = bookOffer(s, r.release, r.decision, !!r.pack);
+        if (offer) offers.set(r.key, offer);
+      }
+    }
+    const bookEligible = choices.filter((r) => offers.has(r.key));
+    const grantOption =
+      eligible.find(
+        (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
+      ) ??
+      eligible.find((r) => r.accepted || r.trusted) ??
+      eligible[0];
+    const bookOption =
+      bookEligible.find((r) => (r.accepted || r.trusted) && r.release.seeds !== 0) ??
+      bookEligible.find((r) => r.accepted || r.trusted) ??
+      bookEligible[0];
     // Movie selection follows quality order even when a lower-ranked release already has a grant.
-    const option =
-      s.data.kind === "movie"
-        ? top
-        : (eligible.find(
-            (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
-          ) ??
-          eligible.find((r) => r.accepted || r.trusted) ??
-          eligible[0] ??
-          top);
+    const option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
+    const offer = offers.get(option.key);
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
-    const prompt = !h.grant
-      ? "Review source and permissions with /why " +
-        key +
-        ". Draft with /template " +
-        key +
-        " " +
-        s.units[0]
-      : h.extra && !option.pack
-        ? (h.volume
-            ? "Volume " + h.volume.number + ", chapters " + h.volume.first + "–" + h.volume.last + ", "
-            : "Indivisible archive, ") +
-          h.bytes +
-          " bytes. To allow extras use /pack " +
-          key
-        : !option.accepted && !option.trusted
-          ? "Approve once with /approve " +
-            key +
-            (identity(h)
-              ? " or trust " + identity(h) + " for " + s.data.kind + " with /trust " + key
-              : "")
-          : !s.enabled
-            ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
-            : "";
+    const prompt = offer
+      ? !(option.accepted || option.trusted)
+        ? "Review source with /why " +
+          key +
+          ". Approve once with /approve " +
+          key +
+          " to enable this request for this exact book discovery."
+        : !s.enabled
+          ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
+          : ""
+      : !h.grant
+        ? "Review source and permissions with /why " +
+          key +
+          ". Draft with /template " +
+          key +
+          " " +
+          s.units[0]
+        : h.extra && !option.pack
+          ? (h.volume
+              ? "Volume " + h.volume.number + ", chapters " + h.volume.first + "–" + h.volume.last + ", "
+              : "Indivisible archive, ") +
+            h.bytes +
+            " bytes. To allow extras use /pack " +
+            key
+          : !option.accepted && !option.trusted
+            ? "Approve once with /approve " +
+              key +
+              (identity(h)
+                ? " or trust " + identity(h) + " for " + s.data.kind + " with /trust " + key
+                : "")
+            : !s.enabled
+              ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
+              : "";
     if (prompt) return this.set(s, "review", h.name.slice(0, 100) + " · " + prompt, 86400);
-    const rule = entries.find((g) => digest(JSON.stringify(g)) === h.grant);
-    const unit = rule
-      ? authorizedHits(s, [rule]).find((hit) => fingerprint(hit) === option.key)?.coverage?.[0]
-      : undefined;
+    const rule = offer ? offer.plan : entries.find((g) => digest(JSON.stringify(g)) === h.grant);
+    const unit = offer
+      ? offer.unit
+      : rule && !isBookPlan(rule)
+        ? authorizedHits(s, [rule]).find((hit) => fingerprint(hit) === option.key)?.coverage?.[0]
+        : undefined;
     if (!rule || !unit)
       return this.set(s, "searching", "Authorization changed. Rechecking sources.", 1, false);
     const job = await this.state.tx(async (db) => {
@@ -255,7 +281,8 @@ export class Searches {
       );
       return (
         !!row.rowCount &&
-        (await this.load(s.request, s.data.id)).some((g) => digest(JSON.stringify(g)) === h.grant)
+        (!!offer ||
+          (await this.load(s.request, s.data.id)).some((g) => digest(JSON.stringify(g)) === h.grant))
       );
     };
     try {
