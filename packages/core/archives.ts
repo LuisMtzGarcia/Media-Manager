@@ -6,13 +6,17 @@ import { component, fileHash } from "./storage";
 import { digest } from "./state";
 import type { Grant } from "./grants";
 import type { Title } from "./catalog";
-import { inspectBook, imageFormat } from "./books";
+import { BOOK_LIMIT, bookArchiveLimit, inspectBook, imageFormat } from "./books";
 
 const run = promisify(execFile);
 const executable = resolve(".tools/archives/Files/7-Zip/7z.exe");
 const mib = 1024 ** 2;
-export function listing(text: string) {
+export function listing(text: string, options?: { mangaVolume?: boolean }) {
   const seen = new Set<string>();
+  const maxEntry = options?.mangaVolume ? bookArchiveLimit(true) : BOOK_LIMIT.ordinaryBytes;
+  const maxTotal = options?.mangaVolume
+    ? BOOK_LIMIT.mangaVolumeExpandedBytes
+    : BOOK_LIMIT.ordinaryExpandedBytes;
   let total = 0;
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
   if (blocks.length > 500) throw Error("UNSAFE_ARCHIVE");
@@ -45,8 +49,8 @@ export function listing(text: string) {
     if (
       !Number.isSafeInteger(size) ||
       size <= 0 ||
-      size > 128 * mib ||
-      total > 192 * mib ||
+      size > maxEntry ||
+      total > maxTotal ||
       !/\.(?:cbz|png|jpe?g|webp)$|(?:^|[\\/])ComicInfo\.xml$/i.test(name)
     )
       throw Error("UNSAFE_ARCHIVE");
@@ -56,13 +60,14 @@ export function listing(text: string) {
 export async function prepareArchive(path: string, g: Grant, title: Title) {
   const a = g.archive;
   if (!a || (await fileHash(path)) !== g.sha256) throw Error("CHECKSUM");
+  const mangaVolume = g.kind === "manga" && !!g.sidecar?.startsWith("volume-");
   const common = ["-sccUTF-8", "-p-", "-bd", "-spd", "-mmt=1", "--", path];
   const result = await run(executable, ["l", "-ba", "-slt", ...common], {
     timeout: 20000,
     maxBuffer: 1024 * 1024,
     windowsHide: true,
   });
-  const entries = listing(result.stdout);
+  const entries = listing(result.stdout, { mangaVolume });
   const extract = async (file: { name: string; size: number }) => {
     const { stdout } = await run(executable, ["e", "-so", ...common, file.name], {
       timeout: 20000,
@@ -78,7 +83,7 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
     if (!f) throw Error("BAD_MANIFEST");
     const bytes = await extract(f);
     if (digest(bytes) !== a.sha256) throw Error("CHECKSUM");
-    await inspectBook(bytes);
+    await inspectBook(bytes, { mangaVolume });
     return bytes;
   }
   if (entries.some((f) => f.size > 16 * mib || /\.cbz$/i.test(f.name))) throw Error("UNSAFE_ARCHIVE");
@@ -110,6 +115,6 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
     );
   }
   const bytes = Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
-  await inspectBook(bytes);
+  await inspectBook(bytes, { mangaVolume });
   return bytes;
 }

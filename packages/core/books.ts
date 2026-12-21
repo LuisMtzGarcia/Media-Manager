@@ -5,6 +5,42 @@ import sharp from "sharp";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { Title } from "./catalog";
 import { component } from "./storage";
+
+export const BOOK_MIB = 1024 ** 2;
+export const BOOK_LIMIT = {
+  maxEntries: 500,
+  maxEntryBytes: 16 * BOOK_MIB,
+  maxXmlChars: 65536,
+  maxXmlBytes: 256 * 1024,
+  maxRatio: 150,
+  ordinaryBytes: 128 * BOOK_MIB,
+  mangaVolumeBytes: 320 * BOOK_MIB,
+  ordinaryExpandedBytes: 192 * BOOK_MIB,
+  mangaVolumeExpandedBytes: 480 * BOOK_MIB,
+} as const;
+
+export function bookArchiveLimit(mangaVolume = false) {
+  return mangaVolume ? BOOK_LIMIT.mangaVolumeBytes : BOOK_LIMIT.ordinaryBytes;
+}
+
+export function bookLimits(dataLength: number, mangaVolume = false) {
+  if (!Number.isSafeInteger(dataLength) || dataLength <= 0 || dataLength > bookArchiveLimit(mangaVolume))
+    throw Error("ARCHIVE_LIMIT");
+  const cap = mangaVolume ? BOOK_LIMIT.mangaVolumeExpandedBytes : BOOK_LIMIT.ordinaryExpandedBytes;
+  const maxExpandedBytes = Math.min(
+    cap,
+    Math.max(BOOK_LIMIT.ordinaryExpandedBytes, Math.floor((dataLength * 3) / 2)),
+  );
+  return {
+    maxEntries: BOOK_LIMIT.maxEntries,
+    maxEntryBytes: BOOK_LIMIT.maxEntryBytes,
+    maxExpandedBytes,
+    maxRatio: BOOK_LIMIT.maxRatio,
+    maxXmlBytes: BOOK_LIMIT.maxXmlBytes,
+    maxXmlChars: BOOK_LIMIT.maxXmlChars,
+  };
+}
+
 export function bookPath(t: Title, n: number) {
   const folder = component(t.name + " (" + t.year + ")");
   const num = String(n).padStart(4, "0");
@@ -53,9 +89,9 @@ export async function generateBook(t: Title, n: number) {
       t.year +
       '</Year><LanguageISO>en</LanguageISO><PageCount>3</PageCount><Pages><Page Image="0" Type="FrontCover"/></Pages></ComicInfo>',
   );
-  return Buffer.from(zipSync(entries, { level: 0, mtime: new Date(2020, 0, 1) }));
+  return packBook(entries);
 }
-async function extract(zip: ZipFile, e: Entry) {
+export async function extractBookEntry(zip: ZipFile, e: Entry) {
   const stream = await new Promise<NodeJS.ReadableStream>((ok, no) =>
     zip.openReadStream(e, (err, s) => (err ? no(err) : ok(s))),
   );
@@ -70,6 +106,14 @@ async function extract(zip: ZipFile, e: Entry) {
   if (crc32(data) !== e.crc32) throw Error("CORRUPT_ARCHIVE");
   return data;
 }
+export function openBookZip(data: Buffer) {
+  return new Promise<ZipFile>((ok, no) =>
+    fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) => (err ? no(err) : ok(z))),
+  );
+}
+export function packBook(files: Record<string, Uint8Array>) {
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
 export function imageFormat(bytes: Buffer) {
   if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "jpeg";
   if (bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "png";
@@ -77,11 +121,57 @@ export function imageFormat(bytes: Buffer) {
     return "webp";
   throw Error("UNSAFE_IMAGE");
 }
-export async function inspectBook(data: Buffer) {
-  if (data.length > 128 * 1024 ** 2) throw Error("ARCHIVE_LIMIT");
-  const zip = await new Promise<ZipFile>((ok, no) =>
-    fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) => (err ? no(err) : ok(z))),
-  );
+export async function validateImagePage(bytes: Buffer, name?: string) {
+  const ext = imageFormat(bytes);
+  if (name && !name.endsWith("." + ext) && !(ext === "jpeg" && name.endsWith(".jpg")))
+    throw Error("BAD_PAGE");
+  const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
+  const { format } = await image.metadata();
+  if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
+  await image.resize(64).toBuffer();
+  return ext;
+}
+export type BookInfo = {
+  Series: string;
+  Number: number;
+  Year: number;
+  PageCount?: unknown;
+  LanguageISO?: unknown;
+  [key: string]: unknown;
+};
+export function parseComicInfo(xml: string): BookInfo {
+  if (
+    !xml ||
+    xml.length > BOOK_LIMIT.maxXmlChars ||
+    xml.includes("<!") ||
+    XMLValidator.validate(xml) !== true
+  )
+    throw Error("BAD_METADATA");
+  const info = new XMLParser({ processEntities: false }).parse(xml).ComicInfo;
+  if (
+    !info ||
+    typeof info !== "object" ||
+    Array.isArray(info) ||
+    typeof info.Series !== "string" ||
+    info.Series.length > 220 ||
+    typeof info.Number !== "number" ||
+    !Number.isSafeInteger(info.Number) ||
+    typeof info.Year !== "number" ||
+    !Number.isSafeInteger(info.Year)
+  )
+    throw Error("BAD_METADATA");
+  info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+  if (!info.Series) throw Error("BAD_METADATA");
+  if (
+    info.LanguageISO !== undefined &&
+    (typeof info.LanguageISO !== "string" || info.LanguageISO.length > 35)
+  )
+    throw Error("BAD_METADATA");
+  return info as BookInfo;
+}
+export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolean }) {
+  const limits = bookLimits(data.length, options?.mangaVolume === true);
+  const zip = await openBookZip(data);
   const entries = new Map<string, Buffer>();
   let total = 0;
   await new Promise<void>((ok, no) => {
@@ -90,17 +180,17 @@ export async function inspectBook(data: Buffer) {
       const name = e.fileName.toLowerCase();
       total += e.uncompressedSize;
       if (
-        entries.size >= 500 ||
-        e.uncompressedSize > 16 * 1024 ** 2 ||
-        total > 192 * 1024 ** 2 ||
-        e.uncompressedSize > Math.max(1024, e.compressedSize * 150) ||
+        entries.size >= limits.maxEntries ||
+        e.uncompressedSize > limits.maxEntryBytes ||
+        total > limits.maxExpandedBytes ||
+        e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
         e.generalPurposeBitFlag & 1 ||
         ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
         entries.has(name) ||
         !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name)
       )
         return no(Error("UNSAFE_ARCHIVE"));
-      extract(zip, e)
+      extractBookEntry(zip, e)
         .then((buf) => {
           entries.set(name, buf);
           zip.readEntry();
@@ -110,29 +200,19 @@ export async function inspectBook(data: Buffer) {
     zip.readEntry();
   }).finally(() => zip.close());
   const xml = entries.get("comicinfo.xml")?.toString();
-  if (!xml || xml.length > 65536 || xml.includes("<!") || XMLValidator.validate(xml) !== true)
-    throw Error("BAD_METADATA");
-  const info = new XMLParser({ processEntities: false }).parse(xml).ComicInfo;
-  if (
-    typeof info?.Series !== "string" ||
-    info.Series.length > 220 ||
-    typeof info.Number !== "number" ||
-    !Number.isSafeInteger(info.Year)
-  )
-    throw Error("BAD_METADATA");
-  info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+  if (!xml || Buffer.byteLength(xml, "utf8") > limits.maxXmlBytes) throw Error("BAD_METADATA");
+  const info = parseComicInfo(xml);
   entries.delete("comicinfo.xml");
-  if (!info?.Series || !entries.size || entries.size !== Number(info.PageCount))
+  if (
+    !entries.size ||
+    entries.size !== Number(info.PageCount) ||
+    !Number.isSafeInteger(Number(info.PageCount))
+  )
     throw Error("BAD_METADATA");
   const names = [...entries.keys()].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   for (const name of names) {
     const bytes = entries.get(name) as Buffer;
-    const ext = imageFormat(bytes);
-    if (!name.endsWith("." + ext) && !(ext === "jpeg" && name.endsWith(".jpg"))) throw Error("BAD_PAGE");
-    const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
-    const { format } = await image.metadata();
-    if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
-    await image.resize(64).toBuffer();
+    await validateImagePage(bytes, name);
   }
   const first = entries.get(names[0]) as Buffer;
   const cover =
