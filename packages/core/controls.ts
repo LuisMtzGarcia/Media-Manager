@@ -429,7 +429,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       id +
       (book
         ? ""
-        : ". Video drafts require the sidecar to name the .json file holding measured English + Spanish subtitle evidence") +
+        : s.kind === "movie"
+          ? ". Movie drafts import without subtitles; an optional sidecar may name a .json file with measured English + Spanish subtitle evidence, and unverified sidecars are skipped"
+          : ". Video drafts require the sidecar to name the .json file holding measured English + Spanish subtitle evidence") +
       ".\n" +
       JSON.stringify(
         {
@@ -443,7 +445,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
           bytes: null,
           sha256: "",
           via,
-          ...(book ? {} : { sidecar: "subtitle-proof.json" }),
+          ...(book || s.kind === "movie" ? {} : { sidecar: "subtitle-proof.json" }),
         },
         null,
         2,

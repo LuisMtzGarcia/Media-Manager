@@ -307,34 +307,6 @@ export class Searches {
         [job.asset, code],
       );
       if (code === "SEARCH_CHANGED") return;
-      if (s.data.kind === "movie" && ["SUBTITLE_REVIEW", "STALE_EVIDENCE"].includes(code)) {
-        const id = s.request.slice(0, 8);
-        await this.change(s, async (db) => {
-          await journal(
-            db,
-            s.request,
-            code,
-            "Release " +
-              key +
-              " held at the exact selected release for subtitle repair. Repair subtitle evidence, then /retry " +
-              id +
-              ".",
-            true,
-          );
-        });
-        return this.set(
-          s,
-          "review",
-          h.name.slice(0, 100) +
-            " · Held for subtitle repair (" +
-            code +
-            "). Repair subtitle evidence, then /retry " +
-            id +
-            ".",
-          30 * 86400,
-          false,
-        );
-      }
       await this.change(s, async (db) => {
         await db.query("update discoveries set rejected=true where request=$1 and key=$2", [
           s.request,

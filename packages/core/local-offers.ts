@@ -1,10 +1,9 @@
-import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import type { PoolClient } from "pg";
 import { catalog, type Title } from "./catalog";
 import { generateBook } from "./books";
 import { type Grant, manifest } from "./grants";
-import { prepare, evidence } from "./intake";
+import { pendingSubtitleWorkOf, prepare, readSubtitleProof, subtitleSkippable } from "./intake";
 import { sampleClip } from "./video";
 import { type State, digest } from "./state";
 import { type Storage, fileHash } from "./storage";
@@ -70,6 +69,24 @@ export async function offerFile(
   if (t.volumesOnly || sidecar?.startsWith("volume-")) throw Error("VOLUME_MANIFEST_REQUIRED");
   const src = await storage.intake(file);
   const sha256 = await fileHash(src.path);
+  if (!["movie", "comic", "manga"].includes(t.kind) && !sidecar) throw Error("BAD_MANIFEST");
+  let proof: Awaited<ReturnType<typeof readSubtitleProof>> = null;
+  if (sidecar) {
+    try {
+      proof = await readSubtitleProof(storage, sidecar);
+    } catch (error) {
+      if (t.kind !== "movie" || !subtitleSkippable(error)) throw error;
+      proof = null;
+    }
+  }
+  const prepared = await prepare(
+    storage,
+    target,
+    { hash: sha256, size_bytes: String(src.bytes), source_name: file, evidence: proof },
+    false,
+  );
+  const keepSidecar =
+    !!sidecar && !(t.kind === "movie" && pendingSubtitleWorkOf(prepared.subtitleEvidence));
   const [entry] = manifest([
     {
       title: t.id,
@@ -81,22 +98,10 @@ export async function offerFile(
       bytes: src.bytes,
       sha256,
       via: { type: "local", file },
-      sidecar,
+      ...(keepSidecar ? { sidecar } : {}),
       name: file,
     },
   ]);
-  let proof = null;
-  if (sidecar) {
-    const info = await storage.intake(sidecar);
-    if (info.bytes > 16384) throw Error("BAD_MANIFEST");
-    proof = evidence.parse(JSON.parse(await readFile(info.path, "utf8")));
-  }
-  await prepare(
-    storage,
-    target,
-    { hash: sha256, size_bytes: String(src.bytes), source_name: file, evidence: proof },
-    false,
-  );
   return state.tx(async (db) => {
     const active = await db.query(
       "select request from searches where request=$1 and phase in ('waiting','review','searching') for update",

@@ -437,7 +437,7 @@ Never claim physical Dolby Vision or Atmos playback has been verified without te
 
 ## 13. Subtitle pipeline
 
-Both full English and Spanish subtitles are required before automatic publication.
+Full English and Latin American Spanish subtitles (with other Spanish variants as documented fallback) remain the preferred complete subtitle set. Movies must automatically import to Jellyfin even when subtitles are missing, then seek subtitles later; do not hold a movie import for missing subtitle evidence.
 
 Implement:
 
@@ -450,10 +450,11 @@ Implement:
 - Synchronization using tools such as ffsubsync or ALASS.
 - Validation and confidence reporting.
 - Preservation of original subtitle files.
+- Durable pending language work for the later subtitle seeking flow.
 
-If a required subtitle is missing or synchronization appears unreliable, hold the media for repair or my explicit approval.
+For movies, skip unverified, stale, incomplete or missing subtitle sidecars without blocking import or publication. Publish only verified full English and (Latin American or fallback generic) Spanish tracks when a complete verified pair is present. Retain durable pending language work bound to the exact imported movie so the existing subtitle flow can seek and attach the required languages later. Never report missing subtitles as ready. Keep all other movie gates intact (identity, rights, checksum, compatibility, quality, duplicate, conflict and storage).
 
-Do not silently mark it ready.
+For other video types and for unreliable synchronization when subtitles are being verified, keep the existing subtitle hold and explicit approval behavior. Do not silently mark missing or unreliable subtitles ready.
 
 ## 14. Metadata and artwork
 

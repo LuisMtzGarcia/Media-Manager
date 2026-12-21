@@ -113,7 +113,7 @@ test("installed examples reach review with the normal search engine and no exter
     assert.equal((await s.pool.query("select * from acquisition_steps")).rowCount, 0);
   }));
 
-test("owned movie and anime offers require hash-bound subtitles and Japanese anime audio", () =>
+test("owned movie offers import with missing or unverified subtitles while anime requires subtitles and Japanese audio", () =>
   isolated(async (s) => {
     const storage = new Storage(),
       r = new Requests(s);
@@ -124,25 +124,45 @@ test("owned movie and anime offers require hash-bound subtitles and Japanese ani
       return { file: g.via.file, proof: g.sidecar, sha256: g.sha256 };
     };
     const movie = clip("movie");
-    for (const kind of ["movie", "anime"] as const) {
+    const anime = clip("anime");
+    const own = async (kind: "movie" | "anime", suffix: string) => {
       const original = samples.find((t) => t.kind === kind);
       assert.ok(original);
-      const title = { ...original, id: "owned:" + kind, name: "Reef " + kind };
+      const title = { ...original, id: "owned:" + kind + ":" + suffix, name: "Reef " + suffix };
       const reply = await s.tx(async (db) => {
         await s.put(db, title);
         return r.accept(db, "owner", { id: title.id, season: 1, units: [1], follow: false });
       });
-      const id = reply.request;
-      assert.ok(id);
-      const source = clip(kind);
-      await assert.rejects(offerFile(s, storage, id, 1, source.file), /BAD_MANIFEST/);
-      if (kind === "anime") {
-        await assert.rejects(offerFile(s, storage, id, 1, movie.file, movie.proof), /AUDIO_REVIEW/);
-        await assert.rejects(offerFile(s, storage, id, 1, source.file, movie.proof), /STALE_EVIDENCE/);
-      }
-      assert.deepEqual(await localEntries(s, id, title.id), []);
-      const result = await offerFile(s, storage, id, 1, source.file, source.proof);
-      assert.equal(result.sha256, source.sha256);
-      assert.equal((await localEntries(s, id, title.id)).length, 1);
-    }
+      assert.ok(reply.request);
+      return { title, request: reply.request };
+    };
+
+    const movieMissing = await own("movie", "missing");
+    const missingOffer = await offerFile(s, storage, movieMissing.request, 1, movie.file);
+    assert.equal(missingOffer.sha256, movie.sha256);
+    const missingEntries = await localEntries(s, movieMissing.request, movieMissing.title.id);
+    assert.equal(missingEntries.length, 1);
+    assert.equal(missingEntries[0].sidecar, undefined);
+
+    const movieStale = await own("movie", "stale");
+    const staleOffer = await offerFile(s, storage, movieStale.request, 1, movie.file, anime.proof);
+    assert.equal(staleOffer.sha256, movie.sha256);
+    const staleEntries = await localEntries(s, movieStale.request, movieStale.title.id);
+    assert.equal(staleEntries.length, 1);
+    assert.equal(staleEntries[0].sidecar, undefined);
+
+    const animeOwned = await own("anime", "required");
+    await assert.rejects(offerFile(s, storage, animeOwned.request, 1, anime.file), /BAD_MANIFEST/);
+    await assert.rejects(
+      offerFile(s, storage, animeOwned.request, 1, movie.file, movie.proof),
+      /AUDIO_REVIEW/,
+    );
+    await assert.rejects(
+      offerFile(s, storage, animeOwned.request, 1, anime.file, movie.proof),
+      /STALE_EVIDENCE/,
+    );
+    assert.deepEqual(await localEntries(s, animeOwned.request, animeOwned.title.id), []);
+    const animeOffer = await offerFile(s, storage, animeOwned.request, 1, anime.file, anime.proof);
+    assert.equal(animeOffer.sha256, anime.sha256);
+    assert.equal((await localEntries(s, animeOwned.request, animeOwned.title.id)).length, 1);
   }));

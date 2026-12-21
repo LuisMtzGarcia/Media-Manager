@@ -54,8 +54,19 @@ test("authorization manifest rejects wrong sizes, missing video evidence and uns
     via: { type: "local", file: "test.cbz" },
   };
   assert.equal(manifest([g]).length, 1);
+  const movieWithoutSubtitles = manifest([
+    {
+      ...g,
+      kind: "movie",
+      name: "film",
+      via: { type: "local", file: "film.mkv" },
+    },
+  ]);
+  assert.equal(movieWithoutSubtitles.length, 1);
+  assert.equal(movieWithoutSubtitles[0].sidecar, undefined);
   for (const change of [
-    { kind: "movie" },
+    { kind: "tv" },
+    { kind: "movie", sidecar: "proof.txt" },
     { authorized: false },
     { sha256: "invalid" },
     { bytes: -1 },

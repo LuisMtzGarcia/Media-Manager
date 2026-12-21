@@ -23,13 +23,88 @@ const track = z
   .strict();
 export const evidence = z.object({ verifiedFor: hash, tracks: z.array(track).min(2).max(4) }).strict();
 type Evidence = z.infer<typeof evidence>;
+export const requiredLanguages = ["en", "es"] as const;
+export type RequiredLanguage = (typeof requiredLanguages)[number];
+export type PendingSubtitles = {
+  status: "pending";
+  verifiedFor: string;
+  languages: RequiredLanguage[];
+};
+export type PendingSubtitleEvidence = { pendingSubtitles: PendingSubtitles };
+const pendingSubtitles = z
+  .object({
+    status: z.literal("pending"),
+    verifiedFor: hash,
+    languages: z
+      .array(z.enum(requiredLanguages))
+      .min(1)
+      .max(2)
+      .refine((items) => new Set(items).size === items.length),
+  })
+  .strict();
+const pendingEvidence = z.object({ pendingSubtitles }).strict();
+export function pendingSubtitleWork(
+  verifiedFor: string,
+  languages: RequiredLanguage[] = [...requiredLanguages],
+): PendingSubtitleEvidence {
+  return {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor,
+      languages: [...languages],
+    },
+  };
+}
+export function pendingSubtitleWorkOf(value: unknown): PendingSubtitles | undefined {
+  const parsed = pendingEvidence.safeParse(value);
+  return parsed.success ? parsed.data.pendingSubtitles : undefined;
+}
+export function subtitleSkippable(error: unknown) {
+  if (error instanceof z.ZodError) return true;
+  if (!(error instanceof Error)) return false;
+  if (error.message === "VOLUME_OFFLINE" || error.message === "LOW_SPACE") return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") return false;
+  if (
+    error.name === "TypeError" ||
+    error.name === "SyntaxError" ||
+    [
+      "SUBTITLE_REVIEW",
+      "STALE_EVIDENCE",
+      "SUBTITLE_INVALID",
+      "SUBTITLE_DRIFT",
+      "BAD_MANIFEST",
+      "ENOENT",
+      "UNSAFE_FILE",
+      "UNSAFE_PATH",
+    ].includes(error.message)
+  )
+    return true;
+  return (
+    typeof code === "string" &&
+    ["ENOENT", "EACCES", "EPERM", "UNSAFE_FILE", "UNSAFE_PATH"].includes(code)
+  );
+}
+export async function readSubtitleProof(storage: Storage, sidecar: string) {
+  if (sidecar.startsWith("volume-")) return null;
+  const file = await storage.intake(sidecar);
+  if (!sidecar.endsWith(".json") || file.bytes > 16384) throw Error("BAD_MANIFEST");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(file.path, "utf8"));
+  } catch {
+    throw Error("BAD_MANIFEST");
+  }
+  return evidence.parse(parsed);
+}
+export type SubtitleEvidenceInput = Evidence | PendingSubtitleEvidence | null;
 type Target = { id: string; data: Title; unit: number; season: number };
 export type Authorized = {
   volume_number?: number;
   hash: string;
   source_name: string;
   size_bytes: string;
-  evidence: Evidence | null;
+  evidence: SubtitleEvidenceInput;
 };
 export function videoPath(t: Title, season: number, unit: number) {
   const category = { tv: "TV Shows", movie: "Movies", anime: "Anime Shows", animeMovie: "Anime Movies" }[
@@ -132,12 +207,18 @@ export async function verifyPublishedTracks(
   hash: string,
   source: Pick<Authorized, "hash" | "evidence">,
 ) {
-  const parsed = evidence.safeParse(source.evidence);
-  if (!parsed.success || parsed.data.verifiedFor !== hash || source.hash !== hash)
-    throw Error("STALE_EVIDENCE");
   const { parts, stem } = videoPath(target.data, target.season, target.unit);
   const dir = await storage.dir(parts);
   if (join(dir, stem + ".mkv") !== filename) throw Error("CHECKSUM");
+  const pending = pendingSubtitleWorkOf(source.evidence);
+  if (pending) {
+    if (target.data.kind !== "movie" || pending.verifiedFor !== hash || source.hash !== hash)
+      throw Error("STALE_EVIDENCE");
+    return "pending" as const;
+  }
+  const parsed = evidence.safeParse(source.evidence);
+  if (!parsed.success || parsed.data.verifiedFor !== hash || source.hash !== hash)
+    throw Error("STALE_EVIDENCE");
   const languages = new Set<string>();
   const hashes = new Set<string>();
   for (const item of parsed.data.tracks) {
@@ -160,6 +241,7 @@ export async function verifyPublishedTracks(
   }
   if (!languages.has("en") || !(languages.has("es") || languages.has("es-419")))
     throw Error("SUBTITLE_REVIEW");
+  return "verified" as const;
 }
 export async function prepare(storage: Storage, a: Target, source: Authorized, publish: boolean) {
   const t = a.data;
@@ -182,27 +264,82 @@ export async function prepare(storage: Storage, a: Target, source: Authorized, p
       bytes,
       report,
       filename: publish ? await storage.publish(dest.parts, dest.name, data) : path,
+      subtitleEvidence: null,
     };
   }
   if (!/\.mkv$/i.test(source.source_name)) throw Error("BAD_MANIFEST");
   const base = await inspectVideo(path, []);
   if (base.action !== "preserve") throw Error("DV_REVIEW");
-  const subs = await verifiedTracks(storage, source.evidence, source.hash, base.duration);
-  const report = await inspectVideo(
+  const movie = t.kind === "movie";
+  let proof: Evidence | null = null;
+  let subs: Awaited<ReturnType<typeof verifiedTracks>> = [];
+  let pending: PendingSubtitles | null = null;
+  if (movie) {
+    const recorded = pendingSubtitleWorkOf(source.evidence);
+    if (recorded) {
+      if (recorded.verifiedFor !== source.hash) throw Error("STALE_EVIDENCE");
+      pending = { ...recorded, languages: [...recorded.languages] };
+    } else if (source.evidence !== null) {
+      try {
+        const parsed = evidence.parse(source.evidence);
+        if (parsed.verifiedFor !== source.hash) throw Error("STALE_EVIDENCE");
+        const verified = await verifiedTracks(storage, parsed, source.hash, base.duration);
+        const tags = new Set(verified.map((item) => item.tag));
+        if (!tags.has("en") || !(tags.has("es") || tags.has("es-419"))) throw Error("SUBTITLE_REVIEW");
+        subs = verified;
+        proof = parsed;
+      } catch (error) {
+        if (!subtitleSkippable(error)) throw error;
+        pending = pendingSubtitleWork(source.hash).pendingSubtitles;
+      }
+    } else {
+      pending = pendingSubtitleWork(source.hash).pendingSubtitles;
+    }
+  } else {
+    const parsed = evidence.safeParse(source.evidence);
+    if (!parsed.success) throw Error("SUBTITLE_REVIEW");
+    subs = await verifiedTracks(storage, parsed.data, source.hash, base.duration);
+    proof = parsed.data;
+  }
+  const inspected = await inspectVideo(
     path,
     subs.map((s) => s.track),
     source.hash,
   );
-  if (!report.ready) throw Error("SUBTITLE_REVIEW");
-  if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
-    throw Error("AUDIO_REVIEW");
+  const report = pending
+    ? {
+        ...inspected,
+        ready: false,
+        subtitles: {
+          ...inspected.subtitles,
+          ready: false,
+          missing: [...pending.languages],
+        },
+        pendingSubtitles: {
+          status: "pending" as const,
+          verifiedFor: source.hash,
+          languages: [...pending.languages],
+        },
+      }
+    : inspected;
+  if (!movie) {
+    if (!report.ready) throw Error("SUBTITLE_REVIEW");
+    if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
+      throw Error("AUDIO_REVIEW");
+  }
   const { parts, stem } = videoPath(t, a.season, a.unit);
   if (publish)
     for (const sub of subs) await storage.publish(parts, stem + "." + sub.tag + ".srt", sub.data);
   const filename = publish
     ? await storage.publishLarge(parts, stem + ".mkv", source.source_name, bytes, source.hash)
     : path;
-  return { hash: source.hash, bytes, report, filename };
+  return {
+    hash: source.hash,
+    bytes,
+    report,
+    filename,
+    subtitleEvidence: proof ?? (pending ? pendingSubtitleWork(source.hash, pending.languages) : null),
+  };
 }
 export async function bind(
   state: State,
@@ -233,9 +370,12 @@ export async function bind(
   const { bytes } = await storage.intake(name);
   let proof: Evidence | null = null;
   if (sidecar && !sidecar.startsWith("volume-")) {
-    const file = await storage.intake(sidecar);
-    if (!sidecar.endsWith(".json") || file.bytes > 16384) throw Error("BAD_MANIFEST");
-    proof = evidence.parse(JSON.parse(await readFile(file.path, "utf8")));
+    try {
+      proof = await readSubtitleProof(storage, sidecar);
+    } catch (error) {
+      if (a.data.kind !== "movie" || !subtitleSkippable(error)) throw error;
+      proof = null;
+    }
   }
   const edition =
     sidecar?.startsWith("volume-") && a.data.kind === "manga" ? sidecar.slice(7) : undefined;
@@ -256,7 +396,7 @@ export async function bind(
     hash: expected,
     evidence: proof,
   };
-  await prepare(storage, a, source, false);
+  const prepared = await prepare(storage, a, source, false);
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(
@@ -327,7 +467,15 @@ export async function bind(
     if (!updated.rowCount) throw Error("DUPLICATE");
     await db.query(
       "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id) values($1,$2,$3,$4,$5,$6,$7)",
-      [id, expected, name, bytes, proof ?? {}, volume?.volume_number, edition],
+      [
+        id,
+        expected,
+        name,
+        bytes,
+        prepared.subtitleEvidence ?? proof ?? {},
+        volume?.volume_number,
+        edition,
+      ],
     );
   });
   return { id, status: "queued" };

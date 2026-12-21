@@ -213,7 +213,7 @@ test("non-film entities and unknown compact titles never produce a film match", 
   assert.deepEqual(onlyNonFilm, []);
 });
 
-test("exact Telegram request identifies Ray Gunn, requires explicit yes and keeps Spanish subtitles required", async () => {
+test("exact Telegram request identifies Ray Gunn, requires explicit yes and keeps Spanish subtitles requested for later seeking", async () => {
   const state = new MemoryState();
   const searched: string[] = [];
   const requests = new Requests(
@@ -227,7 +227,7 @@ test("exact Telegram request identifies Ray Gunn, requires explicit yes and keep
   );
   assert.match(
     offer.text,
-    /1\. Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles required/,
+    /1\. Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles requested; movie imports first, subtitles sought later/,
   );
   assert.match(offer.text, /Reply yes to confirm, or cancel\./);
   assert.ok(!offer.text.includes("Ray Gun Virus"));
@@ -263,7 +263,7 @@ test("compact spelling, trailing repeated letter and year queries resolve throug
   assert.deepEqual(movieRequest("download the director's cut raygun movie with Spanish subs"), {
     query: "director's cut raygun",
     local: "director's cut raygun movie",
-    subtitles: "Spanish subtitles required",
+    subtitles: "Spanish subtitles requested; movie imports first, subtitles sought later",
   });
   assert.equal(movieRequest("yes"), undefined);
   assert.equal(movieRequest("/lookup movie raygun"), undefined);
@@ -283,7 +283,7 @@ test("negative movie requests and ambiguous titles do not auto-confirm", async (
     "download the zorblax movie with Spanish subs",
   );
   assert.match(none.text, /No reliable match/);
-  assert.ok(!none.text.includes("Spanish subtitles required"));
+  assert.ok(!none.text.includes("Spanish subtitles requested; movie imports first, subtitles sought later"));
   assert.deepEqual(seen, ["zorblax"]);
   assert.equal(negative.requests.length, 0);
 
@@ -302,7 +302,7 @@ test("negative movie requests and ambiguous titles do not auto-confirm", async (
   );
   assert.match(options.text, /1\. Ray Gunn \(1988, movie\)/);
   assert.match(options.text, /2\. Ray Gunn \(2026, movie\)/);
-  assert.match(options.text, /Spanish subtitles required/);
+  assert.match(options.text, /Spanish subtitles requested; movie imports first, subtitles sought later/);
   assert.match(options.text, /Reply with a number to confirm, or cancel\./);
   assert.equal(ambiguous.requests.length, 0);
 });
