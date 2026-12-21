@@ -9,6 +9,7 @@ export interface Title {
   units?: number[];
   firstVolume?: number[];
   released?: number;
+  finished?: boolean;
   volumesOnly?: boolean;
   generated?: boolean;
   retired?: boolean;
