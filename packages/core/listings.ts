@@ -146,19 +146,34 @@ export function details(h: Hit, body: string): Hit {
     return { ...h, files, issuer: user ? attr(user, "href").slice(6) : undefined };
   }
   const mirrors = new Set<string>();
+  const buttons = new Set<string>();
   for (const n of nodes.filter((n) => n.tagName === "a")) {
     const href = attr(n, "href");
     if (!URL.canParse(href)) continue;
     const u = new URL(href);
-    if (u.protocol !== "https:") continue;
+    if (u.protocol !== "https:" || u.username || u.password) continue;
     if (/^(www\.)?pixeldrain\.com$/.test(u.hostname) && /^\/u\/[\w-]{4,32}$/.test(u.pathname))
       mirrors.add("pixeldrain:" + u.pathname.slice(3));
     else if (u.hostname === "mega.nz") mirrors.add("mega (manual)");
+    else if (
+      u.origin === "https://getcomics.org" &&
+      !u.search &&
+      !u.hash &&
+      /^\/dls\/[A-Za-z0-9_-]{4,128}$/.test(u.pathname) &&
+      /^pixeldrain$/i.test(plain(text(n)).trim())
+    )
+      buttons.add(u.href);
     else if (u.hostname === "getcomics.org" && /^(?:mirror )?download\b/i.test(plain(text(n))))
       mirrors.add("intermediate page");
   }
-  if (!mirrors.size) throw Error("LAYOUT_CHANGED");
-  return { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
+  if (!mirrors.size && !buttons.size) throw Error("LAYOUT_CHANGED");
+  const result = { ...h, mirrors: [...mirrors].sort().slice(0, 20) };
+  if (buttons.size) pending.set(result, [...buttons].slice(0, 4));
+  return result;
+}
+const pending = new WeakMap<Hit, string[]>();
+export function pixeldrainButtons(h: Hit) {
+  return pending.get(h) ?? [];
 }
 export function magnetHash(value: string) {
   if (!/^magnet:\?/i.test(value)) return;

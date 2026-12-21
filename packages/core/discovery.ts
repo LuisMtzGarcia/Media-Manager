@@ -1,7 +1,16 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
-import { rss, html, details, page, plain, releases, magnetHash } from "./listings";
+import {
+  rss,
+  html,
+  details,
+  page,
+  plain,
+  releases,
+  magnetHash,
+  pixeldrainButtons,
+} from "./listings";
 import { decide, queries, type Hit, type Target } from "./selection";
 import { log } from "./log";
 import { LocalAI } from "./ai";
@@ -187,6 +196,50 @@ export class Discovery {
       throw e;
     }
   }
+  async resolvePixeldrain(hit: Hit, note?: (outcome: string) => void) {
+    const pending = pixeldrainButtons(hit);
+    if (!pending.length) return hit;
+    const mirrors = new Set(hit.mirrors ?? []);
+    const deadline = Date.now() + 16000;
+    for (const url of pending) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        const response = await this.http(url, {
+          method: "GET",
+          redirect: "manual",
+          credentials: "omit",
+          signal: AbortSignal.timeout(remaining),
+        });
+        await response.body?.cancel().catch(() => undefined);
+        if (response.status !== 302) {
+          note?.("BUTTON_REJECTED");
+          continue;
+        }
+        const location = response.headers.get("location") ?? "";
+        if (!URL.canParse(location)) {
+          note?.("BUTTON_REJECTED");
+          continue;
+        }
+        const target = new URL(location);
+        if (
+          target.origin !== "https://pixeldrain.com" ||
+          target.username ||
+          target.password ||
+          target.search ||
+          target.hash ||
+          !/^\/u\/[\w-]{4,32}$/.test(target.pathname)
+        ) {
+          note?.("BUTTON_REJECTED");
+          continue;
+        }
+        mirrors.add("pixeldrain:" + target.pathname.slice(3));
+      } catch (e) {
+        note?.(failure(e));
+      }
+    }
+    return { ...hit, mirrors: [...mirrors].sort().slice(0, 20) };
+  }
   async collect(request: string, target: Target, stillActive: () => Promise<boolean>) {
     const hits: Hit[] = [],
       notes: string[] = [];
@@ -257,7 +310,11 @@ export class Discovery {
             request,
             site + "-detail",
             page(site, v.hit.ref),
-            (s) => [details(v.hit, s)],
+            async (s) => [
+              await this.resolvePixeldrain(details(v.hit, s), (outcome) =>
+                record(site, "pixeldrain", outcome),
+              ),
+            ],
           );
           hits[hits.indexOf(v.hit)] = {
             ...v.hit,
