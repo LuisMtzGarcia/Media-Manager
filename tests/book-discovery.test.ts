@@ -279,6 +279,48 @@ test("GetComics PixelDrain labelled button resolves one bounded manual GET redir
   assert.doesNotMatch(JSON.stringify(resolved), new RegExp(token));
 });
 
+test("GetComics PixelDrain buttons accept live slash-separated base64-style tokens", async () => {
+  const segment = "opaqueSlug";
+  const token = "AbCd+Ef:Gh=Ij_Kl-Mn0123456789";
+  const path = "/dls/" + segment + "/" + token;
+  const detail = details(
+    comic("Absolute Batman #25 (2026)"),
+    '<a href="https://getcomics.org' + path + '" title="PIXELDRAIN">PIXELDRAIN</a>',
+  );
+  assert.doesNotMatch(JSON.stringify(detail), new RegExp(token));
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const d = new Discovery({} as never, (async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+    });
+  }) as typeof fetch);
+  const resolved = await d.resolvePixeldrain(detail);
+  assert.deepEqual(resolved.mirrors, ["pixeldrain:AbCd1234"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://getcomics.org" + path);
+  assert.equal(calls[0].init?.redirect, "manual");
+  assert.doesNotMatch(JSON.stringify(resolved), new RegExp(token));
+  for (const bad of [
+    "/dls/../secret",
+    "/dls/a%2Fb",
+    "/dls//AbCd1234",
+    "/dls/slug/a.b",
+    "/dls/slug/" + "A".repeat(257),
+  ]) {
+    assert.throws(
+      () =>
+        details(
+          comic("Absolute Batman #25 (2026)"),
+          '<a href="https://getcomics.org' + bad + '">PIXELDRAIN</a>',
+        ),
+      /LAYOUT_CHANGED/,
+      bad,
+    );
+  }
+});
+
 test("GetComics button validation rejects deceptive labels, hosts and redirect targets", async () => {
   const token = "opaque-secret-token-123456";
   const cases = [
