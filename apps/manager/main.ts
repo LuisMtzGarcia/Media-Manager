@@ -18,6 +18,7 @@ import { State } from "../../packages/core/state";
 
 import { Pipeline } from "../../packages/core/worker";
 import { Storage } from "../../packages/core/storage";
+import { dvCommand, DvJobs } from "../../packages/core/dv-jobs";
 import "reflect-metadata";
 import { Injectable, Module } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
@@ -119,6 +120,8 @@ class Command {
       }
       if (verb === "telegram") return await listen(state);
       if (verb === "storage") return new Storage().verify();
+      if (verb === "dv")
+        return JSON.stringify(await dvCommand(new DvJobs(state, new Storage()), args), null, 2);
       if (verb === "chat") return await chat(state);
       if (verb === "say") return await say(state, args.join(" "));
       if (verb === "mega-cbz") return await megaBook(new Storage(), args[0], args[1], Number(args[2]));
