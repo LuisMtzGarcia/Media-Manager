@@ -316,9 +316,10 @@ function Wait-RecoveryHttp {
         [scriptblock]$Sleep=$null
     )
     if($null -eq $Sleep){$Sleep=${function:Invoke-RecoverySleep}}
+    $testHttpStatus=${function:Test-RecoveryHttpStatus}
     $check={
         param($attempt)
-        if(Test-RecoveryHttpStatus -Url $Url -AllowedStatusCodes $AllowedStatusCodes -TimeoutSeconds $TimeoutSeconds){return $true}
+        if(& $testHttpStatus -Url $Url -AllowedStatusCodes $AllowedStatusCodes -TimeoutSeconds $TimeoutSeconds){return $true}
         return $false
     }.GetNewClosure()
     return Wait-RecoveryCondition -Attempts $Attempts -DelayMilliseconds $DelayMilliseconds -Check $check -Sleep $Sleep
@@ -390,10 +391,11 @@ function Stop-RecoveryVerifiedProcess {
         return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='identity mismatch; preserved process' }
     }
     & $stopProcess $ProcessId
+    $testIdentity=${function:Test-RecoveryProcessIdentity}
     $waitCheck={
         param($attempt)
         $now=& $getProcess $ProcessId
-        if($null -eq $now -or -not (Test-RecoveryProcessIdentity -Process $now -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
+        if($null -eq $now -or -not (& $testIdentity -Process $now -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
             return $true
         }
         return $false
@@ -476,6 +478,7 @@ function Start-RecoveryService {
         $findProcesses=Get-RecoveryAdapter $Adapters 'FindProcesses' ${function:Get-RecoveryNativeCandidateProcesses}
         $stopProcess=Get-RecoveryAdapter $Adapters 'StopProcess' ${function:Stop-RecoveryNativeProcess}
         $sleep=Get-RecoveryAdapter $Adapters 'Sleep' ${function:Invoke-RecoverySleep}
+        $testReadiness=${function:Test-RecoveryServiceReadiness}
         $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
         $requireListener=($Port -gt 0)
 
@@ -500,7 +503,7 @@ function Start-RecoveryService {
                 }
                 $existingCheck={
                     param($attempt)
-                    Test-RecoveryServiceReadiness -ExpectedProcessId $ownerId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
+                    & $testReadiness -ExpectedProcessId $ownerId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
                 }.GetNewClosure()
                 $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $existingCheck -Sleep $sleep
                 if(!$wait.Ready){
@@ -528,7 +531,7 @@ function Start-RecoveryService {
             $existingId=[int](Get-RecoveryField $matched[0] 'Id')
             $orphanCheck={
                 param($attempt)
-                Test-RecoveryServiceReadiness -ExpectedProcessId $existingId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
+                & $testReadiness -ExpectedProcessId $existingId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
             }.GetNewClosure()
             $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $orphanCheck -Sleep $sleep
             if($wait.Ready){
@@ -578,7 +581,7 @@ function Start-RecoveryService {
         $replacedStalePid=($pidBefore.Exists -and (!$pidBefore.Valid -or $pidBefore.Value -ne $newId))
         $launchCheck={
             param($attempt)
-            Test-RecoveryServiceReadiness -ExpectedProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
+            & $testReadiness -ExpectedProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
         }.GetNewClosure()
         $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $launchCheck -Sleep $sleep
         if($wait.Ready){

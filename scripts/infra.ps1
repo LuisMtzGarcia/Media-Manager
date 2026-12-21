@@ -46,10 +46,12 @@ if($Stop){
         }
         if($null -ne $redisProcessId){
             & memurai-cli -p 16379 shutdown save | Out-Null
+            $getProcessInfo=${function:Get-RecoveryNativeProcessInfo}
+            $testIdentity=${function:Test-RecoveryProcessIdentity}
             $stopCheck={
                 param($attempt)
-                $now=Get-RecoveryNativeProcessInfo $redisProcessId
-                return ($null -eq $now -or -not (Test-RecoveryProcessIdentity -Process $now -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')))
+                $now=& $getProcessInfo $redisProcessId
+                return ($null -eq $now -or -not (& $testIdentity -Process $now -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')))
             }.GetNewClosure()
             $wait=Wait-RecoveryCondition -Attempts 25 -DelayMilliseconds 200 -Check $stopCheck
             if(!$wait.Ready){

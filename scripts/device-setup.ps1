@@ -78,10 +78,11 @@ function New-KomgaListenerAdapters {
         [Parameter(Mandatory=$true)][scriptblock]$GetProcess,
         [Parameter(Mandatory=$true)][string]$ExpectedNodePath
     )
+    $getCompatibleListeners=${function:Get-KomgaCompatibleListeners}
     $listenersAdapter={
         param($Port)
         $all=@(& $GetAllListeners $Port | Where-Object { $null -ne $_ })
-        return @(Get-KomgaCompatibleListeners -Listeners $all -GetProcess $GetProcess -ExpectedNodePath $ExpectedNodePath)
+        return @(& $getCompatibleListeners -Listeners $all -GetProcess $GetProcess -ExpectedNodePath $ExpectedNodePath)
     }.GetNewClosure()
     return @{ GetListeners=$listenersAdapter }
 }

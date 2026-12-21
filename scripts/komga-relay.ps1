@@ -31,12 +31,13 @@ function Get-KomgaRelayConfiguration {
 
 function New-KomgaRelayListenerAdapters {
     param([Parameter(Mandatory=$true)][scriptblock]$GetAllListeners)
+    $getField=${function:Get-RecoveryField}
     $listenerAdapter={
         param($Port)
         $all=@(& $GetAllListeners $Port | Where-Object { $null -ne $_ })
         $forwarded=@()
         foreach($listener in $all){
-            $address=[string](Get-RecoveryField $listener 'LocalAddress')
+            $address=[string](& $getField $listener 'LocalAddress')
             if($address -eq '127.0.0.1' -or $address -eq '::1'){continue}
             $forwarded+=$listener
         }
@@ -47,7 +48,8 @@ function New-KomgaRelayListenerAdapters {
 
 function New-KomgaRelayProcessMatcher {
     param([Parameter(Mandatory=$true)][string]$NodePath)
-    return ({ param($Process) Test-KomgaRelayProcess -Process $Process -ExpectedNodePath $NodePath }).GetNewClosure()
+    $testRelayProcess=${function:Test-KomgaRelayProcess}
+    return ({ param($Process) & $testRelayProcess -Process $Process -ExpectedNodePath $NodePath }).GetNewClosure()
 }
 
 function Start-KomgaRelay {
@@ -71,9 +73,10 @@ function Start-KomgaRelay {
         & (Join-Path (Join-Path $root 'scripts') 'volume.ps1') | Out-Null
     }).GetNewClosure()
     & $volumeCheck $config.RepositoryRoot
+    $testHttpStatus=${function:Test-RecoveryHttpStatus}
     $targetProbe=Get-RecoveryAdapter $Adapters 'TestTarget' ({
         param()
-        return (Test-RecoveryHttpStatus -Url 'http://127.0.0.1:25601/api/v1/claim' -AllowedStatusCodes @(200) -TimeoutSeconds 2)
+        return (& $testHttpStatus -Url 'http://127.0.0.1:25601/api/v1/claim' -AllowedStatusCodes @(200) -TimeoutSeconds 2)
     }).GetNewClosure()
     $targetReady=$false
     try{$targetReady=& $targetProbe}catch{$targetReady=$false}
