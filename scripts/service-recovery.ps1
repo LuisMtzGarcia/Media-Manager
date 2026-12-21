@@ -85,7 +85,7 @@ function Test-RecoveryPathEqual {
 }
 
 function Test-RecoveryProcessIdentity {
-    param($Process,[AllowNull()][AllowEmptyString()][string]$ExpectedPath,[string[]]$RequiredTokens=@())
+    param($Process,[AllowNull()][AllowEmptyString()][string]$ExpectedPath,[string[]]$RequiredTokens=@(),[scriptblock]$Matcher=$null)
     if($null -eq $Process){return $false}
     $actualPath=Get-RecoveryField $Process 'Path'
     if([string]::IsNullOrWhiteSpace([string]$actualPath)){ $actualPath=Get-RecoveryField $Process 'ExecutablePath' }
@@ -98,28 +98,70 @@ function Test-RecoveryProcessIdentity {
             if(([string]$commandLine).IndexOf($token,[StringComparison]::OrdinalIgnoreCase) -lt 0){return $false}
         }
     }
+    if($null -ne $Matcher){
+        try{
+            if(-not (& $Matcher $Process)){return $false}
+        }catch{return $false}
+    }
     return $true
 }
 
 function Get-RecoveryMatchingProcesses {
-    param($Candidates,[Parameter(Mandatory=$true)][string]$ExpectedPath,[string[]]$RequiredTokens=@())
+    param($Candidates,[Parameter(Mandatory=$true)][string]$ExpectedPath,[string[]]$RequiredTokens=@(),[scriptblock]$Matcher=$null)
     $matches=@()
     foreach($candidate in @($Candidates | Where-Object { $null -ne $_ })){
-        if(Test-RecoveryProcessIdentity -Process $candidate -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens){
+        if(Test-RecoveryProcessIdentity -Process $candidate -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher){
             $matches+=$candidate
         }
     }
     return $matches
 }
 
+function Test-RecoveryFixedListenerAddress {
+    param([AllowNull()][AllowEmptyString()][string]$Address)
+    if([string]::IsNullOrWhiteSpace($Address)){return $false}
+    $trimmed=$Address.Trim()
+    if($trimmed -eq '::1'){return $true}
+    $parts=$trimmed.Split('.')
+    if($parts.Length -ne 4){return $false}
+    $octets=@()
+    foreach($part in $parts){
+        if($part -notmatch '^(0|[1-9][0-9]{0,2})$'){return $false}
+        $value=[int]$part
+        if($value -gt 255){return $false}
+        $octets+=$value
+    }
+    if($octets[0] -eq 127 -and $octets[1] -eq 0 -and $octets[2] -eq 0 -and $octets[3] -eq 1){return $true}
+    if($octets[0] -eq 10){return $true}
+    if($octets[0] -eq 172 -and $octets[1] -ge 16 -and $octets[1] -le 31){return $true}
+    if($octets[0] -eq 192 -and $octets[1] -eq 168){return $true}
+    return $false
+}
+
+function Resolve-RecoveryAllowedListenerAddresses {
+    param([string[]]$AllowedListenerAddresses=@('127.0.0.1','::1'))
+    $allowed=@()
+    foreach($address in @($AllowedListenerAddresses | Where-Object { $null -ne $_ })){
+        $trimmed=([string]$address).Trim()
+        if($trimmed.Length -eq 0){throw 'Allowed listener address cannot be empty'}
+        if(!(Test-RecoveryFixedListenerAddress -Address $trimmed)){
+            throw "Allowed listener address '$address' must be a fixed loopback or private address"
+        }
+        if($allowed -notcontains $trimmed){$allowed+=$trimmed}
+    }
+    if($allowed.Count -eq 0){throw 'At least one allowed listener address is required'}
+    return $allowed
+}
+
 function Get-RecoveryListenerStatus {
-    param($Listeners)
+    param($Listeners,[string[]]$AllowedAddresses=@('127.0.0.1','::1'))
     $list=@($Listeners | Where-Object { $null -ne $_ })
     $owners=@()
-    $validLoopback=($list.Count -gt 0)
+    $allowed=@($AllowedAddresses | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_).Trim() })
+    $validLoopback=($list.Count -gt 0 -and $allowed.Count -gt 0)
     foreach($item in $list){
         $address=[string](Get-RecoveryField $item 'LocalAddress')
-        if(@('127.0.0.1','::1') -notcontains $address){$validLoopback=$false}
+        if($allowed -notcontains $address){$validLoopback=$false}
         $ownerRaw=Get-RecoveryField $item 'OwningProcess'
         if($null -ne $ownerRaw){$owners+=[int]$ownerRaw}
     }
@@ -237,6 +279,33 @@ function Test-RecoveryHttpStatus {
     }catch{return $false}
 }
 
+function Wait-RecoveryVolume {
+    param(
+        [Parameter(Mandatory=$true)][scriptblock]$Verify,
+        [int]$WaitSeconds=0,
+        [int]$IntervalSeconds=5,
+        [scriptblock]$Sleep=$null
+    )
+    if($WaitSeconds -lt 0){throw 'WaitSeconds cannot be negative'}
+    if($IntervalSeconds -lt 1){throw 'IntervalSeconds must be at least 1'}
+    if($null -eq $Sleep){$Sleep=${function:Invoke-RecoverySleep}}
+    $attempts=1
+    $delay=0
+    if($WaitSeconds -gt 0){
+        $attempts=[int][Math]::Floor($WaitSeconds/$IntervalSeconds)+1
+        $delay=$IntervalSeconds*1000
+    }
+    $check={
+        param($attempt)
+        try{
+            $result=& $Verify $attempt
+            if($result -eq $false){return @{Status='Retry';Detail='volume not verified'}}
+            return $true
+        }catch{return @{Status='Retry';Detail=$_.Exception.Message}}
+    }.GetNewClosure()
+    return Wait-RecoveryCondition -Attempts $attempts -DelayMilliseconds $delay -Check $check -Sleep $Sleep
+}
+
 function Wait-RecoveryHttp {
     param(
         [Parameter(Mandatory=$true)][string]$Url,
@@ -264,15 +333,17 @@ function Test-RecoveryServiceReadiness {
         [scriptblock]$Probe=$null,
         [Parameter(Mandatory=$true)][scriptblock]$GetListeners,
         [Parameter(Mandatory=$true)][scriptblock]$GetProcess,
-        [bool]$RequireListener=$false
+        [bool]$RequireListener=$false,
+        [string[]]$AllowedListenerAddresses=@('127.0.0.1','::1'),
+        [scriptblock]$Matcher=$null
     )
     $current=& $GetProcess $ExpectedProcessId
-    if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens)){
+    if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
         return @{Status='Fatal';Code='ProcessGone';Detail="process $ExpectedProcessId exited or changed identity"}
     }
     if($RequireListener){
         $listeners=@(& $GetListeners $Port | Where-Object { $null -ne $_ })
-        $status=Get-RecoveryListenerStatus $listeners
+        $status=Get-RecoveryListenerStatus $listeners -AllowedAddresses $AllowedListenerAddresses
         if(!$status.Present){return @{Status='Retry';Detail="listening port $Port not ready"}}
         if(!$status.ValidLoopback){return @{Status='Fatal';Code='Conflict';Detail="port $Port listener is not loopback"}}
         if($status.OwnerIds.Count -ne 1){return @{Status='Fatal';Code='Conflict';Detail="port $Port has multiple listener owners"}}
@@ -305,7 +376,8 @@ function Stop-RecoveryVerifiedProcess {
         [string[]]$RequiredTokens=@(),
         [hashtable]$Adapters=@{},
         [int]$WaitAttempts=10,
-        [int]$WaitDelayMilliseconds=200
+        [int]$WaitDelayMilliseconds=200,
+        [scriptblock]$Matcher=$null
     )
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $stopProcess=Get-RecoveryAdapter $Adapters 'StopProcess' ${function:Stop-RecoveryNativeProcess}
@@ -314,14 +386,14 @@ function Stop-RecoveryVerifiedProcess {
     if($null -eq $current){
         return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$false; Detail='process not running' }
     }
-    if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens)){
+    if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
         return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='identity mismatch; preserved process' }
     }
     & $stopProcess $ProcessId
     $waitCheck={
         param($attempt)
         $now=& $getProcess $ProcessId
-        if($null -eq $now -or -not (Test-RecoveryProcessIdentity -Process $now -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens)){
+        if($null -eq $now -or -not (Test-RecoveryProcessIdentity -Process $now -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
             return $true
         }
         return $false
@@ -341,9 +413,10 @@ function Stop-RecoveryService {
         [string[]]$RequiredTokens=@(),
         [hashtable]$Adapters=@{},
         [int]$WaitAttempts=10,
-        [int]$WaitDelayMilliseconds=200
+        [int]$WaitDelayMilliseconds=200,
+        [scriptblock]$Matcher=$null
     )
-    $result=Stop-RecoveryVerifiedProcess -ProcessId $ProcessId -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Adapters $Adapters -WaitAttempts $WaitAttempts -WaitDelayMilliseconds $WaitDelayMilliseconds
+    $result=Stop-RecoveryVerifiedProcess -ProcessId $ProcessId -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Adapters $Adapters -WaitAttempts $WaitAttempts -WaitDelayMilliseconds $WaitDelayMilliseconds -Matcher $Matcher
     if($result.Gone -and ![string]::IsNullOrEmpty($PidFile)){
         Remove-RecoveryPidFileIfMatch -Path $PidFile -ProcessId $ProcessId
     }
@@ -384,7 +457,9 @@ function Start-RecoveryService {
         [int]$ConsecutiveSuccesses=1,
         [int]$StopAttempts=10,
         [int]$StopDelayMilliseconds=200,
-        [hashtable]$Adapters=@{}
+        [hashtable]$Adapters=@{},
+        [string[]]$AllowedListenerAddresses=@('127.0.0.1','::1'),
+        [scriptblock]$ProcessMatcher=$null
     )
     if($StartupAttempts -lt 1 -or $StartupDelayMilliseconds -lt 0 -or $StopAttempts -lt 1 -or $StopDelayMilliseconds -lt 0){
         throw 'Invalid bounded retry settings'
@@ -392,6 +467,7 @@ function Start-RecoveryService {
     if($ConsecutiveSuccesses -lt 1 -or $ConsecutiveSuccesses -gt $StartupAttempts){
         throw 'Invalid consecutive success settings'
     }
+    $allowedAddresses=@(Resolve-RecoveryAllowedListenerAddresses -AllowedListenerAddresses $AllowedListenerAddresses)
     $lock=Enter-RecoveryLock -Name $Name
     if($null -eq $lock){throw "$Name startup is already in progress"}
     try{
@@ -405,18 +481,18 @@ function Start-RecoveryService {
 
         if($requireListener){
             $listeners=@(& $getListeners $Port | Where-Object { $null -ne $_ })
-            $listenerStatus=Get-RecoveryListenerStatus $listeners
+            $listenerStatus=Get-RecoveryListenerStatus $listeners -AllowedAddresses $allowedAddresses
             if($listenerStatus.Present){
                 if(!$listenerStatus.ValidLoopback){throw "$Name listener on port $Port is not loopback; preserving existing listener"}
                 if($listenerStatus.OwnerIds.Count -ne 1){throw "$Name has multiple listener owners on port $Port; preserving existing processes"}
                 $ownerId=[int]$listenerStatus.OwnerIds[0]
                 $owner=& $getProcess $ownerId
                 if($null -eq $owner){throw "$Name listener on port $Port is owned by unavailable process $ownerId; preserving existing listener"}
-                if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens)){
+                if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)){
                     throw "$Name port $Port is owned by another process; preserving existing listener"
                 }
                 $candidates=@(& $findProcesses $ExpectedPath | Where-Object { $null -ne $_ })
-                $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens)
+                $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)
                 $duplicates=@($matched | Where-Object { [int](Get-RecoveryField $_ 'Id') -ne $ownerId })
                 if($duplicates.Count -gt 0){
                     $ids=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
@@ -424,7 +500,7 @@ function Start-RecoveryService {
                 }
                 $existingCheck={
                     param($attempt)
-                    Test-RecoveryServiceReadiness -ExpectedProcessId $ownerId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener
+                    Test-RecoveryServiceReadiness -ExpectedProcessId $ownerId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
                 }.GetNewClosure()
                 $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $existingCheck -Sleep $sleep
                 if(!$wait.Ready){
@@ -442,7 +518,7 @@ function Start-RecoveryService {
         }
 
         $candidates=@(& $findProcesses $ExpectedPath | Where-Object { $null -ne $_ })
-        $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens)
+        $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)
         if($matched.Count -gt 1){
             $ids=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
             throw "$Name has duplicate managed processes ($($ids -join ', ')); preserving existing processes"
@@ -452,7 +528,7 @@ function Start-RecoveryService {
             $existingId=[int](Get-RecoveryField $matched[0] 'Id')
             $orphanCheck={
                 param($attempt)
-                Test-RecoveryServiceReadiness -ExpectedProcessId $existingId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener
+                Test-RecoveryServiceReadiness -ExpectedProcessId $existingId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
             }.GetNewClosure()
             $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $orphanCheck -Sleep $sleep
             if($wait.Ready){
@@ -474,10 +550,10 @@ function Start-RecoveryService {
                 throw "$Name existing process $existingId failed health check ($detail); preserving existing process"
             }else{
                 $still=& $getProcess $existingId
-                if($null -eq $still -or -not (Test-RecoveryProcessIdentity -Process $still -ExpectedPath $ExpectedPath -RequiredTokens $tokens)){
+                if($null -eq $still -or -not (Test-RecoveryProcessIdentity -Process $still -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)){
                     # Process disappeared during the timeout; start normally.
                 }else{
-                    $stopResult=Stop-RecoveryService -ProcessId $existingId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds
+                    $stopResult=Stop-RecoveryService -ProcessId $existingId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher
                     if(!$stopResult.Gone){
                         throw "$Name unhealthy managed process $existingId could not be stopped safely; preserving existing process"
                     }
@@ -496,13 +572,13 @@ function Start-RecoveryService {
         try{
             Write-RecoveryPidFile -Path $PidFile -ProcessId $newId
         }catch{
-            $null=Stop-RecoveryVerifiedProcess -ProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds
+            $null=Stop-RecoveryVerifiedProcess -ProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher
             throw "$Name could not record PID: $($_.Exception.Message)"
         }
         $replacedStalePid=($pidBefore.Exists -and (!$pidBefore.Valid -or $pidBefore.Value -ne $newId))
         $launchCheck={
             param($attempt)
-            Test-RecoveryServiceReadiness -ExpectedProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener
+            Test-RecoveryServiceReadiness -ExpectedProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Port $Port -Probe $Probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $requireListener -AllowedListenerAddresses $allowedAddresses -Matcher $ProcessMatcher
         }.GetNewClosure()
         $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $launchCheck -Sleep $sleep
         if($wait.Ready){
@@ -510,7 +586,7 @@ function Start-RecoveryService {
             if($recovered){$finalStatus='Recovered'}
             return [pscustomobject]@{ Name=$Name; Status=$finalStatus; ProcessId=$newId; Started=$true; Healthy=$true; PidRepaired=$replacedStalePid; Recovered=$recovered; Attempts=$wait.Attempts }
         }
-        $cleanup=Stop-RecoveryService -ProcessId $newId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds
+        $cleanup=Stop-RecoveryService -ProcessId $newId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher
         $detail=if([string]::IsNullOrEmpty([string]$wait.Detail)){if($wait.Fatal){'health check failed'}else{'startup timeout'}}else{[string]$wait.Detail}
         if(!$cleanup.Gone){
             throw "$Name failed health check ($detail); partial process $newId could not be stopped safely"
@@ -532,19 +608,22 @@ function Assert-RecoveryServiceListener {
         [Parameter(Mandatory=$true)][string]$ExpectedPath,
         [string[]]$RequiredTokens=@(),
         [hashtable]$Adapters=@{},
-        [switch]$RequirePidMatch
+        [switch]$RequirePidMatch,
+        [string[]]$AllowedListenerAddresses=@('127.0.0.1','::1'),
+        [scriptblock]$Matcher=$null
     )
+    $allowedAddresses=@(Resolve-RecoveryAllowedListenerAddresses -AllowedListenerAddresses $AllowedListenerAddresses)
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
     $listeners=@(& $getListeners $Port | Where-Object { $null -ne $_ })
-    $status=Get-RecoveryListenerStatus $listeners
+    $status=Get-RecoveryListenerStatus $listeners -AllowedAddresses $allowedAddresses
     if(!$status.Present){throw "$Name listener on port $Port is not running"}
     if(!$status.ValidLoopback){throw "$Name listener on port $Port is not loopback"}
     if($status.OwnerIds.Count -ne 1){throw "$Name has multiple listener owners on port $Port"}
     $ownerId=[int]$status.OwnerIds[0]
     $owner=& $getProcess $ownerId
-    if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens)){
+    if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $Matcher)){
         throw "$Name listener on port $Port is not the managed process"
     }
     if($RequirePidMatch){
