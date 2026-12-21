@@ -42,7 +42,9 @@ export function bookLimits(dataLength: number, mangaVolume = false) {
 }
 
 export function bookPath(t: Title, n: number) {
-  const folder = component(t.name + " (" + t.year + ")");
+  const folder = component(
+    t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")",
+  );
   const num = String(n).padStart(4, "0");
   const stem = folder + (t.kind === "comic" ? " #" : t.volumesOnly ? " v" : " c") + num;
   return {

@@ -3,13 +3,30 @@ import assert from "node:assert/strict";
 import { zipSync } from "fflate";
 import { capacity, component } from "../packages/core/storage";
 import { inspectBook, bookPath, generateBook, coverage } from "../packages/core/books";
-import { catalog } from "../packages/core/catalog";
+import { catalog, type Title } from "../packages/core/catalog";
 test("unsafe paths and low space fail closed", () => {
   for (const p of ["..", "C:", "a/b", "CON", "x.", "A\\B", "file:stream"])
     assert.throws(() => component(p));
   assert.throws(() => capacity(150, 30, 30, 100));
   assert.throws(() => capacity(NaN, 1));
   capacity(151, 30, 20, 100);
+});
+test("book paths replace Windows-forbidden title characters without weakening unsafe-name checks", () => {
+  const title: Title = {
+    id: "comic:batman-the-dark-knight-returns",
+    name: "Batman: The Dark Knight Returns",
+    year: 1986,
+    kind: "comic",
+    aliases: [],
+  };
+  const path = bookPath(title, 1);
+  assert.deepEqual(path.parts, [
+    "Library",
+    "Comics",
+    "Batman - The Dark Knight Returns (1986)",
+  ]);
+  assert.equal(path.name, "Batman - The Dark Knight Returns (1986) #0001.cbz");
+  assert.equal(bookPath(catalog[0], 2).parts[2], catalog[0].name + " (" + catalog[0].year + ")");
 });
 test("generated CBZ has deterministic checksum input, ComicInfo, cover and ordered issue", async () => {
   const t = catalog[0],
