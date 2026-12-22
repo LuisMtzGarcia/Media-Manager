@@ -21,6 +21,7 @@ import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { Komga, type Library } from "./komga";
+import { ensureSeriesPoster, FileSeriesArtLedger, type SeriesArtDeps } from "./series-art";
 import {
   evaluateMovieAudioPreference,
   normalizeMovieAudio,
@@ -31,11 +32,19 @@ const reserve = 16 * 1024 ** 2;
 export class Pipeline {
   readonly storage = new Storage();
   readonly queue = openQueue();
+  readonly seriesArt?: SeriesArtDeps;
   constructor(
     readonly state: State,
     readonly library: Library = new Komga(this.storage),
     readonly notify?: Notify,
-  ) {}
+    seriesArt?: SeriesArtDeps,
+  ) {
+    this.seriesArt =
+      seriesArt ??
+      (this.library instanceof Komga
+        ? { storage: this.storage, komga: this.library, ledger: new FileSeriesArtLedger() }
+        : undefined);
+  }
   async dispatch() {
     const rows = (
       await this.state.pool.query(
@@ -168,6 +177,14 @@ export class Pipeline {
         );
       });
       await this.state.event("AVAILABLE", id, video ? "jellyfin" : "komga", Date.now() - start);
+      if (!video && this.seriesArt) {
+        const seriesArt = this.seriesArt;
+        void ensureSeriesPoster(seriesArt, t)
+          .then((result) => {
+            if (result.status === "error") log("SERIES_ART_FAILED", id, "worker");
+          })
+          .catch(() => log("SERIES_ART_FAILED", id, "worker"));
+      }
     } catch (e) {
       const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";
       const hold = [
