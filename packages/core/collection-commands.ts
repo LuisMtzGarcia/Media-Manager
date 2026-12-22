@@ -699,13 +699,23 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   // metadata never marks an unrelated edition as installed.
   for (const entry of loaded.owned) {
     const edition = relatedEdition(entry.edition, entry.unit);
-    if (edition) entry.edition = edition;
-    else delete entry.edition;
+    if (edition) {
+      entry.edition = edition;
+      if (entry.quality === undefined) {
+        const mapping = editionById.get(edition);
+        if (mapping) entry.quality = mapping.quality;
+      }
+    } else delete entry.edition;
   }
   for (const entry of loaded.installed) {
     const edition = relatedEdition(entry.edition, entry.unit);
-    if (edition) entry.edition = edition;
-    else delete entry.edition;
+    if (edition) {
+      entry.edition = edition;
+      if (entry.quality === undefined) {
+        const mapping = editionById.get(edition);
+        if (mapping) entry.quality = mapping.quality;
+      }
+    } else delete entry.edition;
   }
 
   let desired = desiredUnits(title, parsed.season);
@@ -774,8 +784,8 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       const mapping = edition ? editionById.get(edition) : undefined;
       const existing = ownedByUnit.get(covered.unit);
       if (existing) {
-        if (covered.via === "volume" && edition && mapping && !existing.edition) {
-          existing.edition = edition;
+        if (covered.via === "volume" && edition && mapping) {
+          if (!existing.edition) existing.edition = edition;
           if (existing.quality === undefined) existing.quality = mapping.quality;
         }
       } else {
@@ -790,8 +800,8 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       }
       const installed = installedByUnit.get(covered.unit);
       if (installed) {
-        if (covered.via === "volume" && edition && mapping && !installed.edition) {
-          installed.edition = edition;
+        if (covered.via === "volume" && edition && mapping) {
+          if (!installed.edition) installed.edition = edition;
           if (installed.quality === undefined) installed.quality = mapping.quality;
         }
       } else {

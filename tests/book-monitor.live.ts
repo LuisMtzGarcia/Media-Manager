@@ -2321,6 +2321,47 @@ test("isolated future-only publication floor suppresses historical uploads and q
     assert.equal(await releases.checkBooks(), 1);
     assert.deepEqual(await queued(), [[144]]);
     assert.equal(await assetCount(), 1);
+    const request144 = (
+      await state.pool.query(
+        "select r.id, s.revision from requests r join searches s on s.request=r.id where r.title=$1 and r.units=$2",
+        [title.id, [144]],
+      )
+    ).rows[0];
+    assert.ok(request144);
+    await state.pool.query(
+      "update searches set phase='expired', expires=now()-interval '1 day' where request=$1",
+      [request144.id],
+    );
+    titles = [
+      "Future Floor - Chapter 144 [English]",
+      "Future Floor - Chapter 145 [English]",
+    ];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const revived = (
+      await state.pool.query(
+        "select phase, revision from searches where request=$1",
+        [request144.id],
+      )
+    ).rows[0];
+    assert.equal(revived.phase, "searching");
+    assert.equal(Number(revived.revision), Number(request144.revision) + 1);
+    assert.deepEqual(await queued(), [[144], [145]]);
+    assert.equal(await assetCount(), 2);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), [[144], [145]]);
+    assert.equal(
+      Number(
+        (
+          await state.pool.query("select revision from searches where request=$1", [
+            request144.id,
+          ])
+        ).rows[0].revision,
+      ),
+      Number(request144.revision) + 1,
+      "active reactivated search is deduplicated",
+    );
   });
 });
 

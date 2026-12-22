@@ -17,6 +17,11 @@ import {
   type Hit,
   type Target,
 } from "../packages/core/selection";
+import {
+  loadVerifiedEditionCatalog,
+  validateVerifiedEditionCatalog,
+  verifiedCatalogIdentity,
+} from "../packages/core/verified-editions";
 import type { EditionInput } from "../packages/core/releases";
 
 const base: Title = {
@@ -356,6 +361,77 @@ test("exact manga file parser distinguishes chapters, volumes, decimal bonuses a
   assert.equal(parseMangaRelease(title, "Kagurabachi v08 (Digital)")?.kind, "volume");
   assert.equal(parseMangaRelease(title, "Kagurabachi 120.5 (Digital)")?.kind, "bonus");
   assert.equal(parseMangaRelease(title, "Kagurabachi v01-07 (Digital)")?.kind, "range");
+});
+
+test("verified edition catalog exposes exact Kagurabachi volume boundaries and validates provenance", async () => {
+  const catalog = await loadVerifiedEditionCatalog();
+  assert.equal(catalog.version, 1);
+  assert.ok(catalog.sources.some((source) => source.role === "publisher" && source.publisher.includes("VIZ")));
+  assert.ok(catalog.sources.some((source) => source.role === "chapter-list"));
+  const series = catalog.series.find((entry) => entry.title === "mangabaka:708");
+  assert.ok(series);
+  assert.deepEqual(
+    series.editions.map((edition) => [edition.volume, edition.start, edition.end]),
+    [
+      [1, 1, 8],
+      [2, 9, 18],
+      [3, 19, 27],
+      [4, 28, 37],
+      [5, 38, 46],
+      [6, 47, 56],
+      [7, 57, 65],
+      [8, 66, 74],
+      [9, 75, 85],
+    ],
+  );
+  assert.ok(series.editions.every((edition) => edition.format === "volume"));
+  assert.ok(!series.editions.some((edition) => edition.format === "chapter"));
+  assert.equal(
+    verifiedCatalogIdentity(series, {
+      id: "mangabaka:708",
+      name: "Kagurabachi",
+      year: 2023,
+      kind: "manga",
+    }),
+    true,
+  );
+  assert.equal(
+    verifiedCatalogIdentity(series, {
+      id: "mangabaka:708",
+      name: "Other Title",
+      year: 2023,
+      kind: "manga",
+    }),
+    false,
+  );
+  const raw = structuredClone(catalog) as unknown as {
+    sources: { role: string; url: string }[];
+    series: {
+      provenance: string[];
+      editions: { released: string; start: number; end: number; volume: number }[];
+    }[];
+  };
+  assert.throws(
+    () => validateVerifiedEditionCatalog({ ...raw, updated: "2999-01-01" }),
+    /CATALOG_DATE/,
+  );
+  const missingChapterSource = structuredClone(raw);
+  missingChapterSource.sources = missingChapterSource.sources.filter(
+    (source) => source.role !== "chapter-list",
+  );
+  assert.throws(
+    () => validateVerifiedEditionCatalog(missingChapterSource),
+    /SOURCE_PROVENANCE/,
+  );
+  const badUrl = structuredClone(raw);
+  badUrl.sources[0].url = "http://user:pass@example.org/x";
+  assert.throws(() => validateVerifiedEditionCatalog(badUrl), /SOURCE_PROVENANCE/);
+  const futureEdition = structuredClone(raw);
+  futureEdition.series[0].editions[0].released = "2999-01-01";
+  assert.throws(() => validateVerifiedEditionCatalog(futureEdition), /EDITION_DATE/);
+  const overlap = structuredClone(raw);
+  overlap.series[0].editions[1].start = 8;
+  assert.throws(() => validateVerifiedEditionCatalog(overlap), /EDITION_CONFLICT/);
 });
 
 test("coverage over 500 chapters reports the missing tail truthfully", () => {

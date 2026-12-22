@@ -544,6 +544,10 @@ export function recommendEditionCollection(input: EditionCollectionInput): Editi
       notes.push("Unit " + unit + ": no eligible released edition found; retained installed edition.");
       continue;
     }
+    if (bestEdition.id === installedEntry.edition) {
+      unchanged.push(unit);
+      continue;
+    }
     if (installedEntry.quality === undefined) {
       requiresReview.push({
         unit,
@@ -554,10 +558,6 @@ export function recommendEditionCollection(input: EditionCollectionInput): Editi
           unit +
           " is unknown; cannot recommend an upgrade safely. Record the installed edition or quality evidence before retrying.",
       });
-      continue;
-    }
-    if (bestEdition.id === installedEntry.edition) {
-      unchanged.push(unit);
       continue;
     }
     if (bestEdition.quality > installedEntry.quality) {

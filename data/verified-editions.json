@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "updated": "2026-12-22",
+  "sources": [
+    {
+      "id": "viz-kagurabachi-volumes",
+      "role": "publisher",
+      "publisher": "VIZ Media",
+      "url": "https://www.viz.com/kagurabachi",
+      "checked": "2026-12-22",
+      "note": "English digital volume release numbering and chapter boundaries"
+    },
+    {
+      "id": "wikipedia-kagurabachi-chapters",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/List_of_Kagurabachi_chapters",
+      "checked": "2026-12-22",
+      "note": "Chapter-to-volume boundaries verified against the VIZ English volumes"
+    }
+  ],
+  "series": [
+    {
+      "title": "mangabaka:708",
+      "name": "Kagurabachi",
+      "year": 2023,
+      "kind": "manga",
+      "provenance": ["viz-kagurabachi-volumes", "wikipedia-kagurabachi-chapters"],
+      "checked": "2026-12-22",
+      "editions": [
+        {
+          "id": "viz-en-v01",
+          "format": "volume",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 8,
+          "released": "2024-11-05"
+        },
+        {
+          "id": "viz-en-v02",
+          "format": "volume",
+          "volume": 2,
+          "language": "en",
+          "quality": 85,
+          "start": 9,
+          "end": 18,
+          "released": "2025-02-04"
+        },
+        {
+          "id": "viz-en-v03",
+          "format": "volume",
+          "volume": 3,
+          "language": "en",
+          "quality": 85,
+          "start": 19,
+          "end": 27,
+          "released": "2025-05-06"
+        },
+        {
+          "id": "viz-en-v04",
+          "format": "volume",
+          "volume": 4,
+          "language": "en",
+          "quality": 85,
+          "start": 28,
+          "end": 37,
+          "released": "2025-08-05"
+        },
+        {
+          "id": "viz-en-v05",
+          "format": "volume",
+          "volume": 5,
+          "language": "en",
+          "quality": 85,
+          "start": 38,
+          "end": 46,
+          "released": "2025-11-04"
+        },
+        {
+          "id": "viz-en-v06",
+          "format": "volume",
+          "volume": 6,
+          "language": "en",
+          "quality": 85,
+          "start": 47,
+          "end": 56,
+          "released": "2026-02-03"
+        },
+        {
+          "id": "viz-en-v07",
+          "format": "volume",
+          "volume": 7,
+          "language": "en",
+          "quality": 85,
+          "start": 57,
+          "end": 65,
+          "released": "2026-05-05"
+        },
+        {
+          "id": "viz-en-v08",
+          "format": "volume",
+          "volume": 8,
+          "language": "en",
+          "quality": 85,
+          "start": 66,
+          "end": 74,
+          "released": "2026-08-04"
+        },
+        {
+          "id": "viz-en-v09",
+          "format": "volume",
+          "volume": 9,
+          "language": "en",
+          "quality": 85,
+          "start": 75,
+          "end": 85,
+          "released": "2026-11-03"
+        }
+      ]
+    }
+  ]
+}
