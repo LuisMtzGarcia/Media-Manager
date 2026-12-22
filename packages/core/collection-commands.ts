@@ -8,6 +8,11 @@ import {
   recommendCollection,
   recommendEditionCollection,
 } from "./collection";
+import {
+  type MangaAssetEvidence,
+  planMangaCoverage,
+  validMangaPublication,
+} from "./manga";
 import { chooseEditions, type EditionInput } from "./releases";
 import type { Hit } from "./selection";
 
@@ -34,9 +39,11 @@ export const collectionLimits = {
 type ParsedCommand = { title: string; season: number };
 type LoadedOwned = {
   owned: OwnedEntry[];
-  installed: { unit: number; edition?: string }[];
+  installed: { unit: number; edition?: string; quality?: number }[];
   requestedUnits: number[];
   volumeCoveredUnits: number[];
+  pendingUnits: number[];
+  evidence: MangaAssetEvidence[];
   skipped: number;
 };
 
@@ -163,6 +170,8 @@ function parseTitle(raw: unknown): Title | undefined {
   }
   if (value.volumesOnly === true) title.volumesOnly = true;
   if (value.generated === true) title.generated = true;
+  const publication = validMangaPublication(value.publication);
+  if (publication) title.publication = publication;
   return title;
 }
 
@@ -275,11 +284,48 @@ function parseHit(raw: unknown): Hit | undefined {
   return hit;
 }
 
+function ownedEntryPending(entry: OwnedEntry) {
+  const state = entry.state?.trim().toLowerCase() ?? "available";
+  if (state === "available") return false;
+  if (
+    [
+      "processing",
+      "downloading",
+      "checking",
+      "staging",
+      "pending",
+      "transferring",
+      "queued",
+      "running",
+      "published",
+      "retry",
+      "held",
+      "covered",
+    ].includes(state)
+  )
+    return true;
+  const step = entry.stepState?.trim().toLowerCase();
+  const post = entry.postState?.trim().toLowerCase();
+  return (
+    post === "pending" ||
+    post === "working" ||
+    post === "held" ||
+    post === "handed" ||
+    step === "preparing" ||
+    step === "predownloading" ||
+    step === "prestaged" ||
+    step === "prestop" ||
+    step === "bound"
+  );
+}
+
 function parseOwnedRows(rows: unknown[]): LoadedOwned {
   const owned: OwnedEntry[] = [];
-  const installed: { unit: number; edition?: string }[] = [];
+  const installed: { unit: number; edition?: string; quality?: number }[] = [];
   const requestedUnits = new Set<number>();
   const volumeCoveredUnits = new Set<number>();
+  const pendingUnits = new Set<number>();
+  const evidence: MangaAssetEvidence[] = [];
   let skipped = 0;
   const seen = new Set<number>();
   for (const raw of rows.slice(0, collectionLimits.owned)) {
@@ -306,10 +352,14 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
     if (direct) requestedUnits.add(unit);
     else volumeCoveredUnits.add(unit);
     const state = text(row.state, 40) ?? "available";
+    const stateKey = state.trim().toLowerCase();
     const bytes = finiteNumber(row.bytes);
     const source = text(row.source_name, 300);
     const name = source?.split(/[\\/]/).pop()?.trim().slice(0, 200);
     const edition = text(row.edition_id, 90);
+    const volumeNumber = positiveInteger(row.volume_number);
+    const coveredBy = row.covered_by === true;
+    const parentAvailable = text(row.parent_state, 40);
     const stepState = text(row.step_state, 40);
     const postState = text(row.post_state, 40);
     const postError = text(row.post_error, 80);
@@ -324,7 +374,16 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
       ...(postError ? { postError } : {}),
     };
     owned.push(entry);
-    if (state.trim().toLowerCase() === "available")
+    if (ownedEntryPending(entry)) pendingUnits.add(unit);
+    evidence.push({
+      unit,
+      state,
+      ...(edition ? { editionId: edition } : {}),
+      ...(volumeNumber ? { volumeNumber } : {}),
+      ...(coveredBy ? { coveredBy: true } : {}),
+      ...(parentAvailable ? { parentAvailable: parentAvailable.toLowerCase() === "available" } : {}),
+    });
+    if (stateKey === "available")
       installed.push({ unit, ...(edition ? { edition } : {}) });
   }
   return {
@@ -332,6 +391,8 @@ function parseOwnedRows(rows: unknown[]): LoadedOwned {
     installed,
     requestedUnits: [...requestedUnits].sort((a, b) => a - b),
     volumeCoveredUnits: [...volumeCoveredUnits].sort((a, b) => a - b),
+    pendingUnits: [...pendingUnits].sort((a, b) => a - b),
+    evidence,
     skipped,
   };
 }
@@ -614,7 +675,7 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
     return clip(label(title), 160) + " has no season " + parsed.season + ".";
   }
   const ownedRows = await db.query(
-    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,st.state as step_state,pt.state as post_state,pt.error as post_error,(exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) as direct_owned from assets a left join assets p on p.id=a.covered_by and p.title=a.title and p.season=a.season left join sources s on s.asset=coalesce(p.id,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and (a.unit=any(r.units) or (p.id is not null and p.unit=any(r.units)))) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched) or (p.id is not null and (p.unit=any(f.requested) or p.unit=any(f.downloaded) or p.unit=any(f.watched)))))) order by a.unit limit $4",
+    "select a.unit,a.state,a.bytes,s.source_name,s.edition_id,s.volume_number,(a.covered_by is not null) as covered_by,p.state as parent_state,st.state as step_state,pt.state as post_state,pt.error as post_error,(exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and a.unit=any(r.units)) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched)))) as direct_owned from assets a left join assets p on p.id=a.covered_by and p.title=a.title and p.season=a.season left join sources s on s.asset=coalesce(p.id,a.id) left join acquisition_steps st on st.asset=a.id and exists (select 1 from searches se join requests sr on sr.id=se.request where se.request=st.request and sr.actor=$1 and sr.title=a.title and sr.season=a.season) left join post_transfers pt on pt.asset=a.id and exists (select 1 from searches se join requests pr on pr.id=se.request where se.request=pt.request and pr.actor=$1 and pr.title=a.title and pr.season=a.season) where a.title=$2 and a.season=$3 and (exists (select 1 from requests r where r.actor=$1 and r.title=a.title and r.season=a.season and (a.unit=any(r.units) or (p.id is not null and p.unit=any(r.units)))) or exists (select 1 from follows f where f.actor=$1 and f.title=a.title and f.season=a.season and (a.unit=any(f.requested) or a.unit=any(f.downloaded) or a.unit=any(f.watched) or (p.id is not null and (p.unit=any(f.requested) or p.unit=any(f.downloaded) or p.unit=any(f.watched)))))) order by a.unit limit $4",
     [actor, title.id, parsed.season, collectionLimits.owned],
   );
   const loaded = parseOwnedRows(ownedRows.rows);
@@ -638,17 +699,43 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   // metadata never marks an unrelated edition as installed.
   for (const entry of loaded.owned) {
     const edition = relatedEdition(entry.edition, entry.unit);
-    if (edition) entry.edition = edition;
-    else delete entry.edition;
+    if (edition) {
+      entry.edition = edition;
+      if (entry.quality === undefined) {
+        const mapping = editionById.get(edition);
+        if (mapping) entry.quality = mapping.quality;
+      }
+    } else delete entry.edition;
   }
   for (const entry of loaded.installed) {
     const edition = relatedEdition(entry.edition, entry.unit);
-    if (edition) entry.edition = edition;
-    else delete entry.edition;
+    if (edition) {
+      entry.edition = edition;
+      if (entry.quality === undefined) {
+        const mapping = editionById.get(edition);
+        if (mapping) entry.quality = mapping.quality;
+      }
+    } else delete entry.edition;
   }
 
   let desired = desiredUnits(title, parsed.season);
   const releaseMetadata = hasReleaseMetadata(title, parsed.season);
+  const mangaPlan =
+    title.kind === "manga"
+      ? planMangaCoverage({
+          title,
+          editions: parsedEditions.editions,
+          assets: loaded.evidence,
+          pending: loaded.pendingUnits,
+          limit: collectionLimits.units,
+        })
+      : undefined;
+  if (mangaPlan && mangaPlan.desiredUnits.length) {
+    desired = {
+      units: mangaPlan.desiredUnits.slice(0, collectionLimits.units),
+      limited: mangaPlan.limited || mangaPlan.desiredUnits.length > collectionLimits.units,
+    };
+  }
   if (
     !desired.units.length &&
     (title.kind === "comic" || title.kind === "manga")
@@ -685,6 +772,49 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
     else skippedDiscoveries++;
   }
 
+  const effectiveOwned = [...loaded.owned];
+  const effectiveInstalled = [...loaded.installed];
+  if (mangaPlan) {
+    const ownedByUnit = new Map(effectiveOwned.map((entry) => [entry.unit, entry]));
+    const installedByUnit = new Map(effectiveInstalled.map((entry) => [entry.unit, entry]));
+    const wanted = new Set(desired.units);
+    for (const covered of mangaPlan.installedByUnit) {
+      if (!wanted.has(covered.unit)) continue;
+      const edition = covered.editions.find((id) => editionById.has(id));
+      const mapping = edition ? editionById.get(edition) : undefined;
+      const existing = ownedByUnit.get(covered.unit);
+      if (existing) {
+        if (covered.via === "volume" && edition && mapping) {
+          if (!existing.edition) existing.edition = edition;
+          if (existing.quality === undefined) existing.quality = mapping.quality;
+        }
+      } else {
+        const synthetic: OwnedEntry = {
+          unit: covered.unit,
+          state: "available",
+          ...(edition ? { edition } : {}),
+          ...(mapping ? { quality: mapping.quality } : {}),
+        };
+        effectiveOwned.push(synthetic);
+        ownedByUnit.set(covered.unit, synthetic);
+      }
+      const installed = installedByUnit.get(covered.unit);
+      if (installed) {
+        if (covered.via === "volume" && edition && mapping) {
+          if (!installed.edition) installed.edition = edition;
+          if (installed.quality === undefined) installed.quality = mapping.quality;
+        }
+      } else {
+        effectiveInstalled.push({
+          unit: covered.unit,
+          ...(edition ? { edition } : {}),
+          ...(mapping ? { quality: mapping.quality } : {}),
+        });
+        installedByUnit.set(covered.unit, effectiveInstalled[effectiveInstalled.length - 1]);
+      }
+    }
+  }
+
   let advice: CollectionAdvice;
   let editionAdvice: EditionCollectionAdvice | undefined;
   try {
@@ -692,13 +822,13 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       title,
       season: parsed.season,
       units: desired.units,
-      owned: loaded.owned,
+      owned: effectiveOwned,
       discovered,
     });
     if (parsedEditions.editions.length && desired.units.length)
       editionAdvice = recommendEditionCollection({
         editions: parsedEditions.editions,
-        installed: loaded.installed,
+        installed: effectiveInstalled,
         units: desired.units,
         manga: title.kind === "manga",
       });
@@ -707,11 +837,12 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   }
 
   const extraNotes: string[] = [];
-  if (!releaseMetadata && (title.kind === "comic" || title.kind === "manga"))
+  if (!releaseMetadata && !mangaPlan?.publicationVerified && (title.kind === "comic" || title.kind === "manga"))
     extraNotes.push(
       "Release coverage has an unknown total; installed issues are not counted as validated releases and noncontiguous issue numbers do not imply missing ranges.",
     );
-  if (desired.limited)
+  if (mangaPlan) extraNotes.push(...mangaPlan.notes);
+  if (desired.limited && !mangaPlan?.limited)
     extraNotes.push(
       "Desired units were limited to the first " + collectionLimits.units + " released units.",
     );
@@ -748,8 +879,43 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       " · pending " +
       formatUnits(advice.pendingUnits) +
       " · missing " +
-      formatUnits(advice.missingUnits),
+      formatUnits(mangaPlan ? mangaPlan.missingUnits : advice.missingUnits),
   ];
+  if (mangaPlan) {
+    const publication = mangaPlan.publication;
+    if (publication) {
+      const state = publication.finished ? "finished" : "ongoing";
+      const status = mangaPlan.complete
+        ? "collection complete"
+        : mangaPlan.caughtUp
+          ? "current published chapters covered; ongoing series is not complete"
+          : mangaPlan.missingUnits.length + " published chapter(s) missing; coverage incomplete";
+      lines.push(
+        "Publication independently verified through " +
+          publication.through +
+          " (" +
+          state +
+          " via " +
+          publication.source +
+          ") · " +
+          status +
+          (mangaPlan.limited
+            ? " · limited to first " +
+              collectionLimits.units +
+              " chapters; " +
+              (collectionLimits.units + 1) +
+              "-" +
+              publication.through +
+              " not requested"
+            : "") +
+          ".",
+      );
+    } else {
+      lines.push(
+        "Latest published chapter is unresolved; coverage is based only on known chapters and is not confirmed complete.",
+      );
+    }
+  }
   const installedCoverage = new Set(advice.installedUnits);
   const volumeAdded = loaded.volumeCoveredUnits.filter((unit) => installedCoverage.has(unit));
   if (volumeAdded.length)

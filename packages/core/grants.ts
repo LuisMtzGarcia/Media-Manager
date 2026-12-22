@@ -156,6 +156,7 @@ export function authorizedHits(target: Target, entries: Grant[], hits: Hit[] = [
           volume,
           coverage,
           bytes: g.bytes,
+          sha256: g.sha256,
           extra: !!g.archive?.member || chapters.some((n) => !requested.includes(n)),
           quality: g.quality,
         },

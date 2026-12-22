@@ -22,6 +22,48 @@ const issue = (
   ...extra,
 });
 
+test("edition advice never recommends the same installed edition or treats unknown quality as zero", () => {
+  const editions: EditionInput[] = [
+    {
+      id: "viz-en-v08",
+      format: "volume",
+      language: "en",
+      quality: 85,
+      start: 66,
+      end: 74,
+      released: "2020-01-01",
+      volume: 8,
+    },
+  ];
+  const same = recommendEditionCollection({
+    editions,
+    installed: [{ unit: 66, edition: "viz-en-v08" }],
+    units: [66],
+    manga: true,
+    day: "2026-12-22",
+  });
+  assert.deepEqual(same.unchanged, [66]);
+  assert.deepEqual(same.upgrades, []);
+  assert.deepEqual(same.requiresReview, []);
+
+  const unknown = recommendEditionCollection({
+    editions: [
+      ...editions,
+      {
+        ...editions[0],
+        id: "viz-en-v08-hq",
+        quality: 95,
+      },
+    ],
+    installed: [{ unit: 66, quality: Number.NaN }],
+    units: [66],
+    manga: true,
+    day: "2026-12-22",
+  });
+  assert.deepEqual(unknown.upgrades, [], "unknown installed quality is never treated as zero");
+  assert.equal(unknown.requiresReview.length, 1);
+});
+
 test("edition collection advice reports missing units and strict advisory upgrades without downgrades", () => {
   const editions: EditionInput[] = [
     issue("regular-1", 1, 80),

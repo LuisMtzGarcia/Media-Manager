@@ -791,7 +791,7 @@ test("isolated /follow and live checkBooks deduplicate manga and comic releases,
     const comicAccepted = await ask("local", "yes");
     assert.ok(comicAccepted.request);
     const comicRequest = comicAccepted.request;
-    const mangaOffer = await ask("local", "Download Lantern Diary");
+    const mangaOffer = await ask("local", "Download Lantern Diary sample");
     assert.match(mangaOffer.text, /Lantern Diary/);
     const mangaAccepted = await ask("local", "yes");
     assert.ok(mangaAccepted.request);
@@ -1634,7 +1634,7 @@ test("isolated PostgreSQL upgrade baselines old pack inventory then schedules on
     const requests = new Requests(state);
     const ask = (actor: string, text: string) =>
       requests.handle(actor, crypto.randomUUID(), text);
-    const offer = await ask("local", "Download Pack Shift");
+    const offer = await ask("local", "Download Pack Shift sample");
     assert.match(offer.text, /Pack Shift/);
     const accepted = await ask("local", "yes");
     assert.ok(accepted.request);
@@ -2146,7 +2146,7 @@ test("isolated PostgreSQL deterministic pack historical cutoff keeps late standa
     await state.tx((db) => state.put(db, title));
     const requests = new Requests(state);
     const ask = (text: string) => requests.handle("local", crypto.randomUUID(), text);
-    const offer = await ask("Download Cutoff Follow");
+    const offer = await ask("Download Cutoff Follow sample");
     assert.match(offer.text, /Cutoff Follow/);
     const accepted = await ask("yes");
     assert.ok(accepted.request);
@@ -2228,5 +2228,311 @@ test("isolated PostgreSQL deterministic pack historical cutoff keeps late standa
     } finally {
       await restarted.close();
     }
+  });
+});
+
+test("isolated future-only publication floor suppresses historical uploads and queues 144 once over synthetic HTTP", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const title: Title = {
+      id: "manga:future-floor",
+      name: "Future Floor",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state);
+    const offer = await requests.handle(
+      "local",
+      crypto.randomUUID(),
+      "Download Future Floor future only",
+    );
+    assert.match(offer.text, /future chapters only \+ monitor/);
+    const accepted = await requests.handle("local", crypto.randomUUID(), "yes");
+    assert.equal(accepted.request, undefined);
+    const monitor = async () =>
+      (
+        await state.pool.query(
+          "select state,seen,publication_floor,future_only from book_monitors where actor='local' and title=$1 and season=1",
+          [title.id],
+        )
+      ).rows[0];
+    const initial = await monitor();
+    assert.equal(initial.future_only, true);
+    assert.equal(initial.publication_floor, 143);
+    assert.deepEqual(initial.seen, []);
+
+    let titles: string[] = [];
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/")
+        return new Response(nyaaFeed(titles), { status: 200 });
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    const queued = async () =>
+      (
+        await state.pool.query(
+          "select r.units from requests r join titles t on t.id=r.title where r.actor='local' and t.id=$1 order by r.created",
+          [title.id],
+        )
+      ).rows.map((row) => row.units as number[]);
+    const assetCount = async () =>
+      Number(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from assets where title=$1 and season=1",
+            [title.id],
+          )
+        ).rows[0].n,
+      );
+
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.equal((await monitor()).publication_floor, 143);
+    assert.deepEqual(await queued(), []);
+    titles = Array.from(
+      { length: 50 },
+      (_, index) => `Future Floor - Chapter ${index + 1} [English]`,
+    );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), []);
+    assert.equal(await assetCount(), 0);
+    titles = ["Future Floor - Chapter 121 [English]"];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), []);
+    assert.equal(await assetCount(), 0);
+    titles = ["Future Floor - Chapter 144 [English]"];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), [[144]]);
+    assert.equal(await assetCount(), 1);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), [[144]]);
+    assert.equal(await assetCount(), 1);
+    const request144 = (
+      await state.pool.query(
+        "select r.id, s.revision from requests r join searches s on s.request=r.id where r.title=$1 and r.units=$2",
+        [title.id, [144]],
+      )
+    ).rows[0];
+    assert.ok(request144);
+    await state.pool.query(
+      "update searches set phase='expired', expires=now()-interval '1 day' where request=$1",
+      [request144.id],
+    );
+    titles = [
+      "Future Floor - Chapter 144 [English]",
+      "Future Floor - Chapter 145 [English]",
+    ];
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const revived = (
+      await state.pool.query(
+        "select phase, revision from searches where request=$1",
+        [request144.id],
+      )
+    ).rows[0];
+    assert.equal(revived.phase, "searching");
+    assert.equal(Number(revived.revision), Number(request144.revision) + 1);
+    assert.deepEqual(await queued(), [[144], [145]]);
+    assert.equal(await assetCount(), 2);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await queued(), [[144], [145]]);
+    assert.equal(
+      Number(
+        (
+          await state.pool.query("select revision from searches where request=$1", [
+            request144.id,
+          ])
+        ).rows[0].revision,
+      ),
+      Number(request144.revision) + 1,
+      "active reactivated search is deduplicated",
+    );
+  });
+});
+
+test("isolated future-only unknown endpoint baselines historical uploads without flooding", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const title: Title = {
+      id: "manga:future-unknown",
+      name: "Future Unknown",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state);
+    const offer = await requests.handle(
+      "local",
+      crypto.randomUUID(),
+      "Download Future Unknown future only",
+    );
+    assert.match(offer.text, /future chapters only \+ monitor/);
+    await requests.handle("local", crypto.randomUUID(), "yes");
+    let titles: string[] = [];
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/")
+        return new Response(nyaaFeed(titles), { status: 200 });
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    titles = Array.from(
+      { length: 50 },
+      (_, index) => `Future Unknown - Chapter ${index + 1} [English]`,
+    );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const requestsCount = Number(
+      (
+        await state.pool.query("select count(*)::int as n from requests where title=$1", [title.id])
+      ).rows[0].n,
+    );
+    assert.equal(requestsCount, 0);
+    assert.equal(
+      Number(
+        (
+          await state.pool.query("select count(*)::int as n from assets where title=$1", [title.id])
+        ).rows[0].n,
+      ),
+      0,
+    );
+  });
+});
+
+test("isolated late chapter 121 after 30-day expiry reactivates missing acquisition once without reviving cancellation", async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const title: Title = {
+      id: "manga:late-expiry",
+      name: "Late Expiry",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state);
+    const offer = await requests.handle("local", crypto.randomUUID(), "Download Late Expiry");
+    assert.match(offer.text, /1–143 \+ monitor/);
+    const accepted = await requests.handle("local", crypto.randomUUID(), "yes");
+    assert.ok(accepted.request);
+    const request = accepted.request;
+    const monitor = async () =>
+      (
+        await state.pool.query(
+          "select state,seen,publication_floor from book_monitors where actor='local' and title=$1 and season=1",
+          [title.id],
+        )
+      ).rows[0];
+    const initial = await monitor();
+    assert.equal(initial.publication_floor, 143);
+    assert.equal(initial.seen.includes(1), false);
+    assert.equal(initial.seen.includes(121), false);
+    assert.equal(initial.seen.includes(143), false);
+    const cancelledRequest = crypto.randomUUID();
+    await state.tx(async (db) => {
+      await db.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3)",
+        [cancelledRequest, title.id, [121]],
+      );
+      await db.query("insert into searches(request,phase) values($1,'cancelled')", [
+        cancelledRequest,
+      ]);
+      await db.query(
+        "update assets set state='available' where title=$1 and season=1 and unit<>121",
+        [title.id],
+      );
+      await db.query(
+        "update searches set phase='expired',expires=now()-interval '1 day' where request=$1",
+        [request],
+      );
+    });
+    const beforeRevision = (
+      await state.pool.query("select revision from searches where request=$1", [request])
+    ).rows[0].revision as number;
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/")
+        return new Response(nyaaFeed(["Late Expiry - Chapter 121 [English]"]), { status: 200 });
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    const overdue = () =>
+      state.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const revived = (
+      await state.pool.query(
+        "select phase,due<=now() due,expires>now() active,revision from searches where request=$1",
+        [request],
+      )
+    ).rows[0];
+    assert.equal(revived.phase, "searching");
+    assert.equal(revived.due, true);
+    assert.equal(revived.active, true);
+    assert.equal(Number(revived.revision), beforeRevision + 1);
+    assert.equal(
+      (
+        await state.pool.query("select phase from searches where request=$1", [cancelledRequest])
+      ).rows[0].phase,
+      "cancelled",
+    );
+    const requestCount = Number(
+      (
+        await state.pool.query("select count(*)::int as n from requests where title=$1", [title.id])
+      ).rows[0].n,
+    );
+    assert.equal(requestCount, 2, "reactivation must not create a duplicate request");
+    const assetCount = Number(
+      (
+        await state.pool.query("select count(*)::int as n from assets where title=$1", [title.id])
+      ).rows[0].n,
+    );
+    assert.equal(assetCount, 143);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.equal(
+      Number(
+        (
+          await state.pool.query("select revision from searches where request=$1", [request])
+        ).rows[0].revision,
+      ),
+      beforeRevision + 1,
+      "active work is deduplicated on replay",
+    );
+    assert.equal(
+      (
+        await state.pool.query("select phase from searches where request=$1", [cancelledRequest])
+      ).rows[0].phase,
+      "cancelled",
+    );
   });
 });

@@ -65,6 +65,8 @@ export type RankingExplanation = {
     | "edition-conflict"
     | "edition-ambiguous"
     | "technical"
+    | "claim"
+    | "measured"
     | "other";
   summary: string;
   reasons: string[];

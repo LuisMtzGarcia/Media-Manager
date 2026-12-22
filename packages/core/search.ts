@@ -1,13 +1,29 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { Discovery, failure } from "./discovery";
-import { type Hit, type Target, decide, fingerprint, identity } from "./selection";
+import {
+  collectMangaEvidence,
+  type Hit,
+  type Target,
+  decide,
+  fingerprint,
+  identity,
+} from "./selection";
+import {
+  formatMangaUnits,
+  mangaPublication,
+  planMangaCoverage,
+  selectMangaCollection,
+  type MangaCollectionPlan,
+  type MangaEditionMapping,
+} from "./manga";
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 import { isStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
+import { storedMangaQualityByHash } from "./manga-quality-store";
 
 type Search = Target & {
   request: string;
@@ -18,6 +34,8 @@ type Search = Target & {
   revision: number;
   summary: string;
   expired: boolean;
+  mangaPlan?: MangaCollectionPlan;
+  mangaIntent?: string;
 };
 export type Job = {
   request: string;
@@ -87,6 +105,36 @@ export class Searches {
     const rows = decide(s, hits)
       .map((verdict) => bookDecision(s, verdict))
       .slice(0, 300);
+    if (s.mangaCollection && s.mangaPlan) {
+      const planFiles = new Map<string, Record<string, unknown>[]>();
+      for (const selected of s.mangaPlan.selected) {
+        const list = planFiles.get(selected.hitKey) ?? [];
+        if (list.length >= 200) continue;
+        list.push({
+          ...(selected.file ? { file: selected.file } : {}),
+          kind: selected.kind,
+          number: selected.number,
+          coverage: selected.coverage,
+          adds: selected.adds,
+          quality: selected.quality,
+          ...(selected.editionId ? { editionId: selected.editionId } : {}),
+          ...(selected.editionFirst ? { editionFirst: selected.editionFirst } : {}),
+          ...(selected.editionLast ? { editionLast: selected.editionLast } : {}),
+          ...(selected.editionQuality !== undefined
+            ? { editionQuality: selected.editionQuality }
+            : {}),
+        });
+        planFiles.set(selected.hitKey, list);
+      }
+      for (const row of rows) {
+        const files = planFiles.get(row.key);
+        const target = row as unknown as Record<string, unknown>;
+        if (files) target.planFiles = files;
+        target.planMissing = s.mangaPlan.missingUnits;
+        target.planNeeds = s.mangaPlan.needs;
+      }
+      for (const need of s.mangaPlan.needs) notes = [...notes, "PLAN · " + need];
+    }
     const payload = rows.map(({ hit, ...decision }, priority) => ({
       key: decision.key,
       release: hit,
@@ -180,17 +228,61 @@ export class Searches {
       bookEligible.find((r) => r.accepted || r.trusted) ??
       bookEligible[0];
     // Movie selection follows quality order even when a lower-ranked release already has a grant.
-    const option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
+    let option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
+    if (s.mangaCollection) {
+      const next = s.units.length ? Math.min(...s.units) : undefined;
+      const planned = choices
+        .map((row) => ({ row, offer: offers.get(row.key) }))
+        .filter(
+          (entry) =>
+            !!entry.offer &&
+            (next === undefined || !!entry.offer.plan.coverage?.includes(next)),
+        );
+      if (!planned.length) {
+        const needs = s.mangaPlan?.needs ?? [];
+        const missing = formatMangaUnits(s.units);
+        return this.set(
+          s,
+          "waiting",
+          "Uncovered chapters " +
+            missing +
+            ": no verified collection or file candidate." +
+            (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
+            " Retrying daily for up to 30 days. See /history " +
+            s.request.slice(0, 8) +
+            ".",
+          86400,
+        );
+      }
+      planned.sort(
+        (a, b) =>
+          (b.offer?.plan.quality ?? 0) - (a.offer?.plan.quality ?? 0) ||
+          (b.offer?.plan.coverage?.length ?? 0) - (a.offer?.plan.coverage?.length ?? 0) ||
+          a.row.key.localeCompare(b.row.key),
+      );
+      option = planned[0].row;
+    }
     const offer = offers.get(option.key);
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
+    const planCount = Array.isArray(
+      (option.decision as { planFiles?: unknown } | null | undefined)?.planFiles,
+    )
+      ? ((option.decision as { planFiles: unknown[] }).planFiles?.length ?? 0)
+      : 0;
     const prompt = offer
       ? !(option.accepted || option.trusted)
         ? "Review source with /why " +
           key +
           ". Approve once with /approve " +
           key +
-          " to enable this request for this exact book discovery."
+          (planCount
+            ? " to enable this exact selected collection plan (" +
+              planCount +
+              " file" +
+              (planCount === 1 ? "" : "s") +
+              ") for this request."
+            : " to enable this request for this exact book discovery.")
         : !s.enabled
           ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
           : ""
@@ -390,6 +482,54 @@ export class Searches {
       );
       if (staged.rowCount) return;
       try {
+        if (s.data.kind === "manga") {
+          const intent = await client.query(
+            "select scope from manga_intents where actor=$1 and title=$2 and season=$3 and status='confirmed' limit 1",
+            [s.actor, s.data.id, s.season],
+          );
+          if (intent.rows[0]?.scope === "series" && mangaPublication(s.data)) {
+            s.mangaCollection = true;
+            const editionRows = await client.query(
+              "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish,to_char(released,'YYYY-MM-DD') as released from editions where title=$1 and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 order by volume_number,quality desc,id limit 500",
+              [s.data.id],
+            );
+            s.editions = editionRows.rows.map((row) => ({
+              id: String(row.id),
+              format: String(row.format),
+              language: String(row.language),
+              quality: Number(row.quality),
+              volume: Number(row.volume),
+              start: Number(row.start),
+              end: Number(row.finish),
+              released: String(row.released),
+            })) as MangaEditionMapping[];
+            const assetRows = await client.query(
+              "select a.unit,a.state,(a.covered_by is not null) as covered_by,p.state as parent_state,s.edition_id,s.volume_number from assets a left join assets p on p.id=a.covered_by and p.title=a.title and p.season=a.season left join sources s on s.asset=coalesce(p.id,a.id) where a.title=$1 and a.season=$2 and (a.state='available' or a.state='covered') order by a.unit limit 2000",
+              [s.data.id, s.season],
+            );
+            const coverage = planMangaCoverage({
+              title: s.data,
+              editions: s.editions,
+              assets: assetRows.rows
+                .map((row) => ({
+                  unit: Number(row.unit),
+                  state:
+                    String(row.state) === "available" ||
+                    (row.covered_by === true && String(row.parent_state) === "available")
+                      ? "available"
+                      : String(row.state),
+                  ...(row.edition_id ? { editionId: String(row.edition_id) } : {}),
+                  ...(row.volume_number ? { volumeNumber: Number(row.volume_number) } : {}),
+                  ...(row.covered_by === true ? { coveredBy: true } : {}),
+                  ...(row.parent_state
+                    ? { parentAvailable: String(row.parent_state) === "available" }
+                    : {}),
+                }))
+                .filter((row) => row.state === "available"),
+            });
+            s.availableUnits = coverage.installedUnits;
+          }
+        }
         const records = await this.load(s.request, s.data.id);
         if (s.data.kind === "manga") {
           const editions = records
@@ -431,7 +571,61 @@ export class Searches {
           const { hits, notes } = full
             ? { hits: [], notes: ["Curated manifest covers all missing units"] }
             : await this.discovery.collect(id, s, check);
-          if (!(await this.save(s, [...authorizedHits(s, records, hits), ...hits], notes))) return;
+          const combined = [...authorizedHits(s, records, hits), ...hits];
+          if (s.data.kind === "manga") {
+            try {
+              const hashes = combined
+                .map((hit) => hit.sha256)
+                .filter((hash): hash is string => typeof hash === "string");
+              if (hashes.length) {
+                const profiles = await storedMangaQualityByHash(client, {
+                  titleId: s.data.id,
+                  hashes,
+                });
+                for (const hit of combined) {
+                  if (!hit.sha256) continue;
+                  const options = (profiles.get(hit.sha256) ?? []).filter(
+                    (profile) =>
+                      !hit.coverage?.length ||
+                      !profile.units.length ||
+                      profile.units.some((unit) => hit.coverage?.includes(unit)),
+                  );
+                  const chosen =
+                    options.find((profile) => profile.status === "measured") ??
+                    options.find((profile) => profile.status === "review") ??
+                    options.find((profile) => profile.status === "unverified") ??
+                    options.find((profile) => profile.status === "ineligible");
+                  if (!chosen) continue;
+                  hit.measured = {
+                    policy: chosen.policy,
+                    status: chosen.status,
+                    profileHash: chosen.profileHash,
+                    ...(chosen.score !== undefined ? { score: chosen.score } : {}),
+                    ...(chosen.confidence ? { confidence: chosen.confidence } : {}),
+                    ...(chosen.reviewReasons.length
+                      ? { reviewReasons: chosen.reviewReasons }
+                      : {}),
+                  };
+                }
+              }
+            } catch {
+              // Measured evidence is advisory; missing/unsupported profiles leave
+              // first-intake claim-only selection untouched.
+            }
+          }
+          if (s.mangaCollection) {
+            const evidence = collectMangaEvidence(s, combined);
+            const desired = Array.isArray(s.requested) && s.requested.length ? s.requested : s.units;
+            s.mangaPlan = selectMangaCollection({
+              desiredUnits: desired,
+              availableUnits: s.availableUnits ?? [],
+              candidates: evidence.candidates,
+              unresolved: evidence.unresolved,
+              bonus: evidence.bonus,
+              limit: 500,
+            });
+          }
+          if (!(await this.save(s, combined, notes))) return;
         }
         await this.choose(s, records);
       } catch (e) {

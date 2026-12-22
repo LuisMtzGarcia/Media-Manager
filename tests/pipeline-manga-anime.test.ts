@@ -133,6 +133,10 @@ class MemoryDB {
   readonly messages = new Map<string, Reply>();
   readonly requests: RequestRow[] = [];
   readonly follows: FollowRow[] = [];
+  readonly mangaIntents = new Map<
+    string,
+    { actor: string; title: string; season: number; scope: string; chapter: number | null; status: string; request?: string }
+  >();
   readonly searches = new Map<string, SearchRow>();
   readonly discoveries = new Map<string, DiscoveryRow>();
   readonly trustedSources = new Set<string>();
@@ -1517,6 +1521,55 @@ class MemoryDB {
       return this.ok([], 1);
     }
 
+    if (lower.startsWith("select scope from manga_intents where actor=$1")) {
+      const row = this.mangaIntents.get(
+        [String(p[0]), String(p[1]), String(p[2])].join("|"),
+      );
+      return row ? this.ok([{ scope: row.scope }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("insert into manga_intents")) {
+      const actor = String(p[0]);
+      const title = String(p[1]);
+      const season = Number(p[2]);
+      const mapKey = `${actor}|${title}|${season}`;
+      const existing = this.mangaIntents.get(mapKey);
+      const confirmed = lower.includes("'confirmed',$6");
+      if (!confirmed) {
+        if (existing?.status !== "confirmed")
+          this.mangaIntents.set(mapKey, {
+            actor,
+            title,
+            season,
+            scope: String(p[3]),
+            chapter: p[4] === null || p[4] === undefined ? null : Number(p[4]),
+            status: "offered",
+          });
+        return this.ok([], 1);
+      }
+      const requested = p[5] !== null && p[5] !== undefined ? String(p[5]) : undefined;
+      const keepConfirmed = existing?.status === "confirmed" && !requested;
+      const row = {
+        actor,
+        title,
+        season,
+        scope: keepConfirmed ? (existing?.scope ?? String(p[3])) : String(p[3]),
+        chapter: keepConfirmed
+          ? (existing?.chapter ?? null)
+          : p[4] === null || p[4] === undefined
+            ? null
+            : Number(p[4]),
+        status: "confirmed",
+        request: requested ?? existing?.request,
+      };
+      this.mangaIntents.set(mapKey, row);
+      return this.ok([{ request: row.request ?? null }], 1);
+    }
+    if (lower.startsWith("update manga_intents set status='cancelled'")) {
+      const row = this.mangaIntents.get(`${String(p[0])}|${String(p[1])}|${String(p[2])}`);
+      if (!row || row.status !== "offered") return this.ok([], 0);
+      row.status = "cancelled";
+      return this.ok([], 1);
+    }
     throw Error(`unexpected synthetic SQL: ${sql}`);
   }
 }
@@ -1897,7 +1950,7 @@ test("synthetic manga chapters acquire in order, publish through Komga and rejec
   const ask = (text: string, actor = "local", messageId?: string) =>
     requests.handle(actor, messageId ?? `manga-${++mid}`, text);
 
-  const initial = await ask("Download Lantern Chapters");
+  const initial = await ask("Download Lantern Chapters sample");
   assert.match(initial.text, /1–3/);
   const confirmed = await ask("yes");
   const oldRequest = confirmed.request;
@@ -1911,7 +1964,7 @@ test("synthetic manga chapters acquire in order, publish through Komga and rejec
       [3, "needs_source"],
     ],
   );
-  const duplicate = await ask("Download Lantern Chapters");
+  const duplicate = await ask("Download Lantern Chapters sample");
   assert.match(duplicate.text, /1–3/);
   assert.match((await ask("yes")).text, /Already requested/);
   assert.equal(db.requests.length, 1);

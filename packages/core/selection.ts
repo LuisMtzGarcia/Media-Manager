@@ -1,6 +1,25 @@
 import { digest } from "./state";
 import { catalog, normalize, type Title } from "./catalog";
-import { packChapters } from "./book-feed-match";
+import {
+  canonicalBookFile,
+  packChapters,
+  parseMangaFile,
+  parseMangaRelease,
+  wrongLanguage,
+} from "./book-feed-match";
+import {
+  eligibleMangaEditions,
+  type MangaCollectionBonus,
+  type MangaCollectionCandidate,
+  type MangaCollectionNeed,
+  type MangaEditionMapping,
+  verifiedMangaVolume,
+} from "./manga";
+import {
+  mangaListingOrderKey,
+  mangaQualitySummary,
+} from "./manga-selection";
+import { MANGA_QUALITY_POLICY } from "./manga-quality";
 import {
   audioPreferenceRank,
   evaluateMovieAudioPreference,
@@ -22,6 +41,9 @@ export type Target = {
   requested?: number[];
   volumes?: Map<string, { first: number; last: number; number: number }>;
   preferences?: MoviePreferences;
+  editions?: MangaEditionMapping[];
+  mangaCollection?: boolean;
+  availableUnits?: number[];
 };
 export type Hit = {
   provider: string;
@@ -42,6 +64,8 @@ export type Hit = {
   extra?: boolean;
   volume?: { first: number; last: number; number: number };
   quality?: number;
+  sha256?: string;
+  measured?: MangaMeasuredQuality;
   // Reliable release metadata for ranking. Subtitle availability is never an input.
   source?: string;
   bitrateKbps?: number;
@@ -51,6 +75,15 @@ export type Hit = {
   // Structured audio evidence supplied by an authorized/probed source.
   audioLanguages?: string[];
   originalAudio?: boolean;
+};
+export type MangaMeasuredQuality = {
+  policy: string;
+  status: "measured" | "review" | "unverified" | "ineligible" | "rejected";
+  profileHash: string;
+  score?: number;
+  confidence?: string;
+  reviewReasons?: string[];
+  reasons?: string[];
 };
 export type Verdict = {
   key: string;
@@ -180,9 +213,18 @@ function qualityDetails(
     bd = /\b(?:blu[- .]?ray|bd|bdrip)\b/.test(n);
   let score: number;
   let summary: string;
+  let reasons = ["non-movie policy unchanged"];
   if (t.kind === "manga") {
-    score = (/digital/i.test(n) ? 40 : 0) + (/\bv(?:ol)?\.?\s*\d/i.test(n) ? 20 : 0);
-    summary = "manga · " + (/digital/i.test(n) ? "digital" : "scan") + " edition";
+    const policy = mangaQualitySummary(h);
+    return {
+      quality: policy.quality,
+      ranking: {
+        score: policy.quality,
+        band: policy.band,
+        summary: policy.summary,
+        reasons: policy.reasons,
+      },
+    };
   } else if (t.kind === "comic") {
     score = /digital/i.test(n) ? 10 : 0;
     summary = "comic · " + (score ? "digital" : "standard") + " edition";
@@ -201,10 +243,201 @@ function qualityDetails(
       score,
       band: "other",
       summary,
-      reasons: ["non-movie policy unchanged"],
+      reasons,
     },
   };
 }
+function mangaDay() {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Mexico_City" }).format(new Date());
+}
+
+function mangaFileQuality(t: Title, h: Hit, _file?: string, unit?: number) {
+  if (h.measured && unit !== undefined && h.coverage?.length && !h.coverage.includes(unit))
+    return 0;
+  return t.kind === "manga" ? mangaQualitySummary(h).quality : evaluateQuality(t, h).quality;
+}
+
+export type MangaHitEvidence = {
+  candidates: MangaCollectionCandidate[];
+  unresolved: MangaCollectionNeed[];
+  bonus: MangaCollectionBonus[];
+};
+
+export function mangaFileEvidence(target: Target, h: Hit): MangaHitEvidence {
+  const t = target.data;
+  const candidates: MangaCollectionCandidate[] = [];
+  const unresolved: MangaCollectionNeed[] = [];
+  const bonus: MangaCollectionBonus[] = [];
+  if (t.kind !== "manga" || h.grant) return { candidates, unresolved, bonus };
+  if (h.language !== undefined && h.language !== "en")
+    return { candidates, unresolved, bonus };
+  const files = Array.isArray(h.files) ? h.files : [];
+  const english = h.language === "en" || (h as { english?: unknown }).english === true;
+  if (!english && files.length) {
+    unresolved.push({
+      kind: "release",
+      release: h.name.slice(0, 120),
+      reason: "English file evidence is missing for " + h.name.slice(0, 80) + ".",
+    });
+    return { candidates, unresolved, bonus };
+  }
+  const editions = eligibleMangaEditions(target.editions, mangaDay());
+  const hitKey = fingerprint(h);
+  const parsedFiles = files.length
+    ? files.flatMap((file) => {
+        const canonical = canonicalBookFile(file);
+        if (!canonical || wrongLanguage(canonical)) return [];
+        const parsed = parseMangaFile(t, canonical);
+        return parsed ? [parsed] : [];
+      })
+    : (() => {
+        const parsed = parseMangaRelease(t, h.name);
+        return parsed ? [parsed] : [];
+      })();
+  if (!files.length && !parsedFiles.length && /\bv(?:ol(?:ume)?)?\.?\s*\d+\s*-\s*v?\d+/i.test(h.name)) {
+    unresolved.push({
+      kind: "release",
+      release: h.name.slice(0, 120),
+      reason:
+        "Release " +
+        h.name.slice(0, 80) +
+        " contains a volume range without an exact file list; ranges are not inferred.",
+    });
+    return { candidates, unresolved, bonus };
+  }
+  const grouped = new Map<string, MangaCollectionCandidate[]>();
+  for (const parsed of parsedFiles) {
+    if (parsed.kind === "range") {
+      unresolved.push({
+        kind: "range",
+        file: parsed.canonical.slice(0, 140),
+        release: h.name.slice(0, 120),
+        reason:
+          parsed.target +
+          " range file " +
+          (parsed.canonical.split("/").at(-1) ?? parsed.canonical).slice(0, 80) +
+          " is not inferred; exact files or a verified edition mapping are required.",
+      });
+      continue;
+    }
+    if (parsed.kind === "bonus") {
+      bonus.push({
+        file: parsed.canonical.split("/").at(-1) ?? parsed.canonical,
+        release: h.name.slice(0, 120),
+        kind: parsed.target,
+        whole: parsed.whole,
+        decimal: parsed.decimal,
+      });
+      continue;
+    }
+    const file = parsed.canonical;
+    const archiveFile = files.length ? file : undefined;
+    if (parsed.kind === "chapter") {
+      const candidate: MangaCollectionCandidate = {
+        key: hitKey + ":chapter:" + parsed.number + (files.length ? ":" + file : ""),
+        hitKey,
+        ...(archiveFile ? { file: archiveFile } : {}),
+        kind: "chapter",
+        number: parsed.number,
+        coverage: [parsed.number],
+        quality: mangaFileQuality(t, h, file, parsed.number),
+        claimOrderKey: mangaListingOrderKey(h, file),
+      };
+      const list = grouped.get("chapter:" + parsed.number) ?? [];
+      list.push(candidate);
+      grouped.set("chapter:" + parsed.number, list);
+      continue;
+    }
+    const resolved = verifiedMangaVolume(editions, parsed.number);
+    const leaf = file.split("/").at(-1) ?? file;
+    if (resolved.ambiguous?.length) {
+      unresolved.push({
+        kind: "volume",
+        number: parsed.number,
+        file: leaf.slice(0, 120),
+        release: h.name.slice(0, 120),
+        reason:
+          "Volume " +
+          parsed.number +
+          " has ambiguous verified English edition mappings (" +
+          resolved.ambiguous.map((mapping) => mapping.id + ":" + mapping.start + "-" + mapping.end).join(", ") +
+          ").",
+      });
+      continue;
+    }
+    const mapping = resolved.mapping;
+    if (!mapping) {
+      unresolved.push({
+        kind: "volume",
+        number: parsed.number,
+        file: leaf.slice(0, 120),
+        release: h.name.slice(0, 120),
+        reason:
+          "Volume " +
+          parsed.number +
+          " (" +
+          leaf.slice(0, 80) +
+          ") has no verified English edition mapping.",
+      });
+      continue;
+    }
+    const coverage: number[] = [];
+    for (let unit = mapping.start; unit <= mapping.end; unit++) coverage.push(unit);
+    const candidate: MangaCollectionCandidate = {
+      key: hitKey + ":volume:" + parsed.number + (files.length ? ":" + file : ""),
+      hitKey,
+      ...(archiveFile ? { file: archiveFile } : {}),
+      kind: "volume",
+      number: parsed.number,
+      coverage,
+      quality: mangaFileQuality(t, h, file, parsed.number),
+      claimOrderKey: mangaListingOrderKey(h, file),
+      editionId: mapping.id,
+      editionQuality: mapping.quality,
+      editionFirst: mapping.start,
+      editionLast: mapping.end,
+    };
+    const list = grouped.get("volume:" + parsed.number) ?? [];
+    list.push(candidate);
+    grouped.set("volume:" + parsed.number, list);
+  }
+  for (const [key, list] of grouped) {
+    const distinct = [...new Map(list.map((entry) => [entry.file ?? "", entry])).values()];
+    if (distinct.length !== 1) {
+      const [kind, number] = key.split(":");
+      unresolved.push({
+        kind: kind === "volume" ? "volume" : "chapter",
+        number: Number(number),
+        release: h.name.slice(0, 120),
+        reason:
+          "Duplicate " +
+          (kind === "volume" ? "volume " : "chapter ") +
+          number +
+          " files in " +
+          h.name.slice(0, 80) +
+          " are ambiguous and were not selected.",
+      });
+      continue;
+    }
+    candidates.push(distinct[0]);
+  }
+  return { candidates, unresolved, bonus };
+}
+
+export function collectMangaEvidence(target: Target, hits: Hit[]) {
+  const candidates: MangaCollectionCandidate[] = [];
+  const unresolved: MangaCollectionNeed[] = [];
+  const bonus: MangaCollectionBonus[] = [];
+  for (const hit of hits) {
+    if (hit.grant) continue;
+    const evidence = mangaFileEvidence(target, hit);
+    candidates.push(...evidence.candidates);
+    unresolved.push(...evidence.unresolved);
+    bonus.push(...evidence.bonus);
+  }
+  return { candidates, unresolved, bonus };
+}
+
 function multipleRuns(t: Title) {
   const names = new Set([t.name, ...t.aliases].map(normalize).filter(Boolean));
   return catalog.some(
@@ -286,6 +519,15 @@ function inspect(target: Target, h: Hit): Verdict {
         : {}),
     };
   }
+  const measured = h.measured;
+  if (
+    t.kind === "manga" &&
+    measured &&
+    measured.policy === MANGA_QUALITY_POLICY &&
+    /^[a-f0-9]{64}$/.test(measured.profileHash ?? "") &&
+    (measured.status === "ineligible" || measured.status === "rejected")
+  )
+    bad("measured evidence rejected: explicit contradiction or integrity failure");
   const cut = qualityInfo.ranking.evidence?.cut;
   const savedCut =
     t.kind === "movie" &&
@@ -394,7 +636,23 @@ function inspect(target: Target, h: Hit): Verdict {
         }
         ranges = ranges.filter(([first, last]) => first >= 1 && last >= first && last <= 100000);
       }
-      if (t.kind === "manga" && vol) {
+      if (t.kind === "manga" && target.mangaCollection) {
+        const evidence = mangaFileEvidence(target, h);
+        const coverage = new Set(evidence.candidates.flatMap((candidate) => candidate.coverage));
+        match = units.filter((unit) => coverage.has(unit));
+        for (const need of evidence.unresolved) reasons.push(need.reason);
+        for (const item of evidence.bonus)
+          reasons.push(
+            "bonus " +
+              item.kind +
+              " " +
+              item.whole +
+              "." +
+              item.decimal +
+              " kept separate from numbered coverage",
+          );
+        if (!coverage.size) reasons.push("verify chapter coverage");
+      } else if (t.kind === "manga" && vol) {
         // Volume/chapter packs are only navigable through explicit individual
         // chapter files. Never claim coverage from the volume or title ranges.
         const backed = new Set(packChapters(t, Array.isArray(h.files) ? h.files : []).keys());
@@ -473,6 +731,9 @@ export function decide(t: Target, hits: Hit[]) {
         Number(!!a.hit.extra) - Number(!!b.hit.extra) ||
         (a.hit.selected ?? a.hit.bytes ?? Infinity) - (b.hit.selected ?? b.hit.bytes ?? Infinity) ||
         Number(b.hit.provider === "pixeldrain") - Number(a.hit.provider === "pixeldrain") ||
+        (t.data.kind === "manga"
+          ? mangaListingOrderKey(a.hit).localeCompare(mangaListingOrderKey(b.hit))
+          : 0) ||
         a.key.localeCompare(b.key),
     );
   const seen = new Set<string>();

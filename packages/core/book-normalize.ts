@@ -9,6 +9,7 @@ import {
   parseComicInfo,
   validateImagePage,
 } from "./books";
+import { parseMangaPageLabelRange } from "./manga-quality-measure";
 
 type Page = { parent: string; base: string; bytes: Buffer };
 
@@ -385,7 +386,14 @@ export async function normalizeBook(
     const page = ordered[index];
     const ext = await validateImagePage(page.bytes, page.base.toLowerCase());
     const suffix = ext === "jpeg" ? "jpg" : ext;
-    files[String(index + 1).padStart(4, "0") + "." + suffix] = page.bytes;
+    const labelRange = parseMangaPageLabelRange(page.base);
+    const label = labelRange
+      ? "-p" +
+        String(labelRange.first).padStart(3, "0") +
+        "-" +
+        String(labelRange.last).padStart(3, "0")
+      : "";
+    files[String(index + 1).padStart(4, "0") + label + "." + suffix] = page.bytes;
   }
   files["ComicInfo.xml"] = strToU8(comicInfoXml(title.name, title.year, unit, ordered.length, language));
   return packBook(files);

@@ -3,6 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { catalog, normalize, parse, resolve, type Title } from "./catalog";
+import { syncAllVerifiedEditions, syncVerifiedEditions } from "./verified-editions";
 import { Queue } from "bullmq";
 export const digest = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 const migrationAliases: Record<string, { name: string; table: string; columns: string[] }> = {
@@ -91,6 +92,7 @@ export class State {
         const found = await db.query("select id from titles where id=$1", [t.id]);
         if (!found.rowCount) await this.put(db, t);
       }
+      await syncAllVerifiedEditions(db);
     });
   }
   async put(db: PoolClient, t: Title) {
@@ -100,6 +102,7 @@ export class State {
     ]);
     for (const a of [t.name, ...t.aliases])
       await db.query("insert into aliases values($1,$2) on conflict do nothing", [t.id, normalize(a)]);
+    await syncVerifiedEditions(db, t);
   }
   async search(db: PoolClient, text: string) {
     const q = normalize(parse(text).query);

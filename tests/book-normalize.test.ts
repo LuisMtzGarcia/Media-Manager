@@ -100,6 +100,24 @@ test("orders nested natural page names numerically and accepts generic page name
   assert.equal(inspected.pages, 2);
 });
 
+test("preserves explicit page-label spread ranges in normalized page names", async () => {
+  const pages = [await jpeg("#102030"), await jpeg("#405060"), await jpeg("#708090")];
+  const source = cbz({
+    "One Piece v01 c001/001.jpg": pages[0],
+    "One Piece v01 c001/002-003.jpg": pages[1],
+    "One Piece v01 c001/004.jpg": pages[2],
+  });
+  const files = unzipSync(await normalizeBook(source, onePiece, 1, true));
+  assert.deepEqual(Object.keys(files).sort(), [
+    "0001.jpg",
+    "0002-p002-003.jpg",
+    "0003.jpg",
+    "ComicInfo.xml",
+  ]);
+  assert.deepEqual(Buffer.from(files["0002-p002-003.jpg"]), pages[1]);
+  assert.equal((await inspectBook(Buffer.from(zipSync(files)))).pages, 3);
+});
+
 test("accepts a catalog alias as matching filename evidence but always emits the canonical series", async () => {
   const title: Title = {
     id: "amazing",

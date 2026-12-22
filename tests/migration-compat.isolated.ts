@@ -74,6 +74,12 @@ function makeFixtures(): Fixtures {
       recursive: true,
       force: true,
     });
+    for (const fixture of [base, combined, ce80eed]) {
+      cpSync(path.join(repoRoot, "data"), path.join(fixture, "data"), {
+        recursive: true,
+        force: true,
+      });
+    }
     const legacySql = execFileSync(
       "git",
       ["show", `${legacyCommit}:migrations/0107_movie_preferences.sql`],

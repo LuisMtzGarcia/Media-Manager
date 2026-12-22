@@ -103,6 +103,7 @@ test("manga lookup verifies Yu Yu Hakusho identity, aliases and finite original 
   assert.equal(title.kind, "manga");
   assert.equal(title.finished, true);
   assert.equal(title.released, 175);
+  assert.deepEqual(title.publication, { through: 175, finished: true, source: "mangabaka" });
   assert.ok(title.aliases.includes("YuYu Hakusho"));
   assert.ok(title.aliases.includes("Yuu Yuu Hakusho"));
   assert.ok(title.aliases.includes("Yuu☆Yuu☆Hakusho"));
@@ -121,6 +122,7 @@ test("manga lookup puts exact Kagurabachi first and omits ongoing totals and vol
   assert.equal(titles[0].finished, false);
   assert.equal(titles[0].released, undefined);
   assert.equal(Object.hasOwn(titles[0], "released"), false);
+  assert.deepEqual(titles[0].publication, { through: 143, finished: false, source: "mangabaka" });
   assert.ok(titles[0].aliases.includes("カグラバチ"));
   assert.ok(titles[0].aliases.includes("KAGURABACHI"));
   assert.ok(!titles[0].aliases.includes("Kagurabachi"));
@@ -205,11 +207,13 @@ test("manga lookup only marks reliable completion states and finite chapter coun
   )) as BookTitle[];
   assert.equal(unknown[0].finished, true);
   assert.equal(Object.hasOwn(unknown[0], "released"), false);
+  assert.equal(Object.hasOwn(unknown[0], "publication"), false);
   const hiatus = (await new Metadata("mangabaka", mangaHttp(rows, "Hiatus Series").http).search(
     "Hiatus Series",
   )) as BookTitle[];
   assert.equal(Object.hasOwn(hiatus[0], "finished"), false);
   assert.equal(Object.hasOwn(hiatus[0], "released"), false);
+  assert.equal(Object.hasOwn(hiatus[0], "publication"), false);
 });
 
 test("manga lookup reports negatives and provider failures without inventing matches", async () => {

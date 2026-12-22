@@ -36,7 +36,12 @@ type AssetRow = {
   bytes?: string | number | null;
   covered_by?: string | null;
 };
-type SourceRow = { asset: string; source_name: string; edition_id?: string | null };
+type SourceRow = {
+  asset: string;
+  source_name: string;
+  edition_id?: string | null;
+  volume_number?: number | null;
+};
 type StepRow = { asset: string; request: string; state: string };
 type PostTransferRow = { asset: string; request: string; state: string; error?: string | null };
 type EditionRow = {
@@ -161,8 +166,13 @@ class MemoryState {
     return asset;
   }
 
-  addSource(asset: string, source_name: string, edition_id?: string) {
-    this.sources.push({ asset, source_name, ...(edition_id ? { edition_id } : {}) });
+  addSource(asset: string, source_name: string, edition_id?: string, volume_number?: number) {
+    this.sources.push({
+      asset,
+      source_name,
+      ...(edition_id ? { edition_id } : {}),
+      ...(volume_number ? { volume_number } : {}),
+    });
   }
 
   addStep(asset: string, request: string, state: string) {
@@ -289,6 +299,9 @@ class MemoryState {
             bytes: asset.bytes ?? null,
             source_name: source?.source_name ?? null,
             edition_id: source?.edition_id ?? null,
+            volume_number: source?.volume_number ?? null,
+            covered_by: !!asset.covered_by,
+            parent_state: parent?.state ?? null,
             step_state: step?.state ?? null,
             post_state: post?.state ?? null,
             post_error: post?.error ?? null,
@@ -1226,6 +1239,118 @@ test("collection keeps sparse volume chapters sparse and never infers coverage f
 
   assert.equal(state.domainSnapshot(), before);
   assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection reports only installed chapter 120 as missing 1-119 with unresolved latest", async () => {
+  const state = new MemoryState();
+  state.titles.set("only-120", {
+    id: "only-120",
+    name: "Only Latest",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+  });
+  const request = state.addRequest("local", "only-120", 1, [120]);
+  state.addSearch(request, 1, 10);
+  const asset = state.addAsset({
+    title: "only-120",
+    season: 1,
+    unit: 120,
+    state: "available",
+    bytes: "50000000",
+  });
+  state.addSource(asset.id, PRIVATE_SOURCE + "/Only Latest c120.cbz");
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const reply = await requests.handle("local", "only-120-1", "/collection only-120");
+  assert.match(reply.text, /Desired 1-120 · installed 120 · pending none · missing 1-119/);
+  assert.match(reply.text, /Latest published chapter is unresolved/);
+  assert.match(reply.text, /not confirmed complete/);
+  assert.ok(!/collection complete/i.test(reply.text));
+  assert.ok(!/Missing unit 12[1-9]|Missing unit 1[3-9][0-9]/.test(reply.text));
+  assert.ok(!reply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+});
+
+test("collection plans verified volumes 1-65 plus files 66-120 against published 143 without duplicate 120", async () => {
+  const state = new MemoryState();
+  const title = "volume-publication";
+  state.titles.set(title, {
+    id: title,
+    name: "Verified Volumes",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  });
+  const units = Array.from({ length: 120 }, (_, index) => index + 1);
+  const request = state.addRequest("local", title, 1, units);
+  state.addSearch(request, 1, 10);
+  for (let number = 1; number <= 64; number++) {
+    state.editions.push({
+      title,
+      id: "v" + number,
+      format: "volume",
+      language: "en",
+      quality: 85,
+      volume_number: number,
+      first_unit: number,
+      last_unit: number,
+      released: "2020-01-01",
+    });
+  }
+  state.editions.push({
+    title,
+    id: "v65",
+    format: "volume",
+    language: "en",
+    quality: 85,
+    volume_number: 65,
+    first_unit: 65,
+    last_unit: 120,
+    released: "2020-01-01",
+  });
+  for (let number = 1; number <= 65; number++) {
+    const asset = state.addAsset({
+      title,
+      season: 1,
+      unit: number,
+      state: "available",
+      bytes: "50000000",
+    });
+    state.addSource(asset.id, PRIVATE_SOURCE + "/Verified Volumes v" + number + ".cbz", "v" + number, number);
+  }
+  for (let unit = 66; unit <= 120; unit++) {
+    const asset = state.addAsset({
+      title,
+      season: 1,
+      unit,
+      state: "available",
+      bytes: "5000000",
+    });
+    state.addSource(asset.id, PRIVATE_SOURCE + "/Verified Volumes c" + unit + ".cbz");
+  }
+  const before = state.domainSnapshot();
+  const requests = new Requests(state as unknown as State);
+  const reply = await requests.handle("local", "volume-publication-1", "/collection " + title);
+  assert.match(
+    reply.text,
+    /Desired 1-143 · installed 1-120 · pending none · missing 121-143/,
+  );
+  assert.match(
+    reply.text,
+    /Publication independently verified through 143 \(ongoing via mangabaka\) · 23 published chapter\(s\) missing; coverage incomplete\./,
+  );
+  assert.ok(!/collection complete/i.test(reply.text));
+  assert.ok(!/Missing unit 120\b/.test(reply.text));
+  assert.match(reply.text, /Missing unit 121:/);
+  assert.ok(!reply.text.includes(PRIVATE_SOURCE));
+  assert.equal(state.domainSnapshot(), before);
+  assert.ok(state.domainStatements().every((entry) => /^select /i.test(entry.sql)));
+  const ownedSql = state.statements.find((entry) => /from assets a/i.test(entry.sql))?.sql ?? "";
+  assert.match(ownedSql, /s\.volume_number/);
+  assert.match(ownedSql, /a\.covered_by is not null/);
 });
 
 test("collection limits cap desired units, queries and output for oversized titles", async () => {

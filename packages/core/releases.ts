@@ -9,6 +9,7 @@ import { bounded } from "./providers";
 import { coverage } from "./books";
 import { log } from "./log";
 import { parseStoredMoviePreferences, type MoviePreferences } from "./movie-preferences";
+import { syncVerifiedEditions } from "./verified-editions";
 const number = z.number().int().positive().max(100000);
 const edition = z
   .object({
@@ -330,6 +331,8 @@ type BookMonitorRow = {
   complete: boolean;
   auto_acquire: boolean;
   pack_state: unknown;
+  publication_floor?: number | null;
+  future_only?: boolean;
 };
 type PackProgress = {
   membership: Map<string, Set<number>>;
@@ -337,6 +340,7 @@ type PackProgress = {
   mode?: "follow" | "upgrade";
   cutoff?: number;
   cursor: number;
+  observed?: boolean;
 };
 function parsePackState(value: unknown): PackProgress {
   let raw: unknown = value;
@@ -352,6 +356,7 @@ function parsePackState(value: unknown): PackProgress {
   let mode: "follow" | "upgrade" | undefined;
   let cutoff: number | undefined;
   let cursor = 0;
+  let observed = false;
   if (raw && typeof raw === "object") {
     const state = raw as {
       packs?: unknown;
@@ -359,7 +364,9 @@ function parsePackState(value: unknown): PackProgress {
       mode?: unknown;
       cutoff?: unknown;
       cursor?: unknown;
+      observed?: unknown;
     };
+    if (state.observed === true) observed = true;
     if (
       typeof state.cursor === "number" &&
       Number.isSafeInteger(state.cursor) &&
@@ -397,6 +404,7 @@ function parsePackState(value: unknown): PackProgress {
     ...(mode ? { mode } : {}),
     ...(cutoff !== undefined ? { cutoff } : {}),
     cursor,
+    observed,
   };
 }
 function packCursor(value: unknown) {
@@ -446,6 +454,7 @@ export class Releases {
         ).rows[0]?.data;
         if (!title || title.generated || !["comic", "manga"].includes(title.kind))
           throw Error("INVALID_SERIES");
+        await syncVerifiedEditions(db, title);
         for (const e of entry.editions) {
           const updated = await db.query(
             "insert into editions values($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(title,id) do update set quality=excluded.quality,released=excluded.released where editions.first_unit=excluded.first_unit and editions.last_unit=excluded.last_unit and editions.format=excluded.format and editions.language=excluded.language and editions.volume_number is not distinct from excluded.volume_number",
@@ -474,13 +483,27 @@ export class Releases {
           );
         title.units = units;
         title.released = units.length;
+        const hasEnglishChapter = all.some(
+          (e) =>
+            e.format === "chapter" &&
+            /^en(-|$)/i.test(e.language) &&
+            e.released <= today(),
+        );
+        const hasEnglishVolume = all.some(
+          (e) =>
+            e.format === "volume" &&
+            /^en(-|$)/i.test(e.language) &&
+            e.released <= today(),
+        );
+        const ongoing =
+          title.finished === false || title.publication?.finished === false;
+        const explicitVolumesOnly = title.volumesOnly === true;
         title.volumesOnly =
           title.kind === "manga" &&
-          !all.some(
-            (e) => e.format === "chapter" && e.language.startsWith("en") && e.released <= today(),
-          );
+          (explicitVolumesOnly || (!ongoing && !hasEnglishChapter && hasEnglishVolume));
         if (title.volumesOnly)
           title.firstVolume = units.filter((x) => choice.get(x) === choice.get(units[0]));
+        else delete title.firstVolume;
         await this.state.put(db, title);
       }
     });
@@ -547,7 +570,7 @@ export class Releases {
     );
     const monitor: BookMonitorRow | undefined = (
       await db.query(
-        "select state,seen,complete,auto_acquire,pack_state from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        "select state,seen,complete,auto_acquire,pack_state,publication_floor,future_only from book_monitors where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
@@ -577,9 +600,92 @@ export class Releases {
       );
       return;
     }
-    const feed = snapshot?.units ?? [];
+    const feed = [...new Set((snapshot?.units ?? []).filter((unit) => unit > 0 && unit <= 100000))].sort(
+      (a, b) => a - b,
+    );
     const standalone = new Set(snapshot?.standalone ?? feed);
     const progress = parsePackState(monitor.pack_state);
+    const reactivateMissing = async (units: number[]) => {
+      const observedUnits = [...new Set(units)]
+        .filter((unit) => unit > 0 && unit <= 100000)
+        .sort((a, b) => a - b)
+        .slice(0, 1000);
+      if (!observedUnits.length) return;
+      const expired = await db.query(
+        "select s.request id from searches s join requests r on r.id=s.request where s.phase='expired' and r.actor=$1 and r.title=$2 and r.season=$3 and exists(select 1 from assets a where a.title=r.title and a.season=r.season and a.state='needs_source' and a.unit=any(r.units) and a.unit=any($4::int[])) order by s.request limit 20 for update of s skip locked",
+        [row.actor, row.title, row.season, observedUnits],
+      );
+      for (const expiredRow of expired.rows) {
+        const updated = await db.query(
+          "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary=$2,expires=now()+interval '30 days' where request=$1 and phase='expired'",
+          [expiredRow.id, "New feed evidence for uncovered chapters. Search re-queued."],
+        );
+        if (updated.rowCount)
+          await db.query(
+            "insert into search_log(request,code,detail) values($1,'RETRY',$2)",
+            [expiredRow.id, "New feed evidence for uncovered chapters re-queued."],
+          );
+      }
+    };
+    if (monitor.future_only) {
+      const floor =
+        typeof monitor.publication_floor === "number" &&
+        Number.isSafeInteger(monitor.publication_floor) &&
+        monitor.publication_floor > 0
+          ? monitor.publication_floor
+          : undefined;
+      const seenSet = new Set(seen);
+      let observed = floor !== undefined || progress.observed === true || seenSet.size > 0;
+      let candidates: number[] = [];
+      if (!observed) {
+        if (feed.length) observed = true;
+      } else {
+        const lower = Math.max(progress.cutoff ?? 0, floor ?? 0);
+        candidates = feed.filter((unit) => !seenSet.has(unit) && unit > lower);
+      }
+      let request: string | undefined;
+      if (candidates.length) {
+        request = (
+          await scheduleUnits(
+            db,
+            t,
+            row.actor,
+            row.season,
+            candidates,
+            true,
+            monitor.auto_acquire,
+          )
+        ).request;
+      }
+      await reactivateMissing(feed);
+      for (const unit of feed) seenSet.add(unit);
+      const merged = [...seenSet].sort((a, b) => a - b);
+      const cutoff = Math.max(
+        progress.cutoff ?? 0,
+        floor ?? 0,
+        ...(observed ? merged.slice(-1) : []),
+      );
+      const nextPackState = JSON.stringify({
+        packs: Object.fromEntries(
+          [...progress.membership.entries()].map(([packKey, units]) => [
+            packKey,
+            [...units].sort((a, b) => a - b),
+          ]),
+        ),
+        inventory: [...(progress.inventory ?? [])].sort(),
+        mode: progress.mode ?? "follow",
+        cutoff,
+        cursor: snapshot?.pack_next_cursor ?? progress.cursor,
+        observed,
+      });
+      await db.query(
+        "update book_monitors set state='active',seen=$4,complete=false,pack_state=$5::jsonb,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+        [...key, merged, nextPackState],
+      );
+      if (!request)
+        await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
+      return;
+    }
     const packSnapshots: BookPackSnapshot[] =
       snapshot?.packs !== undefined
         ? snapshot.packs
@@ -690,6 +796,7 @@ export class Releases {
         )
       ).request;
     }
+    await reactivateMissing([...feed, ...standalone]);
     const additions = new Set<number>();
     for (const unit of standalone) additions.add(unit);
     if (!(pending && !catalog)) {
@@ -707,6 +814,7 @@ export class Releases {
       mode: progress.mode,
       cutoff: progress.cutoff,
       cursor: snapshot?.pack_next_cursor ?? progress.cursor,
+      observed: progress.observed === true,
     });
     await db.query(
       "update book_monitors set state='active',seen=$4,complete=false,pack_state=$5::jsonb,checked=now(),error=null where actor=$1 and title=$2 and season=$3",

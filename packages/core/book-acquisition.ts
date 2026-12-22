@@ -8,14 +8,15 @@ import {
   packChapters,
 } from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
-import { inspectBook, openBookZip } from "./books";
+import { BOOK_LIMIT, inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { bind, validateIdentity } from "./intake";
+import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
+import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
 import { PixelDrain, QBittorrent, resume, selectPack } from "./transfer";
-import type { Hit, Target, Verdict } from "./selection";
 import type { Job } from "./search";
 
 export type BookKind = "comic" | "manga";
@@ -39,6 +40,22 @@ export type BookPlan = {
   file?: string;
   ids?: string[];
   english?: true;
+  // Verified collected-volume plan. The file covers the mapped chapter range
+  // and binds through the same edition mapping.
+  volume?: { number: number; first: number; last: number; edition: string };
+  coverage?: number[];
+};
+
+export type BookPlanFile = {
+  file?: string;
+  kind: "volume" | "chapter";
+  number: number;
+  coverage: number[];
+  quality: number;
+  editionId?: string;
+  editionFirst?: number;
+  editionLast?: number;
+  editionQuality?: number;
 };
 
 export type BookOffer = { plan: BookPlan; unit: number };
@@ -47,6 +64,7 @@ type BookDecision = {
   units?: unknown;
   reasons?: unknown;
   outcome?: unknown;
+  planFiles?: unknown;
 };
 
 type BookHit = Hit & { english?: unknown };
@@ -240,6 +258,196 @@ function isNyaa(hit: Hit) {
   );
 }
 
+function canonicalReleaseFiles(release: Hit) {
+  if (!Array.isArray(release.files)) return [];
+  return release.files.flatMap((file) => {
+    const canonical = canonicalBookFile(file);
+    return canonical && bookPath(canonical) ? [canonical] : [];
+  });
+}
+
+function positiveUnitList(value: unknown, max = 500) {
+  if (!Array.isArray(value) || !value.length || value.length > max) return;
+  const units: number[] = [];
+  for (const unit of value) {
+    if (!Number.isSafeInteger(unit) || (unit as number) < 1 || (unit as number) > 100000)
+      return;
+    if (!units.includes(unit as number)) units.push(unit as number);
+  }
+  return units.sort((a, b) => a - b);
+}
+
+function decisionPlanFiles(decision: BookDecision | null | undefined): BookPlanFile[] | undefined {
+  if (!decision || !Array.isArray(decision.planFiles) || !decision.planFiles.length) return;
+  const files: BookPlanFile[] = [];
+  for (const raw of decision.planFiles.slice(0, 300)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    const kind = entry.kind === "volume" || entry.kind === "chapter" ? entry.kind : undefined;
+    const number = entry.number;
+    const coverage = positiveUnitList(entry.coverage, 500);
+    const quality = entry.quality;
+    const file = typeof entry.file === "string" ? canonicalBookFile(entry.file) : undefined;
+    if (
+      !kind ||
+      !Number.isSafeInteger(number) ||
+      (number as number) < 1 ||
+      (number as number) > 100000 ||
+      !coverage ||
+      typeof quality !== "number" ||
+      !Number.isFinite(quality) ||
+      (file && !bookPath(file))
+    )
+      continue;
+    const editionId =
+      typeof entry.editionId === "string" && /^[A-Za-z0-9._-]{1,90}$/.test(entry.editionId)
+        ? entry.editionId
+        : undefined;
+    const editionFirst = Number.isSafeInteger(entry.editionFirst)
+      ? (entry.editionFirst as number)
+      : undefined;
+    const editionLast = Number.isSafeInteger(entry.editionLast)
+      ? (entry.editionLast as number)
+      : undefined;
+    const editionQuality =
+      Number.isSafeInteger(entry.editionQuality) &&
+      (entry.editionQuality as number) >= 0 &&
+      (entry.editionQuality as number) <= 100
+        ? (entry.editionQuality as number)
+        : undefined;
+    if (
+      kind === "volume" &&
+      (!editionId ||
+        !editionFirst ||
+        !editionLast ||
+        editionFirst < 1 ||
+        editionLast < editionFirst ||
+        editionLast - editionFirst > 500 ||
+        !coverage.every((unit) => unit >= editionFirst && unit <= editionLast))
+    )
+      continue;
+    files.push({
+      ...(file ? { file } : {}),
+      kind,
+      number: number as number,
+      coverage,
+      quality,
+      ...(editionId ? { editionId } : {}),
+      ...(editionFirst ? { editionFirst } : {}),
+      ...(editionLast ? { editionLast } : {}),
+      ...(editionQuality !== undefined ? { editionQuality } : {}),
+    });
+  }
+  return files.length ? files.slice(0, 300) : undefined;
+}
+
+function collectionPlan(
+  target: Target,
+  release: Hit,
+  entry: BookPlanFile,
+): BookOffer | undefined {
+  if (!isNyaa(release)) return;
+  if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
+  if (release.seeds === 0) return;
+  const evidence = bookEnglishEvidence(release);
+  if (!evidence) return;
+  const canonicalFiles = canonicalReleaseFiles(release);
+  const filesPresent = Array.isArray(release.files) && release.files.length > 0;
+  if (filesPresent) {
+    if (!entry.file) return;
+    const matched = canonicalFiles.find(
+      (file) => file.toLowerCase() === (entry.file as string).toLowerCase(),
+    );
+    if (!matched) return;
+  }
+  const available = new Set(target.availableUnits ?? []);
+  const anchors = target.units
+    .filter((unit) => entry.coverage.includes(unit) && !available.has(unit))
+    .sort((a, b) => a - b);
+  const unit =
+    anchors[0] ??
+    entry.coverage
+      .filter((unit) => target.units.includes(unit))
+      .sort((a, b) => a - b)[0];
+  if (!unit) return;
+  const multiFile = canonicalFiles.length > 1;
+  if (filesPresent && canonicalFiles.length === 0) return;
+  const plan: BookPlan = {
+    book: true,
+    title: target.data.id,
+    year: target.data.year,
+    kind: target.data.kind as BookKind,
+    season: target.season,
+    unit,
+    name: release.name,
+    ...(release.issuer ? { issuer: release.issuer } : {}),
+    quality: entry.quality,
+    source: "nyaa",
+    provider: release.provider,
+    ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
+    infoHash: release.infoHash,
+    ...(multiFile ? { file: entry.file } : {}),
+    english: true,
+    coverage: entry.coverage,
+    ...(entry.kind === "volume" && entry.editionId && entry.editionFirst && entry.editionLast
+      ? {
+          volume: {
+            number: entry.number,
+            first: entry.editionFirst,
+            last: entry.editionLast,
+            edition: entry.editionId,
+          },
+        }
+      : {}),
+  };
+  return { plan, unit };
+}
+
+function collectionBookOffer(
+  target: Target,
+  release: Hit,
+  decision: BookDecision,
+): BookOffer | undefined {
+  const stored = decisionPlanFiles(decision);
+  if (stored?.length) {
+    const ordered = [...stored].sort(
+      (a, b) => a.coverage[0] - b.coverage[0] || b.quality - a.quality || b.coverage.length - a.coverage.length,
+    );
+    for (const entry of ordered) {
+      const offer = collectionPlan(target, release, entry);
+      if (offer) return offer;
+    }
+    return;
+  }
+  const evidence = mangaFileEvidence(target, release);
+  if (!evidence.candidates.length) return;
+  const plan = selectMangaCollection({
+    desiredUnits: target.units,
+    availableUnits: target.availableUnits ?? [],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+    bonus: evidence.bonus,
+    limit: Math.max(1, Math.min(500, target.units.length || 500)),
+  });
+  for (const selected of plan.selected) {
+    const offer = collectionPlan(target, release, {
+      ...(selected.file ? { file: selected.file } : {}),
+      kind: selected.kind,
+      number: selected.number,
+      coverage: selected.coverage,
+      quality: selected.quality,
+      ...(selected.editionId ? { editionId: selected.editionId } : {}),
+      ...(selected.editionFirst ? { editionFirst: selected.editionFirst } : {}),
+      ...(selected.editionLast ? { editionLast: selected.editionLast } : {}),
+      ...(selected.editionQuality !== undefined
+        ? { editionQuality: selected.editionQuality }
+        : {}),
+    });
+    if (offer && selected.adds.some((unit) => target.units.includes(unit))) return offer;
+  }
+  return;
+}
+
 export function bookOffer(
   target: Target,
   release: Hit,
@@ -251,11 +459,21 @@ export function bookOffer(
   if (release.grant || release.extra || pack) return;
   if (release.seeds === 0) return;
   const mixedPack = target.data.kind === "manga" && nyaaMixedPack(release.name, target.data);
+  const collection =
+    target.data.kind === "manga" &&
+    (!!target.mangaCollection || !!decisionPlanFiles(decision)?.length);
+  const maxBytes = collection
+    ? canonicalReleaseFiles(release).length > 1
+      ? MAX_PACK_BYTES
+      : BOOK_LIMIT.mangaVolumeBytes
+    : mixedPack
+      ? MAX_PACK_BYTES
+      : MAX_BYTES;
   if (
     release.bytes !== undefined &&
     (!Number.isSafeInteger(release.bytes) ||
       release.bytes < 1 ||
-      release.bytes > (mixedPack ? MAX_PACK_BYTES : MAX_BYTES))
+      release.bytes > maxBytes)
   )
     return;
   if (
@@ -287,6 +505,7 @@ export function bookOffer(
     if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
   }
   if (!matchesTitle(target, release.name)) return;
+  if (collection) return collectionBookOffer(target, release, decision);
   let unit = mixedPack ? undefined : exactIssueUnit(target.data.kind, release.name);
   let selectedFile: string | undefined;
   if (mixedPack) {
@@ -349,6 +568,20 @@ export function bookOffer(
 export function bookDecision(target: Target, verdict: Verdict): Verdict {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return verdict;
   const offer = bookOffer(target, verdict.hit, verdict);
+  if (target.mangaCollection) {
+    if (!offer) return verdict;
+    return {
+      ...verdict,
+      outcome: "review",
+      units: verdict.units.length ? verdict.units : [offer.unit],
+      reasons: verdict.reasons.filter(
+        (reason) =>
+          reason !== "wrong year or run" &&
+          reason !== "unit mapping required" &&
+          reason !== "unknown coverage",
+      ),
+    };
+  }
   if (!offer) return verdict;
   if (verdict.outcome === "review" && verdict.units.length === 1 && verdict.units[0] === offer.unit)
     return verdict;
@@ -444,7 +677,12 @@ function managedTorrentRoot(torrent: unknown) {
   return root;
 }
 
-function managedPackFile(files: unknown, expected: string, rootName?: string): ManagedFile {
+function managedPackFile(
+  files: unknown,
+  expected: string,
+  rootName?: string,
+  maxFileBytes = MAX_BYTES,
+): ManagedFile {
   if (!Array.isArray(files) || !files.length || files.length > 5000) throw Error("UNSUPPORTED_PACK");
   const indexes = new Set<number>();
   const paths = new Set<string>();
@@ -508,7 +746,7 @@ function managedPackFile(files: unknown, expected: string, rootName?: string): M
   }
   if (matches.length !== 1) throw Error("BAD_MANIFEST");
   const selected = matches[0].file;
-  if (!bookPath(selected.name) || selected.size > MAX_BYTES) throw Error("BAD_MANIFEST");
+  if (!bookPath(selected.name) || selected.size > maxFileBytes) throw Error("BAD_MANIFEST");
   return selected;
 }
 
@@ -572,7 +810,8 @@ export class BookAcquisition {
     const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
     if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
     type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
-    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
+    const maxFileBytes = plan.volume ? BOOK_LIMIT.mangaVolumeBytes : MAX_BYTES;
+    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db, maxFileBytes);
     if (expected === undefined) return run();
     return serialPack(hash, () =>
       this.state.tx(async (db) => {
@@ -595,6 +834,7 @@ export class BookAcquisition {
     expected: string | undefined,
     active: () => Promise<boolean>,
     db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+    maxFileBytes = MAX_BYTES,
   ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
       if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
@@ -624,7 +864,7 @@ export class BookAcquisition {
     }
     let file: ManagedFile;
     if (expected !== undefined) {
-      file = managedPackFile(files, expected, torrentRoot);
+      file = managedPackFile(files, expected, torrentRoot, maxFileBytes);
     } else {
       if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
       const only = files[0] as Record<string, unknown> | undefined;
@@ -635,7 +875,7 @@ export class BookAcquisition {
         (only?.index as number) < 0 ||
         !Number.isSafeInteger(only?.size) ||
         (only?.size as number) < 1 ||
-        (only?.size as number) > MAX_BYTES
+        (only?.size as number) > maxFileBytes
       )
         throw Error("BAD_MANIFEST");
       file = {
@@ -666,11 +906,11 @@ export class BookAcquisition {
         stat.isSymbolicLink() ||
         stat.nlink !== 1 ||
         stat.size !== file.size ||
-        stat.size > MAX_BYTES
+        stat.size > maxFileBytes
       )
         throw Error("BAD_MANIFEST");
       const data = await readFile(path);
-      if (data.length !== file.size || data.length > MAX_BYTES) throw Error("BAD_MANIFEST");
+      if (data.length !== file.size || data.length > maxFileBytes) throw Error("BAD_MANIFEST");
       return { data, bytes: data.length };
     }
     if (STOPPED.has(state)) {
@@ -848,21 +1088,23 @@ export class BookAcquisition {
     } else if (title.kind === "comic") {
       english = true;
     }
+    const number = plan.volume?.number ?? plan.unit;
     let normalized: Buffer;
     try {
-      normalized = await normalizeBook(data, title, plan.unit, english);
+      normalized = await normalizeBook(data, title, number, english);
     } catch (e) {
       await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
       throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
     }
-    if (normalized.length < 1 || normalized.length > MAX_BYTES) {
+    const normalizedLimit = plan.volume ? BOOK_LIMIT.mangaVolumeBytes : MAX_BYTES;
+    if (normalized.length < 1 || normalized.length > normalizedLimit) {
       await this.quarantine(originalHash, data);
       throw Error("BAD_MANIFEST");
     }
     try {
-      const { info } = await inspectBook(normalized);
-      validateIdentity(title, plan.unit, info);
+      const { info } = await inspectBook(normalized, { mangaVolume: !!plan.volume });
+      validateIdentity(title, number, info);
     } catch {
       await this.quarantine(originalHash, data);
       throw Error("BAD_METADATA");
@@ -925,7 +1167,8 @@ export class BookAcquisition {
     const name = prepared.hash + ".cbz";
     await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
     if (!(await active())) throw Error("SEARCH_CHANGED");
-    await bind(this.state, this.storage, job.asset, name, prepared.hash, undefined, {
+    const sidecar = plan.volume ? "volume-" + plan.volume.edition : undefined;
+    await bind(this.state, this.storage, job.asset, name, prepared.hash, sidecar, {
       request: job.request,
       key: job.key,
       revision: job.revision,
@@ -933,6 +1176,8 @@ export class BookAcquisition {
       kind: plan.kind,
       identity: plan.identity,
       hash: plan.source === "nyaa" ? plan.infoHash : undefined,
+      ...(plan.file ? { file: plan.file } : {}),
+      ...(plan.volume ? { volume: plan.volume } : {}),
     });
     return "bound";
   }
