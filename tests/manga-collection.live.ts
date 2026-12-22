@@ -652,5 +652,14 @@ test("isolated real pipeline selects 43 files from two packs using production ma
     );
     assert.ok(!/Upgrade unit|Edition upgrade|Edition review/.test(collection));
     assert.match(collection, /Edition missing/);
+    const profiles = (
+      await state.pool.query(
+        "select count(*)::int as n, count(distinct file_sha256)::int as files, min(score) as min_score from manga_quality_profiles where title=$1 and unit between 86 and 119",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(profiles.n, 34, "verified acquired chapters retain compact measured profiles");
+    assert.equal(profiles.files, 34);
+    assert.equal(typeof profiles.min_score, "number");
   });
 });

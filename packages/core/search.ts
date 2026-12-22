@@ -22,6 +22,7 @@ import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 import { isStagingState } from "./staging";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
+import { storedMangaQualityByHash } from "./manga-quality-store";
 
 type Search = Target & {
   request: string;
@@ -549,6 +550,45 @@ export class Searches {
             ? { hits: [], notes: ["Curated manifest covers all missing units"] }
             : await this.discovery.collect(id, s, check);
           const combined = [...authorizedHits(s, records, hits), ...hits];
+          if (s.data.kind === "manga") {
+            try {
+              const hashes = combined
+                .map((hit) => hit.sha256)
+                .filter((hash): hash is string => typeof hash === "string");
+              if (hashes.length) {
+                const profiles = await storedMangaQualityByHash(client, {
+                  titleId: s.data.id,
+                  hashes,
+                });
+                for (const hit of combined) {
+                  if (!hit.sha256) continue;
+                  const options = (profiles.get(hit.sha256) ?? []).filter(
+                    (profile) =>
+                      !hit.coverage?.length ||
+                      !profile.units.length ||
+                      profile.units.some((unit) => hit.coverage?.includes(unit)),
+                  );
+                  const chosen =
+                    options.find((profile) => profile.status === "measured") ??
+                    options.find((profile) => profile.status === "review");
+                  if (!chosen) continue;
+                  hit.measured = {
+                    policy: chosen.policy,
+                    status: chosen.status,
+                    profileHash: chosen.profileHash,
+                    ...(chosen.score !== undefined ? { score: chosen.score } : {}),
+                    ...(chosen.confidence ? { confidence: chosen.confidence } : {}),
+                    ...(chosen.reviewReasons.length
+                      ? { reviewReasons: chosen.reviewReasons }
+                      : {}),
+                  };
+                }
+              }
+            } catch {
+              // Measured evidence is advisory; missing/unsupported profiles leave
+              // first-intake claim-only selection untouched.
+            }
+          }
           if (s.mangaCollection) {
             const evidence = collectMangaEvidence(s, combined);
             const desired = Array.isArray(s.requested) && s.requested.length ? s.requested : s.units;

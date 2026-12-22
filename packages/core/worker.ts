@@ -18,6 +18,7 @@ import { type State, openQueue, queueName, searchQueueName, connection, digest }
 import { deliverAlerts } from "./controls";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
+import { recordMangaQualityForAsset } from "./manga-quality-store";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { Komga, type Library } from "./komga";
@@ -162,6 +163,21 @@ export class Pipeline {
           [a.title, a.season, a.unit],
         );
       });
+      if (t.kind === "manga" && !t.generated && !isXkcd(t) && source) {
+        try {
+          await recordMangaQualityForAsset(db, {
+            title: t,
+            assetId: id,
+            unit: a.unit,
+            filename: String(filename),
+            hash: String(hash),
+            pageCount: Number((report as { pages?: unknown } | null)?.pages),
+          });
+        } catch {
+          // Quality evidence is optional/advisory and never blocks publication,
+          // first acquisition or existing media processing.
+        }
+      }
       await this.state.event("AVAILABLE", id, video ? "jellyfin" : "komga", Date.now() - start);
     } catch (e) {
       const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";

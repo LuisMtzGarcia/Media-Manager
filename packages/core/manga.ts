@@ -39,6 +39,7 @@ export type MangaCollectionCandidate = {
   number: number;
   coverage: number[];
   quality: number;
+  claimOrderKey?: string;
   editionId?: string;
   editionQuality?: number;
   editionFirst?: number;
@@ -478,6 +479,7 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
         Number(b.kind === "volume") - Number(a.kind === "volume") ||
         b.coverage.length - a.coverage.length ||
         a.coverage[0] - b.coverage[0] ||
+        (a.claimOrderKey ?? a.key).localeCompare(b.claimOrderKey ?? b.key) ||
         a.key.localeCompare(b.key)
       );
     });

@@ -16,6 +16,10 @@ import {
   verifiedMangaVolume,
 } from "./manga";
 import {
+  mangaListingOrderKey,
+  mangaQualitySummary,
+} from "./manga-selection";
+import {
   checkMovieTitle,
   parseReleaseEvidence,
   rankMovieRelease,
@@ -52,12 +56,22 @@ export type Hit = {
   extra?: boolean;
   volume?: { first: number; last: number; number: number };
   quality?: number;
+  sha256?: string;
+  measured?: MangaMeasuredQuality;
   // Reliable release metadata for ranking. Subtitle availability is never an input.
   source?: string;
   bitrateKbps?: number;
   description?: string;
   edition?: string;
   runtimeMinutes?: number;
+};
+export type MangaMeasuredQuality = {
+  policy: string;
+  status: "measured" | "review";
+  profileHash: string;
+  score?: number;
+  confidence?: string;
+  reviewReasons?: string[];
 };
 export type Verdict = {
   key: string;
@@ -186,9 +200,18 @@ function qualityDetails(
     bd = /\b(?:blu[- .]?ray|bd|bdrip)\b/.test(n);
   let score: number;
   let summary: string;
+  let reasons = ["non-movie policy unchanged"];
   if (t.kind === "manga") {
-    score = (/digital/i.test(n) ? 40 : 0) + (/\bv(?:ol)?\.?\s*\d/i.test(n) ? 20 : 0);
-    summary = "manga · " + (/digital/i.test(n) ? "digital" : "scan") + " edition";
+    const policy = mangaQualitySummary(h);
+    return {
+      quality: policy.quality,
+      ranking: {
+        score: policy.quality,
+        band: policy.band,
+        summary: policy.summary,
+        reasons: policy.reasons,
+      },
+    };
   } else if (t.kind === "comic") {
     score = /digital/i.test(n) ? 10 : 0;
     summary = "comic · " + (score ? "digital" : "standard") + " edition";
@@ -207,7 +230,7 @@ function qualityDetails(
       score,
       band: "other",
       summary,
-      reasons: ["non-movie policy unchanged"],
+      reasons,
     },
   };
 }
@@ -215,11 +238,10 @@ function mangaDay() {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Mexico_City" }).format(new Date());
 }
 
-function mangaFileQuality(t: Title, h: Hit, file?: string) {
-  const leaf = file ? (canonicalBookFile(file).split("/").at(-1) ?? file) : h.name;
-  const effective =
-    leaf + (/\bdigital\b/i.test(h.name) && !/\bdigital\b/i.test(leaf) ? " Digital" : "");
-  return evaluateQuality(t, { ...h, name: effective }).quality;
+function mangaFileQuality(t: Title, h: Hit, _file?: string, unit?: number) {
+  if (h.measured && unit !== undefined && h.coverage?.length && !h.coverage.includes(unit))
+    return 0;
+  return t.kind === "manga" ? mangaQualitySummary(h).quality : evaluateQuality(t, h).quality;
 }
 
 export type MangaHitEvidence = {
@@ -305,7 +327,8 @@ export function mangaFileEvidence(target: Target, h: Hit): MangaHitEvidence {
         kind: "chapter",
         number: parsed.number,
         coverage: [parsed.number],
-        quality: mangaFileQuality(t, h, file),
+        quality: mangaFileQuality(t, h, file, parsed.number),
+        claimOrderKey: mangaListingOrderKey(h, file),
       };
       const list = grouped.get("chapter:" + parsed.number) ?? [];
       list.push(candidate);
@@ -354,7 +377,8 @@ export function mangaFileEvidence(target: Target, h: Hit): MangaHitEvidence {
       kind: "volume",
       number: parsed.number,
       coverage,
-      quality: mangaFileQuality(t, h, file),
+      quality: mangaFileQuality(t, h, file, parsed.number),
+      claimOrderKey: mangaListingOrderKey(h, file),
       editionId: mapping.id,
       editionQuality: mapping.quality,
       editionFirst: mapping.start,
@@ -657,6 +681,9 @@ export function decide(t: Target, hits: Hit[]) {
         Number(!!a.hit.extra) - Number(!!b.hit.extra) ||
         (a.hit.selected ?? a.hit.bytes ?? Infinity) - (b.hit.selected ?? b.hit.bytes ?? Infinity) ||
         Number(b.hit.provider === "pixeldrain") - Number(a.hit.provider === "pixeldrain") ||
+        (t.data.kind === "manga"
+          ? mangaListingOrderKey(a.hit).localeCompare(mangaListingOrderKey(b.hit))
+          : 0) ||
         a.key.localeCompare(b.key),
     );
   const seen = new Set<string>();

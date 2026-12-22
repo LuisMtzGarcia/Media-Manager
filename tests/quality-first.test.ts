@@ -1247,7 +1247,17 @@ test("movie ranking avoids ambiguous titles and cut substitutions while preservi
     { data: manga, season: 1, units: [1] },
     [hit("manga:scan", "Paper Comet c001"), hit("manga:digital", "Paper Comet c001 Digital")],
   );
-  assert.equal(mangaRanked[0].hit.ref, "manga:digital");
+  const mangaReversed = decide(
+    { data: manga, season: 1, units: [1] },
+    [hit("manga:digital", "Paper Comet c001 Digital"), hit("manga:scan", "Paper Comet c001")],
+  );
+  assert.deepEqual(
+    mangaRanked.map((row) => row.hit.ref),
+    mangaReversed.map((row) => row.hit.ref),
+    "claim-only manga attempt order is deterministic and does not treat tags as measured quality",
+  );
+  assert.ok(mangaRanked.every((row) => row.quality === 0));
+  assert.ok(mangaRanked.every((row) => /claim-only/.test(row.ranking.summary)));
 });
 
 test("real Searches.run persists movie ranking evidence and explanation without transferring", async () => {

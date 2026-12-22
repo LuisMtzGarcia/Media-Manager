@@ -11,6 +11,7 @@ import {
   selectMangaCollection,
   type MangaPublication,
 } from "../packages/core/manga";
+import { safeMangaListingRank } from "../packages/core/manga-selection";
 import {
   collectMangaEvidence,
   decide,
@@ -197,16 +198,16 @@ function kaguraTarget(editions: EditionInput[]): Target {
 
 function kaguraEditions(includeUpgradeVolumes = true): EditionInput[] {
   const ranges: [number, number, number][] = [
-    [1, 1, 9],
-    [2, 10, 18],
+    [1, 1, 8],
+    [2, 9, 18],
     [3, 19, 27],
-    [4, 28, 36],
-    [5, 37, 45],
-    [6, 46, 54],
-    [7, 55, 65],
+    [4, 28, 37],
+    [5, 38, 46],
+    [6, 47, 56],
+    [7, 57, 65],
   ];
   if (includeUpgradeVolumes) {
-    ranges.push([8, 66, 75], [9, 76, 85]);
+    ranges.push([8, 66, 74], [9, 75, 85]);
   }
   return ranges.map(([number, start, end]) => ({
     id: "kagura-v" + number,
@@ -361,6 +362,73 @@ test("exact manga file parser distinguishes chapters, volumes, decimal bonuses a
   assert.equal(parseMangaRelease(title, "Kagurabachi v08 (Digital)")?.kind, "volume");
   assert.equal(parseMangaRelease(title, "Kagurabachi 120.5 (Digital)")?.kind, "bonus");
   assert.equal(parseMangaRelease(title, "Kagurabachi v01-07 (Digital)")?.kind, "range");
+});
+
+test("claim-only manga listing selection uses quality claims without digital/v2 scores or unstable ties", () => {
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: title, season: 1, units: [98] };
+  const release = (name: string, ref: string, extra: Partial<Hit> = {}): Hit => ({
+    provider: "nyaa",
+    ref,
+    name,
+    infoHash: (ref.includes("a") ? "a" : "b").repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: ["Kagurabachi c098.cbz"],
+    bytes: 1024,
+    ...extra,
+  });
+  const plain = release("[ScanGroup] Kagurabachi - Chapter 098 [English]", "/view/1a");
+  const revision = release("[ScanGroup] Kagurabachi - Chapter 98 v2 [English]", "/view/2b");
+  const digital = release("[ScanGroup] Kagurabachi - Chapter 097 [Digital] [English]", "/view/3b");
+  assert.equal(safeMangaListingRank(revision)?.claims.volume, false);
+  assert.equal(safeMangaListingRank(revision)?.status, "claim-only");
+  assert.equal(safeMangaListingRank(revision)?.score, undefined);
+  const forward = decide(target, [plain, revision]).map((entry) => entry.key);
+  const reverse = decide(target, [revision, plain]).map((entry) => entry.key);
+  assert.deepEqual(forward, reverse, "claim-only manga ordering is deterministic and input-order independent");
+  const verdicts = decide(target, [plain, revision]);
+  assert.ok(verdicts.every((entry) => entry.outcome !== "reject"));
+  assert.ok(verdicts.every((entry) => entry.quality === 0));
+  assert.ok(verdicts.every((entry) => /claim-only \(no measured score\)/.test(entry.ranking.summary)));
+  assert.ok(verdicts.every((entry) => !/digital edition/.test(entry.ranking.summary)));
+  const [digitalVerdict] = decide(
+    { data: title, season: 1, units: [97] },
+    [digital],
+  );
+  assert.equal(digitalVerdict.quality, 0);
+  assert.match(digitalVerdict.ranking.summary, /claim-only \(no measured score\)/);
+  assert.ok(!digitalVerdict.reasons.some((reason) => /quality 60|quality 40/.test(reason)));
+  const evidence = collectMangaEvidence(kaguraTarget(kaguraEditions()), kaguraHits());
+  assert.ok(evidence.candidates.every((candidate) => candidate.quality === 0));
+  assert.ok(evidence.candidates.every((candidate) => typeof candidate.claimOrderKey === "string"));
+  const planA = selectMangaCollection({
+    desiredUnits: Array.from({ length: 143 }, (_, index) => index + 1),
+    availableUnits: [120],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+    bonus: evidence.bonus,
+  });
+  const reverseEvidence = collectMangaEvidence(kaguraTarget(kaguraEditions()), kaguraHits().reverse());
+  const planB = selectMangaCollection({
+    desiredUnits: Array.from({ length: 143 }, (_, index) => index + 1),
+    availableUnits: [120],
+    candidates: reverseEvidence.candidates,
+    unresolved: reverseEvidence.unresolved,
+    bonus: reverseEvidence.bonus,
+  });
+  assert.deepEqual(
+    planA.selected.map((entry) => entry.key),
+    planB.selected.map((entry) => entry.key),
+    "claim-only collection selection is stable when discovery order is reversed",
+  );
 });
 
 test("verified edition catalog exposes exact Kagurabachi volume boundaries and validates provenance", async () => {
