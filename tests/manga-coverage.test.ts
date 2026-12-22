@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { Title } from "../packages/core/catalog";
 import {
@@ -222,46 +223,48 @@ function kaguraEditions(includeUpgradeVolumes = true): EditionInput[] {
 }
 
 function kaguraHits(): Hit[] {
-  const files = [
-    ...Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
-    ...Array.from({ length: 55 }, (_, index) => `Kagurabachi ${66 + index} (2026) (Digital) (LuCaZ).cbz`),
-    "Kagurabachi 120.5.cbz",
-    "Kagurabachi v08.5.cbz",
-    "Kagurabachi v10-11.cbz",
-  ];
-  return [
-    {
-      provider: "nyaa",
-      ref: "/view/7081",
-      name: "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)",
-      infoHash: "a".repeat(40),
-      seeds: 12,
-      issuer: "LuCaZ",
-      language: "en",
-      files,
-      bytes: 2_000_000_000,
-    },
-    {
-      provider: "nyaa",
-      ref: "/view/7082",
-      name: "Kagurabachi v08-09 (2024) (Digital) (Deluxe)",
-      infoHash: "b".repeat(40),
-      seeds: 9,
-      issuer: "Deluxe",
-      language: "en",
-      files: ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
-      bytes: 900_000_000,
-    },
-  ];
+  const fixture = JSON.parse(
+    readFileSync("tests/fixtures/kagurabachi-quality.json", "utf8"),
+  ) as {
+    listings: {
+      key: string;
+      id: string;
+      provider: string;
+      title: string;
+      submitter: string;
+      groupClaim: string;
+      infoHash: string;
+      files: { name: string }[];
+    }[];
+  };
+  return fixture.listings.map((listing) => ({
+    provider: listing.provider,
+    ref: "/view/" + listing.id,
+    name: listing.title,
+    infoHash: listing.infoHash,
+    seeds: 12,
+    issuer: listing.groupClaim ?? listing.submitter,
+    language: "en",
+    files: listing.files.map((file) => file.name),
+    bytes: listing.files.length * 3_000_000,
+  }));
 }
 
 test("synthetic Kagurabachi collection planner ranks volume upgrades, skips existing 120, keeps 121-143 missing and bonuses separate", () => {
   const target = kaguraTarget(kaguraEditions());
   const hits = kaguraHits();
   const evidence = collectMangaEvidence(target, hits);
-  assert.ok(evidence.bonus.some((item) => item.kind === "chapter" && item.whole === 120 && item.decimal === "5"));
-  assert.ok(evidence.bonus.some((item) => item.kind === "volume" && item.whole === 8 && item.decimal === "5"));
-  assert.ok(evidence.unresolved.some((need) => need.kind === "range" && /v10-11/.test(need.file ?? "")));
+  assert.ok(
+    evidence.bonus.some(
+      (item) => item.kind === "chapter" && item.whole === 92 && item.decimal === "1",
+    ),
+  );
+  assert.ok(
+    evidence.bonus.some(
+      (item) => item.kind === "chapter" && item.whole === 58 && item.decimal === "1",
+    ),
+  );
+  assert.equal(evidence.unresolved.length, 0);
   const plan = selectMangaCollection({
     desiredUnits: target.requested ?? target.units,
     availableUnits: [120],
@@ -290,14 +293,14 @@ test("synthetic Kagurabachi collection planner ranks volume upgrades, skips exis
   assert.ok(!plan.selected.some((entry) => entry.kind === "chapter" && entry.number >= 66 && entry.number <= 85));
   assert.match(plan.needs.join(" "), /Uncovered chapters 121-143/);
   const verdict = decide(target, hits);
-  const main = verdict.find((entry) => entry.hit.ref === "/view/7081");
+  const main = verdict.find((entry) => entry.hit.ref === "/view/2106254");
   assert.ok(main);
   assert.equal(main.outcome, "review");
   assert.ok(main.units.includes(1));
   assert.ok(main.units.includes(65));
   assert.ok(main.units.includes(66));
   assert.ok(!main.units.includes(120));
-  assert.ok(main.reasons.some((reason) => /bonus chapter 120\.5/.test(reason)));
+  assert.ok(main.reasons.some((reason) => /bonus chapter 92\.1/.test(reason)));
 });
 
 test("missing or ambiguous volume mappings expose precise unresolved needs and never infer volume ranges", () => {

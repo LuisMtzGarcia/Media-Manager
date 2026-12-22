@@ -19,6 +19,7 @@ import {
   mangaListingOrderKey,
   mangaQualitySummary,
 } from "./manga-selection";
+import { MANGA_QUALITY_POLICY } from "./manga-quality";
 import {
   checkMovieTitle,
   parseReleaseEvidence,
@@ -67,11 +68,12 @@ export type Hit = {
 };
 export type MangaMeasuredQuality = {
   policy: string;
-  status: "measured" | "review";
+  status: "measured" | "review" | "unverified" | "ineligible" | "rejected";
   profileHash: string;
   score?: number;
   confidence?: string;
   reviewReasons?: string[];
+  reasons?: string[];
 };
 export type Verdict = {
   key: string;
@@ -483,6 +485,15 @@ function inspect(target: Target, h: Hit): Verdict {
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
   const qualityInfo = qualityDetails(h, t, target.edition);
+  const measured = h.measured;
+  if (
+    t.kind === "manga" &&
+    measured &&
+    measured.policy === MANGA_QUALITY_POLICY &&
+    /^[a-f0-9]{64}$/.test(measured.profileHash ?? "") &&
+    (measured.status === "ineligible" || measured.status === "rejected")
+  )
+    bad("measured evidence rejected: explicit contradiction or integrity failure");
   const cut = qualityInfo.ranking.evidence?.cut;
   const savedCut =
     t.kind === "movie" &&

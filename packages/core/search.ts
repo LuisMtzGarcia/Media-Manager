@@ -570,7 +570,9 @@ export class Searches {
                   );
                   const chosen =
                     options.find((profile) => profile.status === "measured") ??
-                    options.find((profile) => profile.status === "review");
+                    options.find((profile) => profile.status === "review") ??
+                    options.find((profile) => profile.status === "unverified") ??
+                    options.find((profile) => profile.status === "ineligible");
                   if (!chosen) continue;
                   hit.measured = {
                     policy: chosen.policy,

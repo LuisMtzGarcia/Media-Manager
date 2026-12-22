@@ -92,15 +92,38 @@ export function mangaQualitySummary(hit: Hit) {
       ],
     };
   }
-  if (measured && measured.status === "review") {
+  if (measured && (measured.status === "ineligible" || measured.status === "rejected")) {
     return {
       quality: 0,
       band: "claim" as const,
-      summary: "manga · measured evidence requires review (no upgrade score)",
+      summary: "manga · measured evidence rejected (no upgrade score)",
       reasons: [
         ...(measured.reviewReasons?.length
           ? measured.reviewReasons
-          : ["measured evidence requires review; installed files are preserved"]),
+          : measured.reasons?.length
+            ? measured.reasons
+            : ["measured evidence has an explicit contradiction or integrity failure"]),
+      ],
+    };
+  }
+  if (measured && (measured.status === "review" || measured.status === "unverified")) {
+    const unverified = measured.status === "unverified";
+    return {
+      quality: 0,
+      band: "claim" as const,
+      summary: unverified
+        ? "manga · unverified measured evidence requires review (no upgrade score)"
+        : "manga · measured evidence requires review (no upgrade score)",
+      reasons: [
+        ...(measured.reviewReasons?.length
+          ? measured.reviewReasons
+          : measured.reasons?.length
+            ? measured.reasons
+            : [
+                unverified
+                  ? "unverified measured evidence requires review; installed files are preserved"
+                  : "measured evidence requires review; installed files are preserved",
+              ]),
       ],
     };
   }

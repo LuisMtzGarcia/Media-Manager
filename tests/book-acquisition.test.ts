@@ -1426,15 +1426,15 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
     }
   }
   const ranges: [number, number, number][] = [
-    [1, 1, 9],
-    [2, 10, 18],
+    [1, 1, 8],
+    [2, 9, 18],
     [3, 19, 27],
-    [4, 28, 36],
-    [5, 37, 45],
-    [6, 46, 54],
-    [7, 55, 65],
-    [8, 66, 75],
-    [9, 76, 85],
+    [4, 28, 37],
+    [5, 38, 46],
+    [6, 47, 56],
+    [7, 57, 65],
+    [8, 66, 74],
+    [9, 75, 85],
   ];
   for (const [number, start, end] of ranges) {
     state.editions.push({
@@ -1449,34 +1449,35 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
       released: "2024-01-01",
     });
   }
-  const main: Hit = {
-    provider: "nyaa",
-    ref: "/view/7081",
-    name: "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)",
-    infoHash: "a".repeat(40),
+  const fixture = JSON.parse(
+    fsModule.readFileSync("tests/fixtures/kagurabachi-quality.json", "utf8"),
+  ) as {
+    listings: {
+      id: string;
+      provider: string;
+      title: string;
+      submitter: string;
+      groupClaim: string;
+      infoHash: string;
+      files: { name: string }[];
+    }[];
+  };
+  const hits: Hit[] = fixture.listings.map((listing) => ({
+    provider: listing.provider,
+    ref: "/view/" + listing.id,
+    name: listing.title,
+    infoHash: listing.infoHash,
     seeds: 12,
-    issuer: "LuCaZ",
+    issuer: listing.groupClaim ?? listing.submitter,
     language: "en",
-    files: [
-      ...Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
-      ...Array.from({ length: 55 }, (_, index) => `Kagurabachi ${66 + index} (2026) (Digital) (LuCaZ).cbz`),
-      "Kagurabachi 120.5.cbz",
-    ],
-    bytes: 2_000_000_000,
-  };
-  const upgrade: Hit = {
-    provider: "nyaa",
-    ref: "/view/7082",
-    name: "Kagurabachi v08-09 (2024) (Digital) (Deluxe)",
-    infoHash: "b".repeat(40),
-    seeds: 9,
-    issuer: "Deluxe",
-    language: "en",
-    files: ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
-    bytes: 900_000_000,
-  };
+    files: listing.files.map((file) => file.name),
+    bytes: listing.files.length * 3_000_000,
+  }));
   const discovery = new Discovery(state as unknown as State);
-  discovery.collect = async () => ({ hits: [structuredClone(main), structuredClone(upgrade)], notes: [] });
+  discovery.collect = async () => ({
+    hits: hits.map((hit) => structuredClone(hit)),
+    notes: [],
+  });
   const transfers: Job[] = [];
   const transport: Transport = {
     transfer: async (job) => {
@@ -1490,46 +1491,69 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
   assert.equal(state.searches.get(request)?.phase, "review");
   assert.match(state.searches.get(request)?.summary ?? "", /selected collection plan/);
   assert.equal(transfers.length, 0);
-  const mainDiscovery = [...state.discoveries.values()].find((row) => row.release.ref === "/view/7081");
-  const upgradeDiscovery = [...state.discoveries.values()].find((row) => row.release.ref === "/view/7082");
-  assert.ok(mainDiscovery && upgradeDiscovery);
-  const mainFiles = mainDiscovery.decision.planFiles as { file?: string; kind: string; number: number }[];
-  const upgradeFiles = upgradeDiscovery.decision.planFiles as { file?: string; kind: string; number: number }[];
+  const discoveries = [...state.discoveries.values()];
+  assert.equal(discoveries.length, 3);
+  assert.ok(discoveries.some((row) => row.release.ref === "/view/2106254"));
+  assert.ok(discoveries.some((row) => row.release.ref === "/view/2071904"));
+  assert.ok(discoveries.some((row) => row.release.ref === "/view/2188768"));
+  type PlanFile = { file?: string; kind: string; number: number };
+  const planFiles = discoveries.flatMap(
+    (row) => (row.decision.planFiles as PlanFile[] | undefined) ?? [],
+  );
+  const volumeFiles = planFiles.filter((entry) => entry.kind === "volume");
+  const chapterFiles = planFiles.filter((entry) => entry.kind === "chapter");
   assert.deepEqual(
-    mainFiles.filter((entry) => entry.kind === "volume").map((entry) => entry.file),
-    Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
+    volumeFiles.map((entry) => entry.number).sort((a, b) => a - b),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  );
+  assert.ok(
+    volumeFiles.some(
+      (entry) => entry.number === 8 && /Rillant/.test(entry.file ?? ""),
+    ),
   );
   assert.deepEqual(
-    upgradeFiles.filter((entry) => entry.kind === "volume").map((entry) => entry.file),
-    ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
+    chapterFiles.map((entry) => entry.number).sort((a, b) => a - b),
+    Array.from({ length: 34 }, (_, index) => 86 + index),
   );
-  assert.ok(!mainFiles.some((entry) => entry.kind === "chapter" && entry.number >= 66 && entry.number <= 85));
-  assert.ok(!mainFiles.some((entry) => entry.kind === "chapter" && entry.number === 120));
-  assert.ok(mainFiles.some((entry) => entry.kind === "chapter" && entry.number === 86));
+  assert.ok(!planFiles.some((entry) => entry.kind === "chapter" && entry.number === 120));
+  const owner = discoveries.find((row) =>
+    ((row.decision.planFiles as PlanFile[] | undefined) ?? []).some(
+      (entry) => entry.kind === "volume" && entry.number === 1,
+    ),
+  );
+  assert.ok(owner);
+  const ownerFiles = owner.decision.planFiles as PlanFile[];
+  const unitOne = ownerFiles.find(
+    (entry) => entry.kind === "volume" && entry.number === 1,
+  );
+  assert.equal(ownerFiles.filter((entry) => entry.kind === "volume").length > 0, true);
   assert.deepEqual(
-    mainDiscovery.decision.planMissing,
+    [...new Set(discoveries.flatMap((row) => row.decision.planMissing as number[]))],
     Array.from({ length: 23 }, (_, index) => index + 121),
   );
   assert.match(
     await control(
       state.pool as unknown as PoolClient,
       "local",
-      `/approve ${request} ${mainDiscovery.key}`,
+      `/approve ${request} ${owner.key}`,
     ),
     /^Approved /,
   );
   assert.equal(state.trusted.size, 0);
-  assert.equal(mainDiscovery.accepted, true);
+  assert.equal(state.discoveries.get(`${request}|${owner.key}`)?.accepted, true);
   assert.equal(state.searches.get(request)?.enabled, true);
   await searches.run(request);
   assert.equal(transfers.length, 1);
   const plan = transfers[0].rule;
   assert.ok(isBookPlan(plan));
-  assert.equal(plan.file, "Kagurabachi v01.cbz");
+  assert.equal(plan.file, unitOne?.file);
   assert.equal(plan.unit, 1);
-  assert.deepEqual(plan.volume, { number: 1, first: 1, last: 9, edition: "kagura-v1" });
+  assert.deepEqual(plan.volume, { number: 1, first: 1, last: 8, edition: "kagura-v1" });
   assert.equal(plan.coverage?.includes(1), true);
-  assert.equal(plan.infoHash, "a".repeat(40));
+  assert.equal(
+    plan.infoHash,
+    hits.find((hit) => hit.ref === owner.release.ref)?.infoHash,
+  );
 });
 
 test("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async () => {
