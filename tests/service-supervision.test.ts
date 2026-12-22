@@ -46,6 +46,7 @@ const requiredScripts = [
   "scripts/service-supervisor.ps1",
   "scripts/service-recovery.ps1",
   "scripts/volume.ps1",
+  "scripts/detached-launch.ps1",
 ];
 const requiredTools = [".tools/node-v24.24.0-win-x64/node.exe", ".tools/pwsh/pwsh.exe"];
 const compiledRoots = ["dist/apps/manager", "dist/packages"];
@@ -443,6 +444,7 @@ $adapters=@{
     foreach($p in @($state.processes)){ $result += [pscustomobject]@{ Id=[int]$p.Id; Path=[string]$p.Path; CommandLine=[string]$p.CommandLine } }
     return $result
   }).GetNewClosure()
+  GetDependencies=({ param($rootPath) return @() }).GetNewClosure()
   StopProcess=({ param($processId)
     [void]$state.actions.Add('stop:'+[int]$processId)
     $kept=@()
@@ -717,7 +719,7 @@ $out=[ordered]@{
   };
   assert.equal(raw.pin.status, "Pinned");
   assert.equal(raw.pin.root, memoryRoot);
-  assert.equal(raw.pin.fileCount, 7);
+  assert.equal(raw.pin.fileCount, 8);
   assert.equal(raw.pin.compiledCount, 2);
   assert.equal(raw.pin.writes, 2);
   assert.equal(raw.pinErrors.length, 4);
@@ -1481,11 +1483,12 @@ $out=[ordered]@{
   assert.equal(cycles[10].status, "Ready");
   assert.equal(cycles[10].services.find((s) => s.name === "api")?.status, "Adopted");
   assert.equal(cycles[10].startApiCount, 4);
-  assert.equal(cycles[10].logCount, 5);
+  assert.equal(cycles[10].logCount, 6);
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 60s")));
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 120s")));
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 150s")));
   assert.ok(raw.finalLog.some((line) => line.includes("api probation cleared")));
+  assert.ok(raw.finalLog.some((line) => line.includes("api recovered after")));
   assert.equal(raw.finalProcesses.length, 2);
   assert.equal(raw.finalListeners.length, 1);
   assert.equal(raw.finalStateWrites, 5);
@@ -1656,7 +1659,7 @@ $out=[ordered]@{
       .sort((a, b) => a - b),
     [200, 9003],
   );
-  assert.equal(raw.schema, "media-manager-service-supervision-v2");
+  assert.equal(raw.schema, "media-manager-service-supervision-v3");
   assert.ok(raw.log.some((line) => line.includes("launch-9001") === false));
   assert.ok(raw.log.some((line) => line.includes("probation failed")));
 });
@@ -1867,7 +1870,7 @@ $out=[ordered]@{
     probationStarted: 1000,
   });
   assert.deepEqual(raw.round, {
-    schema: "media-manager-service-supervision-v2",
+    schema: "media-manager-service-supervision-v3",
     apiFailures: 1,
     apiNext: 2000,
     probationPid: 42,
@@ -2472,7 +2475,7 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   assert.match(source, /& \$enterLock 'startup'/);
   assert.match(
     source,
-    /Start-Process -FilePath \$nodePathLocal -ArgumentList \$service\.LaunchArguments -WorkingDirectory \$deploymentRootLocal/,
+    /Start-RecoveryDetachedProcess -FilePath \$nodePathLocal -Arguments \$service\.LaunchArguments -WorkingDirectory \$deploymentRootLocal -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
   );
   assert.match(source, /Push-Location -LiteralPath \$rootPath/);
   assert.equal(source.includes("Get-Command node.exe"), false);
@@ -2506,7 +2509,7 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   );
   const script = `${driverPrefix()}
 $failed=@()
-$files=@(${psQuote(supervisorPath)},${psQuote(startPath)},${psQuote(recoveryPath)})
+$files=@(${psQuote(supervisorPath)},${psQuote(startPath)},${psQuote(recoveryPath)},${psQuote(resolve(projectRoot, "scripts/detached-launch.ps1"))})
 foreach($file in $files){
   $tokens=$null
   $errors=$null
@@ -2517,6 +2520,253 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ failed=@($failed) } -Compress -Dept
 `;
   const parsed = JSON.parse(runPowerShell(script)) as { failed: string[] | string };
   assert.deepEqual(toArray(parsed.failed), []);
+});
+
+test("dependency outage simulation blocks launches, honors repeated-check cooldown and persists bounded outage/recovery events across launcher runs", () => {
+  const fixture = defaultFixture({
+    now: 1000,
+    cooldownSeconds: 60,
+    maxCooldownSeconds: 150,
+    probationSeconds: 30,
+    startupLockTimeoutMs: 0,
+  });
+  const body = `
+$calls=New-Object System.Collections.ArrayList
+$mode=@{ postgres='down'; redis='down' }
+$adapters['GetDependencies']={ param($rootPath) return @([pscustomobject]@{Name='postgres';Order=10},[pscustomobject]@{Name='redis';Order=20}) }.GetNewClosure()
+$adapters['InvokeDependency']={ param($definition,$rootPath)
+  $name=[string]$definition.Name
+  [void]$calls.Add($name)
+  if([string]$mode[$name] -eq 'down'){ throw ($name+' unavailable: '+('x'*260)) }
+  $status='Adopted'
+  $processId=$null
+  $started=$false
+  if($name -eq 'redis'){ $status='Started'; $processId=500; $started=$true }
+  return [pscustomobject]@{ Name=$name; Status=$status; ProcessId=$processId; Started=$started; Healthy=$true; Attempts=1 }
+}.GetNewClosure()
+$cycles=(New-Object System.Collections.ArrayList)
+function Invoke-DepCycle {
+  param([int64]$Now,[string]$PostgresMode,[string]$RedisMode)
+  $state.now=$Now
+  $mode['postgres']=$PostgresMode
+  $mode['redis']=$RedisMode
+  $result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 150 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+  $services=@()
+  foreach($svc in @($result.Services)){
+    $services += [ordered]@{ name=[string]$svc.Name; status=[string]$svc.Status; error=$svc.Error; cooldown=$svc.CooldownUntilEpochSeconds }
+  }
+  $stateText=$null
+  $stateParsed=$null
+  if($null -ne $state.stateText){
+    $stateText=[string]$state.stateText
+    try{$stateParsed=ConvertFrom-Json -InputObject $stateText}catch{$stateParsed=$null}
+  }
+  $events=@()
+  if($null -ne $stateParsed -and $null -ne $stateParsed.events){
+    foreach($ev in @($stateParsed.events)){
+      $events += [ordered]@{ service=[string]$ev.service; kind=[string]$ev.kind; at=[int64]$ev.atEpochSeconds; reason=[string]$ev.reason }
+    }
+  }
+  $pgFailures=-1; $pgNext=-1; $redisFailures=-1; $redisNext=-1
+  if($null -ne $stateParsed){
+    if($null -ne $stateParsed.services.postgres){ $pgFailures=[int]$stateParsed.services.postgres.failures; $pgNext=[int64]$stateParsed.services.postgres.nextAttemptEpochSeconds }
+    if($null -ne $stateParsed.services.redis){ $redisFailures=[int]$stateParsed.services.redis.failures; $redisNext=[int64]$stateParsed.services.redis.nextAttemptEpochSeconds }
+  }
+  [void]$cycles.Add([ordered]@{
+    status=[string]$result.Status
+    services=@($services)
+    calls=@($calls.ToArray())
+    actions=@($state.actions.ToArray())
+    stateText=$stateText
+    events=@($events)
+    pgFailures=$pgFailures
+    pgNext=$pgNext
+    redisFailures=$redisFailures
+    redisNext=$redisNext
+  })
+}
+Invoke-DepCycle -Now 1000 -PostgresMode 'down' -RedisMode 'down'
+Invoke-DepCycle -Now 1030 -PostgresMode 'down' -RedisMode 'down'
+Invoke-DepCycle -Now 1060 -PostgresMode 'up' -RedisMode 'down'
+Invoke-DepCycle -Now 1180 -PostgresMode 'up' -RedisMode 'up'
+$out=[ordered]@{ cycles=@($cycles); finalStateText=[string]$state.stateText; finalActions=@($state.actions.ToArray()); finalLogs=@($state.log.ToArray()) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 16))
+`;
+  const first = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    cycles: {
+      status: string;
+      services: { name: string; status: string; error: string | null; cooldown: number | null }[];
+      calls: string[];
+      actions: string[];
+      stateText: string | null;
+      events: { service: string; kind: string; at: number; reason: string }[];
+      pgFailures: number;
+      pgNext: number;
+      redisFailures: number;
+      redisNext: number;
+    }[];
+    finalStateText: string;
+    finalActions: string[];
+    finalLogs: string[];
+  };
+  const cycle1 = first.cycles[0];
+  assert.equal(cycle1.status, "Degraded");
+  assert.deepEqual(cycle1.calls, ["postgres", "redis"]);
+  assert.deepEqual(cycle1.actions.filter((action) => action.startsWith("start:")), []);
+  assert.equal(cycle1.services.find((s) => s.name === "api")?.status, "Blocked");
+  assert.equal(cycle1.services.find((s) => s.name === "worker")?.status, "Blocked");
+  const pgFailure = cycle1.services.find((s) => s.name === "postgres");
+  const redisFailure = cycle1.services.find((s) => s.name === "redis");
+  assert.equal(pgFailure?.status, "Failed");
+  assert.equal(redisFailure?.status, "Failed");
+  assert.equal(pgFailure?.cooldown, 1060);
+  assert.ok((pgFailure?.error ?? "").length <= 200);
+  assert.equal(cycle1.events.map((e) => `${e.service}:${e.kind}@${e.at}`).join(","), "postgres:outage@1000,redis:outage@1000");
+  assert.ok(cycle1.events.every((e) => e.reason.length <= 200));
+  assert.equal(cycle1.pgFailures, 1);
+  assert.equal(cycle1.pgNext, 1060);
+  assert.equal(cycle1.redisFailures, 1);
+  assert.equal(cycle1.redisNext, 1060);
+
+  const cycle2 = first.cycles[1];
+  assert.equal(cycle2.status, "Degraded");
+  assert.deepEqual(cycle2.calls, ["postgres", "redis"]);
+  assert.deepEqual(cycle2.actions.filter((action) => action.startsWith("start:")), []);
+  assert.equal(cycle2.services.find((s) => s.name === "postgres")?.status, "Cooldown");
+  assert.equal(cycle2.services.find((s) => s.name === "redis")?.status, "Cooldown");
+  assert.equal(cycle2.events.length, 2);
+
+  const cycle3 = first.cycles[2];
+  assert.equal(cycle3.status, "Degraded");
+  assert.deepEqual(cycle3.calls, ["postgres", "redis", "postgres", "redis"]);
+  assert.deepEqual(cycle3.actions.filter((action) => action.startsWith("start:")), []);
+  assert.equal(cycle3.services.find((s) => s.name === "postgres")?.status, "Recovered");
+  assert.equal(cycle3.services.find((s) => s.name === "redis")?.status, "Failed");
+  assert.equal(cycle3.services.find((s) => s.name === "worker")?.status, "Blocked");
+  assert.equal(cycle3.pgFailures, 0);
+  assert.equal(cycle3.pgNext, 0);
+  assert.equal(cycle3.redisFailures, 2);
+  assert.equal(cycle3.redisNext, 1180);
+  assert.equal(cycle3.events.map((e) => `${e.service}:${e.kind}@${e.at}`).join(","), "postgres:outage@1000,redis:outage@1000,postgres:recovery@1060");
+  assert.ok(cycle3.stateText);
+
+  const cycle4 = first.cycles[3];
+  assert.equal(cycle4.status, "Probation");
+  assert.deepEqual(cycle4.calls, ["postgres", "redis", "postgres", "redis", "postgres", "redis"]);
+  assert.equal(cycle4.services.find((s) => s.name === "redis")?.status, "Recovered");
+  assert.equal(cycle4.services.find((s) => s.name === "api")?.status, "Probation");
+  assert.equal(cycle4.services.find((s) => s.name === "worker")?.status, "Probation");
+  assert.deepEqual(cycle4.actions.filter((action) => action.startsWith("start:")), [
+    "start:api:9001",
+    "start:worker:9002",
+  ]);
+  assert.equal(cycle4.events.map((e) => `${e.service}:${e.kind}@${e.at}`).join(","), "postgres:outage@1000,redis:outage@1000,postgres:recovery@1060,redis:recovery@1180");
+  assert.ok(first.finalLogs.some((line) => line.includes("postgres recovered after 60s")));
+  assert.ok(first.finalLogs.some((line) => line.includes("redis recovered after 180s")));
+
+  const persistedState = String(cycle3.stateText);
+  const launcherExitFixture = defaultFixture({
+    now: 1180,
+    cooldownSeconds: 60,
+    maxCooldownSeconds: 150,
+    probationSeconds: 30,
+    startupLockTimeoutMs: 0,
+    initialStateRaw: persistedState,
+  });
+  const launcherExitBody = `
+$mode=@{ postgres='up'; redis='up' }
+$adapters['GetDependencies']={ param($rootPath) return @([pscustomobject]@{Name='postgres';Order=10},[pscustomobject]@{Name='redis';Order=20}) }.GetNewClosure()
+$adapters['InvokeDependency']={ param($definition,$rootPath)
+  $name=[string]$definition.Name
+  if([string]$mode[$name] -eq 'down'){ throw ($name+' unavailable') }
+  return [pscustomobject]@{ Name=$name; Status='Adopted'; ProcessId=$null; Started=$false; Healthy=$true; Attempts=1 }
+}.GetNewClosure()
+$result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 150 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$parsed=ConvertFrom-Json -InputObject ([string]$state.stateText)
+$events=@()
+foreach($ev in @($parsed.events)){ $events += [ordered]@{ service=[string]$ev.service; kind=[string]$ev.kind; at=[int64]$ev.atEpochSeconds } }
+$services=@()
+foreach($svc in @($result.Services)){ $services += [ordered]@{ name=[string]$svc.Name; status=[string]$svc.Status } }
+$out=[ordered]@{
+  status=[string]$result.Status
+  services=@($services)
+  events=@($events)
+  redisFailures=[int]$parsed.services.redis.failures
+  redisOutage=$parsed.services.redis.outage
+  redisRecoveryAt=[int64]$parsed.services.redis.lastRecovery.atEpochSeconds
+  actions=@($state.actions.ToArray())
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 14))
+`;
+  const relaunched = JSON.parse(runPowerShell(scenarioScript(launcherExitFixture, launcherExitBody))) as {
+    status: string;
+    services: { name: string; status: string }[];
+    events: { service: string; kind: string; at: number }[];
+    redisFailures: number;
+    redisOutage: unknown;
+    redisRecoveryAt: number;
+    actions: string[];
+  };
+  assert.equal(relaunched.status, "Probation");
+  assert.equal(relaunched.services.find((s) => s.name === "redis")?.status, "Recovered");
+  assert.equal(relaunched.redisFailures, 0);
+  assert.equal(relaunched.redisOutage, null);
+  assert.equal(relaunched.redisRecoveryAt, 1180);
+  assert.deepEqual(
+    relaunched.events.map((e) => `${e.service}:${e.kind}@${e.at}`),
+    ["postgres:outage@1000", "redis:outage@1000", "postgres:recovery@1060", "redis:recovery@1180"],
+  );
+  assert.deepEqual(
+    relaunched.actions.filter((action) => action.startsWith("start:")),
+    ["start:api:9001", "start:worker:9002"],
+  );
+});
+
+test("managed dependency definitions keep startup order and gate indexers and relay on existing configuration or opt-in", () => {
+  const base = mkdtempSync(join(tmpdir(), "mm-dependency-defs-"));
+  try {
+    const root = join(base, "repo with spaces");
+    mkdirSync(join(root, ".runtime", "indexer"), { recursive: true });
+    const script = `${driverPrefix()}
+$root=${psQuote(root)}
+$empty=@(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $root -Adapters @{ GetUnattendedStartupTask={ param($name) return $null }.GetNewClosure() })
+Write-Output ('RESULT:' + (ConvertTo-Json @{ names=@($empty | ForEach-Object { [string]$_.Name }) } -Compress))
+`;
+    const defaults = JSON.parse(runPowerShell(script)) as { names: string[] };
+    assert.deepEqual(defaults.names, ["postgres", "redis", "komga", "qbittorrent"]);
+
+    writeFileSync(join(root, ".runtime", "indexer", "config.xml"), "<Config />");
+    writeFileSync(join(root, ".runtime", "komga-relay.pid"), "55");
+    const withIndexersAndRelay = `${driverPrefix()}
+$root=${psQuote(root)}
+$defs=@(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $root -Adapters @{ GetUnattendedStartupTask={ param($name) return $null }.GetNewClosure() })
+Write-Output ('RESULT:' + (ConvertTo-Json @{ names=@($defs | ForEach-Object { [string]$_.Name }) } -Compress))
+`;
+    const configured = JSON.parse(runPowerShell(withIndexersAndRelay)) as { names: string[] };
+    assert.deepEqual(configured.names, [
+      "postgres",
+      "redis",
+      "flaresolverr",
+      "prowlarr",
+      "komga",
+      "qbittorrent",
+      "komga-relay",
+    ]);
+
+    rmSync(join(root, ".runtime", "komga-relay.pid"), { force: true });
+    mkdirSync(join(root, "scripts"), { recursive: true });
+    writeFileSync(join(root, "scripts", "unattended-startup.ps1"), "# fixture\n");
+    const taskOptIn = `${driverPrefix()}
+$root=${psQuote(root)}
+$task=[pscustomobject]@{ Actions=@([pscustomobject]@{ Arguments='-NoLogo -NoProfile -File "'+$root+'\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay' }) }
+$defs=@(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $root -Adapters @{ GetUnattendedStartupTask={ param($name) return $task }.GetNewClosure() })
+Write-Output ('RESULT:' + (ConvertTo-Json @{ names=@($defs | ForEach-Object { [string]$_.Name }) } -Compress))
+`;
+    const optedIn = JSON.parse(runPowerShell(taskOptIn)) as { names: string[] };
+    assert.equal(optedIn.names.includes("komga-relay"), true);
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
 
 interface DisposableRepoFixture {
@@ -2553,7 +2803,12 @@ function createDisposableRepo(toolsRoot: string, realChild: boolean): Disposable
   mkdirSync(join(deploy, "dist", "apps", "manager"), { recursive: true });
   mkdirSync(join(deploy, "dist", "packages", "core"), { recursive: true });
   mkdirSync(outDir, { recursive: true });
-  for (const script of ["service-recovery.ps1", "service-supervisor.ps1", "volume.ps1"]) {
+  for (const script of [
+    "service-recovery.ps1",
+    "service-supervisor.ps1",
+    "volume.ps1",
+    "detached-launch.ps1",
+  ]) {
     copyFileSync(join(projectRoot, "scripts", script), join(repo, "scripts", script));
     copyFileSync(join(projectRoot, "scripts", script), join(deploy, "scripts", script));
   }
@@ -2802,6 +3057,7 @@ $root=Get-RecoveryCanonicalPath -Path $deploy
 $pin=Register-ServiceSupervisionDeployment -DeploymentRoot $root
 $lockState=@{ held=@{} }
 $adapters=@{
+  GetDependencies={ param($rootPath) return @() }.GetNewClosure()
   EnterLock={ param($name,$timeout) $key=[string]$name; if($lockState.held.ContainsKey($key) -and [bool]$lockState.held[$key]){ return $null }; $lockState.held[$key]=$true; return [pscustomobject]@{ Name=$key } }.GetNewClosure()
   ExitLock={ param($mutex) if($null -ne $mutex){ $lockState.held[[string]$mutex.Name]=$false } }.GetNewClosure()
   VerifyVolume={ param($rootPath) return $true }.GetNewClosure()

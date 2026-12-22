@@ -36,7 +36,7 @@ if(-not (Get-Command Get-RecoveryField -ErrorAction SilentlyContinue)){
 function Get-ServiceSupervisionDeploymentRequirements {
     return [pscustomobject]@{
         Schema='media-manager-service-supervision-deployment-v1'
-        RequiredScripts=@('scripts/service-supervisor.ps1','scripts/service-recovery.ps1','scripts/volume.ps1')
+        RequiredScripts=@('scripts/service-supervisor.ps1','scripts/service-recovery.ps1','scripts/volume.ps1','scripts/detached-launch.ps1')
         RequiredTools=@('.tools/node-v24.24.0-win-x64/node.exe','.tools/pwsh/pwsh.exe')
         CompiledRoots=@('dist/apps/manager','dist/packages')
         EntryRelativePath='dist/apps/manager/main.js'
@@ -331,6 +331,11 @@ function Set-ServiceSupervisionChildPath {
     }
     $powerShellDirectory=[IO.Path]::GetDirectoryName($PowerShellPath)
     if(-not [string]::IsNullOrEmpty($powerShellDirectory)){$candidates+=$powerShellDirectory}
+    if(-not [string]::IsNullOrEmpty($toolsRoot)){
+        foreach($relativeToolDirectory in @('redis\Memurai','java\bin','Prowlarr','FlareSolverr\flaresolverr')){
+            $candidates+=(Join-Path $toolsRoot $relativeToolDirectory)
+        }
+    }
     $valid=@()
     foreach($candidate in $candidates){
         if([string]::IsNullOrWhiteSpace($candidate)){continue}
@@ -1156,13 +1161,82 @@ function Unregister-ServiceSupervisionTask {
     return [pscustomobject]@{ Status='Removed'; TaskName=$TaskName; Removed=$true }
 }
 
+function ConvertTo-ServiceSupervisionBoundedReason {
+    param([AllowNull()][AllowEmptyString()][string]$Reason,[int]$MaxLength=200)
+    if([string]::IsNullOrWhiteSpace($Reason)){return 'unspecified'}
+    $value=($Reason -replace '[\r\n\t]+',' ').Trim()
+    if($value.Length -gt $MaxLength){$value=$value.Substring(0,$MaxLength)}
+    if([string]::IsNullOrWhiteSpace($value)){return 'unspecified'}
+    return $value
+}
+
+function New-ServiceSupervisionServiceStateEntry {
+    return @{ failures=0; nextAttemptEpochSeconds=[int64]0; probation=$null; outage=$null; lastRecovery=$null }
+}
+
+function Get-ServiceSupervisionServiceState {
+    param($State,[Parameter(Mandatory=$true)][string]$Name)
+    if(-not $State.services.ContainsKey($Name)){$State.services[$Name]=New-ServiceSupervisionServiceStateEntry}
+    return $State.services[$Name]
+}
+
+function Add-ServiceSupervisionStateEvent {
+    param(
+        $State,
+        [Parameter(Mandatory=$true)][string]$Service,
+        [Parameter(Mandatory=$true)][string]$Kind,
+        [int64]$AtEpochSeconds=0,
+        [AllowNull()][AllowEmptyString()][string]$Reason='',
+        [int]$MaxEvents=20
+    )
+    if($null -eq $State.events){$State.events=@()}
+    $event=[pscustomobject]@{
+        service=[string]$Service
+        kind=[string]$Kind
+        atEpochSeconds=[int64]$AtEpochSeconds
+        reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason $Reason)
+    }
+    $items=@($State.events)+@($event)
+    if($items.Count -gt $MaxEvents){$items=@($items | Select-Object -Last $MaxEvents)}
+    $State.events=$items
+}
+
+function Set-ServiceSupervisionOutage {
+    param($State,$Entry,[Parameter(Mandatory=$true)][string]$Service,[int64]$NowSeconds,[AllowNull()][AllowEmptyString()][string]$Reason='')
+    $bounded=ConvertTo-ServiceSupervisionBoundedReason -Reason $Reason
+    if($null -eq $Entry.outage){
+        $Entry.outage=[pscustomobject]@{ startedAtEpochSeconds=[int64]$NowSeconds; reason=$bounded }
+        Add-ServiceSupervisionStateEvent -State $State -Service $Service -Kind 'outage' -AtEpochSeconds $NowSeconds -Reason $bounded
+        return $true
+    }
+    if([string]$Entry.outage.reason -cne $bounded){
+        $Entry.outage.reason=$bounded
+        return $true
+    }
+    return $false
+}
+
+function Set-ServiceSupervisionRecovery {
+    param($State,$Entry,[Parameter(Mandatory=$true)][string]$Service,[int64]$NowSeconds,[string]$RecoveryStatus='healthy')
+    if($null -eq $Entry.outage){return $false}
+    $duration=[int64]$NowSeconds-[int64]$Entry.outage.startedAtEpochSeconds
+    if($duration -lt 0){$duration=[int64]0}
+    $outageReason=[string]$Entry.outage.reason
+    $reason=ConvertTo-ServiceSupervisionBoundedReason -Reason ($RecoveryStatus+' after outage: '+$outageReason)
+    $Entry.outage=$null
+    $Entry.lastRecovery=[pscustomobject]@{ atEpochSeconds=[int64]$NowSeconds; durationSeconds=$duration; reason=$reason }
+    Add-ServiceSupervisionStateEvent -State $State -Service $Service -Kind 'recovery' -AtEpochSeconds $NowSeconds -Reason $reason
+    return $true
+}
+
 function New-ServiceSupervisionState {
     return @{
         updatedAtEpochSeconds=[int64]0
         services=@{
-            api=@{ failures=0; nextAttemptEpochSeconds=[int64]0; probation=$null }
-            worker=@{ failures=0; nextAttemptEpochSeconds=[int64]0; probation=$null }
+            api=New-ServiceSupervisionServiceStateEntry
+            worker=New-ServiceSupervisionServiceStateEntry
         }
+        events=@()
     }
 }
 
@@ -1174,47 +1248,100 @@ function ConvertFrom-ServiceSupervisionState {
     try{$parsed=ConvertFrom-Json -InputObject $Json -ErrorAction Stop}catch{return $state}
     if($null -eq $parsed){return $state}
     $schema=[string](Get-RecoveryField $parsed 'schema')
-    if($schema -cne 'media-manager-service-supervision-v1' -and $schema -cne 'media-manager-service-supervision-v2'){return $state}
+    if($schema -cne 'media-manager-service-supervision-v1' -and $schema -cne 'media-manager-service-supervision-v2' -and $schema -cne 'media-manager-service-supervision-v3'){return $state}
+    $updatedRaw=Get-RecoveryField $parsed 'updatedAtEpochSeconds'
+    if($null -ne $updatedRaw){
+        try{$updated=[int64]$updatedRaw;if($updated -ge 0){$state.updatedAtEpochSeconds=$updated}}catch{}
+    }
     $services=Get-RecoveryField $parsed 'services'
-    if($null -eq $services){return $state}
-    foreach($name in @('api','worker')){
-        $entry=Get-RecoveryField $services $name
-        if($null -eq $entry){continue}
-        $failuresRaw=Get-RecoveryField $entry 'failures'
-        $nextRaw=Get-RecoveryField $entry 'nextAttemptEpochSeconds'
-        $failures=0
-        $next=[int64]0
-        if($null -ne $failuresRaw){
-            try{$parsedFailures=[int]$failuresRaw}catch{$parsedFailures=-1}
-            if($parsedFailures -ge 0 -and $parsedFailures -le 1000){$failures=$parsedFailures}
+    if($null -ne $services){
+        $names=@('api','worker')
+        foreach($property in $services.PSObject.Properties){
+            if($names -notcontains [string]$property.Name){$names+=[string]$property.Name}
         }
-        if($null -ne $nextRaw){
-            try{$parsedNext=[int64]$nextRaw}catch{$parsedNext=-1}
-            if($parsedNext -ge 0){$next=$parsedNext}
-        }
-        $probation=$null
-        $probationRaw=Get-RecoveryField $entry 'probation'
-        if($null -ne $probationRaw){
-            $probationPidRaw=Get-RecoveryField $probationRaw 'processId'
-            $probationStart=Get-RecoveryField $probationRaw 'startIdentity'
-            $probationStartedRaw=Get-RecoveryField $probationRaw 'startedAtEpochSeconds'
-            if($null -ne $probationPidRaw -and $null -ne $probationStart -and $null -ne $probationStartedRaw){
-                $probationPid=0
-                $probationStarted=[int64]-1
-                $pidParsed=[int]::TryParse([string]$probationPidRaw,[ref]$probationPid)
-                $startedParsed=[int64]::TryParse([string]$probationStartedRaw,[ref]$probationStarted)
-                if($pidParsed -and $probationPid -gt 0 -and $startedParsed -and $probationStarted -ge 0){
-                    $probation=[pscustomobject]@{
-                        processId=[int]$probationPid
-                        startIdentity=[string]$probationStart
-                        startedAtEpochSeconds=[int64]$probationStarted
+        foreach($name in $names){
+            $entry=Get-RecoveryField $services $name
+            if($null -eq $entry){continue}
+            $failuresRaw=Get-RecoveryField $entry 'failures'
+            $nextRaw=Get-RecoveryField $entry 'nextAttemptEpochSeconds'
+            $failures=0
+            $next=[int64]0
+            if($null -ne $failuresRaw){
+                try{$parsedFailures=[int]$failuresRaw}catch{$parsedFailures=-1}
+                if($parsedFailures -ge 0 -and $parsedFailures -le 1000){$failures=$parsedFailures}
+            }
+            if($null -ne $nextRaw){
+                try{$parsedNext=[int64]$nextRaw}catch{$parsedNext=-1}
+                if($parsedNext -ge 0){$next=$parsedNext}
+            }
+            $probation=$null
+            $probationRaw=Get-RecoveryField $entry 'probation'
+            if($null -ne $probationRaw){
+                $probationPidRaw=Get-RecoveryField $probationRaw 'processId'
+                $probationStart=Get-RecoveryField $probationRaw 'startIdentity'
+                $probationStartedRaw=Get-RecoveryField $probationRaw 'startedAtEpochSeconds'
+                if($null -ne $probationPidRaw -and $null -ne $probationStart -and $null -ne $probationStartedRaw){
+                    $probationPid=0
+                    $probationStarted=[int64]-1
+                    $pidParsed=[int]::TryParse([string]$probationPidRaw,[ref]$probationPid)
+                    $startedParsed=[int64]::TryParse([string]$probationStartedRaw,[ref]$probationStarted)
+                    if($pidParsed -and $probationPid -gt 0 -and $startedParsed -and $probationStarted -ge 0){
+                        $probation=[pscustomobject]@{
+                            processId=[int]$probationPid
+                            startIdentity=[string]$probationStart
+                            startedAtEpochSeconds=[int64]$probationStarted
+                        }
                     }
                 }
             }
+            $outage=$null
+            $outageRaw=Get-RecoveryField $entry 'outage'
+            if($null -ne $outageRaw){
+                $outageStartedRaw=Get-RecoveryField $outageRaw 'startedAtEpochSeconds'
+                $outageReason=Get-RecoveryField $outageRaw 'reason'
+                $outageStarted=[int64]-1
+                if($null -ne $outageStartedRaw){
+                    try{$outageStarted=[int64]$outageStartedRaw}catch{$outageStarted=-1}
+                }
+                if($outageStarted -ge 0){
+                    $outage=[pscustomobject]@{ startedAtEpochSeconds=$outageStarted; reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$outageReason)) }
+                }
+            }
+            $lastRecovery=$null
+            $recoveryRaw=Get-RecoveryField $entry 'lastRecovery'
+            if($null -ne $recoveryRaw){
+                $recoveryAtRaw=Get-RecoveryField $recoveryRaw 'atEpochSeconds'
+                $recoveryDurationRaw=Get-RecoveryField $recoveryRaw 'durationSeconds'
+                $recoveryReason=Get-RecoveryField $recoveryRaw 'reason'
+                $recoveryAt=[int64]-1
+                $recoveryDuration=[int64]-1
+                if($null -ne $recoveryAtRaw){try{$recoveryAt=[int64]$recoveryAtRaw}catch{$recoveryAt=-1}}
+                if($null -ne $recoveryDurationRaw){try{$recoveryDuration=[int64]$recoveryDurationRaw}catch{$recoveryDuration=-1}}
+                if($recoveryAt -ge 0 -and $recoveryDuration -ge 0){
+                    $lastRecovery=[pscustomobject]@{ atEpochSeconds=$recoveryAt; durationSeconds=$recoveryDuration; reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$recoveryReason)) }
+                }
+            }
+            $target=Get-ServiceSupervisionServiceState -State $state -Name $name
+            $target.failures=$failures
+            $target.nextAttemptEpochSeconds=$next
+            $target.probation=$probation
+            $target.outage=$outage
+            $target.lastRecovery=$lastRecovery
         }
-        $state.services[$name].failures=$failures
-        $state.services[$name].nextAttemptEpochSeconds=$next
-        $state.services[$name].probation=$probation
+    }
+    $eventsRaw=Get-RecoveryField $parsed 'events'
+    if($null -ne $eventsRaw){
+        foreach($event in @($eventsRaw | Where-Object { $null -ne $_ } | Select-Object -Last 20)){
+            $service=[string](Get-RecoveryField $event 'service')
+            $kind=[string](Get-RecoveryField $event 'kind')
+            $atRaw=Get-RecoveryField $event 'atEpochSeconds'
+            $reason=[string](Get-RecoveryField $event 'reason')
+            if([string]::IsNullOrWhiteSpace($service) -or ($kind -cne 'outage' -and $kind -cne 'recovery') -or $null -eq $atRaw){continue}
+            $at=[int64]-1
+            try{$at=[int64]$atRaw}catch{$at=-1}
+            if($at -lt 0){continue}
+            Add-ServiceSupervisionStateEvent -State $state -Service $service -Kind $kind -AtEpochSeconds $at -Reason $reason
+        }
     }
     return $state
 }
@@ -1222,8 +1349,13 @@ function ConvertFrom-ServiceSupervisionState {
 function ConvertTo-ServiceSupervisionStateJson {
     param([Parameter(Mandatory=$true)]$State)
     $servicesOrdered=[ordered]@{}
-    foreach($name in @('api','worker')){
+    $orderedNames=@('api','worker')
+    foreach($name in @($State.services.Keys | Sort-Object)){
+        if($orderedNames -notcontains [string]$name){$orderedNames+=[string]$name}
+    }
+    foreach($name in $orderedNames){
         $entry=$State.services[$name]
+        if($null -eq $entry){continue}
         $probation=$null
         if($null -ne $entry.probation){
             $probation=[pscustomobject][ordered]@{
@@ -1232,16 +1364,43 @@ function ConvertTo-ServiceSupervisionStateJson {
                 startedAtEpochSeconds=[int64]$entry.probation.startedAtEpochSeconds
             }
         }
-        $servicesOrdered[$name]=[pscustomobject][ordered]@{
+        $outage=$null
+        if($null -ne $entry.outage){
+            $outage=[pscustomobject][ordered]@{
+                startedAtEpochSeconds=[int64]$entry.outage.startedAtEpochSeconds
+                reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$entry.outage.reason))
+            }
+        }
+        $lastRecovery=$null
+        if($null -ne $entry.lastRecovery){
+            $lastRecovery=[pscustomobject][ordered]@{
+                atEpochSeconds=[int64]$entry.lastRecovery.atEpochSeconds
+                durationSeconds=[int64]$entry.lastRecovery.durationSeconds
+                reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$entry.lastRecovery.reason))
+            }
+        }
+        $servicesOrdered[[string]$name]=[pscustomobject][ordered]@{
             failures=[int]$entry.failures
             nextAttemptEpochSeconds=[int64]$entry.nextAttemptEpochSeconds
             probation=$probation
+            outage=$outage
+            lastRecovery=$lastRecovery
+        }
+    }
+    $eventEntries=@()
+    foreach($event in @($State.events | Where-Object { $null -ne $_ } | Select-Object -Last 20)){
+        $eventEntries+=[pscustomobject][ordered]@{
+            service=[string](Get-RecoveryField $event 'service')
+            kind=[string](Get-RecoveryField $event 'kind')
+            atEpochSeconds=[int64](Get-RecoveryField $event 'atEpochSeconds')
+            reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason ([string](Get-RecoveryField $event 'reason')))
         }
     }
     $document=[pscustomobject][ordered]@{
-        schema='media-manager-service-supervision-v2'
+        schema='media-manager-service-supervision-v3'
         updatedAtEpochSeconds=[int64]$State.updatedAtEpochSeconds
         services=$servicesOrdered
+        events=@($eventEntries)
     }
     return (ConvertTo-Json -InputObject $document -Depth 8 -Compress)
 }
@@ -1411,7 +1570,7 @@ function Invoke-ServiceSupervision {
             $nodePathLocal=$config.NodePath
             $startProcess=Get-RecoveryAdapter $Adapters 'StartProcess' ({
                 param($service)
-                Start-Process -FilePath $nodePathLocal -ArgumentList $service.LaunchArguments -WorkingDirectory $deploymentRootLocal -WindowStyle Hidden -RedirectStandardOutput $service.OutputLog -RedirectStandardError $service.ErrorLog -PassThru
+                Start-RecoveryDetachedProcess -FilePath $nodePathLocal -Arguments $service.LaunchArguments -WorkingDirectory $deploymentRootLocal -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
             }.GetNewClosure())
             $testApi=Get-RecoveryAdapter $Adapters 'TestApi' {
                 param($url)
@@ -1453,12 +1612,129 @@ function Invoke-ServiceSupervision {
                     ConsecutiveSuccesses=3
                 }
             )
+            $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
+            $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
             $results=New-Object System.Collections.ArrayList
             $stateChanged=$false
             $anyFailure=$false
             $anyRecovery=$false
             $anyPaused=$false
             $anyProbation=$false
+            $dependenciesHealthy=$true
+            $dependencyDefinitions=@(& $getDependencies $config.DeploymentRoot | Where-Object { $null -ne $_ })
+            foreach($definition in $dependencyDefinitions){
+                $dependencyName=[string](Get-RecoveryField $definition 'Name')
+                if([string]::IsNullOrWhiteSpace($dependencyName)){continue}
+                if(& $testPause $config.PauseFile){
+                    $anyPaused=$true
+                    $dependenciesHealthy=$false
+                    [void]$results.Add([pscustomobject]@{
+                        Name=$dependencyName
+                        Status='Paused'
+                        ProcessId=$null
+                        Started=$false
+                        Healthy=$false
+                        PidRepaired=$false
+                        Recovered=$false
+                        Attempts=0
+                        Error=$null
+                        CooldownUntilEpochSeconds=$null
+                    })
+                    continue
+                }
+                $dependencyState=Get-ServiceSupervisionServiceState -State $state -Name $dependencyName
+                $nextAttempt=[int64]$dependencyState.nextAttemptEpochSeconds
+                if($nowSeconds -lt $nextAttempt){
+                    $anyFailure=$true
+                    $dependenciesHealthy=$false
+                    [void]$results.Add([pscustomobject]@{
+                        Name=$dependencyName
+                        Status='Cooldown'
+                        ProcessId=$null
+                        Started=$false
+                        Healthy=$false
+                        PidRepaired=$false
+                        Recovered=$false
+                        Attempts=0
+                        Error=$null
+                        CooldownUntilEpochSeconds=$nextAttempt
+                    })
+                    continue
+                }
+                try{
+                    $outcome=& $invokeDependency $definition $config.DeploymentRoot
+                    if($null -eq $outcome){throw 'dependency returned no result'}
+                    $outcomeStatus=[string](Get-RecoveryField $outcome 'Status')
+                    if([string]::IsNullOrWhiteSpace($outcomeStatus)){$outcomeStatus='Adopted'}
+                    $outcomeHealthyRaw=Get-RecoveryField $outcome 'Healthy'
+                    $outcomeHealthy=$true
+                    if($null -ne $outcomeHealthyRaw){$outcomeHealthy=[bool]$outcomeHealthyRaw}
+                    if(-not $outcomeHealthy -or @('Failed','Blocked','Cooldown','Paused') -contains $outcomeStatus){
+                        throw ("dependency unavailable: "+$outcomeStatus)
+                    }
+                    $hadFailure=([int]$dependencyState.failures -gt 0 -or [int64]$dependencyState.nextAttemptEpochSeconds -gt 0 -or $null -ne $dependencyState.outage)
+                    $resultStatus=$outcomeStatus
+                    if($null -ne $dependencyState.outage){
+                        $outageReason=[string]$dependencyState.outage.reason
+                        $duration=[int64]$nowSeconds-[int64]$dependencyState.outage.startedAtEpochSeconds
+                        if($duration -lt 0){$duration=[int64]0}
+                        $null=Set-ServiceSupervisionRecovery -State $state -Entry $dependencyState -Service $dependencyName -NowSeconds $nowSeconds -RecoveryStatus $outcomeStatus
+                        & $log ($dependencyName+' recovered after '+$duration+'s: '+$outageReason)
+                        $stateChanged=$true
+                        $anyRecovery=$true
+                    }
+                    if($hadFailure -and @('Adopted','Started','Recovered') -contains $outcomeStatus){$resultStatus='Recovered'}
+                    if([int]$dependencyState.failures -ne 0 -or [int64]$dependencyState.nextAttemptEpochSeconds -ne 0 -or $null -ne $dependencyState.probation){
+                        $dependencyState.failures=0
+                        $dependencyState.nextAttemptEpochSeconds=[int64]0
+                        $dependencyState.probation=$null
+                        $stateChanged=$true
+                    }
+                    $depStarted=[bool](Get-RecoveryField $outcome 'Started')
+                    $depRecovered=[bool](Get-RecoveryField $outcome 'Recovered')
+                    if($depStarted -or $depRecovered -or $hadFailure){$anyRecovery=$true}
+                    $depAttempts=0
+                    $attemptsRaw=Get-RecoveryField $outcome 'Attempts'
+                    if($null -ne $attemptsRaw){$depAttempts=[int]$attemptsRaw}
+                    [void]$results.Add([pscustomobject]@{
+                        Name=$dependencyName
+                        Status=$resultStatus
+                        ProcessId=(Get-RecoveryField $outcome 'ProcessId')
+                        Started=$depStarted
+                        Healthy=$true
+                        PidRepaired=[bool](Get-RecoveryField $outcome 'PidRepaired')
+                        Recovered=($depRecovered -or $hadFailure)
+                        Attempts=$depAttempts
+                        Error=$null
+                        CooldownUntilEpochSeconds=$null
+                    })
+                }catch{
+                    $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
+                    $failures=[int]$dependencyState.failures+1
+                    $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    $until=[int64]$nowSeconds+[int64]$backoff
+                    $dependencyState.failures=$failures
+                    $dependencyState.nextAttemptEpochSeconds=$until
+                    $dependencyState.probation=$null
+                    $null=Set-ServiceSupervisionOutage -State $state -Entry $dependencyState -Service $dependencyName -NowSeconds $nowSeconds -Reason $errorMessage
+                    $stateChanged=$true
+                    $anyFailure=$true
+                    $dependenciesHealthy=$false
+                    & $log ($dependencyName+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
+                    [void]$results.Add([pscustomobject]@{
+                        Name=$dependencyName
+                        Status='Failed'
+                        ProcessId=$null
+                        Started=$false
+                        Healthy=$false
+                        PidRepaired=$false
+                        Recovered=$false
+                        Attempts=0
+                        Error=$errorMessage
+                        CooldownUntilEpochSeconds=$until
+                    })
+                }
+            }
             foreach($service in $definitions){
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
@@ -1472,6 +1748,21 @@ function Invoke-ServiceSupervision {
                         Recovered=$false
                         Attempts=0
                         Error=$null
+                        CooldownUntilEpochSeconds=$null
+                    })
+                    continue
+                }
+                if(-not $dependenciesHealthy){
+                    [void]$results.Add([pscustomobject]@{
+                        Name=$service.Name
+                        Status='Blocked'
+                        ProcessId=$null
+                        Started=$false
+                        Healthy=$false
+                        PidRepaired=$false
+                        Recovered=$false
+                        Attempts=0
+                        Error='Dependencies unhealthy; start blocked'
                         CooldownUntilEpochSeconds=$null
                     })
                     continue
@@ -1511,6 +1802,13 @@ function Invoke-ServiceSupervision {
                             $serviceState.nextAttemptEpochSeconds=[int64]0
                             $stateChanged=$true
                             if($hadFailure){$anyRecovery=$true}
+                            if($null -ne $serviceState.outage){
+                                $outageReason=[string]$serviceState.outage.reason
+                                $duration=[int64]$nowSeconds-[int64]$serviceState.outage.startedAtEpochSeconds
+                                if($duration -lt 0){$duration=[int64]0}
+                                $null=Set-ServiceSupervisionRecovery -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -RecoveryStatus 'Stable'
+                                & $log ($service.Name+' recovered after '+$duration+'s: '+$outageReason)
+                            }
                             & $log ($service.Name+' probation cleared (PID '+[int]$probation.processId+').')
                             [void]$results.Add([pscustomobject]@{
                                 Name=$service.Name
@@ -1550,7 +1848,9 @@ function Invoke-ServiceSupervision {
                     $stateChanged=$true
                     $anyFailure=$true
                     $errorMessage='probation failed: '+[string]$probationHealth.Detail
-                    & $log ($service.Name+' '+$errorMessage+'; backoff '+$backoff+'s.')
+                    $boundedError=ConvertTo-ServiceSupervisionBoundedReason -Reason $errorMessage
+                    $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $boundedError
+                    & $log ($service.Name+' '+$boundedError+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{
                         Name=$service.Name
                         Status='Failed'
@@ -1560,7 +1860,7 @@ function Invoke-ServiceSupervision {
                         PidRepaired=$false
                         Recovered=$false
                         Attempts=0
-                        Error=$errorMessage
+                        Error=$boundedError
                         CooldownUntilEpochSeconds=$until
                     })
                     continue
@@ -1625,6 +1925,15 @@ function Invoke-ServiceSupervision {
                             $serviceState.nextAttemptEpochSeconds=[int64]0
                             $stateChanged=$true
                         }
+                        if($null -ne $serviceState.outage){
+                            $outageReason=[string]$serviceState.outage.reason
+                            $duration=[int64]$nowSeconds-[int64]$serviceState.outage.startedAtEpochSeconds
+                            if($duration -lt 0){$duration=[int64]0}
+                            $null=Set-ServiceSupervisionRecovery -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -RecoveryStatus ([string]$outcome.Status)
+                            & $log ($service.Name+' recovered after '+$duration+'s: '+$outageReason)
+                            $stateChanged=$true
+                            $anyRecovery=$true
+                        }
                         if($outcome.Status -eq 'Started' -or $outcome.Status -eq 'Recovered'){
                             $anyRecovery=$true
                         }elseif($outcome.Status -eq 'Adopted' -and $hadFailure){
@@ -1644,7 +1953,7 @@ function Invoke-ServiceSupervision {
                         })
                     }
                 }catch{
-                    $errorMessage=[string]$_.Exception.Message
+                    $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
                     $failures=[int]$serviceState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
                     $until=[int64]$nowSeconds+[int64]$backoff
@@ -1653,6 +1962,7 @@ function Invoke-ServiceSupervision {
                     $serviceState.probation=$null
                     $stateChanged=$true
                     $anyFailure=$true
+                    $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $errorMessage
                     & $log ($service.Name+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{
                         Name=$service.Name
