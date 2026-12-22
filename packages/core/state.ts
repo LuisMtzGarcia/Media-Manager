@@ -5,6 +5,13 @@ import { Pool, type PoolClient } from "pg";
 import { catalog, normalize, parse, resolve, type Title } from "./catalog";
 import { Queue } from "bullmq";
 export const digest = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+const migrationAliases: Record<string, { name: string; table: string; columns: string[] }> = {
+  "0108_movie_preferences.sql": {
+    name: "0107_movie_preferences.sql",
+    table: "requests",
+    columns: ["audio_preference", "subtitle_preference"],
+  },
+};
 export const connection = () => ({
   host: "127.0.0.1",
   port: 16379,
@@ -21,12 +28,12 @@ export function openQueue(name: typeof queueName | typeof searchQueueName = queu
 }
 export class State {
   readonly pool: Pool;
-  constructor(schema?: string) {
+  constructor(schema?: string, port = 15432) {
     if (schema && !/^test_[a-f0-9]{32}$/.test(schema)) throw Error("INVALID_TEST_SCHEMA");
     this.pool = new Pool({
       options: schema ? "-c search_path=" + schema + ",public" : undefined,
       host: "127.0.0.1",
-      port: 15432,
+      port,
       user: "manager",
       database: "postgres",
       max: 8,
@@ -56,16 +63,29 @@ export class State {
       await db.query("create table if not exists migrations(name text primary key, hash text not null)");
       for (const file of (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort()) {
         const sql = await readFile("migrations/" + file, "utf8");
+        const hash = digest(sql.replaceAll("\r\n", "\n"));
         const old = (await db.query("select hash from migrations where name=$1", [file])).rows[0];
         if (old) {
-          if (old.hash !== digest(sql.replaceAll("\r\n", "\n"))) throw Error("MIGRATION_DRIFT");
+          if (old.hash !== hash) throw Error("MIGRATION_DRIFT");
           continue;
         }
+        const alias = migrationAliases[file];
+        if (alias) {
+          const prior = (await db.query("select hash from migrations where name=$1", [alias.name]))
+            .rows[0];
+          if (prior) {
+            if (prior.hash !== hash) throw Error("MIGRATION_DRIFT");
+            const found = await db.query(
+              "select column_name from information_schema.columns where table_schema=current_schema() and table_name=$1 and column_name=any($2::text[])",
+              [alias.table, alias.columns],
+            );
+            const present = new Set(found.rows.map((row: { column_name: string }) => row.column_name));
+            if (!alias.columns.every((column) => present.has(column))) throw Error("MIGRATION_DRIFT");
+            continue;
+          }
+        }
         await db.query(sql);
-        await db.query("insert into migrations values($1,$2)", [
-          file,
-          digest(sql.replaceAll("\r\n", "\n")),
-        ]);
+        await db.query("insert into migrations values($1,$2)", [file, hash]);
       }
       for (const t of catalog) {
         const found = await db.query("select id from titles where id=$1", [t.id]);
