@@ -1567,3 +1567,251 @@ test("isolated trusted source auto-acquires a followed new issue without /approv
     );
   });
 });
+
+test("isolated PostgreSQL upgrade baselines old pack inventory then schedules only 121 from a new immutable pack hash across failure, replay and restart", async () => {
+  await withSchema(async (state, schema) => {
+    const title: Title = {
+      id: "manga:pack-shift",
+      name: "Pack Shift",
+      year: 2025,
+      kind: "manga",
+      aliases: [],
+      released: 2,
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state);
+    const ask = (actor: string, text: string) =>
+      requests.handle(actor, crypto.randomUUID(), text);
+    const offer = await ask("local", "Download Pack Shift");
+    assert.match(offer.text, /Pack Shift/);
+    const accepted = await ask("local", "yes");
+    assert.ok(accepted.request);
+    assert.match(
+      (await ask("local", `/follow ${String(accepted.request).slice(0, 8)}`)).text,
+      /Monitoring enabled/,
+    );
+    const oldHash = "a".repeat(40);
+    const newHash = "b".repeat(40);
+    const item = (id: number, hash: string, name: string) =>
+      `<item><title>${xml(name)}</title><guid isPermaLink="true">https://nyaa.si/view/${id}</guid>` +
+      `<nyaa:infoHash>${hash}</nyaa:infoHash><nyaa:categoryId>3_1</nyaa:categoryId>` +
+      `<nyaa:size>1.8 GiB</nyaa:size><nyaa:seeders>5</nyaa:seeders></item>`;
+    const oldTitle = "Pack Shift v01-07,057-120 (2025) (Digital) (Group)";
+    const newTitle = "Pack Shift v01-07,066-121 (2025) (Digital) (Group)";
+    const detail = (units: number[]) =>
+      '<div class="torrent-file-list"><ul>' +
+      units.map((n) => `<li>Pack Shift ${n}.cbz (7.1 MiB)</li>`).join("") +
+      "</ul></div>";
+    const oldUnits = Array.from({ length: 64 }, (_, i) => 57 + i);
+    const newUnits = Array.from({ length: 56 }, (_, i) => 66 + i);
+    let mode: "old" | "failed" | "recovered" = "old";
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/") {
+        assert.equal(parsed.searchParams.get("c"), "3_1");
+        const feed =
+          mode === "old"
+            ? `<rss><channel><title>Nyaa</title>${item(6101, oldHash, oldTitle)}</channel></rss>`
+            : `<rss><channel><title>Nyaa</title>${item(6202, newHash, newTitle)}</channel></rss>`;
+        return new Response(feed, { status: 200 });
+      }
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/view/6101")
+        return new Response(detail(oldUnits), { status: 200 });
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/view/6202") {
+        if (mode === "failed") return new Response("unavailable", { status: 503 });
+        return new Response(detail(newUnits), { status: 200 });
+      }
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const overdue = (target: State = state) =>
+      target.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    const units = async (target: State = state) =>
+      (
+        await target.pool.query(
+          "select units from requests where actor='local' and title=$1 order by created,id",
+          [title.id],
+        )
+      ).rows.map((row) => row.units);
+    const monitor = async (target: State = state) =>
+      (
+        await target.pool.query(
+          "select state,seen,pack_state from book_monitors where actor='local' and title=$1 and season=1",
+          [title.id],
+        )
+      ).rows[0];
+    const assets = async (target: State = state) =>
+      (
+        await target.pool.query("select unit from assets where title=$1 order by unit", [title.id])
+      ).rows.map((row) => row.unit);
+
+    let releases = new Releases(state, http);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    const baseline = await monitor();
+    assert.equal(baseline.state, "active");
+    assert.deepEqual(await units(), [[1, 2]]);
+    assert.equal(baseline.seen.includes(57), true);
+    assert.equal(baseline.seen.includes(120), true);
+    assert.equal(baseline.pack_state.inventory.includes("hash:" + oldHash), true);
+
+    // The immutable listing is replaced by a new ref/hash whose detail fails.
+    mode = "failed";
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2]]);
+    const failed = await monitor();
+    assert.equal(failed.seen.includes(121), false);
+    assert.equal(Object.hasOwn(failed.pack_state.packs, "hash:" + newHash), false);
+
+    // Recovery must notice only chapter 121; historical 66-120 stay baseline.
+    mode = "recovered";
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2], [121]]);
+    assert.deepEqual(await assets(), [1, 2, 121]);
+    const recovered = await monitor();
+    assert.equal(recovered.seen.includes(121), true);
+    assert.deepEqual(recovered.pack_state.packs["hash:" + newHash].slice(-1), [121]);
+
+    // Replay and a fresh State/process restart remain idempotent.
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2], [121]]);
+    const restarted = new State(schema);
+    try {
+      await overdue(restarted);
+      const restartedReleases = new Releases(restarted, http);
+      assert.equal(await restartedReleases.checkBooks(), 1);
+      assert.deepEqual(await units(restarted), [[1, 2], [121]]);
+      assert.deepEqual(await assets(restarted), [1, 2, 121]);
+      const after = await monitor(restarted);
+      assert.equal(after.seen.includes(121), true);
+      assert.equal(Object.hasOwn(after.pack_state.packs, "hash:" + oldHash), true);
+      assert.equal(Object.hasOwn(after.pack_state.packs, "hash:" + newHash), true);
+    } finally {
+      await restarted.close();
+    }
+  });
+});
+
+test("isolated PostgreSQL pre-0104 upgrade with old pack seen schedules only 121 from the replacement immutable pack after failure and recovery", async () => {
+  const schema = generatedSchema();
+  const admin = controlState();
+  let created = false;
+  let state: State | undefined;
+  try {
+    await admin.pool.query("create schema " + schema);
+    created = true;
+    state = new State(schema);
+    const title: Title = {
+      id: "manga:legacy-pack-shift",
+      name: "Legacy Pack Shift",
+      year: 2025,
+      kind: "manga",
+      aliases: [],
+      released: 2,
+    };
+    await state.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(772015)");
+      await db.query(
+        "create table if not exists migrations(name text primary key, hash text not null)",
+      );
+      for (const file of (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort()) {
+        if (file >= "0104_book_pack_baseline.sql") break;
+        const sql = await readFile("migrations/" + file, "utf8");
+        await db.query(sql);
+        await db.query("insert into migrations values($1,$2)", [
+          file,
+          digest(sql.replaceAll("\r\n", "\n")),
+        ]);
+      }
+      await state!.put(db, title);
+    });
+    const oldUnits = Array.from({ length: 64 }, (_, i) => 57 + i);
+    await state.tx(async (db) => {
+      await db.query(
+        "insert into follows(actor,title,season,enabled,requested) values('local',$1,1,true,$2)",
+        [title.id, [1,2]],
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire) values('local',$1,1,'active',$2,false,true)",
+        [title.id, [1, 2, ...oldUnits]],
+      );
+    });
+    await state.migrate();
+    const newHash = "c".repeat(40);
+    const newUnits = Array.from({ length: 56 }, (_, i) => 66 + i);
+    const newTitle = "Legacy Pack Shift v01-07,066-121 (2025) (Digital) (Group)";
+    let fail = true;
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/") {
+        const feed =
+          `<rss><channel><title>Nyaa</title><item><title>${xml(newTitle)}</title>` +
+          `<guid isPermaLink="true">https://nyaa.si/view/6303</guid><nyaa:infoHash>${newHash}</nyaa:infoHash>` +
+          `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>1.8 GiB</nyaa:size><nyaa:seeders>5</nyaa:seeders></item></channel></rss>`;
+        return new Response(feed, { status: 200 });
+      }
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/view/6303") {
+        if (fail) return new Response("unavailable", { status: 503 });
+        const detail =
+          '<div class="torrent-file-list"><ul>' +
+          newUnits.map((n) => `<li>Legacy Pack Shift ${n}.cbz (7.1 MiB)</li>`).join("") +
+          "</ul></div>";
+        return new Response(detail, { status: 200 });
+      }
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const overdue = () =>
+      state!.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    const releases = new Releases(state, http);
+    assert.equal(await releases.checkBooks(), 1);
+    assert.equal(
+      (await state.pool.query("select count(*)::int as n from requests")).rows[0].n,
+      0,
+    );
+    const failed = (
+      await state.pool.query(
+        "select seen,pack_state from book_monitors where actor='local' and title=$1",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(failed.seen.includes(121), false);
+    fail = false;
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select units from requests where actor='local' and title=$1 order by created,id",
+          [title.id],
+        )
+      ).rows.map((row) => row.units),
+      [[121]],
+    );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select units from requests where actor='local' and title=$1 order by created,id",
+          [title.id],
+        )
+      ).rows.map((row) => row.units),
+      [[121]],
+    );
+  } finally {
+    try {
+      if (state) await state.close();
+    } finally {
+      await dropOwnedSchema(admin, schema, created);
+      await admin.close();
+    }
+  }
+});

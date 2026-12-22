@@ -430,8 +430,11 @@ type ManagedFile = {
   progress?: number;
 };
 
-function packRootName(plan: BookPlan) {
-  const root = canonicalBookFile(plan.name);
+function managedTorrentRoot(torrent: unknown) {
+  if (!torrent || typeof torrent !== "object") return undefined;
+  const name = (torrent as { name?: unknown }).name;
+  if (typeof name !== "string") return undefined;
+  const root = canonicalBookFile(name);
   if (!root || root.length > 480 || root.includes("/")) return undefined;
   try {
     component(root);
@@ -568,9 +571,8 @@ export class BookAcquisition {
     const hash = plan.infoHash;
     const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
     if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
-    const rootName = plan.file === undefined ? undefined : packRootName(plan);
     type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
-    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, rootName, active, db);
+    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
     if (expected === undefined) return run();
     return serialPack(hash, () =>
       this.state.tx(async (db) => {
@@ -591,7 +593,6 @@ export class BookAcquisition {
     job: Job,
     hash: string,
     expected: string | undefined,
-    rootName: string | undefined,
     active: () => Promise<boolean>,
     db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
   ): Promise<Download | undefined> {
@@ -608,6 +609,7 @@ export class BookAcquisition {
     }
     const { files, t } = existing;
     if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
+    const torrentRoot = expected === undefined ? undefined : managedTorrentRoot(t);
     const state = String((t as { state?: unknown } | undefined)?.state ?? "");
     if (WAITING.test(state)) {
       if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
@@ -622,7 +624,7 @@ export class BookAcquisition {
     }
     let file: ManagedFile;
     if (expected !== undefined) {
-      file = managedPackFile(files, expected, rootName);
+      file = managedPackFile(files, expected, torrentRoot);
     } else {
       if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
       const only = files[0] as Record<string, unknown> | undefined;

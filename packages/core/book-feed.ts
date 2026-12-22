@@ -42,6 +42,10 @@ export type BookFeedResult = {
   // Rotation cursor for the next bounded scan when more packs are eligible
   // than the per-scan detail budget can inspect.
   pack_next_cursor: number;
+  // All eligible pack identities known to this scan, including packs whose
+  // details rotated, failed or were not inspected yet. Monitors use this to
+  // distinguish initial baseline inventory from later genuinely new packs.
+  pack_inventory: string[];
 };
 
 export type BookFeedOptions = { pack_cursor?: number };
@@ -109,6 +113,7 @@ export async function discoverBookFeed(
     pack_complete: true,
     packs: [],
     pack_next_cursor: 0,
+    pack_inventory: [],
   });
   if (!title || typeof title !== "object" || typeof title.name !== "string") return empty();
   if (title.kind !== "manga" && title.kind !== "comic") return empty();
@@ -249,6 +254,7 @@ export async function discoverBookFeed(
     pack_complete: packComplete,
     packs,
     pack_next_cursor: cursor,
+    pack_inventory: candidates.map(packKey),
   };
 }
 

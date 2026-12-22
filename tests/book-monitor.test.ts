@@ -1655,6 +1655,90 @@ test("incomplete pack detail keeps the upgrade baseline open until a successful 
   assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, ...historical]);
 });
 
+test("new immutable pack key schedules only its new chapter across failed detail, replay and restart", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:pack-shift",
+    name: "Pack Shift",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Pack Shift");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const oldUnits = Array.from({ length: 64 }, (_, i) => 57 + i);
+  const newUnits = Array.from({ length: 56 }, (_, i) => 66 + i);
+  let snapshot: {
+    units: number[];
+    standalone: number[];
+    pack: number[];
+    packs: { key: string; units: number[]; complete: boolean }[];
+    pack_complete: boolean;
+    pack_next_cursor: number;
+    pack_inventory: string[];
+  } = {
+    units: [1, 2, ...oldUnits],
+    standalone: [1, 2],
+    pack: oldUnits,
+    packs: [{ key: "hash:old", units: oldUnits, complete: true }],
+    pack_complete: true,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:old"],
+  };
+  let releases = new Releases(db.asState(), fetch, async () => structuredClone(snapshot));
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(120), true);
+
+  snapshot = {
+    units: [1, 2],
+    standalone: [1, 2],
+    pack: [],
+    packs: [{ key: "hash:new", units: [], complete: false }],
+    pack_complete: false,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:new"],
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(121), false);
+  assert.equal(
+    Object.hasOwn(db.monitor("local", title.id)?.packState.packs as object, "hash:new"),
+    false,
+  );
+
+  snapshot = {
+    units: [1, 2, ...newUnits],
+    standalone: [],
+    pack: newUnits,
+    packs: [{ key: "hash:new", units: newUnits, complete: true }],
+    pack_complete: true,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:new"],
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121]);
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 66), undefined);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(121), true);
+
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  releases = new Releases(db.asState(), fetch, async () => structuredClone(snapshot));
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121]);
+});
+
 test("partial pack baselines keep per-pack membership and never lose a new pack-only chapter", async () => {
   const db = new MemoryDB();
   const title: Title = {

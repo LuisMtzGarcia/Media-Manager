@@ -78,6 +78,7 @@ export type BookFeedSnapshot = {
   pack_complete?: boolean;
   packs?: BookPackSnapshot[];
   pack_next_cursor?: number;
+  pack_inventory?: string[];
 };
 export type BookFeedOptions = { pack_cursor?: number };
 export type BookUnitDiscovery = (
@@ -217,6 +218,19 @@ function discoveredFeed(input: unknown): BookFeedSnapshot {
       throw Error("BAD_BOOK_FEED");
     pack_next_cursor = value.pack_next_cursor;
   }
+  let pack_inventory: string[] | undefined;
+  if (value.pack_inventory !== undefined) {
+    if (!Array.isArray(value.pack_inventory) || value.pack_inventory.length > 100)
+      throw Error("BAD_BOOK_FEED");
+    pack_inventory = [
+      ...new Set(
+        value.pack_inventory.map((key) => {
+          if (typeof key !== "string" || !key || key.length > 300) throw Error("BAD_BOOK_FEED");
+          return key;
+        }),
+      ),
+    ];
+  }
   return {
     units,
     standalone,
@@ -224,6 +238,7 @@ function discoveredFeed(input: unknown): BookFeedSnapshot {
     pack_complete: value.pack_complete !== false,
     ...(packs ? { packs } : {}),
     ...(pack_next_cursor !== undefined ? { pack_next_cursor } : {}),
+    ...(pack_inventory !== undefined ? { pack_inventory } : {}),
   };
 }
 // Only explicit exact catalog units or a finite released count are reliable.
@@ -265,6 +280,7 @@ type BookMonitorRow = {
 };
 type PackProgress = {
   membership: Map<string, Set<number>>;
+  inventory?: Set<string>;
   cursor: number;
 };
 function parsePackState(value: unknown): PackProgress {
@@ -277,9 +293,10 @@ function parsePackState(value: unknown): PackProgress {
     }
   }
   const membership = new Map<string, Set<number>>();
+  let inventory: Set<string> | undefined;
   let cursor = 0;
   if (raw && typeof raw === "object") {
-    const state = raw as { packs?: unknown; cursor?: unknown };
+    const state = raw as { packs?: unknown; inventory?: unknown; cursor?: unknown };
     if (
       typeof state.cursor === "number" &&
       Number.isSafeInteger(state.cursor) &&
@@ -287,6 +304,11 @@ function parsePackState(value: unknown): PackProgress {
       state.cursor <= 1_000_000
     )
       cursor = state.cursor;
+    if (Array.isArray(state.inventory)) {
+      inventory = new Set<string>();
+      for (const key of state.inventory)
+        if (typeof key === "string" && key && key.length <= 300) inventory.add(key);
+    }
     if (state.packs && typeof state.packs === "object" && !Array.isArray(state.packs)) {
       for (const [key, units] of Object.entries(state.packs as Record<string, unknown>)) {
         if (!key || key.length > 300 || !Array.isArray(units)) continue;
@@ -298,7 +320,7 @@ function parsePackState(value: unknown): PackProgress {
       }
     }
   }
-  return { membership, cursor };
+  return { membership, ...(inventory ? { inventory } : {}), cursor };
 }
 function packCursor(value: unknown) {
   return parsePackState(value).cursor;
@@ -493,6 +515,18 @@ export class Releases {
               },
             ]
           : [];
+    const seenSet = new Set(seen);
+    let inventory = progress.inventory;
+    if (!inventory) {
+      // Existing membership (from an earlier schema revision) defines the
+      // initial inventory. Otherwise the first scan's complete candidate list
+      // is the initial inventory, including rotating or incomplete packs.
+      if (progress.membership.size) inventory = new Set(progress.membership.keys());
+      else if (snapshot?.pack_inventory !== undefined)
+        inventory = new Set(snapshot.pack_inventory);
+      else inventory = new Set(packSnapshots.map((pack) => pack.key));
+      progress.inventory = inventory;
+    }
     const newEvidence = new Set<number>();
     const completePackUnits = new Set<number>();
     const failedPackUnits = new Set<number>();
@@ -505,7 +539,23 @@ export class Releases {
       }
       const known = progress.membership.get(pack.key);
       if (known === undefined) {
-        // First successful inspection of a pack baselines its current contents.
+        let initial = inventory.has(pack.key);
+        if (initial && current.length >= 2) {
+          // A monitor (including a legacy upgrade or a failed initial detail
+          // that later recovers) may already have seen mostly the same pack
+          // inventory under an older immutable ref/hash. A near-complete
+          // overlap marks this key as a replacement pack so only unseen units
+          // become new evidence; an unrelated seen baseline still baselines
+          // the initial pack without flooding.
+          const overlap = current.filter((unit) => seenSet.has(unit)).length;
+          if (overlap >= 2 && overlap * 5 >= current.length * 4) initial = false;
+        }
+        // Initial inventory is baselined once. A genuinely new pack appearing
+        // later (for example after an immutable torrent changes ref/hash)
+        // contributes new evidence for units not already seen.
+        if (!initial) {
+          for (const unit of current) if (!standalone.has(unit)) newEvidence.add(unit);
+        }
         progress.membership.set(pack.key, new Set(current));
       } else {
         for (const unit of current) {
@@ -564,6 +614,7 @@ export class Releases {
           [...units].sort((a, b) => a - b),
         ]),
       ),
+      inventory: [...(progress.inventory ?? [])].sort(),
       cursor: snapshot?.pack_next_cursor ?? progress.cursor,
     });
     await db.query(

@@ -478,6 +478,10 @@ test("bounded pack rotation makes progress across scans with more than three pac
     });
     assert.equal(result.pack_complete, false);
     assert.equal(result.packs.length, 3);
+    assert.deepEqual(
+      result.pack_inventory.slice().sort(),
+      packs.map((pack) => "hash:" + pack.hash).sort(),
+    );
     for (const pack of result.packs) seenPacks.add(pack.key);
     cursor = result.pack_next_cursor;
   }

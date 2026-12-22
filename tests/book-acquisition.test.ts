@@ -143,12 +143,15 @@ type TorrentFile = {
 
 function fakeQbit() {
   const calls: unknown[] = [];
-  let managed: { state: string; files: TorrentFile[] } | null = null;
+  let managed: { state: string; files: TorrentFile[]; name?: string } | null = null;
   const qb = {
     managed: async (_storage: Storage, hash: string) => {
       calls.push(["managed", hash]);
       if (!managed) throw Error("TORRENT_MISSING");
-      return { t: { state: managed.state, hash }, files: structuredClone(managed.files) };
+      return {
+        t: { state: managed.state, hash, ...(managed.name === undefined ? {} : { name: managed.name }) },
+        files: structuredClone(managed.files),
+      };
     },
     stage: async (_storage: Storage, input: string, metadata: boolean) => {
       calls.push(["stage", String(input), metadata]);
@@ -169,7 +172,7 @@ function fakeQbit() {
   return {
     qb,
     calls,
-    set(next: { state: string; files: TorrentFile[] }) {
+    set(next: { state: string; files: TorrentFile[]; name?: string }) {
       managed = structuredClone(next);
     },
     peek() {
@@ -1849,13 +1852,14 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
   });
 });
 
-test("real-shape rooted mixed pack accepts large total, selects index 56 stoppedUP and preserves prior files", async () => {
+test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct from RSS, index 56 stoppedUP and preserves prior files", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 120);
   const normalized = await normalizeBook(book, mangaTitle, 120, true);
   const hash = digest(normalized);
   const packHash = "b".repeat(40);
-  const root = "Paper Comet v01-07,066-120 (2024-2026) (Digital) (LuCaZ)";
+  const listingName = "Paper Comet v01-07,066-120 (2024-2026) (Digital) (LuCaZ) RSS";
+  const root = "LuCaZ Archive Root 120 (2026)";
   const selectedLeaf = "Paper Comet 120 (2026) (Digital) (LuCaZ).cbz";
   const priorLeaf = "Paper Comet 119.cbz";
   const leaves = [
@@ -1874,7 +1878,7 @@ test("real-shape rooted mixed pack accepts large total, selects index 56 stopped
   const release: Hit = {
     provider: "nyaa",
     ref: "/view/82",
-    name: root,
+    name: listingName,
     infoHash: packHash,
     seeds: 5,
     issuer: "LuCaZ",
@@ -1906,7 +1910,9 @@ test("real-shape rooted mixed pack accepts large total, selects index 56 stopped
     priority: 0,
     progress: index === 57 ? 1 : 0,
   }));
-  qbit.set({ state: "stoppedUP", files: qbitFiles });
+  assert.notEqual(root, release.name);
+  assert.equal(offer.plan.name, listingName);
+  qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
   const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
@@ -1924,6 +1930,7 @@ test("real-shape rooted mixed pack accepts large total, selects index 56 stopped
     assert.equal(afterStart.files.every((file, index) => index === 56 || file.priority === 0), true);
     qbit.set({
       state: "downloading",
+      name: root,
       files: qbitFiles.map((file) =>
         file.index === 56 ? { ...file, priority: 1, progress: 1 } : { ...file, priority: 0 },
       ),
@@ -1946,6 +1953,79 @@ test("real-shape rooted mixed pack accepts large total, selects index 56 stopped
     const info = await inspectBook(normalized);
     assert.equal(info.info.Number, 120);
   });
+});
+
+test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-byte selected file at index 56 stoppedUP without mutation", async () => {
+  const packHash = "7".repeat(40);
+  const listingName = "Paper Comet v01-07,066-120 (2024-2026) (Digital) (LuCaZ) Listing";
+  const torrentName = "Paper Comet Root From qBittorrent";
+  const selectedLeaf = "Paper Comet 120 (2026) (Digital) (LuCaZ).cbz";
+  const priorLeaf = "Paper Comet 119.cbz";
+  const leaves = [
+    ...Array.from({ length: 7 }, (_, i) => `Paper Comet v0${i + 1}.cbz`),
+    ...Array.from({ length: 49 }, (_, i) => `Paper Comet ${66 + i}.cbz`),
+    selectedLeaf,
+    ...Array.from({ length: 5 }, (_, i) =>
+      i === 0 ? priorLeaf : `Paper Comet ${114 + i}.cbz`,
+    ),
+    "Paper Comet v08.cbz",
+    "Other Series 001.cbz",
+  ];
+  assert.equal(leaves.length, 64);
+  assert.equal(leaves[56], selectedLeaf);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/84",
+    name: listingName,
+    infoHash: packHash,
+    seeds: 5,
+    issuer: "LuCaZ",
+    language: "en",
+    bytes: 1932735283,
+    files: leaves.map((leaf, index) =>
+      `${leaf} (${index === 56 ? "7.3 MiB" : index === 57 ? "7.0 MiB" : "6.9 MiB"})`,
+    ),
+  };
+  const target: Target = { data: mangaTitle, season: 1, units: [120] };
+  const offer = bookOffer(target, release, decide(target, [release])[0]);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, selectedLeaf);
+  assert.equal(offer.plan.name, listingName);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    unit: 120,
+  });
+  const metadata = leaves.map((leaf, index) => ({
+    name: `${torrentName}/${leaf}`,
+    index,
+    size: index === 56 ? 7642180 : index === 57 ? 7340032 : 6000000 + index,
+    priority: 0,
+    progress: index === 57 ? 1 : 0,
+  }));
+  assert.notEqual(
+    metadata.reduce((sum, file) => sum + file.size, 0),
+    release.bytes,
+    "listing total may differ from metadata sum",
+  );
+  const { storage } = virtualStorage(new Map());
+  const qbit = fakeQbit();
+  qbit.set({ state: "stoppedUP", files: metadata, name: torrentName });
+  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  assert.equal(await acquisition.transfer(job, async () => true), "pending");
+  assert.deepEqual(qbit.calls, [
+    ["managed", packHash],
+    ["start", packHash, [56]],
+  ]);
+  assert.equal(fixture.step.state, "downloading");
+  const after = qbit.peek();
+  assert.ok(after);
+  assert.equal(after.name, torrentName);
+  assert.deepEqual(after.files.map((file) => file.name), metadata.map((file) => file.name));
+  assert.equal(after.files[56].priority, 1);
+  assert.equal(after.files[57].priority, 0);
+  assert.equal(after.files[57].progress, 1);
+  assert.equal(after.files.every((file, index) => index === 56 || file.priority === 0), true);
+  assert.equal(qbit.calls.some((call) => Array.isArray(call) && call[0] === "stage"), false);
 });
 
 test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed priorities", async () => {
@@ -1978,7 +2058,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
   ];
   const root = release.name;
   const rooted = base().map((file) => ({ ...file, name: `${root}/${file.name}` }));
-  const cases: { name: string; files: TorrentFile[] }[] = [
+  const cases: { name: string; files: TorrentFile[]; torrentName?: string }[] = [
     {
       name: "missing exact path",
       files: base().map((file) =>
@@ -2020,6 +2100,11 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       files: rooted.map((file) => ({ ...file, name: file.name.replace(root, "Wrong Root") })),
     },
     {
+      name: "rooted listing title is not qBittorrent torrent name",
+      files: rooted,
+      torrentName: "Different qBittorrent Torrent Name",
+    },
+    {
       name: "mixed flat and rooted metadata",
       files: rooted.map((file) => (file.index === 1 ? { ...file, name: selectedName } : file)),
     },
@@ -2052,7 +2137,11 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
     const map = new Map<string, Buffer>([[key, book]]);
     const { storage, published } = virtualStorage(map);
     const qbit = fakeQbit();
-    qbit.set({ state: "stoppedDL", files: item.files });
+    qbit.set({
+      state: "stoppedDL",
+      files: item.files,
+      ...(item.torrentName === undefined ? {} : { name: item.torrentName }),
+    });
     const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
     await withVirtualFs(map, async () => {
       await assert.rejects(
