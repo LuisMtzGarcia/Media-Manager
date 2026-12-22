@@ -467,7 +467,7 @@ export class QBittorrent {
     for (let i = 0; i < 20; i++) {
       const { t, files } = await this.managed(storage, hash);
       if (
-        t.state === "stoppedDL" &&
+        (t.state === "stoppedDL" || t.state === "stoppedUP") &&
         wanted.every((n) => files.some((f) => f.index === n)) &&
         files.every((f) => wanted.includes(f.index) === f.priority > 0)
       ) {

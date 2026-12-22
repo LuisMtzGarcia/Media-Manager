@@ -42,6 +42,7 @@ type MonitorRow = {
   seen: number[];
   complete: boolean;
   autoAcquire: boolean;
+  packState: Record<string, unknown>;
   checked: Date | null;
   error: string | null;
 };
@@ -309,7 +310,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select f.actor,f.title,f.season,t.data from follows f join titles t on t.id=f.title where f.enabled",
+        "select f.actor,f.title,f.season,t.data,m.pack_state from follows f join titles t on t.id=f.title",
       )
     ) {
       const cutoff = ago(3600000);
@@ -329,12 +330,16 @@ class MemoryDB {
             a.actor.localeCompare(b.actor),
         )
         .slice(0, 30)
-        .map((follow) => ({
-          actor: follow.actor,
-          title: follow.title,
-          season: follow.season,
-          data: this.clone(this.titles.get(follow.title) as Title),
-        }));
+        .map((follow) => {
+          const monitor = this.monitor(follow.actor, follow.title, follow.season);
+          return {
+            actor: follow.actor,
+            title: follow.title,
+            season: follow.season,
+            data: this.clone(this.titles.get(follow.title) as Title),
+            pack_state: this.clone(monitor?.packState ?? {}),
+          };
+        });
       return this.ok(rows);
     }
 
@@ -433,6 +438,7 @@ class MemoryDB {
           seen: [],
           complete: false,
           autoAcquire: false,
+          packState: {},
           checked: null,
           error: null,
         });
@@ -452,6 +458,7 @@ class MemoryDB {
         seen: [],
         complete: false,
         autoAcquire: false,
+        packState: {},
         checked: now,
         error: null,
       });
@@ -471,6 +478,7 @@ class MemoryDB {
         seen: [...(p[3] as number[])],
         complete: false,
         autoAcquire: false,
+        packState: {},
         checked: now,
         error: null,
       });
@@ -478,7 +486,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,",
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked",
       )
     ) {
       const [actor, title, season] = key();
@@ -498,10 +506,34 @@ class MemoryDB {
         seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
         complete,
         autoAcquire: true,
+        packState:
+          existing && Object.keys(existing.packState).length
+            ? this.clone(existing.packState)
+            : lower.includes("$6::jsonb")
+              ? { mode: "follow" }
+              : {},
         checked: null,
         error: null,
       });
       return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select state,seen,complete,auto_acquire,pack_state from book_monitors where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([
+            {
+              state: monitor.state,
+              seen: [...monitor.seen],
+              complete: monitor.complete,
+              auto_acquire: monitor.autoAcquire,
+              pack_state: this.clone(monitor.packState),
+            },
+          ], 1)
+        : this.ok([], 0);
     }
     if (lower.startsWith("select state,seen,complete,auto_acquire from book_monitors where actor=$1")) {
       const monitor = this.monitor(...key());
@@ -562,6 +594,9 @@ class MemoryDB {
       monitor.state = "active";
       monitor.seen = [...(p[3] as number[])];
       monitor.complete = false;
+      if (lower.includes("pack_state=$5")) {
+        monitor.packState = JSON.parse(String(p[4])) as Record<string, unknown>;
+      }
       monitor.checked = now;
       monitor.error = null;
       return this.ok([], 1);
@@ -1461,6 +1496,7 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
     seen: [],
     complete: false,
     autoAcquire: false,
+    packState: {},
     checked: null,
     error: null,
   });
@@ -1485,4 +1521,368 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
   const explicitRelease = db.requests.find((row) => row.title === title.id && row.units.includes(6));
   assert.ok(explicitRelease);
   assert.equal(db.searches.get(explicitRelease.id)?.enabled, true);
+});
+
+test("new follow baselines initial mixed-pack inventory then notices only new files across replay and restart", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:kagurabachi-monitor",
+    name: "Kagurabachi Monitor",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    released: 3,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Kagurabachi Monitor");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.monitor("local", title.id)?.packState.mode, "follow");
+  const packHistory = Array.from({ length: 55 }, (_, i) => 66 + i);
+  let snapshot = {
+    units: [1, 2, 3, ...packHistory],
+    standalone: [1, 2, 3],
+    pack: packHistory,
+  };
+  let calls = 0;
+  const discovery = async () => {
+    calls++;
+    return {
+      units: [...snapshot.units],
+      standalone: [...snapshot.standalone],
+      pack: [...snapshot.pack],
+    };
+  };
+  let releases = new Releases(db.asState(), fetch, discovery);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 1);
+  assert.equal(db.requests.length, 1, "historical pack files must not be requested on upgrade");
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    packHistory,
+  );
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+  assert.equal(db.assets.some((asset) => asset.title === title.id && asset.unit >= 66), false);
+
+  // Replay of the same pack contents is silent.
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 2);
+  assert.equal(db.requests.length, 1);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
+
+  // A process restart uses persisted state, not in-memory pack snapshots.
+  const withNewChapter = [...packHistory, 121];
+  snapshot = { units: withNewChapter, standalone: [], pack: withNewChapter };
+  releases = new Releases(db.asState(), fetch, discovery);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 3);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121], "only the newly listed chapter file is exact");
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 120), undefined, "historical pack chapters stay baseline");
+  assert.equal(db.searches.get(db.requests[1].id)?.enabled, true);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, 121]);
+
+  // The same chapter on a standalone listing and mixed pack is scheduled once.
+  const both = [...packHistory, 121, 122];
+  snapshot = { units: both, standalone: [122], pack: both };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 4);
+  assert.equal(db.requests.length, 3);
+  assert.deepEqual(db.requests[2]?.units, [122]);
+  assert.deepEqual(
+    db.requests.filter((entry) => entry.units.includes(122)).map((entry) => entry.units),
+    [[122]],
+  );
+
+  // Replaying after restart remains idempotent.
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 3);
+});
+
+test("incomplete pack detail keeps the upgrade baseline open until a successful scan", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:incomplete-pack",
+    name: "Incomplete Pack",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Incomplete Pack");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
+  let snapshot = {
+    units: [1, 2],
+    standalone: [1, 2],
+    pack: [] as number[],
+    pack_complete: false,
+  };
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return { ...snapshot };
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.deepEqual(db.monitor("local", title.id)?.packState.packs ?? {}, {});
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2]);
+
+  snapshot = {
+    units: [1, 2, ...historical],
+    standalone: [1, 2],
+    pack: historical,
+    pack_complete: true,
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 2);
+  assert.equal(db.requests.length, 1, "historical pack contents stay baseline after a failed detail scan");
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    historical,
+  );
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2]);
+});
+
+test("new immutable pack key schedules only its new chapter across failed detail, replay and restart", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:pack-shift",
+    name: "Pack Shift",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Pack Shift");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const oldUnits = Array.from({ length: 64 }, (_, i) => 57 + i);
+  const newUnits = Array.from({ length: 56 }, (_, i) => 66 + i);
+  let snapshot: {
+    units: number[];
+    standalone: number[];
+    pack: number[];
+    packs: { key: string; units: number[]; complete: boolean }[];
+    pack_complete: boolean;
+    pack_next_cursor: number;
+    pack_inventory: string[];
+  } = {
+    units: [1, 2, ...oldUnits],
+    standalone: [1, 2],
+    pack: oldUnits,
+    packs: [{ key: "hash:old", units: oldUnits, complete: true }],
+    pack_complete: true,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:old"],
+  };
+  let releases = new Releases(db.asState(), fetch, async () => structuredClone(snapshot));
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(120), false);
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
+
+  snapshot = {
+    units: [1, 2],
+    standalone: [1, 2],
+    pack: [],
+    packs: [{ key: "hash:new", units: [], complete: false }],
+    pack_complete: false,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:new"],
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 1);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(121), false);
+  assert.equal(
+    Object.hasOwn(db.monitor("local", title.id)?.packState.packs as object, "hash:new"),
+    false,
+  );
+
+  snapshot = {
+    units: [1, 2, ...newUnits],
+    standalone: [],
+    pack: newUnits,
+    packs: [{ key: "hash:new", units: newUnits, complete: true }],
+    pack_complete: true,
+    pack_next_cursor: 0,
+    pack_inventory: ["hash:new"],
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121]);
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 66), undefined);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(121), true);
+
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  releases = new Releases(db.asState(), fetch, async () => structuredClone(snapshot));
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121]);
+});
+
+test("partial pack baselines keep per-pack membership and never lose a new pack-only chapter", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:partial-packs",
+    name: "Partial Packs",
+    year: 2025,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Partial Packs");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const history = Array.from({ length: 55 }, (_, i) => 66 + i);
+  let snapshot = {
+    units: [1, 2, ...history],
+    standalone: [1, 2],
+    pack: history,
+    packs: [
+      { key: "hash:p1", units: history, complete: true },
+      { key: "hash:p2", units: [] as number[], complete: false },
+    ],
+    pack_complete: false,
+    pack_next_cursor: 1,
+  };
+  const cursors: (number | undefined)[] = [];
+  const releases = new Releases(db.asState(), fetch, async (_title, _http, options) => {
+    cursors.push(options?.pack_cursor);
+    return structuredClone(snapshot);
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(cursors, [0]);
+  assert.equal(db.requests.length, 1, "partial baseline must not backfill historical pack files");
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>),
+    { "hash:p1": history },
+  );
+  assert.equal(db.monitor("local", title.id)?.packState.cursor, 1);
+
+  // p1 gains a new file while p2 detail is still incomplete: notice 121 only.
+  const withNew = [...history, 121];
+  snapshot = {
+    units: withNew,
+    standalone: [],
+    pack: withNew,
+    packs: [
+      { key: "hash:p1", units: withNew, complete: true },
+      { key: "hash:p2", units: [], complete: false },
+    ],
+    pack_complete: false,
+    pack_next_cursor: 0,
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.deepEqual(cursors, [0, 1]);
+  assert.equal(db.requests.length, 2);
+  assert.deepEqual(db.requests[1]?.units, [121]);
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 120), undefined);
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>),
+    { "hash:p1": withNew },
+  );
+
+  // p2's first successful inspection baselines 200/201 without backfill; a
+  // standalone copy of already-seen 121 does not duplicate a request.
+  snapshot = {
+    units: [121, 200, 201],
+    standalone: [121],
+    pack: [121, 200, 201],
+    packs: [
+      { key: "hash:p1", units: withNew, complete: true },
+      { key: "hash:p2", units: [200, 201], complete: true },
+    ],
+    pack_complete: true,
+    pack_next_cursor: 0,
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2);
+  assert.equal(db.asset(title.id, 1, 200), undefined);
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>),
+    { "hash:p1": withNew, "hash:p2": [200, 201] },
+  );
+
+  // New files in a known pack are scheduled once even when one is also standalone.
+  snapshot = {
+    units: [121, 200, 201, 202, 203],
+    standalone: [202],
+    pack: [121, 200, 201, 202, 203],
+    packs: [
+      { key: "hash:p1", units: withNew, complete: true },
+      { key: "hash:p2", units: [200, 201, 202, 203], complete: true },
+    ],
+    pack_complete: true,
+    pack_next_cursor: 0,
+  };
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 3);
+  assert.deepEqual(db.requests[2]?.units, [202, 203]);
+  assert.deepEqual(
+    db.requests.filter((entry) => entry.units.includes(202)).map((entry) => entry.units),
+    [[202, 203]],
+  );
+});
+
+test("upgrade baselines pack-only history while noticing a new standalone chapter on first scan", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:lantern-monitor",
+    name: "Lantern Monitor",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const original = await confirm(requests, "Lantern Monitor");
+  assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
+  const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
+  const snapshot = {
+    units: [1, 2, ...historical, 121],
+    standalone: [1, 2, 121],
+    pack: [1, 2, ...historical, 121],
+  };
+  const releases = new Releases(db.asState(), fetch, async () => snapshot);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.requests.length, 2, "only the standalone new chapter is scheduled");
+  assert.deepEqual(db.requests[1]?.units, [121]);
+  assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
+  assert.equal(db.asset(title.id, 1, 66), undefined);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 121]);
+  assert.deepEqual(
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    [1, 2, ...historical, 121],
+  );
 });

@@ -101,10 +101,12 @@ function htmlCategories(body: string) {
 export function parseNyaaPage(body: string): Hit[] {
   const rows = html("nyaa", body);
   const categories = htmlCategories(body);
-  return rows.filter((row) => {
-    const category = categories.get(row.ref);
-    return !category || category === "3_1";
-  });
+  return rows
+    .filter((row) => {
+      const category = categories.get(row.ref);
+      return !category || category === "3_1";
+    })
+    .map((row) => ({ ...row, language: "en" as const }));
 }
 
 export function nyaaUnit(raw: string, title: Title): number | undefined {

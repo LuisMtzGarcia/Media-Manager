@@ -1,6 +1,12 @@
 import { lstat, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Entry } from "yauzl";
+import {
+  bookFileParts,
+  canonicalBookFile,
+  nyaaMixedPack,
+  packChapters,
+} from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
@@ -28,6 +34,9 @@ export type BookPlan = {
   provider: string;
   identity?: string;
   infoHash?: string;
+  // Exact individual CBZ path selected from a multi-file Nyaa pack. When
+  // absent, a single-file Nyaa torrent is expected instead.
+  file?: string;
   ids?: string[];
   english?: true;
 };
@@ -47,6 +56,7 @@ export function isBookPlan(value: unknown): value is BookPlan {
 }
 
 const MAX_BYTES = 128 * 1024 ** 2;
+const MAX_PACK_BYTES = 64 * 1024 ** 3;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
@@ -208,16 +218,7 @@ export function bookEnglishEvidence(release: Hit) {
 }
 
 function bookPath(value: unknown) {
-  if (typeof value !== "string" || !value || value.length > 480) return;
-  const parts = value.replaceAll("\\", "/").split("/");
-  if (!parts.length) return;
-  try {
-    for (const part of parts) component(part);
-  } catch {
-    return;
-  }
-  if (!parts.at(-1)?.toLowerCase().endsWith(".cbz")) return;
-  return parts;
+  return bookFileParts(value);
 }
 
 function pixelIds(hit: Hit) {
@@ -249,9 +250,12 @@ export function bookOffer(
   if (target.data.generated || target.data.retired) return;
   if (release.grant || release.extra || pack) return;
   if (release.seeds === 0) return;
+  const mixedPack = target.data.kind === "manga" && nyaaMixedPack(release.name, target.data);
   if (
     release.bytes !== undefined &&
-    (!Number.isSafeInteger(release.bytes) || release.bytes < 1 || release.bytes > MAX_BYTES)
+    (!Number.isSafeInteger(release.bytes) ||
+      release.bytes < 1 ||
+      release.bytes > (mixedPack ? MAX_PACK_BYTES : MAX_BYTES))
   )
     return;
   if (
@@ -283,8 +287,28 @@ export function bookOffer(
     if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
   }
   if (!matchesTitle(target, release.name)) return;
-  const unit = exactIssueUnit(target.data.kind, release.name);
-  if (!unit || !target.units.includes(unit)) return;
+  let unit = mixedPack ? undefined : exactIssueUnit(target.data.kind, release.name);
+  let selectedFile: string | undefined;
+  if (mixedPack) {
+    // A mixed volume/chapter pack is selectable only through one unambiguous
+    // individual chapter file. Volume files, ranges, unrelated files and
+    // duplicate chapter files never become candidates.
+    if (!isNyaa(release)) return;
+    if (!Array.isArray(release.files) || release.files.length < 2) return;
+    const chapters = packChapters(target.data, release.files);
+    const requested = [...new Set(target.units.map(Number))]
+      .filter((n) => Number.isSafeInteger(n) && n > 0)
+      .sort((a, b) => a - b);
+    for (const n of requested) {
+      const files = chapters.get(n);
+      if (!files || files.length !== 1) continue;
+      if (!bookPath(files[0])) continue;
+      unit = n;
+      selectedFile = files[0];
+      break;
+    }
+    if (!unit || !selectedFile) return;
+  } else if (!unit || !target.units.includes(unit)) return;
   const base = {
     book: true as const,
     title: target.data.id,
@@ -301,11 +325,19 @@ export function bookOffer(
   };
   if (isNyaa(release)) {
     if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
-    if (release.files !== undefined) {
+    if (release.files !== undefined && !mixedPack) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
       if (!bookPath(release.files[0])) return;
     }
-    return { plan: { ...base, source: "nyaa", infoHash: release.infoHash }, unit };
+    return {
+      plan: {
+        ...base,
+        source: "nyaa",
+        infoHash: release.infoHash,
+        ...(selectedFile ? { file: selectedFile } : {}),
+      },
+      unit,
+    };
   }
   if (release.provider === "getcomics") {
     const ids = pixelIds(release);
@@ -371,6 +403,115 @@ async function hasComicInfo(data: Buffer) {
 type Download = { data: Buffer; bytes: number };
 type PixelInfo = { name: string; bytes: number; sha256: string };
 
+const packQueues = new Map<string, Promise<void>>();
+
+async function serialPack<T>(hash: string, run: () => Promise<T>): Promise<T> {
+  const previous = packQueues.get(hash) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  packQueues.set(hash, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+    if (packQueues.get(hash) === tail) packQueues.delete(hash);
+  }
+}
+
+type ManagedFile = {
+  name: string;
+  index: number;
+  size: number;
+  priority?: number;
+  progress?: number;
+};
+
+function managedTorrentRoot(torrent: unknown) {
+  if (!torrent || typeof torrent !== "object") return undefined;
+  const name = (torrent as { name?: unknown }).name;
+  if (typeof name !== "string") return undefined;
+  const root = canonicalBookFile(name);
+  if (!root || root.length > 480 || root.includes("/")) return undefined;
+  try {
+    component(root);
+  } catch {
+    return undefined;
+  }
+  return root;
+}
+
+function managedPackFile(files: unknown, expected: string, rootName?: string): ManagedFile {
+  if (!Array.isArray(files) || !files.length || files.length > 5000) throw Error("UNSUPPORTED_PACK");
+  const indexes = new Set<number>();
+  const paths = new Set<string>();
+  const leaves = new Set<string>();
+  const entries: { file: ManagedFile; canonical: string; parts: string[] }[] = [];
+  for (const raw of files) {
+    if (!raw || typeof raw !== "object") throw Error("BAD_MANIFEST");
+    const file = raw as Record<string, unknown>;
+    if (typeof file.name !== "string") throw Error("BAD_MANIFEST");
+    const canonical = canonicalBookFile(file.name);
+    if (!canonical || canonical.length > 480) throw Error("BAD_MANIFEST");
+    const parts = canonical.split("/");
+    if (!parts.length || parts.some((part) => !part) || parts.length > 2) throw Error("BAD_MANIFEST");
+    try {
+      for (const part of parts) component(part);
+    } catch {
+      throw Error("BAD_MANIFEST");
+    }
+    if (
+      !Number.isSafeInteger(file.index) ||
+      (file.index as number) < 0 ||
+      (file.index as number) > 2147483647 ||
+      !Number.isSafeInteger(file.size) ||
+      (file.size as number) < 1 ||
+      (file.size as number) > MAX_PACK_BYTES
+    )
+      throw Error("BAD_MANIFEST");
+    const index = file.index as number;
+    if (indexes.has(index)) throw Error("BAD_MANIFEST");
+    indexes.add(index);
+    const key = canonical.toLowerCase();
+    if (paths.has(key)) throw Error("BAD_MANIFEST");
+    paths.add(key);
+    const leaf = (parts.at(-1) as string).toLowerCase();
+    if (leaves.has(leaf)) throw Error("BAD_MANIFEST");
+    leaves.add(leaf);
+    entries.push({
+      file: {
+        name: file.name,
+        index,
+        size: file.size as number,
+        ...(typeof file.priority === "number" ? { priority: file.priority } : {}),
+        ...(typeof file.progress === "number" ? { progress: file.progress } : {}),
+      },
+      canonical,
+      parts,
+    });
+  }
+  const flat = entries.every((entry) => entry.parts.length === 1);
+  const rooted =
+    !!rootName &&
+    entries.every((entry) => entry.parts.length === 2 && entry.parts[0] === rootName);
+  if (!flat && !rooted) throw Error("BAD_MANIFEST");
+  const expectedParts = expected.split("/");
+  let matches: typeof entries;
+  if (flat) {
+    matches = entries.filter((entry) => entry.canonical === expected);
+  } else {
+    if (expectedParts.length !== 1 || expectedParts.some((part) => !part)) throw Error("BAD_MANIFEST");
+    matches = entries.filter((entry) => entry.parts[1] === expected);
+  }
+  if (matches.length !== 1) throw Error("BAD_MANIFEST");
+  const selected = matches[0].file;
+  if (!bookPath(selected.name) || selected.size > MAX_BYTES) throw Error("BAD_MANIFEST");
+  return selected;
+}
+
 export class BookAcquisition {
   constructor(
     readonly state: State,
@@ -390,11 +531,32 @@ export class BookAcquisition {
   async stop(job: Job) {
     const plan = job.rule;
     if (!isBookPlan(plan)) return;
-    if (plan.source === "nyaa" && plan.infoHash) await this.stopHash(plan.infoHash);
+    if (plan.source === "nyaa" && plan.infoHash) {
+      if (plan.file !== undefined) {
+        const row = (
+          await this.state.pool.query(
+            "select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in ('staging','downloading','checking') and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5",
+            [job.asset, job.request, job.key, plan.infoHash, job.revision],
+          )
+        ).rows[0];
+        if (
+          !row ||
+          !["staging", "downloading", "checking"].includes(String(row.state)) ||
+          row.other
+        )
+          return;
+      }
+      await this.stopHash(plan.infoHash);
+    }
   }
 
-  private async mark(job: Job, state: string, bytes: number) {
-    await this.state.pool.query(
+  private async mark(
+    job: Job,
+    state: string,
+    bytes: number,
+    db: { query: (sql: string, params?: unknown[]) => Promise<unknown> } = this.state.pool,
+  ) {
+    await db.query(
       "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
     );
@@ -407,6 +569,33 @@ export class BookAcquisition {
   ): Promise<Download | undefined> {
     if (!plan.infoHash || !HEX40.test(plan.infoHash)) throw Error("BAD_MANIFEST");
     const hash = plan.infoHash;
+    const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
+    if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
+    type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
+    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
+    if (expected === undefined) return run();
+    return serialPack(hash, () =>
+      this.state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+          "book-pack:" + hash,
+        ]);
+        const busy = await db.query(
+          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('staging','downloading','checking') and d.release->>'infoHash'=$2 limit 1",
+          [job.asset, hash],
+        );
+        if (busy.rowCount) return undefined;
+        return run(db);
+      }),
+    );
+  }
+
+  private async nyaaManaged(
+    job: Job,
+    hash: string,
+    expected: string | undefined,
+    active: () => Promise<boolean>,
+    db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+  ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
       if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
       throw e;
@@ -415,40 +604,59 @@ export class BookAcquisition {
       if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
       if (!(await active())) throw Error("SEARCH_CHANGED");
       await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
-      await this.mark(job, "staging", 0);
+      await this.mark(job, "staging", 0, db);
       return;
     }
     const { files, t } = existing;
+    if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
+    const torrentRoot = expected === undefined ? undefined : managedTorrentRoot(t);
     const state = String((t as { state?: unknown } | undefined)?.state ?? "");
     if (WAITING.test(state)) {
+      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
     if (ERROR_STATE.test(state)) throw Error("TORRENT_INVALID");
     if (!Array.isArray(files) || !files.length) {
+      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
-    if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
-    const file = files[0];
-    const parts = bookPath(file?.name);
+    let file: ManagedFile;
+    if (expected !== undefined) {
+      file = managedPackFile(files, expected, torrentRoot);
+    } else {
+      if (files.length !== 1) throw Error("UNSUPPORTED_PACK");
+      const only = files[0] as Record<string, unknown> | undefined;
+      const parts = bookPath(only?.name);
+      if (!parts) throw Error("BAD_MANIFEST");
+      if (
+        !Number.isSafeInteger(only?.index) ||
+        (only?.index as number) < 0 ||
+        !Number.isSafeInteger(only?.size) ||
+        (only?.size as number) < 1 ||
+        (only?.size as number) > MAX_BYTES
+      )
+        throw Error("BAD_MANIFEST");
+      file = {
+        name: only?.name as string,
+        index: only?.index as number,
+        size: only?.size as number,
+        ...(typeof only?.priority === "number" ? { priority: only.priority } : {}),
+        ...(typeof only?.progress === "number" ? { progress: only.progress } : {}),
+      };
+    }
+    const parts = bookPath(file.name);
     if (!parts) throw Error("BAD_MANIFEST");
-    if (
-      !Number.isSafeInteger(file.index) ||
-      file.index < 0 ||
-      !Number.isSafeInteger(file.size) ||
-      file.size < 1 ||
-      file.size > MAX_BYTES
-    )
-      throw Error("BAD_MANIFEST");
-    selectPack(files, [file.index]);
+    selectPack(files as { name: string; index: number; size: number }[], [file.index]);
     const progress =
       typeof file.progress === "number" && Number.isFinite(file.progress)
         ? Math.min(1, Math.max(0, file.progress))
         : 0;
-    const confirmed = hasSelection(files, file.index);
+    const confirmed = hasSelection(files as { index: number; priority?: number }[], file.index);
     if (progress === 1 && confirmed) {
-      if (typeof t?.hash === "string" && t.hash !== hash) throw Error("BAD_MANIFEST");
+      if (expected !== undefined && job.state === "planned")
+        await this.mark(job, "downloading", Math.floor(progress * file.size), db);
       await this.stopHash(hash);
       const dir = await this.storage.dir(["Downloads", "Incomplete"]);
       const path = join(dir, ...parts);
@@ -469,15 +677,17 @@ export class BookAcquisition {
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const disk = await this.storage.verify();
       capacity(disk.free, file.size * 3);
+      if (expected !== undefined && job.state === "planned")
+        await this.mark(job, "staging", Math.floor(progress * file.size), db);
       await this.qb.start(this.storage, hash, [file.index], active);
-      await this.mark(job, "downloading", Math.floor(progress * file.size));
+      await this.mark(job, "downloading", Math.floor(progress * file.size), db);
       return;
     }
     if (RUNNING.test(state)) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
       const bytes = Math.floor(progress * file.size);
       if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
-      await this.mark(job, "downloading", bytes);
+      await this.mark(job, "downloading", bytes, db);
       return;
     }
     if (stalled(Math.floor(progress * file.size), job.progress, job.started)) throw Error("STALLED");

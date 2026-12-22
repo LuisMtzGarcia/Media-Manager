@@ -1,5 +1,6 @@
 import { digest } from "./state";
 import { catalog, normalize, type Title } from "./catalog";
+import { packChapters } from "./book-feed-match";
 import {
   checkMovieTitle,
   parseReleaseEvidence,
@@ -231,46 +232,6 @@ function bareComicHeading(name: string, aliases: string[]) {
   if (!issue || !/^0*[1-9]\d{0,4}$/.test(issue) || /^(?:19|20)\d{2}$/.test(issue)) return false;
   return !rest.slice(1).some((token) => /^\d{1,5}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token));
 }
-function fileChapter(t: Title, file: string) {
-  const aliases = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
-    (a, b) => b.length - a.length,
-  );
-  const cleaned = file
-    .normalize("NFKC")
-    .replace(/\(\s*\d+(?:\.\d+)?\s*[KMGT]?i?B\s*\)\s*$/i, " ")
-    .replace(/\s+\d+(?:\.\d+)?\s*[KMGT]?i?B\s*$/i, " ")
-    .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
-    .replace(/[._]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return undefined;
-  const tokens = cleaned.split(" ");
-  for (const alias of aliases) {
-    let joined = "";
-    for (let i = 0; i < tokens.length; i++) {
-      joined = normalize(joined + " " + tokens[i]);
-      if (!joined || !alias.startsWith(joined)) break;
-      if (joined !== alias) continue;
-      const next = tokens[i + 1];
-      if (!next || /^v(?:ol(?:ume)?)?\.?\s*\d/i.test(next)) return undefined;
-      if (/^v(?:ol(?:ume)?)?\.?$/i.test(next)) return undefined;
-      const marker = next.match(/^(?:c|ch|chapter)\.?\s*(\d+)$/i);
-      if (marker) {
-        const number = Number(marker[1]);
-        return number >= 1 && number <= 100000 ? number : undefined;
-      }
-      if (/^(?:c|ch|chapter)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
-        const number = Number(tokens[i + 2]);
-        return number >= 1 && number <= 100000 ? number : undefined;
-      }
-      const bare = next.match(/^#?(\d{1,5})$/);
-      if (!bare) return undefined;
-      const number = Number(bare[1]);
-      return number >= 1 && number <= 100000 ? number : undefined;
-    }
-  }
-  return undefined;
-}
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
@@ -399,26 +360,18 @@ function inspect(target: Target, h: Hit): Verdict {
         }
         ranges = ranges.filter(([first, last]) => first >= 1 && last >= first && last <= 100000);
       }
-      if (ranges.length) {
-        const mixed = t.kind === "manga" && !!vol;
-        const backed = mixed
-          ? new Set(
-              (h.files ?? [])
-                .map((file) => fileChapter(t, file))
-                .filter((n): n is number => n !== undefined),
-            )
-          : undefined;
-        match = units.filter(
-          (x) =>
-            ranges.some(([first, last]) => x >= first && x <= last) &&
-            (!backed || backed.has(x)),
-        );
+      if (t.kind === "manga" && vol) {
+        // Volume/chapter packs are only navigable through explicit individual
+        // chapter files. Never claim coverage from the volume or title ranges.
+        const backed = new Set(packChapters(t, Array.isArray(h.files) ? h.files : []).keys());
+        match = units.filter((x) => backed.has(x));
         if (!match.length) {
-          if (vol && t.kind === "manga") {
-            if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
-            reasons.push("verify chapter coverage");
-          } else bad("no requested units");
+          if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
+          reasons.push("verify chapter coverage");
         }
+      } else if (ranges.length) {
+        match = units.filter((x) => ranges.some(([first, last]) => x >= first && x <= last));
+        if (!match.length) bad("no requested units");
       } else if (vol) {
         if (t.kind === "comic") bad("collection instead of issues");
         if (units.includes(1) && Number(vol[1]) > 1) bad("volume one missing");
