@@ -1,17 +1,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import timersPromises = require("node:timers/promises");
 import { QBittorrent } from "../packages/core/transfer";
 import type { Storage } from "../packages/core/storage";
 import { megaPath } from "../packages/core/mega";
+
+function replaceProperty(target: object, key: string, value: unknown) {
+  const previous = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => {
+    if (previous) Object.defineProperty(target, key, previous);
+  };
+}
+
 test("MEGAcmd only accepts a specific owner account path, no keys or patterns", () => {
   assert.equal(megaPath("/Books/My sample.cbz"), "My sample.cbz");
   for (const input of ["https://mega.nz/file/a#key", "/../foo.cbz", "/books/*.cbz", "--help", "/books"])
     assert.throws(() => megaPath(input));
 });
-test("torrent start requires managed stopped state and re-read priorities, stop never deletes", async () => {
+test("torrent start requires managed stopped state and re-read priorities, stop never deletes", async (t) => {
   const hash = "a".repeat(40);
   const old = process.env.QBIT_SID;
   process.env.QBIT_SID = "test";
+  const waits: number[] = [];
+  const restoreWait = replaceProperty(timersPromises, "setTimeout", (ms: number) => {
+    waits.push(ms);
+    return Promise.resolve();
+  });
+  t.after(restoreWait);
   const storage = {
     dir: async () => "managed",
     verify: async () => ({ free: 2 ** 40 }),
@@ -33,6 +49,7 @@ test("torrent start requires managed stopped state and re-read priorities, stop 
   });
   try {
     await assert.rejects(qb.start(storage, hash, [0]), /SELECTION_NOT_CONFIRMED/);
+    assert.deepEqual(waits, Array(20).fill(250));
     assert.ok(!actions.includes("start"));
     priorities = [1, 0];
     await qb.start(storage, hash, [0]);
@@ -41,6 +58,7 @@ test("torrent start requires managed stopped state and re-read priorities, stop 
     folder = "external";
     await assert.rejects(qb.stop(storage, hash), /UNMANAGED_TORRENT/);
   } finally {
+    restoreWait();
     if (old) process.env.QBIT_SID = old;
     else delete process.env.QBIT_SID;
   }

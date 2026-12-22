@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { PoolClient } from "pg";
 import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
+import timersPromises = require("node:timers/promises");
 import videoModule = require("../packages/core/video");
 import { Acquisition } from "../packages/core/acquire";
 import { AnimeMetadata } from "../packages/core/anime";
@@ -1630,6 +1631,8 @@ type Runtime = {
 function runtime(t: test.TestContext, files: Map<string, Buffer>): Runtime {
   const db = new MemoryDB();
   const storage = new MemoryStorage(files);
+  const restoreWait = replaceProperty(timersPromises, "setTimeout", () => Promise.resolve());
+  t.after(restoreWait);
   const restoreRead = replaceProperty(fspModule, "readFile", (async (
     path: unknown,
     options?: unknown,

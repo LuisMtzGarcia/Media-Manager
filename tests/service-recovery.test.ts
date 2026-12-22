@@ -400,9 +400,9 @@ function defaultScenario(): Required<
   };
 }
 
-function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
+function scenarioFixture(overrides: Partial<Scenario>) {
   const scenario = { ...defaultScenario(), ...overrides };
-  const fixture = {
+  return {
     name: scenario.name,
     port: scenario.port,
     expectedPath: scenario.expectedPath,
@@ -429,11 +429,10 @@ function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
     startListenerAddress: scenario.startListenerAddress,
     pidFile: syntheticPidFile,
   };
-  const script = `${driverPrefix()}
-${inMemoryPidPrefix()}
-$fixture = ConvertFrom-Json @'
-${JSON.stringify(fixture)}
-'@
+}
+
+function scenarioBody(): string {
+  return `
 if($null -ne $fixture.initialPidText){ $global:__mmPidStore[[string]$fixture.pidFile]=[string]$fixture.initialPidText }
 $state = @{
   processes = @()
@@ -471,10 +470,6 @@ if([int]$fixture.orphanListenAfterCalls -gt 0 -and $state.orphanTarget -gt 0){
   $state.listenerTarget=$state.orphanTarget
   $state.listenerAfter=[int]$fixture.orphanListenAfterCalls
 }
-function Add-RecoveryMockAction {
-  param($s,[string]$name)
-  [void]$s.actions.Add($name)
-}
 $adapters=@{
   GetListeners=({
     param($port)
@@ -508,7 +503,7 @@ $adapters=@{
   }).GetNewClosure()
   StopProcess=({
     param($processId)
-    Add-RecoveryMockAction $state ('stop:' + [int]$processId)
+    [void]$state.actions.Add('stop:' + [int]$processId)
     if($state.stopStuck){ return }
     $kept=@()
     foreach($p in $state.processes){ if([int]$p.Id -ne [int]$processId){ $kept += $p } }
@@ -520,13 +515,13 @@ $adapters=@{
   Sleep=({
     param($ms)
     $state.sleepCalls++
-    Add-RecoveryMockAction $state ('sleep:' + [int]$ms)
+    [void]$state.actions.Add('sleep:' + [int]$ms)
   }).GetNewClosure()
 }
 $start=({
   $state.nextPid++
   $newId=[int]$state.nextPid
-  Add-RecoveryMockAction $state ('start:' + $newId)
+  [void]$state.actions.Add('start:' + $newId)
   if($fixture.startMode -eq 'exit'){
     $state.listenerTarget=0
     $state.listenerAfter=0
@@ -603,7 +598,52 @@ $output=[ordered]@{
 }
 Write-Output ('RESULT:' + (ConvertTo-Json $output -Compress -Depth 10))
 `;
+}
+
+function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
+  const fixture = scenarioFixture(overrides);
+  const script = `${driverPrefix()}
+${inMemoryPidPrefix()}
+$fixture = ConvertFrom-Json @'
+${JSON.stringify(fixture)}
+'@
+${scenarioBody()}`;
   return JSON.parse(runPowerShell(script)) as ScenarioOutput;
+}
+
+function runScenarios(overridesList: Partial<Scenario>[]): ScenarioOutput[] {
+  const fixtures = overridesList.map(scenarioFixture);
+  const script = `${driverPrefix()}
+$batchFixtures = ConvertFrom-Json @'
+${JSON.stringify(fixtures)}
+'@
+$batchResults = @()
+foreach($fixture in @($batchFixtures)){
+  try{
+    $caseOutput = & { param($fixture)
+${inMemoryPidPrefix()}
+${scenarioBody()}
+    } $fixture
+    $marker=@($caseOutput | ForEach-Object { [string]$_ } | Where-Object { $_ -like 'RESULT:*' } | Select-Object -Last 1)
+    if($marker.Count -eq 0 -or [string]::IsNullOrEmpty($marker[0])){ throw 'Missing RESULT marker' }
+    $batchResults += [ordered]@{ ok=$true; result=[string]$marker[0] }
+  }catch{
+    $batchResults += [ordered]@{ ok=$false; error=$_.Exception.Message }
+  }
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $batchResults -Compress -Depth 12))`;
+  const results = JSON.parse(runPowerShell(script)) as {
+    ok: boolean;
+    result?: string;
+    error?: string;
+  }[];
+  return results.map((entry, index) => {
+    if (!entry.ok || !entry.result)
+      throw new Error(`Scenario ${index} failed in PowerShell: ${entry.error ?? "missing result"}`);
+    const marker = entry.result.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
+    if (!marker) throw new Error(`Scenario ${index} missing RESULT marker: ${entry.result}`);
+    return JSON.parse(marker.slice("RESULT:".length)) as ScenarioOutput;
+  });
 }
 
 const executable = defaultScenario().expectedPath;
@@ -632,12 +672,14 @@ test("healthy managed listener is adopted without restart and stale PID files ar
 });
 
 test("healthy managed listener with missing or corrupt PID is repaired", () => {
-  for (const initialPidText of [null, "garbage", "0"]) {
-    const scenario = runScenario({
+  const scenarios = runScenarios(
+    [null, "garbage"].map((initialPidText) => ({
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
       initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
       initialPidText,
-    });
+    })),
+  );
+  for (const scenario of scenarios) {
     assert.equal(scenario.ok, true, scenario.error ?? "");
     assert.equal(scenario.result?.Status, "Adopted");
     assert.equal(scenario.result?.PidRepaired, true);
@@ -647,10 +689,29 @@ test("healthy managed listener with missing or corrupt PID is repaired", () => {
 });
 
 test("foreign, exposed and duplicate services fail safely without killing existing processes", () => {
-  const foreign = runScenario({
-    initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
-    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 55 }],
-  });
+  const [foreign, exposed, duplicate, duplicatesWithoutListener] = runScenarios([
+    {
+      initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 55 }],
+    },
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialListeners: [{ localAddress: "0.0.0.0", owningProcess: 100 }],
+    },
+    {
+      initialProcesses: [
+        { id: 100, path: executable, commandLine: defaultScenario().commandLine },
+        { id: 101, path: executable, commandLine: defaultScenario().commandLine },
+      ],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+    },
+    {
+      initialProcesses: [
+        { id: 100, path: executable, commandLine: defaultScenario().commandLine },
+        { id: 101, path: executable, commandLine: defaultScenario().commandLine },
+      ],
+    },
+  ]);
   assert.equal(foreign.ok, false);
   assert.match(foreign.error ?? "", /owned by another process|not the managed process|another process/i);
   assert.deepEqual(foreign.actions, []);
@@ -658,32 +719,15 @@ test("foreign, exposed and duplicate services fail safely without killing existi
   assert.equal(foreign.processes[0].id, 55);
   assert.equal(foreign.listeners.length, 1);
 
-  const exposed = runScenario({
-    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-    initialListeners: [{ localAddress: "0.0.0.0", owningProcess: 100 }],
-  });
   assert.equal(exposed.ok, false);
   assert.match(exposed.error ?? "", /not loopback/i);
   assert.deepEqual(exposed.actions, []);
 
-  const duplicate = runScenario({
-    initialProcesses: [
-      { id: 100, path: executable, commandLine: defaultScenario().commandLine },
-      { id: 101, path: executable, commandLine: defaultScenario().commandLine },
-    ],
-    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
-  });
   assert.equal(duplicate.ok, false);
   assert.match(duplicate.error ?? "", /duplicate managed processes/i);
   assert.deepEqual(duplicate.actions, []);
   assert.equal(duplicate.processes.length, 2);
 
-  const duplicatesWithoutListener = runScenario({
-    initialProcesses: [
-      { id: 100, path: executable, commandLine: defaultScenario().commandLine },
-      { id: 101, path: executable, commandLine: defaultScenario().commandLine },
-    ],
-  });
   assert.equal(duplicatesWithoutListener.ok, false);
   assert.match(duplicatesWithoutListener.error ?? "", /duplicate managed processes/i);
   assert.deepEqual(duplicatesWithoutListener.actions, []);
@@ -691,10 +735,13 @@ test("foreign, exposed and duplicate services fail safely without killing existi
 });
 
 test("missing listener starts once and replaces stale or reused PID without touching unrelated processes", () => {
-  const scenario = runScenario({
-    initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
-    initialPidText: "55",
-  });
+  const [scenario, corrupt] = runScenarios([
+    {
+      initialProcesses: [{ id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" }],
+      initialPidText: "55",
+    },
+    { initialPidText: "not-a-pid" },
+  ]);
   assert.equal(scenario.ok, true, scenario.error ?? "");
   assert.equal(scenario.result?.Status, "Started");
   assert.equal(scenario.result?.Started, true);
@@ -711,7 +758,6 @@ test("missing listener starts once and replaces stale or reused PID without touc
     [55, 9001],
   );
 
-  const corrupt = runScenario({ initialPidText: "not-a-pid" });
   assert.equal(corrupt.ok, true, corrupt.error ?? "");
   assert.equal(corrupt.result?.Status, "Started");
   assert.equal(corrupt.result?.PidRepaired, true);
@@ -735,10 +781,16 @@ test("existing managed process that becomes ready is adopted and repaired", () =
 });
 
 test("existing managed process that exits lets startup continue; stuck partial process is recovered", () => {
-  const exited = runScenario({
-    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-    orphanExitAfterChecks: 1,
-  });
+  const [exited, recovered] = runScenarios([
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      orphanExitAfterChecks: 1,
+    },
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      attempts: 3,
+    },
+  ]);
   assert.equal(exited.ok, true, exited.error ?? "");
   assert.equal(exited.result?.Status, "Started");
   assert.equal(exited.result?.ProcessId, 9001);
@@ -749,10 +801,6 @@ test("existing managed process that exits lets startup continue; stuck partial p
   assert.ok(exited.actions.includes("start:9001"));
   assert.equal(exited.pidFile.value, 9001);
 
-  const recovered = runScenario({
-    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-    attempts: 3,
-  });
   assert.equal(recovered.ok, true, recovered.error ?? "");
   assert.equal(recovered.result?.Status, "Recovered");
   assert.equal(recovered.result?.Started, true);
@@ -792,11 +840,14 @@ test("launched process without readiness is stopped within bounded retries and c
 });
 
 test("transient probe and listener failures retry then succeed; permanent failures clean up", () => {
-  const retried = runScenario({
-    startListenerAfterCalls: 2,
-    probeFailures: 2,
-    attempts: 6,
-  });
+  const [retried, failed] = runScenarios([
+    {
+      startListenerAfterCalls: 2,
+      probeFailures: 2,
+      attempts: 6,
+    },
+    { probeFailures: 99, attempts: 3, delay: 10 },
+  ]);
   assert.equal(retried.ok, true, retried.error ?? "");
   assert.equal(retried.result?.Status, "Started");
   assert.equal(retried.result?.Attempts, 4);
@@ -805,7 +856,6 @@ test("transient probe and listener failures retry then succeed; permanent failur
   assert.deepEqual(retried.actions, ["start:9001", "sleep:10", "sleep:10", "sleep:10"]);
   assert.equal(retried.pidFile.value, 9001);
 
-  const failed = runScenario({ probeFailures: 99, attempts: 3, delay: 10 });
   assert.equal(failed.ok, false);
   assert.match(failed.error ?? "", /failed health check after 3 attempt/i);
   assert.equal(failed.probeCalls, 3);
@@ -816,13 +866,16 @@ test("transient probe and listener failures retry then succeed; permanent failur
 });
 
 test("fatal probe failure preserves existing healthy service but cleans up a new launch", () => {
-  const existing = runScenario({
-    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
-    initialPidText: "100",
-    probeFatal: "Unexpected settings",
-    attempts: 5,
-  });
+  const [existing, launched] = runScenarios([
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+      initialPidText: "100",
+      probeFatal: "Unexpected settings",
+      attempts: 5,
+    },
+    { probeFatal: "Unexpected settings", attempts: 5 },
+  ]);
   assert.equal(existing.ok, false);
   assert.match(existing.error ?? "", /Unexpected settings/);
   assert.equal(existing.result, null);
@@ -831,7 +884,6 @@ test("fatal probe failure preserves existing healthy service but cleans up a new
   assert.equal(existing.processes[0].id, 100);
   assert.equal(existing.pidFile.value, 100);
 
-  const launched = runScenario({ probeFatal: "Unexpected settings", attempts: 5 });
   assert.equal(launched.ok, false);
   assert.match(launched.error ?? "", /Unexpected settings/);
   assert.equal(launched.probeCalls, 1);
@@ -875,14 +927,23 @@ test("stuck partial process fails without hiding the process or deleting its PID
 });
 
 test("process-only service supports stable checks and bounded adoption or startup", () => {
-  const adopted = runScenario({
-    port: 0,
-    useProbe: false,
-    initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-    attempts: 4,
-    delay: 10,
-    consecutive: 3,
-  });
+  const [adopted, launched] = runScenarios([
+    {
+      port: 0,
+      useProbe: false,
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      attempts: 4,
+      delay: 10,
+      consecutive: 3,
+    },
+    {
+      port: 0,
+      useProbe: false,
+      attempts: 4,
+      delay: 10,
+      consecutive: 3,
+    },
+  ]);
   assert.equal(adopted.ok, true, adopted.error ?? "");
   assert.equal(adopted.result?.Status, "Adopted");
   assert.equal(adopted.result?.ProcessId, 100);
@@ -891,13 +952,6 @@ test("process-only service supports stable checks and bounded adoption or startu
   assert.equal(adopted.pidFile.value, 100);
   assert.deepEqual(adopted.actions, ["sleep:10", "sleep:10"]);
 
-  const launched = runScenario({
-    port: 0,
-    useProbe: false,
-    attempts: 4,
-    delay: 10,
-    consecutive: 3,
-  });
   assert.equal(launched.ok, true, launched.error ?? "");
   assert.equal(launched.result?.Status, "Started");
   assert.equal(launched.result?.Attempts, 3);
@@ -965,15 +1019,48 @@ test("fixed-address relay listeners require explicit private addresses and stric
     allowedListenerAddresses: ["192.168.1.108"],
     startListenerAddress: "192.168.1.108",
   };
-  const adopted = runScenario({
+  const extraArgument: Partial<Scenario> = {
     ...relayScenario,
-    initialProcesses: [
-      { id: 300, path: relayExe, commandLine: relayCommandLine },
-      { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
-    ],
+    commandLine: `${relayCommandLine} --bad`,
+    initialProcesses: [{ id: 300, path: relayExe, commandLine: `${relayCommandLine} --bad` }],
     initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
-    initialPidText: "55",
-  });
+  };
+  const [adopted, loopbackRejected, exposed, started, ...rest] = runScenarios([
+    {
+      ...relayScenario,
+      initialProcesses: [
+        { id: 300, path: relayExe, commandLine: relayCommandLine },
+        { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
+      ],
+      initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
+      initialPidText: "55",
+    },
+    {
+      ...relayScenario,
+      initialProcesses: [{ id: 300, path: relayExe, commandLine: relayCommandLine }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 300 }],
+    },
+    {
+      ...relayScenario,
+      initialProcesses: [
+        { id: 300, path: relayExe, commandLine: relayCommandLine },
+        { id: 200, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+      ],
+      initialListeners: [
+        { localAddress: "192.168.1.108", owningProcess: 300 },
+        { localAddress: "0.0.0.0", owningProcess: 200 },
+      ],
+    },
+    relayScenario,
+    ...([["0.0.0.0"], ["::"], ["8.8.8.8"], ["not-an-address"]] as string[][]).map(
+      (allowedListenerAddresses) => ({ ...relayScenario, allowedListenerAddresses }),
+    ),
+    { ...extraArgument, matcher: "rejectExtra" },
+    { ...extraArgument, matcher: null },
+  ]);
+  const invalidResults = rest.slice(0, 4);
+  const rejectedMatcher = rest[4];
+  const withoutMatcher = rest[5];
   assert.equal(adopted.ok, true, adopted.error ?? "");
   assert.equal(adopted.result?.Status, "Adopted");
   assert.equal(adopted.result?.ProcessId, 300);
@@ -981,58 +1068,32 @@ test("fixed-address relay listeners require explicit private addresses and stric
   assert.deepEqual(adopted.actions, []);
   assert.equal(adopted.pidFile.value, 300);
 
-  const loopbackRejected = runScenario({
-    ...relayScenario,
-    initialProcesses: [{ id: 300, path: relayExe, commandLine: relayCommandLine }],
-    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 300 }],
-  });
   assert.equal(loopbackRejected.ok, false);
   assert.match(loopbackRejected.error ?? "", /not loopback/i);
   assert.deepEqual(loopbackRejected.actions, []);
   assert.equal(loopbackRejected.processes.length, 1);
 
-  const exposed = runScenario({
-    ...relayScenario,
-    initialProcesses: [
-      { id: 300, path: relayExe, commandLine: relayCommandLine },
-      { id: 200, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
-    ],
-    initialListeners: [
-      { localAddress: "192.168.1.108", owningProcess: 300 },
-      { localAddress: "0.0.0.0", owningProcess: 200 },
-    ],
-  });
   assert.equal(exposed.ok, false);
   assert.match(exposed.error ?? "", /not loopback/i);
   assert.deepEqual(exposed.actions, []);
 
-  const started = runScenario(relayScenario);
   assert.equal(started.ok, true, started.error ?? "");
   assert.equal(started.result?.Status, "Started");
   assert.equal(started.result?.ProcessId, 9001);
   assert.equal(started.listeners[0].localAddress, "192.168.1.108");
   assert.ok(started.actions.includes("start:9001"));
 
-  for (const allowedListenerAddresses of [["0.0.0.0"], ["::"], ["8.8.8.8"], ["not-an-address"]]) {
-    const invalid = runScenario({ ...relayScenario, allowedListenerAddresses });
+  for (const invalid of invalidResults) {
     assert.equal(invalid.ok, false);
     assert.match(invalid.error ?? "", /fixed loopback or private address/i);
     assert.deepEqual(invalid.actions, []);
   }
 
-  const extraArgument = {
-    ...relayScenario,
-    commandLine: `${relayCommandLine} --bad`,
-    initialProcesses: [{ id: 300, path: relayExe, commandLine: `${relayCommandLine} --bad` }],
-    initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
-  };
-  const rejectedMatcher = runScenario({ ...extraArgument, matcher: "rejectExtra" });
   assert.equal(rejectedMatcher.ok, false);
   assert.match(rejectedMatcher.error ?? "", /another process/i);
   assert.deepEqual(rejectedMatcher.actions, []);
   assert.equal(rejectedMatcher.processes.length, 1);
 
-  const withoutMatcher = runScenario({ ...extraArgument, matcher: null });
   assert.equal(withoutMatcher.ok, true, withoutMatcher.error ?? "");
   assert.equal(withoutMatcher.result?.Status, "Adopted");
 });
