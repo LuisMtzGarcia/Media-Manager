@@ -78,12 +78,24 @@ test("audio evidence distinguishes explicit audio from subtitle-only text and ne
     ["English Audio & Spanish Subs", ["English"]],
     ["English Audio\nSpanish Subs", ["English"]],
     ["Spanish Subs\nEnglish Audio", ["English"]],
+    ["Subtitles English Audio Spanish", []],
+    ["Subtitles Spanish Audio English", []],
+    ["Audio Spanish Subtitles English", []],
+    ["Audio English Subtitles Spanish", []],
   ] as const) {
     assert.deepEqual(
       releaseAudioEvidence({ name: text }).languages.sort(),
       [...expected].sort(),
       text,
     );
+  }
+  for (const text of [
+    "Subtitles English Audio Spanish",
+    "Subtitles Spanish Audio English",
+  ]) {
+    assert.deepEqual(releaseAudioEvidence({ name: text }), { languages: [], original: false }, text);
+    assert.equal(evaluateMovieAudioPreference("English", { name: text }).state, "unknown", text);
+    assert.equal(evaluateMovieAudioPreference("Spanish", { name: text }).state, "unknown", text);
   }
   const vose = releaseAudioEvidence({ name: "Movie 2020 1080p VOSE" });
   assert.deepEqual(vose, { languages: [], original: true });

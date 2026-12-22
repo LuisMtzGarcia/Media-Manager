@@ -196,6 +196,18 @@ function clauseTokens(line: string): ClauseToken[] {
 // nearest preceding cue; subtitle cues never contribute audio languages.
 function lineAudioEvidence(line: string) {
   const tokens = clauseTokens(line);
+  // A delimiterless cue-first alternating run such as
+  // "Subtitles English Audio Spanish" can be read as either prefix pairing
+  // (English Audio) or suffix pairing (Subtitles English / Audio Spanish).
+  // Do not guess an audio language when every cue-language boundary is bare whitespace.
+  const uncertainCueRun =
+    tokens.length >= 3 &&
+    tokens[0]?.kind === "cue" &&
+    tokens.every((token, index) => token.kind === (index % 2 === 0 ? "cue" : "language")) &&
+    tokens
+      .slice(0, -1)
+      .every((token, index) => /^\s*$/u.test(line.slice(token.end, tokens[index + 1].start)));
+  if (uncertainCueRun) return new Set<string>();
   const assigned = new Set<number>();
   const cueLanguages = new Map<number, string[]>();
   const assign = (cueIndex: number, language: string) => {
