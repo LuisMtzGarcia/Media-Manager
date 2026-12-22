@@ -347,6 +347,143 @@ test("mixed pack detection never infers from title ranges or unrelated files", a
   assert.equal(incomplete.pack_complete, false);
 });
 
+test("mixed pack details are prioritized ahead of alias HTML fallbacks", async () => {
+  const pack = (id: number, hashChar: string, units: number[]) => ({
+    item:
+      `<item><title>${xml("Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)")}</title>` +
+      `<guid isPermaLink="true">https://nyaa.si/view/${id}</guid><nyaa:infoHash>${hashChar.repeat(40)}</nyaa:infoHash>` +
+      `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>2.0 GiB</nyaa:size><nyaa:seeders>8</nyaa:seeders></item>`,
+    detail:
+      '<div class="torrent-file-list"><ul>' +
+      units.map((n) => `<li>Kagurabachi ${n}.cbz (7.1 MiB)</li>`).join("") +
+      "</ul></div>",
+  });
+  const packs = [pack(6001, "a", [88]), pack(6002, "b", [89])];
+  const manyAliases: Title = {
+    ...kagurabachi,
+    aliases: [
+      "Alias One",
+      "Alias Two",
+      "Alias Three",
+      "Alias Four",
+      "Alias Five",
+      "Alias Six",
+      "Alias Seven",
+      "Alias Eight",
+      "Alias Nine",
+    ],
+  };
+  const { http, calls } = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/") {
+      const q = parsed.searchParams.get("q") ?? "";
+      if (parsed.searchParams.get("page") === "rss") {
+        if (q === "Alias One")
+          return new Response(nyaaFeed(packs.map((entry) => entry.item)), { status: 200 });
+        return new Response("unavailable", { status: 503 });
+      }
+      return new Response("<html><body>no results</body></html>", { status: 200 });
+    }
+    const detail = packs.find((entry) => parsed.pathname === "/view/" + entry.item.match(/view\/(\d+)/)?.[1]);
+    if (detail) return new Response(detail.detail, { status: 200 });
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const result = await discoverBookFeed(manyAliases, http);
+  assert.deepEqual(result.units, [88, 89]);
+  assert.equal(result.packs.length, 2);
+  assert.equal(result.pack_complete, true);
+  assert.ok(calls.length <= BOOK_FEED_REQUEST_LIMIT);
+  const detailIndexes = calls
+    .map((call, index) => (new URL(call.url).pathname.startsWith("/view/") ? index : -1))
+    .filter((index) => index >= 0);
+  assert.deepEqual(detailIndexes.length, 2);
+  const fallbackIndexes = calls
+    .map((call, index) => {
+      const parsed = new URL(call.url);
+      return parsed.pathname === "/" && parsed.searchParams.get("page") !== "rss" ? index : -1;
+    })
+    .filter((index) => index >= 0);
+  assert.ok(
+    Math.max(...detailIndexes) < Math.min(...fallbackIndexes),
+    "both pack details must be fetched before alias HTML fallback requests",
+  );
+
+  // A fallback page that reveals two packs still gets their details before the
+  // next alias fallback consumes the remaining request budget.
+  const revealed = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/") {
+      const q = parsed.searchParams.get("q") ?? "";
+      if (parsed.searchParams.get("page") === "rss")
+        return new Response("unavailable", { status: 503 });
+      if (q === "Kagurabachi") {
+        const rows = packs
+          .map((entry) => {
+            const id = entry.item.match(/view\/(\d+)/)?.[1];
+            const title = "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)";
+            return (
+              `<tr><td><a href="/?c=3_1" title="Literature - English-translated">Literature</a></td>` +
+              `<td><a href="/view/${id}" title="${xml(title)}">${xml(title)}</a></td></tr>`
+            );
+          })
+          .join("");
+        return new Response("<html><body><table><tbody>" + rows + "</tbody></table></body></html>", {
+          status: 200,
+        });
+      }
+      return new Response("<html><body>no results</body></html>", { status: 200 });
+    }
+    const detail = packs.find((entry) => parsed.pathname === "/view/" + entry.item.match(/view\/(\d+)/)?.[1]);
+    if (detail) return new Response(detail.detail, { status: 200 });
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const fromFallback = await discoverBookFeed({ ...manyAliases, aliases: ["Alias One"] }, revealed.http);
+  assert.deepEqual(fromFallback.units, [88, 89]);
+  assert.equal(fromFallback.pack_complete, true);
+  assert.equal(
+    revealed.calls.filter((call) => new URL(call.url).pathname.startsWith("/view/")).length,
+    2,
+  );
+});
+
+test("bounded pack rotation makes progress across scans with more than three packs", async () => {
+  const packs = [0, 1, 2, 3].map((index) => ({
+    id: 7000 + index,
+    hash: index.toString(16).padStart(40, "0"),
+    unit: 100 + index,
+  }));
+  const items = packs.map(
+    (pack) =>
+      `<item><title>${xml("Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)")}</title>` +
+      `<guid isPermaLink="true">https://nyaa.si/view/${pack.id}</guid><nyaa:infoHash>${pack.hash}</nyaa:infoHash>` +
+      `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>2.0 GiB</nyaa:size><nyaa:seeders>8</nyaa:seeders></item>`,
+  );
+  const { http } = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/" && parsed.searchParams.get("page") === "rss")
+      return new Response(nyaaFeed(items), { status: 200 });
+    const pack = packs.find((entry) => parsed.pathname === "/view/" + entry.id);
+    if (pack)
+      return new Response(
+        `<div class="torrent-file-list"><ul><li>Kagurabachi ${pack.unit}.cbz (7.1 MiB)</li></ul></div>`,
+        { status: 200 },
+      );
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const seenPacks = new Set<string>();
+  let cursor = 0;
+  for (let scan = 0; scan < 4; scan++) {
+    const result = await discoverBookFeed({ ...kagurabachi, aliases: [] }, http, {
+      pack_cursor: cursor,
+    });
+    assert.equal(result.pack_complete, false);
+    assert.equal(result.packs.length, 3);
+    for (const pack of result.packs) seenPacks.add(pack.key);
+    cursor = result.pack_next_cursor;
+  }
+  assert.deepEqual([...seenPacks].sort(), packs.map((pack) => "hash:" + pack.hash).sort());
+});
+
 test("bounds response sizes, request count and unsupported titles", async () => {
   const huge = recorder(
     () =>

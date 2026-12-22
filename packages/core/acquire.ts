@@ -86,7 +86,15 @@ export class Acquisition implements Transport {
     );
     for (const row of rows.rows) {
       try {
-        if (row.hash) await this.stopHash(row.hash);
+        let owned = true;
+        if (row.hash) {
+          const active = await this.state.pool.query(
+            "select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in ('staging','downloading','checking') and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1",
+            [row.asset, row.hash],
+          );
+          if (active.rowCount) owned = false;
+        }
+        if (row.hash && owned) await this.stopHash(row.hash);
         await this.state.pool.query(
           "update acquisition_steps set state='stopped',changed=now() where asset=$1 and request=$2 and key=$3 and state<>'bound'",
           [row.asset, row.request, row.key],

@@ -66,15 +66,24 @@ export function chooseEditions(items: EditionInput[], manga: boolean, day = toda
   const list = eligible.map((x) => ({ ...x, volume: x.format === "volume", language: "en" }));
   return coverage(list, []).chosen;
 }
+export type BookPackSnapshot = {
+  key: string;
+  units: number[];
+  complete: boolean;
+};
 export type BookFeedSnapshot = {
   units: number[];
   standalone: number[];
   pack: number[];
   pack_complete?: boolean;
+  packs?: BookPackSnapshot[];
+  pack_next_cursor?: number;
 };
+export type BookFeedOptions = { pack_cursor?: number };
 export type BookUnitDiscovery = (
   title: Title,
   http: typeof fetch,
+  options?: BookFeedOptions,
 ) => Promise<number[] | BookFeedSnapshot>;
 export type ScheduledUnits = {
   request?: string;
@@ -185,11 +194,36 @@ function discoveredFeed(input: unknown): BookFeedSnapshot {
   const pack = value.pack === undefined ? [] : unitSet(value.pack);
   if (value.pack_complete !== undefined && typeof value.pack_complete !== "boolean")
     throw Error("BAD_BOOK_FEED");
+  let packs: BookPackSnapshot[] | undefined;
+  if (value.packs !== undefined) {
+    if (!Array.isArray(value.packs) || value.packs.length > 50) throw Error("BAD_BOOK_FEED");
+    packs = value.packs.map((entry) => {
+      if (!entry || typeof entry !== "object") throw Error("BAD_BOOK_FEED");
+      const pack = entry as Record<string, unknown>;
+      if (typeof pack.key !== "string" || !pack.key || pack.key.length > 300)
+        throw Error("BAD_BOOK_FEED");
+      if (typeof pack.complete !== "boolean") throw Error("BAD_BOOK_FEED");
+      return { key: pack.key, units: unitSet(pack.units ?? []), complete: pack.complete };
+    });
+  }
+  let pack_next_cursor: number | undefined;
+  if (value.pack_next_cursor !== undefined) {
+    if (
+      typeof value.pack_next_cursor !== "number" ||
+      !Number.isSafeInteger(value.pack_next_cursor) ||
+      value.pack_next_cursor < 0 ||
+      value.pack_next_cursor > 1_000_000
+    )
+      throw Error("BAD_BOOK_FEED");
+    pack_next_cursor = value.pack_next_cursor;
+  }
   return {
     units,
     standalone,
     pack,
     pack_complete: value.pack_complete !== false,
+    ...(packs ? { packs } : {}),
+    ...(pack_next_cursor !== undefined ? { pack_next_cursor } : {}),
   };
 }
 // Only explicit exact catalog units or a finite released count are reliable.
@@ -215,14 +249,60 @@ export function knownBookBaseline(t: Title) {
   }
   return undefined;
 }
-type BookDueRow = { actor: string; title: string; season: number; data: Title };
+type BookDueRow = {
+  actor: string;
+  title: string;
+  season: number;
+  data: Title;
+  pack_state?: unknown;
+};
 type BookMonitorRow = {
   state: string;
   seen: number[] | null;
   complete: boolean;
   auto_acquire: boolean;
-  packs_baselined: boolean | null;
+  pack_state: unknown;
 };
+type PackProgress = {
+  membership: Map<string, Set<number>>;
+  cursor: number;
+};
+function parsePackState(value: unknown): PackProgress {
+  let raw: unknown = value;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      raw = {};
+    }
+  }
+  const membership = new Map<string, Set<number>>();
+  let cursor = 0;
+  if (raw && typeof raw === "object") {
+    const state = raw as { packs?: unknown; cursor?: unknown };
+    if (
+      typeof state.cursor === "number" &&
+      Number.isSafeInteger(state.cursor) &&
+      state.cursor >= 0 &&
+      state.cursor <= 1_000_000
+    )
+      cursor = state.cursor;
+    if (state.packs && typeof state.packs === "object" && !Array.isArray(state.packs)) {
+      for (const [key, units] of Object.entries(state.packs as Record<string, unknown>)) {
+        if (!key || key.length > 300 || !Array.isArray(units)) continue;
+        const set = new Set<number>();
+        for (const unit of units)
+          if (typeof unit === "number" && Number.isSafeInteger(unit) && unit > 0 && unit <= 100000)
+            set.add(unit);
+        membership.set(key, set);
+      }
+    }
+  }
+  return { membership, cursor };
+}
+function packCursor(value: unknown) {
+  return parsePackState(value).cursor;
+}
 export async function recordProgress(
   state: State,
   id: string,
@@ -368,7 +448,7 @@ export class Releases {
     );
     const monitor: BookMonitorRow | undefined = (
       await db.query(
-        "select state,seen,complete,auto_acquire,packs_baselined from book_monitors where actor=$1 and title=$2 and season=$3 for update",
+        "select state,seen,complete,auto_acquire,pack_state from book_monitors where actor=$1 and title=$2 and season=$3 for update",
         key,
       )
     ).rows[0];
@@ -393,17 +473,52 @@ export class Releases {
         key,
       );
       await db.query(
-        "update book_monitors set state='finished',complete=false,packs_baselined=true,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+        "update book_monitors set state='finished',complete=false,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
         [...key, [...new Set([...seen, ...complete])].sort((a, b) => a - b)],
       );
       return;
     }
     const feed = snapshot?.units ?? [];
     const standalone = new Set(snapshot?.standalone ?? feed);
-    // Existing mixed-pack contents are baselined once per monitor so upgrading
-    // active monitors cannot flood historical chapters. Units also seen on
-    // standalone listings are never hidden by that pack baseline.
-    const packOnly = new Set((snapshot?.pack ?? []).filter((unit) => !standalone.has(unit)));
+    const progress = parsePackState(monitor.pack_state);
+    const packSnapshots: BookPackSnapshot[] =
+      snapshot?.packs !== undefined
+        ? snapshot.packs
+        : snapshot
+          ? [
+              {
+                key: "feed",
+                units: [...new Set(snapshot.pack ?? [])].sort((a, b) => a - b),
+                complete: snapshot.pack_complete !== false,
+              },
+            ]
+          : [];
+    const newEvidence = new Set<number>();
+    const completePackUnits = new Set<number>();
+    const failedPackUnits = new Set<number>();
+    for (const pack of packSnapshots) {
+      const current = [...new Set(pack.units)].filter((unit) => unit > 0 && unit <= 100000);
+      if (!pack.complete) {
+        // Incomplete details are never recorded as seen or complete membership.
+        for (const unit of current) failedPackUnits.add(unit);
+        continue;
+      }
+      const known = progress.membership.get(pack.key);
+      if (known === undefined) {
+        // First successful inspection of a pack baselines its current contents.
+        progress.membership.set(pack.key, new Set(current));
+      } else {
+        for (const unit of current) {
+          if (!known.has(unit) && !standalone.has(unit)) newEvidence.add(unit);
+          known.add(unit);
+        }
+      }
+      for (const unit of current) completePackUnits.add(unit);
+    }
+    const coveredByPack = new Set([...completePackUnits, ...failedPackUnits]);
+    for (const unit of feed) {
+      if (!coveredByPack.has(unit)) newEvidence.add(unit);
+    }
     const pending = monitor.state === "pending";
     const known = new Set([
       ...((follow.requested as number[] | null) ?? []).map(Number),
@@ -416,14 +531,12 @@ export class Releases {
       if (catalog) for (const unit of catalog) baseline.add(unit);
       else for (const unit of feed) baseline.add(unit);
     }
-    if (!monitor.packs_baselined && !monitor.complete) {
-      for (const unit of packOnly) baseline.add(unit);
-    }
+    const evidence = new Set([...standalone, ...newEvidence]);
     const candidates = monitor.complete
       ? feed
       : pending && !catalog
         ? []
-        : feed.filter((unit) => !baseline.has(unit));
+        : feed.filter((unit) => !baseline.has(unit) && evidence.has(unit));
     let request: string | undefined;
     if (candidates.length) {
       request = (
@@ -438,20 +551,32 @@ export class Releases {
         )
       ).request;
     }
-    const merged = [...new Set([...baseline, ...feed])].sort((a, b) => a - b);
-    const packComplete = snapshot?.pack_complete !== false;
+    const additions = new Set<number>();
+    for (const unit of feed) {
+      if (standalone.has(unit) || completePackUnits.has(unit) || !coveredByPack.has(unit))
+        additions.add(unit);
+    }
+    const merged = [...new Set([...baseline, ...additions])].sort((a, b) => a - b);
+    const nextPackState = JSON.stringify({
+      packs: Object.fromEntries(
+        [...progress.membership.entries()].map(([packKey, units]) => [
+          packKey,
+          [...units].sort((a, b) => a - b),
+        ]),
+      ),
+      cursor: snapshot?.pack_next_cursor ?? progress.cursor,
+    });
     await db.query(
-      packComplete
-        ? "update book_monitors set state='active',seen=$4,complete=false,packs_baselined=true,checked=now(),error=null where actor=$1 and title=$2 and season=$3"
-        : "update book_monitors set state='active',seen=$4,complete=false,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
-      [...key, merged],
+      "update book_monitors set state='active',seen=$4,complete=false,pack_state=$5::jsonb,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+      [...key, merged, nextPackState],
     );
     if (!request)
       await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
   }
   async checkBooks() {
     const due = await this.state.pool.query<BookDueRow>(`
-      select f.actor,f.title,f.season,t.data from follows f join titles t on t.id=f.title
+      select f.actor,f.title,f.season,t.data,m.pack_state from follows f join titles t on t.id=f.title
+        left join book_monitors m on m.actor=f.actor and m.title=f.title and m.season=f.season
       where f.enabled and t.data->>'kind' in ('comic','manga')
         and t.data->>'retired' is null
         and (f.checked is null or f.checked<now()-interval '1 hour')
@@ -484,7 +609,8 @@ export class Releases {
       let failure: string | undefined;
       if (!group.title.finished) {
         try {
-          snapshot = discoveredFeed(await discover(group.title, this.http));
+          const cursor = Math.min(...group.rows.map((row) => packCursor(row.pack_state)));
+          snapshot = discoveredFeed(await discover(group.title, this.http, { pack_cursor: cursor }));
         } catch (error) {
           failure =
             error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
