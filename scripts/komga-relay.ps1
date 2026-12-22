@@ -12,12 +12,12 @@ if(-not (Get-Command Test-KomgaRelayProcess -ErrorAction SilentlyContinue)){
 
 function Get-KomgaRelayConfiguration {
     param([Parameter(Mandatory=$true)][string]$RepositoryRoot)
-    $root=$RepositoryRoot.TrimEnd([char[]]@('\','/'))
+    $root=(Get-RecoveryCanonicalPathOrFull $RepositoryRoot).TrimEnd([char[]]@('\','/'))
     $runtime=Join-Path $root '.runtime'
     return [pscustomobject]@{
         RepositoryRoot=$root
-        NodePath=Join-Path $root '.tools\node-v24.24.0-win-x64\node.exe'
-        ScriptPath=Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs'
+        NodePath=(Get-RecoveryCanonicalPathOrFull (Join-Path $root '.tools\node-v24.24.0-win-x64\node.exe'))
+        ScriptPath=(Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs'))
         RuntimeDirectory=$runtime
         PidFile=Join-Path $runtime 'komga-relay.pid'
         OutputLog=Join-Path $runtime 'komga-relay.log'
@@ -101,7 +101,7 @@ function Start-KomgaRelay {
     $outputLog=$config.OutputLog
     $errorLog=$config.ErrorLog
     $start={
-        Start-Process -FilePath $nodePath -ArgumentList ('"'+$relayScript+'"') -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog
+        Start-RecoveryDetachedProcess -FilePath $nodePath -Arguments ('"'+$relayScript+'"') -WorkingDirectory $workingDirectory -StandardOutputPath $outputLog -StandardErrorPath $errorLog
     }.GetNewClosure()
     $matcher=New-KomgaRelayProcessMatcher -NodePath $node
     return Start-RecoveryService -Name 'komga-relay' -Port $config.Port -ExpectedPath $node -RequiredTokens @('komga-relay.mjs') -PidFile $config.PidFile -Start $start -StartupAttempts 15 -StartupDelayMilliseconds 400 -Adapters $startAdapters -AllowedListenerAddresses @($config.BindAddress) -ProcessMatcher $matcher

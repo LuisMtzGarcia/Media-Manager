@@ -64,7 +64,7 @@ try{
         $pidFile=Join-Path $PWD ".runtime\$Name.pid"
         $outputLog=Join-Path $PWD ".runtime\$Name.log"
         $errorLog=Join-Path $PWD ".runtime\$Name-error.log"
-        $start={ Start-Process -FilePath $nodeSource -ArgumentList $argumentsCopy -WorkingDirectory $workingDirectory -WindowStyle Hidden -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog -PassThru }.GetNewClosure()
+        $start={ Start-RecoveryDetachedProcess -FilePath $nodeSource -Arguments $argumentsCopy -WorkingDirectory $workingDirectory -StandardOutputPath $outputLog -StandardErrorPath $errorLog }.GetNewClosure()
         return Start-RecoveryService -Name $Name -Port $Port -ExpectedPath $nodeSource -RequiredTokens @($argumentsCopy) -PidFile $pidFile -Start $start -Probe $Probe -StartupAttempts $Attempts -StartupDelayMilliseconds $DelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses
     }
     $studiesProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:4173/' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }

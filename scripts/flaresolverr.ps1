@@ -3,7 +3,7 @@ Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
 $exePath='.tools/FlareSolverr/flaresolverr/flaresolverr.exe'
 if(!(Test-Path -LiteralPath $exePath -PathType Leaf)){throw 'Run scripts/flaresolverr-tools.ps1 first'}
-$exe=(Resolve-Path -LiteralPath $exePath).Path
+$exe=Get-RecoveryCanonicalPathOrFull $exePath
 $folder=Join-Path $PWD '.runtime\flaresolverr'
 $pidFile=Join-Path $folder 'flaresolverr.pid'
 if(!(Test-Path -LiteralPath $folder)){New-Item -ItemType Directory -Path $folder | Out-Null}
@@ -11,16 +11,7 @@ $outputLog=Join-Path $folder 'flaresolverr.log'
 $errorLog=Join-Path $folder 'flaresolverr-error.log'
 $workingDirectory=Split-Path $exe
 $start={
-    $env:HOST='127.0.0.1'
-    $env:PORT='8191'
-    $env:LOG_LEVEL='info'
-    try{
-        Start-Process -FilePath $exe -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog
-    }finally{
-        Remove-Item Env:HOST -ErrorAction SilentlyContinue
-        Remove-Item Env:PORT -ErrorAction SilentlyContinue
-        Remove-Item Env:LOG_LEVEL -ErrorAction SilentlyContinue
-    }
+    Start-RecoveryDetachedProcess -FilePath $exe -WorkingDirectory $workingDirectory -Environment @{HOST='127.0.0.1';PORT='8191';LOG_LEVEL='info'} -StandardOutputPath $outputLog -StandardErrorPath $errorLog
 }.GetNewClosure()
 $probe={
     try{

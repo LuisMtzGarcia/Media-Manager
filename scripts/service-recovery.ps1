@@ -2,6 +2,11 @@
 # Dot-source this file; it defines functions only and does not touch services or files.
 # Production adapters use Windows process/listener cmdlets. Tests inject synthetic adapters.
 
+if(-not (Get-Command Start-RecoveryDetachedProcess -ErrorAction SilentlyContinue)){
+    $detachedLaunchPath=Join-Path $PSScriptRoot 'detached-launch.ps1'
+    if(Test-Path -LiteralPath $detachedLaunchPath -PathType Leaf){. $detachedLaunchPath}
+}
+
 function Get-RecoveryField {
     param($Object, [string]$Name)
     if($null -eq $Object){return $null}
@@ -944,5 +949,400 @@ function Get-RecoveryDeploymentLaunchIdentity {
         NodePath=$nodePath
         LaunchArguments=$launchArguments
         LegacyArguments=$legacyArguments
+    }
+}
+
+function Get-RecoveryDotEnvValue {
+    param(
+        [Parameter(Mandatory=$true)][string]$Path,
+        [Parameter(Mandatory=$true)][string]$Name
+    )
+    if([string]::IsNullOrWhiteSpace($Name)){return $null}
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){return $null}
+    try{
+        $pattern='^\s*'+[regex]::Escape($Name)+'\s*=\s*(.*)$'
+        foreach($line in [IO.File]::ReadAllLines($Path)){
+            if($line -match $pattern){
+                $value=[string]$Matches[1]
+                $value=$value.Trim()
+                if($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))){
+                    $value=$value.Substring(1,$value.Length-2)
+                }
+                return $value
+            }
+        }
+    }catch{return $null}
+    return $null
+}
+
+function Test-RecoveryKomgaRelayProcess {
+    param($Process,[Parameter(Mandatory=$true)][string]$ExpectedNodePath)
+    if($null -eq $Process){return $false}
+    if(-not (Test-RecoveryProcessIdentity -Process $Process -ExpectedPath $ExpectedNodePath -RequiredTokens @('komga-relay.mjs'))){return $false}
+    $commandLine=[string](Get-RecoveryField $Process 'CommandLine')
+    if($commandLine -notmatch '(?i)^\s*(?:"[^"]*node\.exe"|\S*node\.exe)\s+(?:"(?:[^"]*[\\/])?scripts[\\/]komga-relay\.mjs"|(?:[^\s"]*[\\/])?scripts[\\/]komga-relay\.mjs)\s*$'){return $false}
+    return $true
+}
+
+function Get-RecoveryKomgaCompatibleListeners {
+    param(
+        $Listeners,
+        [Parameter(Mandatory=$true)][scriptblock]$GetProcess,
+        [Parameter(Mandatory=$true)][string]$ExpectedNodePath
+    )
+    $all=@($Listeners | Where-Object { $null -ne $_ })
+    $loopback=@()
+    $relay=@()
+    foreach($listener in $all){
+        $address=[string](Get-RecoveryField $listener 'LocalAddress')
+        if(@('127.0.0.1','::1') -contains $address){$loopback+=$listener;continue}
+        $ownerRaw=Get-RecoveryField $listener 'OwningProcess'
+        $owner=$null
+        if($null -ne $ownerRaw){
+            $ownerId=0
+            if([int]::TryParse([string]$ownerRaw,[ref]$ownerId) -and $ownerId -gt 0){
+                try{$owner=& $GetProcess $ownerId}catch{$owner=$null}
+            }
+        }
+        if(Test-RecoveryKomgaRelayProcess -Process $owner -ExpectedNodePath $ExpectedNodePath){$relay+=$listener}else{$loopback+=$listener}
+    }
+    if($relay.Count -gt 1){return $all}
+    return $loopback
+}
+
+function Test-RecoveryUnattendedTaskRelayOptIn {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPathOrFull $RepositoryRoot
+    $getTask=Get-RecoveryAdapter $Adapters 'GetUnattendedStartupTask' {
+        param($name)
+        try{return Get-ScheduledTask -TaskName $name -ErrorAction Stop}catch{return $null}
+    }
+    $task=& $getTask 'MediaManager.UnattendedStartup'
+    if($null -eq $task){return $false}
+    $arguments=[string](Get-RecoveryField $task 'Arguments')
+    $actions=Get-RecoveryField $task 'Actions'
+    if($null -ne $actions){
+        $first=@($actions | Where-Object { $null -ne $_ }) | Select-Object -First 1
+        if($null -ne $first){$arguments=[string](Get-RecoveryField $first 'Arguments')}
+    }
+    if([string]::IsNullOrWhiteSpace($arguments)){return $false}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $arguments)
+    $hasScript=$false
+    $hasRelay=$false
+    $expectedScript=Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'
+    foreach($token in $tokens){
+        $value=[string]$token
+        if($value -ieq '-IncludeKomgaRelay'){$hasRelay=$true;continue}
+        if($value -match '(?i)unattended-startup\.ps1$'){
+            $candidate=Get-RecoveryCanonicalPathOrFull $value
+            if(Test-RecoveryPathEqual $candidate $expectedScript){$hasScript=$true}
+        }
+    }
+    return ($hasScript -and $hasRelay)
+}
+
+function Test-RecoveryKomgaRelayOptIn {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPathOrFull $RepositoryRoot
+    $pidFile=Join-Path (Join-Path $root '.runtime') 'komga-relay.pid'
+    if(Test-Path -LiteralPath $pidFile -PathType Leaf){return $true}
+    return (Test-RecoveryUnattendedTaskRelayOptIn -RepositoryRoot $root -Adapters $Adapters)
+}
+
+function Get-RecoveryManagedDependencyDefinitions {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPathOrFull $RepositoryRoot
+    $definitions=@()
+    $definitions+=[pscustomobject]@{ Name='postgres'; Order=10; Required=$true }
+    $definitions+=[pscustomobject]@{ Name='redis'; Order=20; Required=$true }
+    $indexerConfig=Join-Path (Join-Path $root '.runtime') 'indexer\config.xml'
+    if(Test-Path -LiteralPath $indexerConfig -PathType Leaf){
+        $definitions+=[pscustomobject]@{ Name='flaresolverr'; Order=30; Required=$true }
+        $definitions+=[pscustomobject]@{ Name='prowlarr'; Order=40; Required=$true }
+    }
+    $definitions+=[pscustomobject]@{ Name='komga'; Order=50; Required=$true }
+    $definitions+=[pscustomobject]@{ Name='qbittorrent'; Order=60; Required=$true }
+    if(Test-RecoveryKomgaRelayOptIn -RepositoryRoot $root -Adapters $Adapters){
+        $definitions+=[pscustomobject]@{ Name='komga-relay'; Order=70; Required=$true }
+    }
+    return @($definitions | Sort-Object Order)
+}
+
+function New-RecoveryDependencyResult {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string]$Status,
+        $ProcessId=$null,
+        [bool]$Started=$false,
+        [bool]$Healthy=$true,
+        [bool]$PidRepaired=$false,
+        [bool]$Recovered=$false,
+        [int]$Attempts=0
+    )
+    return [pscustomobject]@{
+        Name=$Name
+        Status=$Status
+        ProcessId=$ProcessId
+        Started=$Started
+        Healthy=$Healthy
+        PidRepaired=$PidRepaired
+        Recovered=$Recovered
+        Attempts=$Attempts
+    }
+}
+
+function Test-RecoveryPostgresReady {
+    param(
+        [Parameter(Mandatory=$true)][string]$PgCtl,
+        [Parameter(Mandatory=$true)][string]$Psql,
+        [Parameter(Mandatory=$true)][string]$DataDirectory
+    )
+    try{
+        & $PgCtl -D $DataDirectory status *> $null
+        if($LASTEXITCODE -ne 0){return $false}
+        & $Psql -h 127.0.0.1 -p 15432 -U manager -d postgres -w -c 'SELECT 1' *> $null
+        return ($LASTEXITCODE -eq 0)
+    }catch{return $false}
+}
+
+function Invoke-RecoveryPostgresDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $dataDirectory=Join-Path (Join-Path $root '.runtime') 'pg'
+    $logPath=Join-Path (Join-Path $root '.runtime') 'postgres.log'
+    $pgCtl=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'pgsql') 'bin\pg_ctl.exe')
+    $psql=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'pgsql') 'bin\psql.exe')
+    if(-not (Test-Path -LiteralPath (Join-Path $dataDirectory 'PG_VERSION') -PathType Leaf)){throw 'PostgreSQL data directory missing; use normal startup'}
+    if(-not (Test-Path -LiteralPath $pgCtl -PathType Leaf) -or -not (Test-Path -LiteralPath $psql -PathType Leaf)){throw 'Bundled PostgreSQL tools missing'}
+    $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'PGPASSWORD'
+    if([string]::IsNullOrEmpty($password)){throw 'PostgreSQL credentials unavailable'}
+    $env:PGPASSWORD=$password
+    $context=[pscustomobject]@{ Root=$root; PgCtl=$pgCtl; Psql=$psql; DataDirectory=$dataDirectory; LogPath=$logPath }
+    $testReady=Get-RecoveryAdapter $Adapters 'TestPostgresReady' { param($ctx) return (Test-RecoveryPostgresReady -PgCtl $ctx.PgCtl -Psql $ctx.Psql -DataDirectory $ctx.DataDirectory) }
+    if(& $testReady $context){return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Adopted' -ProcessId $null -Started $false -Healthy $true)}
+    $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
+    if($listeners.Count -gt 0){throw 'PostgreSQL listener on port 15432 is present but not verified healthy; preserving existing process'}
+    $startPostgres=Get-RecoveryAdapter $Adapters 'StartPostgres' {
+        param($ctx)
+        $pgArgs='-D '+(ConvertTo-RecoveryWindowsArgument $ctx.DataDirectory)+' -l '+(ConvertTo-RecoveryWindowsArgument $ctx.LogPath)+' -w start'
+        $null=Start-RecoveryDetachedProcess -FilePath $ctx.PgCtl -Arguments $pgArgs -WorkingDirectory $ctx.Root
+        return $true
+    }
+    & $startPostgres $context
+    $sleep=Get-RecoveryAdapter $Adapters 'Sleep' ${function:Invoke-RecoverySleep}
+    $waitCheck={ param($attempt) & $testReady $context }.GetNewClosure()
+    $wait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $waitCheck -Sleep $sleep
+    if(-not $wait.Ready){throw 'PostgreSQL unavailable'}
+    return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Started' -ProcessId $null -Started $true -Healthy $true -Attempts $wait.Attempts)
+}
+
+function Invoke-RecoveryRedisDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $runtime=Join-Path $root '.runtime'
+    $queueDirectory=Join-Path $runtime 'queue'
+    $localConfig=Join-Path $queueDirectory 'local.conf'
+    $pidFile=Join-Path $runtime 'redis.pid'
+    $memurai=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'redis') 'Memurai\memurai.exe')
+    $cli=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'redis') 'Memurai\memurai-cli.exe')
+    if(-not (Test-Path -LiteralPath $memurai -PathType Leaf) -or -not (Test-Path -LiteralPath $cli -PathType Leaf)){throw 'Bundled Redis/Memurai tools missing'}
+    if(-not (Test-Path -LiteralPath $localConfig -PathType Leaf)){throw 'Redis configuration missing; use normal startup'}
+    $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'REDIS_PASSWORD'
+    if([string]::IsNullOrEmpty($password)){throw 'Redis credentials unavailable'}
+    $env:REDISCLI_AUTH=$password
+    $startRedis={
+        Start-RecoveryDetachedProcess -FilePath $memurai -Arguments 'local.conf' -WorkingDirectory $queueDirectory
+    }.GetNewClosure()
+    $probe={
+        try{
+            $output=@(& $cli -p 16379 ping 2>$null)
+            if($LASTEXITCODE -ne 0){return $false}
+            return (($output -join ' ').Trim() -eq 'PONG')
+        }catch{return $false}
+    }.GetNewClosure()
+    $result=Start-RecoveryService -Name 'redis' -Port 16379 -ExpectedPath $memurai -RequiredTokens @('local.conf') -PidFile $pidFile -Start $startRedis -Probe $probe -StartupAttempts 15 -StartupDelayMilliseconds 500 -Adapters $Adapters
+    return $result
+}
+
+function Invoke-RecoveryFlareSolverrDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'FlareSolverr') 'flaresolverr\flaresolverr.exe')
+    if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'Bundled FlareSolverr missing; use normal startup'}
+    $folder=Join-Path $root '.runtime\flaresolverr'
+    if(-not (Test-Path -LiteralPath $folder -PathType Container)){New-Item -ItemType Directory -Path $folder -Force | Out-Null}
+    $pidFile=Join-Path $folder 'flaresolverr.pid'
+    $outputLog=Join-Path $folder 'flaresolverr.log'
+    $errorLog=Join-Path $folder 'flaresolverr-error.log'
+    $workingDirectory=Split-Path -Parent $exe
+    $start={
+        Start-RecoveryDetachedProcess -FilePath $exe -WorkingDirectory $workingDirectory -Environment @{HOST='127.0.0.1';PORT='8191';LOG_LEVEL='info'} -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+    }.GetNewClosure()
+    $probe={
+        try{
+            $body=@{cmd='sessions.list'} | ConvertTo-Json
+            $info=Invoke-RestMethod 'http://127.0.0.1:8191/v1' -Method Post -ContentType 'application/json' -Body $body -NoProxy -TimeoutSec 3
+            if($info.status -eq 'ok'){return $true}
+            return @{Status='Retry';Detail='FlareSolverr unavailable'}
+        }catch{return $false}
+    }.GetNewClosure()
+    $result=Start-RecoveryService -Name 'flaresolverr' -Port 8191 -ExpectedPath $exe -RequiredTokens @() -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    return $result
+}
+
+function Invoke-RecoveryProwlarrDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'Prowlarr\Prowlarr.Console.exe')
+    if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'Bundled Prowlarr missing; use normal startup'}
+    $folder=Join-Path $root '.runtime\indexer'
+    $cfg=Join-Path $folder 'config.xml'
+    if(-not (Test-Path -LiteralPath $cfg -PathType Leaf)){throw 'Prowlarr configuration missing; use normal startup'}
+    $xml=([xml](Get-Content -Raw -LiteralPath $cfg)).Config
+    if($xml.BindAddress -ne '127.0.0.1' -or $xml.Port -ne '9696' -or $xml.ApiKey -notmatch '^[a-f0-9]{32}$' -or $xml.AuthenticationMethod -ne 'Forms' -or $xml.AuthenticationRequired -ne 'Enabled'){throw 'Check private indexer settings'}
+    $pidFile=Join-Path $folder 'profile.pid'
+    $outputLog=Join-Path $folder 'stdout.log'
+    $errorLog=Join-Path $folder 'stderr.log'
+    $workingDirectory=Split-Path -Parent $exe
+    $start={
+        Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('-nobrowser -data="'+$folder+'"') -WorkingDirectory $workingDirectory -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+    }.GetNewClosure()
+    $apiKey=[string]$xml.ApiKey
+    $headers=@{'X-Api-Key'=$apiKey}
+    $probe={
+        try{
+            $info=Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/system/status' -Headers $headers -TimeoutSec 3 -NoProxy
+            if([string]$info.appData -notmatch '[\\/]\.runtime[\\/]indexer$'){return @{Status='Fatal';Detail='Prowlarr profile mismatch'}}
+            if(!$info.version){return @{Status='Retry';Detail='Prowlarr status unavailable'}}
+            return $true
+        }catch{return $false}
+    }.GetNewClosure()
+    $result=Start-RecoveryService -Name 'prowlarr' -Port 9696 -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    return $result
+}
+
+function Invoke-RecoveryKomgaDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $java=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'java\bin\java.exe')
+    $jar=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'komga.jar')
+    if(-not (Test-Path -LiteralPath $java -PathType Leaf) -or -not (Test-Path -LiteralPath $jar -PathType Leaf)){throw 'Bundled Komga tools missing; use normal startup'}
+    $runtime=Join-Path $root '.runtime\komga'
+    if(-not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
+    $pidFile=Join-Path $root '.runtime\komga.pid'
+    $outputLog=Join-Path $root '.runtime\komga.log'
+    $errorLog=Join-Path $root '.runtime\komga-error.log'
+    $start={
+        Start-RecoveryDetachedProcess -FilePath $java -Arguments '-Xmx768m -jar ../../.tools/komga.jar --server.address=127.0.0.1 --server.port=25601 --komga.config-dir=. --komga.libraries-scan-cron=- --komga.check-new-version=false' -WorkingDirectory $runtime -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+    }.GetNewClosure()
+    $probe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:25601/api/v1/claim' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
+    $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
+    $baseGetListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    $baseGetProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
+    $listenerAdapter={
+        param($port)
+        $all=@(& $baseGetListeners $port | Where-Object { $null -ne $_ })
+        return @(Get-RecoveryKomgaCompatibleListeners -Listeners $all -GetProcess $baseGetProcess -ExpectedNodePath $nodePath)
+    }.GetNewClosure()
+    $komgaAdapters=@{}
+    foreach($key in $Adapters.Keys){$komgaAdapters[$key]=$Adapters[$key]}
+    $komgaAdapters['GetListeners']=$listenerAdapter
+    $result=Start-RecoveryService -Name 'komga' -Port 25601 -ExpectedPath $java -RequiredTokens @('komga.jar','--server.port=25601','--server.address=127.0.0.1') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 1000 -Adapters $komgaAdapters
+    return $result
+}
+
+function Invoke-RecoveryQbittorrentDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $exe='C:\Program Files\qBittorrent\qbittorrent.exe'
+    if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'qBittorrent not installed'}
+    if((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
+    $exe=(Get-RecoveryCanonicalPath -Path $exe)
+    $folder=Join-Path $root '.runtime\qbittorrent'
+    $config=Join-Path $folder 'qBittorrent\config'
+    $ini=Join-Path $config 'qBittorrent.ini'
+    $pwFile=Join-Path $folder 'password'
+    if(-not (Test-Path -LiteralPath $ini -PathType Leaf) -or -not (Test-Path -LiteralPath $pwFile -PathType Leaf)){throw 'qBittorrent profile missing; use normal startup'}
+    $pidFile=Join-Path $folder 'qbittorrent.pid'
+    $password=(Get-Content -Raw -LiteralPath $pwFile).Trim()
+    if([string]::IsNullOrEmpty($password)){throw 'qBittorrent profile credentials unavailable'}
+    $origin='http://127.0.0.1:8081'
+    $headers=@{Origin=$origin;Referer="$origin/"}
+    $probe={
+        try{
+            $ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='media-manager';password=$password} -Headers $headers -SessionVariable probeAuth -NoProxy -TimeoutSec 5
+            if($ok -ne 'Ok.'){return @{Status='Retry';Detail='qBittorrent authentication failed'}}
+            $prefs=Invoke-RestMethod "$origin/api/v2/app/preferences" -Headers $headers -WebSession $probeAuth -NoProxy -TimeoutSec 5
+            $save=[IO.Path]::GetFullPath($prefs.save_path).TrimEnd('\')
+            if($prefs.autorun_enabled -or $save -ne 'D:\MediaManager\Downloads\Incomplete'){return @{Status='Fatal';Detail='Unexpected qBittorrent settings'}}
+            return $true
+        }catch{return $false}
+    }.GetNewClosure()
+    $start={
+        Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WorkingDirectory $root
+    }.GetNewClosure()
+    $result=Start-RecoveryService -Name 'qbittorrent' -Port 8081 -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600 -Adapters $Adapters
+    return $result
+}
+
+function Invoke-RecoveryKomgaRelayDependency {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
+    $scriptPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs')
+    if(-not (Test-Path -LiteralPath $nodePath -PathType Leaf)){throw 'Bundled Node.js missing; use normal startup'}
+    if(-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)){throw 'Komga relay script missing'}
+    $targetProbe=Get-RecoveryAdapter $Adapters 'TestRelayTarget' {
+        param()
+        return (Test-RecoveryHttpStatus -Url 'http://127.0.0.1:25601/api/v1/claim' -AllowedStatusCodes @(200) -TimeoutSeconds 2)
+    }
+    $targetReady=$false
+    try{$targetReady=& $targetProbe}catch{$targetReady=$false}
+    if(-not $targetReady){throw 'Komga loopback target is not ready; preserving relay until Komga is healthy'}
+    $runtime=Join-Path $root '.runtime'
+    if(-not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
+    $pidFile=Join-Path $runtime 'komga-relay.pid'
+    $outputLog=Join-Path $runtime 'komga-relay.log'
+    $errorLog=Join-Path $runtime 'komga-relay-error.log'
+    $start={
+        Start-RecoveryDetachedProcess -FilePath $nodePath -Arguments ('"'+$scriptPath+'"') -WorkingDirectory $root -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+    }.GetNewClosure()
+    $baseGetListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    $relayListeners={
+        param($port)
+        $all=@(& $baseGetListeners $port | Where-Object { $null -ne $_ })
+        $forwarded=@()
+        foreach($listener in $all){
+            $address=[string](Get-RecoveryField $listener 'LocalAddress')
+            if($address -eq '127.0.0.1' -or $address -eq '::1'){continue}
+            $forwarded+=$listener
+        }
+        return $forwarded
+    }.GetNewClosure()
+    $relayAdapters=@{}
+    foreach($key in $Adapters.Keys){$relayAdapters[$key]=$Adapters[$key]}
+    $relayAdapters['GetListeners']=$relayListeners
+    $matcher=({ param($Process) Test-RecoveryKomgaRelayProcess -Process $Process -ExpectedNodePath $nodePath }).GetNewClosure()
+    $result=Start-RecoveryService -Name 'komga-relay' -Port 25601 -ExpectedPath $nodePath -RequiredTokens @('komga-relay.mjs') -PidFile $pidFile -Start $start -StartupAttempts 15 -StartupDelayMilliseconds 400 -Adapters $relayAdapters -AllowedListenerAddresses @('192.168.1.108') -ProcessMatcher $matcher
+    return $result
+}
+
+function Invoke-RecoveryManagedDependency {
+    param(
+        [Parameter(Mandatory=$true)]$Definition,
+        [Parameter(Mandatory=$true)][string]$RepositoryRoot,
+        [hashtable]$Adapters=@{}
+    )
+    $name=[string](Get-RecoveryField $Definition 'Name')
+    switch($name){
+        'postgres' { return (Invoke-RecoveryPostgresDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'redis' { return (Invoke-RecoveryRedisDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'flaresolverr' { return (Invoke-RecoveryFlareSolverrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'prowlarr' { return (Invoke-RecoveryProwlarrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'komga' { return (Invoke-RecoveryKomgaDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'qbittorrent' { return (Invoke-RecoveryQbittorrentDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'komga-relay' { return (Invoke-RecoveryKomgaRelayDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        default { throw "Unknown managed dependency: $name" }
     }
 }

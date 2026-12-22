@@ -5,7 +5,7 @@ Set-Location "$PSScriptRoot\.."
 $exe='C:\Program Files\qBittorrent\qbittorrent.exe'
 if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw 'qBittorrent not installed'}
 if((Get-Item $exe).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
-$exe=(Resolve-Path -LiteralPath $exe).Path
+$exe=(Get-RecoveryCanonicalPath -Path $exe)
 $folder=Join-Path $PWD '.runtime\qbittorrent'
 $config=Join-Path $folder 'qBittorrent\config'
 $pidFile=Join-Path $folder 'qbittorrent.pid'
@@ -60,7 +60,7 @@ $probe={
     }catch{return $false}
 }.GetNewClosure()
 $start={
-    Start-Process -FilePath $exe -ArgumentList ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WindowStyle Hidden -PassThru
+    Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WorkingDirectory $PWD.Path
 }.GetNewClosure()
 $result=Start-RecoveryService -Name 'qbittorrent' -Port 8081 -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600
 try{
