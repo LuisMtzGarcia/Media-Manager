@@ -486,7 +486,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,",
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked",
       )
     ) {
       const [actor, title, season] = key();
@@ -506,7 +506,12 @@ class MemoryDB {
         seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
         complete,
         autoAcquire: true,
-        packState: this.clone(existing?.packState ?? {}),
+        packState:
+          existing && Object.keys(existing.packState).length
+            ? this.clone(existing.packState)
+            : lower.includes("$6::jsonb")
+              ? { mode: "follow" }
+              : {},
         checked: null,
         error: null,
       });
@@ -1518,7 +1523,7 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
   assert.equal(db.searches.get(explicitRelease.id)?.enabled, true);
 });
 
-test("active monitor upgrade baselines existing mixed-pack files then notices only new files across replay and restart", async () => {
+test("new follow baselines initial mixed-pack inventory then notices only new files across replay and restart", async () => {
   const db = new MemoryDB();
   const title: Title = {
     id: "manga:kagurabachi-monitor",
@@ -1534,11 +1539,7 @@ test("active monitor upgrade baselines existing mixed-pack files then notices on
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   assert.equal(db.monitor("local", title.id)?.state, "active");
   assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
-  assert.deepEqual(db.monitor("local", title.id)?.packState, {});
-  // Simulate a pre-upgrade active row at the migration default.
-  const row = db.monitor("local", title.id);
-  assert.ok(row);
-  row.packState = {};
+  assert.equal(db.monitor("local", title.id)?.packState.mode, "follow");
   const packHistory = Array.from({ length: 55 }, (_, i) => 66 + i);
   let snapshot = {
     units: [1, 2, 3, ...packHistory],
@@ -1563,7 +1564,8 @@ test("active monitor upgrade baselines existing mixed-pack files then notices on
     (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
     packHistory,
   );
-  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory]);
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
   assert.equal(db.assets.some((asset) => asset.title === title.id && asset.unit >= 66), false);
 
   // Replay of the same pack contents is silent.
@@ -1571,7 +1573,7 @@ test("active monitor upgrade baselines existing mixed-pack files then notices on
   assert.equal(await releases.checkBooks(), 1);
   assert.equal(calls, 2);
   assert.equal(db.requests.length, 1);
-  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory]);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
 
   // A process restart uses persisted state, not in-memory pack snapshots.
   const withNewChapter = [...packHistory, 121];
@@ -1585,7 +1587,7 @@ test("active monitor upgrade baselines existing mixed-pack files then notices on
   assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
   assert.equal(db.asset(title.id, 1, 120), undefined, "historical pack chapters stay baseline");
   assert.equal(db.searches.get(db.requests[1].id)?.enabled, true);
-  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, ...packHistory, 121]);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3, 121]);
 
   // The same chapter on a standalone listing and mixed pack is scheduled once.
   const both = [...packHistory, 121, 122];
@@ -1652,7 +1654,8 @@ test("incomplete pack detail keeps the upgrade baseline open until a successful 
     (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
     historical,
   );
-  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, ...historical]);
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2]);
 });
 
 test("new immutable pack key schedules only its new chapter across failed detail, replay and restart", async () => {
@@ -1692,7 +1695,8 @@ test("new immutable pack key schedules only its new chapter across failed detail
   db.advance(2 * 3600000);
   assert.equal(await releases.checkBooks(), 1);
   assert.equal(db.requests.length, 1);
-  assert.equal(db.monitor("local", title.id)?.seen.includes(120), true);
+  assert.equal(db.monitor("local", title.id)?.seen.includes(120), false);
+  assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
 
   snapshot = {
     units: [1, 2],
@@ -1876,7 +1880,7 @@ test("upgrade baselines pack-only history while noticing a new standalone chapte
   assert.deepEqual(db.requests[1]?.units, [121]);
   assert.equal(db.asset(title.id, 1, 121)?.state, "needs_source");
   assert.equal(db.asset(title.id, 1, 66), undefined);
-  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, ...historical, 121]);
+  assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 121]);
   assert.deepEqual(
     (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
     [1, 2, ...historical, 121],

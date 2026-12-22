@@ -486,8 +486,8 @@ export class Requests {
       key,
     );
     await db.query(
-      "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,false,true,null) on conflict(actor,title,season) do update set state=excluded.state,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null",
-      [...key, state, baseline],
+      "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked,pack_state) values($1,$2,$3,$4,$5,false,true,null,$6::jsonb) on conflict(actor,title,season) do update set state=excluded.state,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null,pack_state=case when book_monitors.pack_state='{}'::jsonb then excluded.pack_state else book_monitors.pack_state end",
+      [...key, state, baseline, JSON.stringify({ mode: "follow" })],
     );
     return { text: "Monitoring enabled. Following " + label(t) + "." };
   }

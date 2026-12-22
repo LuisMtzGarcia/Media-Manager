@@ -68,6 +68,58 @@ async function withSchema<T>(fn: (state: State, schema: string) => Promise<T>): 
   }
 }
 
+async function withPreUpgrade<T>(
+  title: Title,
+  seen: number[],
+  fn: (state: State, schema: string) => Promise<T>,
+): Promise<T> {
+  const schema = generatedSchema();
+  const admin = controlState();
+  let created = false;
+  let state: State | undefined;
+  try {
+    await admin.pool.query("create schema " + schema);
+    created = true;
+    state = new State(schema);
+    await state.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(772015)");
+      await db.query(
+        "create table if not exists migrations(name text primary key, hash text not null)",
+      );
+      for (const file of (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort()) {
+        if (file >= "0104_book_pack_baseline.sql") break;
+        const sql = await readFile("migrations/" + file, "utf8");
+        await db.query(sql);
+        await db.query("insert into migrations values($1,$2)", [
+          file,
+          digest(sql.replaceAll("\r\n", "\n")),
+        ]);
+      }
+      await state!.put(db, title);
+      await db.query(
+        "insert into follows(actor,title,season,enabled,requested) values('local',$1,1,true,$2)",
+        [title.id, [1, 2]],
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire) values('local',$1,1,'active',$2,false,true)",
+        [title.id, seen],
+      );
+    });
+    await state.migrate();
+    return await fn(state, schema);
+  } finally {
+    try {
+      if (state) await state.close();
+    } finally {
+      try {
+        await dropOwnedSchema(admin, schema, created);
+      } finally {
+        await admin.close();
+      }
+    }
+  }
+}
+
 async function assertIsolated(state: State, schema: string) {
   const row = (
     await state.pool.query(
@@ -1653,8 +1705,10 @@ test("isolated PostgreSQL upgrade baselines old pack inventory then schedules on
     const baseline = await monitor();
     assert.equal(baseline.state, "active");
     assert.deepEqual(await units(), [[1, 2]]);
-    assert.equal(baseline.seen.includes(57), true);
-    assert.equal(baseline.seen.includes(120), true);
+    assert.equal(baseline.seen.includes(57), false);
+    assert.equal(baseline.seen.includes(120), false);
+    assert.equal(baseline.pack_state.cutoff, 120);
+    assert.equal(baseline.pack_state.mode, "follow");
     assert.equal(baseline.pack_state.inventory.includes("hash:" + oldHash), true);
 
     // The immutable listing is replaced by a new ref/hash whose detail fails.
@@ -1814,4 +1868,365 @@ test("isolated PostgreSQL pre-0104 upgrade with old pack seen schedules only 121
       await admin.close();
     }
   }
+});
+
+
+test("isolated PostgreSQL deterministic pack historical cutoff keeps late standalone gaps and fresh follow baseline", async () => {
+  const packHttp = () => {
+    let pack: { id: number; hash: string; name: string; units: number[] | null } = {
+      id: 0,
+      hash: "",
+      name: "",
+      units: [],
+    };
+    const http = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/") {
+        const item =
+          `<item><title>${xml(pack.name)}</title><guid isPermaLink="true">https://nyaa.si/view/${pack.id}</guid>` +
+          `<nyaa:infoHash>${pack.hash}</nyaa:infoHash><nyaa:categoryId>3_1</nyaa:categoryId>` +
+          `<nyaa:size>1.8 GiB</nyaa:size><nyaa:seeders>5</nyaa:seeders></item>`;
+        return new Response(`<rss><channel><title>Nyaa</title>${item}</channel></rss>`, {
+          status: 200,
+        });
+      }
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === `/view/${pack.id}`) {
+        if (pack.units === null) return new Response("unavailable", { status: 503 });
+        const series = pack.name.split(" v")[0];
+        const detail =
+          '<div class="torrent-file-list"><ul>' +
+          pack.units.map((n) => `<li>${xml(series)} ${n}.cbz (7.1 MiB)</li>`).join("") +
+          "</ul></div>";
+        return new Response(detail, { status: 200 });
+      }
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    return {
+      http,
+      set(id: number, hash: string, name: string, units: number[] | null) {
+        pack = { id, hash, name, units };
+      },
+    };
+  };
+  const scenario = async (
+    name: string,
+    seen: number[],
+    steps: (context: {
+      state: State;
+      schema: string;
+      setPack: (id: number, hash: string, title: string, units: number[] | null) => void;
+      releases: (target?: State) => Releases;
+      overdue: (target?: State) => Promise<unknown>;
+      units: (target?: State) => Promise<number[][]>;
+      assets: (target?: State) => Promise<number[]>;
+      monitor: (target?: State) => Promise<{ seen: number[]; pack_state: Record<string, unknown> }>;
+    }) => Promise<void>,
+  ) => {
+    const title: Title = {
+      id: "manga:" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name,
+      year: 2025,
+      kind: "manga",
+      aliases: [],
+      released: 2,
+    };
+    await withPreUpgrade(title, seen, async (state, schema) => {
+      const feed = packHttp();
+      const overdue = (target: State = state) =>
+        target.pool.query(
+          "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+          [title.id],
+        );
+      const units = async (target: State = state) =>
+        (
+          await target.pool.query(
+            "select units from requests where actor='local' and title=$1 order by created,id",
+            [title.id],
+          )
+        ).rows.map((row) => row.units);
+      const assets = async (target: State = state) =>
+        (
+          await target.pool.query("select unit from assets where title=$1 order by unit", [title.id])
+        ).rows.map((row) => row.unit);
+      const monitor = async (target: State = state) =>
+        (
+          await target.pool.query(
+            "select seen,pack_state from book_monitors where actor='local' and title=$1 and season=1",
+            [title.id],
+          )
+        ).rows[0];
+      await steps({
+        state,
+        schema,
+        setPack: (id, hash, title, units) => feed.set(id, hash, title, units),
+        releases: (target: State = state) => new Releases(target, feed.http),
+        overdue,
+        units,
+        assets,
+        monitor,
+      });
+    });
+  };
+
+  await scenario("Cutoff Alpha", [1, 2, 3, 120], async (c) => {
+    const releases = c.releases();
+    c.setPack(
+      8101,
+      "1".repeat(40),
+      "Cutoff Alpha v01-07,057-120 (2025) (Digital) (Group)",
+      Array.from({ length: 64 }, (_, i) => 57 + i),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), []);
+    assert.deepEqual((await c.monitor()).seen, [1, 2, 3, 120]);
+    assert.equal((await c.monitor()).pack_state.cutoff, 120);
+    c.setPack(
+      8102,
+      "2".repeat(40),
+      "Cutoff Alpha v01-07,030-080 (2025) (Digital) (Group)",
+      Array.from({ length: 51 }, (_, i) => 30 + i),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), []);
+    c.setPack(
+      8103,
+      "3".repeat(40),
+      "Cutoff Alpha v01-07,001-121 (2025) (Digital) (Group)",
+      Array.from({ length: 121 }, (_, i) => i + 1),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), [[121]]);
+    assert.deepEqual(await c.assets(), [121]);
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), [[121]]);
+    const restarted = new State(c.schema);
+    try {
+      await c.overdue(restarted);
+      const restartedReleases = c.releases(restarted);
+      assert.equal(await restartedReleases.checkBooks(), 1);
+      assert.deepEqual(await c.units(restarted), [[121]]);
+      assert.deepEqual(await c.assets(restarted), [121]);
+    } finally {
+      await restarted.close();
+    }
+  });
+
+  await scenario("Cutoff Beta", [1, 2, 3, 80], async (c) => {
+    const releases = c.releases();
+    c.setPack(
+      8201,
+      "4".repeat(40),
+      "Cutoff Beta v01-07,057-080 (2025) (Digital) (Group)",
+      Array.from({ length: 24 }, (_, i) => 57 + i),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), []);
+    c.setPack(
+      8202,
+      "5".repeat(40),
+      "Cutoff Beta v01-07,030-081 (2025) (Digital) (Group)",
+      Array.from({ length: 52 }, (_, i) => 30 + i),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), [[81]]);
+    assert.deepEqual(await c.assets(), [81]);
+  });
+
+  await scenario("Cutoff Gamma One", [1, 2, 3, 120], async (c) => {
+    const releases = c.releases();
+    c.setPack(
+      8301,
+      "6".repeat(40),
+      "Cutoff Gamma One v01-07,066-121 (2025) (Digital) (Group)",
+      Array.from({ length: 56 }, (_, i) => 66 + i),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), [[121]]);
+    assert.deepEqual(await c.assets(), [121]);
+  });
+
+  await scenario("Cutoff Gamma Two", [1, 2, 3, 120], async (c) => {
+    const releases = c.releases();
+    c.setPack(
+      8302,
+      "7".repeat(40),
+      "Cutoff Gamma Two v01-07,001-121 (2025) (Digital) (Group)",
+      null,
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), []);
+    assert.equal((await c.monitor()).seen.includes(121), false);
+    c.setPack(
+      8302,
+      "7".repeat(40),
+      "Cutoff Gamma Two v01-07,001-121 (2025) (Digital) (Group)",
+      Array.from({ length: 121 }, (_, i) => i + 1),
+    );
+    await c.overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await c.units(), [[121]]);
+    assert.deepEqual(await c.assets(), [121]);
+  });
+
+  await scenario(
+    "Cutoff Delta",
+    [1, 2, 3, ...Array.from({ length: 24 }, (_, i) => 57 + i)],
+    async (c) => {
+      const releases = c.releases();
+      c.setPack(
+        8401,
+        "8".repeat(40),
+        "Cutoff Delta v01-07,030-081 (2025) (Digital) (Group)",
+        null,
+      );
+      await c.overdue();
+      assert.equal(await releases.checkBooks(), 1);
+      assert.deepEqual(await c.units(), []);
+      c.setPack(
+        8401,
+        "8".repeat(40),
+        "Cutoff Delta v01-07,030-081 (2025) (Digital) (Group)",
+        Array.from({ length: 52 }, (_, i) => 30 + i),
+      );
+      await c.overdue();
+      assert.equal(await releases.checkBooks(), 1);
+      assert.deepEqual(await c.units(), [[81]]);
+      assert.deepEqual(await c.assets(), [81]);
+    },
+  );
+
+  await scenario(
+    "Cutoff Epsilon",
+    [1, 2, 3, ...Array.from({ length: 53 }, (_, i) => 57 + i)],
+    async (c) => {
+      const releases = c.releases();
+      c.setPack(
+        8501,
+        "9".repeat(40),
+        "Cutoff Epsilon v01-07,066-121 (2025) (Digital) (Group)",
+        null,
+      );
+      await c.overdue();
+      assert.equal(await releases.checkBooks(), 1);
+      assert.deepEqual(await c.units(), []);
+      c.setPack(
+        8501,
+        "9".repeat(40),
+        "Cutoff Epsilon v01-07,066-121 (2025) (Digital) (Group)",
+        Array.from({ length: 56 }, (_, i) => 66 + i),
+      );
+      await c.overdue();
+      assert.equal(await releases.checkBooks(), 1);
+      assert.deepEqual(await c.units(), [
+        [110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121],
+      ]);
+      assert.deepEqual(await c.assets(), [
+        110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
+      ]);
+    },
+  );
+
+  await withSchema(async (state, schema) => {
+    const title: Title = {
+      id: "manga:cutoff-follow",
+      name: "Cutoff Follow",
+      year: 2025,
+      kind: "manga",
+      aliases: [],
+      released: 2,
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state);
+    const ask = (text: string) => requests.handle("local", crypto.randomUUID(), text);
+    const offer = await ask("Download Cutoff Follow");
+    assert.match(offer.text, /Cutoff Follow/);
+    const accepted = await ask("yes");
+    assert.ok(accepted.request);
+    assert.match(
+      (await ask(`/follow ${String(accepted.request).slice(0, 8)}`)).text,
+      /Monitoring enabled/,
+    );
+    const feed = packHttp();
+    const releases = new Releases(state, feed.http);
+    const overdue = (target: State = state) =>
+      target.pool.query(
+        "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+        [title.id],
+      );
+    const units = async (target: State = state) =>
+      (
+        await target.pool.query(
+          "select units from requests where actor='local' and title=$1 order by created,id",
+          [title.id],
+        )
+      ).rows.map((row) => row.units);
+    const monitor = async (target: State = state) =>
+      (
+        await target.pool.query(
+          "select seen,pack_state from book_monitors where actor='local' and title=$1 and season=1",
+          [title.id],
+        )
+      ).rows[0];
+    feed.set(
+      8601,
+      "a".repeat(40),
+      "Cutoff Follow v01-07,057-120 (2025) (Digital) (Group)",
+      Array.from({ length: 64 }, (_, i) => 57 + i),
+    );
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2]], "fresh follow baselines initial pack inventory without backlog");
+    assert.deepEqual((await monitor()).seen, [1, 2]);
+    assert.equal((await monitor()).pack_state.cutoff, 120);
+    await overdue();
+    assert.equal(await releases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2]]);
+
+    const standaloneHttp = (async (input: string | URL | Request) => {
+      const parsed = new URL(String(input));
+      if (parsed.origin === "https://nyaa.si" && parsed.pathname === "/") {
+        const item =
+          `<item><title>Cutoff Follow - Chapter 60 [English]</title>` +
+          `<guid isPermaLink="true">https://nyaa.si/view/8602</guid><nyaa:infoHash>${"d".repeat(40)}</nyaa:infoHash>` +
+          `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>7.3 MiB</nyaa:size><nyaa:seeders>5</nyaa:seeders></item>`;
+        return new Response(`<rss><channel><title>Nyaa</title>${item}</channel></rss>`, {
+          status: 200,
+        });
+      }
+      throw Error("UNEXPECTED_HTTP " + String(input));
+    }) as typeof fetch;
+    const gapReleases = new Releases(state, standaloneHttp);
+    await overdue();
+    assert.equal(await gapReleases.checkBooks(), 1);
+    assert.deepEqual(await units(), [[1, 2], [60]]);
+    assert.equal((await monitor()).seen.includes(60), true);
+    assert.equal((await monitor()).seen.includes(61), false);
+
+    const restarted = new State(schema);
+    try {
+      feed.set(
+        8603,
+        "e".repeat(40),
+        "Cutoff Follow v01-07,001-121 (2025) (Digital) (Group)",
+        Array.from({ length: 121 }, (_, i) => i + 1),
+      );
+      await overdue(restarted);
+      const restartedReleases = new Releases(restarted, feed.http);
+      assert.equal(await restartedReleases.checkBooks(), 1);
+      assert.deepEqual(await units(restarted), [[1, 2], [60], [121]]);
+      await overdue(restarted);
+      assert.equal(await restartedReleases.checkBooks(), 1);
+      assert.deepEqual(await units(restarted), [[1, 2], [60], [121]]);
+    } finally {
+      await restarted.close();
+    }
+  });
 });

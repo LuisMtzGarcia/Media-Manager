@@ -281,6 +281,8 @@ type BookMonitorRow = {
 type PackProgress = {
   membership: Map<string, Set<number>>;
   inventory?: Set<string>;
+  mode?: "follow" | "upgrade";
+  cutoff?: number;
   cursor: number;
 };
 function parsePackState(value: unknown): PackProgress {
@@ -294,9 +296,17 @@ function parsePackState(value: unknown): PackProgress {
   }
   const membership = new Map<string, Set<number>>();
   let inventory: Set<string> | undefined;
+  let mode: "follow" | "upgrade" | undefined;
+  let cutoff: number | undefined;
   let cursor = 0;
   if (raw && typeof raw === "object") {
-    const state = raw as { packs?: unknown; inventory?: unknown; cursor?: unknown };
+    const state = raw as {
+      packs?: unknown;
+      inventory?: unknown;
+      mode?: unknown;
+      cutoff?: unknown;
+      cursor?: unknown;
+    };
     if (
       typeof state.cursor === "number" &&
       Number.isSafeInteger(state.cursor) &&
@@ -304,6 +314,14 @@ function parsePackState(value: unknown): PackProgress {
       state.cursor <= 1_000_000
     )
       cursor = state.cursor;
+    if (state.mode === "follow" || state.mode === "upgrade") mode = state.mode;
+    if (
+      typeof state.cutoff === "number" &&
+      Number.isSafeInteger(state.cutoff) &&
+      state.cutoff >= 0 &&
+      state.cutoff <= 100000
+    )
+      cutoff = state.cutoff;
     if (Array.isArray(state.inventory)) {
       inventory = new Set<string>();
       for (const key of state.inventory)
@@ -320,7 +338,13 @@ function parsePackState(value: unknown): PackProgress {
       }
     }
   }
-  return { membership, ...(inventory ? { inventory } : {}), cursor };
+  return {
+    membership,
+    ...(inventory ? { inventory } : {}),
+    ...(mode ? { mode } : {}),
+    ...(cutoff !== undefined ? { cutoff } : {}),
+    cursor,
+  };
 }
 function packCursor(value: unknown) {
   return parsePackState(value).cursor;
@@ -515,7 +539,14 @@ export class Releases {
               },
             ]
           : [];
-    const seenSet = new Set(seen);
+    if (!progress.mode) progress.mode = monitor.state === "pending" ? "follow" : "upgrade";
+    if (progress.cutoff === undefined) {
+      let cutoff = 0;
+      for (const unit of seen)
+        if (Number.isSafeInteger(unit) && unit > cutoff && unit <= 100000) cutoff = unit;
+      progress.cutoff = cutoff;
+    }
+    let cutoff = progress.cutoff;
     let inventory = progress.inventory;
     if (!inventory) {
       // Existing membership (from an earlier schema revision) defines the
@@ -530,6 +561,21 @@ export class Releases {
     const newEvidence = new Set<number>();
     const completePackUnits = new Set<number>();
     const failedPackUnits = new Set<number>();
+    const freshBaselineKeys = new Set<string>();
+    // A new follow's initial inventory is baselined once per pack, including
+    // rotating or failed packs that recover later. Its historical cutoff is
+    // raised only by those initial baseline pack contents.
+    if (progress.mode === "follow") {
+      for (const pack of packSnapshots) {
+        if (!pack.complete || !inventory.has(pack.key) || progress.membership.has(pack.key))
+          continue;
+        const current = [...new Set(pack.units)].filter((unit) => unit > 0 && unit <= 100000);
+        progress.membership.set(pack.key, new Set(current));
+        for (const unit of current) cutoff = Math.max(cutoff, unit);
+        freshBaselineKeys.add(pack.key);
+      }
+      progress.cutoff = cutoff;
+    }
     for (const pack of packSnapshots) {
       const current = [...new Set(pack.units)].filter((unit) => unit > 0 && unit <= 100000);
       if (!pack.complete) {
@@ -537,31 +583,21 @@ export class Releases {
         for (const unit of current) failedPackUnits.add(unit);
         continue;
       }
+      if (freshBaselineKeys.has(pack.key)) {
+        for (const unit of current) completePackUnits.add(unit);
+        continue;
+      }
       const known = progress.membership.get(pack.key);
       if (known === undefined) {
-        let initial = inventory.has(pack.key);
-        if (initial && current.length >= 2) {
-          // A monitor (including a legacy upgrade or a failed initial detail
-          // that later recovers) may already have seen mostly the same pack
-          // inventory under an older immutable ref/hash. A near-complete
-          // overlap marks this key as a replacement pack so only unseen units
-          // become new evidence; an unrelated seen baseline still baselines
-          // the initial pack without flooding.
-          const overlap = current.filter((unit) => seenSet.has(unit)).length;
-          if (overlap >= 2 && overlap * 5 >= current.length * 4) initial = false;
-        }
-        // Initial inventory is baselined once. A genuinely new pack appearing
-        // later (for example after an immutable torrent changes ref/hash)
-        // contributes new evidence for units not already seen.
-        if (!initial) {
-          for (const unit of current) if (!standalone.has(unit)) newEvidence.add(unit);
-        }
         progress.membership.set(pack.key, new Set(current));
       } else {
-        for (const unit of current) {
-          if (!known.has(unit) && !standalone.has(unit)) newEvidence.add(unit);
-          known.add(unit);
-        }
+        for (const unit of current) known.add(unit);
+      }
+      // Pack-only evidence is compared deterministically against the
+      // persisted historical cutoff. Suppressed historical units are not
+      // added to seen, so a later standalone gap can still be discovered.
+      for (const unit of current) {
+        if (!standalone.has(unit) && unit > cutoff) newEvidence.add(unit);
       }
       for (const unit of current) completePackUnits.add(unit);
     }
@@ -602,9 +638,9 @@ export class Releases {
       ).request;
     }
     const additions = new Set<number>();
-    for (const unit of feed) {
-      if (standalone.has(unit) || completePackUnits.has(unit) || !coveredByPack.has(unit))
-        additions.add(unit);
+    for (const unit of standalone) additions.add(unit);
+    if (!(pending && !catalog)) {
+      for (const unit of newEvidence) additions.add(unit);
     }
     const merged = [...new Set([...baseline, ...additions])].sort((a, b) => a - b);
     const nextPackState = JSON.stringify({
@@ -615,6 +651,8 @@ export class Releases {
         ]),
       ),
       inventory: [...(progress.inventory ?? [])].sort(),
+      mode: progress.mode,
+      cutoff: progress.cutoff,
       cursor: snapshot?.pack_next_cursor ?? progress.cursor,
     });
     await db.query(
