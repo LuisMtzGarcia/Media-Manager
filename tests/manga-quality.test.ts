@@ -11,6 +11,8 @@ import {
   compareMangaCandidates,
   compareMangaQuality,
   extractMangaClaims,
+  MANGA_QUALITY_ADVISORY_FLAGS,
+  MANGA_QUALITY_CRITICAL_FLAGS,
   MANGA_QUALITY_CRITERIA,
   MANGA_QUALITY_POLICY,
   mangaQualityCanonicalJson,
@@ -24,8 +26,10 @@ import {
   type MangaQualityEvidence,
 } from "../packages/core/manga-quality";
 import {
+  MANGA_QUALITY_LIMITS,
   measureMangaQuality,
   naturalCompareMangaPath,
+  parseMangaPageLabelRange,
   selectMangaSamplePageEquivalents,
   type MangaQualityMeasureInput,
   type MangaQualityMeasureResult,
@@ -176,10 +180,10 @@ async function encodeRaster(raster: Raster, format: "png" | "jpeg" | "webp" = "p
   return image.webp({ quality: options.quality ?? 80 }).toBuffer();
 }
 
-function makeArchive(pages: Buffer[], withComicInfo = true) {
+function makeArchive(pages: Buffer[], withComicInfo = true, names?: string[]) {
   const files: Record<string, Uint8Array> = {};
   pages.forEach((page, index) => {
-    files[String(index + 1).padStart(3, "0") + ".png"] = page;
+    files[names?.[index] ?? String(index + 1).padStart(3, "0") + ".png"] = page;
   });
   if (withComicInfo) {
     files["ComicInfo.xml"] = strToU8(
@@ -190,7 +194,9 @@ function makeArchive(pages: Buffer[], withComicInfo = true) {
 }
 
 function inputFor(archive: Buffer, overrides: Partial<MangaQualityMeasureInput> = {}): MangaQualityMeasureInput {
-  const manifest = overrides.target?.manifest ?? [{ unit: 120, pageCount: 1 }];
+  const manifest = overrides.target
+    ? overrides.target.manifest
+    : [{ unit: 120, pageCount: 1 }];
   return {
     listing: {
       name: "[Test] Kagurabachi - Chapter 120 [English]",
@@ -207,7 +213,7 @@ function inputFor(archive: Buffer, overrides: Partial<MangaQualityMeasureInput> 
       equivalentToTarget: true,
     },
     identity: { verified: true, series: "Kagurabachi", run: "2023", year: 2023 },
-    target: { units: [120], ...overrides.target, manifest },
+    target: { units: [120], ...(manifest ? { manifest } : {}), ...overrides.target },
     provenance: {
       provider: "synthetic",
       source: "synthetic",
@@ -215,7 +221,14 @@ function inputFor(archive: Buffer, overrides: Partial<MangaQualityMeasureInput> 
       requestId: "req-1",
     },
     ...overrides,
-    ...(overrides.target ? { target: { units: overrides.target.units ?? [120], manifest } } : {}),
+    ...(overrides.target
+      ? {
+          target: {
+            units: overrides.target.units ?? [120],
+            ...(manifest ? { manifest } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -463,6 +476,83 @@ function sampleResult() {
   });
 }
 
+function midContrastFixture() {
+  return cached("midcontrast-fixture", async () => {
+    const width = 120;
+    const height = 180;
+    const blank = await sharp({
+      create: { width, height, channels: 3, background: { r: 255, g: 255, b: 255 } },
+    })
+      .png()
+      .toBuffer();
+    const gradient = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const value = Math.round(70 + (x / (width - 1)) * 110 + (y / (height - 1)) * 20);
+        const index = (y * width + x) * 3;
+        gradient[index] = value;
+        gradient[index + 1] = value;
+        gradient[index + 2] = value;
+      }
+    }
+    const gradientPng = await encodeRaster({ data: gradient, width, height });
+    const mixed = await measureArchive(makeArchive([blank, gradientPng]), {
+      target: { units: [120], manifest: [{ unit: 120, pageCount: 2 }] },
+    });
+    const allBlank = await measureArchive(makeArchive([blank]));
+    return { mixed, allBlank };
+  });
+}
+
+function fullBleedSpreadFixture() {
+  return cached("fullbleed-spread", async () => {
+    const width = 300;
+    const height = 200;
+    const data = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const value = (x * 7 + y * 11) % 2 === 0 ? 35 : 215;
+        const index = (y * width + x) * 3;
+        data[index] = value;
+        data[index + 1] = value;
+        data[index + 2] = value;
+      }
+    }
+    const png = await encodeRaster({ data, width, height });
+    const labelArchive = makeArchive([png], true, ["p002-003.png"]);
+    const pageResult = await measureArchive(labelArchive, {
+      target: {
+        units: [120],
+        manifest: [{ unit: 120, pageCount: 1, logicalPageCount: 2 }],
+      },
+    });
+    const verifiedOverride = await measureMangaQuality({
+      listing: {
+        name: "[Test] Kagurabachi - Chapter 120 [English]",
+        provider: "synthetic",
+        id: "kagurabachi-120",
+      },
+      pages: [{ unit: 120, name: "page.png", bytes: png, logicalPages: 2 }],
+      fileSha256: "d".repeat(64),
+      edition: {
+        editionId: "viz:en:120",
+        targetEditionId: "viz:en:120",
+        language: "en",
+        languageVerified: true,
+        equivalentToTarget: true,
+      },
+      identity: { verified: true, series: "Kagurabachi", year: 2023 },
+      target: {
+        units: [120],
+        manifest: [{ unit: 120, pageCount: 1, logicalPageCount: 2 }],
+      },
+      pageOrder: { verified: true, method: "page-metadata" },
+      provenance: { provider: "synthetic", source: "synthetic", offerId: "offer-1" },
+    });
+    return { png, labelArchive, labelResult: pageResult, verifiedOverride };
+  });
+}
+
 function archiveOrderResult() {
   return cached("archive-order-clean", async () => {
     const { png } = await cleanResult();
@@ -682,6 +772,120 @@ test("Kagurabachi-style claim-only preselection: no score, deterministic order, 
   assert.equal(claimAssessment.failedGates.length, 0);
 });
 
+test("claims: real Nyaa filename parses series/unit, separates publication year from series year, and honors language/category conflicts", () => {
+  const real: MangaListingInput = {
+    name: "Kagurabachi 100 (2025) (Digital) (LuCaZ).cbz",
+    provider: "nyaa",
+    id: "2106254",
+    language: "English",
+    category: "Literature - English-translated",
+  };
+  const claims = extractMangaClaims(real);
+  assert.equal(claims.claimedSeries, "Kagurabachi");
+  assert.deepEqual(claims.claimedUnits, [100]);
+  assert.deepEqual(claims.chapterNumbers, [100]);
+  assert.equal(claims.volume, false);
+  assert.equal(claims.publicationYear, 2025);
+  assert.equal(claims.seriesYear, undefined);
+  assert.equal(claims.claimedYear, undefined);
+  assert.equal(claims.digital, true);
+  assert.equal(claims.language, "english");
+  assert.deepEqual(claims.languageTags, ["english"]);
+  assert.equal(claims.score, undefined);
+
+  const selected = rankMangaListing(real, {
+    targetSeries: "Kagurabachi",
+    targetYear: 2023,
+    targetPublicationYear: 2025,
+    requestedUnits: [100],
+  });
+  assert.equal(selected.disposition, "eligible-claim");
+  assert.equal(selected.unit, 100);
+  assert.equal(selected.score, undefined);
+  assert.equal(selected.canAutoUpgrade, false);
+  const wrongPublication = rankMangaListing(real, {
+    targetSeries: "Kagurabachi",
+    targetPublicationYear: 2024,
+    requestedUnits: [100],
+  });
+  assert.equal(wrongPublication.disposition, "reject");
+  assert.ok(wrongPublication.reasons.some((reason) => reason.includes("publication-year")));
+
+  // Listing language/category conflicts with name or each other route to review.
+  const languageConflict = extractMangaClaims({
+    ...real,
+    language: "Spanish",
+    category: "Literature - English-translated",
+  });
+  assert.equal(languageConflict.language, "conflict");
+  assert.ok(languageConflict.warnings.includes("conflicting-language-tags"));
+  assert.equal(rankMangaListing({ ...real, language: "Spanish" }).disposition, "review");
+  const nameConflict = extractMangaClaims({
+    name: "[Spanish] Kagurabachi 100 (2025) (Digital).cbz",
+    provider: "nyaa",
+    id: "x",
+    language: "English",
+    category: "Literature - English-translated",
+  });
+  assert.equal(nameConflict.language, "conflict");
+  const nonEnglishCategory = extractMangaClaims({
+    ...real,
+    language: "",
+    category: "Literature - Non-English-translated",
+  });
+  assert.equal(nonEnglishCategory.language, "non-english");
+  const categoryOnly = extractMangaClaims({
+    ...real,
+    language: "",
+    category: "Literature - English-translated",
+  });
+  assert.equal(categoryOnly.language, "english");
+
+  const seriesYear = extractMangaClaims(listing("[ScanGroup] Kagurabachi (2023) - Chapter 87 [English]"));
+  assert.equal(seriesYear.claimedSeries, "Kagurabachi");
+  assert.equal(seriesYear.seriesYear, 2023);
+  assert.equal(seriesYear.publicationYear, undefined);
+  const wrongSeriesYear = rankMangaListing(
+    listing("[ScanGroup] Kagurabachi (2020) - Chapter 88 [English]"),
+    { targetSeries: "Kagurabachi", targetYear: 2023, requestedUnits: [88] },
+  );
+  assert.equal(wrongSeriesYear.disposition, "reject");
+
+  const revisions = [
+    "[ScanGroup] Kagurabachi - Chapter 98 - v2 [English]",
+    "[ScanGroup] Kagurabachi - Chapter 98 (v2) [English]",
+    "[ScanGroup] Kagurabachi - v2 Chapter 98 [English]",
+    "[ScanGroup] Kagurabachi - (v2) Chapter 98 [English]",
+    "[ScanGroup] Kagurabachi - Chapter 98 v2 [English]",
+  ];
+  for (const name of revisions) {
+    const parsed = extractMangaClaims(listing(name));
+    assert.equal(parsed.volume, false, name);
+    assert.deepEqual(parsed.volumeNumbers, [], name);
+    assert.deepEqual(parsed.revisions, [2], name);
+    assert.deepEqual(parsed.claimedUnits, [98], name);
+    assert.equal(parsed.claimedSeries, "Kagurabachi", name);
+  }
+  const volume3 = extractMangaClaims(listing("[ScanGroup] Kagurabachi v03 [English]"));
+  assert.equal(volume3.volume, true);
+  assert.deepEqual(volume3.volumeNumbers, [3]);
+  assert.equal(volume3.claimedSeries, "Kagurabachi");
+  const volume4 = extractMangaClaims(listing("[ScanGroup] Kagurabachi v04 (Chapters 20-30) [English]"));
+  assert.equal(volume4.volume, true);
+  assert.deepEqual(volume4.volumeNumbers, [4]);
+  assert.deepEqual(volume4.chapterRanges, [{ first: 20, last: 30 }]);
+  assert.equal(volume4.claimedSeries, "Kagurabachi");
+  const volumeRange = extractMangaClaims(
+    listing("Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)"),
+  );
+  assert.equal(volumeRange.claimedSeries, "Kagurabachi");
+  assert.equal(volumeRange.volume, true);
+  assert.deepEqual(volumeRange.volumeRanges, [{ first: 1, last: 7 }]);
+  assert.equal(volumeRange.publicationYear, 2024);
+  assert.equal(volumeRange.publicationYearEnd, 2026);
+  assert.equal(volumeRange.seriesYear, undefined);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Real pixel pipeline: clean line art, spreads, clipping, noise/denoise/halo
 // ---------------------------------------------------------------------------
@@ -766,6 +970,10 @@ test("real pixels: spread splits into two page-equivalents, trims margins and do
   assert.equal(landscapeGeom[0].half, "full");
   assert.equal(landscapeGeom[0].split, false);
   assert.equal(evidencePageCount(landscape), 1);
+  assert.equal(spread.evidence.measurement?.physicalEntryCount, 1);
+  assert.equal(spread.evidence.measurement?.logicalPageCount, 2);
+  assert.equal(spread.evidence.measurement?.fullBleedSpreadEntries, 0);
+  assert.equal(spread.evidence.measurement?.sourcePages[0].spreadStatus, "gutter-split");
 
   // Pure geometry API: landscape content with no gutter is never split just for aspect.
   const width = 320;
@@ -785,6 +993,80 @@ test("real pixels: spread splits into two page-equivalents, trims margins and do
 function evidencePageCount(result: MangaQualityMeasureResult) {
   return result.evidence.measurement?.pageEquivalents ?? 0;
 }
+
+test("real pixels: full-bleed double-page labels or verified logical counts count logical pages without splitting art", async () => {
+  assert.deepEqual(parseMangaPageLabelRange("p002-003.png"), { first: 2, last: 3, count: 2 });
+  assert.deepEqual(parseMangaPageLabelRange("Kagurabachi - p016-017 [web].png"), {
+    first: 16,
+    last: 17,
+    count: 2,
+  });
+  assert.equal(parseMangaPageLabelRange("0004.png"), undefined);
+  assert.equal(parseMangaPageLabelRange("Kagurabachi (2024-2026).png"), undefined);
+  const { labelResult, verifiedOverride } = await fullBleedSpreadFixture();
+  for (const [result, evidence, status] of [
+    [labelResult, "page-label-range", "label-spread-full-bleed"],
+    [verifiedOverride, "verified-override", "verified-spread-full-bleed"],
+  ] as const) {
+    assert.equal(result.assessment.status, "measured");
+    assert.equal(result.assessment.confidence, "medium");
+    assert.ok(result.assessment.reasons.some((reason) => reason.includes("full-bleed spread")));
+    const measurement = result.evidence.measurement;
+    assert.ok(measurement);
+    assert.equal(measurement.physicalEntryCount, 1);
+    assert.equal(measurement.pageCount, 1);
+    assert.equal(measurement.logicalPageCount, 2);
+    assert.equal(measurement.fullBleedSpreadEntries, 1);
+    assert.equal(measurement.pageEquivalents, 1);
+    const source = measurement.sourcePages[0];
+    assert.equal(source.pageEquivalents.length, 1);
+    assert.equal(source.pageEquivalents[0].split, false);
+    assert.equal(source.pageEquivalents[0].aspect > 1.1, true);
+    assert.equal(source.logicalPages, 2);
+    assert.equal(source.logicalPageEvidence, evidence);
+    assert.equal(source.spreadStatus, status);
+  }
+  assert.equal(compareMangaQuality(undefined, labelResult.assessment).decision, "review");
+  // Manifest logical count mismatch is an explicit contradiction on the same real evidence.
+  const mismatchEvidence: MangaQualityEvidence = {
+    ...labelResult.evidence,
+    verification: {
+      ...labelResult.evidence.verification,
+      coverage: {
+        ...labelResult.evidence.verification.coverage,
+        complete: false,
+        manifest: [{ unit: 120, pageCount: 1, logicalPageCount: 3 }],
+        reason: "logical page count mismatch",
+      },
+      pages: {
+        ...labelResult.evidence.verification.pages,
+        complete: false,
+        reason: "logical page count mismatch",
+      },
+    },
+  };
+  const mismatch = assessMangaQuality(mismatchEvidence);
+  assert.equal(mismatch.status, "ineligible");
+  assert.ok(mismatch.contradictionGates?.includes("coverageComplete"));
+  assert.ok(mismatch.contradictionGates?.includes("pagesComplete"));
+  assert.equal(compareMangaQuality(undefined, mismatch).decision, "reject");
+});
+
+test("real pixels: midContrast sentinel -1 is excluded from aggregation unless all pages are sentinel", async () => {
+  const { mixed, allBlank } = await midContrastFixture();
+  const mixedPages = mixed.evidence.measurement?.pages ?? [];
+  assert.equal(mixedPages.length, 2);
+  const blankPage = mixedPages.find((page) => page.entryName === "001.png");
+  const gradientPage = mixedPages.find((page) => page.entryName === "002.png");
+  assert.equal(blankPage?.metrics.midContrast, -1);
+  assert.ok((gradientPage?.metrics.midContrast ?? 0) >= 0);
+  assert.equal(
+    mixed.evidence.measurement?.metrics?.midContrast,
+    gradientPage?.metrics.midContrast,
+    "aggregate must use real midContrast values and ignore -1 when real values exist",
+  );
+  assert.equal(allBlank.evidence.measurement?.metrics?.midContrast, -1);
+});
 
 test("real pixels: clipping is flagged on washed white page while line art is not automatically clipped", async () => {
   const clipped = await clipResult();
@@ -923,9 +1205,36 @@ test("real pixels: genuine high-confidence upgrade requires measured gain and no
   const install = compareMangaQuality(undefined, candidate.assessment);
   assert.equal(install.decision, "install");
   assert.equal(install.automatic, true);
+  assert.ok(install.reasons.some((reason) => reason.includes("first intake")));
+  assert.equal(install.preservesInstalled, true);
   const reviewInstall = compareMangaQuality(undefined, sample.assessment);
   assert.equal(reviewInstall.decision, "review");
   assert.equal(reviewInstall.automatic, false);
+
+  // Authorized first intake is not blocked by missing comparison evidence, but
+  // critical flags block automatic install; advisory-only flags stay advisory.
+  const halo = await haloResult(true);
+  assert.ok(halo.assessment.flags.includes("halo"));
+  assert.ok(halo.assessment.criticalFlags?.includes("halo"));
+  const blockedInstall = compareMangaQuality(undefined, halo.assessment);
+  assert.equal(blockedInstall.decision, "review");
+  assert.equal(blockedInstall.automatic, false);
+  assert.ok(blockedInstall.reasons.some((reason) => reason.includes("critical flag")));
+  const advisoryOnly = {
+    ...candidate.assessment,
+    flags: ["moire", "crop-risk", "ringing-suspect", "denoise-suspect"],
+    criticalFlags: [],
+    advisoryFlags: ["crop-risk", "denoise-suspect", "moire", "ringing-suspect"],
+  };
+  const advisoryInstall = compareMangaQuality(undefined, advisoryOnly);
+  assert.equal(advisoryInstall.decision, "install");
+  assert.equal(advisoryInstall.automatic, true);
+  assert.ok(advisoryInstall.reasons.some((reason) => reason.includes("advisory flags only")));
+  assert.ok(!(MANGA_QUALITY_CRITICAL_FLAGS as readonly string[]).includes("moire"));
+  assert.ok(MANGA_QUALITY_ADVISORY_FLAGS.includes("moire"));
+  assert.ok(MANGA_QUALITY_ADVISORY_FLAGS.includes("crop-risk"));
+  assert.ok(MANGA_QUALITY_ADVISORY_FLAGS.includes("ringing-suspect"));
+  assert.ok(MANGA_QUALITY_ADVISORY_FLAGS.includes("denoise-suspect"));
 });
 
 test("real pixels: conflicting metrics and near-ties block automatic upgrade; tie keeps incumbent", async () => {
@@ -1025,6 +1334,29 @@ test("stable tie ordering is independent of input order; canonical key matches p
   const claimCandidate = compareMangaQuality(a.assessment, claimAssessment);
   assert.equal(claimCandidate.decision, "review");
   assert.equal(claimCandidate.automatic, false);
+  assert.match(claimAssessment.tieBreakKey ?? "", /^manga-quality\/1\n/);
+  assert.match(claimAssessment.tieBreakHash ?? "", /^[0-9a-f]{64}$/);
+  const claimEvidence = {
+    policy: MANGA_QUALITY_POLICY,
+    targetUnits: [120],
+    entries: [],
+    verification: {} as MangaQualityEvidence["verification"],
+    provenance: { provider: "nyaa", listingId: "2106254", infoHash: "h1" },
+    claims: extractMangaClaims(listing("[Viz Media] Kagurabachi - Chapter 120 [English] [Digital]")),
+  } as MangaQualityEvidence;
+  const claimOne = assessMangaQuality(claimEvidence);
+  const claimTwo = assessMangaQuality({ ...claimEvidence, provenance: { ...claimEvidence.provenance, infoHash: "h2" } });
+  const forwardClaims = rankMangaAssessments([claimOne, claimTwo]).map((item) => item.tieBreakHash);
+  const reverseClaims = rankMangaAssessments([claimTwo, claimOne]).map((item) => item.tieBreakHash);
+  assert.deepEqual(forwardClaims, reverseClaims);
+  assert.ok(compareMangaCandidates(claimOne, claimTwo) !== 0);
+  // Non-measured assessments without a stored hash still have a canonical deterministic fallback.
+  const strippedA = { ...claimOne, tieBreakHash: undefined } as MangaQualityAssessment;
+  const strippedB = { ...claimTwo, tieBreakHash: undefined } as MangaQualityAssessment;
+  assert.equal(
+    compareMangaCandidates(strippedA, strippedB),
+    -compareMangaCandidates(strippedB, strippedA),
+  );
 });
 
 test("policy-version mismatch is never compared", async () => {
@@ -1094,9 +1426,10 @@ test("gates: missing page, corrupt image, CRC mismatch, non-English, distinct ed
   );
   assert.equal(nonEnglish.assessment.status, "ineligible");
   assert.ok(nonEnglish.assessment.failedGates.includes("languageEnglish"));
+  assert.ok(nonEnglish.assessment.contradictionGates?.includes("languageEnglish"));
   assert.equal(nonEnglish.assessment.score, undefined);
 
-  // Distinct edition or unverified mapping.
+  // Distinct edition (explicit contradiction) rejects; unmapped edition is unknown -> review.
   const distinct = await measureMangaQuality(
     inputFor(tinyArchive, {
       edition: {
@@ -1110,6 +1443,7 @@ test("gates: missing page, corrupt image, CRC mismatch, non-English, distinct ed
   );
   assert.equal(distinct.assessment.status, "ineligible");
   assert.ok(distinct.assessment.failedGates.includes("editionEquivalent"));
+  assert.ok(distinct.assessment.contradictionGates?.includes("editionEquivalent"));
   const unmapped = await measureMangaQuality(
     inputFor(tinyArchive, {
       edition: {
@@ -1121,10 +1455,12 @@ test("gates: missing page, corrupt image, CRC mismatch, non-English, distinct ed
       },
     }),
   );
-  assert.equal(unmapped.assessment.status, "ineligible");
+  assert.equal(unmapped.assessment.status, "unverified");
   assert.ok(unmapped.assessment.failedGates.includes("editionEquivalent"));
+  assert.ok(unmapped.assessment.unknownGates?.includes("editionEquivalent"));
+  assert.equal(compareMangaQuality(tiny.assessment, unmapped.assessment).decision, "review");
 
-  // Incomplete target coverage (requested 121 missing from archive/manifest).
+  // Incomplete target coverage (requested 121 missing from archive/manifest) is explicit contradiction.
   const incomplete = await measureMangaQuality(
     inputFor(tinyArchive, {
       target: {
@@ -1139,18 +1475,48 @@ test("gates: missing page, corrupt image, CRC mismatch, non-English, distinct ed
   assert.equal(incomplete.assessment.status, "ineligible");
   assert.ok(incomplete.assessment.failedGates.includes("coverageComplete"));
   assert.ok(incomplete.assessment.failedGates.includes("pagesComplete"));
+  assert.ok(incomplete.assessment.contradictionGates?.includes("coverageComplete"));
 
-  // Missing provenance identifier/hash.
+  // Missing provenance identifier/hash is unknown/unverified -> review, not reject.
   const noProvenance = await measureMangaQuality(
     inputFor(tinyArchive, {
       provenance: { provider: "synthetic", source: "synthetic" },
     }),
   );
-  assert.equal(noProvenance.assessment.status, "ineligible");
+  assert.equal(noProvenance.assessment.status, "unverified");
   assert.ok(noProvenance.assessment.failedGates.includes("provenanceHash"));
+  assert.ok(noProvenance.assessment.unknownGates?.includes("provenanceHash"));
   assert.equal(noProvenance.assessment.score, undefined);
+  const noProvenanceComparison = compareMangaQuality(tiny.assessment, noProvenance.assessment);
+  assert.equal(noProvenanceComparison.decision, "review");
+  assert.equal(noProvenanceComparison.automatic, false);
 
-  // Explicitly unverified page order fails gate.
+  // Unverified language and missing manifest coverage are unknown -> review.
+  const unverifiedLanguage = await measureMangaQuality(
+    inputFor(tinyArchive, {
+      edition: {
+        editionId: "viz:en:120",
+        targetEditionId: "viz:en:120",
+        language: "en",
+        languageVerified: false,
+        equivalentToTarget: true,
+      },
+    }),
+  );
+  assert.equal(unverifiedLanguage.assessment.status, "unverified");
+  assert.ok(unverifiedLanguage.assessment.unknownGates?.includes("languageEnglish"));
+  assert.equal(compareMangaQuality(tiny.assessment, unverifiedLanguage.assessment).decision, "review");
+  const missingManifest = await measureMangaQuality(
+    inputFor(tinyArchive, {
+      target: { units: [120] },
+    }),
+  );
+  assert.equal(missingManifest.assessment.status, "unverified");
+  assert.ok(missingManifest.assessment.unknownGates?.includes("coverageComplete"));
+  assert.ok(missingManifest.assessment.unknownGates?.includes("pagesComplete"));
+  assert.equal(compareMangaQuality(tiny.assessment, missingManifest.assessment).decision, "review");
+
+  // Explicitly unverified page order fails gate (reordered contradiction -> reject).
   const badOrder = await measureMangaQuality(
     inputFor(tinyArchive, {
       pageOrder: { verified: false, method: "comicinfo", reason: "reordered pages" },
@@ -1158,6 +1524,7 @@ test("gates: missing page, corrupt image, CRC mismatch, non-English, distinct ed
   );
   assert.equal(badOrder.assessment.status, "ineligible");
   assert.ok(badOrder.assessment.failedGates.includes("pageOrderVerified"));
+  assert.ok(badOrder.assessment.contradictionGates?.includes("pageOrderVerified"));
 });
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1695,107 @@ test("reproducibility: same bytes/tool/policy/sample hash identically; page arra
   assert.equal(naturalCompareMangaPath("002.png", "010.png") < 0, true);
 });
 
+test("bounds: array count/bytes, aspect, normalized pixels and aggregate decoded pixels are bounded", async () => {
+  const base = inputFor(Buffer.alloc(0));
+  const tooManyPages = await measureMangaQuality({
+    ...base,
+    archive: undefined,
+    fileSha256: "e".repeat(64),
+    pages: Array.from({ length: MANGA_QUALITY_LIMITS.maxEntries + 1 }, (_, index) => ({
+      unit: 120,
+      name: String(index + 1).padStart(4, "0") + ".png",
+      bytes: Buffer.from([1]),
+    })),
+  });
+  assert.equal(tooManyPages.assessment.status, "ineligible");
+  assert.ok(
+    tooManyPages.evidence.measurement?.errors.some((error) => error.includes("entry count limit")),
+  );
+  assert.equal(tooManyPages.evidence.measurement?.decodedPixels, 0);
+  assert.equal(compareMangaQuality(undefined, tooManyPages.assessment).decision, "reject");
+
+  const oversizedPage = await measureMangaQuality({
+    ...base,
+    archive: undefined,
+    fileSha256: "e".repeat(64),
+    pages: [
+      {
+        unit: 120,
+        name: "001.png",
+        bytes: Buffer.alloc(MANGA_QUALITY_LIMITS.maxEntryBytes + 1, 1),
+      },
+    ],
+  });
+  assert.equal(oversizedPage.assessment.status, "ineligible");
+  assert.ok(
+    oversizedPage.evidence.measurement?.errors.some((error) => error.includes("entry byte limit")),
+  );
+
+  await assert.rejects(
+    measureMangaQuality(
+      inputFor(Buffer.alloc(0), {
+        target: {
+          units: Array.from({ length: MANGA_QUALITY_LIMITS.maxEntries + 1 }, (_, index) => index + 1),
+        },
+      }),
+    ),
+    /MANGA_QUALITY_LIMIT/,
+  );
+  await assert.rejects(
+    measureMangaQuality(
+      inputFor(Buffer.alloc(0), {
+        target: {
+          units: [120],
+          manifest: Array.from({ length: MANGA_QUALITY_LIMITS.maxEntries + 1 }, () => ({
+            unit: 120,
+            pageCount: 1,
+          })),
+        },
+      }),
+    ),
+    /MANGA_QUALITY_LIMIT/,
+  );
+
+  const widePng = await sharp({
+    create: { width: 400, height: 10, channels: 3, background: { r: 180, g: 180, b: 180 } },
+  })
+    .png()
+    .toBuffer();
+  const aspectRejected = await measureArchive(makeArchive([widePng]));
+  assert.equal(aspectRejected.assessment.status, "ineligible");
+  assert.ok(aspectRejected.evidence.measurement?.errors.some((error) => error.includes("ASPECT_LIMIT")));
+
+  const normWidth = 1200;
+  const normHeight = 100;
+  const normRaw = Buffer.alloc(normWidth * normHeight * 3);
+  for (let y = 0; y < normHeight; y++) {
+    for (let x = 0; x < normWidth; x++) {
+      const value = (x * 7 + y * 11) % 2 === 0 ? 35 : 215;
+      const index = (y * normWidth + x) * 3;
+      normRaw[index] = value;
+      normRaw[index + 1] = value;
+      normRaw[index + 2] = value;
+    }
+  }
+  const normPng = await encodeRaster({ data: normRaw, width: normWidth, height: normHeight });
+  const normalizedRejected = await measureArchive(makeArchive([normPng]));
+  assert.equal(normalizedRejected.assessment.status, "ineligible");
+  assert.ok(
+    normalizedRejected.evidence.measurement?.errors.some((error) =>
+      error.includes("NORMALIZED_PIXEL_LIMIT"),
+    ),
+  );
+
+  const full = await cleanResult();
+  const sample = await sampleResult();
+  const fullDecoded = full.evidence.measurement?.decodedPixels ?? 0;
+  const sampleDecoded = sample.evidence.measurement?.decodedPixels ?? 0;
+  assert.ok(fullDecoded > 0);
+  assert.ok(sampleDecoded > fullDecoded, "sample mode charges both geometry and metric decode passes");
+  assert.ok(sampleDecoded <= MANGA_QUALITY_LIMITS.maxTotalDecodedPixels);
+  assert.ok(fullDecoded <= MANGA_QUALITY_LIMITS.maxTotalDecodedPixels);
+});
+
 test("sanitized Kagurabachi fixture records claim-only listings and reviewed local read-only findings", () => {
   const raw = readFileSync("tests/fixtures/kagurabachi-quality.json", "utf8");
   const fixture = JSON.parse(raw) as {
@@ -1336,11 +1804,30 @@ test("sanitized Kagurabachi fixture records claim-only listings and reviewed loc
     listings: { title: string; provider: string; id: string; infoHash?: string }[];
     localChapter100ArtifactComparison: {
       policy: string;
-      authorizedStagedArtifacts: { lucaz: { imageEntries: number }; oneR0n: { imageEntries: number } };
+      authorizedStagedArtifacts: {
+        lucaz: { physicalImageEntries: number; logicalPagesFromLabels: number };
+        oneR0n: { physicalImageEntries: number; logicalPagesFromLabels: number };
+      };
       independentAlignment: { matchedEntries: number; monotonic: boolean; unmatchedOneR0n: unknown[] };
       fullUnmodifiedArchives: {
-        lucaz: { status: string; score: number | null; failedGates: string[] };
-        oneR0n: { status: string; score: number | null; extraBlankPageIncludedInMetrics: boolean };
+        lucaz: {
+          status: string;
+          score: number | null;
+          failedGates: string[];
+          unknownGates: string[];
+          contradictionGates: string[];
+          physicalEntryCount: number;
+          logicalPageCount: number;
+          fullBleedSpreadEntries: number;
+        };
+        oneR0n: {
+          status: string;
+          score: number | null;
+          extraBlankPageIncludedInMetrics: boolean;
+          physicalEntryCount: number;
+          logicalPageCount: number;
+          fullBleedSpreadEntries: number;
+        };
         decision: { installedLuCaZvsCandidateOneR0n: { decision: string; automatic: boolean; preservesInstalled: boolean } };
       };
       chapter120EqualityControl: {
@@ -1348,6 +1835,10 @@ test("sanitized Kagurabachi fixture records claim-only listings and reviewed loc
         measurementMetricsEqual: boolean;
         pageMetricsEqualIgnoringEntryNames: boolean;
         fingerprintsEqual: boolean;
+        rawLogicalPageCounts: number[];
+        verifiedOverrideLogicalPageCounts: number[];
+        verifiedOverrideMetricsEqual: boolean;
+        verifiedOverrideFingerprintsEqual: boolean;
       };
     };
   };
@@ -1363,25 +1854,39 @@ test("sanitized Kagurabachi fixture records claim-only listings and reviewed loc
   }
   const section = fixture.localChapter100ArtifactComparison;
   assert.equal(section.policy, MANGA_QUALITY_POLICY);
-  assert.equal(section.authorizedStagedArtifacts.lucaz.imageEntries, 17);
-  assert.equal(section.authorizedStagedArtifacts.oneR0n.imageEntries, 18);
+  assert.equal(section.authorizedStagedArtifacts.lucaz.physicalImageEntries, 17);
+  assert.equal(section.authorizedStagedArtifacts.lucaz.logicalPagesFromLabels, 19);
+  assert.equal(section.authorizedStagedArtifacts.oneR0n.physicalImageEntries, 18);
+  assert.equal(section.authorizedStagedArtifacts.oneR0n.logicalPagesFromLabels, 20);
   assert.equal(section.independentAlignment.matchedEntries, 17);
   assert.equal(section.independentAlignment.monotonic, true);
   assert.equal(section.independentAlignment.unmatchedOneR0n.length, 1);
-  assert.equal(section.fullUnmodifiedArchives.lucaz.status, "ineligible");
+  assert.equal(section.fullUnmodifiedArchives.lucaz.status, "unverified");
   assert.equal(section.fullUnmodifiedArchives.lucaz.score, null);
-  assert.equal(section.fullUnmodifiedArchives.oneR0n.status, "ineligible");
+  assert.equal(section.fullUnmodifiedArchives.oneR0n.status, "unverified");
   assert.equal(section.fullUnmodifiedArchives.oneR0n.score, null);
   assert.equal(section.fullUnmodifiedArchives.oneR0n.extraBlankPageIncludedInMetrics, true);
+  assert.equal(section.fullUnmodifiedArchives.lucaz.physicalEntryCount, 17);
+  assert.equal(section.fullUnmodifiedArchives.lucaz.logicalPageCount, 19);
+  assert.equal(section.fullUnmodifiedArchives.lucaz.fullBleedSpreadEntries, 2);
+  assert.equal(section.fullUnmodifiedArchives.oneR0n.physicalEntryCount, 18);
+  assert.equal(section.fullUnmodifiedArchives.oneR0n.logicalPageCount, 20);
+  assert.equal(section.fullUnmodifiedArchives.oneR0n.fullBleedSpreadEntries, 2);
   assert.ok(section.fullUnmodifiedArchives.lucaz.failedGates.includes("languageEnglish"));
   assert.ok(section.fullUnmodifiedArchives.lucaz.failedGates.includes("editionEquivalent"));
-  assert.equal(section.fullUnmodifiedArchives.decision.installedLuCaZvsCandidateOneR0n.decision, "reject");
+  assert.ok(section.fullUnmodifiedArchives.lucaz.unknownGates.includes("coverageComplete"));
+  assert.equal(section.fullUnmodifiedArchives.lucaz.contradictionGates.length, 0);
+  assert.equal(section.fullUnmodifiedArchives.decision.installedLuCaZvsCandidateOneR0n.decision, "review");
   assert.equal(section.fullUnmodifiedArchives.decision.installedLuCaZvsCandidateOneR0n.automatic, false);
   assert.equal(section.fullUnmodifiedArchives.decision.installedLuCaZvsCandidateOneR0n.preservesInstalled, true);
   assert.equal(section.chapter120EqualityControl.payloadHashesIdenticalSameOrder, true);
   assert.equal(section.chapter120EqualityControl.measurementMetricsEqual, true);
   assert.equal(section.chapter120EqualityControl.pageMetricsEqualIgnoringEntryNames, true);
   assert.equal(section.chapter120EqualityControl.fingerprintsEqual, true);
+  assert.deepEqual(section.chapter120EqualityControl.rawLogicalPageCounts, [19, 16]);
+  assert.deepEqual(section.chapter120EqualityControl.verifiedOverrideLogicalPageCounts, [19, 19]);
+  assert.equal(section.chapter120EqualityControl.verifiedOverrideMetricsEqual, true);
+  assert.equal(section.chapter120EqualityControl.verifiedOverrideFingerprintsEqual, true);
   assert.ok(!raw.includes("D:\\\\MediaManager"));
   assert.ok(!raw.includes("C:\\\\Users"));
   assert.ok(!raw.includes(".runtime"));

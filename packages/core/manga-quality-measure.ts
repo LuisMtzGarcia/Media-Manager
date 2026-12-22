@@ -49,17 +49,26 @@ import {
  * `assessMangaQuality()` before returning.
  */
 
-export const MAX_DECODE_PIXELS = 24_000_000;
-export const MANGA_QUALITY_FFT_VERSION = "manga-quality-fft/1";
-
-const ARCHIVE_LIMITS = {
+export const MANGA_QUALITY_LIMITS = {
   maxEntries: 500,
   maxEntryBytes: 16 * 1024 * 1024,
   maxExpandedBytes: 480 * 1024 * 1024,
   maxRatio: 150,
   maxXmlBytes: 256 * 1024,
   maxXmlChars: 65536,
+  maxDecodePixels: 24_000_000,
+  /** Aggregate decoded pixels across all decode passes (full and sample modes). */
+  maxTotalDecodedPixels: 240_000_000,
+  /** Bound normalized 1600-px-height output before allocating/resizing. */
+  maxNormalizedPixels: 16_000_000,
+  /** Bound decoded image aspect ratio before full pixel decode. */
+  maxAspectRatio: 20,
 } as const;
+
+export const MAX_DECODE_PIXELS = MANGA_QUALITY_LIMITS.maxDecodePixels;
+export const MANGA_QUALITY_FFT_VERSION = "manga-quality-fft/1";
+
+const ARCHIVE_LIMITS = MANGA_QUALITY_LIMITS;
 
 export type MangaQualityArchiveInput = {
   bytes: Uint8Array;
@@ -67,6 +76,8 @@ export type MangaQualityArchiveInput = {
   /** Single-unit convenience; otherwise supply entryUnits or a one-unit target. */
   unit?: number;
   entryUnits?: Record<string, number>;
+  /** Explicit verified logical page counts per entry (overrides filename label evidence). */
+  logicalPageCounts?: Record<string, number>;
 };
 
 export type MangaQualityPageInput = {
@@ -74,6 +85,8 @@ export type MangaQualityPageInput = {
   name: string;
   bytes: Uint8Array;
   sha256?: string;
+  /** Optional explicit verified logical page count for this entry (e.g. spread=2). */
+  logicalPages?: number;
 };
 
 export type MangaQualityMeasureInput = {
@@ -90,6 +103,8 @@ export type MangaQualityMeasureInput = {
     languageVerificationMethod?: string;
     equivalentToTarget: boolean;
     mappingVerified?: boolean;
+    /** Explicit contradiction (e.g. distinct edition content) rather than merely unverified. */
+    contradiction?: boolean;
   };
   identity: {
     verified: boolean;
@@ -97,15 +112,17 @@ export type MangaQualityMeasureInput = {
     run?: string;
     year?: number;
     note?: string;
+    contradiction?: boolean;
   };
   target: {
     units: number[];
-    manifest?: { unit: number; pageCount: number }[];
+    manifest?: { unit: number; pageCount: number; logicalPageCount?: number }[];
   };
   pageOrder?: {
     verified: boolean;
     method?: "comicinfo" | "page-metadata" | "fingerprint-alignment" | "archive-order";
     reason?: string;
+    contradiction?: boolean;
   };
   provenance?: {
     provider?: string;
@@ -219,6 +236,21 @@ function isComicInfoName(name: string) {
   return name.toLowerCase() === "comicinfo.xml";
 }
 
+/** Explicit page-label spread evidence (e.g. p002-003, 002-003.jpg); never aspect guessing. */
+export function parseMangaPageLabelRange(name: string) {
+  const base = name.split("/").pop() ?? name;
+  const withoutExt = base.replace(/\.[A-Za-z0-9]{1,5}$/, "");
+  for (const match of withoutExt.matchAll(/(?:^|[^0-9])p?(\d{1,4})-(\d{1,4})(?=$|[^0-9])/gi)) {
+    const first = Number(match[1]);
+    const last = Number(match[2]);
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last <= first) continue;
+    if (first >= 1900 && first <= 2099 && last >= 1900 && last <= 2099) continue;
+    if (last - first > 3) continue;
+    return { first, last, count: last - first + 1 };
+  }
+  return undefined;
+}
+
 function readZipEntryBytes(zip: ZipFile, entry: Entry): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -272,6 +304,8 @@ type LoadedEntry = {
   sha256: string;
   role: "page" | "metadata";
   unit?: number;
+  /** Explicit verified logical page count override for this physical entry. */
+  logicalPages?: number;
 };
 
 type LoadedArtifact = {
@@ -406,13 +440,44 @@ async function loadArchive(input: MangaQualityMeasureInput): Promise<LoadedArtif
 }
 
 function loadPages(input: MangaQualityMeasureInput): LoadedArtifact {
-  const pages = input.pages ?? [];
+  const pages = Array.isArray(input.pages) ? input.pages : [];
   const errors: string[] = [];
   const entries: LoadedEntry[] = [];
+  if (pages.length > ARCHIVE_LIMITS.maxEntries) {
+    return {
+      fileSha256: undefined,
+      fileHashVerified: false,
+      fileHashReason: "page array entry count exceeds limit",
+      entries,
+      errors: ["pages: entry count limit exceeded"],
+      comicInfoPageCount: undefined,
+    };
+  }
   const seen = new Set<string>();
+  let totalBytes = 0;
   for (const page of pages) {
     if (!page || typeof page.name !== "string" || !safeArchiveName(page.name)) {
       errors.push("page: unsafe or invalid name");
+      continue;
+    }
+    if (!(page.bytes instanceof Uint8Array) || page.bytes.byteLength === 0) {
+      errors.push("page: missing/invalid bytes for " + page.name);
+      continue;
+    }
+    if (page.bytes.byteLength > ARCHIVE_LIMITS.maxEntryBytes) {
+      errors.push("page: entry byte limit exceeded for " + page.name);
+      continue;
+    }
+    totalBytes += page.bytes.byteLength;
+    if (totalBytes > ARCHIVE_LIMITS.maxExpandedBytes) {
+      errors.push("pages: aggregate byte limit exceeded");
+      break;
+    }
+    if (
+      page.logicalPages !== undefined &&
+      (!Number.isInteger(page.logicalPages) || page.logicalPages <= 0 || page.logicalPages > 8)
+    ) {
+      errors.push("page: invalid logicalPages for " + page.name);
       continue;
     }
     const key = page.name.toLowerCase();
@@ -432,7 +497,14 @@ function loadPages(input: MangaQualityMeasureInput): LoadedArtifact {
       errors.push("page: invalid unit for " + page.name);
       continue;
     }
-    entries.push({ name: page.name, bytes, sha256, role: "page", unit: page.unit });
+    entries.push({
+      name: page.name,
+      bytes,
+      sha256,
+      role: "page",
+      unit: page.unit,
+      ...(page.logicalPages !== undefined ? { logicalPages: page.logicalPages } : {}),
+    });
   }
   let fileSha256: string | undefined;
   let fileHashVerified = false;
@@ -1370,7 +1442,12 @@ function computeNormalizedMetrics(
   };
 }
 
-async function decodePage(bytes: Uint8Array): Promise<{ ok: true; page: DecodedPage } | { ok: false; error: string }> {
+type DecodePixelBudget = { decodedPixels: number; max: number };
+
+async function decodePage(
+  bytes: Uint8Array,
+  budget: DecodePixelBudget,
+): Promise<{ ok: true; page: DecodedPage } | { ok: false; error: string }> {
   const buf = Buffer.isBuffer(bytes)
     ? bytes
     : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1389,12 +1466,25 @@ async function decodePage(bytes: Uint8Array): Promise<{ ok: true; page: DecodedP
     typeof meta.width !== "number" ||
     typeof meta.height !== "number" ||
     meta.width <= 0 ||
-    meta.height <= 0 ||
-    meta.width * meta.height > MAX_DECODE_PIXELS
+    meta.height <= 0
   ) {
     return { ok: false, error: "PIXEL_LIMIT" };
   }
   const orientation = typeof meta.orientation === "number" ? meta.orientation : 1;
+  const swapped = orientation >= 5 && orientation <= 8;
+  const orientedWidth = swapped ? meta.height : meta.width;
+  const orientedHeight = swapped ? meta.width : meta.height;
+  const orientedPixels = orientedWidth * orientedHeight;
+  if (orientedPixels > MAX_DECODE_PIXELS) return { ok: false, error: "PIXEL_LIMIT" };
+  const aspect =
+    Math.max(orientedWidth, orientedHeight) / Math.max(1, Math.min(orientedWidth, orientedHeight));
+  if (aspect > MANGA_QUALITY_LIMITS.maxAspectRatio) {
+    return { ok: false, error: "ASPECT_LIMIT" };
+  }
+  if (budget.decodedPixels + orientedPixels > budget.max) {
+    return { ok: false, error: "TOTAL_PIXEL_LIMIT" };
+  }
+  budget.decodedPixels += orientedPixels;
   try {
     let pipeline = sharp(buf, { limitInputPixels: MAX_DECODE_PIXELS, failOn: "warning" });
     if (orientation !== 1) pipeline = pipeline.rotate();
@@ -1503,6 +1593,11 @@ async function computePageEquivalentMetrics(
   geometry: PageEquivalentGeometry,
 ): Promise<ComputedPageMetrics> {
   const box = geometry.box;
+  // Bound normalized output pixels BEFORE allocating native/crop buffers or resizing.
+  const estimatedNormalizedWidth = Math.max(1, Math.round((box.width * 1600) / box.height));
+  if (estimatedNormalizedWidth * 1600 > MANGA_QUALITY_LIMITS.maxNormalizedPixels) {
+    throw Error("NORMALIZED_PIXEL_LIMIT");
+  }
   const nativeY = cropNative(page.y, page.width, box, true);
   const nativeCb = cropNative(page.cb, page.width, box, true);
   const nativeCr = cropNative(page.cr, page.width, box, true);
@@ -1531,6 +1626,7 @@ async function computePageEquivalentMetrics(
   const nw = resized.info.width;
   const nh = resized.info.height;
   if (resized.info.channels !== 3 || nw <= 0 || nh <= 0) throw Error("NORMALIZED_RESIZE_FAILED");
+  if (nw * nh > MANGA_QUALITY_LIMITS.maxNormalizedPixels) throw Error("NORMALIZED_PIXEL_LIMIT");
   const nCount = nw * nh;
   const normY = new Uint8Array(nCount);
   const normCb = new Uint8Array(nCount);
@@ -1571,6 +1667,11 @@ function medianField(
     const value = page.metrics[key];
     if (typeof value === "number") values.push(value);
   }
+  if (key === "midContrast") {
+    const real = values.filter((value) => value >= 0);
+    if (!values.length) return 0;
+    return real.length ? sortedMedian(real) : -1;
+  }
   return values.length ? sortedMedian(values) : 0;
 }
 
@@ -1582,6 +1683,7 @@ function aggregateUnitMetrics(
     return {
       unit,
       pageCount: 0,
+      logicalPageCount: 0,
       pageEquivalents: 0,
       measuredPageEquivalents: 0,
       metrics: null,
@@ -1618,6 +1720,7 @@ function aggregateUnitMetrics(
   return {
     unit,
     pageCount: 0,
+    logicalPageCount: 0,
     pageEquivalents: 0,
     measuredPageEquivalents: pages.length,
     metrics,
@@ -1634,6 +1737,11 @@ function aggregateOverallMetrics(
     for (const unit of present) {
       const value = unit.metrics?.[key];
       if (typeof value === "number") values.push(value);
+    }
+    if (key === "midContrast") {
+      const real = values.filter((value) => value >= 0);
+      if (!values.length) return 0;
+      return real.length ? round4(sortedMedian(real)) : -1;
     }
     return round4(values.length ? sortedMedian(values) : 0);
   };
@@ -1730,6 +1838,16 @@ export async function measureMangaQuality(
   if ((input.archive ? 1 : 0) + (input.pages ? 1 : 0) !== 1) {
     throw Error("MANGA_QUALITY_SINGLE_SOURCE_REQUIRED");
   }
+  if (
+    input.target.units.length > MANGA_QUALITY_LIMITS.maxEntries ||
+    (input.target.manifest && input.target.manifest.length > MANGA_QUALITY_LIMITS.maxEntries) ||
+    (input.fingerprintReference &&
+      input.fingerprintReference.length > MANGA_QUALITY_LIMITS.maxEntries * 2) ||
+    (input.archive?.logicalPageCounts &&
+      Object.keys(input.archive.logicalPageCounts).length > MANGA_QUALITY_LIMITS.maxEntries)
+  ) {
+    throw Error("MANGA_QUALITY_LIMIT");
+  }
   const targetUnits = [
     ...new Set(
       input.target.units.filter((unit) => typeof unit === "number" && Number.isFinite(unit)),
@@ -1742,8 +1860,10 @@ export async function measureMangaQuality(
   const loaded = input.archive ? await loadArchive(input) : loadPages(input);
   const pageEntries = loaded.entries.filter((entry) => entry.role === "page");
 
+  const inputErrors: string[] = [];
   // Map archive entries to chapter/unit; page-array inputs already carry unit.
   if (input.archive) {
+    const logicalMap = input.archive.logicalPageCounts;
     for (const entry of pageEntries) {
       const mapping = input.archive.entryUnits;
       const mapped =
@@ -1755,6 +1875,18 @@ export async function measureMangaQuality(
         throw Error("MANGA_QUALITY_UNIT_MAPPING_REQUIRED");
       }
       entry.unit = mapped;
+      const explicitLogical = logicalMap?.[entry.name] ?? logicalMap?.[entry.name.toLowerCase()];
+      if (explicitLogical !== undefined) {
+        if (
+          !Number.isInteger(explicitLogical) ||
+          explicitLogical <= 0 ||
+          explicitLogical > 8
+        ) {
+          inputErrors.push("archive: invalid logicalPageCounts value for " + entry.name);
+        } else {
+          entry.logicalPages = explicitLogical;
+        }
+      }
     }
   }
 
@@ -1774,7 +1906,11 @@ export async function measureMangaQuality(
 
   const manifest = input.target.manifest
     ? [...input.target.manifest]
-        .map((row) => ({ unit: row.unit, pageCount: row.pageCount }))
+        .map((row) => ({
+          unit: row.unit,
+          pageCount: row.pageCount,
+          ...(row.logicalPageCount !== undefined ? { logicalPageCount: row.logicalPageCount } : {}),
+        }))
         .sort((a, b) => a.unit - b.unit)
     : undefined;
   const manifestValid = (() => {
@@ -1785,7 +1921,11 @@ export async function measureMangaQuality(
         !Number.isFinite(row.unit) ||
         !Number.isInteger(row.pageCount) ||
         row.pageCount <= 0 ||
-        seen.has(row.unit)
+        seen.has(row.unit) ||
+        (row.logicalPageCount !== undefined &&
+          (!Number.isInteger(row.logicalPageCount) ||
+            row.logicalPageCount < row.pageCount ||
+            row.logicalPageCount > row.pageCount * 8))
       ) {
         return false;
       }
@@ -1794,7 +1934,11 @@ export async function measureMangaQuality(
     return true;
   })();
   const manifestMap = new Map<number, number>();
-  for (const row of manifest ?? []) manifestMap.set(row.unit, row.pageCount);
+  const manifestLogicalMap = new Map<number, number>();
+  for (const row of manifest ?? []) {
+    manifestMap.set(row.unit, row.pageCount);
+    if (row.logicalPageCount !== undefined) manifestLogicalMap.set(row.unit, row.logicalPageCount);
+  }
   const manifestUnits = [...manifestMap.keys()].sort((a, b) => a - b);
   const unitsMatchManifest =
     manifestValid &&
@@ -1804,6 +1948,7 @@ export async function measureMangaQuality(
     targetUnits.length === unitsPresent.length &&
     targetUnits.every((unit, i) => unit === unitsPresent[i]);
   let countsMatchManifest = unitsMatchManifest;
+  let logicalCountsMatchManifest = unitsMatchManifest;
   if (unitsMatchManifest) {
     for (const unit of targetUnits) {
       if ((entriesByUnit.get(unit)?.length ?? 0) !== manifestMap.get(unit)) {
@@ -1813,11 +1958,15 @@ export async function measureMangaQuality(
     }
   }
 
-  const errors: string[] = [...loaded.errors];
+  const errors: string[] = [...loaded.errors, ...inputErrors];
   const sourcePages: MangaQualitySourcePageEvidence[] = [];
   const processed = new Map<number, ProcessedPage[]>();
   const fingerprintCache = new Map<string, number[]>();
   const metricsCache = new Map<string, ComputedPageMetrics>();
+  const pixelBudget: DecodePixelBudget = {
+    decodedPixels: 0,
+    max: MANGA_QUALITY_LIMITS.maxTotalDecodedPixels,
+  };
   let validPageCount = 0;
 
   for (const unit of unitsPresent) {
@@ -1825,10 +1974,67 @@ export async function measureMangaQuality(
     const unitProcessed: ProcessedPage[] = [];
     for (let pageIndex = 0; pageIndex < list.length; pageIndex++) {
       const entry = list[pageIndex];
-      const decoded = await decodePage(entry.bytes);
+      const explicitLogical = entry.logicalPages;
+      const labelRange = parseMangaPageLabelRange(entry.name);
+      const labelLogical = labelRange?.count ?? 1;
+      const logicalFor = (geometryCount: number, pageName: string) => {
+        if (explicitLogical !== undefined) {
+          if (geometryCount === 2 && explicitLogical < 2) {
+            errors.push("logical-page-count-conflict: " + pageName);
+          }
+          const logicalPages =
+            geometryCount === 2 ? Math.max(2, explicitLogical) : explicitLogical;
+          if (geometryCount === 2) {
+            return {
+              logicalPages,
+              logicalPageEvidence: "gutter-split" as const,
+              spreadStatus: "gutter-split" as const,
+              fullBleed: false,
+            };
+          }
+          if (logicalPages > 1) {
+            return {
+              logicalPages,
+              logicalPageEvidence: "verified-override" as const,
+              spreadStatus: "verified-spread-full-bleed" as const,
+              fullBleed: true,
+            };
+          }
+          return {
+            logicalPages: 1,
+            logicalPageEvidence: "verified-override" as const,
+            spreadStatus: "single" as const,
+            fullBleed: false,
+          };
+        }
+        if (geometryCount === 2) {
+          return {
+            logicalPages: 2,
+            logicalPageEvidence: "gutter-split" as const,
+            spreadStatus: "gutter-split" as const,
+            fullBleed: false,
+          };
+        }
+        if (labelLogical > 1) {
+          return {
+            logicalPages: labelLogical,
+            logicalPageEvidence: "page-label-range" as const,
+            spreadStatus: "label-spread-full-bleed" as const,
+            fullBleed: true,
+          };
+        }
+        return {
+          logicalPages: 1,
+          logicalPageEvidence: "physical-entry" as const,
+          spreadStatus: "single" as const,
+          fullBleed: false,
+        };
+      };
+      const decoded = await decodePage(entry.bytes, pixelBudget);
       if (!decoded.ok) {
         const error = unit + "/" + entry.name + ": " + decoded.error;
         errors.push(error);
+        const logical = logicalFor(0, entry.name);
         sourcePages.push({
           unit,
           pageIndex,
@@ -1838,6 +2044,9 @@ export async function measureMangaQuality(
           error: decoded.error,
           pageEquivalents: [],
           fingerprints: [],
+          logicalPages: logical.logicalPages,
+          logicalPageEvidence: logical.logicalPageEvidence,
+          spreadStatus: logical.spreadStatus,
         });
         unitProcessed.push({
           unit,
@@ -1862,6 +2071,7 @@ export async function measureMangaQuality(
         pageIndex,
         orientation: page.info.orientation,
       });
+      const logical = logicalFor(pageEquivalents.length, entry.name);
       const fingerprints = pageEquivalents.map((geometry) => computeFingerprint(page, geometry.box));
       for (let i = 0; i < pageEquivalents.length; i++) {
         fingerprintCache.set(unit + "|" + pageIndex + "|" + pageEquivalents[i].pageEquivalentIndex, fingerprints[i]);
@@ -1875,6 +2085,9 @@ export async function measureMangaQuality(
         decoded: page.info,
         pageEquivalents,
         fingerprints,
+        logicalPages: logical.logicalPages,
+        logicalPageEvidence: logical.logicalPageEvidence,
+        spreadStatus: logical.spreadStatus,
       });
       const processedPage: ProcessedPage = {
         unit,
@@ -1901,6 +2114,22 @@ export async function measureMangaQuality(
       }
     }
     processed.set(unit, unitProcessed);
+  }
+
+  const logicalPageByUnit = new Map<number, number>();
+  for (const page of sourcePages) {
+    logicalPageByUnit.set(page.unit, (logicalPageByUnit.get(page.unit) ?? 0) + page.logicalPages);
+  }
+  if (unitsMatchManifest) {
+    for (const unit of targetUnits) {
+      if (
+        manifestLogicalMap.has(unit) &&
+        (logicalPageByUnit.get(unit) ?? 0) !== manifestLogicalMap.get(unit)
+      ) {
+        logicalCountsMatchManifest = false;
+        break;
+      }
+    }
   }
 
   // Build page-equivalent selection list (per-chapter 0-based index).
@@ -1961,7 +2190,7 @@ export async function measureMangaQuality(
         errors.push(unit + "/" + key + ": sample source missing");
         continue;
       }
-      const decoded = await decodePage(entry.bytes);
+      const decoded = await decodePage(entry.bytes, pixelBudget);
       if (!decoded.ok) {
         errors.push(unit + "/" + entry.name + ": " + decoded.error);
         continue;
@@ -2037,17 +2266,28 @@ export async function measureMangaQuality(
     unitMeasurements.push({
       unit,
       pageCount: entriesByUnit.get(unit)?.length ?? 0,
+      logicalPageCount: logicalPageByUnit.get(unit) ?? 0,
       pageEquivalents: geometryCount,
       measuredPageEquivalents: unitPages.length,
       metrics: aggregated.metrics,
     });
   }
   const overallMetrics = completeMetrics ? aggregateOverallMetrics(unitMeasurements) : undefined;
+  const logicalPageCount = sourcePages.reduce((sum, page) => sum + page.logicalPages, 0);
+  const fullBleedSpreadEntries = sourcePages.filter(
+    (page) =>
+      page.spreadStatus === "label-spread-full-bleed" ||
+      page.spreadStatus === "verified-spread-full-bleed",
+  ).length;
 
   const measurement: MangaQualityMeasurement = {
     scope,
     pageCount: pageEntries.length,
+    physicalEntryCount: pageEntries.length,
     validPageCount,
+    logicalPageCount,
+    fullBleedSpreadEntries,
+    decodedPixels: pixelBudget.decodedPixels,
     pageEquivalents: totalPageEquivalents,
     measuredPageEquivalents: pageMeasurements.length,
     selectedPageEquivalents: selectedInputs
@@ -2084,26 +2324,39 @@ export async function measureMangaQuality(
     edition.mappingVerified === true;
   const editionEquivalent =
     Boolean(editionId) && edition.equivalentToTarget === true && idMapped;
+  const editionContradiction =
+    edition.contradiction === true ||
+    (edition.equivalentToTarget === false &&
+      Boolean(editionId) &&
+      Boolean(targetEditionId) &&
+      editionId !== targetEditionId);
   const editionReason = !editionId
     ? "edition id missing"
-    : edition.equivalentToTarget !== true
-      ? "edition equivalence not verified"
-      : !idMapped
-        ? "distinct edition mapping not verified"
-        : undefined;
+    : editionContradiction
+      ? "explicit distinct edition contradiction"
+      : edition.equivalentToTarget !== true
+        ? "edition equivalence not verified"
+        : !idMapped
+          ? "distinct edition mapping not verified"
+          : undefined;
 
   const languageValue = (edition.language ?? "").toLowerCase();
   const languageEnglish =
     edition.languageVerified === true &&
     (languageValue === "en" || languageValue.startsWith("en-"));
+  const languageContradiction = edition.languageVerified === true && !languageEnglish;
   const languageReason = languageEnglish
     ? undefined
-    : "English artifact language not verified (listing tags are claims)";
+    : languageContradiction
+      ? "verified artifact language is not English"
+      : "English artifact language not verified (listing tags are claims)";
 
   const identityVerified = input.identity?.verified === true;
   const identityReason = identityVerified
     ? undefined
-    : input.identity?.note ?? "series/run identity not verified";
+    : input.identity?.contradiction === true
+      ? "explicit identity contradiction"
+      : input.identity?.note ?? "series/run identity not verified";
 
   const archiveMode = Boolean(input.archive);
   const archiveIntegrityOk =
@@ -2131,29 +2384,31 @@ export async function measureMangaQuality(
     allPagesDecoded &&
     pageEntries.length > 0 &&
     unitsMatchManifest &&
-    countsMatchManifest;
+    countsMatchManifest &&
+    logicalCountsMatchManifest;
   const pagesReason = !allPagesDecoded
     ? errors.length
       ? errors.slice(0, 3).join("; ")
       : "not every page decoded"
     : !manifestValid
       ? "verified unit/page manifest missing"
-      : !unitsMatchManifest || !countsMatchManifest
-        ? "page count does not match verified unit manifest"
+      : !unitsMatchManifest || !countsMatchManifest || !logicalCountsMatchManifest
+        ? "physical/logical page count does not match verified unit manifest"
         : undefined;
 
   const coverageComplete =
     manifestValid &&
     unitsMatchManifest &&
     countsMatchManifest &&
+    logicalCountsMatchManifest &&
     unitsPresent.length > 0 &&
     targetUnits.length > 0;
   const coverageReason = !manifestValid
     ? "verified unit/page manifest missing"
     : !unitsMatchManifest
       ? "units do not match requested/manifest coverage"
-      : !countsMatchManifest
-        ? "page count does not match verified unit manifest"
+      : !countsMatchManifest || !logicalCountsMatchManifest
+        ? "physical/logical page count does not match verified unit manifest"
         : undefined;
 
   // Provenance facts.
@@ -2182,11 +2437,20 @@ export async function measureMangaQuality(
   // Page order: input fact, valid ComicInfo metadata, or archive order (low confidence).
   let pageOrder: MangaQualityVerification["pageOrder"];
   if (input.pageOrder) {
+    const orderContradiction =
+      input.pageOrder.contradiction === true ||
+      (input.pageOrder.verified === false &&
+        ((input.pageOrder.method ?? "archive-order") !== "archive-order" ||
+          /mismatch|misalign|reorder|insert|delete|conflict/i.test(input.pageOrder.reason ?? "")));
     pageOrder = {
       verified: input.pageOrder.verified === true,
       method: input.pageOrder.method ?? "archive-order",
       ...(input.pageOrder.verified !== true
-        ? { reason: input.pageOrder.reason ?? "page order not verified" }
+        ? {
+            reason:
+              input.pageOrder.reason ??
+              (orderContradiction ? "explicit page-order contradiction" : "page order not verified"),
+          }
         : input.pageOrder.reason
           ? { reason: input.pageOrder.reason }
           : {}),
@@ -2238,6 +2502,67 @@ export async function measureMangaQuality(
     };
   }
 
+  const pageOrderVerified =
+    pageOrder.verified === true &&
+    ["comicinfo", "page-metadata", "fingerprint-alignment", "archive-order"].includes(
+      pageOrder.method,
+    );
+  const pageOrderContradiction =
+    (input.pageOrder?.contradiction === true) ||
+    (pageOrder.verified === false &&
+      (pageOrder.method !== "archive-order" ||
+        /mismatch|misalign|reorder|insert|delete|conflict/i.test(pageOrder.reason ?? ""))) ||
+    Boolean(fingerprintAlignment && !fingerprintAlignment.aligned);
+  const pageContradiction =
+    errors.length > 0 ||
+    (pageEntries.length > 0 && validPageCount !== pageEntries.length) ||
+    (manifestValid && (!countsMatchManifest || !logicalCountsMatchManifest)) ||
+    (loaded.suppliedFileShaMismatch === true);
+  const integrityContradiction =
+    errors.length > 0 ||
+    loaded.archiveOpened === false ||
+    loaded.suppliedFileShaMismatch === true ||
+    (archiveMode && loaded.crcVerified !== true) ||
+    (pageEntries.length > 0 && validPageCount !== pageEntries.length);
+  const provenanceContradiction =
+    loaded.suppliedFileShaMismatch === true ||
+    loaded.errors.some((item) => /sha256 mismatch|file-sha-mismatch/i.test(item));
+  const gateStates: NonNullable<MangaQualityVerification["gateStates"]> = {
+    identity: identityVerified
+      ? "pass"
+      : input.identity?.contradiction === true
+        ? "contradiction"
+        : "unknown",
+    languageEnglish: languageEnglish
+      ? "pass"
+      : languageContradiction
+        ? "contradiction"
+        : "unknown",
+    editionEquivalent: editionEquivalent
+      ? "pass"
+      : editionContradiction
+        ? "contradiction"
+        : "unknown",
+    coverageComplete: coverageComplete
+      ? "pass"
+      : manifestValid &&
+          (!unitsMatchManifest || !countsMatchManifest || !logicalCountsMatchManifest)
+        ? "contradiction"
+        : "unknown",
+    pagesComplete: pagesComplete ? "pass" : pageContradiction ? "contradiction" : "unknown",
+    integrityValid: integrityValid
+      ? "pass"
+      : integrityContradiction
+        ? "contradiction"
+        : "unknown",
+    pageOrderVerified: pageOrderVerified
+      ? "pass"
+      : pageOrderContradiction
+        ? "contradiction"
+        : "unknown",
+    provenanceHash: hashPresent ? "pass" : provenanceContradiction ? "contradiction" : "unknown",
+  };
+
   const verification: MangaQualityVerification = {
     identity: {
       verified: identityVerified,
@@ -2270,6 +2595,7 @@ export async function measureMangaQuality(
       complete: pagesComplete,
       pageCount: pageEntries.length,
       validPageCount,
+      logicalPageCount,
       ...(pagesReason ? { reason: pagesReason } : {}),
     },
     integrity: {
@@ -2290,6 +2616,7 @@ export async function measureMangaQuality(
       ...(input.provenance?.acquiredAt ? { acquiredAt: input.provenance.acquiredAt } : {}),
       ...(provenanceReason ? { reason: provenanceReason } : {}),
     },
+    gateStates,
   };
 
   const evidence: MangaQualityEvidence = {

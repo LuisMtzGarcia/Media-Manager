@@ -49,14 +49,22 @@ export type MangaQualityCriterionName = (typeof MANGA_QUALITY_CRITERIA)[number][
 export const MANGA_QUALITY_CRITICAL_FLAGS = [
   "upscale-suspect",
   "halo",
-  "denoise-suspect",
-  "moire",
   "compression-artifacts",
   "clipping",
+] as const;
+
+/** Provisional heuristics reported for advisory review only; never auto-block alone. */
+export const MANGA_QUALITY_ADVISORY_FLAGS = [
+  "denoise-suspect",
+  "moire",
+  "ringing-suspect",
   "crop-risk",
 ] as const;
 
 export type MangaQualityCriticalFlag = (typeof MANGA_QUALITY_CRITICAL_FLAGS)[number];
+export type MangaQualityAdvisoryFlag = (typeof MANGA_QUALITY_ADVISORY_FLAGS)[number];
+export type MangaQualityFlag = MangaQualityCriticalFlag | MangaQualityAdvisoryFlag;
+export type MangaQualityGateState = "pass" | "unknown" | "contradiction";
 
 export const MANGA_QUALITY_GATE_NAMES = [
   "identity",
@@ -193,6 +201,7 @@ export type MangaListingInput = {
   issuer?: string;
   uploader?: string;
   language?: string;
+  category?: string;
   bytes?: number;
   seeders?: number;
   description?: string;
@@ -211,7 +220,14 @@ export type MangaQualityClaimEvidence = {
   provider: string;
   listingId: string;
   claimedSeries?: string;
+  /** Series/run year when the listing places a year before the chapter/volume marker. */
+  seriesYear?: number;
+  /** Compatibility alias for seriesYear; publication year is separate. */
   claimedYear?: number;
+  /** Publication/release year(s) after the unit marker or in trailing groups. */
+  publicationYear?: number;
+  publicationYearEnd?: number;
+  publicationYears: number[];
   digital: boolean;
   volume: boolean;
   batch: boolean;
@@ -233,38 +249,6 @@ export type MangaQualityClaimEvidence = {
   reasons: string[];
 };
 
-const NON_ENGLISH_TAGS = new Set([
-  "spanish",
-  "french",
-  "german",
-  "italian",
-  "portuguese",
-  "russian",
-  "japanese",
-  "korean",
-  "chinese",
-  "thai",
-  "vietnamese",
-  "indonesian",
-  "polish",
-  "turkish",
-  "arabic",
-  "hindi",
-  "multi",
-  "es",
-  "fr",
-  "de",
-  "it",
-  "pt",
-  "ru",
-  "jp",
-  "jpn",
-  "kr",
-  "kor",
-  "cn",
-  "zh",
-]);
-
 function normalizeSeriesText(value: string) {
   return value
     .normalize("NFKD")
@@ -279,64 +263,84 @@ function listingIdOf(listing: MangaListingInput) {
   return listing.id ?? listing.ref ?? "";
 }
 
-function languageTagsOf(name: string) {
+function addLanguageTagsFromText(value: string | undefined, tags: Set<string>) {
+  if (!value) return;
+  for (const rawPart of value.split(/[,;/|]/)) {
+    const token = rawPart.trim().toLowerCase();
+    if (!token) continue;
+    if (/\bnon[- ]english\b/.test(token)) {
+      tags.add("non-english");
+      continue;
+    }
+    if (/\b(?:english|en|eng)\b/.test(token)) {
+      tags.add("english");
+      continue;
+    }
+    if (/\braw\b/.test(token)) {
+      tags.add("raw");
+      continue;
+    }
+    const words = token.match(
+      /\b(?:spanish|french|german|italian|portuguese|russian|japanese|korean|chinese|thai|vietnamese|indonesian|polish|turkish|arabic|hindi|multi|es|fr|de|it|pt|ru|jp|jpn|kr|kor|cn|zh)\b/g,
+    );
+    if (words) for (const word of words) tags.add(word);
+  }
+}
+
+function languageTagsOf(name: string, listing: MangaListingInput) {
   const tags = new Set<string>();
   const groups = name.matchAll(/[\[(]([^\])]{1,120})[\])]/g);
   for (const match of groups) {
-    for (const part of match[1].split(/[,;/|]/)) {
-      const token = part.trim().toLowerCase();
-      if (token === "english" || token === "eng" || token === "en") tags.add("english");
-      else if (token === "raw") tags.add("raw");
-      else if (NON_ENGLISH_TAGS.has(token)) tags.add(token);
-    }
+    addLanguageTagsFromText(match[1], tags);
   }
   const standalone = name.match(/\b(english|spanish|french|german|italian|portuguese|russian|raw)\b/gi);
   for (const word of standalone ?? []) {
     const token = word.toLowerCase();
-    tags.add(token === "english" ? "english" : token === "raw" ? "raw" : token);
+    tags.add(token === "raw" ? "raw" : token === "english" ? "english" : token);
   }
+  addLanguageTagsFromText(listing.language, tags);
+  addLanguageTagsFromText(listing.category, tags);
   return [...tags].sort();
 }
 
-function parseSeriesAndYear(name: string) {
-  const withoutLeadingGroups = name.replace(/^(?:\s*\[[^\]]{1,100}\])+\s*/, "").trim();
-  const markers = [
-    /\bchapters?\b/i,
-    /\bch\.?\s*\d/i,
-    /\bc\s*\d/i,
-    /\bvol(?:ume)?\.?\s*\d/i,
-    /\bv\d{1,3}\b/i,
-    /\[batch\]/i,
-  ];
-  let markerIndex = withoutLeadingGroups.length;
-  for (const marker of markers) {
-    const match = marker.exec(withoutLeadingGroups);
-    if (match && match.index < markerIndex) markerIndex = match.index;
+type YearToken = { start: number; end: number; first: number; last: number };
+
+function findYearTokens(text: string) {
+  const tokens: YearToken[] = [];
+  // Explicitly parse parenthesized/bracketed 4-digit years (optionally a year range).
+  const pattern = /(\(|\[)(\d{4})(?:\s*-\s*(\d{4}))?(\)|\])/g;
+  for (const match of text.matchAll(pattern)) {
+    const opener = match[1];
+    const closer = match[4];
+    if ((opener === "(" && closer !== ")") || (opener === "[" && closer !== "]")) continue;
+    const first = Number(match[2]);
+    const last = match[3] !== undefined ? Number(match[3]) : first;
+    if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) continue;
+    tokens.push({
+      start: match.index ?? 0,
+      end: (match.index ?? 0) + match[0].length,
+      first,
+      last,
+    });
   }
-  let head = withoutLeadingGroups.slice(0, markerIndex);
-  head = head.replace(/\[[^\]]*\]/g, " ");
-  const yearMatch = /\((\d{4})\)/.exec(head);
-  const claimedYear = yearMatch ? Number(yearMatch[1]) : undefined;
-  if (yearMatch) head = head.slice(0, yearMatch.index) + head.slice(yearMatch.index + yearMatch[0].length);
-  head = head
-    .replace(/[\s\-–—:]+$/g, "")
-    .replace(/^[\s\-–—:]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return { claimedSeries: head || undefined, claimedYear };
+  return tokens;
 }
 
 /**
  * Extract only listing-name claims. Never returns a measured score. `v2` after
- * a chapter token is a revision claim, never a volume claim.
+ * or immediately before a chapter token (`Chapter 98 - v2`, `Chapter 98 (v2)`,
+ * `v2 Chapter 98`) is a revision claim, never a volume claim. Publication year
+ * `(2025)` after the unit is kept separate from series/run year `(2023)`
+ * before a chapter marker.
  */
 export function extractMangaClaims(listing: MangaListingInput): MangaQualityClaimEvidence {
   const originalName = listing.name.normalize("NFKC");
   const name = originalName.replace(/[–—−]/g, "-");
+  const noExt = name.replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "").trim();
   const reasons: string[] = [];
   const warnings: string[] = [];
 
-  const tags = languageTagsOf(name);
+  const tags = languageTagsOf(name, listing);
   const englishTag = tags.includes("english");
   const raw = tags.includes("raw");
   const nonEnglishTags = tags.filter((tag) => tag !== "english" && tag !== "raw");
@@ -346,11 +350,11 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
   if (language === "conflict") warnings.push("conflicting-language-tags");
   if (raw) warnings.push("raw-claim");
 
-  const digital = /\bdigital\b/i.test(name);
-  const batch = /\[batch\]|\bbatch\b/i.test(name);
-  const lossless = /\blossless\b/i.test(name);
-  const aiUpscale = /\bai[\s_-]*upscal(?:e|ed|ing)\b|\bai\b[^\]]{0,24}\bupscal/i.test(name);
-  const denoised = /\bdenois(?:e|ed|er|ing)\b/i.test(name);
+  const digital = /\bdigital\b/i.test(noExt);
+  const batch = /\[batch\]|\bbatch\b/i.test(noExt);
+  const lossless = /\blossless\b/i.test(noExt);
+  const aiUpscale = /\bai[\s_-]*upscal(?:e|ed|ing)\b|\bai\b[^\]]{0,24}\bupscal/i.test(noExt);
+  const denoised = /\bdenois(?:e|ed|er|ing)\b/i.test(noExt);
   if (lossless) warnings.push("lossless-claim");
   if (aiUpscale) warnings.push("ai-upscale-claim");
   if (denoised) warnings.push("denoised-claim");
@@ -359,35 +363,57 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
   const chapterRanges: MangaClaimRange[] = [];
   const revisions = new Set<number>();
   const occupied: { start: number; end: number }[] = [];
+  const revisionSpans: { start: number; end: number }[] = [];
+  const chapterStarts: number[] = [];
   const chapterPattern =
     /\b(?:chapters?|ch\.?|c)(?:\s*#?\s*)(\d{1,5}(?:\.\d+)?)(?:\s*(?:-|~|to)\s*(\d{1,5}(?:\.\d+)?))?/gi;
-  for (const match of name.matchAll(chapterPattern)) {
+  for (const match of noExt.matchAll(chapterPattern)) {
     const first = Number(match[1]);
     const last = match[2] !== undefined ? Number(match[2]) : undefined;
     if (!Number.isFinite(first)) continue;
     const start = match.index ?? 0;
-    let end = start + match[0].length;
+    const end = start + match[0].length;
+    chapterStarts.push(start);
+    occupied.push({ start, end });
     chapterNumbers.add(first);
     if (last !== undefined && Number.isFinite(last)) {
       chapterNumbers.add(last);
       if (last >= first) chapterRanges.push({ first, last });
     }
-    const trailingRevision = /^\s*v(\d{1,3})\b/i.exec(name.slice(end));
+    // Suffix revisions: Chapter 98 v2, Chapter 98 - v2, Chapter 98 (v2), Chapter 85v2.
+    const trailingRevision = /^\s*(?:[-:]\s*)?(?:\(\s*|\[\s*)?v(\d{1,3})(?:\s*\)|\s*\])?\b/i.exec(
+      noExt.slice(end),
+    );
     if (trailingRevision) {
       revisions.add(Number(trailingRevision[1]));
-      end += trailingRevision[0].length;
-      occupied.push({ start: end - trailingRevision[0].length + trailingRevision[0].indexOf("v"), end });
+      const relativeV = trailingRevision[0].toLowerCase().indexOf("v");
+      const revStart = end + relativeV;
+      const revEnd = end + trailingRevision[0].length;
+      revisionSpans.push({ start: revStart, end: revEnd });
+      occupied.push({ start: revStart, end: revEnd });
     }
-    occupied.push({ start, end: start + match[0].length });
-    // Use the tight span around chapter + trailing revision for overlap checks.
+  }
+  // Leading revisions: v2 Chapter 98, (v2) Chapter 98, [v2] Chapter 98.
+  for (const match of noExt.matchAll(
+    /(?:^|[\s\-:])(?:\(\s*|\[\s*)?v(\d{1,3})(?:\s*\)|\s*\])?\s+(?=(?:chapter|ch\.?)\s*\d)/gi,
+  )) {
+    const value = /v(\d{1,3})/i.exec(match[0]);
+    if (!value) continue;
+    const start = (match.index ?? 0) + match[0].toLowerCase().indexOf("v");
+    const end = (match.index ?? 0) + match[0].length;
+    revisions.add(Number(value[1]));
+    revisionSpans.push({ start, end });
     occupied.push({ start, end });
   }
 
   const overlapsOccupied = (start: number, end: number) =>
     occupied.some((span) => start < span.end && end > span.start);
+  const overlapsRevision = (start: number, end: number) =>
+    revisionSpans.some((span) => start < span.end && end > span.start);
 
   const volumeNumbers = new Set<number>();
   const volumeRanges: MangaClaimRange[] = [];
+  let earliestVolumeStart: number | undefined;
   const addVolume = (first: number, last?: number) => {
     if (!Number.isFinite(first) || first <= 0) return;
     volumeNumbers.add(first);
@@ -396,22 +422,48 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
       volumeRanges.push({ first, last });
     }
   };
-  for (const match of name.matchAll(/\bvol(?:ume)?\.?\s*(\d{1,3})(?:\s*(?:-|~|to)\s*(\d{1,3}))?/gi)) {
+  for (const match of noExt.matchAll(/\bvol(?:ume)?\.?\s*(\d{1,3})(?:\s*(?:-|~|to)\s*(\d{1,3}))?/gi)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
-    if (overlapsOccupied(start, end)) continue;
+    if (overlapsOccupied(start, end) || overlapsRevision(start, end)) continue;
+    if (earliestVolumeStart === undefined || start < earliestVolumeStart) earliestVolumeStart = start;
     addVolume(Number(match[1]), match[2] !== undefined ? Number(match[2]) : undefined);
   }
-  for (const match of name.matchAll(/\bv(\d{1,3})(?:\s*-\s*v?(\d{1,3}))?\b/gi)) {
+  for (const match of noExt.matchAll(/\bv(\d{1,3})(?:\s*-\s*v?(\d{1,3}))?\b/gi)) {
     const start = match.index ?? 0;
     const end = start + match[0].length;
-    if (overlapsOccupied(start, end)) continue;
-    // A trailing vN immediately after a chapter/cN token is a revision, not a volume.
-    if (/\b(?:chapters?|ch\.?|c)\s*#?\s*\d+(?:\.\d+)?\s*$/i.test(name.slice(0, start))) {
+    if (overlapsOccupied(start, end) || overlapsRevision(start, end)) continue;
+    if (/\b(?:chapters?|ch\.?|c)\s*#?\s*\d+(?:\.\d+)?\s*$/i.test(noExt.slice(0, start))) {
       revisions.add(Number(match[1]));
       continue;
     }
+    if (earliestVolumeStart === undefined || start < earliestVolumeStart) earliestVolumeStart = start;
     addVolume(Number(match[1]), match[2] !== undefined ? Number(match[2]) : undefined);
+  }
+
+  let standalone:
+    | { number: number; head: string; markerPosition: number }
+    | undefined;
+  if (!chapterStarts.length && volumeNumbers.size === 0 && volumeRanges.length === 0) {
+    const baseNoGroups = noExt
+      .replace(/^(?:\s*\[[^\]]{1,100}\])+\s*/, "")
+      .replace(/[\[(][^\])]*[\])]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const match = /^(.*?)[\s._-]+(\d{1,5}(?:\.\d+)?)$/.exec(baseNoGroups);
+    if (match) {
+      const numberValue = Number(match[2]);
+      const yearLike = /^(?:19|20)\d{2}$/.test(match[2]);
+      if (!yearLike && Number.isFinite(numberValue) && numberValue > 0) {
+        chapterNumbers.add(numberValue);
+        const foundAt = noExt.lastIndexOf(match[2]);
+        standalone = {
+          number: numberValue,
+          head: match[1].trim(),
+          markerPosition: foundAt >= 0 ? foundAt : noExt.length,
+        };
+      }
+    }
   }
 
   const claimedUnitsSet = new Set<number>();
@@ -431,7 +483,50 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
   const specialUnits = claimedUnits.filter((unit) => unit === 0 || !Number.isInteger(unit));
   if (specialUnits.length) warnings.push("special-unit-claim");
 
-  const { claimedSeries, claimedYear } = parseSeriesAndYear(name);
+  const chapterStart = chapterStarts.length ? Math.min(...chapterStarts) : undefined;
+  const seriesMarkerStart =
+    chapterStart !== undefined && earliestVolumeStart !== undefined
+      ? Math.min(chapterStart, earliestVolumeStart)
+      : chapterStart ?? earliestVolumeStart ?? standalone?.markerPosition;
+  const markerPosition = seriesMarkerStart;
+  const yearTokens = findYearTokens(noExt);
+  let seriesYear: number | undefined;
+  const publicationYears: number[] = [];
+  for (const token of yearTokens) {
+    if (markerPosition !== undefined && token.start < markerPosition) {
+      if (seriesYear === undefined) seriesYear = token.first;
+    } else {
+      publicationYears.push(token.first);
+      if (token.last !== token.first) publicationYears.push(token.last);
+    }
+  }
+  publicationYears.sort((a, b) => a - b);
+  let headRaw: string;
+  if (seriesMarkerStart !== undefined && (chapterStart !== undefined || earliestVolumeStart !== undefined)) {
+    headRaw = noExt.slice(0, seriesMarkerStart);
+  } else if (standalone) headRaw = standalone.head;
+  else {
+    headRaw = noExt
+      .replace(/^(?:\s*\[[^\]]{1,100}\])+\s*/, "")
+      .replace(/[\[(][^\])]*[\])]/g, " ");
+  }
+  let head = headRaw.replace(/\[[^\]]*\]/g, " ");
+  head = head
+    .replace(/\(\s*v\d{1,3}\s*\)/gi, " ")
+    .replace(/\[\s*v\d{1,3}\s*\]/gi, " ")
+    .replace(/\(\s*(?:19|20)\d{2}(?:\s*-\s*(?:19|20)\d{2})?\s*\)/g, " ");
+  head = head.replace(/(?:^|[\s\-:])\s*v\d{1,3}\s*$/i, " ");
+  head = head
+    .replace(/[\s\-–—:]+$/g, "")
+    .replace(/^[\s\-–—:]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const claimedSeries = head || undefined;
+  const claimedYear = seriesYear;
+  const publicationYear = publicationYears.length ? publicationYears[0] : undefined;
+  const publicationYearEnd = publicationYears.length
+    ? publicationYears[publicationYears.length - 1]
+    : undefined;
   const listingId = listingIdOf(listing);
   const volume = volumeNumbers.size > 0 || volumeRanges.length > 0;
 
@@ -446,12 +541,21 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
   if (aiUpscale) reasons.push("AI upscale claim is unverified provenance text");
   if (denoised) reasons.push("denoised claim is unverified provenance text");
   if (revisions.size) {
-    reasons.push("revision tag (for example v2 after a chapter) is not a volume or quality score");
+    reasons.push(
+      "revision tag (for example v2 after/before a chapter) is not a volume or quality score",
+    );
   }
   if (language === "conflict") reasons.push("conflicting language/RAW tags require review");
   else if (language === "non-english") reasons.push("explicit non-English/RAW claim");
   else if (language === "unknown") reasons.push("no English language claim present");
-  else reasons.push("English tag is a listing claim pending artifact verification");
+  else reasons.push("English tag/category is a listing claim pending artifact verification");
+  if (publicationYear !== undefined) {
+    reasons.push(
+      "publication year " +
+        publicationYear +
+        " is listing metadata, distinct from series/run year and not a quality signal",
+    );
+  }
 
   return {
     policy: MANGA_QUALITY_POLICY,
@@ -462,7 +566,11 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
     provider: listing.provider,
     listingId,
     claimedSeries,
-    claimedYear,
+    ...(seriesYear !== undefined ? { seriesYear } : {}),
+    ...(claimedYear !== undefined ? { claimedYear } : {}),
+    ...(publicationYear !== undefined ? { publicationYear } : {}),
+    ...(publicationYearEnd !== undefined ? { publicationYearEnd } : {}),
+    publicationYears,
     digital,
     volume,
     batch,
@@ -490,7 +598,10 @@ export type MangaListingRankOptions = {
   requestedUnits?: number[];
   targetSeries?: string;
   targetAliases?: string[];
+  /** Series/run year (not publication year). */
   targetYear?: number;
+  /** Optional publication-year check (distinct from series/run year). */
+  targetPublicationYear?: number;
   /** Defaults to true: this policy preselects English listings. */
   english?: boolean;
 };
@@ -555,10 +666,21 @@ export function rankMangaListing(
     }
   }
 
-  if (options.targetYear !== undefined && claims.claimedYear !== undefined) {
-    if (claims.claimedYear !== options.targetYear) {
+  if (options.targetYear !== undefined && claims.seriesYear !== undefined) {
+    if (claims.seriesYear !== options.targetYear) {
       disposition = "reject";
-      reasons.push("run-year mismatch: " + claims.claimedYear + " != " + options.targetYear);
+      reasons.push("series/run-year mismatch: " + claims.seriesYear + " != " + options.targetYear);
+    }
+  }
+  if (options.targetPublicationYear !== undefined && claims.publicationYears.length) {
+    if (!claims.publicationYears.includes(options.targetPublicationYear)) {
+      disposition = "reject";
+      reasons.push(
+        "publication-year mismatch: " +
+          claims.publicationYears.join(",") +
+          " does not include " +
+          options.targetPublicationYear,
+      );
     }
   }
 
@@ -1025,6 +1147,18 @@ export type MangaQualityDecodedPageInfo = {
   rotated: boolean;
 };
 
+export type MangaQualityLogicalPageEvidence =
+  | "verified-override"
+  | "page-label-range"
+  | "gutter-split"
+  | "physical-entry";
+
+export type MangaQualitySpreadStatus =
+  | "single"
+  | "gutter-split"
+  | "label-spread-full-bleed"
+  | "verified-spread-full-bleed";
+
 export type MangaQualitySourcePageEvidence = {
   unit: number;
   pageIndex: number;
@@ -1036,6 +1170,10 @@ export type MangaQualitySourcePageEvidence = {
   pageEquivalents: PageEquivalentGeometry[];
   /** 32x32 grayscale fingerprints aligned with pageEquivalents. */
   fingerprints: number[][];
+  /** Logical page count for this physical entry from explicit labels/verified evidence/gutter. */
+  logicalPages: number;
+  logicalPageEvidence: MangaQualityLogicalPageEvidence;
+  spreadStatus: MangaQualitySpreadStatus;
 };
 
 export type MangaQualityPageMeasurement = {
@@ -1054,7 +1192,10 @@ export type MangaQualityPageMeasurement = {
 
 export type MangaQualityUnitMeasurement = {
   unit: number;
+  /** Physical archive entries. */
   pageCount: number;
+  /** Logical pages from explicit labels/verified evidence/gutter splits. */
+  logicalPageCount: number;
   pageEquivalents: number;
   measuredPageEquivalents: number;
   metrics: MangaQualityAggregateMetrics | null;
@@ -1071,10 +1212,18 @@ export type MangaQualitySelectedPageEquivalent = {
 
 export type MangaQualityMeasurement = {
   scope: "full" | "sample";
+  /** Physical image entries. */
   pageCount: number;
+  physicalEntryCount: number;
   validPageCount: number;
+  /** Logical pages from explicit labels/verified evidence/gutter splits. */
+  logicalPageCount: number;
+  fullBleedSpreadEntries: number;
+  /** Geometry page-equivalents (spread regions after paper-gutter split). */
   pageEquivalents: number;
   measuredPageEquivalents: number;
+  /** Cumulative decoded pixels charged in this measurement (both decode passes when sampling). */
+  decodedPixels: number;
   selectedPageEquivalents: MangaQualitySelectedPageEquivalent[];
   sample?: { seedHash: string; minRequired: number; maxPerChapter: number };
   units: MangaQualityUnitMeasurement[];
@@ -1112,13 +1261,14 @@ export type MangaQualityVerification = {
     complete: boolean;
     targetUnits: number[];
     presentUnits: number[];
-    manifest?: { unit: number; pageCount: number }[];
+    manifest?: { unit: number; pageCount: number; logicalPageCount?: number }[];
     reason?: string;
   };
   pages: {
     complete: boolean;
     pageCount: number;
     validPageCount: number;
+    logicalPageCount?: number;
     reason?: string;
   };
   integrity: {
@@ -1144,6 +1294,8 @@ export type MangaQualityVerification = {
     acquiredAt?: string;
     reason?: string;
   };
+  /** Optional explicit per-gate pass/unknown/contradiction classification. */
+  gateStates?: Partial<Record<MangaQualityGateName, MangaQualityGateState>>;
 };
 
 export type MangaQualityEvidence = {
@@ -1180,21 +1332,31 @@ export type MangaQualityCriterion = {
 
 export type MangaQualityAssessment = {
   policy: typeof MANGA_QUALITY_POLICY;
-  status: "claim-only" | "ineligible" | "measured";
+  status: "claim-only" | "ineligible" | "unverified" | "measured";
   confidence: "claim" | "none" | "low" | "medium" | "high";
   gates: MangaQualityGates;
+  /** Every gate not in "pass" (compatibility; see gateStates/unknownGates/contradictionGates). */
   failedGates: MangaQualityGateName[];
-  evidenceLevel: "claim" | "measured" | "ineligible";
+  gateStates?: Record<MangaQualityGateName, MangaQualityGateState>;
+  unknownGates?: MangaQualityGateName[];
+  contradictionGates?: MangaQualityGateName[];
+  evidenceLevel: "claim" | "measured" | "ineligible" | "unverified";
   scope?: "full" | "sample";
   sample?: { selectedPageEquivalents: { unit: number; index: number }[]; seedHash: string };
   criteria?: MangaQualityCriterion[];
   /** Integer 0..10000, only when status === "measured". */
   score?: number;
+  /** All reported flags (critical + advisory). */
   flags: string[];
+  criticalFlags?: string[];
+  advisoryFlags?: string[];
   reasons: string[];
   profileHash?: string;
   editionId?: string;
   units?: number[];
+  physicalEntryCount?: number;
+  logicalPageCount?: number;
+  pageEquivalents?: number;
   claims?: MangaQualityClaimEvidence;
   tools?: MangaQualityToolVersions;
   metrics?: MangaQualityAggregateMetrics;
@@ -1254,7 +1416,9 @@ function validateMetrics(metrics: MangaQualityAggregateMetrics | undefined): met
 type DerivedCriteriaContext = {
   criteria: MangaQualityCriterion[];
   score: number;
-  flags: MangaQualityCriticalFlag[];
+  flags: MangaQualityFlag[];
+  criticalFlags: MangaQualityCriticalFlag[];
+  advisoryFlags: MangaQualityAdvisoryFlag[];
 };
 
 function deriveCriteria(metrics: MangaQualityAggregateMetrics): DerivedCriteriaContext {
@@ -1336,19 +1500,43 @@ function deriveCriteria(metrics: MangaQualityAggregateMetrics): DerivedCriteriaC
   }
   const score = clamp(Math.round(weighted), 0, 10000);
 
-  const flags: MangaQualityCriticalFlag[] = [];
-  if (pInterp >= 0.5) flags.push("upscale-suspect");
-  if (pHalo >= 0.5) flags.push("halo");
-  if (pDenoise >= 0.5) flags.push("denoise-suspect");
-  if (pMoire >= 0.5) flags.push("moire");
-  if (pBlock >= 0.5 || pRing >= 0.5) flags.push("compression-artifacts");
-  if (pClip >= 0.5) flags.push("clipping");
-  if (cropRisk >= anchors.cropRiskFlag) flags.push("crop-risk");
-  flags.sort();
-  return { criteria, score, flags };
+  const criticalFlags: MangaQualityCriticalFlag[] = [];
+  if (pInterp >= 0.5) criticalFlags.push("upscale-suspect");
+  if (pHalo >= 0.5) criticalFlags.push("halo");
+  if (pBlock >= 0.5) criticalFlags.push("compression-artifacts");
+  if (pClip >= 0.5) criticalFlags.push("clipping");
+  // Provisional heuristics stay advisory: reported and scored, but never the
+  // sole automatic-blocking flag until real authorized calibration exists.
+  const advisoryFlags: MangaQualityAdvisoryFlag[] = [];
+  if (pDenoise >= 0.5) advisoryFlags.push("denoise-suspect");
+  if (pMoire >= 0.5) advisoryFlags.push("moire");
+  if (pRing >= 0.5) advisoryFlags.push("ringing-suspect");
+  if (cropRisk >= anchors.cropRiskFlag) advisoryFlags.push("crop-risk");
+  criticalFlags.sort();
+  advisoryFlags.sort();
+  const flags: MangaQualityFlag[] = [...criticalFlags, ...advisoryFlags].sort();
+  return { criteria, score, flags, criticalFlags, advisoryFlags };
 }
 
-function claimOnlyAssessment(claims?: MangaQualityClaimEvidence): MangaQualityAssessment {
+function tieBreakFromEvidence(
+  evidence: MangaQualityEvidence | undefined,
+  units: number[],
+): { key: string; hash: string } {
+  const claims = evidence?.claims;
+  return mangaQualityTieBreakKey({
+    provider: evidence?.provenance?.provider ?? claims?.provider ?? "",
+    id: evidence?.provenance?.listingId ?? claims?.listingId ?? "",
+    infoHash: evidence?.provenance?.infoHash ?? "",
+    editionId: evidence?.editionId ?? "",
+    fileSha256: evidence?.fileSha256 ?? evidence?.provenance?.fileSha256 ?? "",
+    units,
+  });
+}
+
+function claimOnlyAssessment(
+  claims?: MangaQualityClaimEvidence,
+  tie?: { key: string; hash: string },
+): MangaQualityAssessment {
   const gates = emptyGates();
   const reasons = claims
     ? ["claim-only: listing text is not measured quality", ...claims.reasons]
@@ -1361,7 +1549,10 @@ function claimOnlyAssessment(claims?: MangaQualityClaimEvidence): MangaQualityAs
     failedGates: [],
     evidenceLevel: "claim",
     flags: [],
+    criticalFlags: [],
+    advisoryFlags: [],
     reasons: [...new Set(reasons)],
+    ...(tie ? { tieBreakKey: tie.key, tieBreakHash: tie.hash } : {}),
   };
   if (claims) assessment.claims = claims;
   return assessment;
@@ -1371,10 +1562,13 @@ function claimOnlyAssessment(claims?: MangaQualityClaimEvidence): MangaQualityAs
 function evaluateGates(evidence: MangaQualityEvidence): {
   gates: MangaQualityGates;
   failures: Partial<Record<MangaQualityGateName, string>>;
+  states: Record<MangaQualityGateName, MangaQualityGateState>;
 } {
   const v = evidence.verification;
   const failures: Partial<Record<MangaQualityGateName, string>> = {};
   const gates = emptyGates();
+  const measurement = evidence.measurement;
+  const explicit = v.gateStates ?? {};
 
   gates.identity = v.identity?.verified === true;
   if (!gates.identity) failures.identity = v.identity?.reason ?? "series/run identity not verified";
@@ -1396,6 +1590,7 @@ function evaluateGates(evidence: MangaQualityEvidence): {
   const presentUnits = [...new Set(v.coverage?.presentUnits ?? [])].sort((a, b) => a - b);
   const manifest = v.coverage?.manifest;
   const manifestMap = new Map<number, number>();
+  const manifestLogicalMap = new Map<number, number>();
   let manifestValid = Array.isArray(manifest) && manifest.length > 0;
   if (Array.isArray(manifest)) {
     for (const row of manifest) {
@@ -1403,11 +1598,16 @@ function evaluateGates(evidence: MangaQualityEvidence): {
         !Number.isFinite(row.unit) ||
         !Number.isInteger(row.pageCount) ||
         row.pageCount <= 0 ||
-        manifestMap.has(row.unit)
+        manifestMap.has(row.unit) ||
+        (row.logicalPageCount !== undefined &&
+          (!Number.isInteger(row.logicalPageCount) || row.logicalPageCount < row.pageCount))
       ) {
         manifestValid = false;
       } else {
         manifestMap.set(row.unit, row.pageCount);
+        if (row.logicalPageCount !== undefined) {
+          manifestLogicalMap.set(row.unit, row.logicalPageCount);
+        }
       }
     }
   }
@@ -1419,12 +1619,28 @@ function evaluateGates(evidence: MangaQualityEvidence): {
     targetUnits.every((unit, i) => unit === manifestUnits[i]) &&
     targetUnits.length === presentUnits.length &&
     targetUnits.every((unit, i) => unit === presentUnits[i]);
-  gates.coverageComplete = v.coverage?.complete === true && unitsMatch;
+  let manifestCountsMatch = unitsMatch;
+  let manifestLogicalMatch = unitsMatch;
+  if (measurement && unitsMatch) {
+    for (const unit of targetUnits) {
+      const measuredUnit = measurement.units.find((item) => item.unit === unit);
+      if (!measuredUnit || measuredUnit.pageCount !== manifestMap.get(unit)) {
+        manifestCountsMatch = false;
+      }
+      if (
+        manifestLogicalMap.has(unit) &&
+        measuredUnit?.logicalPageCount !== manifestLogicalMap.get(unit)
+      ) {
+        manifestLogicalMatch = false;
+      }
+    }
+  }
+  gates.coverageComplete =
+    v.coverage?.complete === true && manifestCountsMatch && manifestLogicalMatch;
   if (!gates.coverageComplete) {
     failures.coverageComplete = v.coverage?.reason ?? "verified unit/page manifest coverage not proven";
   }
 
-  const measurement = evidence.measurement;
   const measuredPageCount = measurement?.pageCount;
   const validPageCount = measurement?.validPageCount;
   const pagesGatesMatch =
@@ -1432,7 +1648,9 @@ function evaluateGates(evidence: MangaQualityEvidence): {
     (measuredPageCount !== undefined &&
       validPageCount !== undefined &&
       measuredPageCount === validPageCount &&
-      measurement.errors.length === 0);
+      measurement.errors.length === 0 &&
+      manifestCountsMatch &&
+      manifestLogicalMatch);
   gates.pagesComplete = v.pages?.complete === true && pagesGatesMatch;
   if (!gates.pagesComplete) failures.pagesComplete = v.pages?.reason ?? "page set incomplete or decode failed";
 
@@ -1462,7 +1680,37 @@ function evaluateGates(evidence: MangaQualityEvidence): {
     failures.provenanceHash = v.provenance?.reason ?? "provenance hashes/tool versions not recorded";
   }
 
-  return { gates, failures };
+  const reasonOf = (name: MangaQualityGateName) => failures[name] ?? "";
+  const contradictionFallback: Record<MangaQualityGateName, boolean> = {
+    identity: /mismatch|spin-off|other series|wrong series/i.test(reasonOf("identity")),
+    languageEnglish:
+      v.language?.verified === true && !(language === "en" || language.startsWith("en-")),
+    editionEquivalent:
+      /mismatch|distinct|not equivalent|different edition/i.test(reasonOf("editionEquivalent")),
+    coverageComplete:
+      manifestValid &&
+      (!unitsMatch || !manifestCountsMatch || !manifestLogicalMatch || (v.coverage?.complete === false && unitsMatch && !manifestCountsMatch)),
+    pagesComplete:
+      (measurement !== undefined &&
+        (measurement.pageCount !== measurement.validPageCount || measurement.errors.length > 0)) ||
+      (manifestValid && (!manifestCountsMatch || !manifestLogicalMatch)),
+    integrityValid:
+      /fail|mismatch|corrupt|unsafe|limit|decode|crc|unsupported/i.test(reasonOf("integrityValid")) ||
+      v.integrity?.archiveOpened === false,
+    pageOrderVerified:
+      v.pageOrder?.verified === false &&
+      (orderMethod !== "archive-order" ||
+        /mismatch|misalign|reorder|insert|delete|conflict/i.test(reasonOf("pageOrderVerified"))),
+    provenanceHash: /mismatch|invalid|tamper/i.test(reasonOf("provenanceHash")),
+  };
+  const states = {} as Record<MangaQualityGateName, MangaQualityGateState>;
+  for (const name of MANGA_QUALITY_GATE_NAMES) {
+    if (gates[name]) states[name] = "pass";
+    else if (explicit[name] === "contradiction") states[name] = "contradiction";
+    else if (explicit[name] === "unknown") states[name] = "unknown";
+    else states[name] = contradictionFallback[name] ? "contradiction" : "unknown";
+  }
+  return { gates, failures, states };
 }
 
 /**
@@ -1475,16 +1723,30 @@ export function assessMangaQuality(evidence: MangaQualityEvidence): MangaQuality
     throw Error("MANGA_QUALITY_POLICY_MISMATCH");
   }
   if (!evidence?.measurement) {
-    return claimOnlyAssessment(evidence?.claims);
+    const units = [
+      ...new Set(
+        (evidence?.targetUnits ?? []).filter((unit) => typeof unit === "number" && Number.isFinite(unit)),
+      ),
+    ].sort((a, b) => a - b);
+    return claimOnlyAssessment(evidence?.claims, tieBreakFromEvidence(evidence, units));
   }
 
   const measurement = evidence.measurement;
-  const { gates, failures } = evaluateGates(evidence);
+  const { gates, failures, states } = evaluateGates(evidence);
   const failedGates = MANGA_QUALITY_GATE_NAMES.filter((name) => !gates[name]);
+  const unknownGates = MANGA_QUALITY_GATE_NAMES.filter((name) => states[name] === "unknown");
+  const contradictionGates = MANGA_QUALITY_GATE_NAMES.filter(
+    (name) => states[name] === "contradiction",
+  );
+  const units = measurement.units.map((unit) => unit.unit).sort((a, b) => a - b);
+  const tie = tieBreakFromEvidence(evidence, units);
   const base = {
     policy: MANGA_QUALITY_POLICY,
     gates,
     failedGates,
+    gateStates: states,
+    unknownGates,
+    contradictionGates,
     scope: measurement.scope,
     ...(measurement.sample
       ? {
@@ -1498,7 +1760,12 @@ export function assessMangaQuality(evidence: MangaQualityEvidence): MangaQuality
         }
       : {}),
     ...(evidence.editionId ? { editionId: evidence.editionId } : {}),
-    units: measurement.units.map((unit) => unit.unit).sort((a, b) => a - b),
+    units,
+    physicalEntryCount: measurement.physicalEntryCount,
+    logicalPageCount: measurement.logicalPageCount,
+    pageEquivalents: measurement.pageEquivalents,
+    tieBreakKey: tie.key,
+    tieBreakHash: tie.hash,
     ...(evidence.claims ? { claims: evidence.claims } : {}),
     tools: measurement.toolVersions,
   };
@@ -1510,14 +1777,23 @@ export function assessMangaQuality(evidence: MangaQualityEvidence): MangaQuality
     if (!validateMetrics(measurement.metrics)) {
       reasons.push("measurement: aggregate metrics unavailable or non-finite");
     }
+    const unverified = contradictionGates.length === 0;
+    if (unverified && unknownGates.length) {
+      reasons.push("unknown/unverified gates require review; no score or automatic upgrade");
+    }
+    if (!unverified) {
+      reasons.push("explicit contradiction or integrity failure: " + contradictionGates.join(", "));
+    }
     const hashable = { ...evidence };
     delete hashable.claims;
     const assessment: MangaQualityAssessment = {
       ...base,
-      status: "ineligible",
+      status: unverified ? "unverified" : "ineligible",
       confidence: "none",
-      evidenceLevel: "ineligible",
+      evidenceLevel: unverified ? "unverified" : "ineligible",
       flags: [],
+      criticalFlags: [],
+      advisoryFlags: [],
       reasons: [...new Set(reasons)],
       profileHash: mangaQualityCanonicalHash(hashable),
     };
@@ -1554,23 +1830,26 @@ export function assessMangaQuality(evidence: MangaQualityEvidence): MangaQuality
     if (confidence === "high") confidence = "medium";
     reasons.push("confidence capped at medium: full scope did not measure every page-equivalent");
   }
+  if (measurement.fullBleedSpreadEntries > 0) {
+    if (confidence === "high") confidence = "medium";
+    reasons.push(
+      "confidence capped at medium: full-bleed spread page count uses explicit page labels/verified evidence and art was not split by aspect guess",
+    );
+  }
   if (measurement.errors.length) {
     confidence = "low";
     reasons.push("confidence capped at low: measurement errors recorded");
   }
   if (derived.flags.length) reasons.push("flags: " + derived.flags.join(", "));
+  if (derived.advisoryFlags.length) {
+    reasons.push(
+      "advisory flags (provisional heuristics; review/calibration only, not sole auto-blocker): " +
+        derived.advisoryFlags.join(", "),
+    );
+  }
 
   const hashable = { ...evidence };
   delete hashable.claims;
-  const keyInput = {
-    provider: evidence.provenance.provider ?? "",
-    id: evidence.provenance.listingId ?? "",
-    infoHash: evidence.provenance.infoHash ?? "",
-    editionId: evidence.editionId ?? "",
-    fileSha256: evidence.fileSha256 ?? "",
-    units: base.units ?? [],
-  };
-  const tie = mangaQualityTieBreakKey(keyInput);
   const assessment: MangaQualityAssessment = {
     ...base,
     status: "measured",
@@ -1579,11 +1858,11 @@ export function assessMangaQuality(evidence: MangaQualityEvidence): MangaQuality
     criteria: derived.criteria,
     score: derived.score,
     flags: derived.flags,
+    criticalFlags: derived.criticalFlags,
+    advisoryFlags: derived.advisoryFlags,
     reasons: [...new Set(reasons)],
     profileHash: mangaQualityCanonicalHash(hashable),
     metrics,
-    tieBreakKey: tie.key,
-    tieBreakHash: tie.hash,
   };
   if (measurement.scope === "full") delete assessment.sample;
   return assessment;
@@ -1625,15 +1904,44 @@ const CONFIDENCE_RANK: Record<MangaQualityAssessment["confidence"], number> = {
 };
 
 function criticalFlagsOf(assessment: MangaQualityAssessment) {
-  return assessment.flags.filter((flag) =>
-    (MANGA_QUALITY_CRITICAL_FLAGS as readonly string[]).includes(flag),
-  );
+  const critical = new Set<string>(assessment.criticalFlags ?? []);
+  for (const flag of assessment.flags ?? []) {
+    if ((MANGA_QUALITY_CRITICAL_FLAGS as readonly string[]).includes(flag)) critical.add(flag);
+  }
+  return [...critical].sort();
+}
+
+function advisoryFlagsOf(assessment: MangaQualityAssessment) {
+  const advisory = new Set<string>(assessment.advisoryFlags ?? []);
+  for (const flag of assessment.flags ?? []) {
+    if ((MANGA_QUALITY_ADVISORY_FLAGS as readonly string[]).includes(flag)) advisory.add(flag);
+  }
+  return [...advisory].sort();
+}
+
+function assessmentTieBreakHash(assessment: MangaQualityAssessment) {
+  if (assessment.tieBreakHash) return assessment.tieBreakHash;
+  if (assessment.tieBreakKey) return sha256Hex(assessment.tieBreakKey);
+  // Canonical fallback for externally supplied assessments lacking a hash/key.
+  return mangaQualityCanonicalHash({
+    policy: assessment.policy,
+    status: assessment.status,
+    confidence: assessment.confidence,
+    editionId: assessment.editionId ?? "",
+    units: [...new Set(assessment.units ?? [])].sort((a, b) => a - b),
+    profileHash: assessment.profileHash ?? "",
+    score: assessment.score ?? null,
+    flags: [...(assessment.flags ?? [])].sort(),
+    provider: assessment.claims?.provider ?? "",
+    listingId: assessment.claims?.listingId ?? "",
+  });
 }
 
 /**
- * Deterministic ordering for new measured candidates without an incumbent:
- * score desc, confidence high>medium>low, fewer critical flags, then ascending
- * tie-break SHA-256. Claim-only/ineligible candidates never enter measured ranking.
+ * Deterministic ordering for candidates without an incumbent: measured score
+ * desc, confidence high>medium>low, fewer critical flags, then ascending
+ * tie-break SHA-256. Non-measured candidates (claim-only/unverified/ineligible)
+ * still order deterministically by canonical tie key, never by input order.
  */
 export function compareMangaCandidates(a: MangaQualityAssessment, b: MangaQualityAssessment) {
   const aMeasured = a.status === "measured" && typeof a.score === "number";
@@ -1644,8 +1952,8 @@ export function compareMangaCandidates(a: MangaQualityAssessment, b: MangaQualit
   if (conf !== 0) return conf;
   const flagDelta = criticalFlagsOf(a).length - criticalFlagsOf(b).length;
   if (flagDelta !== 0) return flagDelta;
-  const aKey = a.tieBreakHash ?? "";
-  const bKey = b.tieBreakHash ?? "";
+  const aKey = assessmentTieBreakHash(a);
+  const bKey = assessmentTieBreakHash(b);
   if (aKey < bKey) return -1;
   if (aKey > bKey) return 1;
   return 0;
@@ -1693,23 +2001,42 @@ export function compareMangaQuality(
     });
   }
 
-  // 1. Candidate failed hard gates -> reject (no score invented).
-  if (
-    candidate.status === "ineligible" ||
-    (candidate.status !== "claim-only" && candidate.failedGates.length > 0)
-  ) {
+  // 1. Explicit contradictions/integrity failure -> reject (no score invented).
+  const contradictionGates = candidate.contradictionGates ?? [];
+  if (candidate.status === "ineligible" || contradictionGates.length > 0) {
     return result({
       decision: "reject",
       reasons: [
-        "candidate failed hard gates: " +
-          (candidate.failedGates.join(", ") || candidate.reasons.join("; ") || "ineligible"),
+        "candidate failed explicit gate/integrity checks: " +
+          (contradictionGates.join(", ") ||
+            candidate.failedGates.join(", ") ||
+            candidate.reasons.join("; ") ||
+            "ineligible"),
       ],
       automatic: false,
     });
   }
 
-  // 2. Candidate has no measured profile (claim-only/unknown) -> review; never upgrade.
-  if (candidate.status !== "measured" || typeof candidate.score !== "number") {
+  // 2. Unknown/unverified gates -> review, never reject solely for missing proof and never auto-upgrade.
+  const unknownGates = candidate.unknownGates ?? [];
+  if (
+    candidate.status === "unverified" ||
+    unknownGates.length > 0 ||
+    (candidate.status !== "claim-only" && candidate.failedGates.length > 0)
+  ) {
+    return result({
+      decision: "review",
+      reasons: [
+        "candidate has unknown/unverified gates requiring review: " +
+          (unknownGates.join(", ") || candidate.failedGates.join(", ") || "verification incomplete"),
+        "no automatic upgrade without complete verified evidence",
+      ],
+      automatic: false,
+    });
+  }
+
+  // 3. Claim-only/no measured profile -> review; never upgrade from claims.
+  if (candidate.status === "claim-only" || candidate.status !== "measured" || typeof candidate.score !== "number") {
     return result({
       decision: "review",
       reasons: ["candidate has no measured profile (claim-only/unknown); never upgrade from claims"],
@@ -1717,12 +2044,31 @@ export function compareMangaQuality(
     });
   }
 
-  // 3. Installed absent -> install only if measured, complete, high confidence; else review.
+  // 4. Installed absent -> authorized first intake may install without incumbent
+  // comparison evidence, but never automatically with critical flags or incomplete confidence.
   if (!installed) {
+    const critical = criticalFlagsOf(candidate);
+    if (critical.length > 0) {
+      return result({
+        decision: "review",
+        reasons: [
+          "no installed profile; critical flag(s) block automatic install: " + critical.join(", "),
+          ...(advisoryFlagsOf(candidate).length
+            ? ["advisory flags only (review/calibration): " + advisoryFlagsOf(candidate).join(", ")]
+            : []),
+        ],
+        automatic: false,
+      });
+    }
     if (candidate.confidence === "high" && candidate.status === "measured") {
       return result({
         decision: "install",
-        reasons: ["no installed profile; high-confidence complete measured candidate eligible for install"],
+        reasons: [
+          "no installed profile/comparison baseline required for authorized first intake; high-confidence complete measured candidate eligible for install",
+          ...(advisoryFlagsOf(candidate).length
+            ? ["advisory flags only (review/calibration): " + advisoryFlagsOf(candidate).join(", ")]
+            : []),
+        ],
         automatic: true,
       });
     }
@@ -1830,6 +2176,7 @@ export function compareMangaQuality(
   }
 
   // 8. New critical flags on candidate that installed does not have.
+  // Advisory heuristic flags (moire/crop-risk/ringing/denoise) never block here alone.
   const installedCritical = new Set(criticalFlagsOf(installed));
   const newCritical = criticalFlagsOf(candidate).filter((flag) => !installedCritical.has(flag));
   if (newCritical.length) {
