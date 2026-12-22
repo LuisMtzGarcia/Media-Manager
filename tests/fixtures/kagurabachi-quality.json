@@ -1,0 +1,1661 @@
+{
+  "schemaVersion": 1,
+  "fixture": "kagurabachi-quality",
+  "series": {
+    "id": "manga:kagurabachi",
+    "name": "Kagurabachi",
+    "englishEditionClaim": true
+  },
+  "policy": "manga-quality/1",
+  "policyRef": "docs/MANGA-QUALITY.md",
+  "capturedAt": "2026-12-22",
+  "sanitization": {
+    "publicMetadataOnly": true,
+    "noMediaOrPageContent": true,
+    "noLocalPathsOrPrivateData": true,
+    "noDownloadsOrTorrentFetches": true,
+    "volatileTrackerStatsOmitted": true
+  },
+  "publicRefs": [
+    "https://nyaa.si/view/2106254",
+    "https://nyaa.si/view/2071904",
+    "https://nyaa.si/view/2188768"
+  ],
+  "listings": [
+    {
+      "key": "lucaz-2106254",
+      "provider": "nyaa",
+      "id": "2106254",
+      "publicRef": "https://nyaa.si/view/2106254",
+      "title": "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)",
+      "category": "Literature - English-translated",
+      "submitter": "LuCaZ",
+      "groupClaim": "LuCaZ",
+      "publishedAt": "2026-05-04T17:45:00Z",
+      "sizeText": "1.8 GiB",
+      "infoHash": "9bb188f2c1ef35b8ed79e01f4b6e260348010967",
+      "infoUrl": "https://www.viz.com/kagurabachi",
+      "description": "No description.",
+      "rootFolder": null,
+      "files": [
+        {
+          "name": "Kagurabachi 066 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 067 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 068 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 069 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 070 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 071 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 072 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 073 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 074 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 075 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 076 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 077 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "7.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 078 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 079 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 080 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 081 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 082 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 083 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 084 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 085 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 086 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.5 MiB"
+        },
+        {
+          "name": "Kagurabachi 087 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 088 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.5 MiB"
+        },
+        {
+          "name": "Kagurabachi 089 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 090 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 091 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 092 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 092.1 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 093 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 094 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 095 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 096 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "7.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 097 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 098 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.5 MiB"
+        },
+        {
+          "name": "Kagurabachi 099 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 100 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 101 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 102 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 103 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 104 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 105 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 106 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 107 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 108 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "6.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 109 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 110 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "6.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 111 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 112 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 112.1 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 113 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 114 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 115 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 116 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 117 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 118 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 119 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "5.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 120 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "7.3 MiB"
+        },
+        {
+          "name": "Kagurabachi v01 (2024) (Digital) (LuCaZ).cbz",
+          "sizeText": "215.0 MiB"
+        },
+        {
+          "name": "Kagurabachi v02 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "224.5 MiB"
+        },
+        {
+          "name": "Kagurabachi v03 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "190.7 MiB"
+        },
+        {
+          "name": "Kagurabachi v04 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "216.8 MiB"
+        },
+        {
+          "name": "Kagurabachi v05 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "235.7 MiB"
+        },
+        {
+          "name": "Kagurabachi v06 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "257.9 MiB"
+        },
+        {
+          "name": "Kagurabachi v07 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "216.9 MiB"
+        }
+      ],
+      "manifestCoverage": {
+        "fileCount": 64,
+        "volumeFiles": 7,
+        "volumes": [
+          "v01",
+          "v02",
+          "v03",
+          "v04",
+          "v05",
+          "v06",
+          "v07"
+        ],
+        "regularChapterFiles": 55,
+        "regularChapters": {
+          "from": 66,
+          "to": 120,
+          "count": 55
+        },
+        "extraChapterFiles": 2,
+        "extraChapterUnits": [
+          "92.1",
+          "112.1"
+        ],
+        "chapterUnitFileCount": 57,
+        "chapterRangeGaps": []
+      },
+      "claims": {
+        "untrustedListingClaims": true,
+        "digitalTagInFilenames": true,
+        "resolutionClaim": null,
+        "denoisingClaim": null,
+        "levelingClaim": null,
+        "spreadsClaim": null,
+        "note": "No description or resolution claims; (Digital) filename tags remain claims, not measured quality."
+      },
+      "revisionLikeMetadata": {
+        "revisionTags": [],
+        "v2OrRevisionFiles": [],
+        "pendingReplacement": false,
+        "notes": []
+      },
+      "expectedArtifactGates": {
+        "evidenceLevel": "claim-only",
+        "score": null,
+        "identity": "same-series-name-claimed; verify run/year against series metadata",
+        "languageEnglish": "unverified-listing-category-claim",
+        "editionEquivalent": "unverified-no-artifacts",
+        "coverageComplete": "unverified-no-artifacts",
+        "integrityValid": "unknown-no-download",
+        "pageOrderVerified": "unknown-no-download",
+        "provenanceHash": "listing-info-hash-present; artifact-file-hash-absent",
+        "automaticUpgradeEligible": false,
+        "decisionAtClaimOnly": "review"
+      }
+    },
+    {
+      "key": "1r0n-2071904",
+      "provider": "nyaa",
+      "id": "2071904",
+      "publicRef": "https://nyaa.si/view/2071904",
+      "title": "Kagurabachi v01-06 + 057-110 (2023-2026) (Digital) (1r0n)",
+      "category": "Literature - English-translated",
+      "submitter": "tsuna69",
+      "groupClaim": "1r0n",
+      "publishedAt": "2026-02-02T14:00:00Z",
+      "sizeText": "1.3 GiB",
+      "infoHash": "7e5339b57c66fb00a1ae80b67aed0893fd5b33c2",
+      "infoUrl": "https://www.viz.com/kagurabachi",
+      "descriptionSummary": "1r0n release description claims volumes and chapters of Kagurabachi with a resolution/processing table and a v01 p077 repair note. Prose says Volumes 1-5; title and manifest include v06.",
+      "rootFolder": null,
+      "files": [
+        {
+          "name": "Kagurabachi 057 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 058 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 058.1 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "1.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 059 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 060 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 061 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 062 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 063 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 064 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 065 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 066 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 067 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 068 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 069 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 070 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 071 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 072 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 073 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 074 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 075 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 076 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 077 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "5.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 078 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 079 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 080 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 081 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 082 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 083 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 084 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 085 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 086 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 087 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 088 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 089 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 090 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 091 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 092 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 092.1 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "name": "Kagurabachi 093 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 094 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.5 MiB"
+        },
+        {
+          "name": "Kagurabachi 095 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 096 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.3 MiB"
+        },
+        {
+          "name": "Kagurabachi 097 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 098 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 099 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 100 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 101 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        },
+        {
+          "name": "Kagurabachi 102 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.9 MiB"
+        },
+        {
+          "name": "Kagurabachi 103 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 104 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "name": "Kagurabachi 105 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.6 MiB"
+        },
+        {
+          "name": "Kagurabachi 106 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.5 MiB"
+        },
+        {
+          "name": "Kagurabachi 107 (2026) (Digital) (1r0n).cbz",
+          "sizeText": "4.0 MiB"
+        },
+        {
+          "name": "Kagurabachi 108 (2026) (Digital) (1r0n).cbz",
+          "sizeText": "3.8 MiB"
+        },
+        {
+          "name": "Kagurabachi 109 (2026) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi 110 (2026) (Digital) (1r0n).cbz",
+          "sizeText": "4.2 MiB"
+        },
+        {
+          "name": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+          "sizeText": "206.0 MiB"
+        },
+        {
+          "name": "Kagurabachi v02 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "215.9 MiB"
+        },
+        {
+          "name": "Kagurabachi v03 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "183.4 MiB"
+        },
+        {
+          "name": "Kagurabachi v04 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "201.7 MiB"
+        },
+        {
+          "name": "Kagurabachi v05 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "155.1 MiB"
+        },
+        {
+          "name": "Kagurabachi v06 (2026) (Digital) (1r0n).cbz",
+          "sizeText": "169.1 MiB"
+        }
+      ],
+      "manifestCoverage": {
+        "fileCount": 62,
+        "volumeFiles": 6,
+        "volumes": [
+          "v01",
+          "v02",
+          "v03",
+          "v04",
+          "v05",
+          "v06"
+        ],
+        "regularChapterFiles": 54,
+        "regularChapters": {
+          "from": 57,
+          "to": 110,
+          "count": 54
+        },
+        "extraChapterFiles": 2,
+        "extraChapterUnits": [
+          "58.1",
+          "92.1"
+        ],
+        "chapterUnitFileCount": 56,
+        "chapterRangeGaps": []
+      },
+      "claims": {
+        "untrustedListingClaims": true,
+        "digitalTagInFilenames": true,
+        "tableClaims": {
+          "volumes1to4": {
+            "resolutionClaim": "x2250",
+            "denoisingClaim": "yes",
+            "levelingClaim": "yes",
+            "spreadsClaim": "yes"
+          },
+          "volumes5to6": {
+            "resolutionClaim": "x2100",
+            "denoisingClaim": "N/A",
+            "levelingClaim": "yes",
+            "spreadsClaim": "yes"
+          },
+          "chapters057to110": {
+            "resolutionClaim": "x1145",
+            "denoisingClaim": "no",
+            "levelingClaim": "no",
+            "spreadsClaim": "yes"
+          }
+        },
+        "proseManifestMismatch": "Description prose says Volumes 1-5; title says v01-06 and manifest contains six volume files including v06. Selection must use verified manifest, not prose or title alone."
+      },
+      "revisionLikeMetadata": {
+        "revisionTags": [
+          "PRE"
+        ],
+        "revisionTagFiles": [
+          "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz"
+        ],
+        "v2OrRevisionFiles": [],
+        "pendingReplacement": true,
+        "pendingReplacementFile": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+        "notes": [
+          "v01 has p077 missing which has been temporarily fixed. It will be replaced when VIZ decides to fix it."
+        ]
+      },
+      "expectedArtifactGates": {
+        "evidenceLevel": "claim-only",
+        "score": null,
+        "identity": "same-series-name-claimed; verify run/year against series metadata",
+        "languageEnglish": "unverified-listing-category-claim",
+        "editionEquivalent": "unverified-no-artifacts; v01 has repair/pre-release tag warning",
+        "coverageComplete": "unverified-no-artifacts; verify v01 page 77 replacement and page count",
+        "integrityValid": "unknown-no-download",
+        "pageOrderVerified": "unknown-no-download",
+        "provenanceHash": "listing-info-hash-present; artifact-file-hash-absent",
+        "automaticUpgradeEligible": false,
+        "decisionAtClaimOnly": "review"
+      }
+    },
+    {
+      "key": "rillant-2188768",
+      "provider": "nyaa",
+      "id": "2188768",
+      "publicRef": "https://nyaa.si/view/2188768",
+      "title": "Kagurabachi v08-09 (2026) (Digital) (Rillant)",
+      "category": "Literature - English-translated",
+      "submitter": "Rillant",
+      "groupClaim": "Rillant",
+      "publishedAt": "2026-11-21T16:08:00Z",
+      "sizeText": "336.3 MiB",
+      "infoHash": "603ae6e43352a492a3a50e82d86aee10dff95314",
+      "infoUrl": "https://mangabaka.org/708",
+      "descriptionSummary": "Rillant listing describes an individual reupload of volumes previously included in batches to allow them to be searched, with a volume 8-9 processing table.",
+      "rootFolder": "Kagurabachi",
+      "files": [
+        {
+          "name": "Kagurabachi v08 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "144.3 MiB"
+        },
+        {
+          "name": "Kagurabachi v09 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "192.0 MiB"
+        }
+      ],
+      "manifestCoverage": {
+        "fileCount": 2,
+        "volumeFiles": 2,
+        "volumes": [
+          "v08",
+          "v09"
+        ],
+        "regularChapterFiles": 0,
+        "regularChapters": null,
+        "extraChapterFiles": 0,
+        "extraChapterUnits": [],
+        "chapterUnitFileCount": 0,
+        "chapterRangeGaps": null,
+        "chapterRangeMappingProvided": false
+      },
+      "claims": {
+        "untrustedListingClaims": true,
+        "digitalTagInFilenames": true,
+        "tableClaims": {
+          "volumes8to9": {
+            "resolutionClaim": "x2100",
+            "denoisingClaim": "no",
+            "levelingClaim": "yes",
+            "spreadsClaim": "yes"
+          }
+        },
+        "standaloneReupload": true,
+        "reuploadStatement": "This is an individual reupload of volumes previously included in batches (linked below) to allow for them to be searched.",
+        "note": "Reupload for discoverability is not evidence of a new edition, different scan, or measured quality."
+      },
+      "revisionLikeMetadata": {
+        "revisionTags": [],
+        "v2OrRevisionFiles": [],
+        "pendingReplacement": false,
+        "reuploadOfBatchesClaim": true,
+        "notes": [
+          "Standalone reupload of volumes previously included in batches; no chapter range or edition mapping is provided."
+        ]
+      },
+      "expectedArtifactGates": {
+        "evidenceLevel": "claim-only",
+        "score": null,
+        "identity": "same-series-name-claimed; verify run/year against series metadata",
+        "languageEnglish": "unverified-listing-category-claim",
+        "editionEquivalent": "unverified; volume-only standalone edition",
+        "coverageComplete": "unverified-no-artifacts; no chapter coverage claimed",
+        "integrityValid": "unknown-no-download",
+        "pageOrderVerified": "unknown-no-download",
+        "provenanceHash": "listing-info-hash-present; artifact-file-hash-absent",
+        "automaticUpgradeEligible": false,
+        "decisionAtClaimOnly": "review"
+      }
+    }
+  ],
+  "equivalentOverlaps": [
+    {
+      "id": "volume-1",
+      "unit": {
+        "kind": "volume",
+        "number": 1,
+        "normalized": "v01"
+      },
+      "exactSelections": [
+        {
+          "listingKey": "lucaz-2106254",
+          "name": "Kagurabachi v01 (2024) (Digital) (LuCaZ).cbz",
+          "sizeText": "215.0 MiB"
+        },
+        {
+          "listingKey": "1r0n-2071904",
+          "name": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+          "sizeText": "206.0 MiB"
+        }
+      ],
+      "classification": "same-claimed-volume-unit; edition-and-page-equivalence-unverified",
+      "claimOnlyDecision": "review",
+      "eligibleForFullMeasurementComparisonAfterGates": "conditional-on-page-77-and-edition-verification",
+      "gates": {
+        "identity": "pass-at-series-name-claim",
+        "languageEnglish": "claim-only",
+        "editionEquivalent": "review-required",
+        "coverageComplete": "unknown-no-artifacts",
+        "pagesComplete": "unknown-no-artifacts; 1r0n v01 p077 temporary repair",
+        "integrityValid": "unknown-no-artifacts",
+        "pageOrderVerified": "unknown-no-artifacts",
+        "provenanceHash": "listing-info-hash-only"
+      },
+      "reasons": [
+        "Both listings claim English digital volume 1 with the same series and volume number.",
+        "1r0n v01 filename has a (PRE) tag and its description says p077 is missing and temporarily fixed, pending replacement when VIZ fixes it.",
+        "Do not assume page 77 or edition content matches LuCaZ v01 until authorized artifacts pass page count, integrity, content/edition mapping and p077 alignment checks.",
+        "Listing size, (Digital), (PRE) and resolution claims are not measured quality; no score now."
+      ]
+    },
+    {
+      "id": "chapter-100",
+      "unit": {
+        "kind": "chapter",
+        "number": 100,
+        "normalized": "100"
+      },
+      "exactSelections": [
+        {
+          "listingKey": "lucaz-2106254",
+          "name": "Kagurabachi 100 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.4 MiB"
+        },
+        {
+          "listingKey": "1r0n-2071904",
+          "name": "Kagurabachi 100 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "3.7 MiB"
+        }
+      ],
+      "classification": "same-claimed-chapter-unit; edition-and-page-equivalence-unverified",
+      "claimOnlyDecision": "review",
+      "eligibleForFullMeasurementComparisonAfterGates": true,
+      "gates": {
+        "identity": "pass-at-series-name-and-chapter-number-claim",
+        "languageEnglish": "claim-only",
+        "editionEquivalent": "requires-artifact-verification",
+        "coverageComplete": "unknown-no-artifacts",
+        "pagesComplete": "unknown-no-artifacts",
+        "integrityValid": "unknown-no-artifacts",
+        "pageOrderVerified": "unknown-no-artifacts",
+        "provenanceHash": "listing-info-hash-only"
+      },
+      "reasons": [
+        "Both listings contain an exact standalone chapter 100 file with matching chapter unit and claim-compatible English category.",
+        "No measured profile exists; claim-only comparison returns review and never upgrades or installs automatically.",
+        "Only after both artifacts are authorized and pass full-coverage, integrity, page-order and edition-equivalence gates may pixels be compared."
+      ]
+    },
+    {
+      "id": "extra-chapter-092.1",
+      "unit": {
+        "kind": "extra-chapter",
+        "number": "92.1",
+        "normalized": "092.1"
+      },
+      "exactSelections": [
+        {
+          "listingKey": "lucaz-2106254",
+          "name": "Kagurabachi 092.1 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "listingKey": "1r0n-2071904",
+          "name": "Kagurabachi 092.1 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        }
+      ],
+      "classification": "same-claimed-fractional-extra-unit; not-chapter-92",
+      "claimOnlyDecision": "review",
+      "eligibleForFullMeasurementComparisonAfterGates": "conditional-on-requested-coverage-and-edition-mapping",
+      "gates": {
+        "identity": "fractional-extra-unit-must-not-collapse-to-92",
+        "languageEnglish": "claim-only",
+        "editionEquivalent": "requires-artifact-verification",
+        "coverageComplete": "unknown-no-artifacts",
+        "integrityValid": "unknown-no-artifacts",
+        "pageOrderVerified": "unknown-no-artifacts"
+      },
+      "reasons": [
+        "092.1 is a distinct extra/bonus chapter unit present in both listings; it is not equivalent to chapter 92.",
+        "Include only when the requested edition/coverage explicitly includes the extra chapter."
+      ]
+    }
+  ],
+  "sharedUnitUnion": {
+    "betweenListings": [
+      "lucaz-2106254",
+      "1r0n-2071904"
+    ],
+    "sharedVolumeUnits": [
+      "v01",
+      "v02",
+      "v03",
+      "v04",
+      "v05",
+      "v06"
+    ],
+    "sharedRegularChapterUnits": {
+      "from": 66,
+      "to": 110,
+      "count": 45
+    },
+    "sharedExtraChapterUnits": [
+      "92.1"
+    ],
+    "sharedFileSelectionsCount": 52,
+    "lucazOnly": {
+      "volumeUnits": [
+        "v07"
+      ],
+      "regularChapterUnits": {
+        "from": 111,
+        "to": 120,
+        "count": 10
+      },
+      "extraChapterUnits": [
+        "112.1"
+      ],
+      "fileSelectionsCount": 12
+    },
+    "oneR0nOnly": {
+      "volumeUnits": [],
+      "regularChapterUnits": {
+        "from": 57,
+        "to": 65,
+        "count": 9
+      },
+      "extraChapterUnits": [
+        "58.1"
+      ],
+      "fileSelectionsCount": 10
+    },
+    "note": "Shared unit numbers are candidate overlaps only. Every comparison still requires verified edition equivalence, complete pages, integrity, page order and provenance; all public listing evidence is claim-only."
+  },
+  "nonEquivalentSelections": [
+    {
+      "id": "rillant-v08-vs-other-listings",
+      "left": [
+        {
+          "listingKey": "rillant-2188768",
+          "name": "Kagurabachi v08 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "144.3 MiB"
+        }
+      ],
+      "right": "No volume 8 file exists in LuCaZ 2106254 (v01-v07) or 1r0n 2071904 (v01-v06).",
+      "classification": "not-comparable",
+      "expectedDecision": "not-comparable",
+      "reasons": [
+        "No same volume-unit counterpart in the other two listings.",
+        "Do not compare volume 8 to a chapter file or to volume 1-7."
+      ]
+    },
+    {
+      "id": "rillant-v09-vs-other-listings",
+      "left": [
+        {
+          "listingKey": "rillant-2188768",
+          "name": "Kagurabachi v09 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "192.0 MiB"
+        }
+      ],
+      "right": "No volume 9 file exists in LuCaZ 2106254 (v01-v07) or 1r0n 2071904 (v01-v06).",
+      "classification": "not-comparable",
+      "expectedDecision": "not-comparable",
+      "reasons": [
+        "No same volume-unit counterpart in the other two listings.",
+        "Do not compare volume 9 to a chapter file or to volume 1-7."
+      ]
+    },
+    {
+      "id": "rillant-v08-v09-vs-standalone-chapters",
+      "left": [
+        {
+          "listingKey": "rillant-2188768",
+          "name": "Kagurabachi v08 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "144.3 MiB"
+        },
+        {
+          "listingKey": "rillant-2188768",
+          "name": "Kagurabachi v09 (2026) (Digital) (Rillant).cbz",
+          "sizeText": "192.0 MiB"
+        }
+      ],
+      "right": "Standalone chapter files in LuCaZ/1r0n, including chapters 066-120 or any other chapter unit.",
+      "classification": "non-equivalent-edition-and-unit",
+      "expectedDecision": "not-comparable",
+      "reasons": [
+        "Rillant listing is a standalone individual reupload of volume files v08 and v09 and supplies no verified chapter-range or edition mapping.",
+        "A volume edition is not interchangeable with standalone chapter files; volume-only extras, layout and chapter mapping are unverified.",
+        "Per manga-quality/1 edition-equivalence and coverage gates, never compare or replace volume-vs-chapter editions automatically; route to review/not-comparable."
+      ]
+    }
+  ],
+  "extrasSelections": [
+    {
+      "unit": "58.1",
+      "exactSelections": [
+        {
+          "listingKey": "1r0n-2071904",
+          "name": "Kagurabachi 058.1 (2024) (Digital) (1r0n).cbz",
+          "sizeText": "1.7 MiB"
+        }
+      ],
+      "counterpartInOtherListings": null,
+      "classification": "fractional-extra-unit; one-sided",
+      "expectedGate": "distinct from chapter 58; absent from LuCaZ and Rillant; not comparable one-sided"
+    },
+    {
+      "unit": "92.1",
+      "exactSelections": [
+        {
+          "listingKey": "lucaz-2106254",
+          "name": "Kagurabachi 092.1 (2025) (Digital) (LuCaZ).cbz",
+          "sizeText": "4.1 MiB"
+        },
+        {
+          "listingKey": "1r0n-2071904",
+          "name": "Kagurabachi 092.1 (2025) (Digital) (1r0n).cbz",
+          "sizeText": "4.1 MiB"
+        }
+      ],
+      "counterpartInOtherListings": "1r0n-2071904",
+      "classification": "fractional-extra-unit; shared-candidate-overlap",
+      "expectedGate": "distinct from chapter 92; compare only when extra chapter is in verified requested coverage and same edition"
+    },
+    {
+      "unit": "112.1",
+      "exactSelections": [
+        {
+          "listingKey": "lucaz-2106254",
+          "name": "Kagurabachi 112.1 (2026) (Digital) (LuCaZ).cbz",
+          "sizeText": "3.8 MiB"
+        }
+      ],
+      "counterpartInOtherListings": null,
+      "classification": "fractional-extra-unit; one-sided",
+      "expectedGate": "distinct from chapter 112; absent from 1r0n and Rillant; not comparable one-sided"
+    }
+  ],
+  "revisionMetadata": {
+    "v2OrExplicitRevisionFilesPresent": false,
+    "policyExpectation": "Revision, reupload and quality tags such as PRE, Digital or resolution claims are claim-only. No revision, reupload or extra unit receives measured quality, automatic replacement, or inferred coverage without verified artifact evidence.",
+    "byListing": {
+      "lucaz-2106254": {
+        "revisionTags": [],
+        "explicitRevisions": [],
+        "pendingReplacement": false
+      },
+      "1r0n-2071904": {
+        "revisionTags": [
+          "PRE"
+        ],
+        "taggedFile": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+        "explicitRevisions": [],
+        "pendingReplacement": true,
+        "pendingReplacementFile": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+        "note": "v01 has p077 missing which has been temporarily fixed. It will be replaced when VIZ decides to fix it."
+      },
+      "rillant-2188768": {
+        "revisionTags": [],
+        "explicitRevisions": [],
+        "pendingReplacement": false,
+        "reuploadOfBatchesClaim": true,
+        "note": "Individual reupload of volumes previously included in batches for searchability; not proof of a different edition or improved quality."
+      }
+    }
+  },
+  "missingPageRepairNote": {
+    "listingKey": "1r0n-2071904",
+    "file": "Kagurabachi v01 (2024) (Digital) (1r0n) (PRE).cbz",
+    "quotedNote": "v01 has p077 missing which has been temporarily fixed. It will be replaced when VIZ decides to fix it.",
+    "pageNumber": 77,
+    "status": "temporary-repair-pending-future-replacement",
+    "resolved": false,
+    "affectedGates": [
+      "editionEquivalent",
+      "coverageComplete",
+      "pagesComplete",
+      "integrityValid",
+      "pageOrderVerified",
+      "provenanceHash"
+    ],
+    "expectedHandling": "Record as a provenance and page-completeness warning. Verify volume 1 page count, page ordering and page 77 against an authorized trusted copy or edition manifest before treating LuCaZ v01 and 1r0n v01 as equivalent. Claim-only decision is review; never auto-upgrade or replace from listing claims."
+  },
+  "expectedCoverageGates": {
+    "allListings": {
+      "evidenceLevel": "claim-only",
+      "measuredScore": null,
+      "mayAutoInstallOrUpgrade": false,
+      "decisionWhenClaimOnly": "review",
+      "identityGate": "require exact series Kagurabachi and verified run/year metadata; do not accept spin-offs or other series",
+      "languageGate": "English-translated category is a claim; require complete English artifact verification before score or replacement",
+      "editionGate": "same edition/translation content must be verified; volumes, chapters and extras are distinct units; volume-to-chapter mapping requires verified edition metadata",
+      "coverageGate": "use exact manifest files; never infer volume chapter ranges or page completeness from title/prose/description ranges",
+      "integrityGate": "require authorized archive/image CRC/checksum and full decode; not available from public metadata",
+      "pageOrderGate": "require verified natural/metadata order and fingerprint alignment for upgrade; not available from public metadata",
+      "provenanceGate": "require source listing/uploader/info hash plus artifact file hash and tool versions; listing info hash alone is insufficient for measured replacement"
+    },
+    "manifestExpectations": {
+      "lucaz-2106254": {
+        "fileCount": 64,
+        "volumeUnits": [
+          "v01",
+          "v02",
+          "v03",
+          "v04",
+          "v05",
+          "v06",
+          "v07"
+        ],
+        "regularChapterRange": {
+          "from": 66,
+          "to": 120,
+          "count": 55
+        },
+        "extraUnits": [
+          "92.1",
+          "112.1"
+        ],
+        "chapterUnitsCount": 57
+      },
+      "1r0n-2071904": {
+        "fileCount": 62,
+        "volumeUnits": [
+          "v01",
+          "v02",
+          "v03",
+          "v04",
+          "v05",
+          "v06"
+        ],
+        "regularChapterRange": {
+          "from": 57,
+          "to": 110,
+          "count": 54
+        },
+        "extraUnits": [
+          "58.1",
+          "92.1"
+        ],
+        "chapterUnitsCount": 56,
+        "proseManifestMismatch": "prose claims volumes 1-5; manifest and title include v06"
+      },
+      "rillant-2188768": {
+        "fileCount": 2,
+        "volumeUnits": [
+          "v08",
+          "v09"
+        ],
+        "regularChapterRange": null,
+        "extraUnits": [],
+        "chapterUnitsCount": 0
+      }
+    },
+    "unitSeparationExpectations": [
+      "Volume files are not equivalent to chapter files without a verified edition mapping.",
+      "Rillant v08-09 have no same-volume overlap in the other two listings and no chapter range mapping; they are not comparable to standalone chapters.",
+      "Fractional extras 058.1, 092.1 and 112.1 are distinct units and never substitute for chapters 58, 92 or 112.",
+      "Only 092.1 is present in both LuCaZ and 1r0n; 058.1 is 1r0n-only and 112.1 is LuCaZ-only."
+    ],
+    "overlapGateIds": [
+      "volume-1",
+      "chapter-100",
+      "extra-chapter-092.1"
+    ],
+    "nonEquivalentGateIds": [
+      "rillant-v08-vs-other-listings",
+      "rillant-v09-vs-other-listings",
+      "rillant-v08-v09-vs-standalone-chapters"
+    ]
+  },
+  "localChapter120": {
+    "series": "Kagurabachi",
+    "unit": 120,
+    "enrolledVolumeVerifiedBeforeRead": true,
+    "readOnly": true,
+    "artifactsFound": 2,
+    "artifactRoles": [
+      "managed-original-download",
+      "normalized-installed-cbz"
+    ],
+    "aggregateImageCountPerArtifact": 16,
+    "decodedImageCountPerArtifact": 16,
+    "decodeErrors": 0,
+    "dimensionCountsPerArtifact": [
+      {
+        "format": "jpeg",
+        "width": 784,
+        "height": 1145,
+        "count": 13
+      },
+      {
+        "format": "png",
+        "width": 1568,
+        "height": 1145,
+        "count": 3
+      }
+    ],
+    "widthRangePx": {
+      "min": 784,
+      "max": 1568
+    },
+    "heightRangePx": {
+      "min": 1145,
+      "max": 1145
+    },
+    "manifestPageCountInInstalledCopy": 16,
+    "sourceVsInstalledPagePayloads": {
+      "comparedImages": 16,
+      "identicalPayloadHashes": 16,
+      "sameOrder": true,
+      "relationship": "original and normalized installed copy of the same chapter 120 artifact"
+    },
+    "independentComparableAlternativeCopiesPresent": false,
+    "alternateChapter120CopiesInSurveyedPublicListings": false,
+    "notes": [
+      "Only aggregate page/image counts and dimensions were read locally; no media content or local paths are recorded.",
+      "The two local artifacts are same-source forms of chapter 120, not different scans; they do not provide a genuine quality comparison.",
+      "No pixel quality metrics, quality profile or score were computed."
+    ]
+  },
+  "truthfulComparisons": {
+    "scoresProduced": false,
+    "measuredComparisonsNow": [],
+    "claimOnlyNow": [
+      "All three public listings are claim-only metadata snapshots; none can produce a measured score or automatic upgrade/replacement."
+    ],
+    "candidateSameUnitComparisonsAfterAuthorizationAndFullGates": [
+      "LuCaZ chapter 100 vs 1r0n chapter 100 exact files; also shared regular chapters 066-110 and shared extra 092.1 if requested coverage includes them.",
+      "LuCaZ vs 1r0n volumes v02-v06 only if authorized artifacts prove same edition content, complete pages, integrity and order.",
+      "LuCaZ v01 vs 1r0n v01 is conditional and requires resolving the 1r0n (PRE)/p077 temporary-repair and edition-equivalence checks first."
+    ],
+    "notComparable": [
+      "Rillant v08 or v09 vs any LuCaZ/1r0n volume (no v08/v09 counterpart in those listings).",
+      "Rillant v08-09 standalone volumes vs standalone chapter files (volume-vs-chapter non-equivalence; no verified mapping).",
+      "Different chapter units (for example chapter 100 vs chapter 120).",
+      "Fractional extras vs base integer chapters (058.1 vs 58, 092.1 vs 92, 112.1 vs 112).",
+      "Local chapter 120 original vs normalized installed copy: same 16 page payloads in same order, not alternate scans."
+    ],
+    "localChapter120Conclusion": "No truly comparable alternate copy already exists locally or among these three public listings; the two local files are original/installed forms of the same LuCaZ chapter 120 source. No media quality comparison is possible without a separate authorized alternate copy."
+  },
+  "localChapter100ArtifactComparison": {
+    "capturedAt": "2026-12-22",
+    "policy": "manga-quality/1",
+    "readOnlyLocalVerification": {
+      "enrolledVolumeVerifiedBeforeRead": true,
+      "stagedArtifactSizesAndSha256MatchedRecoveryNote": true,
+      "servicesDbTorrentOrMediaWrites": 0,
+      "mediaOrPageContentCommitted": false,
+      "localPathsOrPrivateDataCommitted": false,
+      "pagesEmittedOrWritten": false
+    },
+    "authorizedStagedArtifacts": {
+      "lucaz": {
+        "publicId": "2106254",
+        "infoHash": "9bb188f2c1ef35b8ed79e01f4b6e260348010967",
+        "imageEntries": 17,
+        "logicalPagesFromLabels": 19,
+        "comicInfo": false,
+        "formats": [
+          {
+            "format": "jpeg",
+            "width": 784,
+            "height": 1145,
+            "count": 15
+          },
+          {
+            "format": "png",
+            "width": 1568,
+            "height": 1145,
+            "count": 2
+          }
+        ]
+      },
+      "oneR0n": {
+        "publicId": "2071904",
+        "infoHash": "7e5339b57c66fb00a1ae80b67aed0893fd5b33c2",
+        "imageEntries": 18,
+        "logicalPagesFromLabels": 20,
+        "comicInfo": false,
+        "formats": [
+          {
+            "format": "jpeg",
+            "width": 784,
+            "height": 1145,
+            "count": 16
+          },
+          {
+            "format": "jpeg",
+            "width": 1568,
+            "height": 1145,
+            "count": 2
+          }
+        ]
+      }
+    },
+    "independentAlignment": {
+      "method": "32x32 grayscale normalized correlation with monotonic greedy matching, independent of parser layout",
+      "matchedEntries": 17,
+      "monotonic": true,
+      "minCorrelation": 0.9998,
+      "maxCorrelation": 1,
+      "formatPairs": {
+        "jpeg->jpeg": 15,
+        "png->jpeg": 2
+      },
+      "unmatchedOneR0n": [
+        {
+          "format": "jpeg",
+          "width": 784,
+          "height": 1145,
+          "minLuma": 255,
+          "maxLuma": 255,
+          "meanLuma": 255,
+          "stdLuma": 0,
+          "blank": true,
+          "position": "extra blank page inserted after the 1r0n page 000; unmatched in LuCaZ"
+        }
+      ]
+    },
+    "actualPixelDifferences": {
+      "identicalPixelPairs": 15,
+      "pngToJpegSpreadPairs": 2,
+      "jpegToJpeg": {
+        "count": 15,
+        "maeRange": [
+          0,
+          0
+        ],
+        "maxAbsRange": [
+          0,
+          0
+        ],
+        "changedPixelFraction": 0,
+        "psnrDb": "inf"
+      },
+      "pngToJpegSpreads": {
+        "count": 2,
+        "maeRange": [
+          2.048,
+          2.1853
+        ],
+        "maxAbsRange": [
+          40,
+          44
+        ],
+        "comparisonSpace": "decoded and flattened to sRGB 8-bit after alpha removal",
+        "changedPixelFractionRange": [
+          0.4128,
+          0.4162
+        ],
+        "psnrDbRange": [
+          35.34,
+          35.85
+        ]
+      },
+      "note": "15 shared single-page JPEG payloads have identical decoded pixels between artifacts; differences are confined to the two PNG-vs-JPEG double-page entries. Container/format is not scored as a bonus."
+    },
+    "fullUnmodifiedArchives": {
+      "lucaz": {
+        "status": "ineligible",
+        "confidence": "none",
+        "score": null,
+        "failedGates": [
+          "languageEnglish",
+          "editionEquivalent",
+          "coverageComplete",
+          "pagesComplete"
+        ],
+        "pageCount": 17,
+        "validPageCount": 17,
+        "policyPageEquivalents": 17,
+        "pageOrderMethod": "archive-order",
+        "integrityValid": true,
+        "metrics": {
+          "acutance": 0.2947,
+          "hEq": 1145,
+          "edgeWidth": 1.6564,
+          "toneT": 0.0553,
+          "moireM": 3.9985,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0398,
+          "blockinessB": 0.086,
+          "ringingR": 0.1485,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4575,
+          "blackClip": 0.162,
+          "cropRisk": 0.6078
+        }
+      },
+      "oneR0n": {
+        "status": "ineligible",
+        "confidence": "none",
+        "score": null,
+        "failedGates": [
+          "languageEnglish",
+          "editionEquivalent",
+          "coverageComplete",
+          "pagesComplete"
+        ],
+        "pageCount": 18,
+        "validPageCount": 18,
+        "policyPageEquivalents": 18,
+        "pageOrderMethod": "archive-order",
+        "integrityValid": true,
+        "metrics": {
+          "acutance": 0.2941,
+          "hEq": 1145,
+          "edgeWidth": 1.6637,
+          "toneT": 0.0561,
+          "moireM": 3.915,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0403,
+          "blockinessB": 0.0815,
+          "ringingR": 0.1484,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4562,
+          "blackClip": 0.1591,
+          "cropRisk": 0.5741
+        },
+        "extraBlankPageIncludedInMetrics": true
+      },
+      "sharedAlignedMetrics": {
+        "lucaz": {
+          "acutance": 0.2947,
+          "hEq": 1145,
+          "edgeWidth": 1.6564,
+          "toneT": 0.0553,
+          "moireM": 3.9985,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0398,
+          "blockinessB": 0.086,
+          "ringingR": 0.1485,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4575,
+          "blackClip": 0.162,
+          "cropRisk": 0.6078
+        },
+        "oneR0n": {
+          "acutance": 0.2947,
+          "hEq": 1145,
+          "edgeWidth": 1.6594,
+          "toneT": 0.0553,
+          "moireM": 3.9985,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0407,
+          "blockinessB": 0.086,
+          "ringingR": 0.1485,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4549,
+          "blackClip": 0.162,
+          "cropRisk": 0.6078
+        }
+      },
+      "singlesMetrics": {
+        "lucaz": {
+          "acutance": 0.2934,
+          "hEq": 1145,
+          "edgeWidth": 1.6564,
+          "toneT": 0.0507,
+          "moireM": 3.9985,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0407,
+          "blockinessB": 0.0932,
+          "ringingR": 0.1482,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4575,
+          "blackClip": 0.1561,
+          "cropRisk": 0.6889
+        },
+        "oneR0n": {
+          "acutance": 0.2934,
+          "hEq": 1145,
+          "edgeWidth": 1.6564,
+          "toneT": 0.0507,
+          "moireM": 3.9985,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0407,
+          "blockinessB": 0.0932,
+          "ringingR": 0.1482,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.4575,
+          "blackClip": 0.1561,
+          "cropRisk": 0.6889
+        }
+      },
+      "spreadsMetrics": {
+        "lucaz": {
+          "acutance": 0.3171,
+          "hEq": 1145,
+          "edgeWidth": 1.65,
+          "toneT": 0.062,
+          "moireM": 4.3162,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0281,
+          "blockinessB": 0.0021,
+          "ringingR": 0.1749,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191,
+          "whiteClip": 0.3172,
+          "blackClip": 0.3848,
+          "cropRisk": 0
+        },
+        "oneR0n": {
+          "acutance": 0.3202,
+          "hEq": 1145,
+          "edgeWidth": 1.6955,
+          "toneT": 0.0637,
+          "moireM": 4.4443,
+          "chromaMoireC": 0,
+          "noiseN": 0,
+          "noiseFallback": false,
+          "haloH": 0.0357,
+          "blockinessB": 0.011,
+          "ringingR": 0.1876,
+          "chromaEdgeLagRatio": 0,
+          "contrastRange": 255,
+          "midContrast": 191.5,
+          "whiteClip": 0.29,
+          "blackClip": 0.3641,
+          "cropRisk": 0
+        }
+      },
+      "extraBlankOneR0nMetrics": {
+        "acutance": 0,
+        "hEq": 1145,
+        "edgeWidth": 1.8,
+        "toneT": 0.1,
+        "moireM": 0,
+        "chromaMoireC": 0,
+        "noiseN": 0,
+        "noiseFallback": false,
+        "haloH": 0,
+        "blockinessB": 0,
+        "ringingR": 0,
+        "chromaEdgeLagRatio": 0,
+        "contrastRange": 0,
+        "midContrast": -1,
+        "whiteClip": 1,
+        "blackClip": 0,
+        "cropRisk": 0
+      },
+      "decision": {
+        "installedLuCaZvsCandidateOneR0n": {
+          "decision": "reject",
+          "gain": null,
+          "automatic": false,
+          "preservesInstalled": true,
+          "reasons": [
+            "candidate failed hard gates: languageEnglish, editionEquivalent, coverageComplete, pagesComplete"
+          ]
+        },
+        "installedOneR0nvsCandidateLuCaZ": {
+          "decision": "reject",
+          "gain": null,
+          "automatic": false,
+          "preservesInstalled": true,
+          "reasons": [
+            "candidate failed hard gates: languageEnglish, editionEquivalent, coverageComplete, pagesComplete"
+          ]
+        },
+        "noScoreInvented": true,
+        "noAutomaticReplacement": true
+      },
+      "policyPageEquivalentLimitation": "Policy geometry split only when a uniform paper gutter column is detected; these real full-bleed double-page entries have no qualifying paper gutter so each remains one page-equivalent.",
+      "logicalPageLabels": {
+        "lucaz": {
+          "entries": 17,
+          "logicalPagesFromLabels": 19,
+          "spreadEntries": 2,
+          "policyPageEquivalents": 17
+        },
+        "oneR0n": {
+          "entries": 18,
+          "logicalPagesFromLabels": 20,
+          "spreadEntries": 2,
+          "policyPageEquivalents": 18
+        }
+      }
+    },
+    "chapter120EqualityControl": {
+      "artifactHashesMatchedRecoveryNote": true,
+      "imageEntriesPerArtifact": 16,
+      "logicalPagesFromLabels": 19,
+      "payloadHashesIdenticalSameOrder": true,
+      "internalPageNamesDiffer": true,
+      "measurementStatus": [
+        "ineligible",
+        "ineligible"
+      ],
+      "measurementMetricsEqual": true,
+      "pageMetricsEqualIgnoringEntryNames": true,
+      "geometryEqualIgnoringEntryNames": true,
+      "fingerprintsEqual": true,
+      "aggregateMetrics": {
+        "acutance": 0.2812,
+        "hEq": 1145,
+        "edgeWidth": 2.3636,
+        "toneT": 0.0862,
+        "moireM": 8.3747,
+        "chromaMoireC": 0,
+        "noiseN": 0,
+        "noiseFallback": false,
+        "haloH": 0.0886,
+        "blockinessB": 0.0186,
+        "ringingR": 0.2494,
+        "chromaEdgeLagRatio": 0,
+        "contrastRange": 255,
+        "midContrast": 188.5,
+        "whiteClip": 0.2773,
+        "blackClip": 0.1115,
+        "cropRisk": 0.0833
+      },
+      "scores": [
+        null,
+        null
+      ],
+      "profileHashesDifferOnlyWithArtifactIdentityAndNames": true,
+      "note": "Original and normalized installed chapter 120 CBZ have identical page payload hashes in the same order; decoded measurement metrics, geometry and fingerprints are identical. Both remain gate-ineligible in this comparison because in-artifact English/edition metadata was not verified; no score or replacement."
+    },
+    "uncertaintiesAndLimitationsObserved": [
+      "Full unmodified archives are ineligible because English/edition equivalence are claim-only in-artifact and no verified unit/page manifest is present; comparison is reject with no score and no automatic replacement.",
+      "1r0n contains one extra pure-white blank JPEG page (784x1145, min=max=255, std=0); it is reported unmatched and retained in full-archive metrics, never silently discarded.",
+      "Policy geometry requires a qualifying uniform paper gutter column to split a spread. The real full-bleed 1568x1145 double-page spreads have no such paper gutter, so policy page-equivalents are 17/18 (and 16/16 for chapter 120) while filename labels indicate 19/20 (and 19) logical pages; logical spread width must come from verified manifest/page metadata, not aspect ratio alone.",
+      "Provisional thresholds are uncalibrated on real manga: real chapter-100 metrics show high FFT moire proxy (about 4.0), cropRisk about 0.57-0.61 and ringing about 0.15; these heuristics can false-positive on real halftones/panel borders/full-bleed pages and would require owner review rather than automatic replacement.",
+      "No OCR or publisher in-artifact language metadata is available without a separate authorized check; listing English category/tags remain claims.",
+      "No-reference metrics cannot prove perceptual superiority, and 15/17 shared entries are pixel-identical anyway; the only observed pixel differences are PNG-vs-JPEG double-page encoding (MAE 2.05-2.19, max 40-44, PSNR 35.34-35.85)."
+    ]
+  }
+}
