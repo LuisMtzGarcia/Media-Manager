@@ -767,7 +767,9 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
   if (mangaPlan) {
     const ownedByUnit = new Map(effectiveOwned.map((entry) => [entry.unit, entry]));
     const installedByUnit = new Map(effectiveInstalled.map((entry) => [entry.unit, entry]));
+    const wanted = new Set(desired.units);
     for (const covered of mangaPlan.installedByUnit) {
+      if (!wanted.has(covered.unit)) continue;
       const edition = covered.editions.find((id) => editionById.has(id));
       const mapping = edition ? editionById.get(edition) : undefined;
       const existing = ownedByUnit.get(covered.unit);
@@ -867,7 +869,7 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       " · pending " +
       formatUnits(advice.pendingUnits) +
       " · missing " +
-      formatUnits(advice.missingUnits),
+      formatUnits(mangaPlan ? mangaPlan.missingUnits : advice.missingUnits),
   ];
   if (mangaPlan) {
     const publication = mangaPlan.publication;
@@ -887,6 +889,15 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
           publication.source +
           ") · " +
           status +
+          (mangaPlan.limited
+            ? " · limited to first " +
+              collectionLimits.units +
+              " chapters; " +
+              (collectionLimits.units + 1) +
+              "-" +
+              publication.through +
+              " not requested"
+            : "") +
           ".",
       );
     } else {

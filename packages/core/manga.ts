@@ -219,7 +219,11 @@ export function planMangaCoverage(input: MangaCoverageInput): MangaCoveragePlan 
     // volume expands only when its source carries the verified volume number and
     // matching released English edition mapping covering that unit.
     addUnit(asset.unit, "chapter");
+    // A child covered_by row proves only its own chapter. The parent volume
+    // mapping expands only when the parent asset itself is owner-authorized
+    // (returned as a non-covered row by the owner-scoped query).
     if (
+      !asset.coveredBy &&
       positiveInteger(asset.volumeNumber) &&
       typeof asset.editionId === "string" &&
       asset.editionId
@@ -245,42 +249,39 @@ export function planMangaCoverage(input: MangaCoverageInput): MangaCoveragePlan 
   const pendingUnits = uniqueUnits(input.pending, limit);
   const pending = new Set(pendingUnits);
 
-  const explicit = uniqueUnits(input.title.units, Math.max(limit, 1));
+  const explicit = uniqueUnits(input.title.units, 1_000_001);
   const released = positiveInteger(input.title.released, 1_000_000) ? input.title.released : undefined;
-  let desiredUnits: number[] = [];
+  let fullDesired: number[] = [];
   let limited = false;
   let unknownTotal = false;
   if (publication) {
-    desiredUnits = range(1, publication.through, limit + 1);
+    fullDesired = range(1, publication.through, 1_000_001);
     limited = publication.through > limit;
-    desiredUnits = desiredUnits.slice(0, limit);
   } else if (explicit.length) {
-    desiredUnits = explicit.slice(0, limit);
+    fullDesired = explicit;
     limited = explicit.length > limit;
   } else if (released !== undefined) {
-    desiredUnits = range(1, released, limit + 1);
+    fullDesired = range(1, released, 1_000_001);
     limited = released > limit;
-    desiredUnits = desiredUnits.slice(0, limit);
   } else if (installedUnits.length) {
     // Without an independent publication endpoint, installed chapter evidence
     // is only a lower bound on the contiguous numbered series. It cannot prove
     // the latest chapter or completion.
     const lowerBound = installedUnits[installedUnits.length - 1];
-    desiredUnits = range(1, lowerBound, limit);
+    fullDesired = range(1, lowerBound, 1_000_001);
     limited = lowerBound > limit;
     unknownTotal = true;
   } else {
     unknownTotal = true;
   }
-
+  const desiredUnits = fullDesired.slice(0, limit);
   const installed = new Set(installedUnits);
-  const uncoveredUnits = desiredUnits.filter((unit) => !installed.has(unit));
+  const uncoveredUnits = fullDesired.filter((unit) => !installed.has(unit));
   const missingUnits = uncoveredUnits.filter((unit) => !pending.has(unit));
   const caughtUp =
     !!publication &&
-    desiredUnits.length > 0 &&
-    !limited &&
-    desiredUnits.every((unit) => installed.has(unit));
+    fullDesired.length > 0 &&
+    fullDesired.every((unit) => installed.has(unit));
   const complete =
     !!publication &&
     publication.finished === true &&
@@ -313,11 +314,27 @@ export function planMangaCoverage(input: MangaCoverageInput): MangaCoveragePlan 
         (publication.finished ? "finished" : "ongoing") +
         "); " +
         missingUnits.length +
-        " published chapter(s) missing, coverage incomplete.",
+        " published chapter(s) missing, coverage incomplete." +
+        (limited
+          ? " The limit is " +
+            limit +
+            " chapters; chapters " +
+            (limit + 1) +
+            "-" +
+            publication.through +
+            " are not automatically requested."
+          : ""),
     );
   }
-  if (limited)
-    notes.push("Manga coverage was limited to the first " + limit + " chapter units.");
+  if (limited) {
+    const beyond = missingUnits.filter((unit) => unit > limit);
+    notes.push(
+      "Manga coverage inspection/request was limited to the first " +
+        limit +
+        " chapter units" +
+        (beyond.length ? "; missing beyond the limit: " + formatMangaUnits(beyond) + "." : "."),
+    );
+  }
 
   return {
     advisory: true,
@@ -449,6 +466,8 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
       skipped.add(next);
       continue;
     }
+    // Quality ordering is intentionally isolated here so collection ranking can
+    // be replaced once edition-quality research is verified.
     options.sort((a, b) => {
       const overlapA = a.coverage.filter((unit) => covered.has(unit)).length;
       const overlapB = b.coverage.filter((unit) => covered.has(unit)).length;
@@ -501,7 +520,7 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
     advisory: true,
     automatic: false,
     selected,
-    coveredUnits: [...covered].filter((unit) => desiredSet.has(unit)).sort((a, b) => a - b),
+    coveredUnits: [...covered].filter((unit) => unit >= 1).sort((a, b) => a - b),
     missingUnits,
     unresolved,
     bonus,
@@ -510,26 +529,33 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
   };
 }
 
-export function parseMangaIntent(text: string): MangaIntent {
+export function parseMangaIntentDetailed(
+  text: string,
+): { intent?: MangaIntent; error?: string } {
   const chapter = text.match(/\b(?:chapter|ch)\.?\s*#?(\d+)\b/i);
   if (chapter) {
     const number = Number(chapter[1]);
-    if (Number.isSafeInteger(number) && number > 0 && number <= 100_000)
-      return { scope: "chapter", chapter: number };
+    if (!Number.isSafeInteger(number) || number < 1 || number > 100_000)
+      return {
+        error: "Invalid chapter number. Use a chapter number from 1 to 100000. Nothing was queued.",
+      };
+    return { intent: { scope: "chapter", chapter: number } };
   }
   if (
     /\b(?:future|new)[\s-]+(?:chapters?|releases?)\s+only\b|\bfuture[\s-]+only\b|\bonly\s+(?:future|new)\s+(?:chapters?|releases?)\b|\bfuture\s+chapters?\b/i.test(
       text,
     )
   )
-    return { scope: "future" };
-  if (
-    /\b(?:latest|newest|most[\s-]+recent)(?:\s+(?:chapter|release))?\b/i.test(text)
-  )
-    return { scope: "latest" };
+    return { intent: { scope: "future" } };
+  if (/\b(?:latest|newest|most[\s-]+recent)(?:\s+(?:chapter|release))?\b/i.test(text))
+    return { intent: { scope: "latest" } };
   if (
     /\b(?:sample|first\s+(?:three|3)\s+chapters?|three[\s-]+chapters?\s+sample)\b/i.test(text)
   )
-    return { scope: "sample" };
-  return { scope: "series" };
+    return { intent: { scope: "sample" } };
+  return { intent: { scope: "series" } };
+}
+
+export function parseMangaIntent(text: string): MangaIntent {
+  return parseMangaIntentDetailed(text).intent ?? { scope: "series" };
 }

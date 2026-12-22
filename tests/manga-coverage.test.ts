@@ -358,6 +358,28 @@ test("exact manga file parser distinguishes chapters, volumes, decimal bonuses a
   assert.equal(parseMangaRelease(title, "Kagurabachi v01-07 (Digital)")?.kind, "range");
 });
 
+test("coverage over 500 chapters reports the missing tail truthfully", () => {
+  const title: Title = {
+    ...base,
+    publication: { through: 600, finished: false, source: "mangabaka" },
+  };
+  const plan = planMangaCoverage({
+    title,
+    assets: Array.from({ length: 500 }, (_, index) => ({
+      unit: index + 1,
+      state: "available",
+    })),
+    day: "2026-12-22",
+  });
+  assert.equal(plan.desiredUnits.length, 500);
+  assert.equal(plan.missingUnits.length, 100);
+  assert.equal(plan.missingUnits[0], 501);
+  assert.equal(plan.missingUnits.at(-1), 600);
+  assert.equal(plan.complete, false);
+  assert.equal(plan.caughtUp, false);
+  assert.match(plan.notes.join(" "), /501-600/);
+});
+
 test("manga request intent parser distinguishes explicit chapter, sample, latest and future-only", () => {
   assert.deepEqual(parseMangaIntent("Download Coverage Ledger chapter 12"), {
     scope: "chapter",

@@ -461,7 +461,7 @@ export class Searches {
       try {
         if (s.data.kind === "manga") {
           const intent = await client.query(
-            "select scope from manga_intents where actor=$1 and title=$2 and season=$3 limit 1",
+            "select scope from manga_intents where actor=$1 and title=$2 and season=$3 and status='confirmed' limit 1",
             [s.actor, s.data.id, s.season],
           );
           if (intent.rows[0]?.scope === "series" && mangaPublication(s.data)) {

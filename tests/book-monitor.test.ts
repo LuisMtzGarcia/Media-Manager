@@ -43,6 +43,8 @@ type MonitorRow = {
   complete: boolean;
   autoAcquire: boolean;
   packState: Record<string, unknown>;
+  publicationFloor: number | null;
+  futureOnly: boolean;
   checked: Date | null;
   error: string | null;
 };
@@ -443,6 +445,8 @@ class MemoryDB {
           complete: false,
           autoAcquire: false,
           packState: {},
+          publicationFloor: null,
+          futureOnly: false,
           checked: null,
           error: null,
         });
@@ -463,6 +467,8 @@ class MemoryDB {
         complete: false,
         autoAcquire: false,
         packState: {},
+        publicationFloor: null,
+        futureOnly: false,
         checked: now,
         error: null,
       });
@@ -483,6 +489,8 @@ class MemoryDB {
         complete: false,
         autoAcquire: false,
         packState: {},
+        publicationFloor: null,
+        futureOnly: false,
         checked: now,
         error: null,
       });
@@ -502,6 +510,16 @@ class MemoryDB {
         lower.includes("case when") &&
         existing &&
         ["pending", "active"].includes(existing.state);
+      const withFloor = lower.includes("publication_floor,future_only,pack_state");
+      const publicationFloor =
+        withFloor && p[5] !== null && p[5] !== undefined ? Number(p[5]) : null;
+      const packState = withFloor
+        ? (JSON.parse(String(p[6])) as Record<string, unknown>)
+        : existing && Object.keys(existing.packState).length
+          ? this.clone(existing.packState)
+          : lower.includes("$6::jsonb")
+            ? { mode: "follow" }
+            : {};
       this.monitors.set(mapKey, {
         actor,
         title,
@@ -510,16 +528,33 @@ class MemoryDB {
         seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
         complete,
         autoAcquire: true,
-        packState:
-          existing && Object.keys(existing.packState).length
-            ? this.clone(existing.packState)
-            : lower.includes("$6::jsonb")
-              ? { mode: "follow" }
-              : {},
+        packState,
+        publicationFloor,
+        futureOnly: false,
         checked: null,
         error: null,
       });
       return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "select state,seen,complete,auto_acquire,pack_state,publication_floor,future_only from book_monitors where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      return monitor
+        ? this.ok([
+            {
+              state: monitor.state,
+              seen: [...monitor.seen],
+              complete: monitor.complete,
+              auto_acquire: monitor.autoAcquire,
+              pack_state: this.clone(monitor.packState),
+              publication_floor: monitor.publicationFloor,
+              future_only: monitor.futureOnly,
+            },
+          ], 1)
+        : this.ok([], 0);
     }
     if (
       lower.startsWith(
@@ -697,6 +732,13 @@ class MemoryDB {
         .filter((row) => row.request === String(p[0]) && row.rejected)
         .map((row) => ({ key: row.key }));
       return this.ok(rows);
+    }
+    if (
+      lower.startsWith(
+        "select s.request id from searches s join requests r on r.id=s.request where s.phase='expired'",
+      )
+    ) {
+      return this.ok([]);
     }
     if (lower.startsWith("insert into search_log(request,code,detail) values($1,$2,$3)")) {
       this.searchLog.push({
@@ -911,24 +953,62 @@ class MemoryDB {
       const actor = String(p[0]);
       const title = String(p[1]);
       const season = Number(p[2]);
-      this.mangaIntents.set(`${actor}|${title}|${season}`, {
+      const mapKey = `${actor}|${title}|${season}`;
+      const existing = this.mangaIntents.get(mapKey);
+      const confirmed = lower.includes("'confirmed',$6");
+      if (!confirmed) {
+        if (existing?.status === "confirmed") {
+          // Draft does not overwrite confirmed linkage.
+        } else {
+          this.mangaIntents.set(mapKey, {
+            actor,
+            title,
+            season,
+            scope: String(p[3]),
+            chapter: p[4] === null || p[4] === undefined ? null : Number(p[4]),
+            status: "offered",
+          });
+        }
+        return this.ok([], 1);
+      }
+      const requested = p[5] !== null && p[5] !== undefined ? String(p[5]) : undefined;
+      const keepConfirmed = existing?.status === "confirmed" && !requested;
+      const row = {
         actor,
         title,
         season,
-        scope: String(p[3]),
-        chapter: p[4] === null || p[4] === undefined ? null : Number(p[4]),
-        status: "offered",
-      });
+        scope: keepConfirmed ? (existing?.scope ?? String(p[3])) : String(p[3]),
+        chapter: keepConfirmed
+          ? (existing?.chapter ?? null)
+          : p[4] === null || p[4] === undefined
+            ? null
+            : Number(p[4]),
+        status: "confirmed",
+        request: requested ?? existing?.request,
+      };
+      this.mangaIntents.set(mapKey, row);
+      return this.ok([{ request: row.request ?? null }], 1);
+    }
+    if (lower.startsWith("update manga_intents set status='cancelled'")) {
+      const row = this.mangaIntents.get(`${String(p[0])}|${String(p[1])}|${String(p[2])}`);
+      if (!row || row.status !== "offered") return this.ok([], 0);
+      row.status = "cancelled";
       return this.ok([], 1);
     }
-    if (lower.startsWith("update manga_intents set status='confirmed'")) {
-      const actor = String(p[0]);
-      const title = String(p[1]);
-      const season = Number(p[2]);
-      const row = this.mangaIntents.get(`${actor}|${title}|${season}`);
-      if (!row) return this.ok([], 0);
-      row.status = "confirmed";
-      if (p[3] !== null && p[3] !== undefined) row.request = String(p[3]);
+    if (
+      lower.startsWith(
+        "update book_monitors set state='pending',complete=false,auto_acquire=true,checked=null,error=null,publication_floor=$4,future_only=true where actor=$1",
+      )
+    ) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.state = "pending";
+      monitor.complete = false;
+      monitor.autoAcquire = true;
+      monitor.publicationFloor = p[3] === null || p[3] === undefined ? null : Number(p[3]);
+      monitor.futureOnly = true;
+      monitor.checked = null;
+      monitor.error = null;
       return this.ok([], 1);
     }
     if (
@@ -1021,7 +1101,7 @@ test("book follow baselines safely, schedules the exact new issue, and repeats i
   addTitle(db, title);
   const state = db.asState();
   const requests = new Requests(state);
-  const original = await confirm(requests, "Lantern Diary");
+  const original = await confirm(requests, "Lantern Diary sample");
   assert.deepEqual(db.requests.find((row) => row.id === original)?.units, [1, 2, 3]);
 
   const followed = await ask(requests, `/follow ${original.slice(0, 8)}`);
@@ -1153,7 +1233,7 @@ test("book follow isolates owners, rejects foreign requests and ignores unrelate
   const requests = new Requests(db.asState());
   const localRequest = await confirm(requests, "Shared Signal", "local");
   const telegramRequest = await confirm(requests, "Shared Signal", "telegram:42");
-  const otherRequest = await confirm(requests, "Other Pages", "local");
+  const otherRequest = await confirm(requests, "Other Pages sample", "local");
 
   const foreign = await ask(requests, `/follow ${localRequest}`, "telegram:42");
   assert.match(foreign.text, /No matching confirmed request/);
@@ -1277,7 +1357,7 @@ test("finished series is finite and explicit complete requests only known units"
   assert.match(offer.text, /Complete Run/);
   assert.ok(!/\+ monitor/.test(offer.text), "finished series must not display ongoing monitor");
   const accepted = await ask(requests, "yes");
-  assert.equal(accepted.request, undefined, "all known units were already requested");
+  assert.equal(accepted.request, request, "repeated confirmation retains the confirmed request ID");
   assert.equal(db.follow("local", title.id)?.enabled, false);
 });
 
@@ -1353,7 +1433,7 @@ test("first scan uses reliable catalog baseline immediately and never infers gap
   addTitle(db, gapped);
   addTitle(db, unknown);
   const releasedRequest = await confirm(requests, "Released Baseline");
-  const gappedOffer = await ask(requests, "Download Gapped Baseline");
+  const gappedOffer = await ask(requests, "Download Gapped Baseline sample");
   assert.match(gappedOffer.text, /Gapped Baseline/);
   const gappedRequest = (await ask(requests, "yes")).request;
   assert.ok(gappedRequest);
@@ -1539,6 +1619,8 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
     complete: false,
     autoAcquire: false,
     packState: {},
+    publicationFloor: null,
+    futureOnly: false,
     checked: null,
     error: null,
   });
@@ -1577,7 +1659,7 @@ test("new follow baselines initial mixed-pack inventory then notices only new fi
   };
   addTitle(db, title);
   const requests = new Requests(db.asState());
-  const original = await confirm(requests, "Kagurabachi Monitor");
+  const original = await confirm(requests, "Kagurabachi Monitor sample");
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   assert.equal(db.monitor("local", title.id)?.state, "active");
   assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 3]);
@@ -1662,7 +1744,7 @@ test("incomplete pack detail keeps the upgrade baseline open until a successful 
   };
   addTitle(db, title);
   const requests = new Requests(db.asState());
-  const original = await confirm(requests, "Incomplete Pack");
+  const original = await confirm(requests, "Incomplete Pack sample");
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
   let snapshot = {
@@ -1712,7 +1794,7 @@ test("new immutable pack key schedules only its new chapter across failed detail
   };
   addTitle(db, title);
   const requests = new Requests(db.asState());
-  const original = await confirm(requests, "Pack Shift");
+  const original = await confirm(requests, "Pack Shift sample");
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   const oldUnits = Array.from({ length: 64 }, (_, i) => 57 + i);
   const newUnits = Array.from({ length: 56 }, (_, i) => 66 + i);
@@ -1797,7 +1879,7 @@ test("partial pack baselines keep per-pack membership and never lose a new pack-
   };
   addTitle(db, title);
   const requests = new Requests(db.asState());
-  const original = await confirm(requests, "Partial Packs");
+  const original = await confirm(requests, "Partial Packs sample");
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   const history = Array.from({ length: 55 }, (_, i) => 66 + i);
   let snapshot = {
@@ -1907,7 +1989,7 @@ test("upgrade baselines pack-only history while noticing a new standalone chapte
   };
   addTitle(db, title);
   const requests = new Requests(db.asState());
-  const original = await confirm(requests, "Lantern Monitor");
+  const original = await confirm(requests, "Lantern Monitor sample");
   assert.match((await ask(requests, `/follow ${original}`)).text, /Monitoring enabled/);
   const historical = Array.from({ length: 55 }, (_, i) => 66 + i);
   const snapshot = {
@@ -1965,7 +2047,8 @@ test("unqualified ongoing manga persists series intent, follows, and requests on
   const monitor = db.monitor("local", title.id);
   assert.equal(monitor?.state, "active");
   assert.equal(monitor?.autoAcquire, true);
-  assert.deepEqual(monitor?.seen, Array.from({ length: 143 }, (_, index) => index + 1));
+  assert.deepEqual(monitor?.seen, []);
+  assert.equal(monitor?.publicationFloor, 143);
   const confirmed = db.mangaIntents.get(`local|${title.id}|1`);
   assert.equal(confirmed?.status, "confirmed");
   assert.equal(confirmed?.request, accepted.request);
@@ -2028,35 +2111,46 @@ test("manga explicit chapter, sample, latest and future-only scopes are distingu
   const sampleOffer = await ask(requests, "Download Scope Ledger sample");
   assert.match(sampleOffer.text, /1–3/);
   assert.ok(!/\+ monitor/.test(sampleOffer.text));
-  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "sample");
+  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "chapter");
+  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.status, "confirmed");
   const sampleAccepted = await ask(requests, "yes");
   assert.deepEqual(
     db.requests.find((row) => row.id === sampleAccepted.request)?.units,
     [1, 2, 3],
   );
+  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "sample");
 
   const latestOffer = await ask(requests, "Download Scope Ledger latest chapter");
   assert.match(latestOffer.text, /#143\b/);
-  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "latest");
+  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "sample");
   const latestAccepted = await ask(requests, "yes");
   assert.deepEqual(
     db.requests.find((row) => row.id === latestAccepted.request)?.units,
     [143],
   );
+  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "latest");
 
+  const futureTitle: Title = {
+    ...title,
+    id: "manga:future-scope",
+    name: "Future Scope",
+  };
+  addTitle(db, futureTitle);
   const beforeFuture = db.requests.length;
-  const futureOffer = await ask(requests, "Download Scope Ledger future only");
+  const futureOffer = await ask(requests, "Download Future Scope future only");
   assert.match(futureOffer.text, /future chapters only \+ monitor/);
-  assert.equal(db.mangaIntents.get(`local|${title.id}|1`)?.scope, "future");
+  assert.equal(db.mangaIntents.get(`local|${futureTitle.id}|1`)?.scope, "future");
   const futureAccepted = await ask(requests, "yes");
   assert.equal(futureAccepted.request, undefined);
   assert.equal(db.requests.length, beforeFuture, "future-only enqueues no historical request");
-  assert.equal(db.follow("local", title.id)?.enabled, true);
-  const monitor = db.monitor("local", title.id);
+  assert.equal(db.follow("local", futureTitle.id)?.enabled, true);
+  const monitor = db.monitor("local", futureTitle.id);
   assert.equal(monitor?.state, "pending");
   assert.equal(monitor?.autoAcquire, true);
+  assert.equal(monitor?.publicationFloor, 143);
+  assert.equal(monitor?.futureOnly, true);
   assert.deepEqual(monitor?.seen, []);
-  const intent = db.mangaIntents.get(`local|${title.id}|1`);
+  const intent = db.mangaIntents.get(`local|${futureTitle.id}|1`);
   assert.equal(intent?.scope, "future");
   assert.equal(intent?.status, "confirmed");
 });

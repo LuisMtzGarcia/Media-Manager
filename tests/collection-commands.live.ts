@@ -656,6 +656,171 @@ test("isolated /collection counts verified owner volume coverage, isolates actor
   });
 });
 
+test("isolated manga intent validation, qualifiers, cancellation, linkage retention and >500 truthfulness", {
+  skip: SKIP,
+}, async () => {
+  await withSchema(async (state, schema) => {
+    await assertIsolated(state, schema);
+    const requests = new Requests(state);
+    const ask = (actor: string, text: string, mid: string = crypto.randomUUID()) =>
+      requests.handle(actor, mid, text);
+    const series = (id: string, name: string, through: number): Title => ({
+      id,
+      name,
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+      publication: { through, finished: false, source: "mangabaka" },
+    });
+    await state.tx(async (db) => {
+      await state.put(db, series("manga:intent-ledger", "Intent Ledger", 143));
+      await state.put(db, series("manga:invalid-check", "Invalid Check", 143));
+      await state.put(db, series("manga:latest-exorcist", "Latest Exorcist", 143));
+      await state.put(db, series("manga:sample-hero", "Sample Hero", 143));
+      await state.put(db, series("manga:big-ledger", "Big Ledger", 600));
+    });
+    const intent = async (id: string) =>
+      (
+        await state.pool.query(
+          "select actor,title,scope,chapter,status,request from manga_intents where actor='local' and title=$1 and season=1",
+          [id],
+        )
+      ).rows[0];
+    const counts = async () =>
+      (
+        await state.pool.query(
+          "select (select count(*)::int from requests) requests,(select count(*)::int from assets) assets,(select count(*)::int from follows) follows",
+        )
+      ).rows[0];
+
+    for (const input of [
+      "Download Invalid Check chapter 0",
+      "Download Invalid Check chapter 100001",
+      "Download Invalid Check ch. 144",
+    ]) {
+      const reply = await ask("local", input);
+      assert.match(reply.text, /Invalid chapter number|beyond the verified publication endpoint/);
+      assert.ok(!/Reply yes/.test(reply.text));
+    }
+    assert.equal(await intent("manga:invalid-check"), undefined);
+    assert.deepEqual(await counts(), { requests: 0, assets: 0, follows: 0 });
+
+    const chOffer = await ask("local", "Download Intent Ledger ch. 12");
+    assert.match(chOffer.text, /#12\b/);
+    const confirmMid = "intent-ledger-ch12-yes";
+    const accepted = await ask("local", "yes", confirmMid);
+    assert.ok(accepted.request);
+    assert.deepEqual(
+      (await state.pool.query("select units from requests where id=$1", [accepted.request])).rows[0]
+        .units,
+      [12],
+    );
+    assert.equal((await intent("manga:intent-ledger"))?.status, "confirmed");
+    assert.equal((await intent("manga:intent-ledger"))?.request, accepted.request);
+    const replay = await ask("local", "yes", confirmMid);
+    assert.equal(replay.request, accepted.request);
+    assert.equal((await intent("manga:intent-ledger"))?.request, accepted.request);
+    for (const bad of [
+      "Download Intent Ledger chapter 0",
+      "Download Intent Ledger chapter 100001",
+      "Download Intent Ledger chapter 144",
+    ]) {
+      const reply = await ask("local", bad);
+      assert.match(reply.text, /Invalid chapter number|beyond the verified publication endpoint/);
+    }
+    const unchanged = await intent("manga:intent-ledger");
+    assert.equal(unchanged?.status, "confirmed");
+    assert.equal(unchanged?.request, accepted.request);
+    assert.equal(unchanged?.scope, "chapter");
+    assert.equal(unchanged?.chapter, 12);
+
+    // Draft/cancel/no cannot erase earlier confirmed linkage.
+    const draft = await ask("local", "Download Intent Ledger sample");
+    assert.match(draft.text, /#1–3\b/);
+    const cancelled = await ask("local", "no");
+    assert.match(cancelled.text, /Selection cleared/);
+    const retained = await intent("manga:intent-ledger");
+    assert.equal(retained?.status, "confirmed");
+    assert.equal(retained?.request, accepted.request);
+    assert.equal(retained?.scope, "chapter");
+
+    // Duplicate offer/yes retains the confirmed request ID.
+    const duplicateOffer = await ask("local", "Download Intent Ledger chapter 12");
+    assert.match(duplicateOffer.text, /#12\b/);
+    const duplicateYes = await ask("local", "yes");
+    assert.match(duplicateYes.text, /Already requested/);
+    assert.equal(duplicateYes.request, accepted.request);
+    assert.equal((await intent("manga:intent-ledger"))?.request, accepted.request);
+
+    // A standalone cancelled draft is stored as cancelled and can be reopened.
+    const cancelTitle = "manga:cancel-state";
+    await state.tx((db) => state.put(db, series(cancelTitle, "Cancel State", 3)));
+    assert.match((await ask("local", "Download Cancel State")).text, /#1–3\b/);
+    assert.equal((await intent(cancelTitle))?.status, "offered");
+    assert.match((await ask("local", "cancel")).text, /Selection cleared/);
+    assert.equal((await intent(cancelTitle))?.status, "cancelled");
+    assert.match((await ask("local", "Download Cancel State")).text, /#1–3\b/);
+    assert.equal((await intent(cancelTitle))?.status, "offered");
+
+    // Qualifiers inside a matched title do not become request scopes.
+    const latestTitle = await ask("local", "Download Latest Exorcist");
+    assert.match(latestTitle.text, /1–143/);
+    assert.equal((await intent("manga:latest-exorcist"))?.scope, "series");
+    await ask("local", "no");
+    const latestExplicit = await ask("local", "Download Latest Exorcist latest chapter");
+    assert.match(latestExplicit.text, /#143\b/);
+    assert.equal((await intent("manga:latest-exorcist"))?.scope, "latest");
+    await ask("local", "no");
+    const sampleTitle = await ask("local", "Download Sample Hero");
+    assert.match(sampleTitle.text, /1–143/);
+    assert.equal((await intent("manga:sample-hero"))?.scope, "series");
+    await ask("local", "no");
+    const sampleExplicit = await ask("local", "Download Sample Hero sample");
+    assert.match(sampleExplicit.text, /1–3\b/);
+    assert.equal((await intent("manga:sample-hero"))?.scope, "sample");
+    await ask("local", "no");
+
+    // Unresolved unqualified series preserve intent instead of silently sampling.
+    const unresolvedTitle: Title = {
+      id: "manga:unresolved-series",
+      name: "Unresolved Series",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+    };
+    await state.tx((db) => state.put(db, unresolvedTitle));
+    const beforeUnresolved = await counts();
+    const unresolved = await ask("local", "Download Unresolved Series");
+    assert.match(
+      unresolved.text,
+      /publication endpoint is unresolved; series intent preserved and no sample was queued/,
+    );
+    assert.deepEqual(await counts(), beforeUnresolved);
+    assert.equal((await intent("manga:unresolved-series"))?.scope, "series");
+    assert.equal((await intent("manga:unresolved-series"))?.status, "offered");
+    assert.match((await ask("local", "Download Unresolved Series sample")).text, /#1–3\b/);
+    await ask("local", "no");
+
+    // >500 endpoints truthfully disclose truncation and missing coverage.
+    const bigOffer = await ask("local", "Download Big Ledger");
+    assert.match(bigOffer.text, /1–500 of 600 \(truncated\)/);
+    const bigAccepted = await ask("local", "yes");
+    assert.ok(bigAccepted.request);
+    const bigUnits = (
+      await state.pool.query("select units from requests where id=$1", [bigAccepted.request])
+    ).rows[0].units as number[];
+    assert.equal(bigUnits.length, 500);
+    assert.equal(bigUnits.at(-1), 500);
+    const bigReply = await ask("local", "/collection Big Ledger");
+    assert.match(bigReply.text, /Desired 1-500/);
+    assert.match(bigReply.text, /missing 1-600/);
+    assert.match(bigReply.text, /600/);
+    assert.match(bigReply.text, /501-600|first 500|limited to/i);
+  });
+});
+
 test("temporary collection schema teardown runs after SQL failure and never drops shared schemas", {
   skip: SKIP,
 }, async () => {
