@@ -291,6 +291,85 @@ Unit tests (`tests/manga-quality.test.ts` or equivalent) using synthetic measure
 13. Determinism/reproducibility: same synthetic bytes and pinned tool version produce identical profile JSON/hash/assessment; changing policy/tool version requires new profile and no cross-version score comparison.
 14. Integration boundary: movie/TV/comic ranking and `EDITIONS.md` behavior unchanged; `sharp` decode bounded and only on authorized quarantined bytes; no download/delete/merge/push in ranker; media writes go through existing verified storage path.
 
+## 7. Implementation notes and local chapter 100 findings (22 December 2026)
+
+The policy above is implemented in two new modules; no selection/search/ranking integration, migration, service, torrent, DB or media write is performed here. `packages/core/manga-quality.ts` is pure policy (claims, geometry, gates, formulas, flags, deterministic comparison, sampling selector, fingerprint alignment, canonical keys/hashes). `packages/core/manga-quality-measure.ts` is the in-memory measurement adapter using the pinned local `sharp`/libvips decoder and yauzl/CRC bounds. It consumes authorized bytes, never reads/writes files/DB/network/environment inside the module, returns no page image bytes, and applies hard gates before any score exists. Installed files are never deleted, overwritten, renamed or truncated; `compareMangaQuality()` only returns a recommendation with `preservesInstalled: true`.
+
+### 7.1 Exported interfaces
+
+```ts
+// pure policy (packages/core/manga-quality.ts)
+MANGA_QUALITY_POLICY; UPGRADE_DELTA; REGRESSION_MAX; MANGA_QUALITY_CRITERIA;
+extractMangaClaims(listing): MangaQualityClaimEvidence;
+rankMangaListing(listing, options?): MangaListingRank; // claim-only, score: undefined, canAutoUpgrade: false
+compareMangaListingRanks(a, b): number;
+normalizeMangaPageGeometry(page: DecodedPageGeometry): PageEquivalentGeometry[];
+assessMangaQuality(evidence: MangaQualityEvidence): MangaQualityAssessment;
+compareMangaQuality(installed | undefined, candidate): MangaQualityComparison;
+rankMangaAssessments(candidates); compareMangaCandidates(a, b);
+alignMangaPageFingerprints(reference, candidate, threshold?): MangaFingerprintAlignment;
+selectMangaSamplePageEquivalents is exported by the measure module;
+mangaQualityTieBreakKey(input); mangaQualityCanonicalJson(value); mangaQualityCanonicalHash(value);
+
+// measurement adapter (packages/core/manga-quality-measure.ts)
+measureMangaQuality(input: MangaQualityMeasureInput): Promise<{
+  assessment: MangaQualityAssessment;
+  evidence: MangaQualityEvidence;
+}>;
+selectMangaSamplePageEquivalents({ editionId, fileSha256, chapters });
+naturalCompareMangaPath(a, b);
+```
+
+`measureMangaQuality()` accepts either `archive: { bytes, fileSha256?, unit?, entryUnits? }` (in-memory CBZ with CRC/size/entry-name checks; safe release names such as `[web] (VIZ){LQ}` are accepted, traversal/unsafe paths rejected) or `pages: { unit, name, bytes, sha256? }[]` plus honest `edition`, `identity`, `target.units`/`target.manifest`, `pageOrder`, `provenance`, optional `fingerprintReference` and `scope: "full" | "sample"`. It records `fileSha256`, entry name/size/SHA-256, tool versions, geometry, per-page metrics/fingerprints and aggregate metrics. Hard gates require explicit verified facts; missing English/edition/coverage/order/provenance facts make the assessment `ineligible` with `score: undefined`. A `sample` profile is capped at `medium`; archive-order-only at `low`; only full + all gates + high confidence can be `automatic`. `profileHash` hashes canonical evidence without untrusted listing claims. No page buffers or encodings are returned or logged.
+
+Implementation interpretations of provisional rules (all deterministic): halo is measured on the native content grid (before Lanczos normalization, so resampling overshoot is not counted as source halo) with guards for flat plateau ends and single-step edges; moire ignores local spectral maxima below 5% of the dominant peak power; edge-width requires distinct low/high plateau ends; no-midtone `midContrast` is the explicit `-1` sentinel (`sMid = 1`); crop-risk counts pages whose content touches 1–3 original sides when a sibling has a paper border (full-bleed pages are recorded as `bleed`). All anchors/weights remain uncalibrated hypotheses.
+
+### 7.2 Actual read-only local chapter 100 comparison
+
+Run locally against the two staged CBZs identified by the private recovery note after verifying ExtHDD enrollment and matching staged sizes/SHA-256 locally. No services, DB, torrent actions, network fetches or media writes were performed; local paths, private note content and pages were not committed. `tests/fixtures/kagurabachi-quality.json` contains the sanitized aggregate findings.
+
+- **Independent alignment** (32×32 grayscale normalized correlation, monotonic greedy matching): 17/17 entries matched, monotonic, correlation `0.9998–1.0`; format pairs 15 `jpeg→jpeg` + 2 `png→jpeg`. 1r0n has one unmatched extra pure-white blank JPEG page (784×1145, min=max=255, std=0) inserted after its page 000. It is retained in full-archive metrics, never silently discarded.
+- **Actual pixel differences**: 15 shared single-page JPEG pairs have zero decoded pixel difference (MAE 0, max 0). The two PNG-vs-JPEG double-page entries differ by MAE `2.1853`/`2.048`, max absolute difference `40`/`44`, PSNR `35.34`/`35.85 dB`, changed-pixel fraction `0.4162`/`0.4128` on flattened 8-bit sRGB pixels. No format/container bonus is applied.
+- **Full unmodified archive policy result**: both LuCaZ (17 image entries; labels imply 19 logical pages) and 1r0n (18 entries; 20 logical pages with the extra blank) have `status: "ineligible"`, `score: undefined`, `confidence: "none"` and failed gates `languageEnglish`, `editionEquivalent`, `coverageComplete`, `pagesComplete` (English/edition are claim-only in-artifact; no verified unit/page manifest; page count/blank mismatch). `compareMangaQuality()` returns `reject` in both directions, `automatic: false`, `preservesInstalled: true`, `gain: undefined` — no score invented and no automatic replacement.
+
+Aggregate metrics were still recorded as bounded evidence (medians over page-equivalents; not a score):
+
+| Group | Archive | acutance | hEq | edgeWidth | toneT | moireM | noiseN | haloH | blockinessB | ringingR | contrastRange | midContrast | whiteClip | blackClip | cropRisk |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full unmodified | LuCaZ | 0.2947 | 1145 | 1.6564 | 0.0553 | 3.9985 | 0 | 0.0398 | 0.0860 | 0.1485 | 255 | 191 | 0.4575 | 0.1620 | 0.6078 |
+| Full unmodified | 1r0n (incl. extra blank) | 0.2941 | 1145 | 1.6637 | 0.0561 | 3.9150 | 0 | 0.0403 | 0.0815 | 0.1484 | 255 | 191 | 0.4562 | 0.1591 | 0.5741 |
+| Aligned shared entries | LuCaZ | 0.2947 | 1145 | 1.6564 | 0.0553 | 3.9985 | 0 | 0.0398 | 0.0860 | 0.1485 | 255 | 191 | 0.4575 | 0.1620 | 0.6078 |
+| Aligned shared entries | 1r0n | 0.2947 | 1145 | 1.6594 | 0.0553 | 3.9985 | 0 | 0.0407 | 0.0860 | 0.1485 | 255 | 191 | 0.4549 | 0.1620 | 0.6078 |
+| Singles (15) | LuCaZ = 1r0n | 0.2934 | 1145 | 1.6564 | 0.0507 | 3.9985 | 0 | 0.0407 | 0.0932 | 0.1482 | 255 | 191 | 0.4575 | 0.1561 | 0.6889 |
+| Spreads (2 PNG vs 2 JPEG) | LuCaZ | 0.3171 | 1145 | 1.6500 | 0.0620 | 4.3162 | 0 | 0.0281 | 0.0021 | 0.1749 | 255 | 191 | 0.3172 | 0.3848 | 0 |
+| Spreads (2 PNG vs 2 JPEG) | 1r0n | 0.3202 | 1145 | 1.6955 | 0.0637 | 4.4443 | 0 | 0.0357 | 0.0110 | 0.1876 | 255 | 191.5 | 0.2900 | 0.3641 | 0 |
+| Extra blank page (1r0n only) | 1r0n | 0 | 1145 | 1.8000 | 0.1000 | 0 | 0 | 0 | 0 | 0 | 0 | -1 | 1.0000 | 0 | 0 |
+
+**Observed policy limitations / uncertainty:** (1) Real full-bleed double-page entries (1568×1145) have no qualifying uniform paper gutter column, so policy geometry does not split them: policy page-equivalents are 17/18 for chapter 100 (and 16/16 for chapter 120) while filename labels indicate 19/20 (and 19) logical pages. The policy intentionally never splits by aspect ratio; logical spread counts require verified manifest/page metadata. (2) Provisional heuristics fire strongly on real manga pixels — moire proxy ≈4.0, cropRisk ≈0.57–0.61, ringing ≈0.15 — demonstrating false-positive risk on halftones, dark/full-bleed pages and panel borders; none of these may be treated as proven perceptual facts or used for automatic replacement. (3) English/edition metadata is absent in-artifact; listing English category/tags and `Digital` remain claims. (4) 15/17 shared entries are pixel-identical; there is no measured quality winner among shared content, and the spread PNG-vs-JPEG difference is encoding, not a container bonus.
+
+### 7.3 Chapter 120 equality control and separate Flash acceptance
+
+Local read-only comparison of original vs normalized-installed chapter 120 CBZ: ExtHDD enrollment and both artifact hashes matched the recovery note; 16/16 image payload hashes were identical in the same order (internal filenames differ). Measurement produced identical aggregate metrics, geometry (ignoring names), per-page metrics and fingerprints; both assessments were `ineligible` on unverified language/edition facts with `score: undefined`, and profile hashes differ only because outer artifact hashes/names differ. Observed aggregate metrics: acutance `0.2812`, hEq `1145`, edgeWidth `2.3636`, toneT `0.0862`, moireM `8.3747`, noiseN `0`, haloH `0.0886`, blockinessB `0.0186`, ringingR `0.2494`, contrastRange `255`, midContrast `188.5`, whiteClip `0.2773`, blackClip `0.1115`, cropRisk `0.0833`.
+
+Separate Flash acceptance can run on a locally held chapter 120 CBZ without emitting pages by compiling to a private `--outDir` (not shared `dist`) and calling the module with bytes read read-only by the harness; the module prints/returns only aggregate metrics, gates, hashes, flags and fingerprints:
+
+```ts
+const bytes = readFileSync(localCbzPath); // read-only in caller; module never reads files
+const { assessment, evidence } = await measureMangaQuality({
+  archive: { bytes, unit: 120 },
+  listing: { name: "Kagurabachi 120 (2026) (Digital) (LuCaZ).cbz", provider: "nyaa", id: "public-id", infoHash: "public-info-hash" },
+  edition: { editionId: "verified-edition-id", targetEditionId: "verified-edition-id", language: "en", languageVerified: false, equivalentToTarget: false },
+  identity: { verified: true, series: "Kagurabachi", year: 2023 },
+  target: { units: [120] },
+  provenance: { provider: "nyaa", source: "nyaa", infoHash: "public-info-hash" },
+});
+console.log({ policy: assessment.policy, status: assessment.status, confidence: assessment.confidence,
+  score: assessment.score ?? null, failedGates: assessment.failedGates, flags: assessment.flags,
+  metrics: evidence.measurement?.metrics ?? null, toolVersions: assessment.tools });
+```
+
+Honest verification facts must be supplied in `edition`/`target.manifest`/`pageOrder` before any high-confidence score or automatic decision can exist; otherwise the result stays ineligible/claim-only/review and preserves installed media. Run `tests/manga-quality.test.ts` offline for deterministic in-memory pixel fixtures (claims/Kagurabachi cases, upscale, compression/PNG wrap, spreads, line art, clipping, denoise/halo, conflicts, ties, gates, sampling, fingerprints, equality/reproducibility and installed preservation).
+
 ## Sources
 
 All URLs below were fetched and read on 22 December 2026 while preparing this proposal; claims are attributed to the linked page and quoted terms are from it. The ISO catalogue page returned HTTP 403 and is intentionally not cited as verified content; FADGI/LoC pages are used for the standards context.
