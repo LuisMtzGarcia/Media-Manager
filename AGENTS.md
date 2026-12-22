@@ -1,32 +1,32 @@
 # T3 Code orchestration
 
-T3 Code hosts this project. Codex is the lead provider. OpenCode runs DeepSeek. Use T3 tools for thread, worktree, preference and MCP changes. Prefer shared skills under ~/.agents/skills and repository instructions. Identify provider-specific settings explicitly.
+T3 Code hosts this project. Codex leads planning, acceptance, decisions and review; OpenCode runs DeepSeek. Use T3 tools for threads, worktrees, preferences and MCP changes; prefer shared skills in `~/.agents/skills` and repository instructions and state provider settings explicitly.
 
-Follow global orchestration rules. The lead uses $agent-orchestrator for planning, decisions, acceptance and review. Delegate substantive authorized execution through T3 to DeepSeek Flash under the spending rules below. Workers execute directly without recursive delegation. Use $local-ai-delegate for suitable bounded text. Keep secrets, private logs, runtime state, media and local-only inputs off hosted models. Respect all project AI restrictions.
+The lead uses `$agent-orchestrator`; delegate authorized execution through T3 to DeepSeek under the rules below. Workers execute directly without recursion; use `$local-ai-delegate` for bounded text. Keep secrets, private logs, runtime state, media and local-only inputs off hosted models; respect project AI restrictions and approvals.
 
-## Hybrid workflow
+## Worktrees and ownership
 
-- The lead on `master` owns integration and shared recovery notes. Verify source and focused checks before accepting work.
-- Reuse the T3 area chats and worktrees. `mm/store` owns `guide/`, `mm/backend` owns `apps/` and `packages/`, and `mm/qa` owns `tests/` and `browser/`. Other paths are read-only unless explicitly assigned. Wait for a scoped assignment before editing.
-- Check the bound worktree, branch, committed base and status before writing. Uncommitted work on master is absent. Block dependent edits until the lead confirms the base. Avoid overlapping writers, shared runtime state and duplicate services.
-- Workers report branch, base, changed paths, checks, blockers and recovery notes to the lead. Commit locally only when assigned. Never merge or push from an area chat. The lead reviews and integrates one change at a time.
+- `master` is canonical: the lead owns integration and recovery notes and verifies source plus focused checks before acceptance.
+- Reuse T3 area chats/worktrees: `mm/store` owns `guide/`, `mm/backend` owns `apps/` and `packages/`, `mm/qa` owns `tests/` and `browser/`; other paths are read-only unless assigned.
+- Before writing, verify worktree, branch, committed base and status. Uncommitted `master` work is absent; block dependent edits until the lead confirms the base. Avoid overlapping writers, shared runtime state, shared builds and duplicate services.
+- Workers report branch, base, changed paths, checks, blockers and recovery notes. Commit locally only when assigned, stage only assigned paths, preserve unrelated edits; never merge or push from an area chat. The lead integrates one change at a time.
 
 # Media Manager
 
-Read docs/RESUME.md then docs/MILESTONES.md and relevant sections of docs/REQUIREMENTS.md. Update recovery notes at each verified step and before lengthy operations. Use Conventional Commits locally. Never push. Verify staged paths. Keep credentials, runtime state, media and private logs out of git.
+Read `docs/RESUME.md`, `docs/MILESTONES.md` and relevant `docs/REQUIREMENTS.md` sections; update recovery notes at verified steps and before lengthy operations. Use Conventional Commits locally, never push, verify staged paths, and keep credentials, runtime state, media and private logs out of git.
 
-Use strict TypeScript with pnpm and Nest. Keep Controllers/Jobs thin, Actions transactional, Services replaceable and Models explicit. PostgreSQL owns state. Redis/BullMQ handles disposable delivery. Design for redelivery and restart. Scope diagnostics to bounded read-only data. Keep services private.
+Use strict TypeScript with pnpm and Nest: thin Controllers/Jobs, transactional Actions, replaceable Services, explicit Models. PostgreSQL owns state; Redis/BullMQ handles disposable delivery; design for redelivery and restart. Keep diagnostics bounded read-only and services private.
 
-Protect existing media and Plex. Never format or delete user data. Verify volume identity before media writes. Keep even generated media on verified ExtHDD or in memory. Use authorized fixtures. No implicit AI authorization, destructive conversion or unverified playback claims. Leave final UI and private TikTok work deferred.
+Protect existing media and Plex; never format or delete user data. Verify volume identity before media writes and keep even generated media on verified ExtHDD or in memory. Use authorized fixtures. No implicit AI authorization, destructive conversion or unverified playback claims; leave final UI and private TikTok work deferred.
 
-## Media Manager spending rules
+## Routing, spend and workflow
 
-For Media Manager and its T3 worktrees, these rules override earlier routing, review and Pro defaults. Keep all privacy, approval, recovery and data protections.
+These override earlier routing, review and Pro defaults while keeping privacy, approval, recovery and data protections.
 
-- Astra Low leads planning, acceptance and escalation. Prefer one lead and one Flash owner per workstream. Use domain leads only for real coordination. Default maximum three concurrent execution agents project-wide. Workers never delegate. Check active assignments before launching.
-- Use T3 OpenCode deepseek/deepseek-flash with explicit variant none for inventory, commands, tests and status, low by default for features, edits, docs and routine reviews, high only for concrete complex debugging. Use deepseek/deepseek-v4-pro only with explicit user approval for that task. Never retry exhausted credits or switch paid providers automatically.
-- Filter locally first. Use deterministic scripts for counts and logs, authorized local AI for bounded summaries. Pass minimal relevant evidence. Bundle discovery, fixes and focused checks. Reuse the owner for related fixes. When context goes stale, hand off a short checkpoint with tip, scope, evidence and next step.
-- Run focused tests during iteration and the full suite once per integration candidate. Retest affected paths after changes. Reserve independent reviewers for consequential changes such as migrations, cross-component behavior or live rollout. Keep required checks. Routine reports at most 150 words. Update the user on meaningful changes or blockers.
-- Soft USD targets per assignment including retries: investigation 0.03, small change 0.08, feature 0.15, complex work 0.30, independent review 0.08. Project target 1.50 per local day. Lead checks local spend at session start and batch boundaries. At target, consolidate and flag before further discretionary paid work. Never claim hard enforcement. See docs/AGENT-SPEND.md on master.
-- Media Manager coordination: from any linked checkout use python "$HOME/Documents/ChatGPT/Media Manager/scripts/coord.py" status. Lead reserves an ID, exact files and shared resource keys with start before dispatch. Workers read show ID and checkpoint before handoff. Stop on claim conflicts. See docs/COORDINATION.md on master. No private data in notes.
-- Media Manager routing override: use opencode-go/deepseek-v4.1-flash only after T3 exposes it and subscription routing is verified. Keep variant budgets. No automatic direct API fallback, paid overage or model switch. If unavailable report it. Track Go allowance separately from direct costs.
+- Astra Low leads planning, acceptance and escalation. Prefer one lead and one Flash owner per workstream; domain leads only for real coordination. Default maximum three concurrent execution agents; workers never delegate. Check active assignments first.
+- Use `opencode-go/deepseek-v4.1-flash` with `low` variant by default; use `high` only for concrete complex debugging. Do not request the `none` variant (unavailable). No direct `deepseek/*` billing, paid overage or `deepseek/deepseek-v4-pro` without explicit user permission for that task; never auto-fallback, switch paid providers or retry exhausted credits. If unavailable or subscription routing is unverified, report the blocker.
+- Search first, read targeted ranges and filter locally. Prefer a local code index before broad search once available. Use deterministic scripts for counts/logs and authorized local AI for bounded summaries; pass minimal evidence. Bundle discovery, fixes and focused checks; reuse the owner. On stale context, hand off a short checkpoint with tip, scope, evidence and next step.
+- Run focused tests during iteration and the full suite once per integration candidate; retest affected paths. Reserve independent reviewers for migrations, cross-component behavior or live rollout; keep required checks. Routine reports <=150 words; update the user on meaningful changes/blockers.
+- After two failed implementation cycles, stop and reassess before more edits: objective, evidence, blocker, simpler approach, optional scope, changed strategy, user-visible check.
+- Soft USD targets per assignment (investigation 0.03, small 0.08, feature 0.15, complex 0.30, review 0.08; project $1.50/local day) are advisory; the lead checks spend at session start and batch boundaries and flags the target. See `docs/AGENT-SPEND.md`; track Go allowance separately from direct API costs.
+- Coordinate with master `scripts/coord.py` (`status`, `start`, `show`, `checkpoint`): the lead reserves task ID, exact files and shared keys; workers stop on conflicts and record checkpoints; no private data in notes. See `docs/COORDINATION.md`.

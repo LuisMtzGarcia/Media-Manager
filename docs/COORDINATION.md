@@ -24,11 +24,6 @@ python $board checkpoint example worker-b done def5678 "Isolated database check 
 - Optional usage event syntax is `usage TASK OWNER UNIQUE_EVENT PROVIDER TOKENS USD_MICROS`. Use only known amounts. Duplicate event IDs fail. Do not treat subscription usage as marginal cash charges. This manual ledger does not replace [the spend tracker](AGENT-SPEND.md), which currently filters direct DeepSeek sessions only.
 - Regression check: `python tests/coord_cli.py` uses a disposable repo and no paid calls.
 
-## OpenCode Go routing
+## Routing and spend
 
-Use [OpenCode Go](https://opencode.ai/docs/console/go/) through the OpenCode backend in T3. The model identifier is `opencode-go/deepseek-v4.1-flash`. Direct `deepseek/deepseek-flash` is separately billed.
-
-1. Activate the Go plan in Console and use OpenCode's /connect command to sign in to OpenCode. DeepSeek requires the Global region. Review privacy settings before enabling it. Leave Use balance off for subscription-only testing.
-2. Confirm /models lists the exact Go model, then verify T3 orchestrator capabilities expose the same ID and supported variant. If necessary refresh provider discovery after sign-in.
-3. With the subscription active and overages off, test one minimal non-private instruction through T3. Confirm the executed model and the Console Go allowance change before resuming normal delegations. If absent or unverified, report the blocker. Never fall back to direct billing automatically.
-4. Track subscription fees, allowance used and overages separately during the spending experiment. A zero direct-API delta alone does not establish savings.
+For Media Manager, master `AGENTS.md` and [the spend tracker](AGENT-SPEND.md) are canonical. Use `opencode-go/deepseek-v4.1-flash` with `low` variant by default; use `high` only for concrete complex debugging. Do not request the `none` variant (unavailable). No direct `deepseek/*` billing, paid overage or `deepseek/deepseek-v4-pro` without explicit user permission for that task; never auto-fallback or switch models. If the Go model or subscription routing is unavailable or unverified, report the blocker. Track Go allowance separately from direct API costs; a zero direct-API delta alone does not establish savings.
