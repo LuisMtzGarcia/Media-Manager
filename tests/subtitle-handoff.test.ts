@@ -73,7 +73,7 @@ test("OpenSubtitles search ranks exact episode releases, excludes forced or unkn
         providerRow("en", "HARBOR.LIGHTS.S02E02.1080P.WEB-DL", [
           [51, "Harbor.Lights.S02E02.1080p.WEB-DL.case-variant.srt"],
         ]),
-        providerRow("es", release, [[61, "forced-only-row.srt"]], true),
+        providerRow("es", release, [[61, "neutral-row.srt"]], true),
         providerRow("de", release, [[71, "Harbor.Lights.S02E02.1080p.WEB-DL.de.srt"]]),
         providerRow("es-419", wrongEpisode, [[81, "Harbor.Lights.S02E03.1080p.WEB-DL.latino.srt"]]),
         providerRow("en", wrongEdition, [
