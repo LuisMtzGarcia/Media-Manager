@@ -14,6 +14,7 @@ export type MovieIntent = {
   subtitleLanguage?: MovieLanguage;
   subtitles?: string;
   audio?: MovieAudio;
+  audioNote?: string;
 };
 
 const SUB = "(?:subs?|subtitles?|subt[ií]tulos?|captions?)";
@@ -160,6 +161,64 @@ function parseContext(raw: string): {
   };
 }
 
+const KIND_SOURCE = "movie|film|flick|pel[ií]cula|peli|filme";
+const LEAD_KIND = new RegExp(
+  `^(?:the|a|an|la|el|una|un|los|las|mi|my)\\s+(${KIND_SOURCE})\\b\\s*(.*)$`,
+  "iu",
+);
+const SPANISH_KIND = /^(?:pel[ií]cula|peli|filme)$/iu;
+
+// Split media-kind markers from literal title words. "Movie 43", "Film Stars
+// Don't Die in Liverpool" and "The Lego Movie" keep their title word; trailing
+// lowercase markers and explicit leading markers are removed.
+function splitMovieText(input: string): { titleText: string; afterKind: string } {
+  const text = input.trim();
+  if (!text) return { titleText: "", afterKind: "" };
+  const lead = text.match(LEAD_KIND);
+  if (lead) {
+    const token = lead[1];
+    const rest = lead[2].trim();
+    const marker = /^\p{Ll}/u.test(token) || SPANISH_KIND.test(token) || !rest;
+    if (marker) return splitMovieText(rest);
+  }
+  const matches = [...text.matchAll(new RegExp(`\\b(?:${KIND_SOURCE})\\b`, "giu"))];
+  if (!matches.length) return { titleText: text, afterKind: "" };
+  const last = matches[matches.length - 1];
+  if (!last) return { titleText: text, afterKind: "" };
+  const tail = text.slice((last.index ?? 0) + last[0].length).trim();
+  const before = text.slice(0, last.index).trim();
+  if (before && (!tail || /^[.!?,;]+$/.test(tail))) {
+    const words = before.split(/\s+/).filter(Boolean);
+    const startsArticle =
+      /^(?:the|a|an|la|el|una|un|los|las|mi|my)\b/iu.test(before);
+    const marker =
+      matches.length > 1 ||
+      /^\p{Ll}/u.test(last[0]) ||
+      (words.length === 1 && !startsArticle);
+    if (marker) return splitMovieText(before);
+    return { titleText: text, afterKind: "" };
+  }
+  const first = matches[0];
+  if (first.index === 0) {
+    const rest = text.slice(first[0].length).trim();
+    if (!rest) return { titleText: "", afterKind: "" };
+    if (matches.length > 1) return splitMovieText(rest);
+    if (/^\p{Ll}/u.test(first[0]) && !/^\d/.test(rest)) return splitMovieText(rest);
+    return { titleText: text, afterKind: "" };
+  }
+  const after = text.slice((first.index ?? 0) + first[0].length).trim();
+  if (/^(?:\d{1,2}\b|ii\b|iii\b|iv\b|v\b|part\b|chapter\b|episode\b)/iu.test(after))
+    return { titleText: text, afterKind: "" };
+  const beforeFirst = text.slice(0, first.index).trim();
+  const beforeWords = beforeFirst.split(/\s+/).filter(Boolean);
+  if (
+    beforeWords.every((word) => /^(?:the|a|an|la|el|una|un|los|las|mi|my)$/iu.test(word)) &&
+    /^\p{Lu}/u.test(first[0])
+  )
+    return { titleText: text, afterKind: "" };
+  return { titleText: beforeFirst, afterKind: after };
+}
+
 // Interpret a natural movie request in informal English or Spanish without
 // public lookups. Title text and explicit scope stay separate: a Spanish
 // audio/dub request is never converted into a subtitle request and vice versa.
@@ -173,32 +232,27 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
   const hasOtherKind = otherKind.test(text);
   if (!hasKind && hasOtherKind) return;
   if (!hasKind && statusQuestion.test(text)) return;
-  let command = false;
   const english = text.match(englishLead);
   if (english) {
     text = text.slice(english[0].length);
-    command = true;
   } else {
     const polite = text.match(englishPolite);
     if (polite) text = text.slice(polite[0].length);
     const spanish = text.match(spanishLead);
     if (spanish) {
       text = text.slice(spanish[0].length);
-      command = true;
       const want = text.match(spanishWant);
       if (want) text = text.slice(want[0].length);
     } else {
       const want = text.match(spanishWant);
-      if (want) {
-        text = text.slice(want[0].length);
-        command = true;
-      }
+      if (want) text = text.slice(want[0].length);
     }
   }
-  const kind = text.match(kindWord);
-  if (!command && !kind) {
+  if (!hasKind) {
     const probe = parseFilmQuery(text);
     const contextual =
+      scope.subtitleLanguage !== undefined ||
+      scope.audio !== undefined ||
       probe.platform !== undefined ||
       probe.year !== undefined ||
       probe.director !== undefined ||
@@ -206,19 +260,9 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
     if (!contextual) return;
   }
   if (hasOtherKind) return;
-  let titleText = text;
-  let afterKind = "";
-  if (kind?.index !== undefined) {
-    const before = stripTarget(text.slice(0, kind.index));
-    const after = stripTarget(text.slice(kind.index + kind[0].length));
-    if (before) {
-      titleText = before;
-      afterKind = after;
-    } else {
-      titleText = after;
-      afterKind = "";
-    }
-  }
+  const split = splitMovieText(text);
+  let titleText = split.titleText;
+  const afterKind = split.afterKind;
   if (afterKind) {
     const cleanedAfter = afterKind.replace(
       /^(?:directed\s+by|dirigida\s+por|dirigido\s+por|by|from|with|con|starring|de|por)\s+/iu,
@@ -264,7 +308,14 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
           subtitles: `${scope.subtitleLanguage} subtitles requested; movie imports first, subtitles sought later`,
         }
       : {}),
-    ...(scope.audio ? { audio: scope.audio } : {}),
+    ...(scope.audio
+      ? {
+          audio: scope.audio,
+          audioNote: `${
+            scope.audio === "original" ? "Original audio" : `${scope.audio} audio`
+          } requested; not yet verified or guaranteed`,
+        }
+      : {}),
   };
 }
 

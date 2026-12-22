@@ -1,14 +1,48 @@
 import { command, control, instructions } from "./controls";
 import { Releases, knownBookBaseline, scheduleUnits } from "./releases";
 import { FilmMetadata } from "./films";
+import { interpretMovieRequest, type MovieIntent } from "./movie-requests";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
 import { isXkcd, label, sample, type Title } from "./catalog";
 import type { State } from "./state";
-type Offer = { id: string; season: number; units: number[]; follow: boolean };
-type Context = { current?: string; season?: number; choices?: Offer[] };
+type MoviePreference = {
+  subtitles?: string;
+  subtitleLanguage?: "Spanish" | "English";
+  audio?: "Spanish" | "English" | "original";
+  audioNote?: string;
+};
+type Offer = {
+  id: string;
+  season: number;
+  units: number[];
+  follow: boolean;
+  preference?: MoviePreference;
+};
+type Context = {
+  current?: string;
+  season?: number;
+  choices?: Offer[];
+  preference?: MoviePreference;
+};
 export type Reply = { text: string; request?: string };
+function moviePreference(intent: MovieIntent | undefined): MoviePreference | undefined {
+  if (!intent) return;
+  const preference: MoviePreference = {
+    ...(intent.subtitles ? { subtitles: intent.subtitles } : {}),
+    ...(intent.subtitleLanguage ? { subtitleLanguage: intent.subtitleLanguage } : {}),
+    ...(intent.audio ? { audio: intent.audio } : {}),
+    ...(intent.audioNote ? { audioNote: intent.audioNote } : {}),
+  };
+  return Object.keys(preference).length ? preference : undefined;
+}
+function preferenceNotes(preference: MoviePreference | undefined) {
+  return [preference?.subtitles, preference?.audioNote]
+    .filter((note): note is string => Boolean(note))
+    .map((note) => " · " + note)
+    .join("");
+}
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
 export function metadataProvider(name: string): MetadataProvider {
@@ -24,32 +58,23 @@ export function metadataProvider(name: string): MetadataProvider {
       return new Metadata(name.toLowerCase());
   }
 }
-type MovieRequest = { query: string; local: string; subtitles?: string };
-// Natural movie requests keep the movie kind for ranking and retain an explicit
-// subtitle preference for later seeking after the movie imports. Edition words stay in the query.
+type MovieRequest = {
+  query: string;
+  local: string;
+  subtitles?: string;
+  audio?: string;
+};
+// Natural movie requests keep the movie kind for ranking and retain explicit
+// subtitle and audio preferences distinctly. Edition words stay in the query.
 export function movieRequest(raw: string): MovieRequest | undefined {
-  const text = raw.trim();
-  if (!/^(?:please\s+)?(?:download|get|find|fetch|add)\s+/i.test(text)) return;
-  const kind = text.match(/\b(movie|film)\b/i);
-  if (!kind) return;
-  let base = text.replace(/^(?:please\s+)?(?:download|get|find|fetch|add)\s+(?:the\s+)?/i, "");
-  let subtitles: string | undefined;
-  const withLanguage =
-    /\s*\bwith\s+((?:(?:latin\s+american|latino|latina|mexican|castilian)\s+)?(spanish|english))\s+(?:subs?|subtitles?)\b\.?/i;
-  const subsThenLanguage =
-    /\s*\bwith\s+(?:subs?|subtitles?)\s+(?:in\s+)?((?:(?:latin\s+american|latino|latina|mexican|castilian)\s+)?(spanish|english))\b\.?/i;
-  const sub = base.match(withLanguage) ?? base.match(subsThenLanguage);
-  if (sub) {
-    subtitles = `${/\bspanish\b/i.test(sub[2]) ? "Spanish" : "English"} subtitles requested; movie imports first, subtitles sought later`;
-    base = base.replace(sub[0], " ").trim();
-  }
-  const query = base
-    .replace(/\b(?:movie|film)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .replace(/^[\s,;:.!?-]+|[\s,;:.!?-]+$/g, "")
-    .trim();
-  if (!query || query.length > 120) return;
-  return { query, local: `${query} ${kind[1].toLowerCase()}`, subtitles };
+  const intent = interpretMovieRequest(raw);
+  if (!intent) return;
+  return {
+    query: intent.query,
+    local: intent.local,
+    ...(intent.subtitles ? { subtitles: intent.subtitles } : {}),
+    ...(intent.audioNote ? { audio: intent.audioNote } : {}),
+  };
 }
 export class Requests {
   constructor(
@@ -74,7 +99,7 @@ export class Requests {
     let found: string[] | undefined;
     let lookupError: string | undefined;
     let movieError: string | undefined;
-    const movie = !lookup ? movieRequest(raw.trim()) : undefined;
+    const movie = !lookup ? interpretMovieRequest(raw.trim()) : undefined;
     const followup =
       process.env.TMDB_TOKEN &&
       raw
@@ -237,6 +262,8 @@ export class Requests {
       delete ctx.choices;
       ctx.current = offer.id;
       ctx.season = offer.season;
+      if (offer.preference) ctx.preference = offer.preference;
+      else delete ctx.preference;
       return this.accept(db, actor, offer);
     }
     delete ctx.choices;
@@ -254,7 +281,8 @@ export class Requests {
         : more || one
           ? (ctx.season ?? 1)
           : 1;
-    const movie = movieRequest(text);
+    const movie = interpretMovieRequest(text);
+    const preference = moviePreference(movie);
     const clean = movie
       ? movie.local
       : text
@@ -304,7 +332,7 @@ export class Requests {
         !isXkcd(t) &&
         ["comic", "manga", "anime", "tv"].includes(t.kind) &&
         !(["comic", "manga"].includes(t.kind) && t.finished);
-      choices.push({ id: t.id, season, units, follow });
+      choices.push({ id: t.id, season, units, follow, ...(preference ? { preference } : {}) });
       lines.push(
         choices.length +
           ". " +
@@ -319,7 +347,7 @@ export class Requests {
             : t.generated
               ? " · generated sample"
               : " · search for sources") +
-          (movie?.subtitles ? " · " + movie.subtitles : ""),
+          preferenceNotes(preference),
       );
     }
     if (!choices.length) return { text: "No matching released units. Check the season or issue." };
@@ -494,9 +522,12 @@ export class Requests {
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
+    const notes = preferenceNotes(o.preference);
     const scheduled = await scheduleUnits(db, t, actor, o.season, o.units, o.follow);
     if (!scheduled.units.length)
-      return { text: "Already requested." + (o.follow ? " Monitoring enabled." : "") };
+      return {
+        text: "Already requested." + (o.follow ? " Monitoring enabled." : "") + notes,
+      };
     return {
       request: scheduled.request,
       text:
@@ -510,7 +541,8 @@ export class Requests {
             ? "queued"
             : scheduled.discover
               ? "searching · use /searches for progress"
-              : "already processing"),
+              : "already processing") +
+        notes,
     };
   }
   async reconcile() {

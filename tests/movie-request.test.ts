@@ -3,7 +3,7 @@ import test from "node:test";
 import type { PoolClient } from "pg";
 import { catalog, resolve, type Title } from "../packages/core/catalog";
 import { FilmMetadata } from "../packages/core/films";
-import { interpretMovieRequest, movieCommand } from "../packages/core/movie-requests";
+import { interpretMovieRequest } from "../packages/core/movie-requests";
 import type { MetadataProvider } from "../packages/core/providers";
 import { movieRequest, type Reply, Requests } from "../packages/core/requests";
 import type { State } from "../packages/core/state";
@@ -419,10 +419,6 @@ test("informal English and Spanish movie requests keep subtitle and audio scope 
   assert.equal(informal.year, 2026);
   assert.equal(informal.subtitleLanguage, "Spanish");
   assert.equal(informal.audio, undefined);
-  assert.equal(
-    movieCommand(informal),
-    "download the raygunn 2026 movie with Spanish subtitles",
-  );
 
   const spanishSubs = interpretMovieRequest(
     "descarga la película raygun 2026 con subtítulos en español, por favor",
@@ -450,7 +446,6 @@ test("informal English and Spanish movie requests keep subtitle and audio scope 
     },
     { title: "raygun", year: 2026, subtitles: undefined, audio: "Spanish" },
   );
-  assert.equal(movieCommand(spanishAudio), "download the raygun 2026 movie");
   const both = interpretMovieRequest(
     "descarga raygun con subtítulos en español y audio original",
   );
@@ -465,20 +460,38 @@ test("informal English and Spanish movie requests keep subtitle and audio scope 
   const subtitleOffer = await requests.handle(
     "telegram:42",
     "scope-sub",
-    movieCommand(informal),
+    "yo can u grab the raygunn movie 2026 with spanish subs plz",
   );
   assert.match(
     subtitleOffer.text,
     /Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles requested; movie imports first, subtitles sought later/,
   );
+  assert.ok(!subtitleOffer.text.includes("audio requested"));
   const audioOffer = await requests.handle(
     "telegram:42",
     "scope-audio",
-    movieCommand(spanishAudio),
+    "bájame la película raygun 2026 con audio en español",
   );
   assert.match(audioOffer.text, /Ray Gunn \(2026, movie\) #1/);
+  assert.match(audioOffer.text, /Spanish audio requested; not yet verified or guaranteed/);
   assert.ok(!audioOffer.text.includes("subtitles requested"));
   assert.equal(state.requests.length, 0);
+  const audioContext = JSON.parse(
+    JSON.stringify(state.conversations.get("telegram:42")),
+  ) as { choices?: { preference?: { audio?: string; subtitleLanguage?: string } }[] };
+  assert.equal(audioContext.choices?.[0]?.preference?.audio, "Spanish");
+  assert.equal(audioContext.choices?.[0]?.preference?.subtitleLanguage, undefined);
+
+  const audioConfirmed = await requests.handle("telegram:42", "scope-audio-yes", "yes");
+  assert.ok(audioConfirmed.request);
+  assert.match(audioConfirmed.text, /Ray Gunn \(2026, movie\) · 1 · searching/);
+  assert.match(audioConfirmed.text, /Spanish audio requested; not yet verified or guaranteed/);
+  assert.ok(!audioConfirmed.text.includes("subtitles requested"));
+  const confirmedContext = JSON.parse(
+    JSON.stringify(state.conversations.get("telegram:42")),
+  ) as { preference?: { audio?: string; subtitleLanguage?: string } };
+  assert.equal(confirmedContext.preference?.audio, "Spanish");
+  assert.equal(confirmedContext.preference?.subtitleLanguage, undefined);
 });
 
 test("director, platform and incomplete or mistyped titles resolve to a verified film without invented facts", async () => {
@@ -495,7 +508,7 @@ test("director, platform and incomplete or mistyped titles resolve to a verified
   const offer = await requests.handle(
     "telegram:42",
     "ctx-1",
-    movieCommand(spanish),
+    "descarga la película raygun de Brad Bird en Netflix con subtítulos en español",
   );
   assert.match(
     offer.text,
@@ -569,7 +582,119 @@ test("ambiguous remakes clarify and explicit year narrows the request", async ()
   assert.equal(spanish.title, "Dune");
   assert.equal(spanish.year, 2021);
   assert.equal(spanish.subtitleLanguage, "Spanish");
-  const localized = await requests.handle("telegram:42", "amb-es", movieCommand(spanish));
+  const localized = await requests.handle(
+    "telegram:42",
+    "amb-es",
+    "descarga la película Dune del 2021 con subtítulos en español",
+  );
   assert.match(localized.text, /1\. Dune \(2021, movie\) #1/);
   assert.ok(!localized.text.includes("1984"));
+});
+
+test("audio and subtitle preferences persist distinctly through numbered selection and confirmation", async () => {
+  const { http } = naturalWikidata([]);
+  const state = new MemoryState();
+  const requests = new Requests(state as unknown as State, () => new FilmMetadata(http));
+  const offer = await requests.handle(
+    "telegram:42",
+    "pref-offer",
+    "descarga la película Dune con subtítulos en español y audio en inglés",
+  );
+  assert.match(offer.text, /1\. Dune \(1984, movie\).*Spanish subtitles requested.*English audio requested; not yet verified or guaranteed/);
+  assert.match(offer.text, /2\. Dune \(2021, movie\).*Spanish subtitles requested.*English audio requested; not yet verified or guaranteed/);
+  assert.ok(!offer.text.includes("audio sought later"));
+  const ctx = JSON.parse(JSON.stringify(state.conversations.get("telegram:42"))) as {
+    choices?: { preference?: { subtitleLanguage?: string; audio?: string } }[];
+  };
+  assert.equal(ctx.choices?.[1]?.preference?.subtitleLanguage, "Spanish");
+  assert.equal(ctx.choices?.[1]?.preference?.audio, "English");
+  const chosen = await requests.handle("telegram:42", "pref-pick", "2");
+  assert.ok(chosen.request);
+  assert.match(chosen.text, /Dune \(2021, movie\) · 1 · searching/);
+  assert.match(chosen.text, /Spanish subtitles requested; movie imports first, subtitles sought later/);
+  assert.match(chosen.text, /English audio requested; not yet verified or guaranteed/);
+  assert.equal(state.requests.length, 1);
+  assert.equal(state.requests[0].title, "wikidata:Q2021");
+  const chosenContext = JSON.parse(
+    JSON.stringify(state.conversations.get("telegram:42")),
+  ) as { preference?: { subtitleLanguage?: string; audio?: string } };
+  assert.equal(chosenContext.preference?.subtitleLanguage, "Spanish");
+  assert.equal(chosenContext.preference?.audio, "English");
+});
+
+test("literal movie and film title words and numeric titles resolve through raw requests", async () => {
+  const state = new MemoryState();
+  state.titles.set("movie-43", {
+    id: "movie-43",
+    name: "Movie 43",
+    year: 2013,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("lego-movie", {
+    id: "lego-movie",
+    name: "The Lego Movie",
+    year: 2014,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("film-stars", {
+    id: "film-stars",
+    name: "Film Stars Don't Die in Liverpool",
+    year: 2017,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("blade-2049", {
+    id: "blade-2049",
+    name: "Blade Runner 2049",
+    year: 2017,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("nineteen17", {
+    id: "nineteen17",
+    name: "1917",
+    year: 2019,
+    kind: "movie",
+    aliases: [],
+  });
+  let providerCalls = 0;
+  const requests = new Requests(state as unknown as State, () => ({
+    search: async () => {
+      providerCalls++;
+      return [];
+    },
+  }));
+  for (const [mid, message, expected] of [
+    ["lit-1", "download the movie Movie 43", /Movie 43 \(2013, movie\)/],
+    ["lit-2", "download Movie 43 movie", /Movie 43 \(2013, movie\)/],
+    ["lit-3", "download the Lego Movie movie", /The Lego Movie \(2014, movie\)/],
+    [
+      "lit-4",
+      "download the Film Stars Don't Die in Liverpool movie",
+      /Film Stars Don't Die in Liverpool \(2017, movie\)/,
+    ],
+    ["lit-5", "download the Blade Runner 2049 movie", /Blade Runner 2049 \(2017, movie\)/],
+    ["lit-7", "download 1917 movie", /1917 \(2019, movie\)/],
+    ["lit-8", "bájame la película Movie 43", /Movie 43 \(2013, movie\)/],
+  ] as const) {
+    const reply = await requests.handle("telegram:42", mid, message);
+    assert.match(reply.text, expected, message);
+    assert.match(reply.text, /Reply yes to confirm, or cancel\./, message);
+  }
+  assert.equal(providerCalls, 0);
+  const items = [...state.titles.values()];
+  assert.deepEqual(
+    resolve("Download the Lego Movie", items).map((entry) => entry.name),
+    ["The Lego Movie"],
+  );
+  assert.deepEqual(
+    resolve("Download Blade Runner 2049", items).map((entry) => entry.name),
+    ["Blade Runner 2049"],
+  );
+  assert.deepEqual(
+    resolve("Download 1917", items).map((entry) => entry.name),
+    ["1917"],
+  );
 });
