@@ -77,6 +77,70 @@ The task name is `MediaManager.UnattendedStartup` (override with `-TaskName`). R
 3. Retries `start.ps1` boundedly (`StartupAttempts` total attempts, optional `RetryDelaySeconds` wait between attempts). A retry is safe because every service uses the shared mutexes, listener/process identity checks, adoption and PID repair; already healthy services are reused, only verified unhealthy orphans are replaced, and no second worker or scheduler job is created. The relay flag is passed through unchanged and never enables the relay implicitly.
 4. Exits non-zero with the last error if all attempts fail; the log and Windows Task Scheduler last result expose the failure without printing secrets. `-Status` remains read-only.
 
+## Periodic API and worker supervision (opt-in, separate task)
+
+The sign-in startup above runs only at logon, so an API or worker crash later in the session stays down until the next manual start or logon. `scripts/service-supervisor.ps1` adds a separate, strictly opt-in periodic Windows task that checks and recovers **only** the managed API and worker. It does not change `MediaManager.UnattendedStartup`, the relay opt-in, Jellyfin, or any other service; both tasks can coexist, and installing or removing supervision never edits the existing sign-in task or relay arguments.
+
+At supervision time it never invokes `start.ps1`, builds, migrations, `infra.ps1`, Prowlarr/FlareSolverr, studies, Komga, Jellyfin, qBittorrent, or the LAN relay. If supporting infrastructure is down, API/worker recovery fails safely and backs off; use normal startup in a maintenance window when infrastructure needs recovery. Nothing registers itself, and this change was offline-verified only: no real task was registered and no real service was started, stopped, or restarted.
+
+### Commands (PowerShell 7 from the repository root)
+
+```powershell
+# Read-only: task state, exact action, ownership and durable pause flag.
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Status
+
+# Explicit opt-in (defaults shown; separate task name: MediaManager.ServiceSupervision):
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Install
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Install -IntervalMinutes 2 -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000
+
+# One foreground-equivalent cycle without registering a task:
+pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\service-supervisor.ps1 -Run
+
+# Maintenance / manual stop: pause first, resume when finished.
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Pause -PauseReason "maintenance window"
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Resume
+
+# Rollback: removes only the task owned by this repository.
+pwsh.exe -NoLogo -NoProfile -File .\scripts\service-supervisor.ps1 -Uninstall
+```
+
+The default task name is `MediaManager.ServiceSupervision` (distinct from `MediaManager.UnattendedStartup`; override with `-TaskName`). Like the sign-in wrapper, `-Install` resolves the bundled `.tools\pwsh\pwsh.exe` when present and otherwise requires `pwsh.exe` on `PATH`; it stores the resolved path, repository root and settings in the task action. Re-run `-Install` after moving the repository or changing options. The action runs hidden/non-interactive `pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<repo>\scripts\service-supervisor.ps1" -Run ...` with working directory at the repository root, `Interactive` logon, `Limited` run level, `StartWhenAvailable`, battery-friendly settings and `MultipleInstances IgnoreNew`. The trigger is `Once` about one minute after install, repeating every `IntervalMinutes` (default 2, range 1 to 1440) for a 3650-day repetition duration. It stores no password and does not configure autologon or an elevated service.
+
+Registration is idempotent: an identical task returns `Unchanged`; changed settings update only a task whose arguments reference this repository's `scripts\service-supervisor.ps1`; a same-name task owned by something else is rejected and preserved. `-Uninstall` refuses to remove a non-owned task, returns `Absent` when absent, and removes only the owned task. It does not delete the pause marker, cooldown state or log.
+
+### Durable pause, maintenance and manual stop
+
+The explicit durable pause marker is the ignored local file `.runtime\service-supervision.pause` (JSON timestamp/reason is informational; file existence is authoritative). `-Pause` acquires the same `ServiceSupervision` mutex as a running cycle (bounded 30 s wait), waits for any in-flight cycle to finish, then writes the marker atomically; if supervision stays busy it fails without recording the pause. `-Pause` is idempotent (`Paused` then `AlreadyPaused`), and `-Resume` is idempotent (`Resumed` then `NotPaused`).
+
+Every cycle checks the marker before acquiring the startup lock, after acquiring locks, after volume verification, and before each service. When paused, a cycle returns `Paused` without verifying the volume, creating runtime files, starting, stopping or modifying any process. This is what makes maintenance and manual stops safe from automatic restarts:
+
+1. Run `service-supervisor.ps1 -Pause` and wait for it to report `Paused` or `AlreadyPaused`.
+2. If a manual stop is intended, stop only the verified managed API/worker processes (verify executable and command line; never stop by PID file alone, and never touch Plex, desktop qBittorrent, other project services or unrelated processes).
+3. Keep the marker for the maintenance window. Run `-Resume` when finished; the next cycle adopts healthy API/worker processes or starts missing ones within bounds.
+
+Pausing only prevents supervisor actions; it does not stop running services. The existing sign-in startup task and other scripts do not read this marker. If maintenance spans a sign-out/logon or reboot, also avoid or disable sign-in startup separately. `-Uninstall` leaves the pause marker in place until `-Resume` or manual removal, so reinstalling does not silently undo a deliberate pause.
+
+### Cycle order, bounded recovery and cooldown
+
+`-Run` (and the scheduled action) executes one bounded cycle:
+
+1. Acquires `ServiceSupervision` with a zero wait; a concurrent cycle returns `Busy` and exits without changes. Checks pause.
+2. Acquires the same `startup` mutex as `start.ps1` with a bounded wait (`StartupLockTimeoutMilliseconds`, default 1000, range 0 to 60000). If a full startup is running, returns `StartupBusy` and exits without changes. Lock order matches startup (startup then per-service) and all locks are released in `finally`. `Start-RecoveryService` then uses the existing per-service `api`/`worker` mutexes, so manual startup and multiple supervisors cannot create duplicates.
+3. Checks pause, then verifies the original ExtHDD through read-only `scripts/volume.ps1` with bounded `Wait-RecoveryVolume` (`WaitForVolumeSeconds` default 0 means one check; interval 5 s). If verification fails, the cycle throws the unchanged `Storage volume not verified after ... seconds: <detail>` error, exits non-zero, and does not create `.runtime`, log, state, or touch any process.
+4. Resolves the bundled Node executable and ensures `.runtime`, then supervises services in order **API, then worker** using `Start-RecoveryService` with the same expected path (`node.exe`) and exact command-line tokens as `start.ps1` (`--env-file=.env dist/apps/manager/main.js api` or `... worker`). API readiness requires a loopback-only listener on port 3210 owned by that verified process plus HTTP 200/401 on `http://127.0.0.1:3210/v1/diagnostics`; worker readiness requires live identity checks. A healthy managed process is adopted without restart and a stale/corrupt/reused PID file is repaired atomically. A foreign, exposed, non-loopback, or duplicate listener/process is rejected while preserving existing processes and reported as a failure. An absent or unhealthy verified managed service gets one bounded launch (API up to 40 attempts at 500 ms; worker 5 attempts at 600 ms with 3 consecutive live checks). Failed launches clean up only the newly launched verified process and its PID file if it still matches; existing healthy processes are never killed.
+5. Only failures or recoveries are logged; no credentials, `.env` values, command lines or media content are written. `-Run` exits non-zero when the overall status is `Degraded` (including an active cooldown), and zero for `Ready`, `Recovered`, `Paused`, `Busy` or `StartupBusy`.
+
+Per-service cooldown state is durable in the ignored local file `.runtime\service-supervision.json` (`schema: media-manager-service-supervision-v1`; per-service `failures` and `nextAttemptEpochSeconds`). After a failed cycle, `failures` increments and the next attempt is delayed by `min(MaxCooldownSeconds, CooldownSeconds * 2^(failures-1))` (defaults 120 s, 240 s, 480 s, 960 s, capped at 1800 s). During cooldown that service reports `Cooldown` with `CooldownUntilEpochSeconds` and no start/stop is attempted, while the other service is still checked and can recover independently. Adopting or starting a healthy service resets its `failures` and cooldown to zero. Missing, invalid or corrupt state falls back to a fresh state. A partial outage therefore recovers only the affected service; an API conflict does not block worker recovery, and a worker failure does not roll back an API recovery. `service-supervision.log` is appended only after volume verification and is not rotated automatically.
+
+### Limitations
+
+- **API and worker only.** PostgreSQL, Memurai/Redis, Prowlarr, FlareSolverr, studies, Komga, Jellyfin, qBittorrent and the optional LAN relay are never started, stopped or checked by supervision. There is no build, migration, setup call or full startup. Recover infrastructure with the normal documented startup path.
+- **Not a replacement for sign-in startup.** After reboot, use the sign-in task or manual `start.ps1` as before. The supervision task uses an `Interactive` logon principal without a stored password: the user must be logged in and the PC awake for scheduled cycles to run. No autologon, wake timer, service account, or background session is configured.
+- **Periodic granularity.** Outages are observed only on the next cycle (default every 2 minutes), and failed launches plus cooldown delays extend detection/recovery. The repetition trigger is written for 3650 days; re-run `-Install` to refresh after that or after moving the repository/changing options. Depending on host policy, task registration may require an elevated PowerShell session (untested live).
+- **Pause scope.** The durable pause marker is respected only by `service-supervisor.ps1`. The existing sign-in task, manual `start.ps1` and other scripts do not read it.
+- **Safe skipping.** If another cycle holds `ServiceSupervision`, or full startup holds `startup` longer than the configured bounded wait, the cycle skips with `Busy`/`StartupBusy` and does nothing. Volume failures fail closed before any service action or runtime write.
+- **Offline-only validation.** Task registration, cycle state transitions, pause, cooldown and recovery were exercised with in-memory/synthetic adapters only. No live crash, scheduled run, task registration, reboot, firewall or network exposure was tested here.
+
 ## Windows recovery
 
 Use the normal entry point `./scripts/start.ps1` from the repository root with the bundled tools available (`. ./scripts/env.ps1` loads the local Node/PowerShell path). Re-running startup is safe and repairs stale PID files for verified services. For sign-in recovery, enable the opt-in task above only after the manual path works.
@@ -90,6 +154,7 @@ Use the normal entry point `./scripts/start.ps1` from the repository root with t
 7. **qBittorrent / FlareSolverr / Prowlarr / Komga / relay diagnostics.** Check the service's `.runtime` log (`<name>.log` and `<name>-error.log` or the profile logs) after a failure. qBittorrent login/preferences and Prowlarr/FlareSolverr probes are bounded; an existing healthy instance failing a configuration probe is preserved and reported. `komga-relay.ps1` writes `.runtime\komga-relay.log` / `komga-relay-error.log`; it refuses to start when the loopback Komga claim target is not ready, so restart Komga/services first.
 8. **Redis stop.** `./scripts/infra.ps1 -Stop` stops PostgreSQL if running and shuts down only a verified managed Memurai process (tracked PID or verified listener owner) with `shutdown save`, waiting boundedly, then falling back to verified stop.
 9. **Unattended rollback and partial checks.** Remove only the owned task with `unattended-startup.ps1 -Uninstall`; remove the relay opt-in by reinstalling without `-IncludeKomgaRelay` and/or `komga-relay.ps1 -Stop`. Hidden service processes remain local; stop only verified project processes after checking their executable and command line, or use Windows shutdown. No firewall, router, Plex or shared media state is modified by rollback. If the task is disabled or removed, sign-in startup stops; manual `start.ps1` still works.
+10. **Periodic API/worker supervision.** Use `service-supervisor.ps1 -Status` (read-only) to confirm the separate `MediaManager.ServiceSupervision` task, its exact action, ownership and pause state. If it reports `Paused`, confirm maintenance is finished and run `-Resume`; supervision alone never stops running services. If `-Run` reports `Degraded` or a service is in `Cooldown`, fix the cause first: reconnect the original ExtHDD (volume errors create no log), identify any foreign/exposed/duplicate listener or managed process without killing by PID alone, or recover missing infrastructure with the normal startup path. Then inspect only the bounded ignored log `.runtime\service-supervision.log` and local cooldown state `.runtime\service-supervision.json` (no secrets), wait for the cooldown or run one `-Run` cycle after the cause is fixed. Do not edit cooldown state unless intentionally clearing local backoff to retry sooner; a successful adopt/start clears it automatically. `-Uninstall` removes only the owned periodic task and leaves the durable pause marker, cooldown state and log intact; `-Pause` before a manual stop and `-Resume` after maintenance as described above.
 
 ## Bounded restart and live verification checklist (not performed here)
 
@@ -124,7 +189,7 @@ The startup scripts and library are Windows-specific today. Moving to a Linux NA
 
 - **Shell and OS queries:** Windows PowerShell 5.1/7 syntax and `-File` behavior, `Get-CimInstance Win32_Process` (process path/command line), `Get-NetTCPConnection` (listener owner/address), `Get-Process .Path`, `Stop-Process`, `Start-Process -WindowStyle Hidden`, Scheduled Tasks (`Register-ScheduledTask`/`Get-ScheduledTask`/`Unregister-ScheduledTask`, `AtLogOn`), and Windows paths (`C:\...`, `D:\...`, backslash directory separators, drive letters). A Linux implementation needs `/proc/<pid>/exe` and `/proc/<pid>/cmdline` or `ps`/`systemd` metadata, `ss`/`ss -ltnp` or netlink listener ownership, and a systemd user unit/timer instead of a Scheduled Task.
 - **Storage identity:** `volume.ps1` depends on `Get-Volume`, `Get-Partition`, `Get-Disk`, Windows USB bus type, `UniqueId`, serial number, exFAT mount by drive letter, `LinkType` reparse/junction checks, and `D:\MediaManager`. A NAS needs a mount point and device/filesystem identity (for example UUID/serial/udev/blkid and mount source), symlink checks, and a verified mount path; the Node device check (`statSync().dev`) exists but is not wired to a NAS mount policy.
-- **Process discovery and supervision:** Candidate discovery filters `Win32_Process` by executable leaf name. Linux needs an equivalent discovery mechanism, and named .NET mutexes are not a substitute for systemd/container supervision or cross-host locking. No systemd units, Docker Compose services, cron, or NAS package definitions are included.
+- **Process discovery and supervision:** Candidate discovery filters `Win32_Process` by executable leaf name. Linux needs an equivalent discovery mechanism, and named .NET mutexes are not a substitute for systemd/container supervision or cross-host locking. The opt-in periodic API/worker supervision uses Windows Task Scheduler repetition, `Get-ScheduledTask`/`Register-ScheduledTask` and Windows process/listener cmdlets; Linux would need a systemd user unit/timer (or equivalent) plus durable pause/cooldown files and equivalent identity checks. No systemd units, Docker Compose services, cron, or NAS package definitions are included.
 - **Installed binaries and layout:** `.tools/node-v24.24.0-win-x64`, `.tools/pgsql/bin/postgres.exe` / `pg_ctl` / `psql`, Memurai Developer Windows MSI and `memurai-cli`, hard-coded `C:\Program Files\qBittorrent\qbittorrent.exe` v5.0.3, Temurin Java `.tools/java/bin/java.exe`, `Prowlarr.Console.exe`, `flaresolverr.exe`, and Jellyfin Windows binaries are Windows artifacts. Linux needs native packages/containers, distinct paths, service users/permissions, and NAS-specific version checks.
 - **Path, lock, and log semantics:** `.runtime` PID/log layout uses backslashes and Windows file replacement semantics; Linux case-sensitive path comparisons exist in the library, but the scripts still pass Windows paths and use Windows-only cmdlets. Log rotation, permissions, exFAT versus NAS filesystems, SMB/NFS mount drops, read-only remounts, and restart-on-boot are unverified.
 - **Excluded Jellyfin and After Hours:** `scripts/jellyfin.ps1` remains on the old startup logic pending master edits, and After Hours launchers are out of scope. Jellyfin's `Processing/JellyfinCache` path also assumes the Windows drive layout. No Jellyfin LAN relay exists.
@@ -132,23 +197,27 @@ The startup scripts and library are Windows-specific today. Moving to a Linux NA
 
 ## Offline verification
 
-New and extended tests live in `tests/service-recovery.test.ts` and `tests/unattended-startup.test.ts`. Each scenario sends a PowerShell driver script to the chosen shell over stdin, dot-sources the production scripts and injects in-memory process, listener, probe, stop, sleep, task-registry, log and volume adapters. PID reads, writes, and removals are overridden with in-memory mocks keyed by a synthetic path, so no temporary or real PID files, Scheduled Tasks, logs, services, ports, drives, media, network, or host settings are touched. No temporary fixtures are written; no secret or `.runtime` content is read.
+New and extended tests live in `tests/service-recovery.test.ts`, `tests/unattended-startup.test.ts` and `tests/service-supervision.test.ts`. Each scenario sends a PowerShell driver script to the chosen shell over stdin, dot-sources the production scripts and injects in-memory process, listener, probe, stop, sleep, task-registry, log, pause, cooldown-state and volume adapters. PID reads, writes, and removals are overridden with in-memory mocks keyed by a synthetic path, so no temporary or real PID files, Scheduled Tasks, logs, services, ports, drives, media, network, or host settings are touched. No temporary fixtures are written; no secret or `.runtime` content is read.
 
 Covered cases include malformed/stale/reused PID parsing, executable/command-line identity, loopback/allowed-address/multiple-owner listener checks, strict process matcher, healthy adoption with PID repair, foreign/exposed/duplicate preservation, orphan adoption/exit/recovery, early launch exit, bounded retry success/failure and exact attempt caps, fatal probe behavior for existing versus new processes, foreign listener cleanup of only the partial launch, stuck partial cleanup failure, non-listener stable checks, listener assertion, volume shape/hash/enrollment negatives, bounded volume wait (success, failure, exact attempt/sleep caps, invalid settings), fixed-address relay listener filtering and adoption/rejection/stop with foreign-owner preservation, opt-in task definition/validation and PowerShell resolution, idempotent registration/update/uninstall with foreign-task preservation, unattended run volume-before-start ordering, bounded startup retry and lock-busy behavior, explicit relay-consent propagation, start-order source invariants, and PowerShell parser checks for every changed script under both Windows PowerShell 5.1 and PowerShell 7.
+
+For periodic supervision, `tests/service-supervision.test.ts` covers separate periodic task definition/validation and PowerShell resolution, mocked idempotent install/unchanged/update with the existing sign-in task and foreign same-name task preserved, uninstall owned/absent/foreign behavior, durable pause idempotence and mutex serialization, pre-paused and mid-cycle pause skipping (no volume or process action), volume errors with no runtime writes and bounded attempt/sleep caps, healthy adoption/idempotence and stale PID repair, foreign/exposed/duplicate/identity rejection with preservation, persistent exponential cooldown across cycles with exact caps and reset on recovery, partial API/worker outages including conflict-plus-worker-recovery and worker failure after API recovery, supervisor/startup lock-busy skipping, and source/parser invariants proving supervision stays API/worker-only with no startup/build/migration/other-service calls.
 
 Run with Node 24 directly (no build output written):
 
 ```powershell
 # Package scripts are optional; set shell paths when pwsh is not on PATH.
-node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts
+node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts tests/service-supervision.test.ts
 
 # Explicitly verify both Windows PowerShell 5.1 and PowerShell 7 (paths shown separately):
 $env:SERVICE_RECOVERY_SHELL = 'powershell.exe'
 $env:UNATTENDED_STARTUP_SHELL = 'powershell.exe'
-node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts
+$env:SERVICE_SUPERVISION_SHELL = 'powershell.exe'
+node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts tests/service-supervision.test.ts
 $env:SERVICE_RECOVERY_SHELL = 'C:\path\to\pwsh.exe'
 $env:UNATTENDED_STARTUP_SHELL = 'C:\path\to\pwsh.exe'
-node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts
+$env:SERVICE_SUPERVISION_SHELL = 'C:\path\to\pwsh.exe'
+node --test tests/service-recovery.test.ts tests/unattended-startup.test.ts tests/service-supervision.test.ts
 
 # Existing device setup tests with both shells (unmodified scripts must still pass):
 $env:DEVICE_SETUP_SHELLS = 'powershell.exe;C:\path\to\pwsh.exe'
@@ -159,4 +228,4 @@ pnpm.cmd check
 pnpm.cmd lint --diagnostic-level=warn
 ```
 
-Under PowerShell 7 set `SERVICE_RECOVERY_SHELL`/`UNATTENDED_STARTUP_SHELL` to the `pwsh.exe` path if it is not on `PATH`; tests otherwise use `pwsh` when available and fall back to Windows PowerShell. The normal repository suite can also run compiled tests with `pnpm test` once the lead builds. Observed on this branch: 25/25 focused tests passed under Windows PowerShell 5.1 and 25/25 under PowerShell 7.7.1; 13/13 existing device-setup tests passed with both shells; `tsc --noEmit` and Biome lint passed with no warnings on the changed TypeScript tests. No live registration, reboot, service action, network exposure or core change was performed.
+Under PowerShell 7 set `SERVICE_RECOVERY_SHELL`/`UNATTENDED_STARTUP_SHELL`/`SERVICE_SUPERVISION_SHELL` to the `pwsh.exe` path if it is not on `PATH`; tests otherwise use `pwsh` when available and fall back to Windows PowerShell. The normal repository suite can also run compiled tests with `pnpm test` once the lead builds. Observed on this branch: `tests/service-supervision.test.ts` passed 8/8 under Windows PowerShell 5.1 and 8/8 under PowerShell 7.7.1; existing `tests/service-recovery.test.ts` + `tests/unattended-startup.test.ts` passed 25/25 under each shell; focused `tsc --noEmit` and Biome check on the new test passed. No live registration, reboot, service action, network exposure or core change was performed.
