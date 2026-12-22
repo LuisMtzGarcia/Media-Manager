@@ -165,6 +165,13 @@ function Get-BackupDriveState {
     $volume=Get-Volume -DriveLetter $letter -ErrorAction Stop
     $partition=Get-Partition -DriveLetter $letter -ErrorAction Stop
     $disk=@($partition | Get-Disk -ErrorAction Stop) | Select-Object -First 1
+    $mediaType=if($null -eq $disk){''}else{[string]$disk.MediaType}
+    if($null -ne $disk -and [string]::IsNullOrWhiteSpace($mediaType)){
+        try{
+            $physical=@(Get-PhysicalDisk -DeviceNumber ([int]$disk.Number) -ErrorAction Stop) | Select-Object -First 1
+            if($null -ne $physical){$mediaType=[string]$physical.MediaType}
+        }catch{}
+    }
     if($null -eq $disk){throw 'Disk unavailable'}
     return [pscustomobject]@{
         Root=$root
@@ -179,7 +186,7 @@ function Get-BackupDriveState {
         }
         Disk=[pscustomobject]@{
             BusType=[string]$disk.BusType
-            MediaType=[string]$disk.MediaType
+            MediaType=$mediaType
             SerialNumber=[string]$disk.SerialNumber
             HealthStatus=[string]$disk.HealthStatus
         }
@@ -473,7 +480,7 @@ function Assert-BackupServerIdentity {
         [int]$TimeoutMilliseconds=60000
     )
     if([string]::IsNullOrWhiteSpace($Database) -or $Database -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,62}$'){throw 'Invalid database identity'}
-    $sql="SET statement_timeout = 5000; SELECT current_database() || '|' || current_user || '|' || coalesce(inet_server_addr()::text,'') || '|' || coalesce(inet_server_port()::text,'') || '|' || current_setting('data_directory') || '|' || pg_is_in_recovery()::text"
+    $sql="SET statement_timeout = 5000; SELECT current_database() || '|' || current_user || '|' || coalesce(host(inet_server_addr()),'') || '|' || coalesce(inet_server_port()::text,'') || '|' || current_setting('data_directory') || '|' || pg_is_in_recovery()::text"
     $text=Invoke-BackupSql -RepositoryRoot $RepositoryRoot -Database $Database -Sql $sql -Password $Password -TimeoutMilliseconds ([Math]::Min($TimeoutMilliseconds,15000))
     $lines=@($text -split "\r?\n" | Where-Object { $_.Trim().Length -gt 0 })
     if($lines.Count -ne 1){throw 'Unexpected database identity response'}
