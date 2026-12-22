@@ -1,4 +1,9 @@
 export type Kind = "movie" | "tv" | "anime" | "animeMovie" | "comic" | "manga";
+export interface MangaPublicationEndpoint {
+  through: number;
+  finished: boolean;
+  source: string;
+}
 export interface Title {
   id: string;
   name: string;
@@ -10,6 +15,7 @@ export interface Title {
   firstVolume?: number[];
   released?: number;
   finished?: boolean;
+  publication?: MangaPublicationEndpoint;
   volumesOnly?: boolean;
   generated?: boolean;
   retired?: boolean;

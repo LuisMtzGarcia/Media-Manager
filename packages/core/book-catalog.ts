@@ -174,6 +174,17 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
       ? chapters
       : undefined;
   const released = finished === true ? (override?.released ?? total) : undefined;
+  // Keep the independently verified publication endpoint separate from feed
+  // units/released counts. Ongoing totals are not used as a finite release set,
+  // but they remain an authoritative publication lower bound for planning.
+  const publication =
+    finished !== undefined && total !== undefined
+      ? {
+          through: finished ? (override?.released ?? total) : total,
+          finished,
+          source: "mangabaka",
+        }
+      : undefined;
   return {
     id: "mangabaka:" + id,
     name,
@@ -183,6 +194,7 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
     artwork,
     ...(finished === undefined ? {} : { finished }),
     ...(released === undefined ? {} : { released }),
+    ...(publication ? { publication } : {}),
   };
 }
 

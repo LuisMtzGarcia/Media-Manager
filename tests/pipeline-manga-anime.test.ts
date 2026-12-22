@@ -132,6 +132,10 @@ class MemoryDB {
   readonly messages = new Map<string, Reply>();
   readonly requests: RequestRow[] = [];
   readonly follows: FollowRow[] = [];
+  readonly mangaIntents = new Map<
+    string,
+    { actor: string; title: string; season: number; scope: string; chapter: number | null; status: string; request?: string }
+  >();
   readonly searches = new Map<string, SearchRow>();
   readonly discoveries = new Map<string, DiscoveryRow>();
   readonly trustedSources = new Set<string>();
@@ -1516,6 +1520,30 @@ class MemoryDB {
       return this.ok([], 1);
     }
 
+    if (lower.startsWith("insert into manga_intents")) {
+      const actor = String(p[0]);
+      const title = String(p[1]);
+      const season = Number(p[2]);
+      this.mangaIntents.set(`${actor}|${title}|${season}`, {
+        actor,
+        title,
+        season,
+        scope: String(p[3]),
+        chapter: p[4] === null || p[4] === undefined ? null : Number(p[4]),
+        status: "offered",
+      });
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update manga_intents set status='confirmed'")) {
+      const actor = String(p[0]);
+      const title = String(p[1]);
+      const season = Number(p[2]);
+      const row = this.mangaIntents.get(`${actor}|${title}|${season}`);
+      if (!row) return this.ok([], 0);
+      row.status = "confirmed";
+      if (p[3] !== null && p[3] !== undefined) row.request = String(p[3]);
+      return this.ok([], 1);
+    }
     throw Error(`unexpected synthetic SQL: ${sql}`);
   }
 }

@@ -5,9 +5,72 @@ import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
 import { isXkcd, label, sample, type Title } from "./catalog";
+import {
+  MANGA_COLLECTION_LIMIT,
+  mangaPublication,
+  parseMangaIntent,
+  type MangaIntent,
+} from "./manga";
 import type { State } from "./state";
-type Offer = { id: string; season: number; units: number[]; follow: boolean };
+type Offer = {
+  id: string;
+  season: number;
+  units: number[];
+  follow: boolean;
+  manga?: MangaIntent;
+};
 type Context = { current?: string; season?: number; choices?: Offer[] };
+
+async function persistMangaIntent(
+  db: PoolClient,
+  actor: string,
+  title: string,
+  season: number,
+  intent: MangaIntent,
+) {
+  await db.query(
+    "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values($1,$2,$3,$4,$5,'offered',null,now()) on conflict(actor,title,season) do update set scope=excluded.scope,chapter=excluded.chapter,status='offered',request=null,updated=now()",
+    [actor, title, season, intent.scope, intent.chapter ?? null],
+  );
+}
+
+async function confirmMangaIntent(
+  db: PoolClient,
+  actor: string,
+  title: string,
+  season: number,
+  request?: string,
+) {
+  await db.query(
+    "update manga_intents set status='confirmed',request=$4,updated=now() where actor=$1 and title=$2 and season=$3",
+    [actor, title, season, request ?? null],
+  );
+}
+
+async function startMangaMonitor(
+  db: PoolClient,
+  actor: string,
+  title: Title,
+  season: number,
+  units: number[],
+  baseline: "existing" | "future",
+) {
+  if (baseline === "future") {
+    await db.query(
+      "insert into book_monitors(actor,title,season,state) values($1,$2,$3,'pending') on conflict(actor,title,season) do nothing",
+      [actor, title.id, season],
+    );
+    await db.query(
+      "update book_monitors set state='pending',complete=false,auto_acquire=true,checked=null,error=null where actor=$1 and title=$2 and season=$3",
+      [actor, title.id, season],
+    );
+    return;
+  }
+  await db.query(
+    "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,false,true,null) on conflict(actor,title,season) do update set state=$4,seen=$5,complete=false,auto_acquire=true,checked=null,error=null",
+    [actor, title.id, season, "active", units],
+  );
+}
 export type Reply = { text: string; request?: string };
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
@@ -247,22 +310,33 @@ export class Requests {
       );
     const explicit = text.match(/\b(?:season\s+(\d+)|(first|second|third) season)\b/i);
     const one = text.match(/\b(?:issue|chapter|episode)\s*#?(\d+)\b/i);
+    const rawQualifier = text.match(
+      /(?:^|\s+)(?:(?:future|new)[\s-]+(?:chapters?|releases?)\s+only|future[\s-]+only|only\s+(?:future|new)\s+(?:chapters?|releases?)|future\s+chapters?|(?:latest|newest|most[\s-]+recent)(?:\s+(?:chapter|release))?|sample|first\s+(?:three|3)\s+chapters?|three[\s-]+chapters?\s+sample)\s*[.!]?$/i,
+    );
+    const qualifierBase = rawQualifier ? text.slice(0, rawQualifier.index).trim() : text;
+    const qualifierCommandOnly =
+      qualifierBase.replace(/^(?:download|get)\s+(?:the\s*)?/i, "").trim() === "";
+    const qualifier =
+      rawQualifier && (!qualifierCommandOnly || rawQualifier.index === 0)
+        ? rawQualifier
+        : undefined;
+    const baseText = qualifier ? qualifierBase : text;
     const defaultSeason = explicit
       ? Number(explicit[1] || ["", "first", "second", "third"].indexOf(explicit[2].toLowerCase()))
       : next
         ? (ctx.season ?? 1) + 1
-        : more || one
+        : more || one || qualifier
           ? (ctx.season ?? 1)
           : 1;
     const movie = movieRequest(text);
     const clean = movie
       ? movie.local
-      : text
+      : baseText
           .replace(explicit?.[0] ?? "", "")
           .replace(one?.[0] ?? "", "")
           .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
           .trim();
-    const contextual = next || more || ((explicit || one) && !clean);
+    const contextual = next || more || ((explicit || one || qualifier) && !clean);
     const items =
       selected ??
       (contextual
@@ -278,6 +352,7 @@ export class Requests {
       };
     const choices: Offer[] = [],
       lines: string[] = [];
+    let unresolvedLatest: Title | undefined;
     for (const t of items) {
       if (t.retired) continue;
       const season = !explicit && !next && ctx.current !== t.id ? 1 : defaultSeason;
@@ -291,28 +366,81 @@ export class Requests {
         )
       )
         continue;
-      const all = sample(t, season, !!(next || explicit || more || one));
-      const units =
-        one && !t.seasons && t.released === undefined && Number(one[1]) >= 1 && Number(one[1]) <= 100000
-          ? [Number(one[1])]
-          : one
-            ? all.filter((n) => n === Number(one[1]))
-            : all;
-      if (!units.length) continue;
-      const follow =
-        more &&
-        !isXkcd(t) &&
-        ["comic", "manga", "anime", "tv"].includes(t.kind) &&
-        !(["comic", "manga"].includes(t.kind) && t.finished);
-      choices.push({ id: t.id, season, units, follow });
+      let units: number[];
+      let follow: boolean;
+      let manga: MangaIntent | undefined;
+      if (t.kind === "manga") {
+        const intent = parseMangaIntent(text);
+        const publication = mangaPublication(t);
+        if (intent.scope === "latest" && !publication) {
+          await persistMangaIntent(db, actor, t.id, season, intent);
+          unresolvedLatest = t;
+          continue;
+        }
+        // Persist the manga request scope before any sample or collection
+        // expansion so replay/restart and downstream acquisition can distinguish
+        // series, explicit chapter, sample, latest and future-only intent.
+        await persistMangaIntent(db, actor, t.id, season, intent);
+        manga = intent;
+        if (intent.scope === "future") {
+          units = [];
+          follow = true;
+        } else if (intent.scope === "sample") {
+          units = sample(t, season, false);
+          follow = false;
+        } else if (intent.scope === "chapter") {
+          const chapter = intent.chapter as number;
+          if (publication && chapter > publication.through) continue;
+          units = [chapter];
+          follow = false;
+        } else if (intent.scope === "latest") {
+          units = [(publication as { through: number }).through];
+          follow = false;
+        } else if (publication) {
+          const last = Math.min(publication.through, MANGA_COLLECTION_LIMIT);
+          units = Array.from({ length: last }, (_, index) => index + 1);
+          follow = publication.finished === false;
+        } else if (t.finished) {
+          units = sample(t, season, true);
+          follow = false;
+        } else {
+          // Legacy titles without an independently verified publication
+          // endpoint keep the existing sample behavior; nothing is backfilled.
+          units = sample(t, season, false);
+          follow = false;
+        }
+      } else {
+        const all = sample(t, season, !!(next || explicit || more || one));
+        units =
+          one && !t.seasons && t.released === undefined && Number(one[1]) >= 1 && Number(one[1]) <= 100000
+            ? [Number(one[1])]
+            : one
+              ? all.filter((n) => n === Number(one[1]))
+              : all;
+        follow =
+          more &&
+          !isXkcd(t) &&
+          ["comic", "manga", "anime", "tv"].includes(t.kind) &&
+          !(["comic", "manga"].includes(t.kind) && t.finished);
+      }
+      if (!units.length && manga?.scope !== "future") continue;
+      choices.push({
+        id: t.id,
+        season,
+        units,
+        follow,
+        ...(manga ? { manga } : {}),
+      });
       lines.push(
         choices.length +
           ". " +
           label(t) +
           (t.seasons ? " S" + season : "") +
-          " #" +
-          units[0] +
-          (units.length > 1 ? "–" + units.at(-1) : "") +
+          (manga?.scope === "future"
+            ? " future chapters only"
+            : " #" +
+              units[0] +
+              (units.length > 1 ? "–" + units.at(-1) : "")) +
           (follow ? " + monitor" : "") +
           (isXkcd(t)
             ? " · xkcd.com download (4-issue sampler, CC BY-NC)"
@@ -322,7 +450,13 @@ export class Requests {
           (movie?.subtitles ? " · " + movie.subtitles : ""),
       );
     }
-    if (!choices.length) return { text: "No matching released units. Check the season or issue." };
+    if (!choices.length)
+      return {
+        text: unresolvedLatest
+          ? label(unresolvedLatest) +
+            " latest chapter is unresolved; no independently verified publication endpoint is available. Nothing was queued."
+          : "No matching released units. Check the season or issue.",
+      };
     ctx.choices = choices;
     return {
       text:
@@ -494,7 +628,22 @@ export class Requests {
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
+    if (o.manga?.scope === "future") {
+      await scheduleUnits(db, t, actor, o.season, [], true);
+      await startMangaMonitor(db, actor, t, o.season, [], "future");
+      await confirmMangaIntent(db, actor, t.id, o.season);
+      return {
+        text:
+          label(t) +
+          " · future chapters only · monitoring enabled; no historical chapters were requested.",
+      };
+    }
     const scheduled = await scheduleUnits(db, t, actor, o.season, o.units, o.follow);
+    if (o.manga) {
+      if (o.manga.scope === "series" && o.follow && o.units.length)
+        await startMangaMonitor(db, actor, t, o.season, o.units, "existing");
+      await confirmMangaIntent(db, actor, t.id, o.season, scheduled.request);
+    }
     if (!scheduled.units.length)
       return { text: "Already requested." + (o.follow ? " Monitoring enabled." : "") };
     return {
