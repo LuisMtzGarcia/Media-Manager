@@ -1248,6 +1248,7 @@
     "policy": "manga-quality/1",
     "readOnlyLocalVerification": {
       "enrolledVolumeVerifiedBeforeRead": true,
+      "enrolledVolumeVerifiedWithBothPowershellShells": true,
       "stagedArtifactSizesAndSha256MatchedRecoveryNote": true,
       "servicesDbTorrentOrMediaWrites": 0,
       "mediaOrPageContentCommitted": false,
@@ -1258,8 +1259,9 @@
       "lucaz": {
         "publicId": "2106254",
         "infoHash": "9bb188f2c1ef35b8ed79e01f4b6e260348010967",
-        "imageEntries": 17,
+        "physicalImageEntries": 17,
         "logicalPagesFromLabels": 19,
+        "spreadEntries": 2,
         "comicInfo": false,
         "formats": [
           {
@@ -1279,8 +1281,9 @@
       "oneR0n": {
         "publicId": "2071904",
         "infoHash": "7e5339b57c66fb00a1ae80b67aed0893fd5b33c2",
-        "imageEntries": 18,
+        "physicalImageEntries": 18,
         "logicalPagesFromLabels": 20,
+        "spreadEntries": 2,
         "comicInfo": false,
         "formats": [
           {
@@ -1318,7 +1321,7 @@
           "meanLuma": 255,
           "stdLuma": 0,
           "blank": true,
-          "position": "extra blank page inserted after the 1r0n page 000; unmatched in LuCaZ"
+          "position": "extra blank page inserted after the 1r0n page 000; unmatched in LuCaZ and retained in full-archive metrics"
         }
       ]
     },
@@ -1358,11 +1361,11 @@
           35.85
         ]
       },
-      "note": "15 shared single-page JPEG payloads have identical decoded pixels between artifacts; differences are confined to the two PNG-vs-JPEG double-page entries. Container/format is not scored as a bonus."
+      "note": "15 shared single-page JPEG payloads have identical decoded pixels; differences are confined to the two PNG-vs-JPEG double-page entries. Container/format is not scored as a bonus."
     },
     "fullUnmodifiedArchives": {
       "lucaz": {
-        "status": "ineligible",
+        "status": "unverified",
         "confidence": "none",
         "score": null,
         "failedGates": [
@@ -1371,8 +1374,16 @@
           "coverageComplete",
           "pagesComplete"
         ],
-        "pageCount": 17,
-        "validPageCount": 17,
+        "unknownGates": [
+          "languageEnglish",
+          "editionEquivalent",
+          "coverageComplete",
+          "pagesComplete"
+        ],
+        "contradictionGates": [],
+        "physicalEntryCount": 17,
+        "logicalPageCount": 19,
+        "fullBleedSpreadEntries": 2,
         "policyPageEquivalents": 17,
         "pageOrderMethod": "archive-order",
         "integrityValid": true,
@@ -1397,7 +1408,7 @@
         }
       },
       "oneR0n": {
-        "status": "ineligible",
+        "status": "unverified",
         "confidence": "none",
         "score": null,
         "failedGates": [
@@ -1406,8 +1417,16 @@
           "coverageComplete",
           "pagesComplete"
         ],
-        "pageCount": 18,
-        "validPageCount": 18,
+        "unknownGates": [
+          "languageEnglish",
+          "editionEquivalent",
+          "coverageComplete",
+          "pagesComplete"
+        ],
+        "contradictionGates": [],
+        "physicalEntryCount": 18,
+        "logicalPageCount": 20,
+        "fullBleedSpreadEntries": 2,
         "policyPageEquivalents": 18,
         "pageOrderMethod": "archive-order",
         "integrityValid": true,
@@ -1573,56 +1592,91 @@
       },
       "decision": {
         "installedLuCaZvsCandidateOneR0n": {
-          "decision": "reject",
+          "decision": "review",
           "gain": null,
           "automatic": false,
           "preservesInstalled": true,
           "reasons": [
-            "candidate failed hard gates: languageEnglish, editionEquivalent, coverageComplete, pagesComplete"
+            "candidate has unknown/unverified gates requiring review: languageEnglish, editionEquivalent, coverageComplete, pagesComplete",
+            "no automatic upgrade without complete verified evidence"
           ]
         },
         "installedOneR0nvsCandidateLuCaZ": {
-          "decision": "reject",
+          "decision": "review",
           "gain": null,
           "automatic": false,
           "preservesInstalled": true,
           "reasons": [
-            "candidate failed hard gates: languageEnglish, editionEquivalent, coverageComplete, pagesComplete"
+            "candidate has unknown/unverified gates requiring review: languageEnglish, editionEquivalent, coverageComplete, pagesComplete",
+            "no automatic upgrade without complete verified evidence"
           ]
         },
         "noScoreInvented": true,
-        "noAutomaticReplacement": true
+        "noAutomaticReplacement": true,
+        "note": "Unknown/unverified language, edition and verified-manifest coverage gates route to review (not reject and not automatic upgrade/replacement). No score computed."
       },
-      "policyPageEquivalentLimitation": "Policy geometry split only when a uniform paper gutter column is detected; these real full-bleed double-page entries have no qualifying paper gutter so each remains one page-equivalent.",
-      "logicalPageLabels": {
+      "physicalVsLogicalCounts": {
         "lucaz": {
-          "entries": 17,
-          "logicalPagesFromLabels": 19,
+          "physicalImageEntries": 17,
+          "logicalPages": 19,
           "spreadEntries": 2,
-          "policyPageEquivalents": 17
+          "policyPageEquivalents": 17,
+          "fullBleedSpreadEntries": 2
         },
         "oneR0n": {
-          "entries": 18,
-          "logicalPagesFromLabels": 20,
+          "physicalImageEntries": 18,
+          "logicalPages": 20,
           "spreadEntries": 2,
-          "policyPageEquivalents": 18
-        }
-      }
+          "policyPageEquivalents": 18,
+          "fullBleedSpreadEntries": 2
+        },
+        "note": "Physical entries are separate from logical counts. Full-bleed spreads are counted from explicit page labels/verified evidence without guessing aspect or splitting art; each remains one geometry page-equivalent and caps measured confidence at medium."
+      },
+      "advisoryFlagsNote": "Provisional moire/crop-risk/ringing/denoise heuristics are advisory only (not sole automatic blockers). Observed full-archive metrics include moire proxy about 3.9-4.0, cropRisk about 0.57-0.61 and ringing about 0.148; calibration on authorized real manga is still required."
     },
     "chapter120EqualityControl": {
       "artifactHashesMatchedRecoveryNote": true,
-      "imageEntriesPerArtifact": 16,
-      "logicalPagesFromLabels": 19,
+      "physicalImageEntriesPerArtifact": 16,
+      "logicalPagesFromOriginalLabels": 19,
       "payloadHashesIdenticalSameOrder": true,
       "internalPageNamesDiffer": true,
+      "rawLogicalPageCounts": [
+        19,
+        16
+      ],
+      "physicalEntryCounts": [
+        16,
+        16
+      ],
+      "fullBleedSpreadEntries": [
+        3,
+        0
+      ],
+      "verifiedOverrideLogicalPageCounts": [
+        19,
+        19
+      ],
       "measurementStatus": [
-        "ineligible",
-        "ineligible"
+        "unverified",
+        "unverified"
       ],
       "measurementMetricsEqual": true,
       "pageMetricsEqualIgnoringEntryNames": true,
       "geometryEqualIgnoringEntryNames": true,
       "fingerprintsEqual": true,
+      "verifiedOverrideMetricsEqual": true,
+      "verifiedOverridePageMetricsEqual": true,
+      "verifiedOverrideFingerprintsEqual": true,
+      "verifiedOverrideFailedGates": [
+        [
+          "languageEnglish",
+          "editionEquivalent"
+        ],
+        [
+          "languageEnglish",
+          "editionEquivalent"
+        ]
+      ],
       "aggregateMetrics": {
         "acutance": 0.2812,
         "hEq": 1145,
@@ -1646,16 +1700,19 @@
         null,
         null
       ],
-      "profileHashesDifferOnlyWithArtifactIdentityAndNames": true,
-      "note": "Original and normalized installed chapter 120 CBZ have identical page payload hashes in the same order; decoded measurement metrics, geometry and fingerprints are identical. Both remain gate-ineligible in this comparison because in-artifact English/edition metadata was not verified; no score or replacement."
+      "notes": [
+        "Original and normalized installed chapter 120 CBZ have identical page payload hashes in the same order; decoded metrics, geometry ignoring names and fingerprints are identical.",
+        "Normalized internal names lose spread label ranges (raw logical count 16 vs 19), while original explicit labels give 19 with 3 full-bleed spread entries; passing explicit verified logicalPageCounts for the normalized copy restores logical count 19 with equal metrics/fingerprints.",
+        "Both remain unverified (unknown language/edition gates) with no score or replacement; profile hashes differ only by artifact identity/names."
+      ]
     },
     "uncertaintiesAndLimitationsObserved": [
-      "Full unmodified archives are ineligible because English/edition equivalence are claim-only in-artifact and no verified unit/page manifest is present; comparison is reject with no score and no automatic replacement.",
-      "1r0n contains one extra pure-white blank JPEG page (784x1145, min=max=255, std=0); it is reported unmatched and retained in full-archive metrics, never silently discarded.",
-      "Policy geometry requires a qualifying uniform paper gutter column to split a spread. The real full-bleed 1568x1145 double-page spreads have no such paper gutter, so policy page-equivalents are 17/18 (and 16/16 for chapter 120) while filename labels indicate 19/20 (and 19) logical pages; logical spread width must come from verified manifest/page metadata, not aspect ratio alone.",
-      "Provisional thresholds are uncalibrated on real manga: real chapter-100 metrics show high FFT moire proxy (about 4.0), cropRisk about 0.57-0.61 and ringing about 0.15; these heuristics can false-positive on real halftones/panel borders/full-bleed pages and would require owner review rather than automatic replacement.",
-      "No OCR or publisher in-artifact language metadata is available without a separate authorized check; listing English category/tags remain claims.",
-      "No-reference metrics cannot prove perceptual superiority, and 15/17 shared entries are pixel-identical anyway; the only observed pixel differences are PNG-vs-JPEG double-page encoding (MAE 2.05-2.19, max 40-44, PSNR 35.34-35.85)."
+      "Full unmodified archives are unverified, not rejected: unknown language/edition/coverage gates return review with no score and no automatic replacement; explicit contradictions or integrity failures are reserved for reject.",
+      "1r0n contains one extra pure-white blank JPEG page (784x1145, min=max=255, std=0); it is reported unmatched and retained in full-archive metrics/logical count, never silently discarded.",
+      "Full-bleed 1568x1145 double-page spreads have no qualifying uniform paper gutter; explicit page labels/verified logical counts count 2 logical pages without guessing aspect or splitting art. Geometry page-equivalents remain 17/18 (chapter 100) and 16/16 (chapter 120), while logical counts are 19/20 and 19/19 with verified labels/override.",
+      "Provisional moire/crop-risk/ringing/denoise flags are advisory only and uncalibrated on real manga; they are reported for review/calibration and never the sole automatic blocker. Real chapter-100 metrics show high moire proxy (~4.0), cropRisk (~0.57-0.61), ringing (~0.15).",
+      "No OCR or publisher in-artifact language metadata is available without a separate authorized check; listing English category/tags remain claims, and edition equivalence is unverified.",
+      "No-reference metrics cannot prove perceptual superiority; 15/17 shared entries are pixel-identical, and the only observed differences are PNG-vs-JPEG double-page encoding (MAE 2.05-2.19, max 40-44, PSNR 35.34-35.85)."
     ]
   }
 }
