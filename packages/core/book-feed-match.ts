@@ -183,6 +183,112 @@ export function fileChapter(t: Title, file: string) {
 
 export type PackChapterMap = Map<number, string[]>;
 
+export type ParsedMangaFile =
+  | { kind: "volume"; number: number; canonical: string }
+  | { kind: "chapter"; number: number; canonical: string }
+  | { kind: "bonus"; target: "volume" | "chapter"; whole: number; decimal: string; canonical: string }
+  | { kind: "range"; target: "volume" | "chapter"; canonical: string };
+
+function mangaFileLabel(t: Title, value: string, canonical: string): ParsedMangaFile | undefined {
+  const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  const tokens = value
+    .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
+    .replace(/_/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean);
+  if (!tokens.length) return;
+  for (const alias of aliasList) {
+    let joined = "";
+    for (let i = 0; i < tokens.length; i++) {
+      joined = normalize(joined + " " + tokens[i]);
+      if (!joined || !alias.startsWith(joined)) break;
+      if (joined !== alias) continue;
+      let index = i + 1;
+      if (index >= tokens.length) return;
+      // Optional exact publication year token between series and marker.
+      const year = tokens[index].match(/^\(?(\d{4})\)?$/);
+      if (year) {
+        if (Number(year[1]) !== t.year) return;
+        index++;
+      }
+      const rawFirst = tokens[index];
+      if (!rawFirst) return;
+      const first = rawFirst.replace(/[,;:)\]]+$/g, "").replace(/\.+$/g, "");
+      if (!first) return;
+      let marker: "volume" | "chapter";
+      let numberToken: string;
+      let tailStart: number;
+      const range = first.match(/^(v|vol|volume|c|ch|chap|chapter)\.?(\d+)(?:\.\d+)?[-~]\d+$/i);
+      if (range) {
+        marker = range[1].toLowerCase().startsWith("v") ? "volume" : "chapter";
+        return { kind: "range", target: marker, canonical };
+      }
+      const combined = first.match(/^(v|vol|volume|c|ch|chap|chapter)\.?(\d+)(\.\d+)?$/i);
+      if (combined) {
+        marker = combined[1].toLowerCase().startsWith("v") ? "volume" : "chapter";
+        numberToken = combined[2] + (combined[3] ?? "");
+        tailStart = index + 1;
+      } else if (/^(v|vol|volume|c|ch|chap|chapter)\.?$/i.test(first)) {
+        marker = /^v/i.test(first) ? "volume" : "chapter";
+        const following = tokens[index + 1];
+        if (!following) return;
+        numberToken = following.replace(/[,;:)\]]+$/g, "").replace(/\.+$/g, "");
+        tailStart = index + 2;
+      } else if (/^#?\d+(?:\.\d+)?(?:[-~]\d+)?$/.test(first)) {
+        marker = "chapter";
+        numberToken = first;
+        tailStart = index + 1;
+      } else return;
+      const numeric = numberToken.match(/^#?(\d+)(\.\d+)?([-~]\d+)?$/);
+      if (!numeric) return;
+      if (numeric[3]) return { kind: "range", target: marker, canonical };
+      const whole = Number(numeric[1]);
+      if (!Number.isSafeInteger(whole) || whole < 1 || whole > 100000) return;
+      if (numeric[2])
+        return {
+          kind: "bonus",
+          target: marker,
+          whole,
+          decimal: numeric[2].slice(1),
+          canonical,
+        };
+      if (tokens.slice(tailStart).some(isUnsupportedTail)) return;
+      return { kind: marker, number: whole, canonical };
+    }
+  }
+  return undefined;
+}
+
+function isUnsupportedTail(token: string) {
+  return (
+    /^(?:part|pt)\.?$/i.test(token) ||
+    /^(?:part|pt)\.?\d+/i.test(token) ||
+    /^(?:bonus|extra|extras|special|variant|omnibus)$/i.test(token)
+  );
+}
+
+// Parse an exact individual manga archive path. Only one exact series label,
+// optional exact year, one exact integer volume/chapter marker and .cbz path
+// are accepted. Decimal bonuses and ranges are reported separately and are
+// never folded into integer chapter or volume coverage.
+export function parseMangaFile(t: Title, file: unknown): ParsedMangaFile | undefined {
+  const canonical = canonicalBookFile(file);
+  if (!canonical || !bookFileParts(canonical)) return;
+  const leaf = canonical.split("/").at(-1) ?? "";
+  return mangaFileLabel(t, leaf, canonical);
+}
+
+// Parse an exact standalone release title (not a range/inferred pack title).
+export function parseMangaRelease(t: Title, raw: string): ParsedMangaFile | undefined {
+  const name = stripLeadingTags(raw);
+  if (!name) return;
+  return mangaFileLabel(t, name, name);
+}
+
 export function packChapters(t: Title, files: readonly unknown[]): PackChapterMap {
   const byUnit: PackChapterMap = new Map();
   for (const raw of files) {

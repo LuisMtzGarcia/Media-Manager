@@ -1520,6 +1520,12 @@ class MemoryDB {
       return this.ok([], 1);
     }
 
+    if (lower.startsWith("select scope from manga_intents where actor=$1")) {
+      const row = this.mangaIntents.get(
+        [String(p[0]), String(p[1]), String(p[2])].join("|"),
+      );
+      return row ? this.ok([{ scope: row.scope }], 1) : this.ok([], 0);
+    }
     if (lower.startsWith("insert into manga_intents")) {
       const actor = String(p[0]);
       const title = String(p[1]);

@@ -2,10 +2,21 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Title } from "../packages/core/catalog";
 import {
+  parseMangaFile,
+  parseMangaRelease,
+} from "../packages/core/book-feed-match";
+import {
   parseMangaIntent,
   planMangaCoverage,
+  selectMangaCollection,
   type MangaPublication,
 } from "../packages/core/manga";
+import {
+  collectMangaEvidence,
+  decide,
+  type Hit,
+  type Target,
+} from "../packages/core/selection";
 import type { EditionInput } from "../packages/core/releases";
 
 const base: Title = {
@@ -147,6 +158,204 @@ test("edition mapping expands only with verified volume evidence and exact files
     day: "2026-12-22",
   });
   assert.deepEqual(verified.installedUnits, [1, 2, 3, 4]);
+});
+
+function kaguraTarget(editions: EditionInput[]): Target {
+  const data: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  return {
+    data,
+    season: 1,
+    units: [...Array.from({ length: 119 }, (_, index) => index + 1), ...Array.from({ length: 23 }, (_, index) => index + 121)],
+    requested: Array.from({ length: 143 }, (_, index) => index + 1),
+    availableUnits: [120],
+    mangaCollection: true,
+    editions: editions.map((entry) => ({
+      id: entry.id,
+      format: entry.format,
+      language: entry.language,
+      quality: entry.quality,
+      start: entry.start,
+      end: entry.end,
+      released: entry.released,
+      ...(entry.volume ? { volume: entry.volume } : {}),
+    })),
+  };
+}
+
+function kaguraEditions(includeUpgradeVolumes = true): EditionInput[] {
+  const ranges: [number, number, number][] = [
+    [1, 1, 9],
+    [2, 10, 18],
+    [3, 19, 27],
+    [4, 28, 36],
+    [5, 37, 45],
+    [6, 46, 54],
+    [7, 55, 65],
+  ];
+  if (includeUpgradeVolumes) {
+    ranges.push([8, 66, 75], [9, 76, 85]);
+  }
+  return ranges.map(([number, start, end]) => ({
+    id: "kagura-v" + number,
+    format: "volume",
+    language: "en",
+    quality: 85,
+    start,
+    end,
+    released: "2024-01-01",
+    volume: number,
+  }));
+}
+
+function kaguraHits(): Hit[] {
+  const files = [
+    ...Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
+    ...Array.from({ length: 55 }, (_, index) => `Kagurabachi ${66 + index} (2026) (Digital) (LuCaZ).cbz`),
+    "Kagurabachi 120.5.cbz",
+    "Kagurabachi v08.5.cbz",
+    "Kagurabachi v10-11.cbz",
+  ];
+  return [
+    {
+      provider: "nyaa",
+      ref: "/view/7081",
+      name: "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)",
+      infoHash: "a".repeat(40),
+      seeds: 12,
+      issuer: "LuCaZ",
+      language: "en",
+      files,
+      bytes: 2_000_000_000,
+    },
+    {
+      provider: "nyaa",
+      ref: "/view/7082",
+      name: "Kagurabachi v08-09 (2024) (Digital) (Deluxe)",
+      infoHash: "b".repeat(40),
+      seeds: 9,
+      issuer: "Deluxe",
+      language: "en",
+      files: ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
+      bytes: 900_000_000,
+    },
+  ];
+}
+
+test("synthetic Kagurabachi collection planner ranks volume upgrades, skips existing 120, keeps 121-143 missing and bonuses separate", () => {
+  const target = kaguraTarget(kaguraEditions());
+  const hits = kaguraHits();
+  const evidence = collectMangaEvidence(target, hits);
+  assert.ok(evidence.bonus.some((item) => item.kind === "chapter" && item.whole === 120 && item.decimal === "5"));
+  assert.ok(evidence.bonus.some((item) => item.kind === "volume" && item.whole === 8 && item.decimal === "5"));
+  assert.ok(evidence.unresolved.some((need) => need.kind === "range" && /v10-11/.test(need.file ?? "")));
+  const plan = selectMangaCollection({
+    desiredUnits: target.requested ?? target.units,
+    availableUnits: [120],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+    bonus: evidence.bonus,
+  });
+  const volumes = plan.selected.filter((entry) => entry.kind === "volume");
+  const chapters = plan.selected.filter((entry) => entry.kind === "chapter");
+  assert.deepEqual(
+    volumes.map((entry) => entry.number),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9],
+  );
+  assert.deepEqual(
+    chapters.map((entry) => entry.number),
+    Array.from({ length: 34 }, (_, index) => 86 + index),
+  );
+  const upgrade = plan.selected.filter((entry) => entry.kind === "volume" && entry.number >= 8);
+  assert.ok(upgrade.every((entry) => entry.hitKey === evidence.candidates.find((c) => c.number === 8)?.hitKey));
+  assert.ok(plan.selected.every((entry) => entry.file && /\.cbz$/.test(entry.file)));
+  assert.ok(plan.selected.every((entry) => entry.coverage.every((unit) => entry.adds.includes(unit) || unit === 120 || plan.coveredUnits.includes(unit))));
+  assert.deepEqual(plan.coveredUnits, Array.from({ length: 120 }, (_, index) => index + 1));
+  assert.deepEqual(plan.missingUnits, Array.from({ length: 23 }, (_, index) => index + 121));
+  assert.equal(plan.missingUnits.includes(120), false);
+  assert.ok(!plan.selected.some((entry) => entry.kind === "chapter" && entry.number === 120));
+  assert.ok(!plan.selected.some((entry) => entry.kind === "chapter" && entry.number >= 66 && entry.number <= 85));
+  assert.match(plan.needs.join(" "), /Uncovered chapters 121-143/);
+  const verdict = decide(target, hits);
+  const main = verdict.find((entry) => entry.hit.ref === "/view/7081");
+  assert.ok(main);
+  assert.equal(main.outcome, "review");
+  assert.ok(main.units.includes(1));
+  assert.ok(main.units.includes(65));
+  assert.ok(main.units.includes(66));
+  assert.ok(!main.units.includes(120));
+  assert.ok(main.reasons.some((reason) => /bonus chapter 120\.5/.test(reason)));
+});
+
+test("missing or ambiguous volume mappings expose precise unresolved needs and never infer volume ranges", () => {
+  const target = kaguraTarget(kaguraEditions(false));
+  const hits = kaguraHits();
+  const evidence = collectMangaEvidence(target, hits);
+  const volumeNeeds = evidence.unresolved.filter((need) => need.kind === "volume");
+  assert.ok(volumeNeeds.some((need) => need.number === 8 && /no verified English edition mapping/.test(need.reason)));
+  assert.ok(volumeNeeds.some((need) => need.number === 9 && /no verified English edition mapping/.test(need.reason)));
+  assert.ok(volumeNeeds.every((need) => need.file && need.file.includes("v0")));
+  const plan = selectMangaCollection({
+    desiredUnits: target.requested ?? target.units,
+    availableUnits: [120],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+    bonus: evidence.bonus,
+  });
+  assert.ok(plan.needs.some((need) => /Volume 8 .*no verified English edition mapping/.test(need)));
+  // Only exact chapter files can cover 66-85 when the volume mapping is absent.
+  assert.deepEqual(
+    plan.selected.filter((entry) => entry.kind === "chapter").map((entry) => entry.number),
+    Array.from({ length: 54 }, (_, index) => 66 + index),
+  );
+  assert.deepEqual(plan.missingUnits, Array.from({ length: 23 }, (_, index) => index + 121));
+
+  const rangeHit: Hit = {
+    provider: "nyaa",
+    ref: "/view/7090",
+    name: "Kagurabachi v01-07 (2024) (Digital)",
+    infoHash: "c".repeat(40),
+    seeds: 4,
+    language: "en",
+    bytes: 1024,
+  };
+  const rangeEvidence = collectMangaEvidence(target, [rangeHit]);
+  assert.equal(rangeEvidence.candidates.length, 0);
+  assert.ok(rangeEvidence.unresolved.some((need) => /not inferred/.test(need.reason)));
+});
+
+test("exact manga file parser distinguishes chapters, volumes, decimal bonuses and ranges", () => {
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  assert.deepEqual(parseMangaFile(title, "Kagurabachi c120.cbz"), {
+    kind: "chapter",
+    number: 120,
+    canonical: "Kagurabachi c120.cbz",
+  });
+  assert.deepEqual(parseMangaFile(title, "Kagurabachi v08.cbz"), {
+    kind: "volume",
+    number: 8,
+    canonical: "Kagurabachi v08.cbz",
+  });
+  assert.equal(parseMangaFile(title, "Kagurabachi c120.5.cbz")?.kind, "bonus");
+  assert.equal(parseMangaFile(title, "Kagurabachi v08.5.cbz")?.kind, "bonus");
+  assert.equal(parseMangaFile(title, "Kagurabachi v02-07.cbz")?.kind, "range");
+  assert.equal(parseMangaFile(title, "Other Series v08.cbz"), undefined);
+  assert.equal(parseMangaRelease(title, "Kagurabachi v08 (Digital)")?.kind, "volume");
+  assert.equal(parseMangaRelease(title, "Kagurabachi 120.5 (Digital)")?.kind, "bonus");
+  assert.equal(parseMangaRelease(title, "Kagurabachi v01-07 (Digital)")?.kind, "range");
 });
 
 test("manga request intent parser distinguishes explicit chapter, sample, latest and future-only", () => {

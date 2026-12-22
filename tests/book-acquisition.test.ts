@@ -202,6 +202,8 @@ function fakeBookState(
     enabled?: boolean;
     unit?: number;
     units?: number[];
+    decision?: Record<string, unknown>;
+    volume?: { edition: string; volume_number: number; first_unit: number; last_unit: number };
   } = {},
 ) {
   const unit = options.unit ?? 1;
@@ -235,7 +237,7 @@ function fakeBookState(
     accepted: options.accepted ?? true,
     pack: false,
     release,
-    decision: { outcome: "review" },
+    decision: { outcome: "review", ...(options.decision ?? {}) },
     priority: 0,
   };
   const step: BookStep = {
@@ -281,6 +283,51 @@ function fakeBookState(
       if (asset.id !== params[0] || asset.state !== "needs_source") return ok([], 0);
       return ok([{ id: asset.id, data: title, season: 1, unit: asset.unit }], 1);
     }
+    if (sql.startsWith("select decision from discoveries where request=$1 and key=$2")) {
+      return discovery.request === params[0] && discovery.key === params[1]
+        ? ok([{ decision: discovery.decision }], 1)
+        : ok([], 0);
+    }
+    if (
+      sql.startsWith(
+        "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2",
+      )
+    ) {
+      const volume = options.volume;
+      return volume &&
+        title.id === params[0] &&
+        volume.edition === params[1] &&
+        Number(params[2]) >= volume.first_unit &&
+        Number(params[2]) <= volume.last_unit
+        ? ok(
+            [
+              {
+                volume_number: volume.volume_number,
+                first_unit: volume.first_unit,
+                last_unit: volume.last_unit,
+              },
+            ],
+            1,
+          )
+        : ok([], 0);
+    }
+    if (
+      sql.startsWith(
+        "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4",
+      )
+    ) {
+      const volume = options.volume;
+      if (!volume) return ok([], 0);
+      const rows = Array.from(
+        { length: volume.last_unit - volume.first_unit + 1 },
+        (_, index) => ({
+          unit: volume.first_unit + index,
+          state: "needs_source",
+        }),
+      );
+      return ok(rows, rows.length);
+    }
+    if (sql.startsWith("update assets set state='covered',covered_by=$1")) return ok([], 1);
     if (
       sql.startsWith(
         "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s",
@@ -829,7 +876,13 @@ class SearchMemory {
       request: string;
       key: string;
       release: Hit;
-      decision: { key: string; outcome: string; reasons: string[]; units: number[] };
+      decision: {
+        key: string;
+        outcome: string;
+        reasons: string[];
+        units: number[];
+        [key: string]: unknown;
+      };
       priority: number;
       attempt: number;
       rejected: boolean;
@@ -841,6 +894,18 @@ class SearchMemory {
     string,
     { id: string; title: string; season: number; unit: number; state: string }
   >();
+  readonly editions: {
+    title: string;
+    id: string;
+    format: string;
+    language: string;
+    quality: number;
+    volume_number: number;
+    first_unit: number;
+    last_unit: number;
+    released: string;
+  }[] = [];
+  readonly mangaIntents = new Map<string, string>();
   readonly steps = new Map<
     string,
     {
@@ -911,6 +976,66 @@ class SearchMemory {
     if (lower.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(p[0]));
       return title ? this.ok([{ data: title }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("select scope from manga_intents where actor=$1")) {
+      const scope = this.mangaIntents.get([String(p[0]), String(p[1]), String(p[2])].join("|"));
+      return scope ? this.ok([{ scope }], 1) : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish",
+      )
+    ) {
+      return this.ok(
+        this.editions
+          .filter((row) => row.title === String(p[0]))
+          .sort(
+            (a, b) =>
+              a.volume_number - b.volume_number ||
+              b.quality - a.quality ||
+              a.id.localeCompare(b.id),
+          )
+          .slice(0, 500)
+          .map((row) => ({
+            id: row.id,
+            format: row.format,
+            language: row.language,
+            quality: row.quality,
+            volume: row.volume_number,
+            start: row.first_unit,
+            finish: row.last_unit,
+            released: row.released,
+          })),
+      );
+    }
+    if (
+      lower.startsWith(
+        "select a.unit,a.state,(a.covered_by is not null) as covered_by,p.state as parent_state,s.edition_id,s.volume_number from assets a",
+      )
+    ) {
+      return this.ok(
+        [...this.assets.values()]
+          .filter(
+            (row) =>
+              row.title === String(p[0]) &&
+              row.season === Number(p[1]) &&
+              (row.state === "available" || row.state === "covered"),
+          )
+          .sort((a, b) => a.unit - b.unit)
+          .slice(0, 2000)
+          .map((row) => ({
+            unit: row.unit,
+            state: row.state,
+            covered_by: false,
+            parent_state: null,
+            edition_id: null,
+            volume_number: null,
+          })),
+      );
+    }
+    if (lower.startsWith("select decision from discoveries where request=$1 and key=$2")) {
+      const discovery = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      return discovery ? this.ok([{ decision: discovery.decision }], 1) : this.ok([], 0);
     }
     if (lower.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year'")) {
       const [actor, like] = [String(p[0]), String(p[1])];
@@ -1278,6 +1403,133 @@ test("Searches sends exact approved or trusted book discoveries to book acquisit
   await disabled.searches.run(disabled.request);
   assert.equal(disabled.transfers.length, 0);
   assert.match(disabled.state.searches.get(disabled.request)?.summary ?? "", /Discovery only/);
+});
+
+test("Searches runs synthetic Kagurabachi collection-first plan with scoped approval and exact file selection", async () => {
+  const state = new SearchMemory();
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const units = Array.from({ length: 143 }, (_, index) => index + 1);
+  const request = state.seed(title, "local", units);
+  state.mangaIntents.set(`local|${title.id}|1`, "series");
+  for (const unit of units) {
+    if (unit === 120) {
+      const asset = state.assets.get(`${title.id}|1|120`);
+      if (asset) asset.state = "available";
+    }
+  }
+  const ranges: [number, number, number][] = [
+    [1, 1, 9],
+    [2, 10, 18],
+    [3, 19, 27],
+    [4, 28, 36],
+    [5, 37, 45],
+    [6, 46, 54],
+    [7, 55, 65],
+    [8, 66, 75],
+    [9, 76, 85],
+  ];
+  for (const [number, start, end] of ranges) {
+    state.editions.push({
+      title: title.id,
+      id: "kagura-v" + number,
+      format: "volume",
+      language: "en",
+      quality: 85,
+      volume_number: number,
+      first_unit: start,
+      last_unit: end,
+      released: "2024-01-01",
+    });
+  }
+  const main: Hit = {
+    provider: "nyaa",
+    ref: "/view/7081",
+    name: "Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)",
+    infoHash: "a".repeat(40),
+    seeds: 12,
+    issuer: "LuCaZ",
+    language: "en",
+    files: [
+      ...Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
+      ...Array.from({ length: 55 }, (_, index) => `Kagurabachi ${66 + index} (2026) (Digital) (LuCaZ).cbz`),
+      "Kagurabachi 120.5.cbz",
+    ],
+    bytes: 2_000_000_000,
+  };
+  const upgrade: Hit = {
+    provider: "nyaa",
+    ref: "/view/7082",
+    name: "Kagurabachi v08-09 (2024) (Digital) (Deluxe)",
+    infoHash: "b".repeat(40),
+    seeds: 9,
+    issuer: "Deluxe",
+    language: "en",
+    files: ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
+    bytes: 900_000_000,
+  };
+  const discovery = new Discovery(state as unknown as State);
+  discovery.collect = async () => ({ hits: [structuredClone(main), structuredClone(upgrade)], notes: [] });
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.match(state.searches.get(request)?.summary ?? "", /selected collection plan/);
+  assert.equal(transfers.length, 0);
+  const mainDiscovery = [...state.discoveries.values()].find((row) => row.release.ref === "/view/7081");
+  const upgradeDiscovery = [...state.discoveries.values()].find((row) => row.release.ref === "/view/7082");
+  assert.ok(mainDiscovery && upgradeDiscovery);
+  const mainFiles = mainDiscovery.decision.planFiles as { file?: string; kind: string; number: number }[];
+  const upgradeFiles = upgradeDiscovery.decision.planFiles as { file?: string; kind: string; number: number }[];
+  assert.deepEqual(
+    mainFiles.filter((entry) => entry.kind === "volume").map((entry) => entry.file),
+    Array.from({ length: 7 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
+  );
+  assert.deepEqual(
+    upgradeFiles.filter((entry) => entry.kind === "volume").map((entry) => entry.file),
+    ["Kagurabachi v08.cbz", "Kagurabachi v09.cbz"],
+  );
+  assert.ok(!mainFiles.some((entry) => entry.kind === "chapter" && entry.number >= 66 && entry.number <= 85));
+  assert.ok(!mainFiles.some((entry) => entry.kind === "chapter" && entry.number === 120));
+  assert.ok(mainFiles.some((entry) => entry.kind === "chapter" && entry.number === 86));
+  assert.deepEqual(
+    mainDiscovery.decision.planMissing,
+    Array.from({ length: 23 }, (_, index) => index + 121),
+  );
+  assert.match(
+    await control(
+      state.pool as unknown as PoolClient,
+      "local",
+      `/approve ${request} ${mainDiscovery.key}`,
+    ),
+    /^Approved /,
+  );
+  assert.equal(state.trusted.size, 0);
+  assert.equal(mainDiscovery.accepted, true);
+  assert.equal(state.searches.get(request)?.enabled, true);
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.file, "Kagurabachi v01.cbz");
+  assert.equal(plan.unit, 1);
+  assert.deepEqual(plan.volume, { number: 1, first: 1, last: 9, edition: "kagura-v1" });
+  assert.equal(plan.coverage?.includes(1), true);
+  assert.equal(plan.infoHash, "a".repeat(40));
 });
 
 test("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async () => {
@@ -2026,6 +2278,114 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
   assert.equal(after.files[57].progress, 1);
   assert.equal(after.files.every((file, index) => index === 56 || file.priority === 0), true);
   assert.equal(qbit.calls.some((call) => Array.isArray(call) && call[0] === "stage"), false);
+});
+
+test("collection volume acquisition selects the exact managed volume file and binds its verified edition mapping", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const title: Title = {
+    id: "demo-manga",
+    name: "Kagurabachi",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+  };
+  const volumeBook = await generateBook(
+    { ...generated, name: "Kagurabachi", year: 2026 },
+    1,
+  );
+  const packHash = "8".repeat(40);
+  const edition = {
+    id: "kagura-v1",
+    format: "volume" as const,
+    language: "en",
+    quality: 85,
+    start: 1,
+    end: 9,
+    released: "2026-01-01",
+    volume: 1,
+  };
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/7085",
+    name: "Kagurabachi v01-09 (2026) (Digital) (Group)",
+    infoHash: packHash,
+    seeds: 6,
+    issuer: "Group",
+    language: "en",
+    files: ["Kagurabachi v01.cbz", "Kagurabachi v02.cbz", "Kagurabachi 10.cbz"],
+    bytes: 3_000_000,
+  };
+  const target: Target = {
+    data: title,
+    season: 1,
+    units: Array.from({ length: 9 }, (_, index) => index + 1),
+    mangaCollection: true,
+    editions: [edition],
+  };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, "Kagurabachi v01.cbz");
+  assert.deepEqual(offer.plan.volume, { number: 1, first: 1, last: 9, edition: "kagura-v1" });
+  assert.equal(offer.plan.coverage?.includes(1), true);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    unit: 1,
+    units: Array.from({ length: 9 }, (_, index) => index + 1),
+    volume: { edition: "kagura-v1", volume_number: 1, first_unit: 1, last_unit: 9 },
+    decision: {
+      planFiles: [
+        {
+          file: "Kagurabachi v01.cbz",
+          kind: "volume",
+          number: 1,
+          coverage: Array.from({ length: 9 }, (_, index) => index + 1),
+          quality: 60,
+          editionId: "kagura-v1",
+          editionFirst: 1,
+          editionLast: 9,
+          editionQuality: 85,
+        },
+      ],
+    },
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Kagurabachi v01.cbz"), volumeBook],
+  ]);
+  const { storage, published } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const managedFiles = release.files!.map((name, index) => ({
+    name,
+    index,
+    size: index === 0 ? volumeBook.length : 1000 + index,
+    priority: 0,
+    progress: 0,
+  }));
+  qbit.set({ state: "stoppedUP", files: managedFiles });
+  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.deepEqual(qbit.calls.at(-1), ["start", packHash, [0]]);
+    qbit.set({
+      state: "downloading",
+      files: managedFiles.map((file) =>
+        file.index === 0
+          ? { ...file, priority: 1, progress: 1 }
+          : { ...file, priority: 0 },
+      ),
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][5], 1);
+    assert.equal(fixture.sources[0][6], "kagura-v1");
+    assert.equal(fixture.asset.state, "queued");
+    assert.equal(published.length, 1);
+    const inspected = await inspectBook(
+      files.get(join("virtual", "Downloads", "Complete", published[0].name))!,
+    );
+    assert.equal(inspected.info.Series, "Kagurabachi");
+    assert.equal(inspected.info.Number, 1);
+  });
 });
 
 test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed priorities", async () => {

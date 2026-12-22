@@ -359,6 +359,8 @@ export async function bind(
     kind: string;
     identity?: string;
     hash?: string;
+    file?: string;
+    volume?: { number: number; first: number; last: number; edition: string };
   },
 ) {
   z.uuid().parse(id);
@@ -424,15 +426,55 @@ export async function bind(
       )
         throw Error("SEARCH_CHANGED");
       if (volume) {
-        const stated = consent.release.volume;
+        const decision = (
+          await db.query("select decision from discoveries where request=$1 and key=$2", [
+            approval.request,
+            approval.key,
+          ])
+        ).rows[0]?.decision as
+          | {
+              planFiles?: {
+                kind?: unknown;
+                number?: unknown;
+                file?: unknown;
+                editionId?: unknown;
+                editionFirst?: unknown;
+                editionLast?: unknown;
+                coverage?: unknown;
+              }[];
+            }
+          | undefined;
+        const planFiles = Array.isArray(decision?.planFiles) ? decision.planFiles : undefined;
+        const planned = planFiles?.find(
+          (entry) =>
+            entry.kind === "volume" &&
+            entry.number === volume.volume_number &&
+            entry.editionId === edition &&
+            entry.editionFirst === volume.first_unit &&
+            entry.editionLast === volume.last_unit,
+        );
+        const stated = consent.release.volume ?? (planFiles ? approval.volume : undefined);
         if (
           !stated ||
           stated.first !== volume.first_unit ||
           stated.last !== volume.last_unit ||
           stated.number !== volume.volume_number ||
-          stated.last - stated.first > 500
+          stated.last - stated.first > 500 ||
+          (approval.volume &&
+            (approval.volume.edition !== edition ||
+              approval.volume.number !== volume.volume_number ||
+              approval.volume.first !== volume.first_unit ||
+              approval.volume.last !== volume.last_unit))
         )
           throw Error("SEARCH_CHANGED");
+        if (planFiles) {
+          if (!planned) throw Error("SEARCH_CHANGED");
+          if (
+            approval.file &&
+            String(planned.file ?? "").toLowerCase() !== approval.file.toLowerCase()
+          )
+            throw Error("SEARCH_CHANGED");
+        }
         const requested = new Set<number>(consent.units);
         const extras = Array.from(
           { length: stated.last - stated.first + 1 },

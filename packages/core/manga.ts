@@ -1,5 +1,4 @@
 import type { Title } from "./catalog";
-import type { EditionInput } from "./releases";
 
 // Reusable manga coverage planning. Publication metadata is kept separate from
 // edition/discovery feed units so a seen or discovered chapter can never
@@ -21,6 +20,68 @@ export type MangaIntent = {
   chapter?: number;
 };
 
+export type MangaEditionMapping = {
+  id: string;
+  format: string;
+  language: string;
+  quality: number;
+  start: number;
+  end: number;
+  released: string;
+  volume?: number;
+};
+
+export type MangaCollectionCandidate = {
+  key: string;
+  hitKey: string;
+  file?: string;
+  kind: "volume" | "chapter";
+  number: number;
+  coverage: number[];
+  quality: number;
+  editionId?: string;
+  editionQuality?: number;
+  editionFirst?: number;
+  editionLast?: number;
+};
+
+export type MangaCollectionNeed = {
+  kind: "volume" | "chapter" | "range" | "release";
+  number?: number;
+  file?: string;
+  release?: string;
+  reason: string;
+};
+
+export type MangaCollectionBonus = {
+  file?: string;
+  release?: string;
+  kind: "volume" | "chapter";
+  whole: number;
+  decimal: string;
+};
+
+export type MangaCollectionInput = {
+  desiredUnits: number[];
+  availableUnits: number[];
+  candidates: MangaCollectionCandidate[];
+  unresolved?: MangaCollectionNeed[];
+  bonus?: MangaCollectionBonus[];
+  limit?: number;
+};
+
+export type MangaCollectionPlan = {
+  advisory: true;
+  automatic: false;
+  selected: (MangaCollectionCandidate & { adds: number[] })[];
+  coveredUnits: number[];
+  missingUnits: number[];
+  unresolved: MangaCollectionNeed[];
+  bonus: MangaCollectionBonus[];
+  needs: string[];
+  limited: boolean;
+};
+
 export type MangaAssetEvidence = {
   unit: number;
   state?: string;
@@ -32,7 +93,7 @@ export type MangaAssetEvidence = {
 
 export type MangaCoverageInput = {
   title: Pick<Title, "id" | "name" | "kind" | "units" | "released" | "finished" | "publication">;
-  editions?: EditionInput[];
+  editions?: MangaEditionMapping[];
   assets?: MangaAssetEvidence[];
   pending?: number[];
   day?: string;
@@ -112,7 +173,7 @@ function range(first: number, last: number, limit: number) {
   return result;
 }
 
-function eligibleVolume(edition: EditionInput, day: string) {
+function eligibleVolume(edition: MangaEditionMapping, day: string) {
   return (
     edition.format === "volume" &&
     /^en(-|$)/i.test(edition.language) &&
@@ -132,7 +193,7 @@ export function planMangaCoverage(input: MangaCoverageInput): MangaCoveragePlan 
     : MANGA_COLLECTION_LIMIT;
   const publication =
     validMangaPublication(input.publication) ?? validMangaPublication(input.title.publication);
-  const editions = new Map<string, EditionInput>();
+  const editions = new Map<string, MangaEditionMapping>();
   for (const edition of input.editions ?? []) {
     if (!edition || typeof edition.id !== "string") continue;
     if (eligibleVolume(edition, day) && !editions.has(edition.id))
@@ -275,6 +336,177 @@ export function planMangaCoverage(input: MangaCoverageInput): MangaCoveragePlan 
     caughtUp,
     limited,
     notes,
+  };
+}
+
+export function eligibleMangaEditions(
+  editions: readonly MangaEditionMapping[] | undefined,
+  day = defaultDay(),
+) {
+  const episodes = new Map<number, MangaEditionMapping[]>();
+  for (const edition of editions ?? []) {
+    if (
+      !edition ||
+      typeof edition.id !== "string" ||
+      !/^[A-Za-z0-9._-]{1,90}$/.test(edition.id) ||
+      edition.format !== "volume" ||
+      !/^en(-|$)/i.test(edition.language) ||
+      typeof edition.released !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(edition.released) ||
+      edition.released > day ||
+      !positiveInteger(edition.volume) ||
+      !positiveInteger(edition.start) ||
+      !positiveInteger(edition.end) ||
+      edition.end < edition.start ||
+      edition.end - edition.start > MANGA_VOLUME_SPAN_LIMIT ||
+      !Number.isSafeInteger(edition.quality) ||
+      edition.quality < 0 ||
+      edition.quality > 100
+    )
+      continue;
+    const list = episodes.get(edition.volume) ?? [];
+    list.push(edition);
+    episodes.set(edition.volume, list);
+  }
+  for (const list of episodes.values())
+    list.sort((a, b) => b.quality - a.quality || a.id.localeCompare(b.id));
+  return episodes;
+}
+
+export function verifiedMangaVolume(
+  editions: Map<number, MangaEditionMapping[]>,
+  volume: number,
+): { mapping?: MangaEditionMapping; ambiguous?: MangaEditionMapping[] } {
+  const matches = editions.get(volume) ?? [];
+  if (!matches.length) return {};
+  const ranges = new Map<string, MangaEditionMapping>();
+  for (const mapping of matches) {
+    const key = mapping.start + ":" + mapping.end;
+    if (!ranges.has(key)) ranges.set(key, mapping);
+  }
+  if (ranges.size > 1) return { ambiguous: [...ranges.values()] };
+  return { mapping: matches[0] };
+}
+
+export function formatMangaUnits(values: readonly number[]) {
+  const units = uniqueUnits(values);
+  if (!units.length) return "none";
+  const ranges: string[] = [];
+  let start = units[0];
+  let previous = start;
+  for (const unit of units.slice(1)) {
+    if (unit === previous + 1) {
+      previous = unit;
+      continue;
+    }
+    ranges.push(start === previous ? String(start) : start + "-" + previous);
+    start = previous = unit;
+  }
+  ranges.push(start === previous ? String(start) : start + "-" + previous);
+  const joined = ranges.join(",");
+  return joined.length <= 120 ? joined : joined.slice(0, 117) + "...";
+}
+
+export function selectMangaCollection(input: MangaCollectionInput): MangaCollectionPlan {
+  const limit = positiveInteger(input.limit, 100_000) ? (input.limit as number) : 100_000;
+  const desired = uniqueUnits(input.desiredUnits, limit + 1);
+  const limited = desired.length > limit;
+  const wanted = desired.slice(0, limit);
+  const desiredSet = new Set(wanted);
+  const covered = new Set(uniqueUnits(input.availableUnits));
+  const unresolved = [...(input.unresolved ?? [])];
+  const bonus = [...(input.bonus ?? [])];
+  const candidates = new Map<string, MangaCollectionCandidate>();
+  for (const raw of input.candidates) {
+    if (!raw || typeof raw.key !== "string" || !raw.key) continue;
+    if (raw.kind !== "volume" && raw.kind !== "chapter") continue;
+    if (!positiveInteger(raw.number, 1_000_000)) continue;
+    const coverage = uniqueUnits(raw.coverage).filter((unit) => desiredSet.has(unit));
+    if (!coverage.length) continue;
+    const quality = Number.isFinite(raw.quality) ? raw.quality : 0;
+    const editionQuality = Number.isFinite(raw.editionQuality) ? (raw.editionQuality as number) : 0;
+    candidates.set(raw.key, {
+      ...raw,
+      coverage,
+      quality,
+      editionQuality,
+      ...(raw.editionId ? { editionId: raw.editionId } : {}),
+    });
+  }
+  const selected: (MangaCollectionCandidate & { adds: number[] })[] = [];
+  const selectedKeys = new Set<string>();
+  const skipped = new Set<number>();
+  for (;;) {
+    const next = wanted.find((unit) => !covered.has(unit) && !skipped.has(unit));
+    if (next === undefined) break;
+    const options = [...candidates.values()].filter(
+      (candidate) =>
+        !selectedKeys.has(candidate.key) &&
+        candidate.coverage.includes(next) &&
+        candidate.coverage.some((unit) => !covered.has(unit)),
+    );
+    if (!options.length) {
+      skipped.add(next);
+      continue;
+    }
+    options.sort((a, b) => {
+      const overlapA = a.coverage.filter((unit) => covered.has(unit)).length;
+      const overlapB = b.coverage.filter((unit) => covered.has(unit)).length;
+      return (
+        b.quality - a.quality ||
+        (b.editionQuality ?? 0) - (a.editionQuality ?? 0) ||
+        overlapA - overlapB ||
+        Number(b.kind === "volume") - Number(a.kind === "volume") ||
+        b.coverage.length - a.coverage.length ||
+        a.coverage[0] - b.coverage[0] ||
+        a.key.localeCompare(b.key)
+      );
+    });
+    const best = options[0];
+    const adds = best.coverage.filter((unit) => !covered.has(unit));
+    if (!adds.length) {
+      skipped.add(next);
+      continue;
+    }
+    selectedKeys.add(best.key);
+    selected.push({ ...best, adds });
+    for (const unit of best.coverage) covered.add(unit);
+  }
+  const missingUnits = wanted.filter((unit) => !covered.has(unit));
+  const needs: string[] = [];
+  const seenNeeds = new Set<string>();
+  const addNeed = (reason: string) => {
+    const clipped = reason.replace(/\s+/g, " ").trim().slice(0, 220);
+    if (!clipped || seenNeeds.has(clipped)) return;
+    seenNeeds.add(clipped);
+    needs.push(clipped);
+  };
+  const unresolvedVolumes = new Set<number>();
+  for (const need of unresolved) {
+    if (need.kind === "volume" && positiveInteger(need.number)) unresolvedVolumes.add(need.number);
+    addNeed(need.reason);
+  }
+  if (missingUnits.length) {
+    const missing = formatMangaUnits(missingUnits);
+    const volumeNumbers = [...unresolvedVolumes].sort((a, b) => a - b);
+    addNeed(
+      "Uncovered chapters " +
+        missing +
+        (volumeNumbers.length ? " (volume mapping unresolved for volume " + volumeNumbers.join(", ") + ")" : "") +
+        ".",
+    );
+  }
+  if (limited) addNeed("Manga collection planning was limited to the first " + limit + " units.");
+  return {
+    advisory: true,
+    automatic: false,
+    selected,
+    coveredUnits: [...covered].filter((unit) => desiredSet.has(unit)).sort((a, b) => a - b),
+    missingUnits,
+    unresolved,
+    bonus,
+    needs,
+    limited,
   };
 }
 
