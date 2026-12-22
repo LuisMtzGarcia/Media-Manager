@@ -8,7 +8,7 @@ import { AnimeMetadata } from "./anime";
 import { bounded } from "./providers";
 import { coverage } from "./books";
 import { log } from "./log";
-import type { MoviePreferences } from "./movie-preferences";
+import { parseStoredMoviePreferences, type MoviePreferences } from "./movie-preferences";
 const number = z.number().int().positive().max(100000);
 const edition = z
   .object({
@@ -93,6 +93,9 @@ export type ScheduledUnits = {
   available: number[];
   discover: boolean;
   status: "queued" | "needs_source";
+  preferences?: MoviePreferences;
+  preferenceUpdated?: boolean;
+  installed?: boolean;
 };
 // Shared by confirmed chat requests and book monitor releases. Normal acquisition
 // still decides every source permission, approval and transfer.
@@ -123,9 +126,44 @@ export async function scheduleUnits(
     [...key, units, follow],
   );
   const status = t.generated || isXkcd(t) ? "queued" : "needs_source";
-  if (!units.length) return { units, available: [], discover: false, status };
   const audio = t.kind === "movie" ? preference?.audio : undefined;
   const subtitles = t.kind === "movie" ? preference?.subtitles : undefined;
+  if (!units.length) {
+    if (t.kind !== "movie") return { units, available: [], discover: false, status };
+    let preferenceUpdated = false;
+    let storedPreferences: MoviePreferences | undefined;
+    if (audio || subtitles) {
+      const updated = await db.query(
+        "update requests set audio_preference=coalesce($4,audio_preference),subtitle_preference=coalesce($5,subtitle_preference) where id=(select id from requests where actor=$1 and title=$2 and season=$3 order by created desc, id desc limit 1) and (audio_preference is distinct from coalesce($4,audio_preference) or subtitle_preference is distinct from coalesce($5,subtitle_preference)) returning id,audio_preference,subtitle_preference",
+        [actor, t.id, season, audio ?? null, subtitles ?? null],
+      );
+      if (updated.rowCount) {
+        preferenceUpdated = true;
+        storedPreferences = parseStoredMoviePreferences(
+          updated.rows[0]?.audio_preference,
+          updated.rows[0]?.subtitle_preference,
+        );
+      }
+    }
+    const known = await db.query(
+      "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+      [t.id, season, candidates],
+    );
+    const available = known.rows
+      .filter((x: { state: string }) => x.state === "available")
+      .map((x: { unit: number }) => x.unit);
+    const installed =
+      candidates.length > 0 && candidates.every((n) => available.includes(n));
+    return {
+      units,
+      available,
+      discover: false,
+      status,
+      ...(storedPreferences ? { preferences: storedPreferences } : {}),
+      ...(preferenceUpdated ? { preferenceUpdated: true } : {}),
+      ...(installed ? { installed: true } : {}),
+    };
+  }
   const request = (
     await db.query(
       audio || subtitles
@@ -156,7 +194,16 @@ export async function scheduleUnits(
     if (enableSearch) await db.query("update searches set enabled=true where request=$1", [request]);
   }
   await db.query("insert into events(trace,code) values($1,'CONFIRMED')", [request]);
-  return { request, units, available, discover, status };
+  const preferences =
+    audio || subtitles ? parseStoredMoviePreferences(audio, subtitles) : undefined;
+  return {
+    request,
+    units,
+    available,
+    discover,
+    status,
+    ...(preferences ? { preferences } : {}),
+  };
 }
 type BookDiscoveryModule = {
   discoverBookUnits?: BookUnitDiscovery;

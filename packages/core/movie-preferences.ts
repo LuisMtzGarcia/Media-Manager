@@ -156,53 +156,105 @@ export function parseStoredMoviePreferences(
   };
 }
 
-function languageNames(value: string) {
+const ORIGINAL_MARKER =
+  /\b(?:original\s+(?:audio|language|version|track)|(?:audio|language|version)\s+original|idioma\s+original|versi[oó]n\s+original|vose|vostfr|vosi)\b/iu;
+const ORIGINAL_CODE = /\b(?:VOSE|VOSTFR|VO)\b/u;
+const CUE_MATCH =
+  /(?<![\p{L}\p{N}])(?:(audio|sound|language|idioma|doblaje|dubbing|dub(?:bed)?|doblada|doblado)|(captions?|subs?|subtitles?|subt[ií]tulos?|subbed|subtitulad[ao]s?))(?![\p{L}\p{N}])/giu;
+
+type ClauseToken =
+  | { kind: "language"; start: number; end: number; language: string }
+  | { kind: "cue"; start: number; end: number; cue: "audio" | "sub" };
+
+function clauseTokens(line: string): ClauseToken[] {
+  const tokens: ClauseToken[] = [];
   LANGUAGE_MATCH.lastIndex = 0;
-  const found = new Set<string>();
-  for (const match of value.matchAll(LANGUAGE_MATCH)) {
+  for (const match of line.matchAll(LANGUAGE_MATCH)) {
     const language = ALIASES.get(flat(match[1]));
-    if (language) found.add(language);
+    if (language)
+      tokens.push({
+        kind: "language",
+        start: match.index ?? 0,
+        end: (match.index ?? 0) + match[0].length,
+        language,
+      });
   }
-  return [...found];
+  CUE_MATCH.lastIndex = 0;
+  for (const match of line.matchAll(CUE_MATCH)) {
+    tokens.push({
+      kind: "cue",
+      start: match.index ?? 0,
+      end: (match.index ?? 0) + match[0].length,
+      cue: match[1] ? "audio" : "sub",
+    });
+  }
+  return tokens.sort((a, b) => a.start - b.start || a.end - b.end);
 }
 
-const ORIGINAL_MARKER =
-  /\b(?:original\s+(?:audio|language|version|track)|(?:audio|language|version)\s+original|idioma\s+original|versi[oó]n\s+original|vose|vostfr|vosi)\b/giu;
-const ORIGINAL_CODE = /\b(?:VOSE|VOSTFR|VO)\b/u;
+// Parse each line's clauses by cue ownership. A language attaches to a cue by
+// explicit label ("Audio: English"), a prefix phrase ("English Audio") or its
+// nearest preceding cue; subtitle cues never contribute audio languages.
+function lineAudioEvidence(line: string) {
+  const tokens = clauseTokens(line);
+  const assigned = new Set<number>();
+  const cueLanguages = new Map<number, string[]>();
+  const assign = (cueIndex: number, language: string) => {
+    const list = cueLanguages.get(cueIndex) ?? [];
+    list.push(language);
+    cueLanguages.set(cueIndex, list);
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const cue = tokens[i];
+    if (cue.kind !== "cue") continue;
+    const next = tokens[i + 1];
+    if (next?.kind !== "language") continue;
+    const gap = line.slice(cue.end, next.start);
+    if (/^\s*[:=]\s*$/u.test(gap)) {
+      assign(i, next.language);
+      assigned.add(i + 1);
+    }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const language = tokens[i];
+    if (language.kind !== "language" || assigned.has(i)) continue;
+    const next = tokens[i + 1];
+    if (next?.kind !== "cue") continue;
+    const gap = line.slice(language.end, next.start);
+    if (/^[\s(\[]*$/u.test(gap)) {
+      assign(i + 1, language.language);
+      assigned.add(i);
+    }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const language = tokens[i];
+    if (language.kind !== "language" || assigned.has(i)) continue;
+    let previous = -1;
+    let following = -1;
+    for (let j = 0; j < tokens.length; j++) {
+      if (tokens[j].kind !== "cue") continue;
+      if (j < i) previous = j;
+      if (j > i && following === -1) following = j;
+    }
+    if (previous >= 0) assign(previous, language.language);
+    else if (following >= 0) assign(following, language.language);
+  }
+  const languages = new Set<string>();
+  for (let i = 0; i < tokens.length; i++) {
+    const cue = tokens[i];
+    if (cue.kind !== "cue" || cue.cue !== "audio") continue;
+    for (const language of cueLanguages.get(i) ?? []) languages.add(language);
+  }
+  return languages;
+}
 
 export function releaseAudioEvidence(input: Pick<AudioEvidenceInput, "name" | "description">) {
   const raw = [input.name ?? "", input.description ?? ""].join("\n");
-  ORIGINAL_MARKER.lastIndex = 0;
-  let original = ORIGINAL_MARKER.test(raw) || ORIGINAL_CODE.test(raw);
-  const masked = raw
-    // Remove subtitle-only clauses so "Spanish subs" or "Subtitles: Spanish"
-    // never becomes a dub/audio match.
-    .replace(
-      /\b(?:multi[ -]?)?(?:subs?|subtitles?|subt[ií]tulos?|subbed|subtitulad[ao]s?)\b(?:(?!\b(?:audio|sound|language|idioma|doblaje|dubbing|dub)\b)[^\n\r|;])*/giu,
-      " ",
-    )
-    .replace(/\b(?:vose|vostfr|vosi|vosub|sub\s*espa[nñ]ol|sub\s*eng)\b/giu, " ")
-    .replace(/\b[\p{L}]+\s+(?:subs?|subtitles?|subt[ií]tulos?)\b/giu, " ");
+  const original = ORIGINAL_MARKER.test(raw) || ORIGINAL_CODE.test(raw);
   const languages = new Set<string>();
-  const segments: string[] = [];
-  const cue =
-    /\b(?:audio|sound|language|idioma|doblaje|dubbing|dub(?:bed)?)\b(?:\s+(?:track|tracks|stream|streams|language|lang|idioma))?\s*[:=\-]?\s*([^\n\r|;]{0,100})/giu;
-  for (const match of masked.matchAll(cue)) {
-    segments.push(match[1]);
-    if (/\boriginal\b/iu.test(match[1])) original = true;
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    for (const language of lineAudioEvidence(line)) languages.add(language);
   }
-  const dual = /\b(?:dual|multi)[ -]?audio\b\s*[:=\-]?\s*([^\n\r|;]{0,100})/giu;
-  for (const match of masked.matchAll(dual)) {
-    segments.push(match[1]);
-    if (/\boriginal\b/iu.test(match[1])) original = true;
-  }
-  const before = new RegExp(
-    `(?:${aliasPattern})(?:\\s*[/&+,]\\s*(?:${aliasPattern}))*\\s+(?:audio|dub(?:bed)?|doblaje|doblada|doblado|sound)\\b`,
-    "giu",
-  );
-  for (const match of masked.matchAll(before)) segments.push(match[0]);
-  for (const segment of segments) for (const language of languageNames(segment)) languages.add(language);
-  if (original) ORIGINAL_MARKER.lastIndex = 0;
   return { languages: [...languages], original };
 }
 
@@ -233,7 +285,11 @@ export function audioEvidence(input: AudioEvidenceInput) {
   const languages = probePresent ? probed : release.languages;
   return {
     languages,
-    original: input.originalAudio === true || release.original,
+    // Existing stream probes (tagged or untagged) are authoritative. Release
+    // text cannot claim original audio over them; only structured verified
+    // original evidence counts once a probe exists.
+    original: input.originalAudio === true || (!probePresent && release.original),
+    originalVerified: input.originalAudio === true,
     source: probePresent
       ? ("probe" as const)
       : release.languages.length
@@ -264,7 +320,9 @@ export function evaluateMovieAudioPreference(
         languages: evidence.languages,
         original: true,
         source: "release",
-        label: "Original audio matched (release metadata explicitly marks original audio)",
+        label: evidence.originalVerified
+          ? "Original audio matched (verified original audio evidence)"
+          : "Original audio matched (release metadata explicitly marks original audio)",
       };
     return {
       requested,

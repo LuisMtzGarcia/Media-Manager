@@ -2,6 +2,7 @@ import { command, control, instructions } from "./controls";
 import { Releases, knownBookBaseline, scheduleUnits } from "./releases";
 import { FilmMetadata } from "./films";
 import { interpretMovieRequest, type MovieIntent } from "./movie-requests";
+import type { MoviePreferences } from "./movie-preferences";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
@@ -42,6 +43,20 @@ function preferenceNotes(preference: MoviePreference | undefined) {
     .filter((note): note is string => Boolean(note))
     .map((note) => " · " + note)
     .join("");
+}
+function preferenceNotesFromLanguages(preference: MoviePreferences | undefined) {
+  const notes: string[] = [];
+  if (preference?.subtitles)
+    notes.push(
+      `${preference.subtitles} subtitles requested; movie imports first, subtitles sought later`,
+    );
+  if (preference?.audio)
+    notes.push(
+      `${
+        preference.audio === "original" ? "Original audio" : `${preference.audio} audio`
+      } requested; not yet verified or guaranteed`,
+    );
+  return notes.map((note) => " · " + note).join("");
 }
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
@@ -262,7 +277,7 @@ export class Requests {
       delete ctx.choices;
       ctx.current = offer.id;
       ctx.season = offer.season;
-      if (offer.preference) ctx.preference = offer.preference;
+      if (offer.preference) ctx.preference = { ...ctx.preference, ...offer.preference };
       else delete ctx.preference;
       return this.accept(db, actor, offer);
     }
@@ -522,7 +537,6 @@ export class Requests {
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
-    const notes = preferenceNotes(o.preference);
     const stored = o.preference
       ? {
           ...(o.preference.audio ? { audio: o.preference.audio } : {}),
@@ -541,10 +555,26 @@ export class Requests {
       false,
       stored && Object.keys(stored).length ? stored : undefined,
     );
-    if (!scheduled.units.length)
+    const notes = scheduled.preferences
+      ? preferenceNotesFromLanguages(scheduled.preferences)
+      : preferenceNotes(o.preference);
+    if (!scheduled.units.length) {
+      if (scheduled.installed)
+        return {
+          text:
+            label(t) +
+            " · already in library" +
+            notes +
+            (scheduled.preferenceUpdated ? " · Preference saved." : ""),
+        };
       return {
-        text: "Already requested." + (o.follow ? " Monitoring enabled." : "") + notes,
+        text:
+          "Already requested." +
+          (o.follow ? " Monitoring enabled." : "") +
+          notes +
+          (scheduled.preferenceUpdated ? " · Preference updated for retry." : ""),
       };
+    }
     return {
       request: scheduled.request,
       text:

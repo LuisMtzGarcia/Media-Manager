@@ -698,3 +698,93 @@ test("literal movie and film title words and numeric titles resolve through raw 
     ["1917"],
   );
 });
+
+test("raw requests preserve full movie titles, capitalized title words and Spanish watch phrasing", async () => {
+  for (const [message, title, year] of [
+    ["download the Good Luck, Have Fun, Don't Die movie", "Good Luck, Have Fun, Don't Die", undefined],
+    ["download Killers of the Flower Moon movie", "Killers of the Flower Moon", undefined],
+    ["download No Country for Old Men movie", "No Country for Old Men", undefined],
+    ["download The Lego Movie 2014", "The Lego Movie", 2014],
+    ["download The Lego Movie 2014 movie", "The Lego Movie", 2014],
+  ] as const) {
+    const parsed = interpretMovieRequest(message);
+    assert.equal(parsed?.title, title, message);
+    assert.equal(parsed?.year, year, message);
+    assert.equal(parsed?.director, undefined, message);
+  }
+
+  const state = new MemoryState();
+  state.titles.set("good-full", {
+    id: "good-full",
+    name: "Good Luck, Have Fun, Don't Die",
+    year: 2025,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("killers-moon", {
+    id: "killers-moon",
+    name: "Killers of the Flower Moon",
+    year: 2023,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("no-country", {
+    id: "no-country",
+    name: "No Country for Old Men",
+    year: 2007,
+    kind: "movie",
+    aliases: [],
+  });
+  state.titles.set("lego-movie", {
+    id: "lego-movie",
+    name: "The Lego Movie",
+    year: 2014,
+    kind: "movie",
+    aliases: [],
+  });
+  let providerCalls = 0;
+  const requests = new Requests(state as unknown as State, () => ({
+    search: async () => {
+      providerCalls++;
+      return [];
+    },
+  }));
+  for (const [mid, message, expected] of [
+    ["full-1", "download the Good Luck, Have Fun, Don't Die movie", /Good Luck, Have Fun, Don't Die \(2025, movie\)/],
+    ["full-2", "download Killers of the Flower Moon movie", /Killers of the Flower Moon \(2023, movie\)/],
+    ["full-3", "download No Country for Old Men movie", /No Country for Old Men \(2007, movie\)/],
+    ["full-4", "download The Lego Movie 2014", /The Lego Movie \(2014, movie\)/],
+    ["full-5", "download The Lego Movie 2014 movie", /The Lego Movie \(2014, movie\)/],
+  ] as const) {
+    const reply = await requests.handle("telegram:42", mid, message);
+    assert.match(reply.text, expected, message);
+    assert.match(reply.text, /Reply yes to confirm, or cancel\./, message);
+  }
+  assert.equal(providerCalls, 0);
+
+  const { http } = naturalWikidata([]);
+  const duneState = new MemoryState();
+  const dune = new Requests(duneState as unknown as State, () => new FilmMetadata(http));
+  const watch = await dune.handle("telegram:42", "es-watch", "quiero ver la película Dune");
+  assert.match(watch.text, /1\. Dune \(1984, movie\)/);
+  assert.match(watch.text, /2\. Dune \(2021, movie\)/);
+  assert.ok(!watch.text.includes("audio requested"));
+  assert.ok(!watch.text.includes("subtitles requested"));
+  for (const [mid, message] of [
+    ["es-would", "me gustaría ver la película Dune 2021"],
+    ["es-put", "ponme la película Dune 2021"],
+  ] as const) {
+    const reply = await dune.handle("telegram:42", mid, message);
+    assert.match(reply.text, /1\. Dune \(2021, movie\) #1/, message);
+    assert.match(reply.text, /Reply yes to confirm, or cancel\./, message);
+    assert.ok(!reply.text.includes("1984"), message);
+  }
+  const audio = await dune.handle(
+    "telegram:42",
+    "es-audio",
+    "descarga la película Dune con audio español",
+  );
+  assert.match(audio.text, /Dune \(1984, movie\).*Spanish audio requested; not yet verified or guaranteed/);
+  assert.match(audio.text, /Dune \(2021, movie\).*Spanish audio requested; not yet verified or guaranteed/);
+  assert.ok(!audio.text.includes("subtitles requested"));
+});

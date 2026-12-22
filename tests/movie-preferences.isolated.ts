@@ -173,6 +173,104 @@ test("isolated PG raw movie request persists preferences through restart, search
       ).rows[0],
       persisted,
     );
+
+    // Same actor re-request changes only the explicit audio field, preserving the unspecified subtitle field.
+    const changedRequests = new Requests(state, () => ({
+      search: async () => [structuredClone(title)],
+    }));
+    const changedOffer = await changedRequests.handle(
+      actor,
+      "change-offer",
+      "download the Preference Probe movie with English audio",
+    );
+    assert.match(changedOffer.text, /English audio requested; not yet verified or guaranteed/);
+    const changed = await changedRequests.handle(actor, "change-yes", "yes");
+    assert.match(changed.text, /Already requested\./);
+    assert.match(changed.text, /English audio requested; not yet verified or guaranteed/);
+    assert.match(changed.text, /Spanish subtitles requested; movie imports first, subtitles sought later/);
+    assert.match(changed.text, /Preference updated for retry\./);
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select id,actor,audio_preference,subtitle_preference from requests where actor=$1",
+          [actor],
+        )
+      ).rows,
+      [{ id: requestId, actor, audio_preference: "English", subtitle_preference: "Spanish" }],
+    );
+    const counts = (
+      await state.pool.query(
+        "select (select count(*)::int from requests where actor=$1) requests,(select count(*)::int from searches s join requests r on r.id=s.request where r.actor=$1) searches,(select count(*)::int from assets where title=$2) assets",
+        [actor, title.id],
+      )
+    ).rows[0];
+    assert.deepEqual(counts, { requests: 1, searches: 1, assets: 1 });
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select audio_preference,subtitle_preference from requests where actor=$1",
+          [legacyActor],
+        )
+      ).rows[0],
+      { audio_preference: null, subtitle_preference: null },
+    );
+
+    // Restart/retry after the preference change uses the updated persisted values.
+    const retriedAgain = await state.tx((db) => control(db, actor, "/retry " + requestId.slice(0, 8)));
+    assert.match(retriedAgain, /Search queued again/);
+    await state.close();
+    state = new State(schema);
+    searches = new Searches(state, transport, discovery, load);
+    await searches.run(requestId);
+    assert.deepEqual(seen[2], { audio: "English", subtitles: "Spanish" });
+    const third = (
+      await state.pool.query("select phase,summary,attempt from searches where request=$1", [requestId])
+    ).rows[0];
+    assert.equal(third.attempt, 3);
+    assert.match(third.summary, /Audio preference: English audio matched/);
+    const thirdRows = (
+      await state.pool.query(
+        "select priority,release->>'ref' ref from discoveries where request=$1 and attempt=3 order by priority",
+        [requestId],
+      )
+    ).rows as { priority: number; ref: string }[];
+    assert.equal(thirdRows[0].ref, "1:probe-english");
+
+    // An installed movie can record a changed preference without a new request, search or download claim.
+    await state.pool.query("update assets set state='available' where title=$1", [title.id]);
+    const installedRequests = new Requests(state, () => ({
+      search: async () => [structuredClone(title)],
+    }));
+    const installedOffer = await installedRequests.handle(
+      actor,
+      "installed-offer",
+      "download the Preference Probe movie with English subtitles",
+    );
+    assert.match(installedOffer.text, /English subtitles requested/);
+    const installed = await installedRequests.handle(actor, "installed-yes", "yes");
+    assert.match(installed.text, /Preference Probe \(2026, movie\) · already in library/);
+    assert.match(installed.text, /English audio requested; not yet verified or guaranteed/);
+    assert.match(installed.text, /English subtitles requested/);
+    assert.match(installed.text, /Preference saved\./);
+    assert.ok(!/searching|queued/i.test(installed.text));
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select id,actor,audio_preference,subtitle_preference from requests where actor=$1",
+          [actor],
+        )
+      ).rows,
+      [{ id: requestId, actor, audio_preference: "English", subtitle_preference: "English" }],
+    );
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select (select count(*)::int from requests where actor=$1) requests,(select count(*)::int from searches s join requests r on r.id=s.request where r.actor=$1) searches,(select count(*)::int from assets where title=$2 and state='available') assets",
+          [actor, title.id],
+        )
+      ).rows[0],
+      { requests: 1, searches: 1, assets: 1 },
+    );
   } finally {
     await state.close().catch(() => undefined);
     await parent.pool.query("drop schema " + schema + " cascade").catch(() => undefined);

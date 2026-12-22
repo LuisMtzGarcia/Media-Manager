@@ -57,10 +57,60 @@ test("audio evidence distinguishes explicit audio from subtitle-only text and ne
     releaseAudioEvidence({ name: "Movie 2020 1080p Dual Audio English Spanish" }).languages.sort(),
     ["English", "Spanish"],
   );
+  for (const [text, expected] of [
+    ["English Audio Spanish Subs", ["English"]],
+    ["Spanish Subs English Audio", ["English"]],
+    ["Spanish Audio English Subs", ["Spanish"]],
+    ["English Subs Spanish Audio", ["Spanish"]],
+    ["English Audio / Spanish Subs", ["English"]],
+    ["Spanish Subs / English Audio", ["English"]],
+    ["English Audio, Spanish Subs", ["English"]],
+    ["Spanish Subs, English Audio", ["English"]],
+    ["English Audio - Spanish Subs", ["English"]],
+    ["English Audio | Spanish Subs", ["English"]],
+    ["English Audio; Spanish Subs", ["English"]],
+    ["English Audio (Spanish Subs)", ["English"]],
+    ["Spanish Audio (English Subtitles)", ["Spanish"]],
+    ["Audio: English; Subtítulos: Español", ["English"]],
+    ["Subtítulos: Español | Audio: English", ["English"]],
+    ["Audio: English, Subtitles: Spanish", ["English"]],
+    ["Subtitles: English, Audio: Spanish", ["Spanish"]],
+    ["English Audio & Spanish Subs", ["English"]],
+    ["English Audio\nSpanish Subs", ["English"]],
+    ["Spanish Subs\nEnglish Audio", ["English"]],
+  ] as const) {
+    assert.deepEqual(
+      releaseAudioEvidence({ name: text }).languages.sort(),
+      [...expected].sort(),
+      text,
+    );
+  }
   const vose = releaseAudioEvidence({ name: "Movie 2020 1080p VOSE" });
   assert.deepEqual(vose, { languages: [], original: true });
   assert.equal(evaluateMovieAudioPreference("Spanish", { name: "Movie 2020 1080p VOSE" }).state, "unknown");
   assert.equal(evaluateMovieAudioPreference("original", { name: "Movie 2020 1080p VOSE" }).state, "match");
+  assert.equal(
+    evaluateMovieAudioPreference("original", {
+      name: "Movie 2020 1080p Original Audio",
+      probed: [{ language: "eng" }],
+    }).state,
+    "unknown",
+  );
+  assert.equal(
+    evaluateMovieAudioPreference("original", {
+      name: "Movie 2020 1080p Original Audio",
+      probed: [{}],
+    }).state,
+    "unknown",
+  );
+  assert.equal(
+    evaluateMovieAudioPreference("original", {
+      name: "Movie 2020 1080p",
+      probed: [{ language: "eng" }],
+      originalAudio: true,
+    }).state,
+    "match",
+  );
   assert.equal(
     evaluateMovieAudioPreference("Spanish", { name: "Movie 2020 1080p Spanish Audio" }).state,
     "match",
@@ -146,6 +196,13 @@ test("audio preference only breaks equal quality movie ties and surfaces match, 
       ["english", "unknown"],
     ],
   );
+  const originalProbed = decide(target({ audio: "original" }), [
+    hit("original-probe", "Transformers 2007 2160p HDR10 Original Audio", {
+      audioLanguages: ["eng"],
+    }),
+  ]);
+  assert.equal(originalProbed[0].audioPreference?.state, "unknown");
+  assert.equal(originalProbed[0].audioPreference?.source, "probe");
 
   const probed = decide(target({ audio: "Spanish" }), [
     hit("probe:en", "Transformers 2007 2160p HDR10", { audioLanguages: ["eng"] }),

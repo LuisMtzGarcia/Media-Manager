@@ -31,10 +31,14 @@ const subtitlePatterns = [
   new RegExp(`\\b(?:with|con)\\s+${lang}\\s+${SUB}`, "giu"),
   new RegExp(`\\b${lang}\\s+${SUB}`, "giu"),
   new RegExp(`\\b${SUB}\\s+(?:in|en)\\s+${lang}`, "giu"),
+  new RegExp(`\\b(?:with|con)\\s+(?:the\\s+|los\\s+|las\\s+)?${SUB}\\s+${lang}`, "giu"),
+  new RegExp(`\\b${SUB}\\s+${lang}`, "giu"),
   new RegExp(`\\bsubtitulad[ao]s?\\s+(?:en|al)\\s+${lang}`, "giu"),
 ];
 const audioPatterns = [
   new RegExp(`\\b(?:with|con)\\s+(?:the\\s+)?audio\\s+(?:in|en)\\s+${lang}`, "giu"),
+  new RegExp(`\\b(?:with|con)\\s+(?:the\\s+)?audio\\s+${lang}`, "giu"),
+  new RegExp(`\\baudio\\s+${lang}`, "giu"),
   new RegExp(`\\b(?:with|con)\\s+${lang}\\s+audio\\b`, "giu"),
   new RegExp(`\\b${lang}\\s+audio\\b`, "giu"),
   new RegExp(`\\baudio\\s+(?:in|en)\\s+${lang}`, "giu"),
@@ -88,7 +92,7 @@ const englishLead =
   /^(?:(?:hey|hi|yo|ok|okay|so|please|pls|plz|kindly)[\s,]+)*(?:(?:can|could|would|will)\s+(?:you|u)\s+(?:please\s+)?|(?:i|we)\s+(?:would\s+like|'d\s+like|want|wanna|need)\s+(?:to\s+)?|(?:i'?m|i\s+am)\s+looking\s+for\s+|(?:help\s+me\s+)?(?:to\s+)?)?(download|get|grab|find|fetch|add|request|pull|search(?:\s+for)?|look\s+up|looking\s+for)\b\s*/iu;
 const englishPolite = /^(?:(?:hey|hi|yo|ok|okay|so|please|pls|plz|kindly)[\s,]+)+/iu;
 const spanishLead =
-  /^(?:(?:hola|oye|disculpa|perdona|por\s+favor|porfa|porfavor)[\s,]*)*(?:(?:me\s+gustar[ií]a|quiero|necesito|(?:me\s+)?puedes|(?:me\s+)?puede|(?:me\s+)?podr[ií]as|me\s+ayudas\s+a|ay[uú]dame\s+a)\s+)?(?:desc[aá]rgal[ao]s?|desc[aá]rgame|desc[aá]rga(?:me|la|lo|las|los)?|desc[aá]rgar|b[aá]jame|b[aá]jalo|b[aá]jala|b[aá]ja(?:me|la|lo|las|los)?|bajar|cons[ií]gueme|consigue|conseguir|busca(?:me)?|buscar|encuentra(?:me)?|encontrar|obt[eé]n|obtener|a[nñ]ade(?:me)?|a[nñ]adir|agrega(?:me)?|agregar|pide|pedir)\b\s*/iu;
+  /^(?:(?:hola|oye|disculpa|perdona|por\s+favor|porfa|porfavor)[\s,]*)*(?:(?:me\s+gustar[ií]a|quiero|necesito|(?:me\s+)?puedes|(?:me\s+)?puede|(?:me\s+)?podr[ií]as|me\s+ayudas\s+a|ay[uú]dame\s+a)\s+)?(?:desc[aá]rgal[ao]s?|desc[aá]rgame|desc[aá]rga(?:me|la|lo|las|los)?|desc[aá]rgar|b[aá]jame|b[aá]jalo|b[aá]jala|b[aá]ja(?:me|la|lo|las|los)?|bajar|cons[ií]gueme|consigue|conseguir|busca(?:me)?|buscar|encuentra(?:me)?|encontrar|obt[eé]n|obtener|a[nñ]ade(?:me)?|a[nñ]adir|agrega(?:me)?|agregar|pon(?:me|nos)?|pide|pedir)\b\s*/iu;
 const spanishWant = /^(?:(?:quiero|necesito|me\s+gustar[ií]a|me\s+gustaría)\b\s*)+/iu;
 
 const kindWord = /\b(?:movie|film|flick|pel[ií]cula|peli|filme)\b/iu;
@@ -121,22 +125,6 @@ function stripTarget(value: string) {
   return text;
 }
 
-function trailingPerson(words: string[]) {
-  if (words.length < 3) return;
-  for (let drop = 2; drop <= 3 && drop < words.length; drop++) {
-    const suffix = words.slice(-drop);
-    const remaining = words.slice(0, -drop);
-    const suffixProper = suffix.every((word) => /^\p{Lu}[\p{L}'’.-]*$/u.test(word));
-    if (!suffixProper) continue;
-    if (remaining.length < 3) {
-      if (remaining.length === 1 && !/^\p{Ll}/u.test(remaining[0])) continue;
-      if (remaining.length === 2 && !remaining.some((word) => /^\p{Ll}/u.test(word))) continue;
-    }
-    if (remaining.every((word) => /^(?:the|a|an|el|la|los|las)$/i.test(word))) continue;
-    return { title: remaining.join(" "), person: suffix.join(" ") };
-  }
-}
-
 function parseContext(raw: string): {
   title: string;
   year?: number;
@@ -144,20 +132,11 @@ function parseContext(raw: string): {
   platform?: string;
 } {
   const parsed = parseFilmQuery(raw);
-  let title = parsed.base;
-  let director = parsed.director;
-  const platform = parsed.platform;
-  const words = title.split(/\s+/).filter(Boolean);
-  const trailing = !director ? trailingPerson(words) : undefined;
-  if (trailing) {
-    title = trailing.title;
-    director = trailing.person;
-  }
   return {
-    title,
+    title: parsed.base,
     ...(parsed.year !== undefined ? { year: parsed.year } : {}),
-    ...(director ? { director } : {}),
-    ...(platform ? { platform } : {}),
+    ...(parsed.director ? { director: parsed.director } : {}),
+    ...(parsed.platform ? { platform: parsed.platform } : {}),
   };
 }
 
@@ -207,7 +186,10 @@ function splitMovieText(input: string): { titleText: string; afterKind: string }
     return { titleText: text, afterKind: "" };
   }
   const after = text.slice((first.index ?? 0) + first[0].length).trim();
-  if (/^(?:\d{1,2}\b|ii\b|iii\b|iv\b|v\b|part\b|chapter\b|episode\b)/iu.test(after))
+  if (
+    /^(?:\d{1,2}\b|ii\b|iii\b|iv\b|v\b|part\b|chapter\b|episode\b)/iu.test(after) ||
+    (/^\d{4}\b/.test(after) && /^\p{Lu}/u.test(first[0]))
+  )
     return { titleText: text, afterKind: "" };
   const beforeFirst = text.slice(0, first.index).trim();
   const beforeWords = beforeFirst.split(/\s+/).filter(Boolean);
@@ -248,6 +230,7 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
       if (want) text = text.slice(want[0].length);
     }
   }
+  text = text.replace(/^(?:ver|mirar)\s+/iu, "");
   if (!hasKind) {
     const probe = parseFilmQuery(text);
     const contextual =
@@ -255,8 +238,7 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
       scope.audio !== undefined ||
       probe.platform !== undefined ||
       probe.year !== undefined ||
-      probe.director !== undefined ||
-      trailingPerson(probe.base.split(/\s+/).filter(Boolean)) !== undefined;
+      probe.director !== undefined;
     if (!contextual) return;
   }
   if (hasOtherKind) return;
@@ -283,7 +265,16 @@ export function interpretMovieRequest(raw: string): MovieIntent | undefined {
       if (after.year !== undefined) titleText = `${titleText} ${after.year}`;
     }
   }
-  titleText = stripTarget(stripEdges(titleText));
+  const edges = stripEdges(titleText);
+  const literalKind = new RegExp(`\\b(?:${KIND_SOURCE})\\b`, "iu").test(edges);
+  const preserveArticle =
+    literalKind &&
+    /^(?:the|a|an|la|el|una|un|los|las|ese|esa|mi)\s+/iu.test(edges) &&
+    !new RegExp(
+      `^(?:the|a|an|la|el|una|un|los|las|ese|esa|mi)\\s+(?:${KIND_SOURCE})\\b`,
+      "iu",
+    ).test(edges);
+  titleText = preserveArticle ? edges : stripTarget(edges);
   if (!titleText) return;
   const context = parseContext(titleText);
   const title = stripEdges(context.title);
