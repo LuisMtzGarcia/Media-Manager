@@ -71,6 +71,102 @@ function Remove-RecoveryPidFileIfMatch {
     }
 }
 
+function Get-RecoveryCanonicalPath {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if([string]::IsNullOrWhiteSpace($Path)){throw 'Path is required'}
+    $full=[IO.Path]::GetFullPath($Path)
+    if($env:OS -ne 'Windows_NT'){return $full.TrimEnd([char[]]@('\','/'))}
+    if(-not ('MediaManagerRecoveryNativePath' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class MediaManagerRecoveryNativePath {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,StringBuilder path,uint capacity,uint flags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle,out BY_HANDLE_FILE_INFORMATION info);
+    static SafeFileHandle Open(string path){
+        SafeFileHandle handle=CreateFileW(path,0,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
+        if(handle.IsInvalid){throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
+        return handle;
+    }
+    public static string Canonical(string path){
+        using(SafeFileHandle handle=Open(path)){
+            StringBuilder buffer=new StringBuilder(512);
+            uint length=GetFinalPathNameByHandleW(handle,buffer,(uint)buffer.Capacity,0);
+            if(length==0){throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
+            if(length>=buffer.Capacity){
+                buffer=new StringBuilder((int)length+1);
+                length=GetFinalPathNameByHandleW(handle,buffer,(uint)buffer.Capacity,0);
+                if(length==0){throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
+            }
+            string text=buffer.ToString();
+            if(text.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase)){return @"\\"+text.Substring(8);}
+            if(text.StartsWith(@"\\?\",StringComparison.Ordinal)){return text.Substring(4);}
+            return text;
+        }
+    }
+    public static string Identity(string path){
+        using(SafeFileHandle handle=Open(path)){
+            BY_HANDLE_FILE_INFORMATION info;
+            if(!GetFileInformationByHandle(handle,out info)){throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());}
+            return info.VolumeSerialNumber.ToString("x8")+":"+info.FileIndexHigh.ToString("x8")+info.FileIndexLow.ToString("x8");
+        }
+    }
+}
+'@
+    }
+    $canonical=[MediaManagerRecoveryNativePath]::Canonical($full)
+    $root=[IO.Path]::GetPathRoot($canonical)
+    if([string]::IsNullOrEmpty($root)){return $canonical}
+    if($canonical.Length -gt $root.Length){$canonical=$canonical.TrimEnd([char[]]@('\','/'))}
+    return $canonical
+}
+
+function Get-RecoveryCanonicalPathOrFull {
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    if([string]::IsNullOrWhiteSpace($Path)){return ''}
+    $full=[IO.Path]::GetFullPath($Path)
+    $root=[IO.Path]::GetPathRoot($full)
+    if($full.Length -gt $root.Length){$full=$full.TrimEnd([char[]]@('\','/'))}
+    try{return (Get-RecoveryCanonicalPath -Path $full)}catch{return $full}
+}
+
+function Get-RecoveryFileIdentity {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if([string]::IsNullOrWhiteSpace($Path)){throw 'Path is required'}
+    if($env:OS -ne 'Windows_NT'){
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{
+            $bytes=[Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Path))
+            return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant()
+        }finally{$sha.Dispose()}
+    }
+    $full=[IO.Path]::GetFullPath($Path)
+    if(-not [IO.File]::Exists($full) -and -not [IO.Directory]::Exists($full)){throw "Path unavailable: $Path"}
+    if(-not ('MediaManagerRecoveryNativePath' -as [type])){
+        $null=Get-RecoveryCanonicalPath -Path $full
+    }
+    return [string]([MediaManagerRecoveryNativePath]::Identity($full))
+}
+
 function Test-RecoveryPathEqual {
     param([AllowNull()][AllowEmptyString()][string]$Actual,[AllowNull()][AllowEmptyString()][string]$Expected)
     if([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Expected)){return $false}
@@ -78,10 +174,112 @@ function Test-RecoveryPathEqual {
     $alternate=[IO.Path]::AltDirectorySeparatorChar
     $left=$Actual.Trim().Replace($alternate,$separator)
     $right=$Expected.Trim().Replace($alternate,$separator)
+    while($left.Length -gt 1 -and $left.EndsWith([string]$separator)){$left=$left.Substring(0,$left.Length-1)}
+    while($right.Length -gt 1 -and $right.EndsWith([string]$separator)){$right=$right.Substring(0,$right.Length-1)}
     if($env:OS -eq 'Windows_NT'){
         return [string]::Equals($left,$right,[StringComparison]::OrdinalIgnoreCase)
     }
     return [string]::Equals($left,$right,[StringComparison]::Ordinal)
+}
+
+function Get-RecoveryCommandLineTokens {
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $tokens=@()
+    if([string]::IsNullOrWhiteSpace($Text)){return $tokens}
+    $current=New-Object System.Text.StringBuilder
+    $inQuotes=$false
+    $backslashes=0
+    for($index=0;$index -lt $Text.Length;$index++){
+        $character=$Text[$index]
+        if($character -eq '\'){
+            $backslashes++
+            [void]$current.Append($character)
+            continue
+        }
+        if($character -eq '"'){
+            if($backslashes -gt 0){
+                $backslashes=0
+            }else{
+                $inQuotes=-not $inQuotes
+                continue
+            }
+        }
+        $backslashes=0
+        if([char]::IsWhiteSpace($character) -and -not $inQuotes){
+            if($current.Length -gt 0){
+                $tokens+=$current.ToString().Trim('"')
+                [void]$current.Clear()
+            }
+            continue
+        }
+        [void]$current.Append($character)
+    }
+    if($current.Length -gt 0){$tokens+=$current.ToString().Trim('"')}
+    return $tokens
+}
+
+function Get-RecoveryDeploymentRoleConflict {
+    param(
+        $Candidates,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [Parameter(Mandatory=$true)][string]$EntryPath,
+        [Parameter(Mandatory=$true)][string]$Role,
+        [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [Parameter(Mandatory=$true)][string]$LegacyArguments
+    )
+    foreach($candidate in @($Candidates | Where-Object { $null -ne $_ })){
+        $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
+        if([string]::IsNullOrWhiteSpace($commandLine)){continue}
+        $candidateId=[int](Get-RecoveryField $candidate 'Id')
+        $candidatePath=[string](Get-RecoveryField $candidate 'Path')
+        if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
+        if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LegacyArguments){
+            return [pscustomobject]@{
+                Code='Legacy'
+                ProcessId=$candidateId
+                Role=$Role
+                Message=("legacy relative-entry process $candidateId cannot be proven for this deployment root; run -Transition during maintenance before resuming supervision")
+            }
+        }
+        $tokens=@(Get-RecoveryCommandLineTokens -Text $commandLine)
+        $hasRole=$false
+        $hasAnyEntry=$false
+        $hasOwnEntry=$false
+        foreach($token in $tokens){
+            $value=[string]$token
+            if($value -ieq $Role){$hasRole=$true}
+            if(Test-RecoveryPathEqual $value $EntryPath){$hasOwnEntry=$true;$hasAnyEntry=$true;continue}
+            $normalized=$value.Replace('\','/')
+            if($normalized -match '(^|/)dist/apps/manager/main\.js$'){$hasAnyEntry=$true}
+        }
+        if(-not ($hasRole -and $hasAnyEntry)){continue}
+        if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments){
+            if(-not (Test-RecoveryPathEqual $candidatePath $ExpectedPath)){
+                return [pscustomobject]@{
+                    Code='DifferentExecutable'
+                    ProcessId=$candidateId
+                    Role=$Role
+                    Message=("process $candidateId runs the deployment entry with a different executable; preserving it")
+                }
+            }
+            continue
+        }
+        if($hasOwnEntry){
+            return [pscustomobject]@{
+                Code='Ambiguous'
+                ProcessId=$candidateId
+                Role=$Role
+                Message=("process $candidateId has ambiguous deployment arguments; preserving it")
+            }
+        }
+        return [pscustomobject]@{
+            Code='ConflictingRoot'
+            ProcessId=$candidateId
+            Role=$Role
+            Message=("process $candidateId runs $Role for a conflicting deployment root or arguments; preserving it")
+        }
+    }
+    return $null
 }
 
 function Test-RecoveryProcessIdentity {
@@ -731,9 +929,10 @@ function Get-RecoveryDeploymentLaunchIdentity {
     $root=[IO.Path]::GetFullPath($RepositoryRoot)
     $rootEnd=[IO.Path]::GetPathRoot($root)
     if($root.Length -gt $rootEnd.Length){$root=$root.TrimEnd([char[]]@('\','/'))}
+    $root=Get-RecoveryCanonicalPathOrFull $root
     $envFile=Join-Path $root '.env'
     $entryPath=Join-Path $root ($EntryRelativePath.Replace('/','\'))
-    $nodePath=Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe'
+    $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
     $legacyArguments='--env-file=.env '+$EntryRelativePath+' '+$Role
     $launchArguments='--env-file='+(ConvertTo-RecoveryWindowsArgument $envFile)+' '+(ConvertTo-RecoveryWindowsArgument $entryPath)+' '+$Role
     return [pscustomobject]@{

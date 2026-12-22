@@ -1,8 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
@@ -862,6 +877,25 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
   assert.deepEqual(
     ambiguous.processes.map((process) => process.id),
     [100, 200],
+  );
+
+  const conflictingRoot = runScenario({
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(
+        300,
+        memoryNode,
+        `${memoryNode} --env-file="C:\\other root\\.env" "C:\\other root\\dist\\apps\\manager\\main.js" worker`,
+      ),
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+  });
+  assert.equal(conflictingRoot.status, "Degraded");
+  assert.match(serviceByName(conflictingRoot, "worker").error ?? "", /conflicting deployment root/);
+  assert.deepEqual(actionsExceptNoise(conflictingRoot), []);
+  assert.deepEqual(
+    conflictingRoot.processes.map((process) => process.id),
+    [100, 300],
   );
 
   const transitionFixture = defaultFixture({
@@ -2461,7 +2495,7 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   }
   const startSource = readFileSync(startPath, "utf8");
   assert.match(startSource, /Get-RecoveryDeploymentLaunchIdentity/);
-  assert.match(startSource, /Test-RecoveryCommandLineSuffix/);
+  assert.match(startSource, /Get-RecoveryDeploymentRoleConflict/);
   assert.match(startSource, /-Transition/);
   assert.match(startSource, /-Arguments \$apiLaunchIdentity\.LaunchArguments/);
   assert.match(startSource, /-Arguments \$workerLaunchIdentity\.LaunchArguments/);
@@ -2483,4 +2517,446 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ failed=@($failed) } -Compress -Dept
 `;
   const parsed = JSON.parse(runPowerShell(script)) as { failed: string[] | string };
   assert.deepEqual(toArray(parsed.failed), []);
+});
+
+interface DisposableRepoFixture {
+  base: string;
+  repo: string;
+  deploy: string;
+  outDir: string;
+  toolsRoot: string;
+  junctions: string[];
+  cleanup(): void;
+}
+
+function removeJunction(path: string): void {
+  if (!existsSync(path)) return;
+  if (lstatSync(path).isSymbolicLink()) rmdirSync(path);
+}
+
+function createDisposableRepo(toolsRoot: string, realChild: boolean): DisposableRepoFixture {
+  const base = mkdtempSync(join(tmpdir(), "mm-service-supervision-"));
+  const repo = join(base, "repo with spaces");
+  const deploy = join(repo, ".data", "deploy-27c7568");
+  const outDir = join(base, "probe output");
+  const junctions: string[] = [];
+  const addJunction = (target: string, link: string): void => {
+    symlinkSync(target, link, "junction");
+    junctions.push(link);
+  };
+  mkdirSync(join(repo, ".runtime"), { recursive: true });
+  mkdirSync(join(repo, "migrations"), { recursive: true });
+  mkdirSync(join(repo, "scripts"), { recursive: true });
+  mkdirSync(join(repo, "dist", "apps", "manager"), { recursive: true });
+  mkdirSync(join(repo, "dist", "packages", "core"), { recursive: true });
+  mkdirSync(join(deploy, "scripts"), { recursive: true });
+  mkdirSync(join(deploy, "dist", "apps", "manager"), { recursive: true });
+  mkdirSync(join(deploy, "dist", "packages", "core"), { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  for (const script of ["service-recovery.ps1", "service-supervisor.ps1", "volume.ps1"]) {
+    copyFileSync(join(projectRoot, "scripts", script), join(repo, "scripts", script));
+    copyFileSync(join(projectRoot, "scripts", script), join(deploy, "scripts", script));
+  }
+  const mainSource = realChild
+    ? `
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const role = process.argv[2] || "unknown";
+const outDir = process.env.MM_SUPERVISION_PROBE_OUT;
+if (outDir) {
+  let pwshPath = "";
+  let pwshError = false;
+  try {
+    pwshPath = execFileSync("pwsh.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.Write([System.Environment]::ProcessPath)"], { encoding: "utf8" }).trim();
+  } catch (error) {
+    pwshPath = String(error.message);
+    pwshError = true;
+  }
+  const record = {
+    role,
+    pid: process.pid,
+    cwd: process.cwd(),
+    execPath: process.execPath,
+    pwshPath,
+    pwshError,
+    envLoaded: process.env.SECRET_SENTINEL === "do-not-log-this-value",
+    pathEntries: String(process.env.Path || process.env.PATH || "").split(";").slice(0, 6)
+  };
+  fs.writeFileSync(path.join(outDir, role + ".json"), JSON.stringify(record));
+}
+setInterval(() => {}, 1000);
+`
+    : `console.log(${JSON.stringify("harmless fixture main")});\n`;
+  for (const target of [repo, deploy]) {
+    writeFileSync(join(target, "dist", "apps", "manager", "main.js"), mainSource);
+    writeFileSync(join(target, "dist", "packages", "core", "index.js"), "module.exports = 1;\n");
+  }
+  writeFileSync(join(repo, ".env"), "SECRET_SENTINEL=do-not-log-this-value\nDUMMY_SETTING=1\n");
+  linkSync(join(repo, ".env"), join(deploy, ".env"));
+  if (realChild) {
+    addJunction(toolsRoot, join(repo, ".tools"));
+  } else {
+    mkdirSync(join(repo, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+    mkdirSync(join(repo, ".tools", "pwsh"), { recursive: true });
+    writeFileSync(join(repo, ".tools", "node-v24.24.0-win-x64", "node.exe"), "fixture node\n");
+    writeFileSync(join(repo, ".tools", "pwsh", "pwsh.exe"), "fixture pwsh\n");
+  }
+  addJunction(join(repo, ".tools"), join(deploy, ".tools"));
+  addJunction(join(repo, ".runtime"), join(deploy, ".runtime"));
+  addJunction(join(repo, "migrations"), join(deploy, "migrations"));
+  return {
+    base,
+    repo,
+    deploy,
+    outDir,
+    toolsRoot,
+    junctions,
+    cleanup(): void {
+      for (const path of [...junctions].reverse()) {
+        try {
+          removeJunction(path);
+        } catch {}
+      }
+      try {
+        rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {}
+    },
+  };
+}
+
+function findRealToolsRoot(): string | null {
+  const candidates: string[] = [];
+  if (process.env.MM_SUPERVISION_TOOLS) candidates.push(process.env.MM_SUPERVISION_TOOLS);
+  if (process.env.MM_SUPERVISION_PWSH) {
+    candidates.push(resolve(dirname(process.env.MM_SUPERVISION_PWSH), ".."));
+  }
+  if (process.env.SERVICE_SUPERVISION_SHELL) {
+    candidates.push(resolve(dirname(process.env.SERVICE_SUPERVISION_SHELL), ".."));
+  }
+  candidates.push(join(projectRoot, ".tools"));
+  for (const root of candidates) {
+    if (
+      existsSync(join(root, "node-v24.24.0-win-x64", "node.exe")) &&
+      existsSync(join(root, "pwsh", "pwsh.exe"))
+    ) {
+      return root;
+    }
+  }
+  return null;
+}
+
+function invokeDisposablePinProbe(repo: string, deploy: string): Record<string, unknown> {
+  const script = `${driverPrefix()}
+$repo=${psQuote(repo)}
+$deploy=${psQuote(deploy)}
+$secret='do-not-log-this-value'
+$cRoot=Get-ServiceSupervisionConfiguration -DeploymentRoot $repo
+$cDeploy=Get-ServiceSupervisionConfiguration -DeploymentRoot $deploy
+$out=[ordered]@{}
+try{
+  $pinRoot=Register-ServiceSupervisionDeployment -DeploymentRoot $repo
+  $pinDeploy=Register-ServiceSupervisionDeployment -DeploymentRoot $deploy
+  $assertRoot=Assert-ServiceSupervisionDeployment -DeploymentRoot $repo
+  $assertDeploy=Assert-ServiceSupervisionDeployment -DeploymentRoot $deploy
+  $rootText=[IO.File]::ReadAllText($cRoot.DeploymentManifestFile)
+  $deployText=[IO.File]::ReadAllText($cDeploy.DeploymentManifestFile)
+  $logText=''
+  if(Test-Path -LiteralPath (Join-Path (Join-Path $deploy '.runtime') 'service-supervision.log') -PathType Leaf){
+    $logText=[IO.File]::ReadAllText((Join-Path (Join-Path $deploy '.runtime') 'service-supervision.log'))
+  }
+  $out.ok=$true
+  $out.error=$null
+  $out.distinct=($cRoot.DeploymentManifestFile -ine $cDeploy.DeploymentManifestFile)
+  $out.rootManifest=$cRoot.DeploymentManifestFile
+  $out.deployManifest=$cDeploy.DeploymentManifestFile
+  $out.rootValid=[bool]($assertRoot.DeploymentRoot -ieq (Get-RecoveryCanonicalPath -Path $repo))
+  $out.deployValid=[bool]($assertDeploy.DeploymentRoot -ieq (Get-RecoveryCanonicalPath -Path $deploy))
+  $out.rootManifestExists=(Test-Path -LiteralPath $cRoot.DeploymentManifestFile -PathType Leaf)
+  $out.deployManifestExists=(Test-Path -LiteralPath $cDeploy.DeploymentManifestFile -PathType Leaf)
+  $out.rootNode=$cRoot.NodePath
+  $out.deployNode=$cDeploy.NodePath
+  $out.rootPwsh=$cRoot.PowerShellPath
+  $out.deployPwsh=$cDeploy.PowerShellPath
+  $out.secretAbsent=(-not ($rootText.Contains($secret) -or $deployText.Contains($secret) -or $logText.Contains($secret)))
+}catch{
+  $out.ok=$false
+  $out.error=[string]$_.Exception.Message
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  return JSON.parse(runPowerShell(script)) as Record<string, unknown>;
+}
+
+test("trusted deployment links validate canonical resources and per-root manifests do not collide", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    const pinned = invokeDisposablePinProbe(fixture.repo, fixture.deploy);
+    assert.equal(pinned.ok, true, String(pinned.error ?? ""));
+    assert.equal(pinned.distinct, true);
+    assert.equal(pinned.rootManifestExists, true);
+    assert.equal(pinned.deployManifestExists, true);
+    assert.equal(pinned.rootValid, true);
+    assert.equal(pinned.deployValid, true);
+    assert.equal(pinned.secretAbsent, true);
+    assert.match(String(pinned.rootManifest), /service-supervision\.deployment\.[0-9a-f]{16}\.json$/);
+    assert.match(String(pinned.deployManifest), /service-supervision\.deployment\.[0-9a-f]{16}\.json$/);
+    assert.notEqual(pinned.rootManifest, pinned.deployManifest);
+    const expectedNode = join(
+      realpathSync.native(fixture.repo),
+      ".tools",
+      "node-v24.24.0-win-x64",
+      "node.exe",
+    );
+    assert.equal(
+      String(pinned.rootNode).toLowerCase(),
+      expectedNode.toLowerCase(),
+    );
+    assert.equal(String(pinned.rootNode), String(pinned.deployNode));
+    assert.equal(String(pinned.rootPwsh), String(pinned.deployPwsh));
+
+    const retargeted = join(fixture.base, "other-tools");
+    mkdirSync(join(retargeted, "node-v24.24.0-win-x64"), { recursive: true });
+    mkdirSync(join(retargeted, "pwsh"), { recursive: true });
+    writeFileSync(join(retargeted, "node-v24.24.0-win-x64", "node.exe"), "other node\n");
+    writeFileSync(join(retargeted, "pwsh", "pwsh.exe"), "other pwsh\n");
+    removeJunction(join(fixture.deploy, ".tools"));
+    symlinkSync(retargeted, join(fixture.deploy, ".tools"), "junction");
+    fixture.junctions.push(join(fixture.deploy, ".tools"));
+    const rejectedRetargeted = invokeDisposablePinProbe(fixture.repo, fixture.deploy);
+    assert.equal(rejectedRetargeted.ok, false);
+    assert.match(String(rejectedRetargeted.error), /unavailable or unsafe/i);
+
+    removeJunction(join(fixture.deploy, ".tools"));
+    symlinkSync(join(fixture.repo, ".tools"), join(fixture.deploy, ".tools"), "junction");
+    fixture.junctions.push(join(fixture.deploy, ".tools"));
+    unlinkSync(join(fixture.deploy, ".env"));
+    const otherEnv = join(fixture.base, "other.env");
+    writeFileSync(otherEnv, "SECRET_SENTINEL=other-value\n");
+    linkSync(otherEnv, join(fixture.deploy, ".env"));
+    const rejectedHardlink = invokeDisposablePinProbe(fixture.repo, fixture.deploy);
+    assert.equal(rejectedHardlink.ok, false);
+    assert.match(String(rejectedHardlink.error), /unavailable or unsafe/i);
+
+    unlinkSync(join(fixture.deploy, ".env"));
+    linkSync(join(fixture.repo, ".env"), join(fixture.deploy, ".env"));
+    rmSync(join(fixture.deploy, "dist"), { recursive: true, force: true });
+    symlinkSync(join(fixture.repo, "dist"), join(fixture.deploy, "dist"), "junction");
+    fixture.junctions.push(join(fixture.deploy, "dist"));
+    const rejectedUnexpected = invokeDisposablePinProbe(fixture.repo, fixture.deploy);
+    assert.equal(rejectedUnexpected.ok, false);
+    assert.match(String(rejectedUnexpected.error), /unavailable or unsafe/i);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("role conflict helper rejects conflicting roots, legacy and alternate executables without touching processes", () => {
+  const script = `${driverPrefix()}
+$root=${psQuote(memoryRoot)}
+$node=${psQuote(memoryNode)}
+$api=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'api'
+$worker=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'worker'
+$cases=[ordered]@{}
+$cases.own=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=10; Path=$node; CommandLine=($node+' '+$worker.LaunchArguments) }) -ExpectedPath $node -EntryPath $worker.EntryPath -Role 'worker' -LaunchArguments $worker.LaunchArguments -LegacyArguments $worker.LegacyArguments
+$cases.legacy=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=11; Path=$node; CommandLine=($node+' '+$worker.LegacyArguments) }) -ExpectedPath $node -EntryPath $worker.EntryPath -Role 'worker' -LaunchArguments $worker.LaunchArguments -LegacyArguments $worker.LegacyArguments
+$cases.otherRoot=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=12; Path=$node; CommandLine=($node+' --env-file="C:\\other root\\.env" "C:\\other root\\dist\\apps\\manager\\main.js" worker') }) -ExpectedPath $node -EntryPath $worker.EntryPath -Role 'worker' -LaunchArguments $worker.LaunchArguments -LegacyArguments $worker.LegacyArguments
+$cases.alternate=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=13; Path='C:\\other\\node.exe'; CommandLine=('C:\\other\\node.exe '+$worker.LaunchArguments) }) -ExpectedPath $node -EntryPath $worker.EntryPath -Role 'worker' -LaunchArguments $worker.LaunchArguments -LegacyArguments $worker.LegacyArguments
+$cases.ambiguous=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=14; Path=$node; CommandLine=($node+' '+$worker.LaunchArguments+' --extra') }) -ExpectedPath $node -EntryPath $worker.EntryPath -Role 'worker' -LaunchArguments $worker.LaunchArguments -LegacyArguments $worker.LegacyArguments
+$out=[ordered]@{}
+foreach($key in $cases.Keys){ $value=$cases[$key]; $out[$key]=if($null -eq $value){$null}else{[ordered]@{ code=[string]$value.Code; id=[int]$value.ProcessId; message=[string]$value.Message }} }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const result = JSON.parse(runPowerShell(script)) as Record<
+    string,
+    { code: string; id: number; message: string } | null
+  >;
+  assert.equal(result.own, null);
+  assert.equal(result.legacy?.code, "Legacy");
+  assert.equal(result.legacy?.id, 11);
+  assert.equal(result.otherRoot?.code, "ConflictingRoot");
+  assert.equal(result.otherRoot?.id, 12);
+  assert.equal(result.alternate?.code, "DifferentExecutable");
+  assert.equal(result.alternate?.id, 13);
+  assert.equal(result.ambiguous?.code, "Ambiguous");
+  assert.equal(result.ambiguous?.id, 14);
+});
+
+test("real disposable worker survives supervisor launcher with exact pwsh from minimal PATH and pinned cwd", { skip: !isWindows }, async () => {
+  const toolsRoot = findRealToolsRoot();
+  assert.ok(toolsRoot, "Real bundled tools (.tools node and pwsh) are required for this focused test");
+  const fixture = createDisposableRepo(toolsRoot, true);
+  const childPids: number[] = [];
+  try {
+    const launcherFile = join(fixture.base, "launcher.ps1");
+    const launcherResultFile = join(fixture.outDir, "launcher-result.json");
+    const launcher = `${driverPrefix()}
+$deploy=${psQuote(fixture.deploy)}
+$outDir=${psQuote(fixture.outDir)}
+$launcherResultFile=${psQuote(launcherResultFile)}
+$secret='do-not-log-this-value'
+$env:MM_SUPERVISION_PROBE_OUT=$outDir
+$env:Path="$env:SystemRoot\\System32;$env:SystemRoot"
+try{
+$root=Get-RecoveryCanonicalPath -Path $deploy
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $root
+$lockState=@{ held=@{} }
+$adapters=@{
+  EnterLock={ param($name,$timeout) $key=[string]$name; if($lockState.held.ContainsKey($key) -and [bool]$lockState.held[$key]){ return $null }; $lockState.held[$key]=$true; return [pscustomobject]@{ Name=$key } }.GetNewClosure()
+  ExitLock={ param($mutex) if($null -ne $mutex){ $lockState.held[[string]$mutex.Name]=$false } }.GetNewClosure()
+  VerifyVolume={ param($rootPath) return $true }.GetNewClosure()
+  TestPause={ param($path) return (Test-Path -LiteralPath $path -PathType Leaf) }.GetNewClosure()
+  TestApi={ param($url) return $true }.GetNewClosure()
+  GetListeners={ param($port)
+    $result=@()
+    if([int]$port -eq 3210){
+      $pidFile=Join-Path (Join-Path $root '.runtime') 'api.pid'
+      $info=Read-RecoveryPidFile -Path $pidFile
+      if($info.Exists -and $info.Valid){
+        $result += [pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=3210; OwningProcess=[int]$info.Value }
+      }
+    }
+    return $result
+  }.GetNewClosure()
+  FindProcesses={ param($expectedPath)
+    $result=@()
+    foreach($process in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)){
+      $commandLine=[string]$process.CommandLine
+      if($null -eq $process.CommandLine -or -not $commandLine.Contains($root)){ continue }
+      $result += [pscustomobject]@{ Id=[int]$process.ProcessId; Path=[string]$process.ExecutablePath; CommandLine=$commandLine }
+    }
+    return $result
+  }.GetNewClosure()
+  GetProcess={ param($processId)
+    foreach($process in @(Get-CimInstance Win32_Process -Filter ("ProcessId="+[int]$processId) -ErrorAction SilentlyContinue)){
+      $commandLine=[string]$process.CommandLine
+      if($null -eq $process.CommandLine -or -not $commandLine.Contains($root)){ continue }
+      return [pscustomobject]@{ Id=[int]$process.ProcessId; Path=[string]$process.ExecutablePath; CommandLine=$commandLine }
+    }
+    return $null
+  }.GetNewClosure()
+}
+$result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 30 -Adapters $adapters
+$config=Get-ServiceSupervisionConfiguration -DeploymentRoot $root
+$services=@()
+foreach($service in @($result.Services)){
+  $services += [ordered]@{ name=[string]$service.Name; status=[string]$service.Status; processId=$service.ProcessId; started=[bool]$service.Started; healthy=[bool]$service.Healthy; attempts=[int]$service.Attempts; error=$service.Error }
+}
+$out=[ordered]@{
+  status=[string]$result.Status
+  services=@($services)
+  nodePath=[string]$config.NodePath
+  pwshPath=[string]$config.PowerShellPath
+  manifestFile=[string]$config.DeploymentManifestFile
+  nodePathCanonical=[string](Get-RecoveryCanonicalPath -Path (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\\node.exe'))
+  pwshPathCanonical=[string](Get-RecoveryCanonicalPath -Path (Join-Path (Join-Path $root '.tools') 'pwsh\\pwsh.exe'))
+}
+[IO.File]::WriteAllText($launcherResultFile, (ConvertTo-Json $out -Compress -Depth 10))
+}catch{
+[IO.File]::WriteAllText($launcherResultFile, (ConvertTo-Json @{ error=[string]$_.Exception.Message } -Compress))
+throw
+}
+`;
+    writeFileSync(launcherFile, launcher);
+    const launched = spawnSync(
+      shell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", launcherFile],
+      { stdio: "ignore", timeout: 60000, windowsHide: true },
+    );
+    const launcherResultText = existsSync(launcherResultFile)
+      ? readFileSync(launcherResultFile, "utf8")
+      : "";
+    assert.equal(launched.error, undefined, String(launched.error));
+    assert.equal(
+      launched.status,
+      0,
+      `launcher exited with status ${launched.status}: ${launcherResultText}`,
+    );
+    const output = JSON.parse(launcherResultText) as {
+      status: string;
+      services: { name: string; status: string; processId: number | null; started: boolean; healthy: boolean; attempts: number; error: string | null }[];
+      nodePath: string;
+      pwshPath: string;
+      manifestFile: string;
+      nodePathCanonical: string;
+      pwshPathCanonical: string;
+    };
+    assert.equal(output.status, "Probation", JSON.stringify(output));
+    const api = output.services.find((service) => service.name === "api");
+    const worker = output.services.find((service) => service.name === "worker");
+    assert.ok(api && worker, JSON.stringify(output.services));
+    assert.equal(api.status, "Probation");
+    assert.equal(worker.status, "Probation");
+
+    let workerRecord: {
+      role: string;
+      pid: number;
+      cwd: string;
+      execPath: string;
+      pwshPath: string;
+      pwshError: boolean;
+      envLoaded: boolean;
+      pathEntries: string[];
+    } | null = null;
+    const workerFile = join(fixture.outDir, "worker.json");
+    for (let attempt = 0; attempt < 50 && !workerRecord; attempt++) {
+      if (existsSync(workerFile)) {
+        workerRecord = JSON.parse(readFileSync(workerFile, "utf8")) as typeof workerRecord;
+        break;
+      }
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+    }
+    assert.ok(workerRecord, "worker child did not write its probe record");
+    assert.equal(workerRecord.role, "worker");
+    assert.equal(workerRecord.envLoaded, true);
+    assert.equal(workerRecord.pwshError, false, workerRecord.pwshPath);
+    assert.equal(
+      workerRecord.pwshPath.toLowerCase(),
+      realpathSync.native(join(toolsRoot, "pwsh", "pwsh.exe")).toLowerCase(),
+    );
+    assert.equal(workerRecord.pwshPath.toLowerCase(), output.pwshPathCanonical.toLowerCase());
+    assert.equal(workerRecord.cwd.toLowerCase(), realpathSync.native(fixture.deploy).toLowerCase());
+    assert.equal(
+      realpathSync.native(workerRecord.execPath).toLowerCase(),
+      output.nodePathCanonical.toLowerCase(),
+    );
+    const expectedPathEntries = [
+      dirname(output.nodePathCanonical),
+      join(toolsRoot, "node_modules", ".bin"),
+      join(toolsRoot, "pgsql", "bin"),
+      dirname(output.pwshPathCanonical),
+    ]
+      .filter((entry) => existsSync(entry))
+      .map((entry) => realpathSync.native(entry).toLowerCase());
+    assert.deepEqual(
+      workerRecord.pathEntries.slice(0, expectedPathEntries.length).map((entry) => entry.toLowerCase()),
+      expectedPathEntries,
+    );
+    assert.ok(process.kill(workerRecord.pid, 0), "worker should survive after the launcher exits");
+    childPids.push(workerRecord.pid);
+    const apiFile = join(fixture.outDir, "api.json");
+    for (let attempt = 0; attempt < 20 && !existsSync(apiFile); attempt++) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+    }
+    if (existsSync(apiFile)) {
+      const apiRecord = JSON.parse(readFileSync(apiFile, "utf8")) as { pid: number };
+      assert.ok(process.kill(apiRecord.pid, 0), "api child should survive after the launcher exits");
+      childPids.push(apiRecord.pid);
+    }
+    const runtime = join(fixture.deploy, ".runtime");
+    const combined = [
+      readFileSync(join(runtime, "service-supervision.log"), "utf8"),
+      readFileSync(join(runtime, "service-supervision.json"), "utf8"),
+      readFileSync(output.manifestFile, "utf8"),
+    ].join("\n");
+    assert.equal(combined.includes("do-not-log-this-value"), false);
+  } finally {
+    for (const pid of childPids) {
+      try {
+        process.kill(pid);
+      } catch {}
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
+    fixture.cleanup();
+  }
 });

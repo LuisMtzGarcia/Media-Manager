@@ -21,7 +21,7 @@ try{
     }else{
         & "$PSScriptRoot\volume.ps1" | Out-Null
     }
-    $deploymentRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $deploymentRoot=Get-RecoveryCanonicalPath -Path (Join-Path $PSScriptRoot '..')
     $apiLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'api'
     $workerLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'worker'
     $node=$apiLaunchIdentity.NodePath
@@ -30,29 +30,19 @@ try{
         [pscustomobject]@{ Name='api'; EntryPath=$apiLaunchIdentity.EntryPath; Launch=$apiLaunchIdentity.LaunchArguments; Legacy=$apiLaunchIdentity.LegacyArguments },
         [pscustomobject]@{ Name='worker'; EntryPath=$workerLaunchIdentity.EntryPath; Launch=$workerLaunchIdentity.LaunchArguments; Legacy=$workerLaunchIdentity.LegacyArguments }
     )
-    foreach($candidate in $candidateProcesses){
-        $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
-        if([string]::IsNullOrWhiteSpace($commandLine)){continue}
-        $candidateId=[int](Get-RecoveryField $candidate 'Id')
-        $candidatePath=[string](Get-RecoveryField $candidate 'Path')
-        if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
-        foreach($roleEntry in $managedRoles){
-            $rolePattern='(?i)(^|\s)'+[regex]::Escape([string]$roleEntry.Name)+'(\s|$)'
-            $entryWithRole=(($commandLine.IndexOf([string]$roleEntry.EntryPath,[StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($commandLine -match $rolePattern))
-            $hasLaunch=(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$roleEntry.Launch))
-            if($entryWithRole -or $hasLaunch){
-                if(-not (Test-RecoveryPathEqual $candidatePath $node)){
-                    throw "Process $candidateId runs the $($roleEntry.Name) deployment entry with a different executable; preserving it and refusing to start a duplicate."
-                }
-                if(-not $hasLaunch){
-                    throw "Process $candidateId has ambiguous $($roleEntry.Name) deployment arguments; preserving it and refusing to start a duplicate."
-                }
-                continue
-            }
-            if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$roleEntry.Legacy)){
-                throw ("Legacy relative-entry {0} process found ({1}); pause supervision and run scripts\service-supervisor.ps1 -DeploymentRoot `"{2}`" -Transition during maintenance before starting." -f $roleEntry.Name,$candidateId,$deploymentRoot)
-            }
+    foreach($roleEntry in $managedRoles){
+        $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $candidateProcesses -ExpectedPath $node -EntryPath $roleEntry.EntryPath -Role $roleEntry.Name -LaunchArguments $roleEntry.Launch -LegacyArguments $roleEntry.Legacy
+        if($null -eq $conflict){continue}
+        if($conflict.Code -eq 'Legacy'){
+            throw ("Legacy relative-entry {0} process found ({1}); pause supervision and run scripts\service-supervisor.ps1 -DeploymentRoot `"{2}`" -Transition during maintenance before starting." -f $roleEntry.Name,$conflict.ProcessId,$deploymentRoot)
         }
+        if($conflict.Code -eq 'DifferentExecutable'){
+            throw "Process $($conflict.ProcessId) runs the $($roleEntry.Name) deployment entry with a different executable; preserving it and refusing to start a duplicate."
+        }
+        if($conflict.Code -eq 'Ambiguous'){
+            throw "Process $($conflict.ProcessId) has ambiguous $($roleEntry.Name) deployment arguments; preserving it and refusing to start a duplicate."
+        }
+        throw "Process $($conflict.ProcessId) runs $($roleEntry.Name) for a conflicting deployment root; preserving it and refusing to start a duplicate."
     }
     if($Build -or !(Test-Path dist/apps/manager/main.js)){
         pnpm.cmd build

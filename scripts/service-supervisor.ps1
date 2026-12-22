@@ -58,6 +58,98 @@ function ConvertTo-ServiceSupervisionRelativePath {
     return $value
 }
 
+function Get-ServiceSupervisionItemLinkType {
+    param($Item)
+    if($null -eq $Item){return ''}
+    $property=$Item.PSObject.Properties['LinkType']
+    if($null -eq $property){return ''}
+    return [string]$property.Value
+}
+
+function Test-ServiceSupervisionReparseItem {
+    param($Item)
+    if($null -eq $Item){return $false}
+    return (((([int]$Item.Attributes) -band ([int][IO.FileAttributes]::ReparsePoint))) -ne 0)
+}
+
+function Get-ServiceSupervisionResourceRoot {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $canonicalRoot=Get-RecoveryCanonicalPath -Path $DeploymentRoot
+    $parent=[IO.Path]::GetDirectoryName($canonicalRoot)
+    if(-not [string]::IsNullOrEmpty($parent)){
+        $parentLeaf=[IO.Path]::GetFileName($parent)
+        $grandparent=[IO.Path]::GetDirectoryName($parent)
+        if($parentLeaf -ieq '.data' -and -not [string]::IsNullOrEmpty($grandparent)){return $grandparent}
+    }
+    return $canonicalRoot
+}
+
+function Test-ServiceSupervisionTrustedResourceLink {
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)][string]$Segment
+    )
+    if(@('.tools','.runtime','migrations') -notcontains $Segment.ToLowerInvariant()){return $false}
+    try{
+        $resourceRoot=Get-ServiceSupervisionResourceRoot -DeploymentRoot $DeploymentRoot
+        $expected=Join-Path $resourceRoot $Segment
+        if(-not (Test-Path -LiteralPath $expected -PathType Container)){return $false}
+        $actualCanonical=Get-RecoveryCanonicalPath -Path (Join-Path $DeploymentRoot $Segment)
+        $expectedCanonical=Get-RecoveryCanonicalPath -Path $expected
+        return (Test-RecoveryPathEqual $actualCanonical $expectedCanonical)
+    }catch{return $false}
+}
+
+function Test-ServiceSupervisionTrustedEnvHardlink {
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)][string]$Path
+    )
+    try{
+        $resourceRoot=Get-ServiceSupervisionResourceRoot -DeploymentRoot $DeploymentRoot
+        $expected=Join-Path $resourceRoot '.env'
+        if(-not (Test-Path -LiteralPath $expected -PathType Leaf)){return $false}
+        $actualIdentity=Get-RecoveryFileIdentity -Path $Path
+        $expectedIdentity=Get-RecoveryFileIdentity -Path $expected
+        return [string]::Equals([string]$actualIdentity,[string]$expectedIdentity,[StringComparison]::OrdinalIgnoreCase)
+    }catch{return $false}
+}
+
+function Test-ServiceSupervisionNativeRootLinks {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $root=[IO.Path]::GetFullPath($DeploymentRoot)
+    $rootEnd=[IO.Path]::GetPathRoot($root)
+    if($root.Length -gt $rootEnd.Length){$root=$root.TrimEnd([char[]]@('\','/'))}
+    try{$items=@(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)}catch{return $false}
+    foreach($item in $items){
+        $name=[string]$item.Name
+        $linkType=Get-ServiceSupervisionItemLinkType $item
+        $reparse=Test-ServiceSupervisionReparseItem $item
+        if(-not $reparse -and [string]::IsNullOrEmpty($linkType)){continue}
+        if($name -ieq '.env'){
+            if($reparse -or $linkType -ine 'HardLink' -or $item.PSIsContainer){return $false}
+            if(-not (Test-ServiceSupervisionTrustedEnvHardlink -DeploymentRoot $root -Path ([string]$item.FullName))){return $false}
+            continue
+        }
+        if($name -ieq '.tools' -or $name -ieq '.runtime' -or $name -ieq 'migrations'){
+            if($linkType -ine 'Junction' -or -not $item.PSIsContainer){return $false}
+            if(-not (Test-ServiceSupervisionTrustedResourceLink -DeploymentRoot $root -Segment $name)){return $false}
+            continue
+        }
+        return $false
+    }
+    return $true
+}
+
+function Get-ServiceSupervisionDeploymentKey {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $canonical=Get-RecoveryCanonicalPathOrFull $DeploymentRoot
+    if($env:OS -eq 'Windows_NT'){$canonical=$canonical.ToLowerInvariant()}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{$digest=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))}finally{$sha.Dispose()}
+    return (([BitConverter]::ToString($digest)).Replace('-','').Substring(0,16).ToLowerInvariant())
+}
+
 function Get-ServiceSupervisionNativePathState {
     param(
         [Parameter(Mandatory=$true)][string]$DeploymentRoot,
@@ -72,21 +164,38 @@ function Get-ServiceSupervisionNativePathState {
     try{$item=Get-Item -LiteralPath $root -Force -ErrorAction Stop}catch{return $missing}
     if($null -eq $item){return $missing}
     $safe=$true
-    $linkTypeProp=$item.PSObject.Properties['LinkType']
-    if($null -ne $linkTypeProp -and -not [string]::IsNullOrEmpty([string]$item.LinkType)){$safe=$false}
-    if(((([int]$item.Attributes) -band ([int][IO.FileAttributes]::ReparsePoint)) -ne 0)){$safe=$false}
+    $rootLinkType=Get-ServiceSupervisionItemLinkType $item
+    if(-not [string]::IsNullOrEmpty($rootLinkType) -or (Test-ServiceSupervisionReparseItem $item)){$safe=$false}
     $current=$root
     $normalized=$RelativePath
     if(![string]::IsNullOrWhiteSpace($normalized)){
+        $segmentIndex=0
         foreach($segment in $normalized.Replace('\','/').Split('/')){
             if($segment.Length -eq 0 -or $segment -eq '.' -or $segment -eq '..'){return $missing}
             $current=Join-Path $current $segment
             try{$next=Get-Item -LiteralPath $current -Force -ErrorAction Stop}catch{return $missing}
             if($null -eq $next){return $missing}
-            $nextLink=$next.PSObject.Properties['LinkType']
-            if($null -ne $nextLink -and -not [string]::IsNullOrEmpty([string]$next.LinkType)){$safe=$false}
-            if(((([int]$next.Attributes) -band ([int][IO.FileAttributes]::ReparsePoint)) -ne 0)){$safe=$false}
+            $linkType=Get-ServiceSupervisionItemLinkType $next
+            $reparse=Test-ServiceSupervisionReparseItem $next
+            if($reparse -or (-not [string]::IsNullOrEmpty($linkType) -and $linkType -ine 'HardLink')){
+                $allowed=$false
+                if($segmentIndex -eq 0 -and $linkType -ieq 'Junction' -and $next.PSIsContainer){
+                    if(Test-ServiceSupervisionTrustedResourceLink -DeploymentRoot $root -Segment $segment){$allowed=$true}
+                }
+                if(-not $allowed){$safe=$false}
+            }elseif($linkType -ieq 'HardLink'){
+                $allowed=$false
+                if($segmentIndex -eq 0 -and $segment -ieq '.env' -and $IsFile){
+                    if(Test-ServiceSupervisionTrustedEnvHardlink -DeploymentRoot $root -Path $current){$allowed=$true}
+                }
+                if(-not $allowed){$safe=$false}
+            }
             $item=$next
+            $segmentIndex++
+        }
+    }else{
+        if($safe -and (($item -is [IO.DirectoryInfo]) -or ($null -ne $item.PSObject.Properties['PSIsContainer'] -and $item.PSIsContainer -eq $true))){
+            if(-not (Test-ServiceSupervisionNativeRootLinks -DeploymentRoot $root)){$safe=$false}
         }
     }
     $container=$false
@@ -98,7 +207,7 @@ function Get-ServiceSupervisionNativePathState {
         try{$bytes=[int64]$item.Length}catch{$bytes=[int64]0}
     }
     $sha=''
-    if($Hash -and !$container){
+    if($Hash -and !$container -and $normalized.Replace('\','/') -ine '.env'){
         try{
             $hashResult=Get-FileHash -LiteralPath $current -Algorithm SHA256 -ErrorAction Stop
             $sha=([string]$hashResult.Hash).ToLowerInvariant()
@@ -146,7 +255,16 @@ function Resolve-ServiceSupervisionDeploymentRoot {
     if([string]::IsNullOrWhiteSpace($DeploymentRoot)){throw 'Deployment root is required'}
     $resolve=Get-RecoveryAdapter $Adapters 'ResolveDeploymentRoot' {
         param($path)
-        return (Resolve-Path -LiteralPath $path -ErrorAction Stop).Path
+        $resolved=(Resolve-Path -LiteralPath $path -ErrorAction Stop).Path
+        $item=Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
+        if($null -eq $item -or -not $item.PSIsContainer){throw "Deployment root unavailable: $path"}
+        $linkType=''
+        $linkProperty=$item.PSObject.Properties['LinkType']
+        if($null -ne $linkProperty){$linkType=[string]$linkProperty.Value}
+        if(-not [string]::IsNullOrEmpty($linkType) -or ((([int]$item.Attributes) -band ([int][IO.FileAttributes]::ReparsePoint)) -ne 0)){
+            throw "Deployment root unavailable: $path"
+        }
+        return (Get-RecoveryCanonicalPath -Path $resolved)
     }
     $resolved=$null
     try{$resolved=[string](& $resolve $DeploymentRoot)}catch{
@@ -163,18 +281,21 @@ function Get-ServiceSupervisionConfiguration {
     $scripts=Join-Path $root 'scripts'
     $apiIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'api'
     $workerIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'worker'
+    $deploymentKey=Get-ServiceSupervisionDeploymentKey -DeploymentRoot $root
+    $powerShellPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'pwsh\pwsh.exe')
     return [pscustomobject]@{
         DeploymentRoot=$root
+        DeploymentKey=$deploymentKey
         RuntimeDirectory=$runtime
         ScriptPath=(Join-Path $scripts 'service-supervisor.ps1')
-        DeploymentManifestFile=(Join-Path $runtime 'service-supervision.deployment.json')
+        DeploymentManifestFile=(Join-Path $runtime ('service-supervision.deployment.'+$deploymentKey+'.json'))
         PauseFile=(Join-Path $runtime 'service-supervision.pause')
         StateFile=(Join-Path $runtime 'service-supervision.json')
         LogFile=(Join-Path $runtime 'service-supervision.log')
         NodeRelativePath='.tools/node-v24.24.0-win-x64/node.exe'
         PowerShellRelativePath='.tools/pwsh/pwsh.exe'
         NodePath=$apiIdentity.NodePath
-        PowerShellPath=(Join-Path (Join-Path $root '.tools') 'pwsh\pwsh.exe')
+        PowerShellPath=$powerShellPath
         EntryRelativePath=$apiIdentity.EntryRelativePath
         EntryPath=$apiIdentity.EntryPath
         EnvFile=$apiIdentity.EnvFile
@@ -191,6 +312,42 @@ function Get-ServiceSupervisionConfiguration {
         ApiPort=3210
         ApiProbeUrl='http://127.0.0.1:3210/v1/diagnostics'
     }
+}
+
+function Set-ServiceSupervisionChildPath {
+    param(
+        [Parameter(Mandatory=$true)][string]$NodePath,
+        [Parameter(Mandatory=$true)][string]$PowerShellPath
+    )
+    $candidates=@()
+    $nodeDirectory=[IO.Path]::GetDirectoryName($NodePath)
+    if(-not [string]::IsNullOrEmpty($nodeDirectory)){
+        $candidates+=$nodeDirectory
+        $toolsRoot=[IO.Path]::GetDirectoryName($nodeDirectory)
+        if(-not [string]::IsNullOrEmpty($toolsRoot)){
+            $candidates+=(Join-Path $toolsRoot 'node_modules\.bin')
+            $candidates+=(Join-Path $toolsRoot 'pgsql\bin')
+        }
+    }
+    $powerShellDirectory=[IO.Path]::GetDirectoryName($PowerShellPath)
+    if(-not [string]::IsNullOrEmpty($powerShellDirectory)){$candidates+=$powerShellDirectory}
+    $valid=@()
+    foreach($candidate in $candidates){
+        if([string]::IsNullOrWhiteSpace($candidate)){continue}
+        if(-not (Test-Path -LiteralPath $candidate -PathType Container)){continue}
+        $full=[IO.Path]::GetFullPath($candidate)
+        $seen=$false
+        foreach($existing in $valid){
+            if(Test-RecoveryPathEqual $existing $full){$seen=$true;break}
+        }
+        if(-not $seen){$valid+=$full}
+    }
+    if($valid.Count -eq 0){return}
+    $current=[Environment]::GetEnvironmentVariable('Path','Process')
+    if($null -eq $current){$current=''}
+    $value=($valid -join ';')
+    if($current.Length -gt 0){$value=$value+';'+$current}
+    [Environment]::SetEnvironmentVariable('Path',$value,'Process')
 }
 
 function Assert-ServiceSupervisionCycleSettings {
@@ -278,6 +435,12 @@ function Register-ServiceSupervisionDeployment {
     if($null -eq $rootState -or -not $rootState.Exists -or -not $rootState.Container -or -not $rootState.Safe){
         throw "Deployment root unavailable or unsafe: $root"
     }
+    foreach($resourceDirectory in @('.runtime','migrations')){
+        $directoryState=& $getPath $root $resourceDirectory $false $false
+        if($null -ne $directoryState -and $directoryState.Exists -and ((-not $directoryState.Container) -or (-not $directoryState.Safe))){
+            throw "Deployment directory unavailable or unsafe: $resourceDirectory"
+        }
+    }
     $enumerate=Get-RecoveryAdapter $Adapters 'EnumerateCompiledFiles' { param($rootPath) Get-ServiceSupervisionNativeCompiledFiles -DeploymentRoot $rootPath }
     $compiledRaw=@(& $enumerate $root | Where-Object { $null -ne $_ })
     $compiled=@()
@@ -357,6 +520,12 @@ function Assert-ServiceSupervisionDeployment {
     $rootState=& $getPath $root '' $false $false
     if($null -eq $rootState -or -not $rootState.Exists -or -not $rootState.Container -or -not $rootState.Safe){
         throw "Deployment root unavailable or unsafe: $root"
+    }
+    foreach($resourceDirectory in @('.runtime','migrations')){
+        $directoryState=& $getPath $root $resourceDirectory $false $false
+        if($null -ne $directoryState -and $directoryState.Exists -and ((-not $directoryState.Container) -or (-not $directoryState.Safe))){
+            throw "Deployment directory unavailable or unsafe: $resourceDirectory"
+        }
     }
     $readManifest=Get-RecoveryAdapter $Adapters 'ReadDeploymentManifest' {
         param($path)
@@ -1111,29 +1280,9 @@ function Get-ServiceSupervisionProcessConflict {
         [Parameter(Mandatory=$true)][scriptblock]$FindProcesses
     )
     $candidates=@(& $FindProcesses $ExpectedPath | Where-Object { $null -ne $_ })
-    foreach($candidate in $candidates){
-        $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
-        if([string]::IsNullOrWhiteSpace($commandLine)){continue}
-        $candidateId=[int](Get-RecoveryField $candidate 'Id')
-        $candidatePath=[string](Get-RecoveryField $candidate 'Path')
-        if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
-        $rolePattern='(?i)(^|\s)'+[regex]::Escape([string]$Service.Role)+'(\s|$)'
-        $entryWithRole=(($commandLine.IndexOf([string]$Service.EntryPath,[StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($commandLine -match $rolePattern))
-        $hasDeploymentEntry=$entryWithRole -or (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$Service.LaunchArguments))
-        if($hasDeploymentEntry){
-            if(-not (Test-RecoveryPathEqual $candidatePath $ExpectedPath)){
-                return "process $candidateId runs the deployment entry with a different executable; preserving it"
-            }
-            if(-not (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$Service.LaunchArguments))){
-                return "process $candidateId has ambiguous deployment arguments; preserving it"
-            }
-            continue
-        }
-        if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$Service.LegacyArguments)){
-            return "legacy relative-entry process $candidateId cannot be proven for this deployment root; run -Transition during maintenance before resuming supervision"
-        }
-    }
-    return $null
+    $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $candidates -ExpectedPath $ExpectedPath -EntryPath ([string]$Service.EntryPath) -Role ([string]$Service.Role) -LaunchArguments ([string]$Service.LaunchArguments) -LegacyArguments ([string]$Service.LegacyArguments)
+    if($null -eq $conflict){return $null}
+    return [string]$conflict.Message
 }
 
 function Test-ServiceSupervisionProbationHealth {
@@ -1216,6 +1365,7 @@ function Invoke-ServiceSupervision {
             if(& $testPause $config.PauseFile){
                 return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
             }
+            Set-ServiceSupervisionChildPath -NodePath $config.NodePath -PowerShellPath $config.PowerShellPath
             $verifyVolume=Get-RecoveryAdapter $Adapters 'VerifyVolume' {
                 param($rootPath)
                 Push-Location -LiteralPath $rootPath
