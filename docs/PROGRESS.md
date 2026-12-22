@@ -286,3 +286,9 @@ Follow-up blockers fixed on 11663db: pack_state persists the first scan's full e
 ### December 21 - deterministic pack historical cutoff
 
 Corrected on 407fe3b: replaced the overlap heuristic with a persisted pack historical cutoff and baseline mode. New follows baseline only their initial pack inventory once (including rotating/failed inventories) and raise the cutoff only from that initial baseline; active upgrades use validated prior seen max as cutoff. Pack-only units at or below cutoff are suppressed without adding them to seen, preserving late standalone gap discovery and avoiding inferred gaps, while units above cutoff (including ref/hash replacement, failed-then-recovered details, replay and restart) are scheduled exactly once. Verified offline 341/341 tests and isolated generated-schema PostgreSQL 10/10 tests covering prior seen 1-3,120; max 80; failed/recovered 1-121, 30-81, 66-121; fresh follow baseline and standalone gap discovery. No public writes, live media, network, services, secrets, merges or pushes.
+
+### December 21 - selective manga pack rollout offline checkpoint
+
+Integrated approved d4c87550781c1842eb38e626859d2e065cdce33b locally with --no-ff as 7b7b190 from reviewed base 1780d71. Verified staged paths matched all 17 expected book-delta paths and resolved the docs/PROGRESS.md conflict preserving both histories. Unrelated unstaged scripts/jellyfin.ps1 was left untouched.
+
+Fixed three test-only Biome noUnsafeOptionalChaining errors in tests/book-monitor.test.ts by guarding the optional pack state before reading `.feed`, preserving the existing assertions. Offline verification on this tree passed pnpm check, pnpm build, pnpm test (352/352 tests) and pnpm lint (0 errors). No runtime, database, service, network, private data, media, live-test, deployment or push operations were performed.

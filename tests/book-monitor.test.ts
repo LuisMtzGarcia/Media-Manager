@@ -1561,7 +1561,7 @@ test("new follow baselines initial mixed-pack inventory then notices only new fi
   assert.equal(calls, 1);
   assert.equal(db.requests.length, 1, "historical pack files must not be requested on upgrade");
   assert.deepEqual(
-    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]> | undefined)?.feed,
     packHistory,
   );
   assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
@@ -1651,7 +1651,7 @@ test("incomplete pack detail keeps the upgrade baseline open until a successful 
   assert.equal(calls, 2);
   assert.equal(db.requests.length, 1, "historical pack contents stay baseline after a failed detail scan");
   assert.deepEqual(
-    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]> | undefined)?.feed,
     historical,
   );
   assert.equal(db.monitor("local", title.id)?.packState.cutoff, 120);
@@ -1882,7 +1882,7 @@ test("upgrade baselines pack-only history while noticing a new standalone chapte
   assert.equal(db.asset(title.id, 1, 66), undefined);
   assert.deepEqual(db.monitor("local", title.id)?.seen, [1, 2, 121]);
   assert.deepEqual(
-    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]>).feed,
+    (db.monitor("local", title.id)?.packState.packs as Record<string, number[]> | undefined)?.feed,
     [1, 2, ...historical, 121],
   );
 });
