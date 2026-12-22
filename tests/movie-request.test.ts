@@ -3,6 +3,7 @@ import test from "node:test";
 import type { PoolClient } from "pg";
 import { catalog, resolve, type Title } from "../packages/core/catalog";
 import { FilmMetadata } from "../packages/core/films";
+import { interpretMovieRequest, movieCommand } from "../packages/core/movie-requests";
 import type { MetadataProvider } from "../packages/core/providers";
 import { movieRequest, type Reply, Requests } from "../packages/core/requests";
 import type { State } from "../packages/core/state";
@@ -326,4 +327,249 @@ test("local catalog movie and typo requests remain local without public lookup c
   assert.match(typo.text, /2023/);
   assert.equal(calls, 0);
   assert.equal(state.requests.length, 0);
+});
+
+const naturalClaim = (value: ClaimValue) => ({
+  rank: "normal",
+  mainsnak: { datavalue: { value } },
+});
+const naturalEntity = (id: string, name: string, year: number, type: string, director?: string) => ({
+  id,
+  labels: { en: { value: name } },
+  claims: {
+    P31: [naturalClaim({ id: type })],
+    P577: [naturalClaim({ time: `+${year}-00-00T00:00:00Z`, precision: 9 })],
+    ...(director ? { P57: [naturalClaim({ id: director })] } : {}),
+  },
+});
+const naturalLabels = (id: string, name: string) => ({ id, labels: { en: { value: name } } });
+const naturalNormalize = (value: string) =>
+  value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+function naturalWikidata(searched: string[]) {
+  const films: Record<string, unknown> = {
+    Q1048664: naturalEntity("Q1048664", "raygun", 2024, "Q728"),
+    Q7297558: naturalEntity("Q7297558", "Ray Gun", 1993, "Q1002697"),
+    Q126722991: naturalEntity("Q126722991", "Ray Gunn", 2026, "Q11424", "Q900001"),
+    Q126722992: naturalEntity("Q126722992", "Ray Gunn", 1988, "Q11424", "Q900003"),
+    Q65032373: naturalEntity("Q65032373", "Ray Gun Virus", 1966, "Q11424"),
+    Q126722993: naturalEntity(
+      "Q126722993",
+      "Good Luck, Have Fun, Don't Die",
+      2025,
+      "Q11424",
+      "Q900002",
+    ),
+    Q1984: naturalEntity("Q1984", "Dune", 1984, "Q11424"),
+    Q2021: naturalEntity("Q2021", "Dune", 2021, "Q11424"),
+  };
+  const directors: Record<string, unknown> = {
+    Q900001: naturalLabels("Q900001", "Brad Bird"),
+    Q900002: naturalLabels("Q900002", "Gore Verbinski"),
+    Q900003: naturalLabels("Q900003", "Other Director"),
+  };
+  const idsFor = (term: string): string[] => {
+    const normalized = naturalNormalize(term);
+    if (normalized === "raygun") return ["Q1048664", "Q7297558"];
+    if (normalized === "ray gun" || normalized === "ray gunn") {
+      return ["Q126722991", "Q126722992", "Q65032373"];
+    }
+    if (normalized.includes("good luck") || normalized.includes("good luk")) {
+      return ["Q126722993"];
+    }
+    if (normalized === "dune" || normalized === "dune 2021") return ["Q1984", "Q2021"];
+    return [];
+  };
+  const http: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://www.wikidata.org");
+    assert.equal(init?.redirect, "error");
+    const action = url.searchParams.get("action");
+    if (action === "wbsearchentities") {
+      const term = url.searchParams.get("search") ?? "";
+      searched.push(term);
+      return Response.json({ search: idsFor(term).map((id) => ({ id })) });
+    }
+    if (action === "wbgetentities") {
+      const requested = (url.searchParams.get("ids") ?? "").split("|").filter(Boolean);
+      const selected: Record<string, unknown> = {};
+      for (const id of requested) {
+        const value = films[id] ?? directors[id];
+        if (value) selected[id] = value;
+      }
+      return Response.json({ entities: selected });
+    }
+    assert.fail(`unexpected Wikidata action: ${action}`);
+  };
+  return { http, searched };
+}
+
+test("informal English and Spanish movie requests keep subtitle and audio scope distinct", async () => {
+  const informal = interpretMovieRequest(
+    "yo can u grab the raygunn movie 2026 with spanish subs plz",
+  );
+  assert.ok(informal);
+  assert.equal(informal.title, "raygunn");
+  assert.equal(informal.year, 2026);
+  assert.equal(informal.subtitleLanguage, "Spanish");
+  assert.equal(informal.audio, undefined);
+  assert.equal(
+    movieCommand(informal),
+    "download the raygunn 2026 movie with Spanish subtitles",
+  );
+
+  const spanishSubs = interpretMovieRequest(
+    "descarga la película raygun 2026 con subtítulos en español, por favor",
+  );
+  assert.ok(spanishSubs);
+  const spanishAudio = interpretMovieRequest(
+    "bájame la película raygun 2026 con audio en español",
+  );
+  assert.ok(spanishAudio);
+  assert.deepEqual(
+    {
+      title: spanishSubs.title,
+      year: spanishSubs.year,
+      subtitles: spanishSubs.subtitleLanguage,
+      audio: spanishSubs.audio,
+    },
+    { title: "raygun", year: 2026, subtitles: "Spanish", audio: undefined },
+  );
+  assert.deepEqual(
+    {
+      title: spanishAudio.title,
+      year: spanishAudio.year,
+      subtitles: spanishAudio.subtitleLanguage,
+      audio: spanishAudio.audio,
+    },
+    { title: "raygun", year: 2026, subtitles: undefined, audio: "Spanish" },
+  );
+  assert.equal(movieCommand(spanishAudio), "download the raygun 2026 movie");
+  const both = interpretMovieRequest(
+    "descarga raygun con subtítulos en español y audio original",
+  );
+  assert.equal(both?.subtitleLanguage, "Spanish");
+  assert.equal(both?.audio, "original");
+
+  const state = new MemoryState();
+  const requests = new Requests(
+    state as unknown as State,
+    () => new FilmMetadata(naturalWikidata([]).http),
+  );
+  const subtitleOffer = await requests.handle(
+    "telegram:42",
+    "scope-sub",
+    movieCommand(informal),
+  );
+  assert.match(
+    subtitleOffer.text,
+    /Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles requested; movie imports first, subtitles sought later/,
+  );
+  const audioOffer = await requests.handle(
+    "telegram:42",
+    "scope-audio",
+    movieCommand(spanishAudio),
+  );
+  assert.match(audioOffer.text, /Ray Gunn \(2026, movie\) #1/);
+  assert.ok(!audioOffer.text.includes("subtitles requested"));
+  assert.equal(state.requests.length, 0);
+});
+
+test("director, platform and incomplete or mistyped titles resolve to a verified film without invented facts", async () => {
+  const { http, searched } = naturalWikidata([]);
+  const state = new MemoryState();
+  const requests = new Requests(state as unknown as State, () => new FilmMetadata(http));
+  const spanish = interpretMovieRequest(
+    "descarga la película raygun de Brad Bird en Netflix con subtítulos en español",
+  );
+  assert.ok(spanish);
+  assert.equal(spanish.title, "raygun");
+  assert.equal(spanish.director, "Brad Bird");
+  assert.equal(spanish.platform, "Netflix");
+  const offer = await requests.handle(
+    "telegram:42",
+    "ctx-1",
+    movieCommand(spanish),
+  );
+  assert.match(
+    offer.text,
+    /1\. Ray Gunn \(2026, movie\) #1 · search for sources · Spanish subtitles requested/,
+  );
+  assert.ok(!offer.text.includes("1988"));
+  assert.ok(!offer.text.includes("Ray Gun Virus"));
+  assert.ok(!offer.text.includes("Brad Bird"));
+  assert.ok(!offer.text.includes("Netflix"));
+  assert.ok(searched.length <= 8);
+
+  const incomplete = await requests.handle(
+    "telegram:42",
+    "ctx-2",
+    "download the Good Luck Don’t Die movie directed by Gore Verbinski with Spanish subs",
+  );
+  assert.match(
+    incomplete.text,
+    /Good Luck, Have Fun, Don't Die \(2025, movie\) #1 · search for sources · Spanish subtitles requested/,
+  );
+  assert.ok(!incomplete.text.includes("Gore Verbinski"));
+  const typo = await requests.handle(
+    "telegram:42",
+    "ctx-3",
+    "download the good luk dont die movie",
+  );
+  assert.match(typo.text, /Good Luck, Have Fun, Don't Die \(2025, movie\)/);
+  const unknown = await requests.handle(
+    "telegram:42",
+    "ctx-4",
+    "download the Good Luck Dont Cry movie",
+  );
+  assert.match(unknown.text, /No reliable match/);
+
+  const rawContext = await new FilmMetadata(naturalWikidata([]).http).search(
+    "raygun Brad Bird Netflix",
+  );
+  assert.deepEqual(
+    rawContext.map(({ name, year }) => ({ name, year })),
+    [{ name: "Ray Gunn", year: 2026 }],
+  );
+});
+
+test("ambiguous remakes clarify and explicit year narrows the request", async () => {
+  const { http } = naturalWikidata([]);
+  const state = new MemoryState();
+  const requests = new Requests(state as unknown as State, () => new FilmMetadata(http));
+  const ambiguous = await requests.handle("telegram:42", "amb-remake", "download the Dune movie");
+  assert.match(ambiguous.text, /1\. Dune \(1984, movie\)/);
+  assert.match(ambiguous.text, /2\. Dune \(2021, movie\)/);
+  assert.match(ambiguous.text, /Reply with a number to confirm, or cancel\./);
+  assert.equal(state.requests.length, 0);
+
+  const explicit = await requests.handle(
+    "telegram:42",
+    "amb-year",
+    "download the Dune (2021) movie with Spanish subs",
+  );
+  assert.match(
+    explicit.text,
+    /1\. Dune \(2021, movie\) #1 · search for sources · Spanish subtitles requested/,
+  );
+  assert.ok(!explicit.text.includes("1984"));
+  assert.match(explicit.text, /Reply yes to confirm, or cancel\./);
+  assert.equal(state.requests.length, 0);
+
+  const spanish = interpretMovieRequest(
+    "descarga la película Dune del 2021 con subtítulos en español",
+  );
+  assert.ok(spanish);
+  assert.equal(spanish.title, "Dune");
+  assert.equal(spanish.year, 2021);
+  assert.equal(spanish.subtitleLanguage, "Spanish");
+  const localized = await requests.handle("telegram:42", "amb-es", movieCommand(spanish));
+  assert.match(localized.text, /1\. Dune \(2021, movie\) #1/);
+  assert.ok(!localized.text.includes("1984"));
 });
