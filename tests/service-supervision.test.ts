@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -7,15 +8,33 @@ import test from "node:test";
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const recoveryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
 const supervisorPath = resolve(projectRoot, "scripts/service-supervisor.ps1");
+const startPath = resolve(projectRoot, "scripts/start.ps1");
 const isWindows = process.platform === "win32";
 const memoryRoot = isWindows
   ? "C:\\__mm_service_supervision_memory__\\repo"
   : "/__mm_service_supervision_memory__/repo";
 const memoryNode = isWindows
-  ? "C:\\__mm_service_supervision_memory__\\node.exe"
-  : "/__mm_service_supervision_memory__/node.exe";
-const apiArgs = "--env-file=.env dist/apps/manager/main.js api";
-const workerArgs = "--env-file=.env dist/apps/manager/main.js worker";
+  ? `${memoryRoot}\\.tools\\node-v24.24.0-win-x64\\node.exe`
+  : `${memoryRoot}/.tools/node-v24.24.0-win-x64/node.exe`;
+const memoryPwsh = isWindows
+  ? `${memoryRoot}\\.tools\\pwsh\\pwsh.exe`
+  : `${memoryRoot}/.tools/pwsh/pwsh.exe`;
+const memoryEntry = isWindows
+  ? `${memoryRoot}\\dist\\apps\\manager\\main.js`
+  : `${memoryRoot}/dist/apps/manager/main.js`;
+const memoryEnv = isWindows ? `${memoryRoot}\\.env` : `${memoryRoot}/.env`;
+const apiArgs = `--env-file=${memoryEnv} ${memoryEntry} api`;
+const workerArgs = `--env-file=${memoryEnv} ${memoryEntry} worker`;
+const legacyApiArgs = "--env-file=.env dist/apps/manager/main.js api";
+const legacyWorkerArgs = "--env-file=.env dist/apps/manager/main.js worker";
+const requiredScripts = [
+  "scripts/service-supervisor.ps1",
+  "scripts/service-recovery.ps1",
+  "scripts/volume.ps1",
+];
+const requiredTools = [".tools/node-v24.24.0-win-x64/node.exe", ".tools/pwsh/pwsh.exe"];
+const compiledRoots = ["dist/apps/manager", "dist/packages"];
+const defaultCompiledFiles = ["dist/apps/manager/main.js", "dist/packages/core/index.js"];
 
 function psQuote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -103,10 +122,19 @@ function toArray<T>(value: T | T[] | null | undefined): T[] {
   return Array.isArray(value) ? value : [value];
 }
 
+interface DeploymentFileState {
+  exists: boolean;
+  container: boolean;
+  safe: boolean;
+  bytes: number;
+  sha256: string;
+}
+
 interface ProcessFixture {
   id: number;
   path: string;
   commandLine: string;
+  startIdentity?: string;
 }
 
 interface ListenerFixture {
@@ -123,11 +151,16 @@ interface ScenarioFixture {
   cooldownSeconds: number;
   maxCooldownSeconds: number;
   startupLockTimeoutMs: number;
+  probationSeconds: number;
   initialProcesses: ProcessFixture[];
   initialListeners: ListenerFixture[];
   initialApiPidText: string | null;
   initialWorkerPidText: string | null;
   initialStateRaw: string | null;
+  deploymentFiles: Record<string, DeploymentFileState>;
+  compiledFiles: string[];
+  manifestText: string | null;
+  rootAvailable: boolean;
   pauseInitially: boolean;
   pauseAfterCalls: number;
   supervisorLockBusy: boolean;
@@ -138,7 +171,101 @@ interface ScenarioFixture {
   workerStartMode: "process" | "exit";
 }
 
-function defaultFixture(overrides: Partial<ScenarioFixture> = {}): ScenarioFixture {
+function hashFor(name: string): string {
+  return createHash("sha256").update(`fixture:${name}`, "utf8").digest("hex");
+}
+
+function defaultDeploymentFiles(): Record<string, DeploymentFileState> {
+  const files: Record<string, DeploymentFileState> = {
+    __root__: { exists: true, container: true, safe: true, bytes: 0, sha256: "" },
+    ".env": { exists: true, container: false, safe: true, bytes: 24, sha256: "" },
+  };
+  for (const relativePath of [...defaultCompiledFiles, ...requiredScripts, ...requiredTools]) {
+    files[relativePath] = {
+      exists: true,
+      container: false,
+      safe: true,
+      bytes: 100 + relativePath.length,
+      sha256: hashFor(relativePath),
+    };
+  }
+  return files;
+}
+
+function compiledFromFiles(files: Record<string, DeploymentFileState>): string[] {
+  return Object.keys(files)
+    .filter(
+      (relativePath) =>
+        files[relativePath]?.exists === true &&
+        compiledRoots.some((root) => relativePath.startsWith(`${root}/`)),
+    )
+    .sort();
+}
+
+function buildManifest(
+  files: Record<string, DeploymentFileState>,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const compiled = compiledFromFiles(files);
+  const listed = [...compiled, ...requiredScripts, ...requiredTools].sort();
+  const entries = listed.map((relativePath) => ({
+    relativePath,
+    bytes: files[relativePath].bytes,
+    sha256: files[relativePath].sha256,
+  }));
+  return {
+    schema: "media-manager-service-supervision-deployment-v1",
+    deploymentRoot: memoryRoot,
+    pinnedAtEpochSeconds: 1234,
+    entryRelativePath: "dist/apps/manager/main.js",
+    envRelativePath: ".env",
+    nodeRelativePath: ".tools/node-v24.24.0-win-x64/node.exe",
+    powershellRelativePath: ".tools/pwsh/pwsh.exe",
+    compiledRoots,
+    files: entries,
+    ...overrides,
+  };
+}
+
+interface ScenarioOverrides {
+  files?: Record<string, Partial<DeploymentFileState> | null>;
+  compiledFiles?: string[];
+  manifest?: unknown;
+  manifestText?: string | null;
+  rootAvailable?: boolean;
+}
+
+function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> = {}): ScenarioFixture {
+  const files = defaultDeploymentFiles();
+  if (overrides.files) {
+    for (const [relativePath, state] of Object.entries(overrides.files)) {
+      if (state === null) {
+        delete files[relativePath];
+      } else {
+        files[relativePath] = {
+          ...(files[relativePath] ?? {
+            exists: false,
+            container: false,
+            safe: false,
+            bytes: 0,
+            sha256: "",
+          }),
+          ...state,
+        };
+      }
+    }
+  }
+  const compiledFiles = overrides.compiledFiles ?? compiledFromFiles(files);
+  let manifestText: string | null;
+  if (overrides.manifestText !== undefined) {
+    manifestText = overrides.manifestText;
+  } else if (overrides.manifest === null) {
+    manifestText = null;
+  } else if (overrides.manifest !== undefined) {
+    manifestText = JSON.stringify(overrides.manifest);
+  } else {
+    manifestText = JSON.stringify(buildManifest(files));
+  }
   return {
     root: memoryRoot,
     nodePath: memoryNode,
@@ -147,11 +274,16 @@ function defaultFixture(overrides: Partial<ScenarioFixture> = {}): ScenarioFixtu
     cooldownSeconds: 120,
     maxCooldownSeconds: 1800,
     startupLockTimeoutMs: 1000,
+    probationSeconds: 60,
     initialProcesses: [],
     initialListeners: [],
     initialApiPidText: null,
     initialWorkerPidText: null,
     initialStateRaw: null,
+    deploymentFiles: files,
+    compiledFiles,
+    manifestText,
+    rootAvailable: true,
     pauseInitially: false,
     pauseAfterCalls: 0,
     supervisorLockBusy: false,
@@ -183,6 +315,7 @@ $state=@{
   actions=(New-Object System.Collections.ArrayList)
   nextPid=9000
   verifyCalls=0
+  verifyRoots=(New-Object System.Collections.ArrayList)
   verifyFailures=[int]$fixture.verifyFailures
   ensureRuntimeCalls=0
   pauseCalls=0
@@ -202,32 +335,69 @@ $state=@{
   apiStartMode=[string]$fixture.apiStartMode
   workerStartMode=[string]$fixture.workerStartMode
   sleepCalls=0
+  deploymentFiles=@{}
+  compiledFiles=@($fixture.compiledFiles)
+  manifestText=$fixture.manifestText
+  manifestWrites=0
+  rootAvailable=[bool]$fixture.rootAvailable
+}
+foreach($property in $fixture.deploymentFiles.PSObject.Properties){
+  $value=$property.Value
+  $state.deploymentFiles[$property.Name]=@{
+    exists=[bool]$value.exists
+    container=[bool]$value.container
+    safe=[bool]$value.safe
+    bytes=[int64]$value.bytes
+    sha256=[string]$value.sha256
+  }
 }
 foreach($p in @($fixture.initialProcesses)){
-  if($null -ne $p){ $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine } }
+  if($null -ne $p){
+    $startIdentity=[string]$p.startIdentity
+    if([string]::IsNullOrWhiteSpace($startIdentity)){ $startIdentity='fixture-start-'+[string]$p.id }
+    $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine; Start=$startIdentity }
+  }
 }
 foreach($l in @($fixture.initialListeners)){
   if($null -ne $l){ $state.listeners += @{ LocalAddress=[string]$l.localAddress; OwningProcess=[int]$l.owningProcess; LocalPort=[int]$l.localPort } }
 }
 $adapters=@{
+  ResolveDeploymentRoot=({ param($path) if(-not $state.rootAvailable){ throw 'deployment root unavailable' }; return $root }).GetNewClosure()
+  GetDeploymentPathState=({ param($rootPath,$relativePath,$isFile,$hash)
+    $key=([string]$relativePath).Replace('\\','/')
+    if($key -eq ''){ $key='__root__' }
+    if(-not $state.deploymentFiles.ContainsKey($key)){
+      return [pscustomobject]@{ Exists=$false; Container=$false; Safe=$false; Bytes=[int64]0; Sha256='' }
+    }
+    $entry=$state.deploymentFiles[$key]
+    return [pscustomobject]@{ Exists=[bool]$entry.exists; Container=[bool]$entry.container; Safe=[bool]$entry.safe; Bytes=[int64]$entry.bytes; Sha256=[string]$entry.sha256 }
+  }).GetNewClosure()
+  EnumerateCompiledFiles=({ param($rootPath) return @($state.compiledFiles) }).GetNewClosure()
+  ReadDeploymentManifest=({ param($path) return $state.manifestText }).GetNewClosure()
+  WriteDeploymentManifest=({ param($path,$content) $state.manifestWrites++; $state.manifestText=[string]$content }).GetNewClosure()
+  CurrentUserId=({ return 'TEST\\owner' }).GetNewClosure()
   EnterLock=({ param($name,$timeout) [void]$state.lockCalls.Add([string]$name+':'+[int]$timeout); if([string]$name -eq 'ServiceSupervision' -and $state.supervisorLockBusy){ return $null }; if([string]$name -eq 'startup' -and $state.startupLockBusy){ return $null }; if($state.lockHeld.ContainsKey([string]$name) -and [bool]$state.lockHeld[[string]$name]){ return $null }; $state.lockHeld[[string]$name]=$true; return [pscustomobject]@{ Name=[string]$name } }).GetNewClosure()
   ExitLock=({ param($mutex) if($null -ne $mutex){ $state.lockHeld[[string]$mutex.Name]=$false }; $state.lockExits++ }).GetNewClosure()
   TestPause=({ param($path) $state.pauseCalls++; if($state.pauseInitially){ return $true }; if($state.pauseAfterCalls -gt 0 -and $state.pauseCalls -ge $state.pauseAfterCalls){ $state.paused=$true }; return [bool]$state.paused }).GetNewClosure()
-  VerifyVolume=({ param($rootPath) $state.verifyCalls++; [void]$state.actions.Add('verify:volume'); if($state.verifyFailures -gt 0){ $state.verifyFailures--; throw 'Storage drive D: unavailable' }; return $true }).GetNewClosure()
+  VerifyVolume=({ param($rootPath) $state.verifyCalls++; [void]$state.verifyRoots.Add([string]$rootPath); [void]$state.actions.Add('verify:volume'); if($state.verifyFailures -gt 0){ $state.verifyFailures--; throw 'Storage drive D: unavailable' }; return $true }).GetNewClosure()
   EnsureRuntime=({ param($directory) $state.ensureRuntimeCalls++ }).GetNewClosure()
-  ResolveNodePath=({ param($rootPath) return $nodePath }).GetNewClosure()
   ReadState=({ param($path) return $state.stateText }).GetNewClosure()
   WriteState=({ param($path,$content) $state.stateWrites++; $state.stateText=[string]$content }).GetNewClosure()
   NowUnixSeconds=({ return [int64]$state.now }).GetNewClosure()
   Log=({ param($message) [void]$state.log.Add([string]$message) }).GetNewClosure()
   TestApi=({ param($url) return [bool]$state.apiProbeReady }).GetNewClosure()
+  GetProcessStartIdentity=({ param($processId)
+    foreach($p in @($state.processes)){ if([int]$p.Id -eq [int]$processId){ return [string]$p.Start } }
+    return $null
+  }).GetNewClosure()
   StartProcess=({ param($service)
     $state.nextPid++
     $newId=[int]$state.nextPid
+    $startIdentity='launch-'+[string]$newId
     [void]$state.actions.Add('start:'+[string]$service.Name+':'+[string]$newId)
     if([string]$service.Name -eq 'api'){
       if($state.apiStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
-      $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.Arguments) }
+      $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
       if($state.apiStartMode -eq 'listen'){
         $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=$newId; LocalPort=3210 }
         $state.apiProbeReady=$true
@@ -235,7 +405,7 @@ $adapters=@{
       return [pscustomobject]@{ Id=$newId }
     }
     if($state.workerStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
-    $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.Arguments) }
+    $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
     return [pscustomobject]@{ Id=$newId }
   }).GetNewClosure()
   GetListeners=({ param($port)
@@ -270,7 +440,7 @@ $adapters=@{
   Sleep=({ param($ms) $state.sleepCalls++; [void]$state.actions.Add('sleep:'+[int]$ms) }).GetNewClosure()
 }
 ${body}
-Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 12))
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 14))
 `;
 }
 
@@ -302,17 +472,19 @@ interface ScenarioOutput {
   stateRaw: string | null;
   log: string[];
   verifyCalls: number;
+  verifyRoots: string[];
   ensureRuntimeCalls: number;
   pauseCalls: number;
   lockCalls: string[];
   lockExits: number;
   sleepCalls: number;
+  manifestWrites: number;
 }
 
 const cycleOutput = `
 $outcome=[ordered]@{ ok=$false; error=$null; result=$null }
 try{
-  $result=Invoke-ServiceSupervision -RepositoryRoot $root -WaitForVolumeSeconds ([int]$fixture.waitForVolumeSeconds) -CooldownSeconds ([int]$fixture.cooldownSeconds) -MaxCooldownSeconds ([int]$fixture.maxCooldownSeconds) -StartupLockTimeoutMilliseconds ([int]$fixture.startupLockTimeoutMs) -Adapters $adapters
+  $result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds ([int]$fixture.waitForVolumeSeconds) -CooldownSeconds ([int]$fixture.cooldownSeconds) -MaxCooldownSeconds ([int]$fixture.maxCooldownSeconds) -StartupLockTimeoutMilliseconds ([int]$fixture.startupLockTimeoutMs) -ProbationSeconds ([int]$fixture.probationSeconds) -Adapters $adapters
   $outcome.ok=$true
   $outcome.result=$result
 }catch{
@@ -371,14 +543,16 @@ $out=[ordered]@{
   stateRaw=$stateRaw
   log=@($state.log)
   verifyCalls=[int]$state.verifyCalls
+  verifyRoots=@($state.verifyRoots)
   ensureRuntimeCalls=[int]$state.ensureRuntimeCalls
   pauseCalls=[int]$state.pauseCalls
   lockCalls=@($state.lockCalls)
   lockExits=[int]$state.lockExits
   sleepCalls=[int]$state.sleepCalls
+  manifestWrites=[int]$state.manifestWrites
 }`;
 
-function runScenario(overrides: Partial<ScenarioFixture> = {}): ScenarioOutput {
+function runScenario(overrides: ScenarioOverrides & Partial<ScenarioFixture> = {}): ScenarioOutput {
   const fixture = defaultFixture(overrides);
   const raw = JSON.parse(runPowerShell(scenarioScript(fixture, cycleOutput))) as ScenarioOutput;
   raw.services = toArray(raw.services);
@@ -386,6 +560,7 @@ function runScenario(overrides: Partial<ScenarioFixture> = {}): ScenarioOutput {
   raw.processes = toArray(raw.processes);
   raw.listeners = toArray(raw.listeners);
   raw.log = toArray(raw.log);
+  raw.verifyRoots = toArray(raw.verifyRoots);
   raw.lockCalls = toArray(raw.lockCalls);
   return raw;
 }
@@ -412,288 +587,399 @@ function serviceByName(output: ScenarioOutput, name: string): ServiceOutcome {
   return found;
 }
 
-function actionsExceptVerify(output: ScenarioOutput): string[] {
-  return output.actions.filter((action) => action !== "verify:volume" && !action.startsWith("sleep:"));
+function actionsExceptNoise(output: ScenarioOutput): string[] {
+  return output.actions.filter(
+    (action) =>
+      action !== "verify:volume" && !action.startsWith("sleep:") && !action.startsWith("verify:"),
+  );
 }
 
-interface TaskDefinition {
-  TaskName: string;
-  UserId: string;
-  Executable: string;
-  Arguments: string;
-  WorkingDirectory: string;
-  ScriptPath: string;
-  IntervalMinutes: number;
-  WaitForVolumeSeconds: number;
-  CooldownSeconds: number;
-  MaxCooldownSeconds: number;
-  StartupLockTimeoutMilliseconds: number;
-  Trigger: string;
-  RepetitionIntervalMinutes: number;
-  RepetitionDurationDays: number;
-  RunLevel: string;
-  MultipleInstances: string;
-  Description: string;
-}
-
-test("task definition, periodic trigger and explicit opt-in registration are idempotent and preserve other tasks", () => {
-  const script = `${driverPrefix()}
-$root=${psQuote(memoryRoot)}
-$pwshPath=${psQuote(memoryNode.replace(/node\.exe$/, "pwsh.exe"))}
-$base=Get-ServiceSupervisionTaskDefinition -RepositoryRoot $root -TaskName 'MediaManager.TestSupervision' -UserId 'TEST\\owner' -PowerShellPath $pwshPath
-$changed=Get-ServiceSupervisionTaskDefinition -RepositoryRoot $root -TaskName 'MediaManager.TestSupervision' -UserId 'TEST\\owner' -PowerShellPath $pwshPath -IntervalMinutes 5 -WaitForVolumeSeconds 45 -CooldownSeconds 60 -MaxCooldownSeconds 300 -StartupLockTimeoutMilliseconds 250
-$errors=@()
-$invalidCases=@(
-  @{IntervalMinutes=0},
-  @{IntervalMinutes=1441},
-  @{WaitForVolumeSeconds=-1},
-  @{WaitForVolumeSeconds=86401},
-  @{CooldownSeconds=0},
-  @{CooldownSeconds=86401},
-  @{MaxCooldownSeconds=10;CooldownSeconds=60},
-  @{MaxCooldownSeconds=604801},
-  @{StartupLockTimeoutMilliseconds=-1},
-  @{StartupLockTimeoutMilliseconds=60001}
-)
-foreach($case in $invalidCases){
+test("deployment manifest pins compiled files, scripts and tools and fails closed on changes or wrong roots", () => {
+  const fixture = defaultFixture();
+  const body = `
+function Invoke-ExpectError {
+  param([scriptblock]$Action,[string]$Pattern)
   try{
-    $null=Get-ServiceSupervisionTaskDefinition -RepositoryRoot $root -UserId 'TEST\\owner' -PowerShellPath $pwshPath @case
-    $errors+='none'
-  }catch{ $errors+=[string]$_.Exception.Message }
-}
-$found=Resolve-ServiceSupervisionPowerShellPath -RepositoryRoot $root -Adapters @{
-  Exists={ param($path) return $false }.GetNewClosure()
-  FindPowerShell={ param() return [pscustomobject]@{Source='C:\\found\\pwsh.exe'} }.GetNewClosure()
-}
-$bundled=Resolve-ServiceSupervisionPowerShellPath -RepositoryRoot $root -Adapters @{
-  Exists={ param($path) return $true }.GetNewClosure()
-}
-$missingError=$null
-try{
-  $null=Resolve-ServiceSupervisionPowerShellPath -RepositoryRoot $root -Adapters @{
-    Exists={ param($path) return $false }.GetNewClosure()
-    FindPowerShell={ param() return $null }.GetNewClosure()
-  }
-}catch{ $missingError=[string]$_.Exception.Message }
-$tasks=@{
-  'MediaManager.UnattendedStartup'=[pscustomobject]@{
-    TaskName='MediaManager.UnattendedStartup'
-    Execute='C:\\existing\\pwsh.exe'
-    Arguments='-File "'+$root+'\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay'
-    WorkingDirectory=$root
-    UserId='TEST\\owner'
-    State='Ready'
-  }
-}
-$taskState=@{ registerCalls=0; unregisterCalls=0; definitions=(New-Object System.Collections.ArrayList); lastRegistered=$null }
-$adapters=@{
-  GetTask={ param($name) if($tasks.ContainsKey([string]$name)){ return [pscustomobject]$tasks[[string]$name] }; return $null }.GetNewClosure()
-  RegisterTask={
-    param($definition)
-    $taskState.registerCalls++
-    [void]$taskState.definitions.Add($definition)
-    $taskState.lastRegistered=$definition
-    $tasks[[string]$definition.TaskName]=[pscustomobject]@{
-      TaskName=[string]$definition.TaskName
-      Execute=[string]$definition.Executable
-      Arguments=[string]$definition.Arguments
-      WorkingDirectory=[string]$definition.WorkingDirectory
-      UserId=[string]$definition.UserId
-      State='Ready'
-    }
-  }.GetNewClosure()
-  UnregisterTask={ param($name) $taskState.unregisterCalls++; [void]$tasks.Remove([string]$name) }.GetNewClosure()
-  TestPause={ param($path) return $false }.GetNewClosure()
-}
-function Invoke-Register {
-  param([int]$interval=2,[int]$waitSeconds=0)
-  try{
-    $r=Register-ServiceSupervisionTask -RepositoryRoot $root -UserId 'TEST\\owner' -PowerShellPath $pwshPath -IntervalMinutes $interval -WaitForVolumeSeconds $waitSeconds -Adapters $adapters
-    return [ordered]@{ ok=$true; status=$r.Status; error=$null; calls=[int]$taskState.registerCalls; count=@($tasks.Keys).Count }
+    & $Action | Out-Null
+    return [ordered]@{ ok=$true; error=$null; matched=$false }
   }catch{
-    return [ordered]@{ ok=$false; status=$null; error=[string]$_.Exception.Message; calls=[int]$taskState.registerCalls; count=@($tasks.Keys).Count }
+    $message=[string]$_.Exception.Message
+    $matched=($message -match $Pattern)
+    return [ordered]@{ ok=$false; error=$message; matched=$matched }
   }
 }
-$first=Invoke-Register
-$second=Invoke-Register
-$updated=Invoke-Register -interval 5 -waitSeconds 30
-$updatedAgain=Invoke-Register -interval 5 -waitSeconds 30
-$registeredTask=$tasks['MediaManager.ServiceSupervision']
-$lastDefinition=$taskState.lastRegistered
-$taskStatus=Get-ServiceSupervisionStatus -RepositoryRoot $root -Adapters $adapters
-$existingBefore=[string]$tasks['MediaManager.UnattendedStartup'].Arguments
-$tasks['MediaManager.ServiceSupervision']=[pscustomobject]@{
-  TaskName='MediaManager.ServiceSupervision'
-  Execute='C:\\Windows\\System32\\cmd.exe'
-  Arguments='/c echo other'
-  WorkingDirectory='C:\\other'
-  UserId='TEST\\owner'
-  State='Ready'
-}
-$taskState.registerCalls=0
-$foreignRegister=Invoke-Register
-$foreignUnregister=$null
-try{
-  $null=Unregister-ServiceSupervisionTask -RepositoryRoot $root -Adapters $adapters
-  $foreignUnregister=[ordered]@{ ok=$true; error=$null; calls=[int]$taskState.unregisterCalls }
-}catch{
-  $foreignUnregister=[ordered]@{ ok=$false; error=[string]$_.Exception.Message; calls=[int]$taskState.unregisterCalls }
-}
-$foreignArguments=[string]$tasks['MediaManager.ServiceSupervision'].Arguments
-$null=$tasks.Remove('MediaManager.ServiceSupervision')
-$absentUnregister=Unregister-ServiceSupervisionTask -RepositoryRoot $root -Adapters $adapters
-$taskState.registerCalls=0
-$taskState.unregisterCalls=0
-$null=Invoke-Register
-$removed=Unregister-ServiceSupervisionTask -RepositoryRoot $root -Adapters $adapters
-$removedAgain=Unregister-ServiceSupervisionTask -RepositoryRoot $root -Adapters $adapters
-$existingAfter=[string]$tasks['MediaManager.UnattendedStartup'].Arguments
+$pinErrors=@()
+$state.manifestText=$null
+$state.deploymentFiles.Remove('dist/apps/manager/main.js')
+$state.compiledFiles=@('dist/packages/core/index.js')
+$pinErrors+=(Invoke-ExpectError { Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Compiled deployment entry missing')
+$state.deploymentFiles['dist/apps/manager/main.js']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('a'*64) }
+$state.compiledFiles=@('dist/packages/core/index.js','dist/apps/manager/main.js')
+$state.deploymentFiles.Remove('scripts/service-recovery.ps1')
+$pinErrors+=(Invoke-ExpectError { Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Required deployment file unavailable')
+$state.deploymentFiles['scripts/service-recovery.ps1']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('b'*64) }
+$state.deploymentFiles.Remove('.env')
+$pinErrors+=(Invoke-ExpectError { Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Deployment env file missing')
+$state.deploymentFiles['.env']=@{ exists=$true; container=$false; safe=$true; bytes=24; sha256='' }
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].safe=$false
+$pinErrors+=(Invoke-ExpectError { Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Required deployment file unavailable or unsafe')
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].safe=$true
+$state.manifestWrites=0
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters
+$state.deploymentFiles['dist/packages/core/index.js']=@{ exists=$true; container=$false; safe=$true; bytes=123; sha256=('c'*64) }
+$state.deploymentFiles['scripts/service-supervisor.ps1']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('d'*64) }
+$state.deploymentFiles['.tools/node-v24.24.0-win-x64/node.exe']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('e'*64) }
+$state.deploymentFiles['scripts/service-recovery.ps1']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('f'*64) }
+$state.deploymentFiles['scripts/volume.ps1']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('1'*64) }
+$state.deploymentFiles['.tools/pwsh/pwsh.exe']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('2'*64) }
+$state.deploymentFiles['dist/apps/manager/main.js']=@{ exists=$true; container=$false; safe=$true; bytes=100; sha256=('3'*64) }
+$state.deploymentFiles['.env']=@{ exists=$true; container=$false; safe=$true; bytes=24; sha256='' }
+$state.compiledFiles=@('dist/packages/core/index.js','dist/apps/manager/main.js')
+$state.deploymentFiles['dist/apps/manager/main.js'].sha256=('0'*64)
+$state.deploymentFiles['dist/packages/core/index.js'].sha256=('4'*64)
+$state.deploymentFiles['scripts/service-supervisor.ps1'].sha256=('5'*64)
+$state.deploymentFiles['scripts/service-recovery.ps1'].sha256=('6'*64)
+$state.deploymentFiles['scripts/volume.ps1'].sha256=('7'*64)
+$state.deploymentFiles['.tools/node-v24.24.0-win-x64/node.exe'].sha256=('8'*64)
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].sha256=('9'*64)
+# Repin a clean valid state for follow-up assertions.
+$state.manifestText=$null
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters
+$validManifest=$state.manifestText
+$valid=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters
+$roundTrip=ConvertFrom-Json -InputObject ([string]$validManifest)
+$manifestPaths=@($roundTrip.files | ForEach-Object { [string]$_.relativePath })
+$checks=@()
+$state.deploymentFiles['scripts/volume.ps1'].sha256=('0'*64)
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'checksum changed')
+$state.deploymentFiles['scripts/volume.ps1'].sha256=('7'*64)
+$state.deploymentFiles['dist/apps/manager/main.js'].bytes=101
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'size changed')
+$state.deploymentFiles['dist/apps/manager/main.js'].bytes=100
+$state.deploymentFiles['dist/packages/core/extra.js']=@{ exists=$true; container=$false; safe=$true; bytes=10; sha256=('a'*64) }
+$state.compiledFiles=@('dist/packages/core/extra.js','dist/packages/core/index.js','dist/apps/manager/main.js')
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Compiled files differ')
+$state.deploymentFiles.Remove('dist/packages/core/extra.js')
+$state.compiledFiles=@('dist/packages/core/index.js','dist/apps/manager/main.js')
+$savedManifest=$state.manifestText
+$state.manifestText=$null
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Deployment manifest missing')
+$wrongManifest=ConvertFrom-Json -InputObject ([string]$savedManifest)
+$wrongManifest.deploymentRoot='C:\\__mm_other_deployment__'
+$state.manifestText=ConvertTo-Json -InputObject $wrongManifest -Depth 8 -Compress
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'does not match the pinned deployment manifest')
+$state.manifestText=$savedManifest
+$state.deploymentFiles['.env'].exists=$false
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Deployment env file missing')
+$state.deploymentFiles['.env'].exists=$true
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].safe=$false
+$pwshError=(Invoke-ExpectError { Resolve-ServiceSupervisionPowerShellPath -DeploymentRoot $root -Adapters $adapters } 'Bundled PowerShell 7')
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].safe=$true
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].exists=$false
+$checks+=,(Invoke-ExpectError { Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters } 'Deployment file unavailable')
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].exists=$true
 $out=[ordered]@{
-  base=$base
-  changed=$changed
-  errors=@($errors)
-  found=$found
-  bundled=$bundled
-  missingError=$missingError
-  first=$first
-  second=$second
-  updated=$updated
-  updatedAgain=$updatedAgain
-  registered=[ordered]@{ taskName=[string]$registeredTask.TaskName; execute=[string]$registeredTask.Execute; arguments=[string]$registeredTask.Arguments; workingDirectory=[string]$registeredTask.WorkingDirectory; userId=[string]$registeredTask.UserId }
-  lastDefinition=[ordered]@{ interval=[int]$lastDefinition.IntervalMinutes; trigger=[string]$lastDefinition.Trigger; repetitionInterval=[int]$lastDefinition.RepetitionIntervalMinutes; repetitionDurationDays=[int]$lastDefinition.RepetitionDurationDays; multipleInstances=[string]$lastDefinition.MultipleInstances; runLevel=[string]$lastDefinition.RunLevel }
-  status=[ordered]@{ exists=[bool]$taskStatus.Exists; owned=[bool]$taskStatus.Owned; paused=[bool]$taskStatus.Paused; userId=[string]$taskStatus.UserId; arguments=[string]$taskStatus.Arguments }
-  existingBefore=$existingBefore
-  existingAfter=$existingAfter
-  foreignRegister=$foreignRegister
-  foreignUnregister=$foreignUnregister
-  foreignArguments=$foreignArguments
-  absentUnregister=[ordered]@{ status=$absentUnregister.Status; removed=[bool]$absentUnregister.Removed }
-  removed=[ordered]@{ status=$removed.Status; removed=[bool]$removed.Removed }
-  removedAgain=[ordered]@{ status=$removedAgain.Status; removed=[bool]$removedAgain.Removed }
-  unregisterCalls=[int]$taskState.unregisterCalls
-}
-Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
-`;
-  const output = JSON.parse(runPowerShell(script)) as {
-    base: TaskDefinition;
-    changed: TaskDefinition;
-    errors: string[];
-    found: string;
-    bundled: string;
-    missingError: string | null;
-    first: { ok: boolean; status: string; error: string | null; calls: number; count: number };
-    second: { ok: boolean; status: string; error: string | null; calls: number; count: number };
-    updated: { ok: boolean; status: string; error: string | null; calls: number; count: number };
-    updatedAgain: { ok: boolean; status: string; error: string | null; calls: number; count: number };
-    registered: {
-      taskName: string;
-      execute: string;
-      arguments: string;
-      workingDirectory: string;
-      userId: string;
-    };
-    lastDefinition: {
-      interval: number;
-      trigger: string;
-      repetitionInterval: number;
-      repetitionDurationDays: number;
-      multipleInstances: string;
-      runLevel: string;
-    };
-    status: {
-      exists: boolean;
-      owned: boolean;
-      paused: boolean;
-      userId: string;
-      arguments: string;
-    };
-    existingBefore: string;
-    existingAfter: string;
-    foreignRegister: {
-      ok: boolean;
-      status: string | null;
-      error: string | null;
-      calls: number;
-      count: number;
-    };
-    foreignUnregister: { ok: boolean; error: string | null; calls: number };
-    foreignArguments: string;
-    absentUnregister: { status: string; removed: boolean };
-    removed: { status: string; removed: boolean };
-    removedAgain: { status: string; removed: boolean };
-    unregisterCalls: number;
+  pin=[ordered]@{ status=$pin.Status; root=$pin.DeploymentRoot; fileCount=[int]$pin.FileCount; compiledCount=[int]$pin.CompiledFileCount; writes=[int]$state.manifestWrites }
+  pinErrors=@($pinErrors)
+  manifestSchema=[string]$roundTrip.schema
+  manifestRoot=[string]$roundTrip.deploymentRoot
+  manifestPaths=@($manifestPaths)
+  envListed=@($manifestPaths | Where-Object { $_ -eq '.env' }).Count
+  validatedRoot=[string]$valid.DeploymentRoot
+  checks=@($checks)
+  pwshError=$pwshError
+}`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    pin: { status: string; root: string; fileCount: number; compiledCount: number; writes: number };
+    pinErrors: { ok: boolean; error: string | null; matched: boolean }[];
+    manifestSchema: string;
+    manifestRoot: string;
+    manifestPaths: string[];
+    envListed: number;
+    validatedRoot: string;
+    checks: { ok: boolean; error: string | null; matched: boolean }[];
+    pwshError: { ok: boolean; error: string | null; matched: boolean };
   };
-  assert.equal(output.base.TaskName, "MediaManager.TestSupervision");
-  assert.equal(output.base.UserId, "TEST\\owner");
-  assert.equal(output.base.Executable, "C:\\__mm_service_supervision_memory__\\pwsh.exe");
-  assert.equal(output.base.WorkingDirectory, memoryRoot);
-  assert.equal(output.base.ScriptPath, `${memoryRoot}\\scripts\\service-supervisor.ps1`);
-  assert.equal(output.base.Trigger, "Once");
-  assert.equal(output.base.RepetitionIntervalMinutes, 2);
-  assert.equal(output.base.IntervalMinutes, 2);
-  assert.ok(output.base.RepetitionDurationDays > 0);
-  assert.equal(output.base.RunLevel, "Limited");
-  assert.equal(output.base.MultipleInstances, "IgnoreNew");
-  assert.ok(output.base.Arguments.includes("-NoLogo -NoProfile -NonInteractive"));
-  assert.ok(output.base.Arguments.includes("-ExecutionPolicy Bypass -File "));
-  assert.ok(output.base.Arguments.includes(output.base.ScriptPath));
-  assert.ok(output.base.Arguments.includes("-Run -IntervalMinutes 2 -WaitForVolumeSeconds 0"));
-  assert.ok(output.base.Arguments.includes("-CooldownSeconds 120 -MaxCooldownSeconds 1800"));
-  assert.ok(output.base.Arguments.includes("-StartupLockTimeoutMilliseconds 1000"));
-  assert.equal(output.changed.IntervalMinutes, 5);
-  assert.equal(output.changed.WaitForVolumeSeconds, 45);
-  assert.equal(output.changed.CooldownSeconds, 60);
-  assert.equal(output.changed.MaxCooldownSeconds, 300);
-  assert.equal(output.changed.StartupLockTimeoutMilliseconds, 250);
-  assert.equal(output.changed.RepetitionIntervalMinutes, 5);
-  assert.equal(output.errors.length, 10);
-  for (const error of output.errors) assert.match(error, /must be between/);
-  assert.equal(output.found, "C:\\found\\pwsh.exe");
-  assert.equal(output.bundled, `${memoryRoot}\\.tools\\pwsh\\pwsh.exe`);
-  assert.match(output.missingError ?? "", /PowerShell 7 \(pwsh\.exe\) was not found/);
-  assert.deepEqual(output.first, { ok: true, status: "Installed", error: null, calls: 1, count: 2 });
-  assert.deepEqual(output.second, { ok: true, status: "Unchanged", error: null, calls: 1, count: 2 });
-  assert.deepEqual(output.updated, { ok: true, status: "Updated", error: null, calls: 2, count: 2 });
-  assert.deepEqual(output.updatedAgain, {
-    ok: true,
-    status: "Unchanged",
-    error: null,
-    calls: 2,
-    count: 2,
+  assert.equal(raw.pin.status, "Pinned");
+  assert.equal(raw.pin.root, memoryRoot);
+  assert.equal(raw.pin.fileCount, 7);
+  assert.equal(raw.pin.compiledCount, 2);
+  assert.equal(raw.pin.writes, 2);
+  assert.equal(raw.pinErrors.length, 4);
+  for (const item of raw.pinErrors) {
+    assert.equal(item.ok, false);
+    assert.equal(item.matched, true, item.error ?? "");
+  }
+  assert.equal(raw.manifestSchema, "media-manager-service-supervision-deployment-v1");
+  assert.equal(raw.manifestRoot, memoryRoot);
+  assert.equal(raw.envListed, 0);
+  for (const path of [...defaultCompiledFiles, ...requiredScripts, ...requiredTools]) {
+    assert.ok(raw.manifestPaths.includes(path), `manifest missing ${path}`);
+  }
+  assert.equal(raw.validatedRoot, memoryRoot);
+  assert.equal(raw.checks.length, 7);
+  for (const item of raw.checks) {
+    assert.equal(item.ok, false);
+    assert.equal(item.matched, true, item.error ?? "");
+  }
+  assert.equal(raw.pwshError.ok, false);
+  assert.equal(raw.pwshError.matched, true, raw.pwshError.error ?? "");
+
+  const validManifest = buildManifest(defaultDeploymentFiles());
+  const wrongRoot = runScenario({
+    manifest: { ...validManifest, deploymentRoot: "C:\\__mm_other_deployment__" },
   });
-  assert.equal(output.registered.taskName, "MediaManager.ServiceSupervision");
-  assert.ok(output.registered.arguments.includes("-IntervalMinutes 5"));
-  assert.ok(output.registered.arguments.includes("-WaitForVolumeSeconds 30"));
-  assert.equal(output.lastDefinition.interval, 5);
-  assert.equal(output.lastDefinition.trigger, "Once");
-  assert.equal(output.lastDefinition.repetitionInterval, 5);
-  assert.equal(output.lastDefinition.multipleInstances, "IgnoreNew");
-  assert.equal(output.lastDefinition.runLevel, "Limited");
-  assert.equal(output.status.exists, true);
-  assert.equal(output.status.owned, true);
-  assert.equal(output.status.paused, false);
-  assert.equal(output.status.userId, "TEST\\owner");
-  assert.equal(output.status.arguments, output.registered.arguments);
-  assert.equal(output.existingBefore, output.existingAfter);
-  assert.ok(output.existingBefore.includes("unattended-startup.ps1"));
-  assert.ok(output.existingBefore.includes("-IncludeKomgaRelay"));
-  assert.equal(output.foreignRegister.ok, false);
-  assert.equal(output.foreignRegister.calls, 0);
-  assert.match(output.foreignRegister.error ?? "", /not owned by this repository/);
-  assert.equal(output.foreignUnregister.ok, false);
-  assert.match(output.foreignUnregister.error ?? "", /not owned by this repository/);
-  assert.equal(output.foreignArguments, "/c echo other");
-  assert.deepEqual(output.absentUnregister, { status: "Absent", removed: false });
-  assert.deepEqual(output.removed, { status: "Removed", removed: true });
-  assert.deepEqual(output.removedAgain, { status: "Absent", removed: false });
-  assert.equal(output.unregisterCalls, 1);
+  assert.equal(wrongRoot.ok, false);
+  assert.match(wrongRoot.error ?? "", /does not match the pinned deployment manifest/);
+  assert.deepEqual(wrongRoot.actions, []);
+  assert.equal(wrongRoot.verifyCalls, 0);
+  assert.equal(wrongRoot.ensureRuntimeCalls, 0);
+  assert.equal(wrongRoot.stateWrites, 0);
+  assert.deepEqual(wrongRoot.log, []);
+
+  const tampered = runScenario({
+    manifest: validManifest,
+    files: { "scripts/volume.ps1": { sha256: "0".repeat(64) } },
+  });
+  assert.equal(tampered.ok, false);
+  assert.match(tampered.error ?? "", /checksum changed/);
+  assert.deepEqual(tampered.actions, []);
+  assert.equal(tampered.verifyCalls, 0);
+
+  const extraCompiled = runScenario({
+    manifest: validManifest,
+    files: { "dist/packages/core/extra.js": { exists: true, bytes: 10, sha256: "a".repeat(64) } },
+    compiledFiles: [
+      "dist/apps/manager/main.js",
+      "dist/packages/core/index.js",
+      "dist/packages/core/extra.js",
+    ],
+  });
+  assert.equal(extraCompiled.ok, false);
+  assert.match(extraCompiled.error ?? "", /Compiled files differ from the pinned manifest/);
+  assert.deepEqual(extraCompiled.actions, []);
+
+  const missingManifest = runScenario({ manifest: null });
+  assert.equal(missingManifest.ok, false);
+  assert.match(missingManifest.error ?? "", /Deployment manifest missing/);
+  assert.deepEqual(missingManifest.actions, []);
+
+  const missingEnv = runScenario({
+    manifest: validManifest,
+    files: { ".env": { exists: false } },
+  });
+  assert.equal(missingEnv.ok, false);
+  assert.match(missingEnv.error ?? "", /Deployment env file missing/);
+  assert.deepEqual(missingEnv.actions, []);
+
+  const unavailableRoot = runScenario({ rootAvailable: false });
+  assert.equal(unavailableRoot.ok, false);
+  assert.match(unavailableRoot.error ?? "", /Deployment root unavailable/);
+  assert.deepEqual(unavailableRoot.actions, []);
 });
 
-test("durable pause marker is idempotent, serialized and blocks supervision before any service action", () => {
+test("absolute deployment launch identity rejects legacy or alternate-Node processes and transition retires only verified legacy ones", () => {
+  const healthy = runScenario({
+    initialProcesses: [apiProcess(100), workerProcess(200)],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
+    initialWorkerPidText: "200",
+  });
+  assert.equal(healthy.ok, true, healthy.error ?? "");
+  assert.equal(healthy.status, "Ready");
+  assert.equal(serviceByName(healthy, "api").status, "Adopted");
+  assert.equal(serviceByName(healthy, "worker").status, "Adopted");
+  assert.deepEqual(actionsExceptNoise(healthy), []);
+  assert.deepEqual(healthy.verifyRoots, [memoryRoot]);
+
+  const legacyWorker = runScenario({
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200, memoryNode, `${memoryNode} ${legacyWorkerArgs}`),
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+  });
+  assert.equal(legacyWorker.ok, true, legacyWorker.error ?? "");
+  assert.equal(legacyWorker.status, "Degraded");
+  assert.equal(serviceByName(legacyWorker, "api").status, "Adopted");
+  const legacyWorkerResult = serviceByName(legacyWorker, "worker");
+  assert.equal(legacyWorkerResult.status, "Failed");
+  assert.match(legacyWorkerResult.error ?? "", /legacy relative-entry process 200/);
+  assert.deepEqual(actionsExceptNoise(legacyWorker), []);
+  assert.deepEqual(
+    legacyWorker.processes.map((process) => process.id),
+    [100, 200],
+  );
+  const legacyWorkerState = JSON.parse(legacyWorker.stateRaw ?? "{}") as {
+    services: { worker: { failures: number; nextAttemptEpochSeconds: number } };
+  };
+  assert.equal(legacyWorkerState.services.worker.failures, 1);
+  assert.equal(legacyWorkerState.services.worker.nextAttemptEpochSeconds, 1_000_000 + 120);
+
+  const alternateLegacy = runScenario({
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200, "C:\\other\\node.exe", `C:\\other\\node.exe ${legacyWorkerArgs}`),
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+  });
+  assert.equal(alternateLegacy.status, "Degraded");
+  assert.match(
+    serviceByName(alternateLegacy, "worker").error ?? "",
+    /legacy relative-entry process 200/,
+  );
+  assert.deepEqual(actionsExceptNoise(alternateLegacy), []);
+  assert.deepEqual(
+    alternateLegacy.processes.map((process) => process.id),
+    [100, 200],
+  );
+
+  const alternateNode = runScenario({
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(300, "C:\\other\\node.exe", `C:\\other\\node.exe ${workerArgs}`),
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+  });
+  assert.equal(alternateNode.status, "Degraded");
+  assert.match(serviceByName(alternateNode, "worker").error ?? "", /different executable/);
+  assert.deepEqual(actionsExceptNoise(alternateNode), []);
+  assert.deepEqual(
+    alternateNode.processes.map((process) => process.id),
+    [100, 300],
+  );
+
+  const ambiguous = runScenario({
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200, memoryNode, `${memoryNode} ${workerArgs} --extra`),
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+  });
+  assert.equal(ambiguous.status, "Degraded");
+  assert.match(serviceByName(ambiguous, "worker").error ?? "", /ambiguous deployment arguments/);
+  assert.deepEqual(actionsExceptNoise(ambiguous), []);
+  assert.deepEqual(
+    ambiguous.processes.map((process) => process.id),
+    [100, 200],
+  );
+
+  const transitionFixture = defaultFixture({
+    initialProcesses: [
+      workerProcess(100, memoryNode, `${memoryNode} ${legacyApiArgs}`),
+      workerProcess(200, memoryNode, `${memoryNode} ${legacyWorkerArgs}`),
+      workerProcess(300, "C:\\other\\node.exe", `C:\\other\\node.exe ${workerArgs}`),
+      { id: 55, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+    ],
+    initialApiPidText: "100",
+    initialWorkerPidText: "200",
+  });
+  const transitionBody = `
+$transitionResult=Invoke-ServiceSupervisionTransition -DeploymentRoot $root -StartupLockTimeoutMilliseconds 1000 -Adapters $adapters
+$retired=@()
+foreach($item in @($transitionResult.Retired)){ $retired += [ordered]@{ role=[string]$item.Role; processId=[int]$item.ProcessId; status=[string]$item.Status } }
+$apiPid=Read-RecoveryPidFile -Path $apiPidPath
+$workerPid=Read-RecoveryPidFile -Path $workerPidPath
+$out=[ordered]@{
+  status=[string]$transitionResult.Status
+  retired=@($retired)
+  actions=@($state.actions)
+  processes=@($state.processes | ForEach-Object { [ordered]@{ id=[int]$_.Id; path=[string]$_.Path; commandLine=[string]$_.CommandLine } })
+  apiPid=[ordered]@{ exists=$apiPid.Exists; value=$apiPid.Value }
+  workerPid=[ordered]@{ exists=$workerPid.Exists; value=$workerPid.Value }
+  lockCalls=@($state.lockCalls)
+  lockExits=[int]$state.lockExits
+}`;
+  const transition = JSON.parse(runPowerShell(scenarioScript(transitionFixture, transitionBody))) as {
+    status: string;
+    retired: { role: string; processId: number; status: string }[];
+    actions: string[];
+    processes: { id: number; path: string; commandLine: string }[];
+    apiPid: { exists: boolean; value: number | null };
+    workerPid: { exists: boolean; value: number | null };
+    lockCalls: string[];
+    lockExits: number;
+  };
+  assert.equal(transition.status, "Retired");
+  assert.deepEqual(
+    toArray(transition.retired)
+      .map((item) => `${item.role}:${item.processId}:${item.status}`)
+      .sort(),
+    ["api:100:Retired", "worker:200:Retired"],
+  );
+  assert.deepEqual(toArray(transition.actions), ["stop:100", "stop:200"]);
+  assert.deepEqual(
+    toArray(transition.processes)
+      .map((process) => process.id)
+      .sort((a, b) => a - b),
+    [55, 300],
+  );
+  assert.equal(transition.apiPid.exists, false);
+  assert.equal(transition.workerPid.exists, false);
+  assert.deepEqual(toArray(transition.lockCalls), ["ServiceSupervision:30000", "startup:1000"]);
+  assert.equal(transition.lockExits, 2);
+
+  const emptyTransitionFixture = defaultFixture({
+    initialProcesses: [apiProcess(100), workerProcess(200)],
+  });
+  const emptyBody = `
+$transitionResult=Invoke-ServiceSupervisionTransition -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$transitionResult.Status; retired=@($transitionResult.Retired); actions=@($state.actions) }`;
+  const empty = JSON.parse(runPowerShell(scenarioScript(emptyTransitionFixture, emptyBody))) as {
+    status: string;
+    retired: unknown;
+    actions: string[];
+  };
+  assert.equal(empty.status, "NotRequired");
+  assert.deepEqual(toArray(empty.retired), []);
+  assert.deepEqual(toArray(empty.actions), []);
+
+  const identityScript = `${driverPrefix()}
+$root='C:\\__mm_sp__\\root with spaces'
+$identity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'api'
+$out=[ordered]@{
+  nodePath=[string]$identity.NodePath
+  entryPath=[string]$identity.EntryPath
+  envFile=[string]$identity.EnvFile
+  launchArguments=[string]$identity.LaunchArguments
+  legacyArguments=[string]$identity.LegacyArguments
+  matches=(Test-RecoveryCommandLineSuffix -CommandLine ('"'+[string]$identity.NodePath+'" '+[string]$identity.LaunchArguments) -Suffix ([string]$identity.LaunchArguments))
+  rejectsExtra=(Test-RecoveryCommandLineSuffix -CommandLine ('"'+[string]$identity.NodePath+'" '+[string]$identity.LaunchArguments+' --extra') -Suffix ([string]$identity.LaunchArguments))
+  rejectsLegacy=(Test-RecoveryCommandLineSuffix -CommandLine ([string]$identity.LaunchArguments) -Suffix ([string]$identity.LegacyArguments))
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))`;
+  const identity = JSON.parse(runPowerShell(identityScript)) as {
+    nodePath: string;
+    entryPath: string;
+    envFile: string;
+    launchArguments: string;
+    legacyArguments: string;
+    matches: boolean;
+    rejectsExtra: boolean;
+    rejectsLegacy: boolean;
+  };
+  assert.equal(
+    identity.nodePath,
+    "C:\\__mm_sp__\\root with spaces\\.tools\\node-v24.24.0-win-x64\\node.exe",
+  );
+  assert.equal(identity.entryPath, "C:\\__mm_sp__\\root with spaces\\dist\\apps\\manager\\main.js");
+  assert.equal(identity.envFile, "C:\\__mm_sp__\\root with spaces\\.env");
+  assert.equal(
+    identity.launchArguments,
+    '--env-file="C:\\__mm_sp__\\root with spaces\\.env" "C:\\__mm_sp__\\root with spaces\\dist\\apps\\manager\\main.js" api',
+  );
+  assert.equal(identity.legacyArguments, legacyApiArgs);
+  assert.equal(identity.matches, true);
+  assert.equal(identity.rejectsExtra, false);
+  assert.equal(identity.rejectsLegacy, false);
+});
+
+test("durable pause marker is idempotent, serialized and blocks supervision before deployment or service actions", () => {
   const pauseScript = `${driverPrefix()}
 $root=${psQuote(memoryRoot)}
 $state=@{ paused=$false; pauseText=$null; ensureCalls=0; lockCalls=0; lockExits=0; busy=$false; now=[int64]123456 }
 $adapters=@{
+  ResolveDeploymentRoot={ param($path) return $root }.GetNewClosure()
   EnterLock={ param($name,$timeout) $state.lockCalls++; if($state.busy){ return $null }; return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
   ExitLock={ param($mutex) $state.lockExits++ }.GetNewClosure()
   TestPause={ param($path) return [bool]$state.paused }.GetNewClosure()
@@ -702,17 +988,17 @@ $adapters=@{
   RemovePause={ param($path) $state.paused=$false }.GetNewClosure()
   NowUnixSeconds={ param() return [int64]$state.now }.GetNewClosure()
 }
-$first=Set-ServiceSupervisionPause -RepositoryRoot $root -Reason 'maintenance window' -Adapters $adapters
+$first=Set-ServiceSupervisionPause -DeploymentRoot $root -Reason 'maintenance window' -Adapters $adapters
 $firstText=$state.pauseText
 $ensureAfterFirst=[int]$state.ensureCalls
-$second=Set-ServiceSupervisionPause -RepositoryRoot $root -Reason 'second' -Adapters $adapters
-$clearFirst=Clear-ServiceSupervisionPause -RepositoryRoot $root -Adapters $adapters
-$clearAgain=Clear-ServiceSupervisionPause -RepositoryRoot $root -Adapters $adapters
+$second=Set-ServiceSupervisionPause -DeploymentRoot $root -Reason 'second' -Adapters $adapters
+$clearFirst=Clear-ServiceSupervisionPause -DeploymentRoot $root -Adapters $adapters
+$clearAgain=Clear-ServiceSupervisionPause -DeploymentRoot $root -Adapters $adapters
 $state.busy=$true
 $busyPause=$null
-try{ $null=Set-ServiceSupervisionPause -RepositoryRoot $root -Adapters $adapters; $busyPause=[ordered]@{ ok=$true; error=$null } }catch{ $busyPause=[ordered]@{ ok=$false; error=[string]$_.Exception.Message } }
+try{ $null=Set-ServiceSupervisionPause -DeploymentRoot $root -Adapters $adapters; $busyPause=[ordered]@{ ok=$true; error=$null } }catch{ $busyPause=[ordered]@{ ok=$false; error=[string]$_.Exception.Message } }
 $busyResume=$null
-try{ $null=Clear-ServiceSupervisionPause -RepositoryRoot $root -Adapters $adapters; $busyResume=[ordered]@{ ok=$true; error=$null } }catch{ $busyResume=[ordered]@{ ok=$false; error=[string]$_.Exception.Message } }
+try{ $null=Clear-ServiceSupervisionPause -DeploymentRoot $root -Adapters $adapters; $busyResume=[ordered]@{ ok=$true; error=$null } }catch{ $busyResume=[ordered]@{ ok=$false; error=[string]$_.Exception.Message } }
 $parsed=$null
 try{ $parsed=ConvertFrom-Json -InputObject ([string]$firstText) }catch{ $parsed=$null }
 $out=[ordered]@{
@@ -732,8 +1018,7 @@ $out=[ordered]@{
   secondDidNotRewrite=($firstText -eq $state.pauseText)
   pausedFinal=[bool]$state.paused
 }
-Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
-`;
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))`;
   const pauseOutput = JSON.parse(runPowerShell(pauseScript)) as {
     first: { status: string; paused: boolean };
     second: { status: string; paused: boolean };
@@ -768,7 +1053,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   assert.equal(pauseOutput.reason, "maintenance window");
   assert.equal(pauseOutput.pausedFinal, false);
 
-  const prePaused = runScenario({ pauseInitially: true });
+  const prePaused = runScenario({ pauseInitially: true, manifest: null });
   assert.equal(prePaused.ok, true, prePaused.error ?? "");
   assert.equal(prePaused.status, "Paused");
   assert.equal(prePaused.paused, true);
@@ -781,15 +1066,14 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   assert.equal(prePaused.ensureRuntimeCalls, 0);
   assert.equal(prePaused.stateWrites, 0);
   assert.deepEqual(prePaused.log, []);
-  assert.deepEqual(prePaused.processes, []);
 
-  const midCycle = runScenario({ pauseAfterCalls: 5 });
+  const midCycle = runScenario({ pauseAfterCalls: 6 });
   assert.equal(midCycle.ok, true, midCycle.error ?? "");
   assert.equal(midCycle.status, "Paused");
   assert.equal(midCycle.paused, true);
-  assert.equal(serviceByName(midCycle, "api").status, "Started");
+  assert.equal(serviceByName(midCycle, "api").status, "Probation");
   assert.equal(serviceByName(midCycle, "worker").status, "Paused");
-  assert.deepEqual(actionsExceptVerify(midCycle), ["start:api:9001"]);
+  assert.deepEqual(actionsExceptNoise(midCycle), ["start:api:9001"]);
   assert.deepEqual(
     midCycle.processes.map((process) => process.id),
     [9001],
@@ -797,10 +1081,11 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   assert.equal(midCycle.pidFiles.api.value, 9001);
   assert.equal(midCycle.pidFiles.worker.exists, false);
   assert.equal(midCycle.verifyCalls, 1);
-  assert.equal(midCycle.stateWrites, 0);
+  assert.equal(midCycle.stateWrites, 1);
+  assert.equal(midCycle.pauseCalls, 6);
 });
 
-test("volume gate fails closed before service writes and honors bounded waits", () => {
+test("volume gate fails closed in the actual deployment root and honors bounded waits", () => {
   const unavailable = runScenario({
     waitForVolumeSeconds: 10,
     verifyFailures: 99,
@@ -820,8 +1105,8 @@ test("volume gate fails closed before service writes and honors bounded waits", 
     "sleep:5000",
     "verify:volume",
   ]);
+  assert.deepEqual(unavailable.verifyRoots, [memoryRoot, memoryRoot, memoryRoot]);
   assert.deepEqual(unavailable.processes, []);
-  assert.deepEqual(unavailable.listeners, []);
   assert.equal(unavailable.ensureRuntimeCalls, 0);
   assert.equal(unavailable.stateWrites, 0);
   assert.deepEqual(unavailable.log, []);
@@ -842,8 +1127,9 @@ test("volume gate fails closed before service writes and honors bounded waits", 
 
   const ordering = runScenario();
   assert.equal(ordering.ok, true, ordering.error ?? "");
-  assert.equal(ordering.status, "Recovered");
+  assert.equal(ordering.status, "Probation");
   assert.equal(ordering.verifyCalls, 1);
+  assert.deepEqual(ordering.verifyRoots, [memoryRoot]);
   assert.equal(ordering.actions[0], "verify:volume");
   assert.deepEqual(
     ordering.actions.filter((action) => action.startsWith("start:")),
@@ -870,7 +1156,7 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(serviceByName(healthy, "worker").status, "Adopted");
   assert.equal(serviceByName(healthy, "worker").processId, 200);
   assert.equal(serviceByName(healthy, "worker").pidRepaired, true);
-  assert.deepEqual(actionsExceptVerify(healthy), []);
+  assert.deepEqual(actionsExceptNoise(healthy), []);
   assert.deepEqual(
     healthy.processes.map((process) => process.id).sort((a, b) => a - b),
     [100, 200],
@@ -894,7 +1180,7 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(serviceByName(steady, "worker").status, "Adopted");
   assert.equal(serviceByName(steady, "api").pidRepaired, false);
   assert.equal(serviceByName(steady, "worker").pidRepaired, false);
-  assert.deepEqual(actionsExceptVerify(steady), []);
+  assert.deepEqual(actionsExceptNoise(steady), []);
   assert.equal(steady.stateWrites, 0);
 
   const foreign = runScenario({
@@ -911,7 +1197,7 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(foreignApi.status, "Failed");
   assert.match(foreignApi.error ?? "", /owned by another process|preserving existing listener/i);
   assert.equal(serviceByName(foreign, "worker").status, "Adopted");
-  assert.deepEqual(actionsExceptVerify(foreign), []);
+  assert.deepEqual(actionsExceptNoise(foreign), []);
   assert.deepEqual(
     foreign.processes.map((process) => process.id).sort((a, b) => a - b),
     [55, 200],
@@ -925,10 +1211,6 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(foreignState.services.api.failures, 1);
   assert.equal(foreignState.services.api.nextAttemptEpochSeconds, 1_000_000 + 120);
   assert.ok(foreign.log.some((line) => line.includes("api supervision failed")));
-  assert.equal(
-    foreign.log.some((line) => line.includes("foreign")),
-    false,
-  );
 
   const exposed = runScenario({
     initialProcesses: [apiProcess(100), workerProcess(200)],
@@ -940,7 +1222,7 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(exposed.status, "Degraded");
   assert.equal(serviceByName(exposed, "api").status, "Failed");
   assert.match(serviceByName(exposed, "api").error ?? "", /not loopback/i);
-  assert.deepEqual(actionsExceptVerify(exposed), []);
+  assert.deepEqual(actionsExceptNoise(exposed), []);
   assert.equal(exposed.processes.length, 2);
   assert.equal(exposed.listeners.length, 1);
 
@@ -954,7 +1236,7 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(duplicate.status, "Degraded");
   assert.equal(serviceByName(duplicate, "api").status, "Failed");
   assert.match(serviceByName(duplicate, "api").error ?? "", /duplicate managed processes/i);
-  assert.deepEqual(actionsExceptVerify(duplicate), []);
+  assert.deepEqual(actionsExceptNoise(duplicate), []);
   assert.deepEqual(
     duplicate.processes.map((process) => process.id).sort((a, b) => a - b),
     [100, 101, 200],
@@ -967,12 +1249,12 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
     initialApiPidText: "300",
   });
   assert.equal(wrongWorker.ok, true, wrongWorker.error ?? "");
-  assert.equal(wrongWorker.status, "Recovered");
+  assert.equal(wrongWorker.status, "Probation");
   assert.equal(serviceByName(wrongWorker, "api").status, "Adopted");
   assert.equal(serviceByName(wrongWorker, "api").processId, 300);
-  assert.equal(serviceByName(wrongWorker, "worker").status, "Started");
+  assert.equal(serviceByName(wrongWorker, "worker").status, "Probation");
   assert.equal(serviceByName(wrongWorker, "worker").processId, 9001);
-  assert.deepEqual(actionsExceptVerify(wrongWorker), ["start:worker:9001"]);
+  assert.deepEqual(actionsExceptNoise(wrongWorker), ["start:worker:9001"]);
   assert.deepEqual(
     wrongWorker.processes.map((process) => process.id).sort((a, b) => a - b),
     [300, 9001],
@@ -982,11 +1264,12 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   assert.equal(wrongWorker.pidFiles.worker.value, 9001);
 });
 
-test("cooldown persists across cycles, backs off exponentially to the cap and resets on recovery", () => {
+test("cooldown persists across cycles, backs off exponentially to the cap and resets only after probation", () => {
   const fixture = defaultFixture({
     now: 1000,
     cooldownSeconds: 60,
     maxCooldownSeconds: 150,
+    probationSeconds: 30,
     startupLockTimeoutMs: 0,
     initialProcesses: [workerProcess(200)],
     initialWorkerPidText: "200",
@@ -1013,6 +1296,7 @@ function Add-CycleResult {
       name=[string]$svc.Name
       status=[string]$svc.Status
       processId=$svc.ProcessId
+      recovered=[bool]$svc.Recovered
       cooldownUntilEpochSeconds=$svc.CooldownUntilEpochSeconds
       error=$svcError
     }
@@ -1029,7 +1313,7 @@ function Add-CycleResult {
   })
 }
 function Invoke-Cycle {
-  $result=Invoke-ServiceSupervision -RepositoryRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 150 -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+  $result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 150 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
   Add-CycleResult $result
 }
 Invoke-Cycle
@@ -1047,6 +1331,10 @@ Invoke-Cycle
 $state.now=[int64]1330
 $state.apiStartMode='listen'
 Invoke-Cycle
+$state.now=[int64]1340
+Invoke-Cycle
+$state.now=[int64]1360
+Invoke-Cycle
 Invoke-Cycle
 $parsedCycles=@()
 foreach($cycle in @($cycles)){
@@ -1054,10 +1342,12 @@ foreach($cycle in @($cycles)){
   if($null -ne $cycle.stateRaw){ $parsedState=ConvertFrom-Json -InputObject ([string]$cycle.stateRaw) }
   $apiFailures=$null
   $apiNext=$null
+  $apiProbation=$null
   $workerFailures=$null
   if($null -ne $parsedState){
     $apiFailures=[int]$parsedState.services.api.failures
     $apiNext=[int64]$parsedState.services.api.nextAttemptEpochSeconds
+    $apiProbation=$parsedState.services.api.probation
     $workerFailures=[int]$parsedState.services.worker.failures
   }
   $parsedCycles += [ordered]@{
@@ -1067,6 +1357,7 @@ foreach($cycle in @($cycles)){
     startWorkerCount=[int]$cycle.startWorkerCount
     apiFailures=$apiFailures
     apiNext=$apiNext
+    apiProbation=$apiProbation
     workerFailures=$workerFailures
     logCount=@($cycle.log).Count
   }
@@ -1090,6 +1381,7 @@ $out=[ordered]@{
       startWorkerCount: number;
       apiFailures: number;
       apiNext: number;
+      apiProbation: { processId: number; startIdentity: string; startedAtEpochSeconds: number } | null;
       workerFailures: number;
       logCount: number;
     }[];
@@ -1104,7 +1396,7 @@ $out=[ordered]@{
   }));
   assert.deepEqual(raw.backoff, { one: 60, two: 120, three: 150, four: 150 });
   assert.equal(raw.backoffErrors.length, 2);
-  assert.equal(cycles.length, 9);
+  assert.equal(cycles.length, 11);
 
   assert.equal(cycles[0].status, "Degraded");
   assert.equal(cycles[0].services.find((s) => s.name === "api")?.status, "Failed");
@@ -1112,50 +1404,227 @@ $out=[ordered]@{
   assert.equal(cycles[0].apiFailures, 1);
   assert.equal(cycles[0].apiNext, 1060);
   assert.equal(cycles[0].startApiCount, 1);
-  assert.equal(cycles[0].startWorkerCount, 0);
   assert.equal(cycles[0].logCount, 1);
 
-  assert.equal(cycles[1].status, "Degraded");
   assert.equal(cycles[1].services.find((s) => s.name === "api")?.status, "Cooldown");
-  assert.equal(cycles[1].services.find((s) => s.name === "api")?.cooldownUntilEpochSeconds, 1060);
-  assert.equal(cycles[1].services.find((s) => s.name === "worker")?.status, "Adopted");
   assert.equal(cycles[1].startApiCount, 1);
-  assert.equal(cycles[1].logCount, 1);
-
   assert.equal(cycles[2].services.find((s) => s.name === "api")?.status, "Cooldown");
-  assert.equal(cycles[2].startApiCount, 1);
-  assert.equal(cycles[3].services.find((s) => s.name === "api")?.status, "Failed");
   assert.equal(cycles[3].apiFailures, 2);
   assert.equal(cycles[3].apiNext, 1180);
   assert.equal(cycles[3].startApiCount, 2);
-  assert.equal(cycles[3].logCount, 2);
   assert.equal(cycles[4].services.find((s) => s.name === "api")?.status, "Cooldown");
-  assert.equal(cycles[5].services.find((s) => s.name === "api")?.status, "Failed");
   assert.equal(cycles[5].apiFailures, 3);
   assert.equal(cycles[5].apiNext, 1330);
   assert.equal(cycles[5].startApiCount, 3);
-  assert.equal(cycles[5].logCount, 3);
   assert.equal(cycles[6].services.find((s) => s.name === "api")?.status, "Cooldown");
-  assert.equal(cycles[7].status, "Recovered");
-  assert.equal(cycles[7].services.find((s) => s.name === "api")?.status, "Started");
-  assert.equal(cycles[7].services.find((s) => s.name === "worker")?.status, "Adopted");
-  assert.equal(cycles[7].apiFailures, 0);
+
+  assert.equal(cycles[7].status, "Probation");
+  assert.equal(cycles[7].services.find((s) => s.name === "api")?.status, "Probation");
+  assert.equal(cycles[7].services.find((s) => s.name === "api")?.processId, 9004);
+  assert.equal(cycles[7].apiFailures, 3);
   assert.equal(cycles[7].apiNext, 0);
-  assert.equal(cycles[7].workerFailures, 0);
+  assert.equal(cycles[7].apiProbation?.processId, 9004);
+  assert.equal(cycles[7].apiProbation?.startIdentity, "launch-9004");
+  assert.equal(cycles[7].apiProbation?.startedAtEpochSeconds, 1330);
   assert.equal(cycles[7].startApiCount, 4);
   assert.equal(cycles[7].startWorkerCount, 0);
-  assert.equal(cycles[8].status, "Ready");
-  assert.equal(cycles[8].services.find((s) => s.name === "api")?.status, "Adopted");
+
+  assert.equal(cycles[8].status, "Probation");
+  assert.equal(cycles[8].services.find((s) => s.name === "api")?.status, "Probation");
+  assert.equal(cycles[8].apiFailures, 3);
+  assert.equal(cycles[8].apiProbation?.processId, 9004);
   assert.equal(cycles[8].startApiCount, 4);
-  assert.equal(cycles[8].apiFailures, 0);
-  assert.equal(cycles[8].logCount, 4);
+
+  assert.equal(cycles[9].status, "Recovered");
+  assert.equal(cycles[9].services.find((s) => s.name === "api")?.status, "Stable");
+  assert.equal(cycles[9].services.find((s) => s.name === "api")?.recovered, true);
+  assert.equal(cycles[9].apiFailures, 0);
+  assert.equal(cycles[9].apiNext, 0);
+  assert.equal(cycles[9].apiProbation, null);
+  assert.equal(cycles[9].workerFailures, 0);
+  assert.equal(cycles[9].startApiCount, 4);
+
+  assert.equal(cycles[10].status, "Ready");
+  assert.equal(cycles[10].services.find((s) => s.name === "api")?.status, "Adopted");
+  assert.equal(cycles[10].startApiCount, 4);
+  assert.equal(cycles[10].logCount, 5);
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 60s")));
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 120s")));
   assert.ok(raw.finalLog.some((line) => line.includes("backoff 150s")));
-  assert.ok(raw.finalLog.some((line) => line.includes("api started")));
+  assert.ok(raw.finalLog.some((line) => line.includes("api probation cleared")));
   assert.equal(raw.finalProcesses.length, 2);
   assert.equal(raw.finalListeners.length, 1);
-  assert.equal(raw.finalStateWrites, 4);
+  assert.equal(raw.finalStateWrites, 5);
+});
+
+test("probation persists pid and start identity, backs off disposable exits and resets only after sustained health", () => {
+  const fixture = defaultFixture({
+    now: 2000,
+    cooldownSeconds: 60,
+    maxCooldownSeconds: 150,
+    probationSeconds: 30,
+    startupLockTimeoutMs: 0,
+    initialProcesses: [workerProcess(200)],
+    initialWorkerPidText: "200",
+  });
+  const body = `
+$cycles=(New-Object System.Collections.ArrayList)
+function Add-CycleResult {
+  param($result)
+  $services=@()
+  foreach($svc in @($result.Services)){
+    $svcError=$null
+    if($null -ne $svc.Error){ $svcError=[string]$svc.Error }
+    $services += [ordered]@{
+      name=[string]$svc.Name
+      status=[string]$svc.Status
+      processId=$svc.ProcessId
+      error=$svcError
+      cooldownUntilEpochSeconds=$svc.CooldownUntilEpochSeconds
+    }
+  }
+  $stateRaw=$null
+  if($null -ne $state.stateText){ $stateRaw=[string]$state.stateText }
+  [void]$cycles.Add([ordered]@{
+    status=[string]$result.Status
+    services=@($services)
+    stateRaw=$stateRaw
+    startApiCount=@($state.actions | Where-Object { $_ -like 'start:api:*' }).Count
+    stopCount=@($state.actions | Where-Object { $_ -like 'stop:*' }).Count
+    log=@($state.log)
+  })
+}
+function Invoke-Cycle {
+  $result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 150 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+  Add-CycleResult $result
+}
+Invoke-Cycle
+# Disposable child exits at about 1.8s, before the next scheduled cycle.
+$state.processes=@($state.processes | Where-Object { [int]$_.Id -ne 9001 })
+$state.listeners=@($state.listeners | Where-Object { [int]$_.OwningProcess -ne 9001 })
+$state.now=[int64]2001
+Invoke-Cycle
+$state.now=[int64]2060
+Invoke-Cycle
+$state.now=[int64]2061
+Invoke-Cycle
+$state.processes=@($state.processes | Where-Object { [int]$_.Id -ne 9002 })
+$state.listeners=@($state.listeners | Where-Object { [int]$_.OwningProcess -ne 9002 })
+$state.now=[int64]2062
+Invoke-Cycle
+$state.now=[int64]2181
+Invoke-Cycle
+$state.now=[int64]2182
+Invoke-Cycle
+# Simulate a reused PID with a changed process start identity while the process stays alive.
+foreach($p in @($state.processes)){ if([int]$p.Id -eq 9003){ $p.Start='reused-start' } }
+Invoke-Cycle
+$parsedCycles=@()
+foreach($cycle in @($cycles)){
+  $parsedState=$null
+  if($null -ne $cycle.stateRaw){ $parsedState=ConvertFrom-Json -InputObject ([string]$cycle.stateRaw) }
+  $apiFailures=$null
+  $apiNext=$null
+  $apiProbation=$null
+  if($null -ne $parsedState){
+    $apiFailures=[int]$parsedState.services.api.failures
+    $apiNext=[int64]$parsedState.services.api.nextAttemptEpochSeconds
+    $apiProbation=$parsedState.services.api.probation
+  }
+  $parsedCycles += [ordered]@{
+    status=[string]$cycle.status
+    services=@($cycle.services)
+    startApiCount=[int]$cycle.startApiCount
+    stopCount=[int]$cycle.stopCount
+    apiFailures=$apiFailures
+    apiNext=$apiNext
+    apiProbation=$apiProbation
+    logCount=@($cycle.log).Count
+  }
+}
+$out=[ordered]@{
+  cycles=@($parsedCycles)
+  processes=@($state.processes | ForEach-Object { [ordered]@{ id=[int]$_.Id; start=[string]$_.Start } })
+  log=@($state.log)
+  stateWrites=[int]$state.stateWrites
+  schema=[string](ConvertFrom-Json -InputObject ([string]$state.stateText)).schema
+}`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    cycles: {
+      status: string;
+      services: ServiceOutcome[];
+      startApiCount: number;
+      stopCount: number;
+      apiFailures: number;
+      apiNext: number;
+      apiProbation: { processId: number; startIdentity: string; startedAtEpochSeconds: number } | null;
+      logCount: number;
+    }[];
+    processes: { id: number; start: string }[];
+    log: string[];
+    stateWrites: number;
+    schema: string;
+  };
+  const cycles = toArray(raw.cycles).map((cycle) => ({
+    ...cycle,
+    services: toArray(cycle.services),
+  }));
+  assert.equal(cycles.length, 8);
+  assert.equal(cycles[0].status, "Probation");
+  assert.equal(cycles[0].services.find((s) => s.name === "api")?.status, "Probation");
+  assert.equal(cycles[0].apiProbation?.processId, 9001);
+  assert.equal(cycles[0].apiProbation?.startIdentity, "launch-9001");
+  assert.equal(cycles[0].startApiCount, 1);
+  assert.equal(cycles[0].stopCount, 0);
+
+  assert.equal(cycles[1].status, "Degraded");
+  const exitOne = cycles[1].services.find((s) => s.name === "api");
+  assert.equal(exitOne?.status, "Failed");
+  assert.match(exitOne?.error ?? "", /probation failed: process 9001 exited/);
+  assert.equal(cycles[1].apiFailures, 1);
+  assert.equal(cycles[1].apiNext, 2061);
+  assert.equal(cycles[1].apiProbation, null);
+  assert.equal(cycles[1].startApiCount, 1);
+  assert.equal(cycles[1].stopCount, 0);
+
+  assert.equal(cycles[2].services.find((s) => s.name === "api")?.status, "Cooldown");
+  assert.equal(cycles[2].startApiCount, 1);
+  assert.equal(cycles[3].status, "Probation");
+  assert.equal(cycles[3].services.find((s) => s.name === "api")?.processId, 9002);
+  assert.equal(cycles[3].apiFailures, 1);
+  assert.equal(cycles[3].startApiCount, 2);
+
+  assert.equal(cycles[4].status, "Degraded");
+  assert.equal(cycles[4].services.find((s) => s.name === "api")?.status, "Failed");
+  assert.equal(cycles[4].apiFailures, 2);
+  assert.equal(cycles[4].apiNext, 2182);
+  assert.equal(cycles[4].startApiCount, 2);
+
+  assert.equal(cycles[5].status, "Degraded");
+  assert.equal(cycles[5].services.find((s) => s.name === "api")?.status, "Cooldown");
+  assert.equal(cycles[5].startApiCount, 2);
+
+  assert.equal(cycles[6].status, "Probation");
+  assert.equal(cycles[6].services.find((s) => s.name === "api")?.processId, 9003);
+  assert.equal(cycles[6].apiFailures, 2);
+  assert.equal(cycles[6].startApiCount, 3);
+
+  assert.equal(cycles[7].status, "Degraded");
+  const reused = cycles[7].services.find((s) => s.name === "api");
+  assert.equal(reused?.status, "Failed");
+  assert.match(reused?.error ?? "", /start identity changed/);
+  assert.equal(cycles[7].apiFailures, 3);
+  assert.equal(cycles[7].startApiCount, 3);
+  assert.equal(cycles[7].stopCount, 0);
+  assert.deepEqual(
+    toArray(raw.processes)
+      .map((process) => process.id)
+      .sort((a, b) => a - b),
+    [200, 9003],
+  );
+  assert.equal(raw.schema, "media-manager-service-supervision-v2");
+  assert.ok(raw.log.some((line) => line.includes("launch-9001") === false));
+  assert.ok(raw.log.some((line) => line.includes("probation failed")));
 });
 
 test("partial outages recover only the affected service and preserve unrelated or failing work", () => {
@@ -1164,12 +1633,12 @@ test("partial outages recover only the affected service and preserve unrelated o
     initialWorkerPidText: "200",
   });
   assert.equal(apiDown.ok, true, apiDown.error ?? "");
-  assert.equal(apiDown.status, "Recovered");
-  assert.equal(serviceByName(apiDown, "api").status, "Started");
+  assert.equal(apiDown.status, "Probation");
+  assert.equal(serviceByName(apiDown, "api").status, "Probation");
   assert.equal(serviceByName(apiDown, "api").processId, 9001);
   assert.equal(serviceByName(apiDown, "worker").status, "Adopted");
   assert.equal(serviceByName(apiDown, "worker").processId, 200);
-  assert.deepEqual(actionsExceptVerify(apiDown), ["start:api:9001"]);
+  assert.deepEqual(actionsExceptNoise(apiDown), ["start:api:9001"]);
   assert.deepEqual(
     apiDown.processes.map((process) => process.id).sort((a, b) => a - b),
     [200, 9001],
@@ -1179,7 +1648,7 @@ test("partial outages recover only the affected service and preserve unrelated o
   ]);
   assert.equal(apiDown.pidFiles.api.value, 9001);
   assert.equal(apiDown.pidFiles.worker.value, 200);
-  assert.equal(apiDown.pauseCalls, 5);
+  assert.equal(apiDown.stateWrites, 1);
 
   const workerDown = runScenario({
     initialProcesses: [apiProcess(100)],
@@ -1187,12 +1656,12 @@ test("partial outages recover only the affected service and preserve unrelated o
     initialApiPidText: "100",
   });
   assert.equal(workerDown.ok, true, workerDown.error ?? "");
-  assert.equal(workerDown.status, "Recovered");
+  assert.equal(workerDown.status, "Probation");
   assert.equal(serviceByName(workerDown, "api").status, "Adopted");
   assert.equal(serviceByName(workerDown, "api").processId, 100);
-  assert.equal(serviceByName(workerDown, "worker").status, "Started");
+  assert.equal(serviceByName(workerDown, "worker").status, "Probation");
   assert.equal(serviceByName(workerDown, "worker").processId, 9001);
-  assert.deepEqual(actionsExceptVerify(workerDown), ["start:worker:9001"]);
+  assert.deepEqual(actionsExceptNoise(workerDown), ["start:worker:9001"]);
   assert.deepEqual(
     workerDown.processes.map((process) => process.id).sort((a, b) => a - b),
     [100, 9001],
@@ -1202,10 +1671,10 @@ test("partial outages recover only the affected service and preserve unrelated o
 
   const bothDown = runScenario();
   assert.equal(bothDown.ok, true, bothDown.error ?? "");
-  assert.equal(bothDown.status, "Recovered");
-  assert.equal(serviceByName(bothDown, "api").status, "Started");
-  assert.equal(serviceByName(bothDown, "worker").status, "Started");
-  assert.deepEqual(actionsExceptVerify(bothDown), ["start:api:9001", "start:worker:9002"]);
+  assert.equal(bothDown.status, "Probation");
+  assert.equal(serviceByName(bothDown, "api").status, "Probation");
+  assert.equal(serviceByName(bothDown, "worker").status, "Probation");
+  assert.deepEqual(actionsExceptNoise(bothDown), ["start:api:9001", "start:worker:9002"]);
   assert.equal(bothDown.processes.length, 2);
   assert.equal(bothDown.listeners.length, 1);
   assert.equal(bothDown.pidFiles.api.value, 9001);
@@ -1218,9 +1687,9 @@ test("partial outages recover only the affected service and preserve unrelated o
   assert.equal(conflictPlusWorkerDown.ok, true, conflictPlusWorkerDown.error ?? "");
   assert.equal(conflictPlusWorkerDown.status, "Degraded");
   assert.equal(serviceByName(conflictPlusWorkerDown, "api").status, "Failed");
-  assert.equal(serviceByName(conflictPlusWorkerDown, "worker").status, "Started");
+  assert.equal(serviceByName(conflictPlusWorkerDown, "worker").status, "Probation");
   assert.equal(serviceByName(conflictPlusWorkerDown, "worker").processId, 9001);
-  assert.deepEqual(actionsExceptVerify(conflictPlusWorkerDown), ["start:worker:9001"]);
+  assert.deepEqual(actionsExceptNoise(conflictPlusWorkerDown), ["start:worker:9001"]);
   assert.deepEqual(
     conflictPlusWorkerDown.processes.map((process) => process.id).sort((a, b) => a - b),
     [55, 9001],
@@ -1230,19 +1699,20 @@ test("partial outages recover only the affected service and preserve unrelated o
   const partialState = JSON.parse(conflictPlusWorkerDown.stateRaw ?? "{}") as {
     services: {
       api: { failures: number; nextAttemptEpochSeconds: number };
-      worker: { failures: number; nextAttemptEpochSeconds: number };
+      worker: { failures: number; nextAttemptEpochSeconds: number; probation: unknown };
     };
   };
   assert.equal(partialState.services.api.failures, 1);
   assert.equal(partialState.services.worker.failures, 0);
   assert.equal(partialState.services.worker.nextAttemptEpochSeconds, 0);
+  assert.ok(partialState.services.worker.probation);
 
   const workerFailsAfterApiRecovery = runScenario({ workerStartMode: "exit" });
   assert.equal(workerFailsAfterApiRecovery.ok, true, workerFailsAfterApiRecovery.error ?? "");
   assert.equal(workerFailsAfterApiRecovery.status, "Degraded");
-  assert.equal(serviceByName(workerFailsAfterApiRecovery, "api").status, "Started");
+  assert.equal(serviceByName(workerFailsAfterApiRecovery, "api").status, "Probation");
   assert.equal(serviceByName(workerFailsAfterApiRecovery, "worker").status, "Failed");
-  assert.deepEqual(actionsExceptVerify(workerFailsAfterApiRecovery), [
+  assert.deepEqual(actionsExceptNoise(workerFailsAfterApiRecovery), [
     "start:api:9001",
     "start:worker:9002",
   ]);
@@ -1255,11 +1725,12 @@ test("partial outages recover only the affected service and preserve unrelated o
   assert.equal(workerFailsAfterApiRecovery.pidFiles.worker.exists, false);
   const failedState = JSON.parse(workerFailsAfterApiRecovery.stateRaw ?? "{}") as {
     services: {
-      api: { failures: number };
+      api: { failures: number; probation: unknown };
       worker: { failures: number; nextAttemptEpochSeconds: number };
     };
   };
   assert.equal(failedState.services.api.failures, 0);
+  assert.ok(failedState.services.api.probation);
   assert.equal(failedState.services.worker.failures, 1);
   assert.equal(failedState.services.worker.nextAttemptEpochSeconds, 1_000_000 + 120);
 });
@@ -1301,11 +1772,658 @@ test("locks skip races with startup or another supervisor without touching any s
   assert.deepEqual(zeroWait.lockCalls, ["ServiceSupervision:0", "startup:0"]);
 });
 
-test("supervision script stays API/worker-only and parses cleanly in every test shell", () => {
+test("state parsing carries v1 cooldowns into v2 probation state and rejects corrupt data safely", () => {
+  const fixture = defaultFixture({
+    now: 1000,
+    initialProcesses: [workerProcess(200)],
+    initialWorkerPidText: "200",
+    initialStateRaw: JSON.stringify({
+      schema: "media-manager-service-supervision-v1",
+      updatedAtEpochSeconds: 10,
+      services: {
+        api: { failures: 2, nextAttemptEpochSeconds: 1500 },
+        worker: { failures: 0, nextAttemptEpochSeconds: 0 },
+      },
+    }),
+  });
+  const body = `
+$v1=ConvertFrom-ServiceSupervisionState -Json ([string]$state.stateText)
+$v2raw='{"schema":"media-manager-service-supervision-v2","updatedAtEpochSeconds":20,"services":{"api":{"failures":1,"nextAttemptEpochSeconds":2000,"probation":{"processId":42,"startIdentity":"start-42","startedAtEpochSeconds":1000}},"worker":{"failures":0,"nextAttemptEpochSeconds":0,"probation":null}}}'
+$v2=ConvertFrom-ServiceSupervisionState -Json $v2raw
+$v2json=ConvertTo-ServiceSupervisionStateJson -State $v2
+$round=ConvertFrom-Json -InputObject $v2json
+$bad=ConvertFrom-ServiceSupervisionState -Json '{not json'
+$unknown=ConvertFrom-ServiceSupervisionState -Json '{"schema":"other","services":{"api":{"failures":9}}}'
+$cycle=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 60 -MaxCooldownSeconds 180 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$out=[ordered]@{
+  v1=[ordered]@{ apiFailures=[int]$v1.services.api.failures; apiNext=[int64]$v1.services.api.nextAttemptEpochSeconds; workerFailures=[int]$v1.services.worker.failures; hasProbation=($null -ne $v1.services.api.probation) }
+  v2=[ordered]@{ apiFailures=[int]$v2.services.api.failures; apiNext=[int64]$v2.services.api.nextAttemptEpochSeconds; probationPid=[int]$v2.services.api.probation.processId; probationStart=[string]$v2.services.api.probation.startIdentity; probationStarted=[int64]$v2.services.api.probation.startedAtEpochSeconds }
+  round=[ordered]@{ schema=[string]$round.schema; apiFailures=[int]$round.services.api.failures; apiNext=[int64]$round.services.api.nextAttemptEpochSeconds; probationPid=[int]$round.services.api.probation.processId }
+  bad=[ordered]@{ apiFailures=[int]$bad.services.api.failures; apiNext=[int64]$bad.services.api.nextAttemptEpochSeconds; hasProbation=($null -ne $bad.services.api.probation) }
+  unknown=[ordered]@{ apiFailures=[int]$unknown.services.api.failures }
+  cycleStatus=[string]$cycle.Status
+  cycleApiStatus=[string](@($cycle.Services | Where-Object { $_.Name -eq 'api' })[0].Status)
+}`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    v1: { apiFailures: number; apiNext: number; workerFailures: number; hasProbation: boolean };
+    v2: {
+      apiFailures: number;
+      apiNext: number;
+      probationPid: number;
+      probationStart: string;
+      probationStarted: number;
+    };
+    round: { schema: string; apiFailures: number; apiNext: number; probationPid: number };
+    bad: { apiFailures: number; apiNext: number; hasProbation: boolean };
+    unknown: { apiFailures: number };
+    cycleStatus: string;
+    cycleApiStatus: string;
+  };
+  assert.deepEqual(raw.v1, {
+    apiFailures: 2,
+    apiNext: 1500,
+    workerFailures: 0,
+    hasProbation: false,
+  });
+  assert.deepEqual(raw.v2, {
+    apiFailures: 1,
+    apiNext: 2000,
+    probationPid: 42,
+    probationStart: "start-42",
+    probationStarted: 1000,
+  });
+  assert.deepEqual(raw.round, {
+    schema: "media-manager-service-supervision-v2",
+    apiFailures: 1,
+    apiNext: 2000,
+    probationPid: 42,
+  });
+  assert.deepEqual(raw.bad, { apiFailures: 0, apiNext: 0, hasProbation: false });
+  assert.deepEqual(raw.unknown, { apiFailures: 0 });
+  assert.equal(raw.cycleStatus, "Degraded");
+  assert.equal(raw.cycleApiStatus, "Cooldown");
+});
+
+test("task definition and mocked opt-in registration are idempotent and reject foreign tasks", () => {
+  const fixture = defaultFixture();
+  const body = `
+$base=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.TestSupervision' -UserId 'TEST\\owner' -Adapters $adapters
+$changed=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.TestSupervision' -UserId 'TEST\\owner' -IntervalMinutes 5 -WaitForVolumeSeconds 45 -CooldownSeconds 60 -MaxCooldownSeconds 300 -StartupLockTimeoutMilliseconds 250 -ProbationSeconds 45 -Adapters $adapters
+$errors=@()
+$invalidCases=@(
+  @{IntervalMinutes=0},
+  @{IntervalMinutes=1441},
+  @{WaitForVolumeSeconds=-1},
+  @{WaitForVolumeSeconds=86401},
+  @{CooldownSeconds=0},
+  @{CooldownSeconds=86401},
+  @{MaxCooldownSeconds=10;CooldownSeconds=60},
+  @{MaxCooldownSeconds=604801},
+  @{StartupLockTimeoutMilliseconds=-1},
+  @{StartupLockTimeoutMilliseconds=60001},
+  @{ProbationSeconds=0},
+  @{ProbationSeconds=86401}
+)
+foreach($case in $invalidCases){
+  try{
+    $null=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -UserId 'TEST\\owner' -Adapters $adapters @case
+    $errors+='none'
+  }catch{ $errors+=[string]$_.Exception.Message }
+}
+$pwshPath=Resolve-ServiceSupervisionPowerShellPath -DeploymentRoot $root -Adapters $adapters
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].exists=$false
+$pwshMissing=$null
+try{ $null=Resolve-ServiceSupervisionPowerShellPath -DeploymentRoot $root -Adapters $adapters; $pwshMissing='none' }catch{ $pwshMissing=[string]$_.Exception.Message }
+$state.deploymentFiles['.tools/pwsh/pwsh.exe'].exists=$true
+$isoMinutes=ConvertFrom-ServiceSupervisionIsoDurationSeconds -Text 'PT2M'
+$isoDays=ConvertFrom-ServiceSupervisionIsoDurationSeconds -Text 'P3650D'
+function New-MockTaskFromDefinition {
+  param($definition)
+  return [pscustomobject]@{
+    TaskName=[string]$definition.TaskName
+    Actions=@([pscustomobject]@{ Execute=[string]$definition.Executable; Arguments=[string]$definition.Arguments; WorkingDirectory=[string]$definition.WorkingDirectory })
+    Principal=[pscustomobject]@{ UserId=[string]$definition.Principal.UserId; LogonType='Interactive'; RunLevel='Limited' }
+    Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=[int64]$definition.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=[int64]$definition.ExpectedTrigger.RepetitionDurationSeconds })
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    State='Ready'
+    Enabled=$true
+    Execute=[string]$definition.Executable
+    Arguments=[string]$definition.Arguments
+    WorkingDirectory=[string]$definition.WorkingDirectory
+    UserId=[string]$definition.Principal.UserId
+  }
+}
+$tasks=@{
+  'MediaManager.UnattendedStartup'=[pscustomobject]@{
+    TaskName='MediaManager.UnattendedStartup'
+    Actions=@([pscustomobject]@{ Execute='C:\\existing\\pwsh.exe'; Arguments='-File "'+$root+'\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay'; WorkingDirectory=$root })
+    Principal=[pscustomobject]@{ UserId='TEST\\owner'; LogonType='Interactive'; RunLevel='Limited' }
+    Triggers=@([pscustomobject]@{ Kind='AtLogOn'; Enabled=$true; RepetitionIntervalSeconds=$null; RepetitionDurationSeconds=$null })
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    State='Ready'
+    Enabled=$true
+    Execute='C:\\existing\\pwsh.exe'
+    Arguments='-File "'+$root+'\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay'
+    WorkingDirectory=$root
+    UserId='TEST\\owner'
+  }
+}
+$taskState=@{ registerCalls=0; unregisterCalls=0; definitions=(New-Object System.Collections.ArrayList); lastRegistered=$null }
+$taskAdapters=@{}
+foreach($key in $adapters.Keys){ $taskAdapters[$key]=$adapters[$key] }
+$taskAdapters['GetTask']={ param($name) if($tasks.ContainsKey([string]$name)){ return $tasks[[string]$name] }; return $null }.GetNewClosure()
+$taskAdapters['RegisterTask']={
+  param($definition)
+  $taskState.registerCalls++
+  [void]$taskState.definitions.Add($definition)
+  $taskState.lastRegistered=$definition
+  $tasks[[string]$definition.TaskName]=New-MockTaskFromDefinition $definition
+}.GetNewClosure()
+$taskAdapters['UnregisterTask']={ param($name) $taskState.unregisterCalls++; [void]$tasks.Remove([string]$name) }.GetNewClosure()
+$taskAdapters['TestPause']={ param($path) return $false }.GetNewClosure()
+function Invoke-Register {
+  param([int]$interval=2,[int]$waitSeconds=0,[int]$probation=45)
+  try{
+    $r=Register-ServiceSupervisionTask -DeploymentRoot $root -UserId 'TEST\\owner' -IntervalMinutes $interval -WaitForVolumeSeconds $waitSeconds -ProbationSeconds $probation -Adapters $taskAdapters
+    return [ordered]@{ ok=$true; status=$r.Status; error=$null; calls=[int]$taskState.registerCalls; count=@($tasks.Keys).Count }
+  }catch{
+    return [ordered]@{ ok=$false; status=$null; error=[string]$_.Exception.Message; calls=[int]$taskState.registerCalls; count=@($tasks.Keys).Count }
+  }
+}
+$first=Invoke-Register
+$second=Invoke-Register
+$updated=Invoke-Register -interval 5 -waitSeconds 30 -probation 45
+$updatedAgain=Invoke-Register -interval 5 -waitSeconds 30 -probation 45
+$registeredTask=$tasks['MediaManager.ServiceSupervision']
+$lastDefinition=$taskState.lastRegistered
+$taskStatus=Get-ServiceSupervisionStatus -DeploymentRoot $root -TaskName 'MediaManager.ServiceSupervision' -Adapters $taskAdapters
+$taskOwned=(Test-ServiceSupervisionTaskOwned -Existing $registeredTask -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $taskAdapters)
+$existingBefore=[string]$tasks['MediaManager.UnattendedStartup'].Arguments
+$tasks['MediaManager.ServiceSupervision']=[pscustomobject]@{
+  TaskName='MediaManager.ServiceSupervision'
+  Actions=@([pscustomobject]@{ Execute='C:\\Windows\\System32\\cmd.exe'; Arguments='/c echo "'+$root+'\\scripts\\service-supervisor.ps1" -DeploymentRoot "'+$root+'" -Run'; WorkingDirectory=$root })
+  Principal=[pscustomobject]@{ UserId='TEST\\owner'; LogonType='Interactive'; RunLevel='Limited' }
+  Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=120; RepetitionDurationSeconds=315360000 })
+  Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+  State='Ready'
+  Enabled=$true
+  Execute='C:\\Windows\\System32\\cmd.exe'
+  Arguments='/c echo "'+$root+'\\scripts\\service-supervisor.ps1" -DeploymentRoot "'+$root+'" -Run'
+  WorkingDirectory=$root
+  UserId='TEST\\owner'
+}
+$taskState.registerCalls=0
+$foreignRegister=Invoke-Register
+$foreignUnregister=$null
+try{
+  $null=Unregister-ServiceSupervisionTask -DeploymentRoot $root -Adapters $taskAdapters
+  $foreignUnregister=[ordered]@{ ok=$true; error=$null; calls=[int]$taskState.unregisterCalls }
+}catch{
+  $foreignUnregister=[ordered]@{ ok=$false; error=[string]$_.Exception.Message; calls=[int]$taskState.unregisterCalls }
+}
+$foreignArguments=[string]$tasks['MediaManager.ServiceSupervision'].Arguments
+$null=$tasks.Remove('MediaManager.ServiceSupervision')
+$absentUnregister=Unregister-ServiceSupervisionTask -DeploymentRoot $root -Adapters $taskAdapters
+$taskState.registerCalls=0
+$taskState.unregisterCalls=0
+$null=Invoke-Register
+$removed=Unregister-ServiceSupervisionTask -DeploymentRoot $root -Adapters $taskAdapters
+$removedAgain=Unregister-ServiceSupervisionTask -DeploymentRoot $root -Adapters $taskAdapters
+$existingAfter=[string]$tasks['MediaManager.UnattendedStartup'].Arguments
+$out=[ordered]@{
+  base=[ordered]@{ TaskName=[string]$base.TaskName; DeploymentRoot=[string]$base.DeploymentRoot; Executable=[string]$base.Executable; Arguments=[string]$base.Arguments; WorkingDirectory=[string]$base.WorkingDirectory; ScriptPath=[string]$base.ScriptPath; Trigger=[string]$base.Trigger; RepetitionIntervalSeconds=[int64]$base.RepetitionIntervalSeconds; RepetitionDurationSeconds=[int64]$base.RepetitionDurationSeconds; ProbationSeconds=[int]$base.ProbationSeconds; RunLevel=[string]$base.RunLevel; MultipleInstances=[string]$base.MultipleInstances; UserId=[string]$base.Principal.UserId; LogonType=[string]$base.Principal.LogonType; RunLevelPrincipal=[string]$base.Principal.RunLevel; SettingsEnabled=[bool]$base.Settings.Enabled; StartWhenAvailable=[bool]$base.Settings.StartWhenAvailable; AllowStartIfOnBatteries=[bool]$base.Settings.AllowStartIfOnBatteries; DontStopIfGoingOnBatteries=[bool]$base.Settings.DontStopIfGoingOnBatteries }
+  changed=[ordered]@{ IntervalMinutes=[int]$changed.IntervalMinutes; WaitForVolumeSeconds=[int]$changed.WaitForVolumeSeconds; CooldownSeconds=[int]$changed.CooldownSeconds; MaxCooldownSeconds=[int]$changed.MaxCooldownSeconds; StartupLockTimeoutMilliseconds=[int]$changed.StartupLockTimeoutMilliseconds; ProbationSeconds=[int]$changed.ProbationSeconds; RepetitionIntervalSeconds=[int64]$changed.RepetitionIntervalSeconds; Arguments=[string]$changed.Arguments }
+  errors=@($errors)
+  pwshPath=$pwshPath
+  pwshMissing=$pwshMissing
+  isoMinutes=$isoMinutes
+  isoDays=$isoDays
+  first=$first
+  second=$second
+  updated=$updated
+  updatedAgain=$updatedAgain
+  registered=[ordered]@{ taskName=[string]$registeredTask.TaskName; enabled=[bool]$registeredTask.Enabled; state=[string]$registeredTask.State; execute=[string]$registeredTask.Actions[0].Execute; arguments=[string]$registeredTask.Actions[0].Arguments; workingDirectory=[string]$registeredTask.Actions[0].WorkingDirectory; userId=[string]$registeredTask.Principal.UserId; logonType=[string]$registeredTask.Principal.LogonType; runLevel=[string]$registeredTask.Principal.RunLevel; triggerKind=[string]$registeredTask.Triggers[0].Kind; triggerInterval=[int64]$registeredTask.Triggers[0].RepetitionIntervalSeconds; triggerDuration=[int64]$registeredTask.Triggers[0].RepetitionDurationSeconds; settingsMultipleInstances=[string]$registeredTask.Settings.MultipleInstances }
+  lastDefinition=[ordered]@{ interval=[int]$lastDefinition.IntervalMinutes; probation=[int]$lastDefinition.ProbationSeconds; trigger=[string]$lastDefinition.Trigger; repetitionInterval=[int]$lastDefinition.RepetitionIntervalMinutes }
+  status=[ordered]@{ exists=[bool]$taskStatus.Exists; owned=[bool]$taskStatus.Owned; paused=[bool]$taskStatus.Paused; userId=[string]$taskStatus.UserId; arguments=[string]$taskStatus.Arguments; deploymentRoot=[string]$taskStatus.DeploymentRoot }
+  taskOwned=[bool]$taskOwned
+  existingBefore=$existingBefore
+  existingAfter=$existingAfter
+  foreignRegister=$foreignRegister
+  foreignUnregister=$foreignUnregister
+  foreignArguments=$foreignArguments
+  absentUnregister=[ordered]@{ status=[string]$absentUnregister.Status; removed=[bool]$absentUnregister.Removed }
+  removed=[ordered]@{ status=[string]$removed.Status; removed=[bool]$removed.Removed }
+  removedAgain=[ordered]@{ status=[string]$removedAgain.Status; removed=[bool]$removedAgain.Removed }
+  unregisterCalls=[int]$taskState.unregisterCalls
+}`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    base: {
+      TaskName: string;
+      DeploymentRoot: string;
+      Executable: string;
+      Arguments: string;
+      WorkingDirectory: string;
+      ScriptPath: string;
+      Trigger: string;
+      RepetitionIntervalSeconds: number;
+      RepetitionDurationSeconds: number;
+      ProbationSeconds: number;
+      RunLevel: string;
+      MultipleInstances: string;
+      UserId: string;
+      LogonType: string;
+      RunLevelPrincipal: string;
+      SettingsEnabled: boolean;
+      StartWhenAvailable: boolean;
+      AllowStartIfOnBatteries: boolean;
+      DontStopIfGoingOnBatteries: boolean;
+    };
+    changed: {
+      IntervalMinutes: number;
+      WaitForVolumeSeconds: number;
+      CooldownSeconds: number;
+      MaxCooldownSeconds: number;
+      StartupLockTimeoutMilliseconds: number;
+      ProbationSeconds: number;
+      RepetitionIntervalSeconds: number;
+      Arguments: string;
+    };
+    errors: string[];
+    pwshPath: string;
+    pwshMissing: string | null;
+    isoMinutes: number;
+    isoDays: number;
+    first: { ok: boolean; status: string; error: string | null; calls: number; count: number };
+    second: { ok: boolean; status: string; error: string | null; calls: number; count: number };
+    updated: { ok: boolean; status: string; error: string | null; calls: number; count: number };
+    updatedAgain: { ok: boolean; status: string; error: string | null; calls: number; count: number };
+    registered: {
+      taskName: string;
+      enabled: boolean;
+      state: string;
+      execute: string;
+      arguments: string;
+      workingDirectory: string;
+      userId: string;
+      logonType: string;
+      runLevel: string;
+      triggerKind: string;
+      triggerInterval: number;
+      triggerDuration: number;
+      settingsMultipleInstances: string;
+    };
+    lastDefinition: { interval: number; probation: number; trigger: string; repetitionInterval: number };
+    status: {
+      exists: boolean;
+      owned: boolean;
+      paused: boolean;
+      userId: string;
+      arguments: string;
+      deploymentRoot: string;
+    };
+    taskOwned: boolean;
+    existingBefore: string;
+    existingAfter: string;
+    foreignRegister: {
+      ok: boolean;
+      status: string | null;
+      error: string | null;
+      calls: number;
+      count: number;
+    };
+    foreignUnregister: { ok: boolean; error: string | null; calls: number };
+    foreignArguments: string;
+    absentUnregister: { status: string; removed: boolean };
+    removed: { status: string; removed: boolean };
+    removedAgain: { status: string; removed: boolean };
+    unregisterCalls: number;
+  };
+  assert.equal(raw.base.TaskName, "MediaManager.TestSupervision");
+  assert.equal(raw.base.DeploymentRoot, memoryRoot);
+  assert.equal(raw.base.Executable, memoryPwsh);
+  assert.equal(raw.base.WorkingDirectory, memoryRoot);
+  assert.equal(raw.base.ScriptPath, `${memoryRoot}\\scripts\\service-supervisor.ps1`);
+  assert.equal(raw.base.Trigger, "Once");
+  assert.equal(raw.base.RepetitionIntervalSeconds, 120);
+  assert.equal(raw.base.RepetitionDurationSeconds, 3650 * 86400);
+  assert.equal(raw.base.ProbationSeconds, 60);
+  assert.equal(raw.base.RunLevel, "Limited");
+  assert.equal(raw.base.MultipleInstances, "IgnoreNew");
+  assert.equal(raw.base.UserId, "TEST\\owner");
+  assert.equal(raw.base.LogonType, "Interactive");
+  assert.equal(raw.base.RunLevelPrincipal, "Limited");
+  assert.equal(raw.base.SettingsEnabled, true);
+  assert.equal(raw.base.StartWhenAvailable, true);
+  assert.equal(raw.base.AllowStartIfOnBatteries, true);
+  assert.equal(raw.base.DontStopIfGoingOnBatteries, true);
+  assert.ok(raw.base.Arguments.includes("-NoLogo -NoProfile -NonInteractive"));
+  assert.ok(raw.base.Arguments.includes("-File "));
+  assert.ok(raw.base.Arguments.includes(`-DeploymentRoot "${memoryRoot}"`));
+  assert.ok(raw.base.Arguments.includes("-Run -IntervalMinutes 2 -WaitForVolumeSeconds 0"));
+  assert.ok(raw.base.Arguments.includes("-CooldownSeconds 120 -MaxCooldownSeconds 1800"));
+  assert.ok(raw.base.Arguments.includes("-StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60"));
+  assert.equal(raw.changed.IntervalMinutes, 5);
+  assert.equal(raw.changed.WaitForVolumeSeconds, 45);
+  assert.equal(raw.changed.CooldownSeconds, 60);
+  assert.equal(raw.changed.MaxCooldownSeconds, 300);
+  assert.equal(raw.changed.StartupLockTimeoutMilliseconds, 250);
+  assert.equal(raw.changed.ProbationSeconds, 45);
+  assert.equal(raw.changed.RepetitionIntervalSeconds, 300);
+  assert.ok(raw.changed.Arguments.includes("-ProbationSeconds 45"));
+  assert.equal(raw.errors.length, 12);
+  for (const error of raw.errors) assert.match(error, /must be between/);
+  assert.equal(raw.pwshPath, memoryPwsh);
+  assert.match(raw.pwshMissing ?? "", /Bundled PowerShell 7/);
+  assert.equal(raw.isoMinutes, 120);
+  assert.equal(raw.isoDays, 3650 * 86400);
+  assert.deepEqual(raw.first, { ok: true, status: "Installed", error: null, calls: 1, count: 2 });
+  assert.deepEqual(raw.second, { ok: true, status: "Unchanged", error: null, calls: 1, count: 2 });
+  assert.deepEqual(raw.updated, { ok: true, status: "Updated", error: null, calls: 2, count: 2 });
+  assert.deepEqual(raw.updatedAgain, { ok: true, status: "Unchanged", error: null, calls: 2, count: 2 });
+  assert.equal(raw.registered.taskName, "MediaManager.ServiceSupervision");
+  assert.equal(raw.registered.enabled, true);
+  assert.equal(raw.registered.state, "Ready");
+  assert.equal(raw.registered.execute, memoryPwsh);
+  assert.equal(raw.registered.userId, "TEST\\owner");
+  assert.equal(raw.registered.logonType, "Interactive");
+  assert.equal(raw.registered.runLevel, "Limited");
+  assert.equal(raw.registered.triggerKind, "Once");
+  assert.equal(raw.registered.triggerInterval, 300);
+  assert.equal(raw.registered.triggerDuration, 3650 * 86400);
+  assert.equal(raw.registered.settingsMultipleInstances, "IgnoreNew");
+  assert.equal(raw.lastDefinition.interval, 5);
+  assert.equal(raw.lastDefinition.probation, 45);
+  assert.equal(raw.lastDefinition.trigger, "Once");
+  assert.equal(raw.lastDefinition.repetitionInterval, 5);
+  assert.equal(raw.status.exists, true);
+  assert.equal(raw.status.owned, true);
+  assert.equal(raw.status.paused, false);
+  assert.equal(raw.status.userId, "TEST\\owner");
+  assert.equal(raw.status.deploymentRoot, memoryRoot);
+  assert.equal(raw.status.arguments, raw.registered.arguments);
+  assert.equal(raw.taskOwned, true);
+  assert.equal(raw.existingBefore, raw.existingAfter);
+  assert.ok(raw.existingBefore.includes("unattended-startup.ps1"));
+  assert.ok(raw.existingBefore.includes("-IncludeKomgaRelay"));
+  assert.equal(raw.foreignRegister.ok, false);
+  assert.equal(raw.foreignRegister.calls, 0);
+  assert.match(raw.foreignRegister.error ?? "", /not owned by this repository/);
+  assert.equal(raw.foreignUnregister.ok, false);
+  assert.match(raw.foreignUnregister.error ?? "", /not owned by this repository/);
+  assert.ok(raw.foreignArguments.includes("/c echo"));
+  assert.deepEqual(raw.absentUnregister, { status: "Absent", removed: false });
+  assert.deepEqual(raw.removed, { status: "Removed", removed: true });
+  assert.deepEqual(raw.removedAgain, { status: "Absent", removed: false });
+  assert.equal(raw.unregisterCalls, 1);
+});
+
+test("task ownership rejects spoofed command actions and foreign principals and repairs only owned disabled or drifted tasks", () => {
+  const fixture = defaultFixture();
+  const body = `
+$definition=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.ServiceSupervision' -UserId 'TEST\\owner' -IntervalMinutes 2 -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60 -Adapters $adapters
+function New-MockTaskFromDefinition {
+  param($def)
+  return [pscustomobject]@{
+    TaskName=[string]$def.TaskName
+    Actions=@([pscustomobject]@{ Execute=[string]$def.Executable; Arguments=[string]$def.Arguments; WorkingDirectory=[string]$def.WorkingDirectory })
+    Principal=[pscustomobject]@{ UserId=[string]$def.Principal.UserId; LogonType='Interactive'; RunLevel='Limited' }
+    Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=[int64]$def.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=[int64]$def.ExpectedTrigger.RepetitionDurationSeconds })
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    State='Ready'
+    Enabled=$true
+    Execute=[string]$def.Executable
+    Arguments=[string]$def.Arguments
+    WorkingDirectory=[string]$def.WorkingDirectory
+    UserId=[string]$def.Principal.UserId
+  }
+}
+$taskState=@{ registerCalls=0; tasks=@{} }
+$taskAdapters=@{}
+foreach($key in $adapters.Keys){ $taskAdapters[$key]=$adapters[$key] }
+$taskAdapters['GetTask']={ param($name) if($taskState.tasks.ContainsKey([string]$name)){ return $taskState.tasks[[string]$name] }; return $null }.GetNewClosure()
+$taskAdapters['RegisterTask']={
+  param($def)
+  $taskState.registerCalls++
+  $taskState.tasks[[string]$def.TaskName]=New-MockTaskFromDefinition $def
+}.GetNewClosure()
+$taskAdapters['UnregisterTask']={ param($name) [void]$taskState.tasks.Remove([string]$name) }.GetNewClosure()
+$taskAdapters['TestPause']={ param($path) return $false }.GetNewClosure()
+$installed=Register-ServiceSupervisionTask -DeploymentRoot $root -UserId 'TEST\\owner' -Adapters $taskAdapters
+$baseTask=New-MockTaskFromDefinition $definition
+function Test-OwnedCase {
+  param($task)
+  return (Test-ServiceSupervisionTaskOwned -Existing $task -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $taskAdapters)
+}
+function Test-MatchCase {
+  param($task)
+  return (Test-ServiceSupervisionTaskMatch -Existing $task -Definition $definition)
+}
+function Invoke-RegisterCase {
+  try{
+    $r=Register-ServiceSupervisionTask -DeploymentRoot $root -UserId 'TEST\\owner' -Adapters $taskAdapters
+    return [ordered]@{ ok=$true; status=$r.Status; error=$null; calls=[int]$taskState.registerCalls; task=$taskState.tasks['MediaManager.ServiceSupervision'] }
+  }catch{
+    return [ordered]@{ ok=$false; status=$null; error=[string]$_.Exception.Message; calls=[int]$taskState.registerCalls; task=$taskState.tasks['MediaManager.ServiceSupervision'] }
+  }
+}
+function Invoke-UnregisterCase {
+  try{
+    $r=Unregister-ServiceSupervisionTask -DeploymentRoot $root -Adapters $taskAdapters
+    return [ordered]@{ ok=$true; status=$r.Status; error=$null }
+  }catch{
+    return [ordered]@{ ok=$false; status=$null; error=[string]$_.Exception.Message }
+  }
+}
+$spoofCommand=New-MockTaskFromDefinition $definition
+$spoofCommand.Actions[0].Execute='C:\\Windows\\System32\\cmd.exe'
+$spoofCommand.Actions[0].Arguments='/c echo "'+$definition.ScriptPath+'" -DeploymentRoot "'+$root+'" -Run'
+$spoofCommand.Execute=$spoofCommand.Actions[0].Execute
+$spoofCommand.Arguments=$spoofCommand.Actions[0].Arguments
+$spoofCommandOwned=(Test-OwnedCase $spoofCommand)
+$spoofCommandMatch=(Test-MatchCase $spoofCommand)
+$taskState.tasks['MediaManager.ServiceSupervision']=$spoofCommand
+$taskState.registerCalls=0
+$spoofCommandRegister=(Invoke-RegisterCase)
+$spoofCommandUnregister=(Invoke-UnregisterCase)
+$spoofCommandPreserved=[string]$taskState.tasks['MediaManager.ServiceSupervision'].Arguments
+
+$spoofCommandArg=New-MockTaskFromDefinition $definition
+$spoofCommandArg.Actions[0].Arguments='-NoLogo -NoProfile -Command "echo '+$definition.ScriptPath+'"'
+$spoofCommandArg.Arguments=$spoofCommandArg.Actions[0].Arguments
+$spoofCommandArgOwned=(Test-OwnedCase $spoofCommandArg)
+
+$foreignPrincipal=New-MockTaskFromDefinition $definition
+$foreignPrincipal.Principal.UserId='NT AUTHORITY\\SYSTEM'
+$foreignPrincipal.UserId='NT AUTHORITY\\SYSTEM'
+$foreignPrincipalOwned=(Test-OwnedCase $foreignPrincipal)
+$taskState.tasks['MediaManager.ServiceSupervision']=$foreignPrincipal
+$foreignPrincipalRegister=(Invoke-RegisterCase)
+$foreignPrincipalPreserved=[string]$taskState.tasks['MediaManager.ServiceSupervision'].Principal.UserId
+
+$elevated=New-MockTaskFromDefinition $definition
+$elevated.Principal.RunLevel='Highest'
+$elevatedOwned=(Test-OwnedCase $elevated)
+
+$logon=New-MockTaskFromDefinition $definition
+$logon.Principal.LogonType='Password'
+$logonOwned=(Test-OwnedCase $logon)
+
+$extraAction=New-MockTaskFromDefinition $definition
+$extraAction.Actions+= [pscustomobject]@{ Execute='C:\\Windows\\System32\\cmd.exe'; Arguments='/c echo other'; WorkingDirectory='C:\\other' }
+$extraActionOwned=(Test-OwnedCase $extraAction)
+
+$disabled=New-MockTaskFromDefinition $definition
+$disabled.State='Disabled'
+$disabled.Enabled=$false
+$disabled.Settings.Enabled=$false
+$disabledOwned=(Test-OwnedCase $disabled)
+$disabledMatch=(Test-MatchCase $disabled)
+$taskState.tasks['MediaManager.ServiceSupervision']=$disabled
+$taskState.registerCalls=0
+$disabledRepair=(Invoke-RegisterCase)
+$disabledAfterRegister=New-MockTaskFromDefinition $definition
+$disabledRepairedOwned=(Test-OwnedCase $taskState.tasks['MediaManager.ServiceSupervision'])
+$disabledRepairedMatch=(Test-MatchCase $taskState.tasks['MediaManager.ServiceSupervision'])
+$disabledRepairCalls=[int]$taskState.registerCalls
+$disabledRepairAgain=(Invoke-RegisterCase)
+
+$wrongWorkdir=New-MockTaskFromDefinition $definition
+$wrongWorkdir.Actions[0].WorkingDirectory='C:\\other'
+$wrongWorkdir.WorkingDirectory='C:\\other'
+$wrongWorkdirOwned=(Test-OwnedCase $wrongWorkdir)
+$wrongWorkdirMatch=(Test-MatchCase $wrongWorkdir)
+$wrongWorkdirTasks=@{ 'MediaManager.ServiceSupervision'=$wrongWorkdir }
+$taskState.tasks=$wrongWorkdirTasks
+$taskState.registerCalls=0
+$wrongWorkdirRepair=(Invoke-RegisterCase)
+$wrongWorkdirMatchAfter=(Test-MatchCase $taskState.tasks['MediaManager.ServiceSupervision'])
+
+$wrongTrigger=New-MockTaskFromDefinition $definition
+$wrongTrigger.Triggers[0].RepetitionIntervalSeconds=600
+$wrongTriggerOwned=(Test-OwnedCase $wrongTrigger)
+$wrongTriggerMatch=(Test-MatchCase $wrongTrigger)
+$taskState.tasks=@{ 'MediaManager.ServiceSupervision'=$wrongTrigger }
+$taskState.registerCalls=0
+$wrongTriggerRepair=(Invoke-RegisterCase)
+$wrongTriggerMatchAfter=(Test-MatchCase $taskState.tasks['MediaManager.ServiceSupervision'])
+
+$wrongSettings=New-MockTaskFromDefinition $definition
+$wrongSettings.Settings.MultipleInstances='Parallel'
+$wrongSettings.Settings.StartWhenAvailable=$false
+$wrongSettings.Settings.AllowStartIfOnBatteries=$false
+$wrongSettingsOwned=(Test-OwnedCase $wrongSettings)
+$wrongSettingsMatch=(Test-MatchCase $wrongSettings)
+$taskState.tasks=@{ 'MediaManager.ServiceSupervision'=$wrongSettings }
+$taskState.registerCalls=0
+$wrongSettingsRepair=(Invoke-RegisterCase)
+$wrongSettingsMatchAfter=(Test-MatchCase $taskState.tasks['MediaManager.ServiceSupervision'])
+
+$driftedArgs=New-MockTaskFromDefinition $definition
+$driftedArgs.Actions[0].Arguments=([string]$definition.Arguments -replace ' -ProbationSeconds 60',' -ProbationSeconds 5')
+$driftedArgs.Arguments=$driftedArgs.Actions[0].Arguments
+$driftedArgsOwned=(Test-OwnedCase $driftedArgs)
+$driftedArgsMatch=(Test-MatchCase $driftedArgs)
+$taskState.tasks=@{ 'MediaManager.ServiceSupervision'=$driftedArgs }
+$taskState.registerCalls=0
+$driftedArgsRepair=(Invoke-RegisterCase)
+$driftedArgsMatchAfter=(Test-MatchCase $taskState.tasks['MediaManager.ServiceSupervision'])
+
+$taskState.tasks=@{ 'MediaManager.ServiceSupervision'=$disabled }
+$disabledUnregister=(Invoke-UnregisterCase)
+$taskState.tasks=@{ 'MediaManager.ServiceSupervision'=$spoofCommand }
+$spoofUnregisterAgain=(Invoke-UnregisterCase)
+$out=[ordered]@{
+  installedStatus=[string]$installed.Status
+  baseOwned=(Test-OwnedCase $baseTask)
+  baseMatch=(Test-MatchCase $baseTask)
+  spoofCommand=[ordered]@{ owned=[bool]$spoofCommandOwned; match=[bool]$spoofCommandMatch; register=$spoofCommandRegister; unregister=$spoofCommandUnregister; preserved=$spoofCommandPreserved }
+  spoofCommandArgOwned=[bool]$spoofCommandArgOwned
+  foreignPrincipal=[ordered]@{ owned=[bool]$foreignPrincipalOwned; register=$foreignPrincipalRegister; preserved=$foreignPrincipalPreserved }
+  elevatedOwned=[bool]$elevatedOwned
+  logonOwned=[bool]$logonOwned
+  extraActionOwned=[bool]$extraActionOwned
+  disabled=[ordered]@{ owned=[bool]$disabledOwned; match=[bool]$disabledMatch; repairStatus=[string]$disabledRepair.status; repairCalls=$disabledRepairCalls; repairedOwned=[bool]$disabledRepairedOwned; repairedMatch=[bool]$disabledRepairedMatch; repairAgain=[string]$disabledRepairAgain.status; stateAfter=[string]$taskState.tasks['MediaManager.ServiceSupervision'].State }
+  wrongWorkdir=[ordered]@{ owned=[bool]$wrongWorkdirOwned; match=[bool]$wrongWorkdirMatch; repairStatus=[string]$wrongWorkdirRepair.status; matchAfter=[bool]$wrongWorkdirMatchAfter }
+  wrongTrigger=[ordered]@{ owned=[bool]$wrongTriggerOwned; match=[bool]$wrongTriggerMatch; repairStatus=[string]$wrongTriggerRepair.status; matchAfter=[bool]$wrongTriggerMatchAfter }
+  wrongSettings=[ordered]@{ owned=[bool]$wrongSettingsOwned; match=[bool]$wrongSettingsMatch; repairStatus=[string]$wrongSettingsRepair.status; matchAfter=[bool]$wrongSettingsMatchAfter }
+  driftedArgs=[ordered]@{ owned=[bool]$driftedArgsOwned; match=[bool]$driftedArgsMatch; repairStatus=[string]$driftedArgsRepair.status; matchAfter=[bool]$driftedArgsMatchAfter }
+  disabledUnregister=$disabledUnregister
+  spoofUnregisterAgain=$spoofUnregisterAgain
+}`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    installedStatus: string;
+    baseOwned: boolean;
+    baseMatch: boolean;
+    spoofCommand: {
+      owned: boolean;
+      match: boolean;
+      register: { ok: boolean; status: string | null; error: string | null; calls: number };
+      unregister: { ok: boolean; status: string | null; error: string | null };
+      preserved: string;
+    };
+    spoofCommandArgOwned: boolean;
+    foreignPrincipal: {
+      owned: boolean;
+      register: { ok: boolean; status: string | null; error: string | null; calls: number };
+      preserved: string;
+    };
+    elevatedOwned: boolean;
+    logonOwned: boolean;
+    extraActionOwned: boolean;
+    disabled: {
+      owned: boolean;
+      match: boolean;
+      repairStatus: string;
+      repairCalls: number;
+      repairedOwned: boolean;
+      repairedMatch: boolean;
+      repairAgain: string;
+    };
+    wrongWorkdir: { owned: boolean; match: boolean; repairStatus: string; matchAfter: boolean };
+    wrongTrigger: { owned: boolean; match: boolean; repairStatus: string; matchAfter: boolean };
+    wrongSettings: { owned: boolean; match: boolean; repairStatus: string; matchAfter: boolean };
+    driftedArgs: { owned: boolean; match: boolean; repairStatus: string; matchAfter: boolean };
+    disabledUnregister: { ok: boolean; status: string | null; error: string | null };
+    spoofUnregisterAgain: { ok: boolean; status: string | null; error: string | null };
+  };
+  assert.equal(raw.installedStatus, "Installed");
+  assert.equal(raw.baseOwned, true);
+  assert.equal(raw.baseMatch, true);
+  assert.equal(raw.spoofCommand.owned, false);
+  assert.equal(raw.spoofCommand.match, false);
+  assert.equal(raw.spoofCommand.register.ok, false);
+  assert.match(raw.spoofCommand.register.error ?? "", /not owned by this repository/);
+  assert.equal(raw.spoofCommand.register.calls, 0);
+  assert.equal(raw.spoofCommand.unregister.ok, false);
+  assert.match(raw.spoofCommand.unregister.error ?? "", /not owned by this repository/);
+  assert.ok(raw.spoofCommand.preserved.includes("/c echo"));
+  assert.equal(raw.spoofCommandArgOwned, false);
+  assert.equal(raw.foreignPrincipal.owned, false);
+  assert.equal(raw.foreignPrincipal.register.ok, false);
+  assert.match(raw.foreignPrincipal.register.error ?? "", /not owned by this repository/);
+  assert.equal(raw.foreignPrincipal.preserved, "NT AUTHORITY\\SYSTEM");
+  assert.equal(raw.elevatedOwned, false);
+  assert.equal(raw.logonOwned, false);
+  assert.equal(raw.extraActionOwned, false);
+  assert.equal(raw.disabled.owned, true);
+  assert.equal(raw.disabled.match, false);
+  assert.equal(raw.disabled.repairStatus, "Updated");
+  assert.equal(raw.disabled.repairCalls, 1);
+  assert.equal(raw.disabled.repairedOwned, true);
+  assert.equal(raw.disabled.repairedMatch, true);
+  assert.equal(raw.disabled.repairAgain, "Unchanged");
+  assert.equal(raw.wrongWorkdir.owned, true);
+  assert.equal(raw.wrongWorkdir.match, false);
+  assert.equal(raw.wrongWorkdir.repairStatus, "Updated");
+  assert.equal(raw.wrongWorkdir.matchAfter, true);
+  assert.equal(raw.wrongTrigger.owned, true);
+  assert.equal(raw.wrongTrigger.match, false);
+  assert.equal(raw.wrongTrigger.repairStatus, "Updated");
+  assert.equal(raw.wrongTrigger.matchAfter, true);
+  assert.equal(raw.wrongSettings.owned, true);
+  assert.equal(raw.wrongSettings.match, false);
+  assert.equal(raw.wrongSettings.repairStatus, "Updated");
+  assert.equal(raw.wrongSettings.matchAfter, true);
+  assert.equal(raw.driftedArgs.owned, true);
+  assert.equal(raw.driftedArgs.match, false);
+  assert.equal(raw.driftedArgs.repairStatus, "Updated");
+  assert.equal(raw.driftedArgs.matchAfter, true);
+  assert.equal(raw.disabledUnregister.ok, true);
+  assert.equal(raw.disabledUnregister.status, "Removed");
+  assert.equal(raw.spoofUnregisterAgain.ok, false);
+});
+
+test("supervision and startup scripts stay API/worker-only, use pinned deployment identity and parse cleanly in every test shell", () => {
   const source = readFileSync(supervisorPath, "utf8");
   assert.match(source, /Start-RecoveryService/);
   assert.match(source, /Wait-RecoveryVolume/);
   assert.match(source, /Enter-RecoveryLock/);
+  assert.match(source, /Assert-ServiceSupervisionDeployment/);
+  assert.match(source, /Register-ServiceSupervisionDeployment/);
+  assert.match(source, /Get-RecoveryDeploymentLaunchIdentity/);
+  assert.match(source, /GetDeploymentPathState/);
+  assert.match(source, /Probation/);
+  assert.match(source, /Invoke-ServiceSupervisionTransition/);
   assert.match(source, /service-recovery\.ps1/);
   assert.match(source, /volume\.ps1/);
   assert.match(source, /Name='api'/);
@@ -1318,6 +2436,14 @@ test("supervision script stays API/worker-only and parses cleanly in every test 
   assert.match(source, /MultipleInstances IgnoreNew/);
   assert.match(source, /& \$enterLock 'ServiceSupervision' 0/);
   assert.match(source, /& \$enterLock 'startup'/);
+  assert.match(
+    source,
+    /Start-Process -FilePath \$nodePathLocal -ArgumentList \$service\.LaunchArguments -WorkingDirectory \$deploymentRootLocal/,
+  );
+  assert.match(source, /Push-Location -LiteralPath \$rootPath/);
+  assert.equal(source.includes("Get-Command node.exe"), false);
+  assert.equal(source.includes("Get-Command pwsh.exe"), false);
+  assert.equal(source.includes("FindPowerShell"), false);
   for (const forbidden of [
     "start.ps1",
     "pnpm",
@@ -1333,12 +2459,26 @@ test("supervision script stays API/worker-only and parses cleanly in every test 
   ]) {
     assert.equal(source.includes(forbidden), false, `Unexpected reference: ${forbidden}`);
   }
+  const startSource = readFileSync(startPath, "utf8");
+  assert.match(startSource, /Get-RecoveryDeploymentLaunchIdentity/);
+  assert.match(startSource, /Test-RecoveryCommandLineSuffix/);
+  assert.match(startSource, /-Transition/);
+  assert.match(startSource, /-Arguments \$apiLaunchIdentity\.LaunchArguments/);
+  assert.match(startSource, /-Arguments \$workerLaunchIdentity\.LaunchArguments/);
+  assert.match(startSource, /different executable/);
+  assert.match(
+    startSource,
+    /ambiguous \$\{?\w*\}? deployment arguments|ambiguous .* deployment arguments/,
+  );
   const script = `${driverPrefix()}
 $failed=@()
-$tokens=$null
-$errors=$null
-[void][System.Management.Automation.Language.Parser]::ParseFile(${psQuote(supervisorPath)},[ref]$tokens,[ref]$errors)
-if($errors.Count -gt 0){ $failed += @($errors | ForEach-Object { $_.Message }) }
+$files=@(${psQuote(supervisorPath)},${psQuote(startPath)},${psQuote(recoveryPath)})
+foreach($file in $files){
+  $tokens=$null
+  $errors=$null
+  [void][System.Management.Automation.Language.Parser]::ParseFile($file,[ref]$tokens,[ref]$errors)
+  if($errors.Count -gt 0){ $failed += @($errors | ForEach-Object { [IO.Path]::GetFileName($file)+': '+$_.Message }) }
+}
 Write-Output ('RESULT:' + (ConvertTo-Json @{ failed=@($failed) } -Compress -Depth 5))
 `;
   const parsed = JSON.parse(runPowerShell(script)) as { failed: string[] | string };

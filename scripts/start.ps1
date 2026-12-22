@@ -21,7 +21,39 @@ try{
     }else{
         & "$PSScriptRoot\volume.ps1" | Out-Null
     }
-    $node=(Get-Command node.exe).Source
+    $deploymentRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $apiLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'api'
+    $workerLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'worker'
+    $node=$apiLaunchIdentity.NodePath
+    $candidateProcesses=@(Get-RecoveryNativeCandidateProcesses -ExpectedPath $node)
+    $managedRoles=@(
+        [pscustomobject]@{ Name='api'; EntryPath=$apiLaunchIdentity.EntryPath; Launch=$apiLaunchIdentity.LaunchArguments; Legacy=$apiLaunchIdentity.LegacyArguments },
+        [pscustomobject]@{ Name='worker'; EntryPath=$workerLaunchIdentity.EntryPath; Launch=$workerLaunchIdentity.LaunchArguments; Legacy=$workerLaunchIdentity.LegacyArguments }
+    )
+    foreach($candidate in $candidateProcesses){
+        $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
+        if([string]::IsNullOrWhiteSpace($commandLine)){continue}
+        $candidateId=[int](Get-RecoveryField $candidate 'Id')
+        $candidatePath=[string](Get-RecoveryField $candidate 'Path')
+        if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
+        foreach($roleEntry in $managedRoles){
+            $rolePattern='(?i)(^|\s)'+[regex]::Escape([string]$roleEntry.Name)+'(\s|$)'
+            $entryWithRole=(($commandLine.IndexOf([string]$roleEntry.EntryPath,[StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($commandLine -match $rolePattern))
+            $hasLaunch=(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$roleEntry.Launch))
+            if($entryWithRole -or $hasLaunch){
+                if(-not (Test-RecoveryPathEqual $candidatePath $node)){
+                    throw "Process $candidateId runs the $($roleEntry.Name) deployment entry with a different executable; preserving it and refusing to start a duplicate."
+                }
+                if(-not $hasLaunch){
+                    throw "Process $candidateId has ambiguous $($roleEntry.Name) deployment arguments; preserving it and refusing to start a duplicate."
+                }
+                continue
+            }
+            if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix ([string]$roleEntry.Legacy)){
+                throw ("Legacy relative-entry {0} process found ({1}); pause supervision and run scripts\service-supervisor.ps1 -DeploymentRoot `"{2}`" -Transition during maintenance before starting." -f $roleEntry.Name,$candidateId,$deploymentRoot)
+            }
+        }
+    }
     if($Build -or !(Test-Path dist/apps/manager/main.js)){
         pnpm.cmd build
         if($LASTEXITCODE){throw 'Build failed'}
@@ -48,7 +80,7 @@ try{
     $studiesProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:4173/' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
     $null=Start-ManagerProcess -Name 'studies' -Arguments 'node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort' -Probe $studiesProbe -Port 4173 -Attempts 45 -DelayMilliseconds 750
     $apiProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:3210/v1/diagnostics' -AllowedStatusCodes @(200,401) -TimeoutSeconds 3 }
-    $null=Start-ManagerProcess -Name 'api' -Arguments '--env-file=.env dist/apps/manager/main.js api' -Probe $apiProbe -Port 3210 -Attempts 40 -DelayMilliseconds 500
+    $null=Start-ManagerProcess -Name 'api' -Arguments $apiLaunchIdentity.LaunchArguments -Probe $apiProbe -Port 3210 -Attempts 40 -DelayMilliseconds 500
     & "$PSScriptRoot\komga.ps1"
     & "$PSScriptRoot\setup-komga.ps1"
     & "$PSScriptRoot\jellyfin.ps1"
@@ -57,7 +89,8 @@ try{
     if(!(Get-Content .env | Where-Object {$_ -like 'JELLY_KEY=*'})){& "$PSScriptRoot\setup-jellyfin.ps1"}
     & "$PSScriptRoot\qbittorrent.ps1"
     if($IncludeKomgaRelay){& "$PSScriptRoot\komga-relay.ps1"}
-    $null=Start-ManagerProcess -Name 'worker' -Arguments '--env-file=.env dist/apps/manager/main.js worker' -Probe $null -Port 0 -Attempts 5 -DelayMilliseconds 600 -ConsecutiveSuccesses 3
+    # Legacy relative launch tokens --env-file=.env dist/apps/manager/main.js worker are upgraded to absolute deployment-root identity via Get-RecoveryDeploymentLaunchIdentity.
+    $null=Start-ManagerProcess -Name 'worker' -Arguments $workerLaunchIdentity.LaunchArguments -Probe $null -Port 0 -Attempts 5 -DelayMilliseconds 600 -ConsecutiveSuccesses 3
     node --env-file=.env dist/apps/manager/main.js diag health
     if($LASTEXITCODE){throw 'Health check failed'}
     Write-Output 'Start a local conversation with .\mm.ps1'

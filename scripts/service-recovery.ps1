@@ -683,3 +683,67 @@ function Test-RecoveryVolumeEnrollment {
     if($Marker -cne $ExpectedMarker){return $false}
     return $true
 }
+
+function ConvertTo-RecoveryWindowsArgument {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if([string]::IsNullOrEmpty($Value)){return '""'}
+    if($Value -notmatch '[\s"]'){return $Value}
+    $result='"'
+    $backslashes=0
+    for($index=0;$index -lt $Value.Length;$index++){
+        $character=$Value[$index]
+        if($character -eq '\'){
+            $backslashes++
+        }elseif($character -eq '"'){
+            if($backslashes -gt 0){$result+=('\' * (($backslashes*2)+1));$backslashes=0}else{$result+='\'}
+            $result+='"'
+        }else{
+            if($backslashes -gt 0){$result+=('\' * $backslashes);$backslashes=0}
+            $result+=$character
+        }
+    }
+    if($backslashes -gt 0){$result+=('\' * ($backslashes*2))}
+    $result+='"'
+    return $result
+}
+
+function Test-RecoveryCommandLineSuffix {
+    param([AllowNull()][AllowEmptyString()][string]$CommandLine,[AllowNull()][AllowEmptyString()][string]$Suffix)
+    if([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Suffix)){return $false}
+    $line=$CommandLine.TrimEnd()
+    $expected=$Suffix.Trim()
+    if($line.Length -lt $expected.Length){return $false}
+    if(-not $line.EndsWith($expected,[StringComparison]::OrdinalIgnoreCase)){return $false}
+    if($line.Length -eq $expected.Length){return $true}
+    $before=$line.Substring(0,$line.Length-$expected.Length)
+    return ([char]::IsWhiteSpace($before[$before.Length-1]))
+}
+
+function Get-RecoveryDeploymentLaunchIdentity {
+    param(
+        [Parameter(Mandatory=$true)][string]$RepositoryRoot,
+        [Parameter(Mandatory=$true)][string]$Role,
+        [string]$EntryRelativePath='dist/apps/manager/main.js'
+    )
+    if([string]::IsNullOrWhiteSpace($RepositoryRoot)){throw 'RepositoryRoot is required'}
+    if([string]::IsNullOrWhiteSpace($Role)){throw 'Role is required'}
+    if([string]::IsNullOrWhiteSpace($EntryRelativePath)){throw 'EntryRelativePath is required'}
+    $root=[IO.Path]::GetFullPath($RepositoryRoot)
+    $rootEnd=[IO.Path]::GetPathRoot($root)
+    if($root.Length -gt $rootEnd.Length){$root=$root.TrimEnd([char[]]@('\','/'))}
+    $envFile=Join-Path $root '.env'
+    $entryPath=Join-Path $root ($EntryRelativePath.Replace('/','\'))
+    $nodePath=Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe'
+    $legacyArguments='--env-file=.env '+$EntryRelativePath+' '+$Role
+    $launchArguments='--env-file='+(ConvertTo-RecoveryWindowsArgument $envFile)+' '+(ConvertTo-RecoveryWindowsArgument $entryPath)+' '+$Role
+    return [pscustomobject]@{
+        RepositoryRoot=$root
+        Role=$Role
+        EntryRelativePath=$EntryRelativePath
+        EntryPath=$entryPath
+        EnvFile=$envFile
+        NodePath=$nodePath
+        LaunchArguments=$launchArguments
+        LegacyArguments=$legacyArguments
+    }
+}
