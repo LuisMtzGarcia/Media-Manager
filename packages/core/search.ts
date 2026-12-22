@@ -6,6 +6,7 @@ import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal } from "./controls";
 import { isStagingState } from "./staging";
+import { parseStoredMoviePreferences } from "./movie-preferences";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
 
 type Search = Target & {
@@ -50,13 +51,16 @@ export class Searches {
       )
     ).rows as { request: string }[];
   }
-  private async current(id: string) {
-    return (
-      await this.state.pool.query<Search>(
-        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
+  private async current(id: string): Promise<Search | undefined> {
+    const row = (
+      await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
         [id],
       )
     ).rows[0];
+    if (!row) return;
+    const preferences = parseStoredMoviePreferences(row.audio_preference, row.subtitle_preference);
+    return { ...row, ...(preferences ? { preferences } : {}) };
   }
   private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
     return this.state.tx(async (db) => {
@@ -213,7 +217,16 @@ export class Searches {
             : !s.enabled
               ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
               : "";
-    if (prompt) return this.set(s, "review", h.name.slice(0, 100) + " · " + prompt, 86400);
+    const audioNote = (
+      option.decision as { audioPreference?: { label?: string } } | null | undefined
+    )?.audioPreference?.label;
+    if (prompt)
+      return this.set(
+        s,
+        "review",
+        h.name.slice(0, 100) + " · " + prompt + (audioNote ? " · Audio preference: " + audioNote : ""),
+        86400,
+      );
     const rule = offer ? offer.plan : entries.find((g) => digest(JSON.stringify(g)) === h.grant);
     const unit = offer
       ? offer.unit
@@ -300,7 +313,16 @@ export class Searches {
         "update acquisition_steps set state='bound',changed=now() where asset=$1",
         [job.asset],
       );
-      return this.set(s, "transferring", "Verified unit " + unit + " queued for publication.", 1, false);
+      return this.set(
+        s,
+        "transferring",
+        "Verified unit " +
+          unit +
+          " queued for publication." +
+          (audioNote ? " · Audio preference: " + audioNote : ""),
+        1,
+        false,
+      );
     } catch (e) {
       const code = failure(e);
       if (

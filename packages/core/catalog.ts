@@ -97,6 +97,55 @@ export function normalize(s: string) {
     .replace(/&/g, "and")
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
+function stripMovieMarkers(value: string) {
+  let text = value.trim();
+  // Requests append a lowercase kind marker ("... movie"). Do not remove a
+  // capitalized word that belongs to a literal title such as "The Lego Movie".
+  const trailing = text.match(/^(.*\S)\s+([\p{L}]+)\s*$/u);
+  if (
+    trailing &&
+    /^(?:movie|film)$/i.test(trailing[2]) &&
+    /^\p{Ll}/u.test(trailing[2])
+  )
+    text = trailing[1].trim();
+  const leading = text.match(/^(movie|film)\b\s+(.+)$/iu);
+  if (leading && /^\p{Ll}/u.test(leading[1]) && !/^\d/.test(leading[2].trim()))
+    text = leading[2].trim();
+  return text;
+}
+
+function splitReleaseYear(value: string) {
+  const now = new Date().getUTCFullYear();
+  let text = value;
+  let year: number | undefined;
+  const parenthesized = text.match(/[\(\[]\s*((?:18|19|20)\d{2})\s*[\)\]]/);
+  if (parenthesized?.index !== undefined) {
+    const candidate = Number(parenthesized[1]);
+    const without = (
+      text.slice(0, parenthesized.index) +
+      " " +
+      text.slice(parenthesized.index + parenthesized[0].length)
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (candidate >= 1870 && candidate <= now && without) {
+      year = candidate;
+      text = without;
+    }
+  }
+  if (year === undefined) {
+    const trailing = text.match(/^(.*\S)\s+((?:18|19|20)\d{2})\s*$/);
+    if (trailing) {
+      const candidate = Number(trailing[2]);
+      if (candidate >= 1870 && candidate <= now) {
+        year = candidate;
+        text = trailing[1].trim();
+      }
+    }
+  }
+  return { query: text.replace(/^[\s,;:.!?-]+|[\s,;:.!?-]+$/g, "").trim(), year };
+}
+
 export function parse(text: string) {
   const kind: Kind | undefined = /\bcomic(?: ?book)?\b/i.test(text)
     ? "comic"
@@ -111,14 +160,14 @@ export function parse(text: string) {
             : /\btv show\b/i.test(text)
               ? "tv"
               : undefined;
-  const year = Number(text.match(/\b(?:19|20)\d{2}\b/)?.[0]) || undefined;
-  const query = text
-    .replace(/^(?:please )?(?:download|get|find|fetch|add)\s+(?:the )?/i, "")
-    .replace(
-      /\b(?:the )?(?:comic(?: ?book)?|manga|anime movie|movie|anime|tv show|(?:19|20)\d{2})\b/gi,
-      "",
-    )
-    .trim();
+  let value = text.replace(/^(?:please )?(?:download|get|find|fetch|add)\s+(?:the )?/i, "");
+  if (kind === "movie") value = stripMovieMarkers(value);
+  else
+    value = value.replace(
+      /\b(?:the )?(?:comic(?: ?book)?|manga|anime movie|movie|anime|tv show)\b/gi,
+      " ",
+    );
+  const { query, year } = splitReleaseYear(value.replace(/\s+/g, " ").trim());
   return { query, kind, year };
 }
 export function sample(t: Title, season = 1, full = false) {
@@ -147,15 +196,16 @@ export function distance(left: string, right: string) {
   }
   return row[right.length];
 }
+const titleKey = (value: string) => normalize(value.replace(/^(?:the|a|an)\s+/i, ""));
 export function resolve(text: string, items = catalog) {
   const { query, kind, year } = parse(text);
-  const needle = normalize(query);
+  const needle = titleKey(query);
   if (!needle || needle.length > 120) return [];
   return items
     .filter((t) => (!kind || t.kind === kind) && (!year || t.year === year))
     .map((t) => ({
       t,
-      delta: Math.min(...[t.name, ...t.aliases].map((x) => distance(needle, normalize(x)))),
+      delta: Math.min(...[t.name, ...t.aliases].map((x) => distance(needle, titleKey(x)))),
     }))
     .filter((x) => x.delta <= Math.floor(needle.length * 0.22))
     .sort((a, b) => a.delta - b.delta || a.t.year - b.t.year)

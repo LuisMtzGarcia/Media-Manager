@@ -1,4 +1,5 @@
 import type { Title } from "./catalog";
+import type { AudioPreferenceResult } from "./movie-preferences";
 
 // Optional release evidence supplied by providers or authorized manifests.
 // Subtitle availability is intentionally absent: quality never depends on it.
@@ -50,6 +51,7 @@ export type RankingEvidence = {
   proxyOrigin: "bitrate" | "size" | "missing";
   missing: string[];
   cut: CutEvidence;
+  audioPreference?: AudioPreferenceResult;
 };
 
 export type RankingExplanation = {

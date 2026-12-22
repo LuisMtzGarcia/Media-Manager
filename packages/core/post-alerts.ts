@@ -30,16 +30,21 @@ export function postAlertBody(
   request: string,
   state: PostAlertState,
   code?: string | null,
-  options?: { subtitlesPending?: boolean },
+  options?: { subtitlesPending?: boolean; audioPreference?: string },
 ) {
   const id = safeRequest(request);
-  if (state === "handed")
+  if (state === "handed") {
+    const audioNote = options?.audioPreference
+      ? " Audio preference: " + options.audioPreference.slice(0, 180)
+      : "";
     return (
       id +
       (options?.subtitlesPending
         ? " · Post-transfer checks passed · handed off for library import; subtitles pending for English and Spanish and will be sought later. Not yet available in the library; library scan and availability notice are still pending."
-        : " · Post-transfer verification passed · handed off for library import. Not yet available in the library; library scan and availability notice are still pending.")
+        : " · Post-transfer verification passed · handed off for library import. Not yet available in the library; library scan and availability notice are still pending.") +
+      audioNote
     );
+  }
   if (state === "held") {
     const safe = safeCode(code);
     return (
@@ -80,6 +85,7 @@ export async function insertPostAlert(
   kind: PostAlertState,
   code: string | null = null,
   subtitlesPending = false,
+  audioPreference?: string,
 ) {
   await state.pool.query(
     `insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)
@@ -93,7 +99,13 @@ export async function insertPostAlert(
        and s.phase not in ('cancelled','expired')
        and r.actor is not null and r.actor<>''
      on conflict do nothing`,
-    [asset, postAlertBody(request, kind, code, { subtitlesPending }), request, kind, code],
+    [
+      asset,
+      postAlertBody(request, kind, code, { subtitlesPending, audioPreference }),
+      request,
+      kind,
+      code,
+    ],
   );
 }
 

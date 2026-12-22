@@ -2,6 +2,11 @@ import { readFile, readdir } from "node:fs/promises";
 import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
 import { bind, evidence, requiredLanguages, type RequiredLanguage, verifiedTracks } from "./intake";
+import {
+  evaluateMovieAudioPreference,
+  normalizeMovieAudio,
+  type AudioPreferenceResult,
+} from "./movie-preferences";
 import { log } from "./log";
 import { dismissPostAlerts, insertPostAlert, suppressStalePostAlerts } from "./post-alerts";
 import { inspectVideo } from "./video";
@@ -64,6 +69,8 @@ type Row = {
   accepted: boolean;
   pack: boolean;
   trusted: boolean;
+  audio_preference?: string | null;
+  subtitle_preference?: string | null;
   post_state: string | null;
   post_path: string | null;
   post_index: number | string | null;
@@ -147,10 +154,15 @@ export type EvidenceDoc = {
     languages?: RequiredLanguage[];
     tracks?: SubtitleTrack[];
   } | null;
+  audioPreference?: AudioPreferenceResult;
 };
 
 function subtitlesPending(evidence: Partial<EvidenceDoc> | null | undefined) {
   return evidence?.subtitle?.status === "pending";
+}
+
+function audioPreferenceNote(evidence: Partial<EvidenceDoc> | null | undefined) {
+  return evidence?.audioPreference?.label || undefined;
 }
 
 type Selection = {
@@ -171,6 +183,7 @@ const SELECT_FIELDS = `select a.asset as asset,a.request as request,a.key as key
   s.phase as phase,s.expires<=now() as expired,s.attempt as attempt,
   s.revision as srevision,s.enabled as enabled,
   r.actor as actor,r.title as title_id,r.season as season,r.units as units,
+  r.audio_preference as audio_preference,r.subtitle_preference as subtitle_preference,
   ast.unit as unit,ast.title as asset_title,ast.season as asset_season,ast.state as asset_state,
   t.data as title_data,d.release as release,d.decision as decision,d.attempt as dattempt,
   d.rejected as rejected,d.accepted as accepted,d.pack as pack,
@@ -570,7 +583,12 @@ export class PostTransfer {
     await insertPostAlert(this.state, asset, request, "held", code);
   }
 
-  private async handed(asset: string, request: string, subtitlesArePending = false) {
+  private async handed(
+    asset: string,
+    request: string,
+    subtitlesArePending = false,
+    audioPreference?: string,
+  ) {
     await this.state.pool.query(
       "update post_transfers set state='handed',error=null,handed_at=now(),changed=now() where asset=$1",
       [asset],
@@ -580,7 +598,15 @@ export class PostTransfer {
       [asset],
     );
     await dismissPostAlerts(this.state, asset, { state: "handed", code: null });
-    await insertPostAlert(this.state, asset, request, "handed", null, subtitlesArePending);
+    await insertPostAlert(
+      this.state,
+      asset,
+      request,
+      "handed",
+      null,
+      subtitlesArePending,
+      audioPreference,
+    );
   }
 
   private async stopped(asset: string, code: string, touchStep: boolean) {
@@ -733,7 +759,7 @@ export class PostTransfer {
     const asset = await this.assetState(row.asset);
     if (asset.state !== "needs_source") {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
         return;
       }
       const reason = this.stopReason(row);
@@ -745,7 +771,7 @@ export class PostTransfer {
     }
     if (asset.source_hash) {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
         return;
       }
       throw new HoldError("CONFLICT", "existing source differs");
@@ -919,6 +945,21 @@ export class PostTransfer {
     };
     await this.setEvidence(row.asset, post, evidenceDoc);
     if (!quality.ok) throw new HoldError(quality.code ?? "QUALITY_REVIEW", quality.detail ?? undefined);
+    const requestedAudio = normalizeMovieAudio(row.audio_preference);
+    if (requestedAudio) {
+      const audioPreference = evaluateMovieAudioPreference(requestedAudio, {
+        name: row.release?.name,
+        description: row.release?.description,
+        probed: technical.audio,
+      });
+      if (
+        audioPreference.state !== "none" &&
+        JSON.stringify(evidenceDoc.audioPreference ?? null) !== JSON.stringify(audioPreference)
+      ) {
+        evidenceDoc = { ...evidenceDoc, audioPreference };
+        await this.setEvidence(row.asset, post, evidenceDoc);
+      }
+    }
 
     const subtitle = await this.subtitle(hash, technical.duration);
     if (JSON.stringify(evidenceDoc.subtitle ?? null) !== JSON.stringify(subtitle.evidence ?? null)) {
@@ -951,7 +992,7 @@ export class PostTransfer {
     const currentAsset = await this.assetState(row.asset);
     if (currentAsset.state !== "needs_source") {
       if (currentAsset.source_hash === hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
         return;
       }
       throw new HoldError("CONFLICT", "asset no longer awaits a source");
@@ -996,7 +1037,7 @@ export class PostTransfer {
       const code = errorCode(error, "HANDOFF_FAILED");
       const current = await this.assetState(row.asset);
       if (current.state !== "needs_source" && current.source_hash === hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence));
+        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
         return;
       }
       if (code === "SEARCH_CHANGED") {
@@ -1037,7 +1078,12 @@ export class PostTransfer {
         throw new HoldError(code);
       throw new HoldError("HANDOFF_FAILED", code);
     }
-    await this.handed(row.asset, row.request, pendingSubtitles);
+    await this.handed(
+      row.asset,
+      row.request,
+      pendingSubtitles,
+      audioPreferenceNote(post.evidence),
+    );
   }
 
   private async release(lock: { db?: PoolClient } | null) {
