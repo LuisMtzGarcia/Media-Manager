@@ -44,7 +44,15 @@ function replaceProperty<T extends object, K extends keyof T>(target: T, key: K,
   return () => Object.defineProperty(target, key, { value: old, configurable: true, writable: true });
 }
 
-type RequestRow = { id: string; actor: string; title: string; season: number; units: number[] };
+type RequestRow = {
+  id: string;
+  actor: string;
+  title: string;
+  season: number;
+  units: number[];
+  audio_preference?: string | null;
+  subtitle_preference?: string | null;
+};
 type SearchRow = {
   request: string;
   phase: string;
@@ -285,6 +293,8 @@ class MemoryDB {
       title_id: req.title,
       season: req.season,
       units: [...req.units],
+      audio_preference: req.audio_preference ?? null,
+      subtitle_preference: req.subtitle_preference ?? null,
       unit: this.assets.get(step.asset)!.unit,
       asset_title: this.assets.get(step.asset)!.title,
       asset_season: this.assets.get(step.asset)!.season,
@@ -2369,6 +2379,49 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
   await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
   assert.equal(env.db.alerts.length, beforeHanded);
   assert.equal(pending().length, 1);
+});
+
+test("post-transfer probes verify requested movie audio and surface mismatch or unknown without waiting for subtitles", async (t) => {
+  const mismatch = fixture(t, {
+    subtitles: false,
+    probe: () => ({ audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }] }),
+  });
+  mismatch.db.requests.get(REQ)!.audio_preference = "Spanish";
+  mismatch.db.requests.get(REQ)!.subtitle_preference = "English";
+  await mismatch.post.reconcile();
+  const mismatchPost = mismatch.db.post.get(ASSET)!;
+  assert.equal(mismatchPost.state, "handed");
+  assert.equal(mismatch.db.assets.get(ASSET)!.state, "queued");
+  assert.equal(
+    (mismatchPost.evidence as Record<string, unknown>).audioPreference &&
+      ((mismatchPost.evidence as Record<string, unknown>).audioPreference as Record<string, unknown>)
+        .state,
+    "mismatch",
+  );
+  const mismatchAlert = mismatch.db.alerts.filter((a) => a.sent === null).at(-1);
+  assert.ok(mismatchAlert);
+  assert.match(mismatchAlert.body, /Audio preference: Spanish audio mismatch \(probed streams: English\)/);
+  assert.match(mismatchAlert.body, /subtitles pending for English and Spanish and will be sought later/);
+
+  const matched = fixture(t, {
+    subtitles: false,
+    probe: () => ({ audio: [{ language: "spa", codec: "aac", delivery: "no verified Atmos" }] }),
+  });
+  matched.db.requests.get(REQ)!.audio_preference = "Spanish";
+  await matched.post.reconcile();
+  const matchedAlert = matched.db.alerts.filter((a) => a.sent === null).at(-1);
+  assert.ok(matchedAlert);
+  assert.match(matchedAlert.body, /Audio preference: Spanish audio matched \(probed streams: Spanish\)/);
+
+  const original = fixture(t, {
+    subtitles: false,
+    probe: () => ({ audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }] }),
+  });
+  original.db.requests.get(REQ)!.audio_preference = "original";
+  await original.post.reconcile();
+  const originalAlert = original.db.alerts.filter((a) => a.sent === null).at(-1);
+  assert.ok(originalAlert);
+  assert.match(originalAlert.body, /Audio preference: Original audio unknown/);
 });
 
 test("post-transfer hold notifications contain only fixed safe text and actionable codes", async (t) => {

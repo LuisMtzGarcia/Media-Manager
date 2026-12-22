@@ -2,6 +2,12 @@ import { digest } from "./state";
 import { catalog, normalize, type Title } from "./catalog";
 import { packChapters } from "./book-feed-match";
 import {
+  audioPreferenceRank,
+  evaluateMovieAudioPreference,
+  type AudioPreferenceResult,
+  type MoviePreferences,
+} from "./movie-preferences";
+import {
   checkMovieTitle,
   parseReleaseEvidence,
   rankMovieRelease,
@@ -15,6 +21,7 @@ export type Target = {
   edition?: string;
   requested?: number[];
   volumes?: Map<string, { first: number; last: number; number: number }>;
+  preferences?: MoviePreferences;
 };
 export type Hit = {
   provider: string;
@@ -41,6 +48,9 @@ export type Hit = {
   description?: string;
   edition?: string;
   runtimeMinutes?: number;
+  // Structured audio evidence supplied by an authorized/probed source.
+  audioLanguages?: string[];
+  originalAudio?: boolean;
 };
 export type Verdict = {
   key: string;
@@ -50,6 +60,7 @@ export type Verdict = {
   reasons: string[];
   quality: number;
   ranking: RankingExplanation;
+  audioPreference?: AudioPreferenceResult;
 };
 // Indexers often normalize titles to plain words. Keep one bounded movie
 // variant that drops internal apostrophes and turns commas into word spaces.
@@ -252,6 +263,29 @@ function inspect(target: Target, h: Hit): Verdict {
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
   const qualityInfo = qualityDetails(h, t, target.edition);
+  const audioPreference =
+    t.kind === "movie" && target.preferences?.audio
+      ? evaluateMovieAudioPreference(target.preferences.audio, {
+          name: h.name,
+          description: h.description,
+          audioLanguages: h.audioLanguages,
+          originalAudio: h.originalAudio,
+        })
+      : undefined;
+  if (audioPreference && audioPreference.state !== "none") {
+    qualityInfo.ranking = {
+      ...qualityInfo.ranking,
+      summary: qualityInfo.ranking.summary + " · audio preference: " + audioPreference.label,
+      ...(qualityInfo.ranking.evidence
+        ? {
+            evidence: {
+              ...qualityInfo.ranking.evidence,
+              audioPreference,
+            },
+          }
+        : {}),
+    };
+  }
   const cut = qualityInfo.ranking.evidence?.cut;
   const savedCut =
     t.kind === "movie" &&
@@ -403,6 +437,8 @@ function inspect(target: Target, h: Hit): Verdict {
       if (!reasons.includes("ambiguous alternate cut")) reasons.push("ambiguous alternate cut");
     } else if (cut.state === "unknown") reasons.push("requested edition not confirmed");
   }
+  if (audioPreference && audioPreference.state !== "none")
+    reasons.push("audio preference: " + audioPreference.label);
   reasons.push("ranking: " + qualityInfo.ranking.summary);
   return {
     hit: h,
@@ -412,6 +448,7 @@ function inspect(target: Target, h: Hit): Verdict {
     quality: qualityInfo.quality,
     ranking: qualityInfo.ranking,
     reasons,
+    ...(audioPreference && audioPreference.state !== "none" ? { audioPreference } : {}),
   };
 }
 export function decide(t: Target, hits: Hit[]) {
@@ -427,6 +464,8 @@ export function decide(t: Target, hits: Hit[]) {
         Number(!!b.units.length) - Number(!!a.units.length) ||
         Number(a.hit.seeds === 0) - Number(b.hit.seeds === 0) ||
         b.quality - a.quality ||
+        // Audio preference breaks only otherwise equal movie quality; it never changes quality.
+        (movie ? audioPreferenceRank(b.audioPreference) - audioPreferenceRank(a.audioPreference) : 0) ||
         // Movies choose edition and quality first; an existing grant only breaks equal-quality ties.
         (movie ? weight[a.outcome] - weight[b.outcome] : 0) ||
         b.units.length - a.units.length ||

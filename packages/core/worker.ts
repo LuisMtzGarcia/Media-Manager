@@ -21,6 +21,11 @@ import { Requests } from "./requests";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { Komga, type Library } from "./komga";
+import {
+  evaluateMovieAudioPreference,
+  normalizeMovieAudio,
+  probedAudioLanguages,
+} from "./movie-preferences";
 export type Notify = (actor: string, text: string, id: string) => Promise<void>;
 const reserve = 16 * 1024 ** 2;
 export class Pipeline {
@@ -221,7 +226,21 @@ export class Pipeline {
                 evidence: a.evidence,
               });
           }
-          const body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
+          let body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
+          const requestedAudio = normalizeMovieAudio(r.audio_preference);
+          if (requestedAudio && r.data.kind === "movie") {
+            const reports = await db.query(
+              "select report from assets where title=$1 and season=$2 and unit=any($3)",
+              [r.title, r.season, r.units],
+            );
+            const probed = reports.rows.flatMap((row) =>
+              probedAudioLanguages(
+                row.report as { audio?: Array<{ language?: string }> } | null | undefined,
+              ),
+            );
+            const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
+            if (audio.state !== "none") body += " · Audio preference: " + audio.label;
+          }
           if (r.actor !== "local") {
             if (!this.notify) return;
             await this.notify(r.actor, body, id);

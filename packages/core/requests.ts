@@ -523,7 +523,24 @@ export class Requests {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
     const notes = preferenceNotes(o.preference);
-    const scheduled = await scheduleUnits(db, t, actor, o.season, o.units, o.follow);
+    const stored = o.preference
+      ? {
+          ...(o.preference.audio ? { audio: o.preference.audio } : {}),
+          ...(o.preference.subtitleLanguage
+            ? { subtitles: o.preference.subtitleLanguage }
+            : {}),
+        }
+      : undefined;
+    const scheduled = await scheduleUnits(
+      db,
+      t,
+      actor,
+      o.season,
+      o.units,
+      o.follow,
+      false,
+      stored && Object.keys(stored).length ? stored : undefined,
+    );
     if (!scheduled.units.length)
       return {
         text: "Already requested." + (o.follow ? " Monitoring enabled." : "") + notes,

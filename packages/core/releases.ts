@@ -8,6 +8,7 @@ import { AnimeMetadata } from "./anime";
 import { bounded } from "./providers";
 import { coverage } from "./books";
 import { log } from "./log";
+import type { MoviePreferences } from "./movie-preferences";
 const number = z.number().int().positive().max(100000);
 const edition = z
   .object({
@@ -103,6 +104,7 @@ export async function scheduleUnits(
   candidates: number[],
   follow: boolean,
   enableSearch = false,
+  preference?: MoviePreferences,
 ): Promise<ScheduledUnits> {
   const key = [actor, t.id, season];
   await db.query(
@@ -122,11 +124,15 @@ export async function scheduleUnits(
   );
   const status = t.generated || isXkcd(t) ? "queued" : "needs_source";
   if (!units.length) return { units, available: [], discover: false, status };
+  const audio = t.kind === "movie" ? preference?.audio : undefined;
+  const subtitles = t.kind === "movie" ? preference?.subtitles : undefined;
   const request = (
-    await db.query("insert into requests(actor,title,season,units) values($1,$2,$3,$4) returning id", [
-      ...key,
-      units,
-    ])
+    await db.query(
+      audio || subtitles
+        ? "insert into requests(actor,title,season,units,audio_preference,subtitle_preference) values($1,$2,$3,$4,$5,$6) returning id"
+        : "insert into requests(actor,title,season,units) values($1,$2,$3,$4) returning id",
+      audio || subtitles ? [...key, units, audio ?? null, subtitles ?? null] : [...key, units],
+    )
   ).rows[0].id as string;
   await db.query(
     "insert into assets(title,season,unit,state) select $1,$2,n,$4 from unnest($3::int[]) n on conflict do nothing",
