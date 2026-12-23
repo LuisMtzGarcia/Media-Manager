@@ -194,6 +194,42 @@ test("authorized PixelDrain wins comparable eligible source ranking while anonym
   }
 });
 
+test("PixelDrain distinguishes official 403 quota from auth and applies 429 backoff code", async () => {
+  const previous = process.env.PIXELDRAIN_API_KEY;
+  process.env.PIXELDRAIN_API_KEY = "synthetic-quota-key";
+  try {
+    const cases: [number, Record<string, unknown>, string][] = [
+      [403, { success: false, value: "download_limit_exceeded" }, "PIXELDRAIN_QUOTA"],
+      [403, { success: false, value: "transfer_limit_exceeded" }, "PIXELDRAIN_QUOTA"],
+      [403, { success: false, value: "max_concurrent_downloads" }, "PIXELDRAIN_QUOTA"],
+      [403, { success: false, value: "key_permission_denied" }, "PIXELDRAIN_AUTH"],
+      [403, { success: false, value: "forbidden" }, "PIXELDRAIN_AUTH"],
+      [401, { success: false, value: "unauthorized" }, "PIXELDRAIN_AUTH"],
+      [429, { success: false, value: "ip_rate_limit_reached" }, "RATE_LIMIT"],
+    ];
+    for (const [status, body, error] of cases) {
+      for (const mode of ["info", "file"] as const) {
+        let calls = 0;
+        const src = new PixelDrain("Abcd1234", async (_input, init) => {
+          calls++;
+          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer synthetic-quota-key");
+          assert.equal(init?.redirect, "error");
+          return Response.json(body, { status });
+        });
+        await assert.rejects(
+          mode === "info" ? src.inspect() : src.range(0, signal),
+          new RegExp(error),
+          `${status} ${String(body.value)} ${mode}`,
+        );
+        assert.equal(calls, 1, "no anonymous or secondary retry");
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
+    else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
 test("qBittorrent magnet and torrent submissions are stopped and scoped", async () => {
   const old = process.env.QBIT_SID;
   process.env.QBIT_SID = "test";

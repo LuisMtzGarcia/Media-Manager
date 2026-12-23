@@ -17,6 +17,7 @@ import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
 import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
+import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
 import type { Job } from "./search";
 
 export type BookKind = "comic" | "manga";
@@ -972,6 +973,17 @@ export class BookAcquisition {
         try {
           info = await this.pixelInfo(id);
         } catch (e) {
+          if (
+            e instanceof Error &&
+            [
+              "PIXELDRAIN_AUTH",
+              "PIXELDRAIN_QUOTA",
+              "PIXELDRAIN_REDIRECT",
+              "RATE_LIMIT",
+              "PIXELDRAIN_BUDGET",
+            ].includes(e.message)
+          )
+            throw e;
           if (e instanceof Error && e.message === "BAD_MANIFEST") invalid = true;
           last = e;
           continue;
@@ -1001,7 +1013,11 @@ export class BookAcquisition {
         });
         if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1 || st.size > total))
           throw Error("UNSAFE_PATH");
+        const budgetKey = "pixeldrain:book:" + key;
+        let budgetHeld = false;
         try {
+          await reservePixelDrainBudget(this.state, { key: budgetKey, bytes: total });
+          budgetHeld = true;
           const fd = await open(part, "a+");
           try {
             await resume(
@@ -1029,8 +1045,24 @@ export class BookAcquisition {
             await this.quarantine(sha256, data);
             throw Error("CHECKSUM");
           }
+          await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes: total }).catch(
+            () => undefined,
+          );
+          budgetHeld = false;
           return { data, bytes: data.length };
         } catch (e) {
+          if (budgetHeld) {
+            const usedBytes = Math.min(
+              total,
+              await lstat(part)
+                .then((value) => value.size)
+                .catch(() => 0),
+            );
+            await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes }).catch(
+              () => undefined,
+            );
+            budgetHeld = false;
+          }
           if (
             signal.aborted ||
             e === undefined ||
@@ -1041,6 +1073,8 @@ export class BookAcquisition {
                 "UNSAFE_PATH",
                 "PIXELDRAIN_AUTH",
                 "PIXELDRAIN_REDIRECT",
+                "PIXELDRAIN_QUOTA",
+                "PIXELDRAIN_BUDGET",
               ].includes(e.message))
           )
             throw e;
@@ -1056,6 +1090,9 @@ export class BookAcquisition {
           "QUARANTINED",
           "PIXELDRAIN_AUTH",
           "PIXELDRAIN_REDIRECT",
+          "PIXELDRAIN_QUOTA",
+          "RATE_LIMIT",
+          "PIXELDRAIN_BUDGET",
         ].includes(last.message)
       )
         throw last;

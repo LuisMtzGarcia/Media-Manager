@@ -446,6 +446,8 @@ export class Searches {
           "LOW_SPACE",
           "VOLUME_OFFLINE",
           "RATE_LIMIT",
+          "PIXELDRAIN_BUDGET",
+          "PIXELDRAIN_QUOTA",
           "TRANSFER_BUSY",
           "QBIT_CONFIG",
           "MEGA_CONFIG",
@@ -455,7 +457,9 @@ export class Searches {
           s,
           "transferring",
           code + " · retry pending",
-          code === "RATE_LIMIT" ? 3600 : 300,
+          code === "RATE_LIMIT" || code === "PIXELDRAIN_BUDGET" || code === "PIXELDRAIN_QUOTA"
+            ? 3600
+            : 300,
         );
       if (["TRANSFER_INTERRUPTED", "PROVIDER_HTTP", "INTERRUPTED"].includes(code)) {
         const updated = await this.state.pool.query(

@@ -7,6 +7,7 @@ import { releases } from "./listings";
 import { inspectBook } from "./books";
 import { bounded } from "./providers";
 import type { Kind } from "./catalog";
+import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
 export interface Candidate {
   name: string;
   bytes: number;
@@ -40,9 +41,45 @@ export async function pixelDrainFetch(
       : {},
   );
   const response = await http(url, { ...init, headers, redirect: "error" });
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 429) {
     await response.body?.cancel();
-    throw Error("PIXELDRAIN_AUTH");
+    throw Error("RATE_LIMIT");
+  }
+  if (response.status === 401 || response.status === 403) {
+    let value = "";
+    if (response.status === 403) {
+      try {
+        const reader = response.body?.getReader();
+        if (reader) {
+          const chunks: Uint8Array[] = [];
+          let bytes = 0;
+          for (;;) {
+            const { done, value: chunk } = await reader.read();
+            if (done) break;
+            bytes += chunk.length;
+            if (bytes > 65536) break;
+            chunks.push(chunk);
+          }
+          await reader.cancel();
+          const parsed = JSON.parse(Buffer.concat(chunks).toString()) as { value?: unknown };
+          if (typeof parsed.value === "string") value = parsed.value;
+        } else {
+          await response.body?.cancel();
+        }
+      } catch {
+        value = "";
+      }
+    } else {
+      await response.body?.cancel();
+    }
+    const quota = new Set([
+      "download_limit_exceeded",
+      "transfer_limit_exceeded",
+      "max_concurrent_downloads",
+      "ip_download_limited_captcha_required",
+      "file_rate_limited_captcha_required",
+    ]);
+    throw Error(quota.has(value) ? "PIXELDRAIN_QUOTA" : "PIXELDRAIN_AUTH");
   }
   if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel();
@@ -210,8 +247,13 @@ export async function authorizedBook(
     });
     if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1)) throw Error("UNSAFE_PATH");
     capacity((await storage.verify()).free, total * 3);
+    const partBytes = async () =>
+      lstat(part)
+        .then((value) => value.size)
+        .catch(() => 0);
     for (const src of sources.slice(0, 3)) {
       signal.throwIfAborted();
+      let budgetKey: string | undefined;
       try {
         const info = await src.inspect();
         if (
@@ -221,6 +263,11 @@ export async function authorizedBook(
             .endsWith("." + (archive ?? "cbz"))
         )
           throw Error("BAD_MANIFEST");
+        if (src instanceof PixelDrain) {
+          const key = "pixeldrain:authorized:" + hash;
+          await reservePixelDrainBudget(state, { key, bytes: total });
+          budgetKey = key;
+        }
         const fd = await open(part, "a+");
         try {
           await resume(
@@ -240,8 +287,21 @@ export async function authorizedBook(
         } finally {
           await fd.close();
         }
+        if (budgetKey) {
+          await finalizePixelDrainBudget(state, { key: budgetKey, usedBytes: total }).catch(
+            () => undefined,
+          );
+          budgetKey = undefined;
+        }
         break;
       } catch (e) {
+        if (budgetKey) {
+          const usedBytes = Math.min(total, await partBytes());
+          await finalizePixelDrainBudget(state, { key: budgetKey, usedBytes }).catch(
+            () => undefined,
+          );
+          budgetKey = undefined;
+        }
         if (
           signal.aborted ||
           e === undefined ||
@@ -252,6 +312,8 @@ export async function authorizedBook(
               "UNSAFE_PATH",
               "PIXELDRAIN_AUTH",
               "PIXELDRAIN_REDIRECT",
+              "PIXELDRAIN_QUOTA",
+              "PIXELDRAIN_BUDGET",
             ].includes(e.message))
         )
           throw e;

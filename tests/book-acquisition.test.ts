@@ -253,9 +253,64 @@ function fakeBookState(
   };
   const sources: unknown[][] = [];
   const approvals: unknown[][] = [];
+  const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
   const query = async (sqlText: string, params: unknown[] = []) => {
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
     const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
+    if (sql.startsWith("delete from pixeldrain_budget where expires_at <= $1")) {
+      const nowValue = params[0] as Date;
+      let removed = 0;
+      for (const [key, row] of budgetRows)
+        if (row.expires_at.getTime() <= nowValue.getTime()) {
+          budgetRows.delete(key);
+          removed++;
+        }
+      return ok([], removed);
+    }
+    if (sql.startsWith("select bytes,expires_at from pixeldrain_budget where key=$1")) {
+      const row = budgetRows.get(String(params[0]));
+      return row ? ok([{ bytes: row.bytes, expires_at: row.expires_at }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("select coalesce(sum(bytes),0)::bigint as total from pixeldrain_budget")) {
+      let total = 0;
+      for (const row of budgetRows.values()) total += row.bytes;
+      return ok([{ total }], 1);
+    }
+    if (sql.startsWith("insert into pixeldrain_budget(key,bytes,expires_at")) {
+      budgetRows.set(String(params[0]), {
+        bytes: Number(params[1]),
+        expires_at: params[2] as Date,
+      });
+      return ok([], 1);
+    }
+    if (sql.startsWith("update pixeldrain_budget set expires_at=$2,updated_at=$3 where key=$1")) {
+      const row = budgetRows.get(String(params[0]));
+      if (!row) return ok([], 0);
+      const expires = params[1] as Date;
+      if (expires.getTime() > row.expires_at.getTime()) row.expires_at = expires;
+      return ok([], 1);
+    }
+    if (sql.startsWith("update pixeldrain_budget set bytes=$2,expires_at=greatest")) {
+      const row = budgetRows.get(String(params[0]));
+      if (!row) return ok([], 0);
+      row.bytes = Number(params[1]);
+      const expires = params[2] as Date;
+      if (expires.getTime() > row.expires_at.getTime()) row.expires_at = expires;
+      return ok([], 1);
+    }
+    if (sql.startsWith("select bytes from pixeldrain_budget where key=$1")) {
+      const row = budgetRows.get(String(params[0]));
+      return row ? ok([{ bytes: row.bytes }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("delete from pixeldrain_budget where key=$1")) {
+      return ok([], budgetRows.delete(String(params[0])) ? 1 : 0);
+    }
+    if (sql.startsWith("update pixeldrain_budget set bytes=$2,updated_at=$3 where key=$1")) {
+      const row = budgetRows.get(String(params[0]));
+      if (!row) return ok([], 0);
+      row.bytes = Number(params[1]);
+      return ok([], 1);
+    }
     if (sql.startsWith("select data from titles where id=$1"))
       return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
     if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
@@ -396,7 +451,7 @@ function fakeBookState(
       }
     },
   } as unknown as State;
-  return { state, asset, step, sources, approvals, request, key, search, discovery, title };
+  return { state, asset, step, sources, approvals, request, key, search, discovery, title, budgetRows };
 }
 
 function sharedBookState(title: Title, release: Record<string, unknown>, units: number[]) {
@@ -1313,7 +1368,7 @@ class SearchMemory {
   async event() {}
 }
 
-function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[] } = {}) {
+function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[]; failure?: string } = {}) {
   const state = new SearchMemory();
   const request = state.seed(title, "local", options.units);
   if (options.trusted) {
@@ -1325,6 +1380,7 @@ function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; uni
   const transfers: Job[] = [];
   const transport: Transport = {
     transfer: async (job) => {
+      if (options.failure) throw Error(options.failure);
       transfers.push(job);
       return "bound";
     },
@@ -1597,6 +1653,30 @@ test("Searches preserves review for packs and forwards direct GetComics PixelDra
   assert.equal(plan.source, "pixeldrain");
   assert.deepEqual(plan.ids, ["Abcd1234"]);
   assert.equal(plan.identity, "getcomics/getcomics-uploader");
+});
+
+test("Searches holds PixelDrain budget and quota depletion as visible retry without rejecting discovery", async () => {
+  for (const code of ["PIXELDRAIN_BUDGET", "PIXELDRAIN_QUOTA"]) {
+    const issue: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+      bytes: 2048,
+    };
+    const comic = searchFixture(comicTitle, issue, { failure: code });
+    await comic.searches.run(comic.request);
+    comic.state.searches.get(comic.request)!.enabled = true;
+    [...comic.state.discoveries.values()][0].accepted = true;
+    await comic.searches.run(comic.request);
+    const search = comic.state.searches.get(comic.request);
+    assert.equal(search?.phase, "transferring");
+    assert.match(search?.summary ?? "", new RegExp(code + ".*retry pending"));
+    assert.ok(search && search.due.getTime() > Date.now() + 3000 * 1000);
+    assert.equal([...comic.state.discoveries.values()][0].rejected, false);
+    assert.equal(comic.transfers.length, 0);
+  }
 });
 
 test("book approvals reject packs, extras and unsafe sources while other media keep manifest permission", async () => {
@@ -3386,5 +3466,129 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
   } finally {
     if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
     else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
+test("PixelDrain book transfer enforces durable rolling budget, exact resume offset and checksum", async () => {
+  const previous = process.env.PIXELDRAIN_BUDGET_BYTES;
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const normalized = await normalizeBook(book, comicTitle, 1, true);
+  const originalHash = digest(book);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  try {
+    process.env.PIXELDRAIN_BUDGET_BYTES = String(book.length - 1);
+    {
+      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const files = new Map<string, Buffer>();
+      const { storage, published } = virtualStorage(files);
+      const requests: string[] = [];
+      const http = async (input: string | URL | Request) => {
+        const url = String(input);
+        requests.push(url);
+        if (url.endsWith("/info"))
+          return Response.json({
+            id: "Abcd1234",
+            name: "Signal Harbor 001.cbz",
+            size: book.length,
+            hash_sha256: originalHash,
+          });
+        throw Error("UNEXPECTED_FILE_REQUEST");
+      };
+      const acquisition = new BookAcquisition(
+        fixture.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      await withVirtualFs(files, async () => {
+        await assert.rejects(
+          acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          /PIXELDRAIN_BUDGET/,
+        );
+      });
+      assert.deepEqual(requests, ["https://pixeldrain.com/api/file/Abcd1234/info"]);
+      assert.equal(fixture.budgetRows.size, 0);
+      assert.equal(fixture.sources.length, 0);
+      assert.equal(published.length, 0);
+      assert.equal(fixture.asset.state, "needs_source");
+    }
+
+    delete process.env.PIXELDRAIN_BUDGET_BYTES;
+    const leaf = "Signal Harbor 001.cbz";
+    const total = book.length;
+    const key = digest(["book-pixeldrain", "Abcd1234", leaf, String(total)].join("/")).slice(0, 40);
+    const partPath = join("virtual", "Downloads", "Incomplete", key + ".part");
+    const prefix = book.subarray(0, 20);
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>([[partPath, Buffer.from(prefix)]]);
+    const { storage, published, quarantine } = virtualStorage(files);
+    const requests: { url: string; range?: string }[] = [];
+    const http = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      requests.push({ url, range: headers.get("range") ?? undefined });
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: leaf,
+          size: total,
+          hash_sha256: originalHash,
+        });
+      if (url === "https://pixeldrain.com/api/file/Abcd1234") {
+        assert.equal(headers.get("range"), "bytes=20-");
+        return new Response(book.subarray(20), {
+          status: 206,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-range": `bytes 20-${total - 1}/${total}`,
+          },
+        });
+      }
+      throw Error("UNEXPECTED_URL: " + url);
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "bound",
+      );
+    });
+    assert.deepEqual(requests, [
+      { url: "https://pixeldrain.com/api/file/Abcd1234/info", range: undefined },
+      { url: "https://pixeldrain.com/api/file/Abcd1234", range: "bytes=20-" },
+    ]);
+    assert.equal(files.get(partPath)?.equals(book), true);
+    assert.equal(digest(files.get(partPath)!), originalHash);
+    assert.equal(quarantine.length, 0);
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], digest(normalized));
+    assert.equal(fixture.sources[0][2], digest(normalized) + ".cbz");
+    assert.equal(fixture.sources[0][3], normalized.length);
+    assert.deepEqual(
+      published.map((item) => item.name),
+      [digest(normalized) + ".cbz"],
+    );
+    const budget = fixture.budgetRows.get("pixeldrain:book:" + key);
+    assert.equal(budget?.bytes, total);
+    assert.ok(budget && budget.expires_at.getTime() > Date.now() + 23 * 60 * 60 * 1000);
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_BUDGET_BYTES;
+    else process.env.PIXELDRAIN_BUDGET_BYTES = previous;
   }
 });
