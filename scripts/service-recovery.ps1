@@ -1345,14 +1345,18 @@ function Get-RecoveryPostgresPostmasterRecord {
     if([string]::IsNullOrWhiteSpace($dataText) -or -not [IO.Path]::IsPathRooted($dataText)){return $null}
     $canonicalData=Get-RecoveryCanonicalPathOrFull $dataText
     $port=$null
+    $portValid=$false
     if($lines.Count -ge 4){
         $portText=([string]$lines[3]).Trim()
         if($portText -match '^[1-9][0-9]{0,4}$'){
             $portValue=0
-            if([int]::TryParse($portText,[ref]$portValue)){$port=$portValue}
+            if([int]::TryParse($portText,[ref]$portValue) -and $portValue -ge 1 -and $portValue -le 65535){
+                $port=$portValue
+                $portValid=$true
+            }
         }
     }
-    return [pscustomobject]@{ ProcessId=[int]$ownerPid; DataDirectory=$canonicalData; Port=$port }
+    return [pscustomobject]@{ ProcessId=[int]$ownerPid; DataDirectory=$canonicalData; Port=$port; PortValid=$portValid }
 }
 
 function Get-RecoveryPostgresCommandDataDirectory {
@@ -1429,7 +1433,10 @@ function Test-RecoveryPostgresListenerOwnership {
     if(-not (Test-RecoveryPathEqual $postmaster.DataDirectory $expected.DataDirectory)){
         return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid data directory does not match expected cluster' }
     }
-    if($null -ne $postmaster.Port -and [int]$postmaster.Port -ne 15432){
+    if(-not [bool]$postmaster.PortValid -or $null -eq $postmaster.Port){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid port is missing or invalid' }
+    }
+    if([int]$postmaster.Port -ne 15432){
         return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid port does not match 15432' }
     }
     return [pscustomobject]@{ Present=$true; Valid=$true; OwnerId=$ownerId; Detail=$null }

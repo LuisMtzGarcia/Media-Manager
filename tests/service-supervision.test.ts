@@ -2787,8 +2787,12 @@ $processes=@{
   707=[pscustomobject]@{ Id=707; Path=$expected; CommandLine=('"'+$expected+'" -D ".runtime/pg"') }
 }
 $getProcess={ param($processId) if($processes.ContainsKey([int]$processId)){ return $processes[[int]$processId] }; return $null }.GetNewClosure()
-function Check([object[]]$listeners,[int]$postmasterPid=700,[string]$postmasterData='C:/repo/.runtime/pg'){
-  $adapters=@{ ReadPostgresPostmasterPid={ param($path) return @([string]$postmasterPid,$postmasterData,'','15432') }.GetNewClosure() }
+function Check([object[]]$listeners,[int]$postmasterPid=700,[string]$postmasterData='C:/repo/.runtime/pg',[string]$postmasterPort='15432',[object[]]$postmasterLines=$null,[bool]$postmasterExists=$true){
+  $adapters=@{ ReadPostgresPostmasterPid={ param($path)
+    if(-not $postmasterExists){ return $null }
+    if($null -ne $postmasterLines){ return @($postmasterLines) }
+    return @([string]$postmasterPid,$postmasterData,'',[string]$postmasterPort)
+  }.GetNewClosure() }
   $result=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $expected -DataDirectory 'C:\\repo\\.runtime\\pg' -Adapters $adapters
   return [ordered]@{ present=[bool]$result.Present; valid=[bool]$result.Valid; owner=$result.OwnerId; detail=$result.Detail }
 }
@@ -2804,6 +2808,10 @@ $out=[ordered]@{
   traversalSuffix=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=705 }))
   pidMismatch=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=706 }) 999 'C:/repo/.runtime/pg')
   dataMismatch=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=707 }) 707 'C:/repo/.runtime/other')
+  absentPid=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }) 700 'C:/repo/.runtime/pg' '15432' $null $false)
+  missingPort=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }) 700 'C:/repo/.runtime/pg' '15432' @('700','C:/repo/.runtime/pg'))
+  malformedPort=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }) 700 'C:/repo/.runtime/pg' 'not-a-port')
+  wrongPort=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }) 700 'C:/repo/.runtime/pg' '5432')
 }
 Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 `;
@@ -2834,6 +2842,14 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   assert.match(raw.pidMismatch.detail ?? "", /PID does not match/);
   assert.equal(raw.dataMismatch.valid, false);
   assert.match(raw.dataMismatch.detail ?? "", /data directory does not match/);
+  assert.equal(raw.absentPid.valid, false);
+  assert.match(raw.absentPid.detail ?? "", /postmaster\.pid missing or invalid/);
+  assert.equal(raw.missingPort.valid, false);
+  assert.match(raw.missingPort.detail ?? "", /port is missing or invalid/);
+  assert.equal(raw.malformedPort.valid, false);
+  assert.match(raw.malformedPort.detail ?? "", /port is missing or invalid/);
+  assert.equal(raw.wrongPort.valid, false);
+  assert.match(raw.wrongPort.detail ?? "", /port does not match 15432/);
 });
 
 test("real layout fixture aligns sign-in startup and supervisor on pinned snapshot root and canonical verified shared runtime", () => {
