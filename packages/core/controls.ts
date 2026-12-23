@@ -514,7 +514,13 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await journal(db, request, "REVIEW", message);
     return message;
   };
-  if (op === "/retry" && s.phase !== "complete") return refresh("Search queued again.", true);
+  if (op === "/retry" && s.phase !== "complete") {
+    await db.query(
+      "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
+      [request],
+    );
+    return refresh("Search queued again.", true);
+  }
   if (op === "/acquire" && !terminal) {
     await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh(
@@ -638,7 +644,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   if (terminal) return "Search closed. Retry before changing a selection.";
   if (op === "/reject") {
     await db.query(
-      "update discoveries set rejected=true,accepted=false,pack=false where request=$1 and key=$2",
+      "update discoveries set rejected=true,reject_source='user',accepted=false,pack=false where request=$1 and key=$2",
       [request, row.key],
     );
     await db.query(
