@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import fsp from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
-import { archiveExecutable } from "../packages/core/archives";
+import { archiveExecutable, prepareArchive } from "../packages/core/archives";
 import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
@@ -522,6 +525,7 @@ test("skips benign real-world comic archive extras without weakening page checks
     "Absolute Batman 025/source.url": strToU8("[InternetShortcut]"),
     "Absolute Batman 025/.DS_Store": strToU8("junk"),
     "Absolute Batman 025/Thumbs.db": strToU8("junk"),
+    "Absolute Batman 025/zWater.jpg": await jpeg("#445566"),
     "__MACOSX/": new Uint8Array(0),
     "__MACOSX/Absolute Batman 025/._001.jpg": strToU8("junk"),
   });
@@ -532,6 +536,69 @@ test("skips benign real-world comic archive extras without weakening page checks
   assert.deepEqual(Buffer.from(files["0002.jpg"]), pages[1]);
   assert.equal((await inspectBook(normalized)).pages, 2);
 });
+
+test(
+  "prepareArchive rebuilds scraped comic metadata and drops benign scanner extras from CBRs",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const title: Title = {
+      id: "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+      name: "Iron Man Epic Collection Vol. 1: The Golden Avenger",
+      year: 2014,
+      kind: "comic",
+      aliases: ["Iron Man Epic Collection: The Golden Avenger"],
+      finished: true,
+    };
+    const pages = [await jpeg("#101010"), await jpeg("#202020")];
+    const scraped = strToU8(
+      '<ComicInfo><Series>Iron Man Epic Collection: The Golden Avenger</Series><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>',
+    );
+    const source = rar({
+      "Iron Man Epic Collection - The Golden Avenger-000.jpg": pages[0],
+      "Iron Man Epic Collection - The Golden Avenger-001.jpg": pages[1],
+      "zWater.jpg": await jpeg("#303030"),
+      "ComicInfo.xml": scraped,
+    });
+    const dir = await fsp.mkdtemp(join(tmpdir(), "mm-epicarch-"));
+    try {
+      const path = join(dir, "source.cbr");
+      await fsp.writeFile(path, source);
+      const [grant] = manifest([
+        {
+          title: title.id,
+          year: title.year,
+          kind: "comic",
+          season: 1,
+          unit: 1,
+          authorized: true,
+          name: title.name,
+          bytes: source.length,
+          sha256: createHash("sha256").update(source).digest("hex"),
+          via: { type: "local", file: "source.cbr" },
+          archive: { format: "cbr" },
+        },
+      ]);
+      const prepared = await prepareArchive(path, grant, title);
+      const preparedFiles = unzipSync(prepared);
+      assert.equal(
+        Object.keys(preparedFiles).filter((name) => /\.jpe?g$/.test(name)).length,
+        2,
+      );
+      const xml = Buffer.from(preparedFiles["ComicInfo.xml"]).toString();
+      assert.match(xml, /<Series>Iron Man Epic Collection Vol\. 1: The Golden Avenger<\/Series>/);
+      assert.match(xml, /<Number>1<\/Number>/);
+      assert.match(xml, /<Year>2014<\/Year>/);
+      const normalized = await normalizeBook(prepared, title, 1, true, { oneShot: true });
+      const inspected = await inspectBook(normalized);
+      assert.equal(inspected.info.Series, title.name);
+      assert.equal(inspected.info.Number, 1);
+      assert.equal(inspected.info.Year, 2014);
+      assert.equal(inspected.pages, 2);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("normalizes a collection archive of nested CBZ issues in natural issue and page order", async () => {
   const marvels: Title = {
