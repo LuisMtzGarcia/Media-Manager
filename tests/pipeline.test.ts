@@ -50,6 +50,7 @@ const withoutQuality = (name: string, bytes: number): Hit => ({
   ref: `/${name}`,
   name,
   bytes,
+  seeds: 5,
 });
 
 test("catalog resolution scopes movie and TV requests and generates deterministic query plans", () => {

@@ -40,7 +40,7 @@ test("AniList uses released episodes, separates relations and requires mapped ab
   assert.equal(decide(target, [hit("Minato S02E02")])[0].outcome, "reject");
   assert.equal(decide(target, [hit("Minato - 14 [1080p]")])[0].outcome, "reject");
 });
-const hit = (name: string): Hit => ({ provider: "nyaa", ref: "/" + name, name });
+const hit = (name: string): Hit => ({ provider: "nyaa", ref: "/" + name, name, seeds: 5 });
 const rank = (t: Title, names: string[]) =>
   decide({ data: t, season: 1, units: [1, 2, 3] }, names.map(hit));
 test("independent RSS and HTML parsers distinguish empty feeds, markup drift and unsafe detail pages", () => {

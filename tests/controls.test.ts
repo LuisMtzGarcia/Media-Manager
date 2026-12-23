@@ -356,12 +356,42 @@ test("bounded Telegram authorization covers unseen comic and manga through suppo
   assert.equal(mangaMemory.trustedTouched, false);
 });
 
+test("bounded Telegram authorization refuses zero or unknown seeder manga torrents before book offer", async () => {
+  for (const seeds of [0, undefined]) {
+    const memory = new TelegramControlsMemory();
+    const release: Hit = {
+      provider: "nyaa",
+      ref: "/view/778",
+      name: "Paper Tempest c001 (2028) (Digital) (English)",
+      infoHash: "e".repeat(40),
+      seeds,
+      issuer: "uploader",
+      files: ["Paper Tempest c001.cbz"],
+      bytes: 1024,
+      language: "en",
+    };
+    const manga = memory.seed(unseenTitles.manga, release);
+    const reply = await control(
+      memory.asPool(),
+      "telegram:42",
+      `/approve ${manga.request} ${manga.key}`,
+    );
+    assert.match(
+      reply,
+      /No confirmed seeder; cannot approve a zero\/unknown-seeder torrent\./,
+    );
+    assert.equal(manga.discovery().accepted, false);
+    assert.equal(manga.search().enabled, false);
+  }
+});
+
 test("bounded Telegram authorization refuses generic URLs, unsupported providers, bad hashes, identity mismatches, extras and cross-actor requests", async () => {
   const memory = new TelegramControlsMemory();
   const movie = unseenTitles.movie;
   const cases: {
     name: string;
     release: Hit;
+    expected?: RegExp;
     options?: Parameters<TelegramControlsMemory["seed"]>[2];
   }[] = [
     {
@@ -401,6 +431,12 @@ test("bounded Telegram authorization refuses generic URLs, unsupported providers
     {
       name: "zero seeders",
       release: videoRelease("movie", { seeds: 0 }),
+      expected: /No confirmed seeder; cannot approve a zero\/unknown-seeder torrent\./,
+    },
+    {
+      name: "unknown seeders",
+      release: videoRelease("movie", { seeds: undefined }),
+      expected: /No confirmed seeder; cannot approve a zero\/unknown-seeder torrent\./,
     },
     {
       name: "extras without pack consent",
@@ -421,7 +457,11 @@ test("bounded Telegram authorization refuses generic URLs, unsupported providers
       "telegram:42",
       `/approve ${seeded.request} ${seeded.key}`,
     );
-    assert.match(reply, /Discovery only\. One-time Telegram authorization requires/, item.name);
+    assert.match(
+      reply,
+      item.expected ?? /Discovery only\. One-time Telegram authorization requires/,
+      item.name,
+    );
     assert.doesNotMatch(
       reply,
       /\.runtime\/sources\.json|add this release to the local sources manifest/i,

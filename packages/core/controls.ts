@@ -2,7 +2,13 @@ import type { PoolClient } from "pg";
 import { bookOffer } from "./book-acquisition";
 import { collectionCommand } from "./collection-commands";
 import { type Title } from "./catalog";
-import { decide, identity, type Hit, type Verdict } from "./selection";
+import {
+  decide,
+  hasConfirmedSeeders,
+  identity,
+  type Hit,
+  type Verdict,
+} from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 
@@ -67,6 +73,8 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
   const row = found.rows[0];
   if (row.rejected || row.decision?.outcome === "reject")
     return "Rejected or incompatible discovery cannot be staged.";
+  if (!hasConfirmedSeeders(row.release as Hit))
+    return "Discovery only. No confirmed seeder; cannot stage a zero/unknown-seeder torrent.";
   const hash = row.release?.infoHash;
   if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
     return "Only a stored torrent discovery with an exact info hash can be staged.";
@@ -266,6 +274,9 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
     " stops managed staging."
   );
 }
+const noConfirmedSeeder =
+  "Discovery only. No confirmed seeder; cannot approve a zero/unknown-seeder torrent.";
+const unconfirmedTorrent = (h: Hit) => !hasConfirmedSeeders(h);
 const telegramActor = /^telegram:\d+$/;
 const torrentProviders = new Set(["nyaa", "prowlarr"]);
 const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
@@ -287,7 +298,7 @@ export function telegramVideoEligible(s: TelegramSearch, row: { release?: unknow
   if (typeof h.infoHash !== "string" || !/^[a-f0-9]{40}$/.test(h.infoHash)) return false;
   if (typeof h.name !== "string" || !h.name.trim()) return false;
   if (h.bytes !== undefined && (!Number.isSafeInteger(h.bytes) || h.bytes <= 0)) return false;
-  if (h.seeds === 0) return false;
+  if (!hasConfirmedSeeders({ provider: h.provider, seeds: h.seeds })) return false;
   if (h.extra && !row.pack) return false;
   if (h.grant) return false;
   const data = s.title_data as Partial<Title> | undefined;
@@ -653,7 +664,13 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     );
     return refresh("Rejected " + key + ".");
   }
-  if (row.rejected || row.decision.outcome === "reject") return "Incompatible or rejected release.";
+  if (row.rejected || row.decision.outcome === "reject") {
+    if (op === "/approve" && !row.release.grant && unconfirmedTorrent(row.release))
+      return noConfirmedSeeder;
+    return "Incompatible or rejected release.";
+  }
+  if (op === "/approve" && !row.release.grant && unconfirmedTorrent(row.release))
+    return noConfirmedSeeder;
   if (op === "/approve" && !row.release.grant) {
     if (s.kind !== "comic" && s.kind !== "manga") {
       if (!telegramActor.test(actor))
