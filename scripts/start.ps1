@@ -10,6 +10,14 @@ Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
 if($WaitForVolumeSeconds -lt 0 -or $WaitForVolumeSeconds -gt 86400){throw 'WaitForVolumeSeconds must be between 0 and 86400'}
 if($StartupLockTimeoutSeconds -lt 0 -or $StartupLockTimeoutSeconds -gt 3600){throw 'StartupLockTimeoutSeconds must be between 0 and 3600'}
+$currentDeploymentRoot=Get-RecoveryCanonicalPath -Path (Join-Path $PSScriptRoot '..')
+$pinnedDeploymentRoot=Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot $currentDeploymentRoot
+if(-not (Test-RecoveryPathEqual $pinnedDeploymentRoot $currentDeploymentRoot)){
+    $snapshotStart=Join-Path (Join-Path $pinnedDeploymentRoot 'scripts') 'start.ps1'
+    if(-not (Test-Path -LiteralPath $snapshotStart -PathType Leaf)){throw "Pinned deployment root is missing scripts\start.ps1: $pinnedDeploymentRoot"}
+    & $snapshotStart -Build:$Build -IncludeKomgaRelay:$IncludeKomgaRelay -WaitForVolumeSeconds $WaitForVolumeSeconds -StartupLockTimeoutSeconds $StartupLockTimeoutSeconds
+    return
+}
 $startupLock=Enter-RecoveryLock -Name 'startup' -TimeoutMilliseconds ($StartupLockTimeoutSeconds*1000)
 if($null -eq $startupLock){throw 'Another Media Manager startup is already in progress'}
 try{

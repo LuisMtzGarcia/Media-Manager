@@ -843,6 +843,10 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
   assert.equal(alternateLegacy.status, "Degraded");
   assert.match(
     serviceByName(alternateLegacy, "worker").error ?? "",
+    /different executable/,
+  );
+  assert.doesNotMatch(
+    serviceByName(alternateLegacy, "worker").error ?? "",
     /legacy relative-entry process 200/,
   );
   assert.deepEqual(actionsExceptNoise(alternateLegacy), []);
@@ -2769,6 +2773,232 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ names=@($defs | ForEach-Object { [s
   }
 });
 
+test("PostgreSQL listener ownership requires a single loopback managed postgres process", () => {
+  const script = `${driverPrefix()}
+$expected='C:\\repo\\.tools\\pgsql\\bin\\postgres.exe'
+$processes=@{
+  700=[pscustomobject]@{ Id=700; Path=$expected; CommandLine=('"'+$expected+'" -D C:\\repo\\.runtime\\pg') }
+  701=[pscustomobject]@{ Id=701; Path='C:\\other\\postgres.exe'; CommandLine='C:\\other\\postgres.exe -D C:\\repo\\.runtime\\pg' }
+  702=[pscustomobject]@{ Id=702; Path=$expected; CommandLine=('"'+$expected+'" -D C:\\other\\pg') }
+}
+$getProcess={ param($processId) if($processes.ContainsKey([int]$processId)){ return $processes[[int]$processId] }; return $null }.GetNewClosure()
+function Check([object[]]$listeners){
+  $result=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $expected
+  return [ordered]@{ present=[bool]$result.Present; valid=[bool]$result.Valid; owner=$result.OwnerId; detail=$result.Detail }
+}
+$out=[ordered]@{
+  none=(Check @())
+  loopback=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }))
+  nonloopback=(Check @([pscustomobject]@{ LocalAddress='0.0.0.0'; LocalPort=15432; OwningProcess=700 }))
+  duplicate=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 },[pscustomobject]@{ LocalAddress='::1'; LocalPort=15432; OwningProcess=701 }))
+  foreign=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=701 }))
+  otherData=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=702 }))
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+  const raw = JSON.parse(runPowerShell(script)) as Record<
+    string,
+    { present: boolean; valid: boolean; owner: number | null; detail: string | null }
+  >;
+  assert.equal(raw.none.present, false);
+  assert.equal(raw.none.valid, true);
+  assert.equal(raw.loopback.present, true);
+  assert.equal(raw.loopback.valid, true);
+  assert.equal(raw.loopback.owner, 700);
+  assert.equal(raw.nonloopback.valid, false);
+  assert.match(raw.nonloopback.detail ?? "", /not loopback/);
+  assert.equal(raw.duplicate.valid, false);
+  assert.match(raw.duplicate.detail ?? "", /multiple listener owners/);
+  assert.equal(raw.foreign.valid, false);
+  assert.match(raw.foreign.detail ?? "", /managed PostgreSQL/);
+  assert.equal(raw.otherData.valid, false);
+  assert.match(raw.otherData.detail ?? "", /managed PostgreSQL/);
+});
+
+test("real layout fixture aligns sign-in startup and supervisor on pinned snapshot root and canonical verified shared runtime", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    mkdirSync(join(fixture.repo, ".tools", "Prowlarr"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".tools", "Prowlarr", "Prowlarr.Console.exe"), "fixture prowlarr\n");
+    writeFileSync(join(fixture.repo, ".tools", "qbittorrent.exe"), "fixture qbittorrent\n");
+    mkdirSync(join(fixture.repo, ".runtime", "indexer"), { recursive: true });
+    writeFileSync(
+      join(fixture.repo, ".runtime", "indexer", "config.xml"),
+      "<Config><BindAddress>127.0.0.1</BindAddress><Port>9696</Port><ApiKey>0123456789abcdef0123456789abcdef</ApiKey><AuthenticationMethod>Forms</AuthenticationMethod><AuthenticationRequired>Enabled</AuthenticationRequired></Config>",
+    );
+    mkdirSync(join(fixture.repo, ".runtime", "qbittorrent", "qBittorrent", "config"), { recursive: true });
+    writeFileSync(
+      join(fixture.repo, ".runtime", "qbittorrent", "qBittorrent", "config", "qBittorrent.ini"),
+      "[Preferences]\n",
+    );
+    writeFileSync(join(fixture.repo, ".runtime", "qbittorrent", "password"), "fixture-secret-not-real\n");
+
+    const unattendedPath = resolve(projectRoot, "scripts/unattended-startup.ps1");
+    const probe = `${driverPrefix()}
+. ${psQuote(unattendedPath)}
+$repo=${psQuote(fixture.repo)}
+$deploy=${psQuote(fixture.deploy)}
+$canonicalRepo=Get-RecoveryCanonicalPath -Path $repo
+$canonicalDeploy=Get-RecoveryCanonicalPath -Path $deploy
+$canonicalRuntime=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.runtime')
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $canonicalDeploy
+$resolvedFromRepo=Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot $canonicalRepo
+$resolvedFromSnapshot=Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot $canonicalDeploy
+$captured=[ordered]@{ verifyRoots=@(); startPaths=@(); options=@() }
+$unattendedAdapters=@{
+  EnterLock={ param($name) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
+  VerifyVolume={ param($path) $captured.verifyRoots += [string]$path; return $true }.GetNewClosure()
+  StartServices={ param($path,$options) $captured.startPaths += [string]$path; $relay=[bool]($options.ContainsKey('IncludeKomgaRelay') -and $options['IncludeKomgaRelay']); $captured.options += [ordered]@{ includeRelay=$relay }; return $true }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+  Log={ param($message) }.GetNewClosure()
+}
+$unattended=Invoke-UnattendedStartup -RepositoryRoot $canonicalRepo -WaitForVolumeSeconds 0 -StartupAttempts 1 -RetryDelaySeconds 0 -IncludeKomgaRelay -Adapters $unattendedAdapters
+$rootTask=[pscustomobject]@{ Actions=@([pscustomobject]@{ Arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$canonicalRepo+'\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay' }) }
+$otherTask=[pscustomobject]@{ Actions=@([pscustomobject]@{ Arguments='-NoLogo -NoProfile -File "C:\\other\\scripts\\unattended-startup.ps1" -Run -IncludeKomgaRelay' }) }
+$rootTaskAdapters=@{ GetUnattendedStartupTask={ param($name) return $rootTask }.GetNewClosure() }
+$otherTaskAdapters=@{ GetUnattendedStartupTask={ param($name) return $otherTask }.GetNewClosure() }
+$relayOptIn=Test-RecoveryUnattendedTaskRelayOptIn -RepositoryRoot $canonicalDeploy -Adapters $rootTaskAdapters
+$otherOptIn=Test-RecoveryUnattendedTaskRelayOptIn -RepositoryRoot $canonicalDeploy -Adapters $otherTaskAdapters
+$definitions=@(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $canonicalDeploy -Adapters $rootTaskAdapters)
+$definitionNames=@($definitions | ForEach-Object { [string]$_.Name })
+$runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $canonicalDeploy
+$prowlarrFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
+$qbitFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
+$prowlarrExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\Prowlarr\\Prowlarr.Console.exe')
+$prowlarrProcess=[pscustomobject]@{ Id=701; Path=$prowlarrExe; CommandLine=('"'+$prowlarrExe+'" -nobrowser -data="'+$prowlarrFolder+'"') }
+$prowlarrAdapters=@{
+  GetListeners={ param($port) if([int]$port -eq 9696){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=9696; OwningProcess=701 }) }; return @() }.GetNewClosure()
+  FindProcesses={ param($expectedPath) return @($prowlarrProcess) }.GetNewClosure()
+  GetProcess={ param($processId) if([int]$processId -eq 701){ return $prowlarrProcess }; return $null }.GetNewClosure()
+  TestProwlarrProbe={ return $true }.GetNewClosure()
+  StopProcess={ param($id) }.GetNewClosure()
+}
+$prowlarrResult=Invoke-RecoveryProwlarrDependency -RepositoryRoot $canonicalDeploy -Adapters $prowlarrAdapters
+$qbitExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\qbittorrent.exe')
+$qbitProcess=[pscustomobject]@{ Id=702; Path=$qbitExe; CommandLine=('"'+$qbitExe+'" --profile="'+$qbitFolder+'" --no-splash --confirm-legal-notice') }
+$qbitAdapters=@{
+  ResolveQbittorrentExecutable={ return $qbitExe }.GetNewClosure()
+  GetListeners={ param($port) if([int]$port -eq 8081){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=8081; OwningProcess=702 }) }; return @() }.GetNewClosure()
+  FindProcesses={ param($expectedPath) return @($qbitProcess) }.GetNewClosure()
+  GetProcess={ param($processId) if([int]$processId -eq 702){ return $qbitProcess }; return $null }.GetNewClosure()
+  TestQbittorrentProbe={ return $true }.GetNewClosure()
+  StopProcess={ param($id) }.GetNewClosure()
+}
+$qbitResult=Invoke-RecoveryQbittorrentDependency -RepositoryRoot $canonicalDeploy -Adapters $qbitAdapters
+$snapshotWorker=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $canonicalDeploy -Role 'worker'
+$rootWorker=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $canonicalRepo -Role 'worker'
+$nodePath=$snapshotWorker.NodePath
+$ownCandidate=[pscustomobject]@{ Id=900; Path=$nodePath; CommandLine=('"'+$nodePath+'" '+$snapshotWorker.LaunchArguments) }
+$rootCandidate=[pscustomobject]@{ Id=901; Path=$nodePath; CommandLine=('"'+$nodePath+'" '+$rootWorker.LaunchArguments) }
+$legacyExact=[pscustomobject]@{ Id=902; Path=$nodePath; CommandLine=('"'+$nodePath+'" '+$snapshotWorker.LegacyArguments) }
+$legacyOther=[pscustomobject]@{ Id=903; Path='C:\\other\\node.exe'; CommandLine=('C:\\other\\node.exe '+$snapshotWorker.LegacyArguments) }
+$ownConflict=Get-RecoveryDeploymentRoleConflict -Candidates @($ownCandidate) -ExpectedPath $nodePath -EntryPath $snapshotWorker.EntryPath -Role 'worker' -LaunchArguments $snapshotWorker.LaunchArguments -LegacyArguments $snapshotWorker.LegacyArguments
+$rootConflict=Get-RecoveryDeploymentRoleConflict -Candidates @($rootCandidate) -ExpectedPath $nodePath -EntryPath $snapshotWorker.EntryPath -Role 'worker' -LaunchArguments $snapshotWorker.LaunchArguments -LegacyArguments $snapshotWorker.LegacyArguments
+$legacyExactConflict=Get-RecoveryDeploymentRoleConflict -Candidates @($legacyExact) -ExpectedPath $nodePath -EntryPath $snapshotWorker.EntryPath -Role 'worker' -LaunchArguments $snapshotWorker.LaunchArguments -LegacyArguments $snapshotWorker.LegacyArguments
+$legacyOtherConflict=Get-RecoveryDeploymentRoleConflict -Candidates @($legacyOther) -ExpectedPath $nodePath -EntryPath $snapshotWorker.EntryPath -Role 'worker' -LaunchArguments $snapshotWorker.LaunchArguments -LegacyArguments $snapshotWorker.LegacyArguments
+$out=[ordered]@{
+  pinnedRoot=$canonicalDeploy
+  resolvedFromRepo=$resolvedFromRepo
+  resolvedFromSnapshot=$resolvedFromSnapshot
+  verifyRoots=@($captured.verifyRoots)
+  startPaths=@($captured.startPaths)
+  options=@($captured.options)
+  unattendedIncludeRelay=[bool]$unattended.IncludeKomgaRelay
+  relayOptIn=[bool]$relayOptIn
+  otherOptIn=[bool]$otherOptIn
+  definitionNames=@($definitionNames)
+  runtimeRoot=$runtimeRoot
+  prowlarrFolder=$prowlarrFolder
+  qbitFolder=$qbitFolder
+  prowlarrStatus=[string]$prowlarrResult.Status
+  prowlarrProcessId=$prowlarrResult.ProcessId
+  qbitStatus=[string]$qbitResult.Status
+  qbitProcessId=$qbitResult.ProcessId
+  ownConflict=$ownConflict
+  rootConflictCode=[string]$rootConflict.Code
+  legacyExactCode=[string]$legacyExactConflict.Code
+  legacyOtherCode=[string]$legacyOtherConflict.Code
+}
+$outText=ConvertTo-Json $out -Compress -Depth 10
+$out.secretAbsent=(-not $outText.Contains('fixture-secret-not-real'))
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+    const raw = JSON.parse(runPowerShell(probe)) as {
+      pinnedRoot: string;
+      resolvedFromRepo: string;
+      resolvedFromSnapshot: string;
+      verifyRoots: string[];
+      startPaths: string[];
+      options: { includeRelay: boolean }[];
+      unattendedIncludeRelay: boolean;
+      relayOptIn: boolean;
+      otherOptIn: boolean;
+      definitionNames: string[];
+      runtimeRoot: string;
+      prowlarrFolder: string;
+      qbitFolder: string;
+      prowlarrStatus: string;
+      prowlarrProcessId: number | null;
+      qbitStatus: string;
+      qbitProcessId: number | null;
+      ownConflict: unknown;
+      rootConflictCode: string;
+      legacyExactCode: string;
+      legacyOtherCode: string;
+      secretAbsent: boolean;
+    };
+    assert.equal(raw.resolvedFromRepo.toLowerCase(), raw.pinnedRoot.toLowerCase());
+    assert.equal(raw.resolvedFromSnapshot.toLowerCase(), raw.pinnedRoot.toLowerCase());
+    assert.deepEqual(raw.verifyRoots.map((p) => p.toLowerCase()), [raw.pinnedRoot.toLowerCase()]);
+    assert.deepEqual(raw.startPaths.map((p) => p.toLowerCase()), [raw.pinnedRoot.toLowerCase()]);
+    assert.deepEqual(raw.options, [{ includeRelay: true }]);
+    assert.equal(raw.unattendedIncludeRelay, true);
+    assert.equal(raw.relayOptIn, true);
+    assert.equal(raw.otherOptIn, false);
+    assert.ok(raw.definitionNames.includes("komga-relay"));
+    const canonicalRuntime = join(realpathSync.native(fixture.repo), ".runtime");
+    assert.equal(raw.runtimeRoot.toLowerCase(), canonicalRuntime.toLowerCase());
+    assert.equal(raw.prowlarrFolder.toLowerCase(), join(canonicalRuntime, "indexer").toLowerCase());
+    assert.equal(raw.qbitFolder.toLowerCase(), join(canonicalRuntime, "qbittorrent").toLowerCase());
+    assert.equal(raw.prowlarrStatus, "Adopted");
+    assert.equal(raw.prowlarrProcessId, 701);
+    assert.equal(raw.qbitStatus, "Adopted");
+    assert.equal(raw.qbitProcessId, 702);
+    assert.equal(raw.ownConflict, null);
+    assert.equal(raw.rootConflictCode, "ConflictingRoot");
+    assert.equal(raw.legacyExactCode, "Legacy");
+    assert.equal(raw.legacyOtherCode, "DifferentExecutable");
+    assert.equal(raw.secretAbsent, true);
+
+    const otherRuntime = join(fixture.base, "other runtime");
+    mkdirSync(otherRuntime, { recursive: true });
+    removeJunction(join(fixture.deploy, ".runtime"));
+    symlinkSync(otherRuntime, join(fixture.deploy, ".runtime"), "junction");
+    fixture.junctions.push(join(fixture.deploy, ".runtime"));
+    const untrustedScript = `${driverPrefix()}
+$deploy=${psQuote(fixture.deploy)}
+$runtimeError=$null
+try{ $null=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $deploy }catch{ $runtimeError=[string]$_.Exception.Message }
+$prowlarrError=$null
+try{ $null=Invoke-RecoveryProwlarrDependency -RepositoryRoot $deploy -Adapters @{} }catch{ $prowlarrError=[string]$_.Exception.Message }
+$out=[ordered]@{ runtimeError=$runtimeError; prowlarrError=$prowlarrError }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
+`;
+    const untrusted = JSON.parse(runPowerShell(untrustedScript)) as {
+      runtimeError: string | null;
+      prowlarrError: string | null;
+    };
+    assert.match(untrusted.runtimeError ?? "", /verified shared repository runtime/);
+    assert.match(untrusted.prowlarrError ?? "", /verified shared repository runtime/);
+    const startSource = readFileSync(startPath, "utf8");
+    assert.match(startSource, /Resolve-RecoveryPinnedSnapshotRoot/);
+    assert.match(startSource, /\$snapshotStart/);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 interface DisposableRepoFixture {
   base: string;
   repo: string;
@@ -2800,6 +3030,7 @@ function createDisposableRepo(toolsRoot: string, realChild: boolean): Disposable
   mkdirSync(join(repo, "dist", "apps", "manager"), { recursive: true });
   mkdirSync(join(repo, "dist", "packages", "core"), { recursive: true });
   mkdirSync(join(deploy, "scripts"), { recursive: true });
+  mkdirSync(join(deploy, "migrations"), { recursive: true });
   mkdirSync(join(deploy, "dist", "apps", "manager"), { recursive: true });
   mkdirSync(join(deploy, "dist", "packages", "core"), { recursive: true });
   mkdirSync(outDir, { recursive: true });
@@ -2808,6 +3039,7 @@ function createDisposableRepo(toolsRoot: string, realChild: boolean): Disposable
     "service-supervisor.ps1",
     "volume.ps1",
     "detached-launch.ps1",
+    "unattended-startup.ps1",
   ]) {
     copyFileSync(join(projectRoot, "scripts", script), join(repo, "scripts", script));
     copyFileSync(join(projectRoot, "scripts", script), join(deploy, "scripts", script));
@@ -2859,7 +3091,6 @@ setInterval(() => {}, 1000);
   }
   addJunction(join(repo, ".tools"), join(deploy, ".tools"));
   addJunction(join(repo, ".runtime"), join(deploy, ".runtime"));
-  addJunction(join(repo, "migrations"), join(deploy, "migrations"));
   return {
     base,
     repo,

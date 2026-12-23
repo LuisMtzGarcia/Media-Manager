@@ -244,7 +244,17 @@ function Invoke-UnattendedStartup {
     if($WaitForVolumeSeconds -lt 0 -or $WaitForVolumeSeconds -gt 86400){throw 'WaitForVolumeSeconds must be between 0 and 86400'}
     if($StartupAttempts -lt 1 -or $StartupAttempts -gt 10){throw 'StartupAttempts must be between 1 and 10'}
     if($RetryDelaySeconds -lt 0 -or $RetryDelaySeconds -gt 3600){throw 'RetryDelaySeconds must be between 0 and 3600'}
-    $root=$RepositoryRoot.TrimEnd([char[]]@('\','/'))
+    $requestedRoot=$RepositoryRoot.TrimEnd([char[]]@('\','/'))
+    $resolveDeploymentRoot=Get-RecoveryAdapter $Adapters 'ResolveDeploymentRoot' {
+        param($path)
+        return (Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot $path -Adapters $Adapters)
+    }
+    $resolvedRoot=$null
+    try{$resolvedRoot=[string](& $resolveDeploymentRoot $requestedRoot)}catch{
+        throw "Deployment root unavailable: $($_.Exception.Message)"
+    }
+    if([string]::IsNullOrWhiteSpace($resolvedRoot)){throw "Deployment root unavailable: $requestedRoot"}
+    $root=$resolvedRoot.TrimEnd([char[]]@('\','/'))
     $enterLock=Get-RecoveryAdapter $Adapters 'EnterLock' { param($name) Enter-RecoveryLock -Name $name -TimeoutMilliseconds 5000 }
     $exitLock=Get-RecoveryAdapter $Adapters 'ExitLock' { param($mutex) Exit-RecoveryLock -Mutex $mutex }
     $verifyVolume=Get-RecoveryAdapter $Adapters 'VerifyVolume' {

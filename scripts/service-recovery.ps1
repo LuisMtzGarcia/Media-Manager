@@ -172,6 +172,188 @@ function Get-RecoveryFileIdentity {
     return [string]([MediaManagerRecoveryNativePath]::Identity($full))
 }
 
+function Get-RecoveryItemLinkType {
+    param($Item)
+    if($null -eq $Item){return ''}
+    $property=$Item.PSObject.Properties['LinkType']
+    if($null -eq $property){return ''}
+    return [string]$property.Value
+}
+
+function Test-RecoveryReparseItem {
+    param($Item)
+    if($null -eq $Item){return $false}
+    return (((([int]$Item.Attributes) -band ([int][IO.FileAttributes]::ReparsePoint))) -ne 0)
+}
+
+function Get-RecoveryResourceRoot {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot)
+    $canonicalRoot=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $parent=[IO.Path]::GetDirectoryName($canonicalRoot)
+    if(-not [string]::IsNullOrEmpty($parent)){
+        $parentLeaf=[IO.Path]::GetFileName($parent)
+        $grandparent=[IO.Path]::GetDirectoryName($parent)
+        if($parentLeaf -ieq '.data' -and -not [string]::IsNullOrEmpty($grandparent)){return $grandparent}
+    }
+    return $canonicalRoot
+}
+
+function Get-RecoveryVerifiedRuntimeRoot {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot)
+    $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $runtimePath=Join-Path $root '.runtime'
+    $item=$null
+    try{$item=Get-Item -LiteralPath $runtimePath -Force -ErrorAction Stop}catch{
+        return (Get-RecoveryCanonicalPathOrFull $runtimePath)
+    }
+    if($null -eq $item){return (Get-RecoveryCanonicalPathOrFull $runtimePath)}
+    $linkType=Get-RecoveryItemLinkType $item
+    $reparse=Test-RecoveryReparseItem $item
+    if($reparse -or -not [string]::IsNullOrEmpty($linkType)){
+        if($linkType -ine 'Junction' -or -not $item.PSIsContainer){
+            throw 'Deployment .runtime link is not a verified shared repository runtime'
+        }
+        $resourceRoot=Get-RecoveryResourceRoot -RepositoryRoot $root
+        if(Test-RecoveryPathEqual $resourceRoot $root){
+            throw 'Deployment .runtime link is not a verified shared repository runtime'
+        }
+        $expected=Join-Path $resourceRoot '.runtime'
+        try{
+            $expectedItem=Get-Item -LiteralPath $expected -Force -ErrorAction Stop
+            if($null -eq $expectedItem -or -not $expectedItem.PSIsContainer){throw 'missing'}
+            if((Test-RecoveryReparseItem $expectedItem) -or -not [string]::IsNullOrEmpty((Get-RecoveryItemLinkType $expectedItem))){throw 'link'}
+            $actualCanonical=Get-RecoveryCanonicalPath -Path $runtimePath
+            $expectedCanonical=Get-RecoveryCanonicalPath -Path $expected
+            if(-not (Test-RecoveryPathEqual $actualCanonical $expectedCanonical)){throw 'mismatch'}
+            return $actualCanonical
+        }catch{
+            throw 'Deployment .runtime link is not a verified shared repository runtime'
+        }
+    }
+    if(-not $item.PSIsContainer){throw 'Deployment .runtime path is not a directory'}
+    return (Get-RecoveryCanonicalPath -Path $runtimePath)
+}
+
+function Get-RecoveryVerifiedRuntimeChildPath {
+    param(
+        [Parameter(Mandatory=$true)][string]$RuntimeRoot,
+        [Parameter(Mandatory=$true)][string]$RelativePath
+    )
+    if([string]::IsNullOrWhiteSpace($RelativePath)){throw 'Runtime relative path is required'}
+    $runtime=Get-RecoveryCanonicalPath -Path $RuntimeRoot
+    $current=$runtime
+    foreach($segment in $RelativePath.Replace('\','/').Split('/')){
+        if($segment.Length -eq 0 -or $segment -eq '.' -or $segment -eq '..'){throw "Unsafe runtime path: $RelativePath"}
+        $current=Join-Path $current $segment
+        if(Test-Path -LiteralPath $current){
+            $item=$null
+            try{$item=Get-Item -LiteralPath $current -Force -ErrorAction Stop}catch{throw "Runtime path unavailable or unsafe: $RelativePath"}
+            if($null -eq $item -or (Test-RecoveryReparseItem $item) -or -not [string]::IsNullOrEmpty((Get-RecoveryItemLinkType $item))){
+                throw "Runtime path contains an untrusted link: $RelativePath"
+            }
+            if($item.PSIsContainer){$current=Get-RecoveryCanonicalPath -Path $current}
+        }
+    }
+    return $current
+}
+
+function Get-RecoveryDeploymentManifestKey {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $canonical=Get-RecoveryCanonicalPathOrFull $DeploymentRoot
+    if($env:OS -eq 'Windows_NT'){$canonical=$canonical.ToLowerInvariant()}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{$digest=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($canonical))}finally{$sha.Dispose()}
+    return (([BitConverter]::ToString($digest)).Replace('-','').Substring(0,16).ToLowerInvariant())
+}
+
+function Get-RecoveryDeploymentManifestFile {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $root=(Get-RecoveryCanonicalPathOrFull $DeploymentRoot).TrimEnd([char[]]@('\','/'))
+    $runtime=Join-Path $root '.runtime'
+    return (Join-Path $runtime ('service-supervision.deployment.'+(Get-RecoveryDeploymentManifestKey -DeploymentRoot $root)+'.json'))
+}
+
+function Resolve-RecoveryPinnedSnapshotRoot {
+    param(
+        [Parameter(Mandatory=$true)][string]$RepositoryRoot,
+        [hashtable]$Adapters=@{}
+    )
+    $requested=Get-RecoveryCanonicalPathOrFull $RepositoryRoot
+    if(-not (Test-Path -LiteralPath $requested -PathType Container)){return $requested}
+    $resourceRoot=Get-RecoveryResourceRoot -RepositoryRoot $requested
+    if(-not (Get-Command Assert-ServiceSupervisionDeployment -ErrorAction SilentlyContinue)){
+        $supervisorScript=Join-Path $PSScriptRoot 'service-supervisor.ps1'
+        if(Test-Path -LiteralPath $supervisorScript -PathType Leaf){. $supervisorScript}
+    }
+    if(-not (Get-Command Assert-ServiceSupervisionDeployment -ErrorAction SilentlyContinue)){
+        return $requested
+    }
+    $validateCandidate={
+        param($candidateRoot)
+        try{
+            $resolved=Get-RecoveryCanonicalPath -Path $candidateRoot
+            $null=Assert-ServiceSupervisionDeployment -DeploymentRoot $resolved -Adapters $Adapters
+            return $resolved
+        }catch{return $null}
+    }
+    $requestedParent=Split-Path -Parent $requested
+    $requestedLeaf=Split-Path -Leaf $requested
+    if((Split-Path -Leaf $requestedParent) -ieq '.data' -and $requestedLeaf -match '^deploy-'){
+        $manifestFile=Get-RecoveryDeploymentManifestFile -DeploymentRoot $requested
+        if(Test-Path -LiteralPath $manifestFile -PathType Leaf){
+            $validated=& $validateCandidate $requested
+            if($null -eq $validated){throw "Pinned deployment manifest is invalid for snapshot root: $requested"}
+            return $validated
+        }
+        return $requested
+    }
+    $validCandidates=@()
+    $rejectedSnapshots=0
+    $runtimeRoot=$null
+    try{$runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $resourceRoot}catch{$runtimeRoot=$null}
+    if($null -ne $runtimeRoot -and (Test-Path -LiteralPath $runtimeRoot -PathType Container)){
+        $manifestFiles=@(Get-ChildItem -LiteralPath $runtimeRoot -Filter 'service-supervision.deployment.*.json' -File -Force -ErrorAction SilentlyContinue)
+        foreach($manifestFile in $manifestFiles){
+            $raw=$null
+            try{$raw=[IO.File]::ReadAllText($manifestFile.FullName)}catch{continue}
+            $parsed=$null
+            try{$parsed=ConvertFrom-Json -InputObject $raw -ErrorAction Stop}catch{continue}
+            if($null -eq $parsed){continue}
+            if([string](Get-RecoveryField $parsed 'schema') -cne 'media-manager-service-supervision-deployment-v1'){continue}
+            $candidateRaw=[string](Get-RecoveryField $parsed 'deploymentRoot')
+            if([string]::IsNullOrWhiteSpace($candidateRaw)){continue}
+            try{$candidateCanonical=Get-RecoveryCanonicalPath -Path $candidateRaw}catch{continue}
+            $isSnapshot=$false
+            $isRoot=$false
+            if(Test-RecoveryPathEqual $candidateCanonical $resourceRoot){$isRoot=$true}
+            elseif($candidateCanonical.StartsWith(($resourceRoot+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase) -or $candidateCanonical.StartsWith(($resourceRoot+'/'),[StringComparison]::OrdinalIgnoreCase)){
+                $relative=$candidateCanonical.Substring($resourceRoot.Length).TrimStart([char[]]@('\','/'))
+                $segments=$relative.Replace('\','/').Split('/')
+                if($segments.Length -eq 2 -and $segments[0] -ieq '.data' -and $segments[1] -match '^deploy-'){$isSnapshot=$true}
+            }
+            if(-not ($isSnapshot -or $isRoot)){continue}
+            $validated=& $validateCandidate $candidateCanonical
+            if($null -eq $validated){
+                if($isSnapshot){$rejectedSnapshots++}
+                continue
+            }
+            $pinnedAt=[int64]0
+            $pinnedRaw=Get-RecoveryField $parsed 'pinnedAtEpochSeconds'
+            if($null -ne $pinnedRaw){try{$pinnedAt=[int64]$pinnedRaw}catch{$pinnedAt=0}}
+            $validCandidates+=[pscustomobject]@{ Root=$validated; IsSnapshot=$isSnapshot; PinnedAt=$pinnedAt }
+        }
+    }
+    $snapshots=@($validCandidates | Where-Object { $_.IsSnapshot })
+    if($snapshots.Count -gt 0){
+        $chosen=$snapshots | Sort-Object @{Expression={[int64]$_.PinnedAt};Descending=$true},@{Expression={[string]$_.Root};Descending=$false} | Select-Object -First 1
+        return [string]$chosen.Root
+    }
+    if($rejectedSnapshots -gt 0){throw "Pinned snapshot root is not verified; re-pin or repair the snapshot before startup"}
+    $rootCandidate=@($validCandidates | Where-Object { -not $_.IsSnapshot }) | Select-Object -First 1
+    if($null -ne $rootCandidate){return [string]$rootCandidate.Root}
+    return $requested
+}
+
 function Test-RecoveryPathEqual {
     param([AllowNull()][AllowEmptyString()][string]$Actual,[AllowNull()][AllowEmptyString()][string]$Expected)
     if([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Expected)){return $false}
@@ -238,7 +420,16 @@ function Get-RecoveryDeploymentRoleConflict {
         $candidateId=[int](Get-RecoveryField $candidate 'Id')
         $candidatePath=[string](Get-RecoveryField $candidate 'Path')
         if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
+        $sameExecutable=(Test-RecoveryPathEqual $candidatePath $ExpectedPath)
         if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LegacyArguments){
+            if(-not $sameExecutable){
+                return [pscustomobject]@{
+                    Code='DifferentExecutable'
+                    ProcessId=$candidateId
+                    Role=$Role
+                    Message=("process $candidateId runs the deployment entry with a different executable; preserving it")
+                }
+            }
             return [pscustomobject]@{
                 Code='Legacy'
                 ProcessId=$candidateId
@@ -259,7 +450,7 @@ function Get-RecoveryDeploymentRoleConflict {
         }
         if(-not ($hasRole -and $hasAnyEntry)){continue}
         if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments){
-            if(-not (Test-RecoveryPathEqual $candidatePath $ExpectedPath)){
+            if(-not $sameExecutable){
                 return [pscustomobject]@{
                     Code='DifferentExecutable'
                     ProcessId=$candidateId
@@ -1029,13 +1220,20 @@ function Test-RecoveryUnattendedTaskRelayOptIn {
     $tokens=@(Get-RecoveryCommandLineTokens -Text $arguments)
     $hasScript=$false
     $hasRelay=$false
-    $expectedScript=Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'
+    $expectedScripts=@((Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'))
+    $resourceRoot=Get-RecoveryResourceRoot -RepositoryRoot $root
+    if(-not (Test-RecoveryPathEqual $resourceRoot $root)){
+        $resourceScript=Join-Path (Join-Path $resourceRoot 'scripts') 'unattended-startup.ps1'
+        if($expectedScripts -notcontains $resourceScript){$expectedScripts+=$resourceScript}
+    }
     foreach($token in $tokens){
         $value=[string]$token
         if($value -ieq '-IncludeKomgaRelay'){$hasRelay=$true;continue}
         if($value -match '(?i)unattended-startup\.ps1$'){
             $candidate=Get-RecoveryCanonicalPathOrFull $value
-            if(Test-RecoveryPathEqual $candidate $expectedScript){$hasScript=$true}
+            foreach($expectedScript in $expectedScripts){
+                if(Test-RecoveryPathEqual $candidate $expectedScript){$hasScript=$true}
+            }
         }
     }
     return ($hasScript -and $hasRelay)
@@ -1091,6 +1289,27 @@ function New-RecoveryDependencyResult {
     }
 }
 
+function Test-RecoveryPostgresListenerOwnership {
+    param(
+        $Listeners,
+        [Parameter(Mandatory=$true)][scriptblock]$GetProcess,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath
+    )
+    $status=Get-RecoveryListenerStatus -Listeners $Listeners -AllowedAddresses @('127.0.0.1','::1')
+    if(-not $status.Present){return [pscustomobject]@{ Present=$false; Valid=$true; OwnerId=$null; Detail='no listener' }}
+    if(-not $status.ValidLoopback){return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$null; Detail='listener is not loopback' }}
+    if($status.OwnerIds.Count -ne 1){return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$null; Detail='multiple listener owners' }}
+    $ownerId=[int]$status.OwnerIds[0]
+    $owner=$null
+    try{$owner=& $GetProcess $ownerId}catch{$owner=$null}
+    if($null -eq $owner){return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener owner unavailable' }}
+    $matcher={ param($Process) $commandLine=[string](Get-RecoveryField $Process 'CommandLine'); return ($commandLine -match '(?i)(^|[\\/])\.runtime[\\/]pg([\\/"]|$)') }
+    if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -Matcher $matcher)){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener is not the managed PostgreSQL executable' }
+    }
+    return [pscustomobject]@{ Present=$true; Valid=$true; OwnerId=$ownerId; Detail=$null }
+}
+
 function Test-RecoveryPostgresReady {
     param(
         [Parameter(Mandatory=$true)][string]$PgCtl,
@@ -1112,16 +1331,22 @@ function Invoke-RecoveryPostgresDependency {
     $logPath=Join-Path (Join-Path $root '.runtime') 'postgres.log'
     $pgCtl=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'pgsql') 'bin\pg_ctl.exe')
     $psql=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'pgsql') 'bin\psql.exe')
+    $postgresExe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'pgsql') 'bin\postgres.exe')
     if(-not (Test-Path -LiteralPath (Join-Path $dataDirectory 'PG_VERSION') -PathType Leaf)){throw 'PostgreSQL data directory missing; use normal startup'}
     if(-not (Test-Path -LiteralPath $pgCtl -PathType Leaf) -or -not (Test-Path -LiteralPath $psql -PathType Leaf)){throw 'Bundled PostgreSQL tools missing'}
     $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'PGPASSWORD'
     if([string]::IsNullOrEmpty($password)){throw 'PostgreSQL credentials unavailable'}
     $env:PGPASSWORD=$password
-    $context=[pscustomobject]@{ Root=$root; PgCtl=$pgCtl; Psql=$psql; DataDirectory=$dataDirectory; LogPath=$logPath }
-    $testReady=Get-RecoveryAdapter $Adapters 'TestPostgresReady' { param($ctx) return (Test-RecoveryPostgresReady -PgCtl $ctx.PgCtl -Psql $ctx.Psql -DataDirectory $ctx.DataDirectory) }
-    if(& $testReady $context){return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Adopted' -ProcessId $null -Started $false -Healthy $true)}
+    $context=[pscustomobject]@{ Root=$root; PgCtl=$pgCtl; Psql=$psql; PostgresExe=$postgresExe; DataDirectory=$dataDirectory; LogPath=$logPath }
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
+    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe
+    if($listenerCheck.Present -and -not $listenerCheck.Valid){
+        throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
+    }
+    $testReady=Get-RecoveryAdapter $Adapters 'TestPostgresReady' { param($ctx) return (Test-RecoveryPostgresReady -PgCtl $ctx.PgCtl -Psql $ctx.Psql -DataDirectory $ctx.DataDirectory) }
+    if(& $testReady $context){return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Adopted' -ProcessId $listenerCheck.OwnerId -Started $false -Healthy $true)}
     if($listeners.Count -gt 0){throw 'PostgreSQL listener on port 15432 is present but not verified healthy; preserving existing process'}
     $startPostgres=Get-RecoveryAdapter $Adapters 'StartPostgres' {
         param($ctx)
@@ -1134,7 +1359,12 @@ function Invoke-RecoveryPostgresDependency {
     $waitCheck={ param($attempt) & $testReady $context }.GetNewClosure()
     $wait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $waitCheck -Sleep $sleep
     if(-not $wait.Ready){throw 'PostgreSQL unavailable'}
-    return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Started' -ProcessId $null -Started $true -Healthy $true -Attempts $wait.Attempts)
+    $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
+    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe
+    if($listenerCheck.Present -and -not $listenerCheck.Valid){
+        throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
+    }
+    return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Started' -ProcessId $listenerCheck.OwnerId -Started $true -Healthy $true -Attempts $wait.Attempts)
 }
 
 function Invoke-RecoveryRedisDependency {
@@ -1194,10 +1424,11 @@ function Invoke-RecoveryFlareSolverrDependency {
 function Invoke-RecoveryProwlarrDependency {
     param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
+    $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+    $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
+    $cfg=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer\config.xml'
     $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'Prowlarr\Prowlarr.Console.exe')
     if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'Bundled Prowlarr missing; use normal startup'}
-    $folder=Join-Path $root '.runtime\indexer'
-    $cfg=Join-Path $folder 'config.xml'
     if(-not (Test-Path -LiteralPath $cfg -PathType Leaf)){throw 'Prowlarr configuration missing; use normal startup'}
     $xml=([xml](Get-Content -Raw -LiteralPath $cfg)).Config
     if($xml.BindAddress -ne '127.0.0.1' -or $xml.Port -ne '9696' -or $xml.ApiKey -notmatch '^[a-f0-9]{32}$' -or $xml.AuthenticationMethod -ne 'Forms' -or $xml.AuthenticationRequired -ne 'Enabled'){throw 'Check private indexer settings'}
@@ -1210,7 +1441,7 @@ function Invoke-RecoveryProwlarrDependency {
     }.GetNewClosure()
     $apiKey=[string]$xml.ApiKey
     $headers=@{'X-Api-Key'=$apiKey}
-    $probe={
+    $defaultProbe={
         try{
             $info=Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/system/status' -Headers $headers -TimeoutSec 3 -NoProxy
             if([string]$info.appData -notmatch '[\\/]\.runtime[\\/]indexer$'){return @{Status='Fatal';Detail='Prowlarr profile mismatch'}}
@@ -1218,6 +1449,7 @@ function Invoke-RecoveryProwlarrDependency {
             return $true
         }catch{return $false}
     }.GetNewClosure()
+    $probe=Get-RecoveryAdapter $Adapters 'TestProwlarrProbe' $defaultProbe
     $result=Start-RecoveryService -Name 'prowlarr' -Port 9696 -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters
     return $result
 }
@@ -1255,21 +1487,26 @@ function Invoke-RecoveryKomgaDependency {
 function Invoke-RecoveryQbittorrentDependency {
     param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
-    $exe='C:\Program Files\qBittorrent\qbittorrent.exe'
-    if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'qBittorrent not installed'}
-    if((Get-Item -LiteralPath $exe).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
-    $exe=(Get-RecoveryCanonicalPath -Path $exe)
-    $folder=Join-Path $root '.runtime\qbittorrent'
-    $config=Join-Path $folder 'qBittorrent\config'
-    $ini=Join-Path $config 'qBittorrent.ini'
-    $pwFile=Join-Path $folder 'password'
+    $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+    $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
+    $config=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent\qBittorrent\config'
+    $ini=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent\qBittorrent\config\qBittorrent.ini'
+    $pwFile=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent\password'
+    $resolveExe=Get-RecoveryAdapter $Adapters 'ResolveQbittorrentExecutable' {
+        $candidate='C:\Program Files\qBittorrent\qbittorrent.exe'
+        if(-not (Test-Path -LiteralPath $candidate -PathType Leaf)){throw 'qBittorrent not installed'}
+        if((Get-Item -LiteralPath $candidate).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
+        return (Get-RecoveryCanonicalPath -Path $candidate)
+    }
+    $exe=[string](& $resolveExe)
+    if([string]::IsNullOrWhiteSpace($exe)){throw 'qBittorrent executable unavailable'}
     if(-not (Test-Path -LiteralPath $ini -PathType Leaf) -or -not (Test-Path -LiteralPath $pwFile -PathType Leaf)){throw 'qBittorrent profile missing; use normal startup'}
     $pidFile=Join-Path $folder 'qbittorrent.pid'
     $password=(Get-Content -Raw -LiteralPath $pwFile).Trim()
     if([string]::IsNullOrEmpty($password)){throw 'qBittorrent profile credentials unavailable'}
     $origin='http://127.0.0.1:8081'
     $headers=@{Origin=$origin;Referer="$origin/"}
-    $probe={
+    $defaultProbe={
         try{
             $ok=Invoke-RestMethod "$origin/api/v2/auth/login" -Method Post -Body @{username='media-manager';password=$password} -Headers $headers -SessionVariable probeAuth -NoProxy -TimeoutSec 5
             if($ok -ne 'Ok.'){return @{Status='Retry';Detail='qBittorrent authentication failed'}}
@@ -1279,6 +1516,7 @@ function Invoke-RecoveryQbittorrentDependency {
             return $true
         }catch{return $false}
     }.GetNewClosure()
+    $probe=Get-RecoveryAdapter $Adapters 'TestQbittorrentProbe' $defaultProbe
     $start={
         Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WorkingDirectory $root
     }.GetNewClosure()
