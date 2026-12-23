@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
 import { Readable } from "node:stream";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
@@ -107,15 +109,24 @@ async function withVirtualFs(files: Map<string, Buffer>, fn: () => Promise<void>
   }
 }
 
-function virtualStorage(files: Map<string, Buffer>) {
+function virtualStorage(files: Map<string, Buffer>, root?: string) {
   const published: { parts: string[]; name: string; hash: string; bytes: number }[] = [];
   const quarantine: { name: string; hash: string; bytes: number }[] = [];
+  const base = (parts: string[]) => (root ? join(root, ...parts) : join("virtual", ...parts));
   const storage = {
     verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
-    dir: async (parts: string[]) => join("virtual", ...parts),
+    dir: async (parts: string[]) => {
+      const path = base(parts);
+      if (root) await fspModule.mkdir(path, { recursive: true });
+      return path;
+    },
     publish: async (parts: string[], name: string, bytes: Buffer) => {
       const hash = digest(bytes);
-      const path = join("virtual", ...parts, name);
+      const path = join(base(parts), name);
+      if (root) {
+        await fspModule.mkdir(base(parts), { recursive: true });
+        await fspModule.writeFile(path, bytes);
+      }
       const existing = files.get(path);
       if (existing && !existing.equals(bytes)) throw Error("CONFLICT");
       files.set(path, Buffer.from(bytes));
@@ -124,7 +135,7 @@ function virtualStorage(files: Map<string, Buffer>) {
       return path;
     },
     intake: async (name: string) => {
-      const path = join("virtual", "Downloads", "Complete", name);
+      const path = join(base(["Downloads", "Complete"]), name);
       const data = files.get(path);
       if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
       return { path, bytes: data.length };
@@ -3590,5 +3601,347 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
   } finally {
     if (previous === undefined) delete process.env.PIXELDRAIN_BUDGET_BYTES;
     else process.env.PIXELDRAIN_BUDGET_BYTES = previous;
+  }
+});
+
+function rar4(
+  files: Record<string, Uint8Array>,
+  options: { encrypted?: boolean; unpacked?: Record<string, number> } = {},
+) {
+  function header(type: number, flags: number, length: number) {
+    const b = Buffer.alloc(length);
+    b[2] = type;
+    b.writeUInt16LE(flags, 3);
+    b.writeUInt16LE(length, 5);
+    return b;
+  }
+  function checksum(b: Buffer) {
+    b.writeUInt16LE(crc32(b.subarray(2)) & 65535, 0);
+    return b;
+  }
+  const parts = [Buffer.from("526172211a0700", "hex"), checksum(header(0x73, 0, 13))];
+  for (const [path, bytes] of Object.entries(files)) {
+    const name = Buffer.from(path);
+    const h = header(0x74, 0x8000 | (options.encrypted ? 0x0004 : 0), 32 + name.length);
+    h.writeUInt32LE(bytes.length, 7);
+    h.writeUInt32LE(options.unpacked?.[path] ?? bytes.length, 11);
+    h[15] = 2;
+    h.writeUInt32LE(crc32(bytes) >>> 0, 16);
+    h[24] = 20;
+    h[25] = 0x30;
+    h.writeUInt16LE(name.length, 26);
+    h[28] = 32;
+    name.copy(h, 32);
+    parts.push(checksum(h), Buffer.from(bytes));
+  }
+  parts.push(checksum(header(0x7b, 0, 7)));
+  return Buffer.concat(parts);
+}
+
+function rar5(files: Record<string, Uint8Array>) {
+  const vint = (value: number) => {
+    const bytes: number[] = [];
+    let n = value;
+    do {
+      let b = n & 0x7f;
+      n = Math.floor(n / 128);
+      if (n) b |= 0x80;
+      bytes.push(b);
+    } while (n);
+    return Buffer.from(bytes);
+  };
+  const block = (body: Buffer) => {
+    const data = Buffer.concat([vint(body.length), body]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32LE(crc32(data) >>> 0, 0);
+    return Buffer.concat([crc, data]);
+  };
+  const parts = [
+    Buffer.from("526172211a070100", "hex"),
+    block(Buffer.concat([vint(1), vint(0), vint(0)])),
+  ];
+  for (const [path, bytes] of Object.entries(files)) {
+    const name = Buffer.from(path);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32LE(crc32(bytes) >>> 0, 0);
+    const body = Buffer.concat([
+      vint(2),
+      vint(0x0002),
+      vint(bytes.length),
+      vint(0x0004),
+      vint(bytes.length),
+      vint(0x20),
+      crc,
+      vint(0),
+      vint(0),
+      vint(name.length),
+      name,
+    ]);
+    parts.push(block(body), Buffer.from(bytes));
+  }
+  parts.push(block(Buffer.concat([vint(5), vint(0), vint(0)])));
+  return Buffer.concat(parts);
+}
+
+test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalized CBZ and preserves originals", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const source = unzipSync(book);
+  const pages: Record<string, Uint8Array> = {};
+  for (const [name, bytes] of Object.entries(source)) {
+    if (/\.(?:jpe?g|png|webp)$/i.test(name)) pages[name] = bytes;
+  }
+  const fixtures = [rar4(pages), rar5(pages)];
+  let expected: Buffer | undefined;
+  for (const fixture of fixtures) {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+      bytes: 2048,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-"));
+    try {
+      const { storage, published, quarantine } = virtualStorage(files, root);
+      const requests: string[] = [];
+      const originalHash = digest(fixture);
+      const http = async (input: string | URL | Request) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === "https://pixeldrain.com/api/file/Abcd1234/info")
+          return Response.json({
+            id: "Abcd1234",
+            name: "Signal Harbor 001.cbr",
+            size: fixture.length,
+            hash_sha256: originalHash,
+          });
+        if (url === "https://pixeldrain.com/api/file/Abcd1234")
+          return new Response(fixture, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        throw Error("UNEXPECTED_URL: " + url);
+      };
+      const acquisition = new BookAcquisition(
+        fixtureState.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixtureState), async () => true),
+        "bound",
+      );
+      assert.deepEqual(requests, [
+        "https://pixeldrain.com/api/file/Abcd1234/info",
+        "https://pixeldrain.com/api/file/Abcd1234",
+      ]);
+      const key = digest(
+        ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbr", String(fixture.length)].join("/"),
+      ).slice(0, 40);
+      const part = join(root, "Downloads", "Incomplete", key + ".part");
+      assert.equal((await fspModule.readFile(part)).equals(fixture), true);
+      assert.equal(quarantine.length, 0);
+      assert.equal(fixtureState.sources.length, 1);
+      assert.equal(published.length, 1);
+      const normalized = files.get(join(root, "Downloads", "Complete", published[0].name))!;
+      assert.ok(normalized);
+      assert.equal(published[0].name, digest(normalized) + ".cbz");
+      assert.equal(fixtureState.sources[0][1], digest(normalized));
+      assert.equal(fixtureState.sources[0][2], digest(normalized) + ".cbz");
+      assert.equal(fixtureState.sources[0][3], normalized.length);
+      assert.equal(fixtureState.budgetRows.get("pixeldrain:book:" + key)?.bytes, fixture.length);
+      assert.deepEqual(fixtureState.approvals, [
+        [
+          fixtureState.request,
+          1,
+          fixtureState.key,
+          "local",
+          "comic",
+          "getcomics/getcomics-uploader",
+          null,
+        ],
+      ]);
+      const inspected = await inspectBook(normalized);
+      assert.equal(inspected.info.Series, "Signal Harbor");
+      assert.equal(inspected.info.Number, 1);
+      assert.equal(inspected.info.Year, 2026);
+      assert.equal(inspected.info.LanguageISO, "en");
+      assert.deepEqual(Object.keys(unzipSync(normalized)).sort(), [
+        "0001.jpg",
+        "0002.jpg",
+        "0003.jpg",
+        "ComicInfo.xml",
+      ]);
+      const entries = await fspModule.readdir(root, { recursive: true });
+      assert.equal(
+        entries.some((entry) => /\.(?:jpg|jpeg|png|webp|xml)$/i.test(String(entry))),
+        false,
+      );
+      if (!expected) expected = normalized;
+      else assert.equal(normalized.equals(expected), true);
+    } finally {
+      await fspModule.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted and non-RAR payloads", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const page = unzipSync(book)["001.jpg"];
+  assert.ok(page);
+  const cases: [string, Buffer, RegExp][] = [
+    ["malformed", Buffer.concat([Buffer.from("526172211a0700", "hex"), Buffer.from("broken")]), /QUARANTINED/],
+    ["non-RAR", Buffer.from("PK\u0003\u0004not-rar"), /UNSAFE_ARCHIVE/],
+    ["traversal", rar4({ "../escape.jpg": page }), /UNSAFE_PATH/],
+    ["encrypted", rar4({ "001.jpg": page }, { encrypted: true }), /UNSAFE_ARCHIVE/],
+    [
+      "oversize",
+      rar4({ "001.jpg": page }, { unpacked: { "001.jpg": 16 * 1024 * 1024 + 1 } }),
+      /UNSAFE_ARCHIVE/,
+    ],
+  ];
+  for (const [label, payload, pattern] of cases) {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+      bytes: 2048,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-bad-"));
+    try {
+      const { storage, published, quarantine } = virtualStorage(files, root);
+      const originalHash = digest(payload);
+      const http = async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === "https://pixeldrain.com/api/file/Abcd1234/info")
+          return Response.json({
+            id: "Abcd1234",
+            name: "Signal Harbor 001.cbr",
+            size: payload.length,
+            hash_sha256: originalHash,
+          });
+        if (url === "https://pixeldrain.com/api/file/Abcd1234")
+          return new Response(payload as unknown as BodyInit, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        throw Error("UNEXPECTED_URL: " + url);
+      };
+      const acquisition = new BookAcquisition(
+        fixtureState.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixtureState), async () => true),
+        (error: Error) => {
+          assert.match(error.message, pattern, label);
+          return true;
+        },
+      );
+      assert.equal(quarantine.length, 1, label);
+      assert.equal(quarantine[0].bytes, payload.length, label);
+      assert.equal(published.length, 0, label);
+      assert.equal(fixtureState.sources.length, 0, label);
+      assert.equal(fixtureState.asset.state, "needs_source", label);
+      const key = digest(
+        ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbr", String(payload.length)].join("/"),
+      ).slice(0, 40);
+      const part = join(root, "Downloads", "Incomplete", key + ".part");
+      assert.equal((await fspModule.readFile(part)).equals(payload), true, label);
+    } finally {
+      await fspModule.rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before download", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const page = unzipSync(book)["001.jpg"];
+  assert.ok(page);
+  const payload = rar4({ "001.jpg": page });
+  const cases: { title: Title; target: Target; release: Hit; leaf: string }[] = [
+    {
+      title: comicTitle,
+      target: comicTarget,
+      release: {
+        provider: "getcomics",
+        ref: "/comics/signal-harbor-1/",
+        name: "Signal Harbor #1 (2026) (Digital)",
+        issuer: "getcomics-uploader",
+        mirrors: ["pixeldrain:Abcd1234"],
+        bytes: 2048,
+      },
+      leaf: "Signal Harbor 001.rar",
+    },
+    {
+      title: mangaTitle,
+      target: mangaTarget,
+      release: {
+        provider: "getcomics",
+        ref: "/comics/paper-comet-c001/",
+        name: "Paper Comet c001 (2026) (Digital)",
+        issuer: "getcomics-uploader",
+        mirrors: ["pixeldrain:Abcd1234"],
+        bytes: 2048,
+      },
+      leaf: "Paper Comet c001.cbr",
+    },
+  ];
+  for (const entry of cases) {
+    const [decision] = decide(entry.target, [entry.release]);
+    const offer = bookOffer(entry.target, entry.release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(entry.title, entry.release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const requests: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      if (url === "https://pixeldrain.com/api/file/Abcd1234/info")
+        return Response.json({
+          id: "Abcd1234",
+          name: entry.leaf,
+          size: payload.length,
+          hash_sha256: digest(payload),
+        });
+      throw Error("UNEXPECTED_URL: " + url);
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /BAD_MANIFEST/,
+      );
+    });
+    assert.deepEqual(requests, ["https://pixeldrain.com/api/file/Abcd1234/info"]);
+    assert.equal(published.length, 0);
+    assert.equal(quarantine.length, 0);
+    assert.equal(fixture.sources.length, 0);
+    assert.equal(fixture.asset.state, "needs_source");
   }
 });

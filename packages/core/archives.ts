@@ -30,6 +30,10 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
     }
     const name = fields.get("Path") ?? "",
       size = Number(fields.get("Size"));
+    const linked = (field: string) => {
+      const value = fields.get(field)?.trim();
+      return value !== undefined && value !== "" && value !== "-";
+    };
     for (const part of name.split(/[\\/]/)) component(part);
     const key = name.toLowerCase().replaceAll("\\", "/");
     if (
@@ -38,8 +42,9 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
       fields.get("Encrypted") === "+" ||
       fields.get("Split Before") === "+" ||
       fields.get("Split After") === "+" ||
-      fields.has("Symbolic Link") ||
-      fields.has("Hard Link") ||
+      linked("Symbolic Link") ||
+      linked("Hard Link") ||
+      linked("Copy Link") ||
       /^[^ ]*l[rwx-]{9}/.test(fields.get("Attributes") ?? "")
     )
       throw Error("UNSAFE_ARCHIVE");

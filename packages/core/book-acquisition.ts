@@ -1,6 +1,7 @@
 import { lstat, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Entry } from "yauzl";
+import { prepareArchive } from "./archives";
 import {
   bookFileParts,
   canonicalBookFile,
@@ -10,6 +11,7 @@ import {
 import { normalizeBook } from "./book-normalize";
 import { BOOK_LIMIT, inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
+import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
 import { selectMangaCollection } from "./manga";
@@ -88,6 +90,7 @@ const NORMALIZE_ERRORS = new Set([
   "BAD_PAGE",
   "UNSAFE_ARCHIVE",
   "UNSAFE_IMAGE",
+  "UNSAFE_PATH",
   "ARCHIVE_LIMIT",
   "BAD_MANIFEST",
 ]);
@@ -634,7 +637,7 @@ async function hasComicInfo(data: Buffer) {
   return found;
 }
 
-type Download = { data: Buffer; bytes: number };
+type Download = { data: Buffer; bytes: number; path?: string; cbr?: boolean };
 type PixelInfo = { name: string; bytes: number; sha256: string };
 
 const packQueues = new Map<string, Promise<void>>();
@@ -995,7 +998,9 @@ export class BookAcquisition {
           invalid = true;
           continue;
         }
-        if (!leaf.toLowerCase().endsWith(".cbz")) {
+        const leafLower = leaf.toLowerCase();
+        const cbr = leafLower.endsWith(".cbr");
+        if (!leafLower.endsWith(".cbz") && !(cbr && plan.kind === "comic" && !plan.volume)) {
           invalid = true;
           continue;
         }
@@ -1049,7 +1054,11 @@ export class BookAcquisition {
             () => undefined,
           );
           budgetHeld = false;
-          return { data, bytes: data.length };
+          return {
+            data,
+            bytes: data.length,
+            ...(cbr ? { path: part, cbr: true } : {}),
+          };
         } catch (e) {
           if (budgetHeld) {
             const usedBytes = Math.min(
@@ -1123,7 +1132,8 @@ export class BookAcquisition {
     return title;
   }
 
-  private async normalizeDownload(plan: BookPlan, data: Buffer, originalHash: string) {
+  private async normalizeDownload(plan: BookPlan, downloaded: Download, originalHash: string) {
+    const data = downloaded.data;
     const title = await this.titleFor(plan, originalHash, data);
     let english = plan.english === true;
     if (title.kind === "manga" && !english) {
@@ -1145,7 +1155,38 @@ export class BookAcquisition {
     const number = plan.volume?.number ?? plan.unit;
     let normalized: Buffer;
     try {
-      normalized = await normalizeBook(data, title, number, english);
+      let input = data;
+      if (downloaded.cbr) {
+        if (
+          plan.kind !== "comic" ||
+          title.kind !== "comic" ||
+          plan.volume ||
+          !downloaded.path ||
+          !Array.isArray(plan.ids)
+        )
+          throw Error("BAD_MANIFEST");
+        const rar4 = Buffer.from("526172211a0700", "hex");
+        const rar5 = Buffer.from("526172211a070100", "hex");
+        if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
+          throw Error("UNSAFE_ARCHIVE");
+        const [grant] = manifest([
+          {
+            title: title.id,
+            year: title.year,
+            kind: "comic",
+            season: plan.season,
+            unit: plan.unit,
+            authorized: true,
+            name: title.name.slice(0, 120),
+            bytes: data.length,
+            sha256: originalHash,
+            via: { type: "pixeldrain", ids: plan.ids },
+            archive: { format: "cbr" },
+          },
+        ]);
+        input = await prepareArchive(downloaded.path, grant, title);
+      }
+      normalized = await normalizeBook(input, title, number, english);
     } catch (e) {
       await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
@@ -1217,7 +1258,7 @@ export class BookAcquisition {
     if (!(await active())) throw Error("SEARCH_CHANGED");
     await this.mark(job, "checking", downloaded.bytes);
     const originalHash = digest(downloaded.data);
-    const prepared = await this.normalizeDownload(plan, downloaded.data, originalHash);
+    const prepared = await this.normalizeDownload(plan, downloaded, originalHash);
     const name = prepared.hash + ".cbz";
     await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
     if (!(await active())) throw Error("SEARCH_CHANGED");
