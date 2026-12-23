@@ -326,7 +326,9 @@ class MemoryDB {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const low = sql.toLowerCase();
     this.queries.push(sql);
-    if (low.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested")) {
+    if (
+      low.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested")
+    ) {
       const request = String(params[0]);
       const search = this.searches.get(request);
       const req = this.requests.get(request);
@@ -683,14 +685,20 @@ class MemoryDB {
           row.unit === unit &&
           row.state === "needs_source",
       );
-      if (!search || !asset || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+      if (
+        !search ||
+        !asset ||
+        search.revision !== revision ||
+        !search.enabled ||
+        search.phase === "cancelled"
+      )
         return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
     }
     if (low.startsWith("select pg_advisory_xact_lock")) return this.ok([], 1);
     if (
       low.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ("
+        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (",
       )
     ) {
       const states = this.stateList(sql);
@@ -875,8 +883,7 @@ class MemoryDB {
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
         !["movie", "tv", "anime", "animeMovie"].includes(title.kind) ||
-        (title.kind !== "movie" &&
-          !(discovery.accepted && /^telegram:\d+$/.test(req.actor))) ||
+        (title.kind !== "movie" && !(discovery.accepted && /^telegram:\d+$/.test(req.actor))) ||
         title.retired ||
         title.generated ||
         req.actor !== params[5] ||
@@ -1465,9 +1472,7 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
     height: 1080,
     codec: "h264",
     pq: false,
-    audio: [
-      { language: options.audioLanguage ?? "eng", codec: "aac", delivery: "no verified Atmos" },
-    ],
+    audio: [{ language: options.audioLanguage ?? "eng", codec: "aac", delivery: "no verified Atmos" }],
     embedded: [{ language: "eng", forced: false, codec: "subrip" }],
     subtitles: { ready: false },
     mediaInfo: ["AVC", "AAC"],
@@ -2567,7 +2572,10 @@ test("post-transfer probes verify requested movie audio and surface mismatch or 
   );
   const mismatchAlert = mismatch.db.alerts.filter((a) => a.sent === null).at(-1);
   assert.ok(mismatchAlert);
-  assert.match(mismatchAlert.body, /Audio preference: Spanish audio mismatch \(probed streams: English\)/);
+  assert.match(
+    mismatchAlert.body,
+    /Audio preference: Spanish audio mismatch \(probed streams: English\)/,
+  );
   assert.match(mismatchAlert.body, /subtitles pending for English and Spanish and will be sought later/);
 
   const matched = fixture(t, {
@@ -2636,10 +2644,7 @@ test("pending post-transfer alerts are suppressed on cancellation and stale revi
   assert.equal(cancelled.db.sources.length, 0);
 });
 
-function telegramApprovalFixture(
-  t: test.TestContext,
-  kind: "movie" | "tv" | "anime" | "animeMovie",
-) {
+function telegramApprovalFixture(t: test.TestContext, kind: "movie" | "tv" | "anime" | "animeMovie") {
   const db = new MemoryDB();
   db.steps.delete(ASSET);
   db.post.clear();
@@ -2711,10 +2716,24 @@ function telegramApprovalFixture(
   const runtimeEnv = runtime(t, { files, audioLanguage: kind.startsWith("anime") ? "jpn" : "eng" });
   const storageEnv = fakeStorage(files);
   const qbEnv = fakeQb();
-  qbEnv.set([videoFile({ progress: 0, priority: 1 }), subtitleFile({ progress: 0, priority: 0 })], "stoppedDL");
+  qbEnv.set(
+    [videoFile({ progress: 0, priority: 1 }), subtitleFile({ progress: 0, priority: 0 })],
+    "stoppedDL",
+  );
   const staging = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
   const post = new PostTransfer(db.asState(), storageEnv.storage, qbEnv.qb);
-  return { db, files, runtime: runtimeEnv, storage: storageEnv, qb: qbEnv, staging, post, key, title, release };
+  return {
+    db,
+    files,
+    runtime: runtimeEnv,
+    storage: storageEnv,
+    qb: qbEnv,
+    staging,
+    post,
+    key,
+    title,
+    release,
+  };
 }
 
 test("Telegram one-time approval flows movie, TV and anime rows through planning, staging and verified post-transfer", async (t) => {
@@ -2812,8 +2831,12 @@ test("one-time approval does not reach planning or transfer when stored identity
   assert.equal(env.db.searches.get(REQ)!.phase, "review");
 
   const wrongEpisode = telegramApprovalFixture(t, "anime");
-  assert.match(await wrongEpisode.db.control(ACTOR, `/approve ${REQ} ${wrongEpisode.key}`), /^Approved /);
-  wrongEpisode.db.discoveries.get(REQ + "|" + wrongEpisode.key)!.release.name = "Star Ferry S01E02 1080p BD";
+  assert.match(
+    await wrongEpisode.db.control(ACTOR, `/approve ${REQ} ${wrongEpisode.key}`),
+    /^Approved /,
+  );
+  wrongEpisode.db.discoveries.get(REQ + "|" + wrongEpisode.key)!.release.name =
+    "Star Ferry S01E02 1080p BD";
   const episodeSearches = new Searches(
     wrongEpisode.db.asState(),
     {
@@ -2829,4 +2852,164 @@ test("one-time approval does not reach planning or transfer when stored identity
   assert.equal(wrongEpisode.db.steps.size, 0);
   assert.equal(wrongEpisode.db.sources.length, 0);
   assert.equal(wrongEpisode.db.searches.get(REQ)!.phase, "review");
+});
+
+test("season pack approval stages only requested episodes, publishes each, and later episode reuses the same hash without deselection", async (t) => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "harness:season-pack-tv",
+    name: "Harbor Ledger",
+    year: 2030,
+    kind: "tv",
+    aliases: [],
+    seasons: [{ total: 8, released: 8 }],
+  };
+  db.titles.set(title.id, title);
+  const R1 = "11111111-1111-4111-8111-111111111111";
+  const R2 = "22222222-2222-4222-8222-222222222222";
+  const A1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+  const A2 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+  const HASH = "d".repeat(40);
+  const release: Hit = {
+    provider: "prowlarr",
+    ref: "1:season-pack",
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    infoHash: HASH,
+    bytes: 9000,
+    seeds: 5,
+    issuer: "SyntheticSource",
+  };
+  const key = fingerprint(release);
+  for (const [request, asset, unit] of [
+    [R1, A1, 1],
+    [R2, A2, 2],
+  ] as const) {
+    db.requests.set(request, { id: request, actor: ACTOR, title: title.id, season: 1, units: [unit] });
+    db.searches.set(request, {
+      request,
+      phase: "review",
+      attempt: 1,
+      revision: SEARCH_REVISION,
+      changed: 0,
+      expires: Date.now() + 86400000,
+      summary: "Review source",
+      enabled: false,
+    });
+    db.assets.set(asset, {
+      id: asset,
+      title: title.id,
+      season: 1,
+      unit,
+      state: "needs_source",
+      hash: null,
+    });
+    db.discoveries.set(request + "|" + key, {
+      request,
+      key,
+      release: structuredClone(release) as unknown as Record<string, unknown>,
+      decision: { key, outcome: "review", units: [unit], reasons: ["needs authorized file manifest"] },
+      attempt: 1,
+      rejected: false,
+      accepted: false,
+      pack: false,
+      priority: 0,
+    });
+  }
+  const e1 = Buffer.from("season pack episode one synthetic video bytes");
+  const e2 = Buffer.from("season pack episode two different synthetic video bytes!");
+  const h1 = digest(e1);
+  const h2 = digest(e2);
+  assert.notEqual(h1, h2);
+  const path1 = "Season 01/Harbor.Ledger.S01E01.1080p.mkv";
+  const path2 = "Season 01/Harbor.Ledger.S01E02.1080p.mkv";
+  const files = new Map<string, Buffer>([
+    ["virtual/Downloads/Incomplete/" + path1, e1],
+    ["virtual/Downloads/Incomplete/" + path2, e2],
+  ]);
+  addSubtitles(files, { name: h1, sidecarHash: h1 });
+  addSubtitles(files, { name: h2, sidecarHash: h2 });
+  runtime(t, { files });
+  const storageEnv = fakeStorage(files);
+  const qbEnv = fakeQb();
+  const episodeFiles = (first: Partial<StageFile>, second: Partial<StageFile>): StageFile[] => [
+    { name: path1, index: 0, priority: 0, progress: 0, size: e1.length, ...first },
+    { name: path2, index: 1, priority: 0, progress: 0, size: e2.length, ...second },
+  ];
+  qbEnv.set(episodeFiles({}, {}), "stoppedDL");
+  const staging = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
+  const post = new PostTransfer(db.asState(), storageEnv.storage, qbEnv.qb);
+  const transport: Transport = {
+    transfer: async () => {
+      throw Error("UNEXPECTED_TRANSFER");
+    },
+    stop: async () => {
+      throw Error("UNEXPECTED_STOP");
+    },
+  };
+  const searches = new Searches(db.asState(), transport, undefined, async () => []);
+
+  // Approve E01 once, stage the exact episode file, and leave E02 at zero priority.
+  assert.match(await db.control(ACTOR, `/approve ${R1} ${key}`), /^Approved /);
+  await searches.run(R1);
+  const step1 = db.steps.get(A1);
+  assert.ok(step1);
+  assert.equal(step1.state, STAGING.preparing);
+  await staging.reconcile();
+  assert.equal(step1.state, STAGING.downloading);
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 0);
+
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, {}), "downloading");
+  await staging.reconcile();
+  assert.equal(step1.state, STAGING.staged);
+  assert.equal(qbEnv.state, "stoppedDL");
+  await post.reconcile();
+  const post1 = db.post.get(A1);
+  assert.ok(post1);
+  assert.equal(post1.state, "handed", post1.error ?? "no error");
+  assert.equal(post1.hash, h1);
+  assert.equal(step1.state, "bound");
+  assert.equal(db.assets.get(A1)!.state, "queued");
+  assert.equal(db.sources.length, 1);
+  assert.equal(db.sources[0].hash, h1);
+  assert.deepEqual(
+    storageEnv.copies.map((copy) => copy.name),
+    [h1 + ".mkv"],
+  );
+  assert.equal(db.trusted.size, 0);
+
+  // Later E02 request adds its own file on the same torrent hash without
+  // deselecting or re-downloading the completed E01 episode.
+  assert.match(await db.control(ACTOR, `/approve ${R2} ${key}`), /^Approved /);
+  await searches.run(R2);
+  const step2 = db.steps.get(A2);
+  assert.ok(step2);
+  assert.equal(step2.state, STAGING.preparing);
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, {}), "stoppedDL");
+  await staging.reconcile();
+  assert.equal(step2.state, STAGING.downloading);
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
+
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, { progress: 1, priority: 1 }), "downloading");
+  await staging.reconcile();
+  assert.equal(step2.state, STAGING.staged);
+  await post.reconcile();
+  const post2 = db.post.get(A2);
+  assert.ok(post2);
+  assert.equal(post2.state, "handed", post2.error ?? "no error");
+  assert.equal(post2.hash, h2);
+  assert.equal(step2.state, "bound");
+  assert.equal(db.assets.get(A2)!.state, "queued");
+  assert.equal(db.sources.length, 2);
+  assert.deepEqual(db.sources.map((source) => source.hash).sort(), [h1, h2].sort());
+  assert.deepEqual(
+    storageEnv.copies.map((copy) => copy.name),
+    [h1 + ".mkv", h2 + ".mkv"],
+  );
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.progress, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 1)?.progress, 1);
+  assert.equal(db.trusted.size, 0);
 });

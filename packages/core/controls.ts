@@ -23,7 +23,7 @@ function stagingProgress(row: { state: string; progress: unknown; error?: string
   );
 }
 const stagingNotice =
-  "One-time authorization applies only to this exact movie release for managed staging, normal verification, binding and publication. No standing trust, other source, pack, subtitle, checksum, identity or quality bypass is created.";
+  "One-time authorization applies only to this exact movie release or season-pack episode selection for managed staging, normal verification, binding and publication. No standing trust, other source, pack, subtitle, checksum, identity or quality bypass is created.";
 type StageSearch = {
   request: string;
   actor: string;
@@ -31,6 +31,7 @@ type StageSearch = {
   season: number;
   units: number[];
   kind: string;
+  title_data?: unknown;
   phase: string;
   attempt: number;
   revision: number;
@@ -44,10 +45,16 @@ type StageStep = {
   error: string | null;
   revision: number | string;
 };
-async function stageMovie(db: PoolClient, s: StageSearch, id: string, key: string): Promise<string> {
-  if (s.kind !== "movie") return "Pre-verification staging is limited to movie torrent discoveries.";
-  if (!Array.isArray(s.units) || s.units.length !== 1)
+async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: string): Promise<string> {
+  if (!["movie", "animeMovie", "tv", "anime"].includes(s.kind))
+    return "Pre-verification staging is limited to movie, TV and anime torrent discoveries.";
+  if (
+    (s.kind === "movie" || s.kind === "animeMovie") &&
+    (!Array.isArray(s.units) || s.units.length !== 1)
+  )
     return "Pre-verification staging requires one movie unit.";
+  if (!Array.isArray(s.units) || !s.units.length)
+    return "Pre-verification staging requires a requested video unit.";
   if (s.phase === "cancelled" || s.phase === "expired" || s.expired)
     return "Search is closed for staging. Use /retry " + id + " before authorizing new work.";
   if (s.phase === "complete" || s.phase === "processing")
@@ -63,15 +70,35 @@ async function stageMovie(db: PoolClient, s: StageSearch, id: string, key: strin
   const hash = row.release?.infoHash;
   if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
     return "Only a stored torrent discovery with an exact info hash can be staged.";
-  const asset = (
-    await db.query("select id,state from assets where title=$1 and season=$2 and unit=$3 for update", [
-      s.title,
-      s.season,
-      s.units[0],
-    ])
-  ).rows[0];
-  if (!asset) return "Request has no pending movie unit.";
-  if (asset.state !== "needs_source") return "Movie unit is not awaiting a source.";
+  const episodic = s.kind === "tv" || s.kind === "anime";
+  if (
+    episodic &&
+    (!telegramActor.test(s.actor) ||
+      !telegramVideoEligible(
+        { kind: s.kind, season: Number(s.season), units: s.units, title_data: s.title_data },
+        row,
+      ))
+  )
+    return telegramAuthorizationNotice;
+  let asset: { id: string; state: string } | undefined;
+  for (const unit of [...s.units].map(Number)) {
+    if (!Number.isSafeInteger(unit) || unit < 1) continue;
+    const candidate = (
+      await db.query("select id,state from assets where title=$1 and season=$2 and unit=$3 for update", [
+        s.title,
+        s.season,
+        unit,
+      ])
+    ).rows[0] as { id: string; state: string } | undefined;
+    if (candidate?.state === "needs_source") {
+      asset = candidate;
+      break;
+    }
+  }
+  if (!asset)
+    return episodic ? "Request has no pending episode unit." : "Request has no pending movie unit.";
+  if (asset.state !== "needs_source")
+    return episodic ? "Episode unit is not awaiting a source." : "Movie unit is not awaiting a source.";
   const existing = (
     await db.query(
       "select request,key,state,progress,error,revision from acquisition_steps where asset=$1 for update",
@@ -251,10 +278,7 @@ export type TelegramSearch = {
   title_data?: unknown;
 };
 export const telegramActorPattern = telegramActor;
-export function telegramVideoEligible(
-  s: TelegramSearch,
-  row: { release?: unknown; pack?: unknown },
-) {
+export function telegramVideoEligible(s: TelegramSearch, row: { release?: unknown; pack?: unknown }) {
   if (!videoKinds.has(s.kind)) return false;
   const h = row.release as Partial<Hit> | undefined;
   if (!h || typeof h !== "object") return false;
@@ -366,8 +390,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
         ? "Request ID is ambiguous. Use a longer request ID. No changes made."
         : "No matching request. No changes made.";
     const row = found.rows[0];
-    if (!row.enabled)
-      return "Acquisition is already disabled for this request. No changes made.";
+    if (!row.enabled) return "Acquisition is already disabled for this request. No changes made.";
     if (Number(row.revision) !== expected)
       return "Search revision changed. Refresh /results and audit again. No changes made.";
     const permission = await db.query(
@@ -380,8 +403,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update searches set enabled=false,revision=revision+1,changed=now() where request=$1 and revision=$2 and enabled",
       [row.request, expected],
     );
-    if (updated.rowCount !== 1)
-      return "Search changed before update. No changes made.";
+    if (updated.rowCount !== 1) return "Search changed before update. No changes made.";
     await journal(
       db,
       row.request,
@@ -439,7 +461,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       );
       return stagingUsage + (progress.rowCount === 1 ? "\n" + stagingProgress(progress.rows[0]) : "");
     }
-    return stageMovie(db, s as StageSearch, id, key);
+    return stageVideo(db, s as StageSearch, id, key);
   }
   if (op === "/history" || op === "/results") {
     const offset = /^\d{1,4}$/.test(key) ? Math.max(0, Number(key) - 1) * 6 : 0;
@@ -526,8 +548,38 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     const h: Hit = row.release;
     const pixel = h.mirrors?.find((m) => m.startsWith("pixeldrain:"))?.split(":")[1];
     const book = ["comic", "manga"].includes(s.kind);
+    let torrentPath = "";
+    let seasonPackNote = "";
+    if (h.infoHash && !book && (s.kind === "tv" || s.kind === "anime")) {
+      const files = Array.isArray(h.files) ? h.files : [];
+      if (files.length) {
+        const season = Number(s.season);
+        const matches = files.filter((file) => {
+          if (typeof file !== "string" || file.length > 480) return false;
+          if (/\b(?:sample|trailer|teaser|featurette|recap|bonus|extras?|ncop|nced)\b/i.test(file))
+            return false;
+          const leaf = file.split(/[\\/]/).pop() ?? file;
+          if (!/\.(?:mkv|mp4)$/i.test(leaf)) return false;
+          if (/\bS\d{1,3}E\d{1,4}\s*[-~]\s*E?\d/i.test(leaf)) return false;
+          const tokens = [...leaf.matchAll(/\bS(\d{1,3})E(\d{1,4})\b/gi)];
+          if (tokens.length !== 1) return false;
+          return Number(tokens[0][1]) === season && Number(tokens[0][2]) === unit;
+        });
+        if (matches.length !== 1)
+          return (
+            "Season-pack video grants are generated per requested episode. Verify one exact S" +
+            String(season).padStart(2, "0") +
+            "E" +
+            String(unit).padStart(2, "0") +
+            " file from the torrent metadata before drafting."
+          );
+        torrentPath = matches[0];
+        seasonPackNote =
+          " Season-pack grants are one entry per requested episode: keep the same hash, select only this episode file index and path, and let later approved episodes accumulate on that hash.";
+      }
+    }
     const via = h.infoHash
-      ? { type: "torrent", hash: h.infoHash, index: null, path: "" }
+      ? { type: "torrent", hash: h.infoHash, index: null, path: torrentPath }
       : pixel && book
         ? { type: "pixeldrain", ids: [pixel] }
         : { type: "local", file: "" };
@@ -539,7 +591,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
         : s.kind === "movie"
           ? ". Movie drafts import without subtitles; an optional sidecar may name a .json file with measured English + Spanish subtitle evidence, and unverified sidecars are skipped"
           : ". Video drafts require the sidecar to name the .json file holding measured English + Spanish subtitle evidence") +
-      ".\n" +
+      "." +
+      seasonPackNote +
+      "\n" +
       JSON.stringify(
         {
           title: s.title,
@@ -605,7 +659,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
         row.key,
       ]);
       return refresh(
-        "Approved " + key + " once for this exact release by Telegram. No standing trust, manifest, pack or bypass is created.",
+        "Approved " +
+          key +
+          " once for this exact release by Telegram. No standing trust, manifest, pack or bypass is created.",
       );
     }
     const data = (s.title_data ?? {
