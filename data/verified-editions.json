@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "sources": [
     {
       "id": "viz-kagurabachi-volumes",
@@ -17,6 +17,118 @@
       "url": "https://en.wikipedia.org/wiki/List_of_Kagurabachi_chapters",
       "checked": "2026-12-22",
       "note": "Chapter-to-volume boundaries verified against the VIZ English volumes"
+    },
+    {
+      "id": "marvel-comics-publisher",
+      "role": "publisher",
+      "publisher": "Marvel Comics",
+      "url": "https://www.marvel.com/comics",
+      "checked": "2026-12-23",
+      "note": "Marvel publisher catalog identity for the listed series"
+    },
+    {
+      "id": "dc-comics-publisher",
+      "role": "publisher",
+      "publisher": "DC Comics",
+      "url": "https://www.dc.com/comics",
+      "checked": "2026-12-23",
+      "note": "DC publisher catalog identity for the listed series"
+    },
+    {
+      "id": "image-comics-publisher",
+      "role": "publisher",
+      "publisher": "Image Comics",
+      "url": "https://imagecomics.com/",
+      "checked": "2026-12-23",
+      "note": "Image publisher catalog identity for The Walking Dead"
+    },
+    {
+      "id": "trident-comics-gcd",
+      "role": "publisher",
+      "publisher": "Trident Comics",
+      "url": "https://www.comics.org/series/3971/",
+      "checked": "2026-12-23",
+      "note": "Grand Comics Database series record for Saviour and its publisher"
+    },
+    {
+      "id": "wikipedia-alias-collected",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Alias_(comics)",
+      "checked": "2026-12-23",
+      "note": "Collected editions: Ultimate Collection Vol. 1 #1-15, Vol. 2 #16-28, Omnibus #1-28 (bonus story not counted)"
+    },
+    {
+      "id": "wikipedia-born-again-issues",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Daredevil:_Born_Again",
+      "checked": "2026-12-23",
+      "note": "Daredevil: Born Again is Daredevil #227-233 (1986)"
+    },
+    {
+      "id": "wikipedia-y-last-man-collected",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Y:_The_Last_Man",
+      "checked": "2026-12-23",
+      "note": "Ten trade paperbacks covering Y: The Last Man #1-60 with exact issue boundaries"
+    },
+    {
+      "id": "wikipedia-walking-dead-collected",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/The_Walking_Dead_(comics)",
+      "checked": "2026-12-23",
+      "note": "Original black-and-white trade paperbacks Vol. 1 #1-6 and Vol. 2 #7-12"
+    },
+    {
+      "id": "wikipedia-batman-year-100",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Batman:_Year_100",
+      "checked": "2026-12-23",
+      "note": "2007 trade paperback collects Batman: Year 100 #1-4; bonus story not counted"
+    },
+    {
+      "id": "spiderfan-quality-of-life-issues",
+      "role": "chapter-list",
+      "publisher": "SpiderFan",
+      "url": "https://spiderfan.org/title/comics/spiderman_quality_life.html",
+      "checked": "2026-12-23",
+      "note": "Spider-Man: Quality of Life #1-4 (2002 Marvel limited series)"
+    },
+    {
+      "id": "wikipedia-us-war-machine-2",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/U.S._War_Machine",
+      "checked": "2026-12-23",
+      "note": "U.S. War Machine 2.0 #1-3 (2003) distinct from the 2001 series and uncollected"
+    },
+    {
+      "id": "wikipedia-saviour-issues",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Saviour_(comics)",
+      "checked": "2026-12-23",
+      "note": "Saviour #1-6 (1989 Trident Comics); the partial trade paperback is not used as a full-run mapping"
+    },
+    {
+      "id": "wikipedia-batman-digital-justice",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Batman:_Digital_Justice",
+      "checked": "2026-12-23",
+      "note": "Batman: Digital Justice (1990) single-issue original graphic novel"
+    },
+    {
+      "id": "openlibrary-iron-man-crash",
+      "role": "collected-edition",
+      "publisher": "Open Library",
+      "url": "https://openlibrary.org/books/OL2262402M",
+      "checked": "2026-12-23",
+      "note": "Iron Man: Crash (1988) single-volume Marvel graphic novel, 72 pages"
     }
   ],
   "series": [
@@ -117,6 +229,348 @@
           "start": 75,
           "end": 85,
           "released": "2026-11-03"
+        }
+      ]
+    },
+    {
+      "title": "comic:alias-2001",
+      "name": "Alias",
+      "year": 2001,
+      "kind": "comic",
+      "provenance": ["marvel-comics-publisher", "wikipedia-alias-collected"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "alias-ultimate-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 15,
+          "released": "2009-05-01"
+        },
+        {
+          "id": "alias-ultimate-collection-v02",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 2,
+          "language": "en",
+          "quality": 85,
+          "start": 16,
+          "end": 28,
+          "released": "2010-02-01"
+        },
+        {
+          "id": "alias-omnibus-v01",
+          "format": "collection",
+          "collection": "omnibus",
+          "volume": 1,
+          "language": "en",
+          "quality": 90,
+          "start": 1,
+          "end": 28,
+          "released": "2006-03-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:daredevil-born-again",
+      "name": "Daredevil: Born Again",
+      "year": 1986,
+      "kind": "comic",
+      "provenance": ["marvel-comics-publisher", "wikipedia-born-again-issues"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "daredevil-born-again-tpb-v01",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 227,
+          "end": 233,
+          "released": "1987-01-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:y-the-last-man-2002",
+      "name": "Y: The Last Man",
+      "year": 2002,
+      "kind": "comic",
+      "provenance": ["dc-comics-publisher", "wikipedia-y-last-man-collected"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "y-last-man-tpb-v01",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 5,
+          "released": "2003-01-01"
+        },
+        {
+          "id": "y-last-man-tpb-v02",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 2,
+          "language": "en",
+          "quality": 85,
+          "start": 6,
+          "end": 10,
+          "released": "2003-09-01"
+        },
+        {
+          "id": "y-last-man-tpb-v03",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 3,
+          "language": "en",
+          "quality": 85,
+          "start": 11,
+          "end": 17,
+          "released": "2004-05-01"
+        },
+        {
+          "id": "y-last-man-tpb-v04",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 4,
+          "language": "en",
+          "quality": 85,
+          "start": 18,
+          "end": 23,
+          "released": "2004-05-01"
+        },
+        {
+          "id": "y-last-man-tpb-v05",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 5,
+          "language": "en",
+          "quality": 85,
+          "start": 24,
+          "end": 31,
+          "released": "2005-08-01"
+        },
+        {
+          "id": "y-last-man-tpb-v06",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 6,
+          "language": "en",
+          "quality": 85,
+          "start": 32,
+          "end": 36,
+          "released": "2005-11-23"
+        },
+        {
+          "id": "y-last-man-tpb-v07",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 7,
+          "language": "en",
+          "quality": 85,
+          "start": 37,
+          "end": 42,
+          "released": "2006-11-01"
+        },
+        {
+          "id": "y-last-man-tpb-v08",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 8,
+          "language": "en",
+          "quality": 85,
+          "start": 43,
+          "end": 48,
+          "released": "2007-01-01"
+        },
+        {
+          "id": "y-last-man-tpb-v09",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 9,
+          "language": "en",
+          "quality": 85,
+          "start": 49,
+          "end": 54,
+          "released": "2007-05-09"
+        },
+        {
+          "id": "y-last-man-tpb-v10",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 10,
+          "language": "en",
+          "quality": 85,
+          "start": 55,
+          "end": 60,
+          "released": "2008-06-18"
+        }
+      ]
+    },
+    {
+      "title": "comic:walking-dead-2003",
+      "name": "The Walking Dead",
+      "year": 2003,
+      "kind": "comic",
+      "provenance": ["image-comics-publisher", "wikipedia-walking-dead-collected"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "walking-dead-tpb-v01",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 6,
+          "released": "2004-05-01"
+        },
+        {
+          "id": "walking-dead-tpb-v02",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 2,
+          "language": "en",
+          "quality": 85,
+          "start": 7,
+          "end": 12,
+          "released": "2004-11-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:batman-year-100",
+      "name": "Batman: Year 100",
+      "year": 2006,
+      "kind": "comic",
+      "provenance": ["dc-comics-publisher", "wikipedia-batman-year-100"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "batman-year-100-tpb-v01",
+          "format": "collection",
+          "collection": "tpb",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 4,
+          "released": "2007-01-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:spider-man-quality-of-life",
+      "name": "Spider-Man: Quality of Life",
+      "year": 2002,
+      "kind": "comic",
+      "provenance": ["marvel-comics-publisher", "spiderfan-quality-of-life-issues"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "spider-man-quality-of-life-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 4,
+          "released": "2003-01-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:us-war-machine-2-0-2003",
+      "name": "U.S. War Machine 2.0",
+      "year": 2003,
+      "kind": "comic",
+      "provenance": ["marvel-comics-publisher", "wikipedia-us-war-machine-2"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "us-war-machine-2-0-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 3,
+          "released": "2004-01-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:saviour-1989",
+      "name": "Saviour",
+      "year": 1989,
+      "kind": "comic",
+      "provenance": ["trident-comics-gcd", "wikipedia-saviour-issues"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "saviour-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 6,
+          "released": "1990-01-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:batman-digital-justice",
+      "name": "Batman: Digital Justice",
+      "year": 1990,
+      "kind": "comic",
+      "provenance": ["dc-comics-publisher", "wikipedia-batman-digital-justice"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "batman-digital-justice-hardcover-v01",
+          "format": "collection",
+          "collection": "hardcover",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 1,
+          "released": "1990-05-01"
+        }
+      ]
+    },
+    {
+      "title": "comic:iron-man-crash",
+      "name": "Iron Man: Crash",
+      "year": 1988,
+      "kind": "comic",
+      "provenance": ["marvel-comics-publisher", "openlibrary-iron-man-crash"],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "iron-man-crash-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 1,
+          "released": "1988-09-01"
         }
       ]
     }

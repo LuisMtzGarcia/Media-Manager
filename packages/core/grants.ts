@@ -19,6 +19,7 @@ const leaf = label.refine((s) => {
     return false;
   }
 });
+const volumeSidecar = /^volume-[A-Za-z0-9._-]{1,90}$/;
 const positive = z.number().int().positive().safe();
 const transport = z.discriminatedUnion("type", [
   z.object({ type: z.literal("local"), file: leaf }).strict(),
@@ -71,7 +72,9 @@ const rule = z
     const problem = () => c.addIssue({ code: "custom", message: "BAD_MANIFEST" });
     const book = ["comic", "manga"].includes(r.kind);
     const mangaVolume = r.kind === "manga" && !!r.sidecar?.startsWith("volume-");
-    if (book && r.bytes > bookArchiveLimit(mangaVolume)) problem();
+    const comicCollection = r.kind === "comic" && !!r.sidecar && volumeSidecar.test(r.sidecar);
+    const volumeBacked = r.sidecar !== undefined && volumeSidecar.test(r.sidecar);
+    if (book && r.bytes > bookArchiveLimit(mangaVolume || comicCollection)) problem();
     if (
       !book &&
       (r.archive ||
@@ -81,7 +84,7 @@ const rule = z
         r.via.type === "pixeldrain")
     )
       problem();
-    if (book && r.sidecar && !(r.kind === "manga" && r.sidecar.startsWith("volume-"))) problem();
+    if (book && r.sidecar && !volumeBacked) problem();
     if (r.archive?.member && !r.archive.sha256) problem();
     if (r.via.type === "mega")
       try {
@@ -121,14 +124,20 @@ export function authorizedHits(target: Target, entries: Grant[], hits: Hit[] = [
         g.year === target.data.year &&
         g.kind === target.data.kind &&
         g.season === target.season &&
-        (target.units.includes(g.unit) || (g.kind === "manga" && !!g.sidecar?.startsWith("volume-"))),
+        (target.units.includes(g.unit) ||
+          ((g.kind === "manga" || g.kind === "comic") &&
+            !!g.sidecar?.startsWith("volume-"))),
     )
     .flatMap((g): Hit[] => {
       const volume =
-        g.sidecar?.startsWith("volume-") && g.kind === "manga"
+        (g.kind === "manga" || g.kind === "comic") && g.sidecar?.startsWith("volume-")
           ? target.volumes?.get(g.sidecar.slice(7))
           : undefined;
-      if (g.kind === "manga" && (g.sidecar || target.data.volumesOnly) && !volume) return [];
+      if (
+        ((g.kind === "manga" || g.kind === "comic") && g.sidecar && !volume) ||
+        (g.kind === "manga" && target.data.volumesOnly && !volume)
+      )
+        return [];
       if (volume && (g.unit < volume.first || g.unit > volume.last)) return [];
       const chapters = volume
         ? Array.from({ length: volume.last - volume.first + 1 }, (_, i) => volume.first + i)

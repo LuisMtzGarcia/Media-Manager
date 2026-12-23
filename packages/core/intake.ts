@@ -250,13 +250,15 @@ export async function prepare(storage: Storage, a: Target, source: Authorized, p
   if (bytes !== Number(source.size_bytes) || (await fileHash(path)) !== source.hash)
     throw Error("CHECKSUM");
   if (t.kind === "comic" || t.kind === "manga") {
-    const mangaVolume =
-      t.kind === "manga" && (source.volume_number !== undefined || t.volumesOnly === true);
-    if (bytes > bookArchiveLimit(mangaVolume) || !source.source_name.toLowerCase().endsWith(".cbz"))
+    const volumeBacked =
+      t.kind === "comic"
+        ? source.volume_number !== undefined
+        : source.volume_number !== undefined || t.volumesOnly === true;
+    if (bytes > bookArchiveLimit(volumeBacked) || !source.source_name.toLowerCase().endsWith(".cbz"))
       throw Error("BAD_MANIFEST");
     const data = await readFile(path);
     if (digest(data) !== source.hash) throw Error("CHECKSUM");
-    const { info, cover, pages } = await inspectBook(data, { mangaVolume });
+    const { info, cover, pages } = await inspectBook(data, { mangaVolume: volumeBacked });
     const number = source.volume_number ?? a.unit;
     validateIdentity(t, number, info);
     const dest = bookPath({ ...t, volumesOnly: !!source.volume_number }, number);
@@ -383,11 +385,17 @@ export async function bind(
     }
   }
   const edition =
-    sidecar?.startsWith("volume-") && a.data.kind === "manga" ? sidecar.slice(7) : undefined;
+    sidecar?.startsWith("volume-") &&
+    (a.data.kind === "manga" || a.data.kind === "comic")
+      ? sidecar.slice(7)
+      : undefined;
+  if (edition && !/^[A-Za-z0-9._-]{1,90}$/.test(edition)) throw Error("BAD_MANIFEST");
   const volume = edition
     ? (
         await state.pool.query(
-          "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and $3 between first_unit and last_unit and released<=current_date",
+          a.data.kind === "comic"
+            ? "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='collection' and (language='en' or language like 'en-%') and $3 between first_unit and last_unit and released<=current_date"
+            : "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and $3 between first_unit and last_unit and released<=current_date",
           [a.data.id, edition, a.unit],
         )
       ).rows[0]

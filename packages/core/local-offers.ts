@@ -47,12 +47,14 @@ export async function verifiedVolume(
   sidecar?: string,
 ): Promise<(Volume & { edition: string }) | undefined> {
   if (!sidecar?.startsWith("volume-")) return undefined;
-  if (title.kind !== "manga") throw Error("BAD_MANIFEST");
+  if (title.kind !== "manga" && title.kind !== "comic") throw Error("BAD_MANIFEST");
   const edition = sidecar.slice(7);
   if (!/^[A-Za-z0-9._-]{1,90}$/.test(edition)) throw Error("BAD_MANIFEST");
   const volume = (
     await state.pool.query<Volume>(
-      "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 and $3 between first_unit and last_unit",
+      title.kind === "comic"
+        ? "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='collection' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 and $3 between first_unit and last_unit"
+        : "select volume_number,first_unit,last_unit from editions where title=$1 and id=$2 and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 and $3 between first_unit and last_unit",
       [title.id, edition, unit],
     )
   ).rows[0];
@@ -86,7 +88,7 @@ export async function offerFile(
   ).rows[0];
   if (!target) throw Error("NO_PENDING_SEARCH");
   const t: Title = target.data;
-  if (t.kind !== "manga" && sidecar?.startsWith("volume-")) throw Error("BAD_MANIFEST");
+  if (!["manga", "comic"].includes(t.kind) && sidecar?.startsWith("volume-")) throw Error("BAD_MANIFEST");
   const volume = await verifiedVolume(state, t, unit, sidecar);
   if (t.volumesOnly && !volume) throw Error("VOLUME_MANIFEST_REQUIRED");
   const src = await storage.intake(file);
