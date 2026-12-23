@@ -762,7 +762,7 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.deepEqual(comicOffer.plan.ids, ["Abcd1234"]);
   assert.equal(comicOffer.plan.identity, "getcomics/getcomics-uploader");
   for (const hit of [
-    comic("Signal Harbor #1 – 3 (2026) (Digital)"),
+    comic("Signal Harbor #2 – 3 (2026) (Digital)"),
     comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [] }),
     comic("Signal Harbor #2 (2026) (Digital)"),
   ]) {

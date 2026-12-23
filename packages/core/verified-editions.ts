@@ -319,7 +319,7 @@ function addIssueRange(units: Set<number>, rawFirst: string, rawLast?: string) {
   if (
     !Number.isSafeInteger(first) ||
     !Number.isSafeInteger(last) ||
-    first < 1 ||
+    first < 0 ||
     last < first ||
     last > 99999 ||
     last - first > MAX_LISTED_ISSUES
@@ -390,8 +390,8 @@ function collectionBoundary(rest: string) {
 
 // A collected edition is only a candidate when its exact series identity is
 // explicit and any edition marker is unambiguous. Issue numbers explicitly
-// listed by GetComics ("collects #1-5", "#1-5") are returned as `issues` and
-// trusted as that listing's contents when they match the requested run. A
+// listed by GetComics ("collects #1-5", "#0-4") are returned as `issues` and
+// trusted as that listing's contents when they cover the requested run. A
 // TPB/GN/unique collected release may omit the volume marker only when the
 // verified catalog resolves it uniquely (see verifiedComicCollection).
 export function parseComicCollectionRelease(
