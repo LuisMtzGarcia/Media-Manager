@@ -376,6 +376,8 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
         "comic:last-starfighter-2026",
         "comic:daredevil-man-without-fear-1993",
+        "comic:batman-the-impostor-2021",
+        "comic:spider-man-blue-2002",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
@@ -769,6 +771,8 @@ test("curated publisher-verified books keep exact edition scopes and ongoing bou
       1,
     ],
     ["comic:last-starfighter-2026", "The Last Starfighter", 2026, true, 5],
+    ["comic:batman-the-impostor-2021", "Batman: The Impostor", 2021, true, 3],
+    ["comic:spider-man-blue-2002", "Spider-Man: Blue", 2002, true, 6],
   ];
   for (const [id, name, year, finished, released] of expected) {
     const title = byId.get(id);

@@ -386,6 +386,30 @@ const curatedComics: BookTitle[] = [
     finished: true,
     released: 5,
   },
+  // - Batman: The Impostor #1-3 (DC Black Label, 2021-2022): three-issue
+  //   miniseries by Mattson Tomlin and Andrea Sorrentino.
+  //   https://en.wikipedia.org/wiki/Batman:_The_Impostor
+  {
+    id: "comic:batman-the-impostor-2021",
+    name: "Batman: The Impostor",
+    year: 2021,
+    kind: "comic",
+    aliases: ["Batman The Impostor", "Batman: Impostor"],
+    finished: true,
+    released: 3,
+  },
+  // - Spider-Man: Blue #1-6 (Marvel, 2002-2003): six-issue miniseries by
+  //   Jeph Loeb and Tim Sale.
+  //   https://en.wikipedia.org/wiki/Spider-Man:_Blue
+  {
+    id: "comic:spider-man-blue-2002",
+    name: "Spider-Man: Blue",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Spider-Man Blue", "Spider Man: Blue"],
+    finished: true,
+    released: 6,
+  },
 ];
 
 function cloneBook(t: BookTitle): BookTitle {
