@@ -1,5 +1,5 @@
 import { normalize, type Title } from "./catalog";
-import { searchUrl } from "./discovery";
+import { getcomicsQueries, searchUrl } from "./discovery";
 import { comicUnits, parseComicFeed, parseComicPage } from "./book-feed-getcomics";
 import { nyaaMixedPack, packChapters } from "./book-feed-match";
 import {
@@ -118,8 +118,6 @@ export async function discoverBookFeed(
   if (!title || typeof title !== "object" || typeof title.name !== "string") return empty();
   if (title.kind !== "manga" && title.kind !== "comic") return empty();
   if (typeof http !== "function") return empty();
-  const names = searchNames(title);
-  if (!names.length) return empty();
   const site: Site =
     title.kind === "manga"
       ? {
@@ -138,6 +136,9 @@ export async function discoverBookFeed(
           page: parseComicPage,
           units: comicUnits,
         };
+  const comic = site.name === "getcomics";
+  const names = comic ? getcomicsQueries(title) : searchNames(title);
+  if (!names.length) return empty();
   const budget: FeedBudget = { used: 0, deadline: Date.now() + BOOK_FEED_TOTAL_TIMEOUT };
   const standalone: number[] = [];
   const hits: Hit[] = [];
@@ -155,7 +156,7 @@ export async function discoverBookFeed(
   const affordable = () =>
     budget.used < BOOK_FEED_REQUEST_LIMIT && Date.now() < budget.deadline;
   const listing = async (name: string, feed: boolean) => {
-    if (!affordable()) return undefined;
+    if (!affordable()) return { rows: undefined, failed: false };
     try {
       const body = await feedText(
         http,
@@ -164,17 +165,42 @@ export async function discoverBookFeed(
         budget,
         ACCEPT,
       );
-      return feed ? site.feed(body) : site.page(body);
+      return { rows: feed ? site.feed(body) : site.page(body), failed: false };
     } catch {
-      return undefined;
+      return { rows: undefined, failed: true };
     }
   };
-  // First try every alias as RSS without spending requests on HTML fallbacks.
-  for (const name of names) {
-    if (!affordable()) break;
-    const rows = await listing(name, true);
-    if (rows?.length) addRows(rows);
-    else fallbacks.push(name);
+  let matched = false;
+  if (comic) {
+    // Try ordered GetComics variants as RSS. Stop as soon as a variant yields
+    // an exact matching issue run; on a transport/rate-limit failure for one
+    // variant try its HTML search immediately before moving on.
+    for (const name of names) {
+      if (!affordable() || matched) break;
+      const first = await listing(name, true);
+      if (first.rows?.length) {
+        addRows(first.rows);
+        if (site.units(first.rows, title).length) matched = true;
+        continue;
+      }
+      if (first.failed && affordable()) {
+        const fallback = await listing(name, false);
+        if (fallback.rows?.length) {
+          addRows(fallback.rows);
+          if (site.units(fallback.rows, title).length) matched = true;
+        }
+      } else if (!first.failed) {
+        fallbacks.push(name);
+      }
+    }
+  } else {
+    // First try every alias as RSS without spending requests on HTML fallbacks.
+    for (const name of names) {
+      if (!affordable()) break;
+      const { rows } = await listing(name, true);
+      if (rows?.length) addRows(rows);
+      else fallbacks.push(name);
+    }
   }
 
   const packs: BookPackSnapshot[] = [];
@@ -222,9 +248,13 @@ export async function discoverBookFeed(
   // fallbacks, including pack candidates revealed by a fallback page.
   await inspectPacks();
   while (fallbacks.length && affordable()) {
+    if (comic && matched) break;
     const name = fallbacks.shift() as string;
-    const rows = await listing(name, false);
-    if (rows?.length) addRows(rows);
+    const { rows } = await listing(name, false);
+    if (rows?.length) {
+      addRows(rows);
+      if (comic && site.units(rows, title).length) matched = true;
+    }
     await inspectPacks();
   }
   if (affordable() && detailAttempted.size < PACK_DETAIL_LIMIT) await inspectPacks();
