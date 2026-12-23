@@ -84,7 +84,88 @@ export function authorizedUpdate(update: Update, ids: Set<string>) {
     return null;
   return { actor: "telegram:" + m.from.id, mid: String(update.update_id), text: m.text };
 }
+const OUTBOX_LOCK = 772088;
+const MAX_REPLY_ATTEMPTS = 5;
+const ready = new WeakSet<State>();
+export type DeliveryOptions = {
+  limit?: number;
+  maxAttempts?: number;
+  now?: () => Date;
+};
+const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
+async function ensureOutbox(state: State) {
+  if (ready.has(state)) return;
+  await state.tx(async (db) => {
+    await db.query("select pg_advisory_xact_lock($1)", [OUTBOX_LOCK]);
+    // The reservation covers only telegram.ts/tests, so the durable outbox is created
+    // idempotently here rather than by a new migration.
+    await db.query(
+      "create table if not exists telegram_outbox(id bigserial primary key,actor text not null,mid text not null,update_id bigint not null,body text not null,state text not null default 'pending' check(state in ('pending','sent','failed')),attempts int not null default 0,next_attempt timestamptz not null default date_trunc('milliseconds',now()),last_error text,created timestamptz not null default now(),sent_at timestamptz,unique(actor,mid))",
+    );
+    await db.query(
+      "create index if not exists telegram_outbox_pending on telegram_outbox(state,next_attempt,id)",
+    );
+  });
+  ready.add(state);
+}
+export async function deliverReplies(
+  state: State,
+  bot: Messenger,
+  options: DeliveryOptions = {},
+) {
+  await ensureOutbox(state);
+  let clock = options.now;
+  if (!clock) {
+    const row = (await state.pool.query("select now() as now")).rows[0];
+    const at = new Date(row.now);
+    clock = () => at;
+  }
+  const now = clock;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_REPLY_ATTEMPTS);
+  const limit = Math.min(200, Math.max(1, options.limit ?? 50));
+  const due = await state.pool.query(
+    "select id from telegram_outbox where state='pending' and next_attempt<=$1 order by created,id limit $2",
+    [now(), limit],
+  );
+  for (const { id } of due.rows) {
+    try {
+      await state.tx(async (db) => {
+        const row = (
+          await db.query(
+            "select id,actor,body,attempts from telegram_outbox where id=$1 and state='pending' and next_attempt<=$2 for update skip locked",
+            [id, now()],
+          )
+        ).rows[0];
+        if (!row) return;
+        const attempts = Number(row.attempts) + 1;
+        try {
+          // Delivery is at-least-once: a crash after send but before this commit can resend.
+          await bot.send(row.actor, row.body);
+          await db.query(
+            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3 where id=$1",
+            [id, attempts, now()],
+          );
+        } catch (error) {
+          const terminal = attempts >= maxAttempts;
+          const code =
+            error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+              ? error.message
+              : "DELIVERY_FAILED";
+          const next = new Date(now().getTime() + retrySeconds(attempts) * 1000);
+          await db.query(
+            "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5 where id=$1",
+            [id, attempts, terminal ? "failed" : "pending", code, next],
+          );
+          log(terminal ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
+        }
+      });
+    } catch {
+      log("DELIVERY_FAILED", undefined, "messaging");
+    }
+  }
+}
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {
+  await ensureOutbox(state);
   const last = Math.max(
     Number(process.env.TELEGRAM_PAIRED_AFTER ?? 0),
     Number(
@@ -107,13 +188,28 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
         msg.text.length <= 500
           ? await requests.handle(msg.actor, msg.mid, msg.text, disk)
           : { text: "Please use 500 characters or fewer." };
-      await bot.send(msg.actor, reply.text + (reply.request ? "\nRequest " + reply.request : ""));
-    }
-    await state.pool.query(
-      "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
-      [update.update_id + 1],
-    );
+      const body = reply.text + (reply.request ? "\nRequest " + reply.request : "");
+      // Persist the pending reply and acknowledge the offset in one transaction.
+      // The action and its cached reply already committed in Requests.handle, so a
+      // crash before this commit leaves the offset unchanged and replay is idempotent.
+      await state.tx(async (db) => {
+        await db.query(
+          "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+          [msg.actor, msg.mid, update.update_id, body],
+        );
+        await db.query(
+          "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
+          [update.update_id + 1],
+        );
+      });
+    } else
+      await state.pool.query(
+        "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
+        [update.update_id + 1],
+      );
   }
+  // Failures are isolated per actor and retried durably; one chat never blocks another.
+  await deliverReplies(state, bot);
 }
 export async function listen(state: State, bot = new Telegram()) {
   if (!process.env.TELEGRAM_TOKEN || !bot.allowed.size) throw Error("TELEGRAM_CONFIG");
@@ -139,6 +235,11 @@ export async function listen(state: State, bot = new Telegram()) {
       while (!done) {
         try {
           await pipeline.deliver("telegram");
+        } catch {
+          log("DELIVERY_FAILED", undefined, "messaging");
+        }
+        try {
+          await deliverReplies(state, bot);
         } catch {
           log("DELIVERY_FAILED", undefined, "messaging");
         }
