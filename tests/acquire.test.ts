@@ -623,6 +623,208 @@ test("completed torrent checksum mismatch never binds or mutates the durable ass
   }
 });
 
+function seasonPackRule(unit: number, index: number, files: TorrentFile[], hash: string) {
+  const title = catalog.find((entry) => entry.id === "demo-tv");
+  assert.ok(title);
+  const file = files[index];
+  assert.ok(file);
+  return manifest([
+    {
+      title: title.id,
+      year: title.year,
+      kind: title.kind,
+      season: 1,
+      unit,
+      authorized: true,
+      name: "Harbor Lights S01 1080p",
+      bytes: file.size,
+      sha256: "a".repeat(64),
+      sidecar: "episode.json",
+      via: { type: "torrent", hash, index, path: file.name },
+    },
+  ])[0];
+}
+
+function seasonPackJob(rule: ReturnType<typeof manifest>[number]): Job {
+  return {
+    request: "req-season",
+    actor: "local",
+    asset: "asset-season",
+    revision: 1,
+    key: "key-season",
+    rule,
+    started: new Date(),
+    progress: 0,
+    state: "downloading",
+  };
+}
+
+function seasonPackAcquisition(
+  torrentState: string,
+  files: TorrentFile[],
+  starts: number[][],
+  calls: string[],
+  marks: unknown[][],
+) {
+  let state = torrentState;
+  const stateObject = {
+    pool: {
+      query: async (sql: string, params: unknown[]) => {
+        marks.push([sql, params]);
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      return { t: { state }, files: structuredClone(files) };
+    },
+    stage: async () => {
+      calls.push("stage");
+    },
+    stop: async () => {
+      calls.push("stop");
+      state = "stoppedDL";
+    },
+    start: async (_storage: unknown, _hash: unknown, wanted: number[]) => {
+      calls.push("start");
+      starts.push([...wanted]);
+      state = "downloading";
+    },
+    selection: async () => {
+      calls.push("selection");
+    },
+  } as unknown as QBittorrent;
+  return new Acquisition(stateObject, storage, qb);
+}
+
+function seasonPackFiles(): TorrentFile[] {
+  return Array.from({ length: 12 }, (_, index) => ({
+    name: `Season 01/Harbor.Lights.S01E${String(index + 1).padStart(2, "0")}.1080p.mkv`,
+    index,
+    size: 100 * (index + 1),
+    priority: 0,
+    progress: 0,
+  }));
+}
+
+test("season pack acquisition requests only the mapped episode and accumulates episodes on the same hash", async () => {
+  const hash = "e".repeat(40);
+  const files = [
+    ...seasonPackFiles(),
+    {
+      name: "Season 01/Harbor.Lights.S01E01.sample.mkv",
+      index: 12,
+      size: 10,
+      priority: 0,
+      progress: 0,
+    },
+  ];
+  {
+    const starts: number[][] = [];
+    const calls: string[] = [];
+    const marks: unknown[][] = [];
+    const acquisition = seasonPackAcquisition("stoppedDL", files, starts, calls, marks);
+    const rule = seasonPackRule(1, 0, files, hash);
+    assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+    assert.deepEqual(starts, [[0]]);
+    assert.ok(!calls.includes("stage"));
+    assert.deepEqual(marks.at(-1)?.[1], [
+      "asset-season",
+      "downloading",
+      0,
+      "req-season",
+      "key-season",
+      1,
+    ]);
+  }
+  {
+    const starts: number[][] = [];
+    const calls: string[] = [];
+    const marks: unknown[][] = [];
+    const files2 = seasonPackFiles();
+    files2[0] = { ...files2[0], priority: 1, progress: 1 };
+    const acquisition = seasonPackAcquisition("stoppedUP", files2, starts, calls, marks);
+    const rule = seasonPackRule(2, 1, files2, hash);
+    assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+    assert.deepEqual(starts, [[0, 1]]);
+    assert.ok(!calls.includes("stage"));
+    assert.ok(!calls.includes("stop"));
+    assert.deepEqual(files2[0], { ...files2[0], priority: 1, progress: 1 });
+  }
+  {
+    const starts: number[][] = [];
+    const calls: string[] = [];
+    const marks: unknown[][] = [];
+    const files3 = seasonPackFiles();
+    files3[0] = { ...files3[0], priority: 1, progress: 1 };
+    const acquisition = seasonPackAcquisition("downloading", files3, starts, calls, marks);
+    const rule = seasonPackRule(2, 1, files3, hash);
+    assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+    assert.deepEqual(starts, []);
+    assert.deepEqual(calls, ["managed", "stop"]);
+    assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+    assert.deepEqual(starts, [[0, 1]]);
+    assert.ok(!calls.includes("stage"));
+  }
+  {
+    const single: TorrentFile[] = [
+      {
+        name: "Season 01/Harbor.Lights.S01E01.1080p.mkv",
+        index: 0,
+        size: 100,
+        priority: 0,
+        progress: 0,
+      },
+    ];
+    const starts: number[][] = [];
+    const calls: string[] = [];
+    const marks: unknown[][] = [];
+    const acquisition = seasonPackAcquisition("stoppedDL", single, starts, calls, marks);
+    const rule = seasonPackRule(1, 0, single, hash);
+    assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+    assert.deepEqual(starts, [[0]]);
+  }
+});
+
+test("season pack acquisition rejects missing and ambiguous episodes before selecting files", async () => {
+  const hash = "e".repeat(40);
+  const files = seasonPackFiles();
+  for (const { source, unit, index, error } of [
+    { source: files, unit: 13, index: 0, error: /EPISODE_MISSING/ },
+    {
+      source: [
+        ...files,
+        {
+          name: "Season 01/Harbor.Lights.S01E02.DUAL.mkv",
+          index: 12,
+          size: 200,
+          priority: 0,
+          progress: 0,
+        },
+      ],
+      unit: 2,
+      index: 1,
+      error: /EPISODE_AMBIGUOUS/,
+    },
+  ]) {
+    const starts: number[][] = [];
+    const calls: string[] = [];
+    const marks: unknown[][] = [];
+    const acquisition = seasonPackAcquisition("stoppedDL", source, starts, calls, marks);
+    const rule = seasonPackRule(unit, index, source, hash);
+    await assert.rejects(acquisition.transfer(seasonPackJob(rule), async () => true), error);
+    assert.deepEqual(starts, []);
+    assert.deepEqual(calls, ["managed"]);
+    assert.equal(marks.length, 0);
+  }
+});
+
 test("completed torrent rejects unconfirmed selection or wrong manifest before stopping and binding", async () => {
   const fixture = syntheticMovieFixture();
   const { job, title, movie, virtualFiles } = fixture;

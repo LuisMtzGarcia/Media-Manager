@@ -34,6 +34,9 @@ const BENIGN_SIDE =
   /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
+const SIDE_PATH = /(?:^|\/)(?:extras?|bonus|specials?|featurettes?)(?:\/|$)/i;
+const EPISODE_TOKEN = /(?<![A-Za-z0-9])S(\d{1,3})E(\d{1,4})(?![0-9])/gi;
+const EPISODE_RANGE = /(?<![A-Za-z0-9])S\d{1,3}E\d{1,4}\s*[-~]\s*E?\d/i;
 
 function validatedPath(name: unknown) {
   if (typeof name !== "string" || !name || name.length > 480) throw Error("UNSAFE_PATH");
@@ -50,12 +53,20 @@ export function safeStagedPath(name: unknown) {
   return validatedPath(name);
 }
 
-export function selectFeature(files: readonly StageFile[]) {
+type InspectedFile = {
+  index: number;
+  name: string;
+  path: string;
+  size: number;
+  kind: "video" | "benign" | "subtitle";
+};
+
+function inspectFiles(files: readonly StageFile[]) {
   if (!Array.isArray(files) || !files.length || files.length > MAX_FILES)
     throw Error("STAGING_UNEXPECTED_FILES");
   const indexes = new Set<number>();
   const paths = new Set<string>();
-  let video: { index: number; name: string; path: string; size: number } | undefined;
+  const inspected: InspectedFile[] = [];
   for (const item of files) {
     if (!item || typeof item !== "object") throw Error("STAGING_UNSAFE_METADATA");
     const path = validatedPath(item.name);
@@ -78,25 +89,116 @@ export function selectFeature(files: readonly StageFile[]) {
     indexes.add(item.index);
     paths.add(lower);
     if (VIDEO.test(lower)) {
-      if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
-      if (SIDE_MARKER.test(path)) throw Error("STAGING_NOT_FEATURE");
-      video = { index: item.index, name: item.name, path, size: item.size };
+      inspected.push({ index: item.index, name: item.name, path, size: item.size, kind: "video" });
     } else if (BENIGN_SIDE.test(lower)) {
-      continue;
+      inspected.push({ index: item.index, name: item.name, path, size: item.size, kind: "benign" });
     } else if (!SUBTITLE.test(lower)) {
       throw Error("STAGING_UNEXPECTED_FILES");
+    } else {
+      inspected.push({ index: item.index, name: item.name, path, size: item.size, kind: "subtitle" });
     }
+  }
+  return inspected;
+}
+
+export function selectFeature(files: readonly StageFile[]) {
+  const inspected = inspectFiles(files);
+  let video: { index: number; name: string; path: string; size: number } | undefined;
+  for (const item of inspected) {
+    if (item.kind !== "video") continue;
+    if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
+    if (SIDE_MARKER.test(item.path)) throw Error("STAGING_NOT_FEATURE");
+    video = { index: item.index, name: item.name, path: item.path, size: item.size };
   }
   if (!video) throw Error("STAGING_NO_VIDEO");
   return video;
 }
 
-function prioritiesConfirmed(files: readonly StageFile[], wanted: number) {
-  return files.every((file) => (file.index === wanted) === file.priority > 0);
+export type EpisodeFile = {
+  index: number;
+  name: string;
+  path: string;
+  size: number;
+  season: number;
+  episode: number;
+};
+
+function parseEpisode(path: string) {
+  const leaf = path.split("/").pop() ?? path;
+  if (EPISODE_RANGE.test(leaf)) throw Error("EPISODE_AMBIGUOUS");
+  const tokens = [...leaf.matchAll(EPISODE_TOKEN)];
+  if (tokens.length > 1) throw Error("EPISODE_AMBIGUOUS");
+  if (!tokens.length) return undefined;
+  const season = Number(tokens[0][1]);
+  const episode = Number(tokens[0][2]);
+  if (!Number.isSafeInteger(season) || season < 1 || !Number.isSafeInteger(episode) || episode < 1)
+    return undefined;
+  return { season, episode };
 }
 
-export function selectionConfirmed(files: readonly StageFile[], wanted: number) {
-  return prioritiesConfirmed(files, wanted);
+function sideVideo(path: string) {
+  return SIDE_MARKER.test(path) || SIDE_PATH.test(path);
+}
+
+export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | null {
+  const inspected = inspectFiles(files);
+  const episodes: EpisodeFile[] = [];
+  let unparsed = false;
+  for (const item of inspected) {
+    if (item.kind !== "video") continue;
+    if (sideVideo(item.path)) continue;
+    const parsed = parseEpisode(item.path);
+    if (!parsed) {
+      unparsed = true;
+      continue;
+    }
+    if (episodes.some((e) => e.season === parsed.season && e.episode === parsed.episode))
+      throw Error("EPISODE_AMBIGUOUS");
+    episodes.push({
+      index: item.index,
+      name: item.name,
+      path: item.path,
+      size: item.size,
+      season: parsed.season,
+      episode: parsed.episode,
+    });
+  }
+  if (!episodes.length) return null;
+  if (unparsed) throw Error("EPISODE_AMBIGUOUS");
+  return episodes;
+}
+
+export function selectEpisodes(
+  files: readonly StageFile[],
+  season: number,
+  units: readonly number[],
+) {
+  const episodes = seasonEpisodes(files);
+  if (!episodes) throw Error("EPISODE_MISSING");
+  if (
+    !Number.isSafeInteger(season) ||
+    season < 1 ||
+    !Array.isArray(units) ||
+    !units.length ||
+    units.some((unit) => !Number.isSafeInteger(unit) || unit < 1) ||
+    new Set(units).size !== units.length
+  )
+    throw Error("EPISODE_MISSING");
+  return units.map((unit) => {
+    const matches = episodes.filter((e) => e.season === season && e.episode === unit);
+    if (!matches.length) throw Error("EPISODE_MISSING");
+    if (matches.length > 1) throw Error("EPISODE_AMBIGUOUS");
+    return matches[0];
+  });
+}
+
+function prioritised(files: readonly StageFile[], wanted: number | readonly number[]) {
+  const set = new Set(typeof wanted === "number" ? [wanted] : wanted);
+  return files.every((file) => set.has(file.index) === file.priority > 0);
+}
+
+export function selectionConfirmed(files: readonly StageFile[], wanted: number | readonly number[]) {
+  return prioritised(files, wanted);
 }
 
 type StagingRow = {
@@ -285,62 +387,94 @@ export class Staging {
       return;
     }
     if (!files.length) throw Error("STAGING_UNSAFE_METADATA");
-    const feature = selectFeature(files);
+    const episodeMode = row.kind === "tv" || row.kind === "anime";
+    const episodes = episodeMode ? seasonEpisodes(files) : null;
+    let chosen: { index: number; name: string; path: string; size: number }[];
+    let wanted: number[];
+    if (episodes) {
+      chosen = selectEpisodes(files, Number(row.season), [Number(row.unit)]);
+      const activeEpisodes = episodes
+        .filter((episode) => (files.find((file) => file.index === episode.index)?.priority ?? 0) > 0)
+        .map((episode) => episode.index);
+      wanted = [...new Set([...activeEpisodes, ...chosen.map((file) => file.index)])].sort(
+        (a, b) => a - b,
+      );
+    } else {
+      const feature = selectFeature(files);
+      chosen = [feature];
+      wanted = [feature.index];
+    }
+    const selected = chosen.map(
+      (file) => files.find((item) => item.index === file.index) as StageFile,
+    );
+    const totalSize = chosen.reduce((sum, file) => sum + file.size, 0);
+    const bytesOf = () =>
+      chosen.reduce(
+        (sum, file, index) => sum + Math.floor((selected[index].progress ?? 0) * file.size),
+        0,
+      );
+    const complete = selected.every((file) => file.progress === 1);
     if (row.state === STAGING.preparing) {
       if (tstate === "stoppedUP") {
         if (String(existing.t?.hash ?? "") !== hash) throw Error("UNMANAGED_TORRENT");
-        if (!feature.path.toLowerCase().endsWith(".mkv")) throw Error("STAGING_UNSUPPORTED");
-        if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
-        const chosen = files.find((file) => file.index === feature.index);
-        if (!chosen || chosen.progress !== 1) throw Error("STAGING_INCOMPLETE");
-        try {
-          await this.storage.verify();
-        } catch (e) {
-          await this.setActiveError(row, stagingError(e));
+        if (chosen.some((file) => !file.path.toLowerCase().endsWith(".mkv")))
+          throw Error("STAGING_UNSUPPORTED");
+        if (!prioritised(files, wanted)) {
+          if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
+        } else if (!complete) {
+          if (!episodes) throw Error("STAGING_INCOMPLETE");
+        } else {
+          try {
+            await this.storage.verify();
+          } catch (e) {
+            await this.setActiveError(row, stagingError(e));
+            return;
+          }
+          if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+          const updated = await this.state.pool.query(
+            "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
+            [row.asset, row.request, row.key, row.revision, totalSize],
+          );
+          if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
           return;
         }
-        if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        const updated = await this.state.pool.query(
-          "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
-          [row.asset, row.request, row.key, row.revision, feature.size],
-        );
-        if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
-        return;
       }
       if (STOPPED.has(tstate)) {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
-        capacity(disk.free, feature.size * 2);
-        await this.qb.start(this.storage, hash, [feature.index], active);
-        const chosen = files.find((file) => file.index === feature.index) as StageFile;
-        await this.transitionToDownload(row, Math.floor((chosen.progress ?? 0) * feature.size));
+        capacity(disk.free, totalSize * 2);
+        await this.qb.start(this.storage, hash, wanted, active);
+        await this.transitionToDownload(row, bytesOf());
         return;
       }
       if (RUNNING.test(tstate)) {
-        if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
+        if (!prioritised(files, wanted)) throw Error("SELECTION_NOT_CONFIRMED");
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        const chosen = files.find((file) => file.index === feature.index) as StageFile;
-        await this.transitionToDownload(row, Math.floor((chosen.progress ?? 0) * feature.size));
+        await this.transitionToDownload(row, bytesOf());
         return;
       }
       throw Error("STAGING_UNEXPECTED_STATE");
     }
     if (row.state === STAGING.downloading) {
-      if (!prioritiesConfirmed(files, feature.index)) throw Error("SELECTION_NOT_CONFIRMED");
-      const chosen = files.find((file) => file.index === feature.index) as StageFile;
-      const progress = chosen.progress ?? 0;
-      const bytes = Math.floor(progress * feature.size);
-      if (chosen.progress === 1) {
+      if (!prioritised(files, wanted)) throw Error("SELECTION_NOT_CONFIRMED");
+      const bytes = bytesOf();
+      if (complete) {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        try {
-          await this.qb.stop(this.storage, hash);
-        } catch (e) {
-          if (stagingError(e) !== "TORRENT_MISSING") throw e;
+        const wantedComplete = wanted.every((index) => {
+          const file = files.find((item) => item.index === index);
+          return file?.progress === 1;
+        });
+        if (wantedComplete) {
+          try {
+            await this.qb.stop(this.storage, hash);
+          } catch (e) {
+            if (stagingError(e) !== "TORRENT_MISSING") throw e;
+          }
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const updated = await this.state.pool.query(
           "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
-          [row.asset, row.request, row.key, row.revision, feature.size],
+          [row.asset, row.request, row.key, row.revision, totalSize],
         );
         if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
         return;
@@ -348,8 +482,8 @@ export class Staging {
       if (STOPPED.has(tstate)) {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
-        capacity(disk.free, feature.size * 2);
-        await this.qb.start(this.storage, hash, [feature.index], active);
+        capacity(disk.free, totalSize * 2);
+        await this.qb.start(this.storage, hash, wanted, active);
         await this.updateProgress(row, bytes);
         return;
       }
