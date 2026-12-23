@@ -181,6 +181,8 @@ const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
+const NAMED_EPISODE =
+  /(?<![A-Za-z0-9])(?:episode|ep|e)[\s._-]*(\d{1,4})(?:\s*[-~]\s*(?:(?:episode|ep|e)[\s._-]*)?(\d{1,4}))?(?![0-9])/i;
 const SELECT_FIELDS = `select a.asset as asset,a.request as request,a.key as key,a.revision as revision,
   a.state as step_state,a.progress as progress,a.error as step_error,
   s.phase as phase,s.expires<=now() as expired,s.attempt as attempt,
@@ -428,9 +430,11 @@ export class PostTransfer {
     const season = Number(row.season);
     const unit = Number(row.unit);
     let episode = clean.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
+    const leaf = (selection.path.split("/").pop() ?? "")
+      .normalize("NFKC")
+      .replace(/[._]/g, " ");
     if (!episode) {
       // Season packs name the season on the release and the episode in each file.
-      const leaf = (selection.path.split("/").pop() ?? "").normalize("NFKC").replace(/[._]/g, " ");
       episode = leaf.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
     }
     if (episode) {
@@ -441,6 +445,15 @@ export class PostTransfer {
       return undefined;
     }
     const namedSeason = clean.match(/\bS(\d{1,3})\b/i) ?? clean.match(/\bseason\s*(\d{1,3})\b/i);
+    const namedEpisode = leaf.match(NAMED_EPISODE) ?? clean.match(NAMED_EPISODE);
+    if (namedEpisode) {
+      if (!namedSeason || Number(namedSeason[1]) !== season)
+        return "release season does not match the requested season";
+      const first = Number(namedEpisode[1]);
+      const last = Number(namedEpisode[2] ?? namedEpisode[1]);
+      if (unit < first || unit > last) return "release episode does not match the requested episode";
+      return undefined;
+    }
     if (namedSeason && Number(namedSeason[1]) !== season)
       return "release season does not match the requested season";
     const absolute = clean.match(/\s-\s*(\d{1,4})(?:v\d)?(?:\s|\[|$)/i);
