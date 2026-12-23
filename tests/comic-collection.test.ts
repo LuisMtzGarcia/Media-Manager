@@ -963,3 +963,66 @@ test("GetComics-stated TPB runs are trusted despite conflicting catalog collecti
     assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
   }
 });
+
+test("covering Born Again TPB outranks and suppresses individual issue candidates", () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-born-again",
+    name: "Daredevil: Born Again",
+    year: 1986,
+    kind: "comic",
+    aliases: ["Daredevil Born Again", "Daredevil"],
+    finished: true,
+  };
+  const catalog = loadVerifiedEditionCatalogSync();
+  const bornAgainTpb = getComics("Daredevil – Born Again (TPB) (1987)", {
+    ref: "/marvel/daredevil-born-again-tpb-1987/",
+    mirrors: ["pixeldrain:BornAgainTpb"],
+  });
+  const singles = Array.from({ length: 7 }, (_, index) => {
+    const unit = 227 + index;
+    return getComics(`Daredevil #${unit} (1986) (Digital)`, {
+      ref: `/marvel/daredevil-${unit}/`,
+      mirrors: [`pixeldrain:Daredevil${unit}`],
+    });
+  });
+  const units = singles.map((_, index) => 227 + index);
+  for (const requested of [units, [227, 228, 229], [230, 231, 232, 233]]) {
+    const target: Target = { data: daredevil, season: 1, units: requested };
+    const rows = decide(target, [...singles, bornAgainTpb], catalog);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.hit, bornAgainTpb);
+    const decided = bookDecision(target, rows[0]!, catalog);
+    assert.equal(decided.outcome, "review");
+    assert.deepEqual(decided.units, requested);
+    const offer = bookOffer(target, bornAgainTpb, rows[0]!, false, catalog);
+    assert.ok(offer?.plan.volume);
+    assert.equal(offer.plan.volume.first, 227);
+    assert.equal(offer.plan.volume.last, 233);
+  }
+
+  // Without a covering collection, individual issues remain selectable.
+  const partial = catalogWith([tpb("alias-tpb-v01", 1, 1, 3)]);
+  const partialTarget = seriesTarget([1, 2, 3, 4, 5, 6]);
+  const partialSingles = [4, 5, 6].map((unit) =>
+    getComics(`Alias #${unit} (2001) (Digital)`, {
+      ref: `/comics/alias-${unit}/`,
+      mirrors: [`pixeldrain:Alias${unit}`],
+    }),
+  );
+  const partialRows = decide(partialTarget, partialSingles, partial);
+  assert.equal(partialRows.length, 3);
+  assert.deepEqual(partialRows.map((row) => row.units[0]).sort((a, b) => a! - b!), [4, 5, 6]);
+  for (const row of partialRows) {
+    assert.equal(bookDecision(partialTarget, row, partial).outcome, "review");
+    assert.ok(bookOffer(partialTarget, row.hit, row, false, partial));
+  }
+  // A collection that does not cover all requested units does not suppress them.
+  const partialCollection = getComics("Alias (2001) TPB Vol. 1 (Digital)", {
+    ref: "/comics/alias-tpb-1/",
+    mirrors: ["pixeldrain:AliasTpb1"],
+  });
+  const mixed = decide(partialTarget, [...partialSingles, partialCollection], partial);
+  assert.equal(mixed.length, 4);
+  assert.ok(mixed.some((row) => row.hit === partialCollection));
+  assert.ok(mixed.some((row) => row.hit === partialSingles[0]));
+});

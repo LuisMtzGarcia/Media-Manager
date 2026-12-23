@@ -32,6 +32,8 @@ import {
   rankMovieRelease,
   type RankingExplanation,
 } from "./ranking";
+import { bookOffer, type BookOffer } from "./book-acquisition";
+import type { VerifiedEditionCatalog } from "./verified-editions";
 
 export type Target = {
   data: Title;
@@ -729,13 +731,47 @@ function inspect(target: Target, h: Hit): Verdict {
     ...(audioPreference && audioPreference.state !== "none" ? { audioPreference } : {}),
   };
 }
-export function decide(t: Target, hits: Hit[]) {
+export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEditionCatalog) {
   const weight = { eligible: 0, review: 1, reject: 2 };
   const movie = t.data.kind === "movie";
-  const sorted = hits
-    .map((h) => inspect(t, h))
+  const inspected = hits.map((h) => inspect(t, h));
+  // Owner directive: for comic runs, verified collections (TPB/omnibus/etc.)
+  // outrank individual issues, and once a collection covers the requested
+  // units, individual issue candidates for those units are not pursued.
+  const offers = new Map<Hit, BookOffer | undefined>();
+  if (t.data.kind === "comic") {
+    for (const verdict of inspected)
+      offers.set(verdict.hit, bookOffer(t, verdict.hit, verdict, false, verifiedCatalog));
+  }
+  const requested = [...new Set(t.units)].filter((unit) => unit > 0);
+  const covering = (verdict: Verdict) => {
+    const offer = offers.get(verdict.hit);
+    return (
+      !!offer?.plan.volume &&
+      requested.length > 0 &&
+      requested.every((unit) => offer.plan.coverage?.includes(unit))
+    );
+  };
+  const collections = inspected.filter(covering);
+  const candidates = collections.length
+    ? inspected.filter((verdict) => {
+        const offer = offers.get(verdict.hit);
+        if (offer?.plan.volume) return true;
+        // Keep unrelated rejections; suppress single-issue candidates of the
+        // series, including listings for sibling units outside this request.
+        const singleIssue =
+          verdict.units.some((unit) => requested.includes(unit)) ||
+          verdict.reasons.includes("no requested units");
+        return !singleIssue;
+      })
+    : inspected;
+  const sorted = candidates
     .sort(
       (a, b) =>
+        (t.data.kind === "comic"
+          ? Number(!!offers.get(b.hit)?.plan.volume) -
+            Number(!!offers.get(a.hit)?.plan.volume)
+          : 0) ||
         (movie
           ? Number(a.outcome === "reject") - Number(b.outcome === "reject")
           : weight[a.outcome] - weight[b.outcome]) ||
