@@ -414,6 +414,143 @@ test("GetComics listed runs cover requested units, allow #0 extras and share one
   assert.deepEqual(siblingOffer.plan.coverage, [4]);
 });
 
+test("cover/split collection plans approve GetComics releases without stored mirror hints", () => {
+  const catalog = loadVerifiedEditionCatalogSync();
+  const manWithoutFear: Title = {
+    id: "comic:daredevil-man-without-fear",
+    name: "Daredevil: The Man Without Fear",
+    year: 1993,
+    kind: "comic",
+    aliases: ["Daredevil Man Without Fear", "Daredevil: Man Without Fear"],
+    finished: true,
+  };
+  const blue: Title = {
+    id: "comic:spider-man-blue-2002",
+    name: "Spider-Man: Blue",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Spider-Man Blue", "Spider Man: Blue"],
+    finished: true,
+    released: 6,
+  };
+  const warMachine: Title = {
+    id: "comic:us-war-machine-2-0-2003",
+    name: "U.S. War Machine 2.0",
+    year: 2003,
+    kind: "comic",
+    aliases: ["US War Machine 2.0", "us war machine 2.0"],
+    finished: true,
+    released: 3,
+  };
+  const mirrorless = (ref: string, name: string): Hit => ({
+    provider: "getcomics",
+    ref,
+    name,
+    issuer: "The Comic Guy",
+    bytes: 10_000_000,
+  });
+  const target = (data: Title, units: number[]): Target => ({ data, season: 1, units });
+
+  const cases: {
+    title: Title;
+    release: Hit;
+    slices: number[][];
+    coverage: number[];
+    edition: string;
+    first: number;
+    last: number;
+  }[] = [
+    {
+      title: manWithoutFear,
+      release: mirrorless(
+        "/marvel/daredevil-the-man-without-fear-1-5/",
+        "Daredevil \u2013 The Man Without Fear #1 \u2013 5 (1993-1994)",
+      ),
+      slices: [
+        [1, 2, 3],
+        [4, 5],
+      ],
+      coverage: [1, 2, 3, 4, 5],
+      edition: "listing-collection-1-5",
+      first: 1,
+      last: 5,
+    },
+    {
+      title: blue,
+      release: mirrorless(
+        "/marvel/spider-man-blue-1-6/",
+        "Spider-Man \u2013 Blue #1 \u2013 6 (2002-2003)",
+      ),
+      slices: [
+        [1, 2, 3],
+        [4, 5, 6],
+      ],
+      coverage: [1, 2, 3, 4, 5, 6],
+      edition: "listing-collection-1-6",
+      first: 1,
+      last: 6,
+    },
+    {
+      title: warMachine,
+      release: mirrorless(
+        "/marvel/u-s-war-machine-2-0-1-3-2003/",
+        "U.S. War Machine 2.0 #1 \u2013 3 (2003)",
+      ),
+      slices: [[1, 2, 3]],
+      coverage: [1, 2, 3],
+      edition: "us-war-machine-2-0-collection-v01",
+      first: 1,
+      last: 3,
+    },
+  ];
+  for (const item of cases) {
+    for (const units of item.slices) {
+      const request = target(item.title, units);
+      const [verdict] = decide(request, [item.release]);
+      const offer = bookOffer(request, item.release, verdict, false, catalog);
+      assert.ok(offer, `${item.title.name} ${units.join(",")}`);
+      assert.equal(offer.plan.source, "getcomics");
+      assert.equal(offer.plan.provider, "getcomics");
+      assert.equal(offer.plan.ref, item.release.ref);
+      assert.equal(offer.plan.mirrors, undefined);
+      assert.deepEqual(offer.plan.coverage, units);
+      assert.deepEqual(offer.plan.volume, {
+        number: 1,
+        first: item.first,
+        last: item.last,
+        edition: item.edition,
+      });
+      const decided = bookDecision(request, verdict, catalog);
+      assert.equal(decided.outcome, "review");
+      assert.deepEqual(decided.units, units);
+      assert.ok(!decided.reasons.includes("collection instead of issues"));
+    }
+  }
+
+  // Wrong run years and incomplete cover runs remain rejected without mirrors.
+  for (const [title, release, units] of [
+    [
+      manWithoutFear,
+      mirrorless("/marvel/daredevil-the-man-without-fear-1-5/", "Daredevil: The Man Without Fear #1-5 (2019)"),
+      [1, 2, 3, 4, 5],
+    ],
+    [
+      blue,
+      mirrorless("/marvel/spider-man-blue-1-5/", "Spider-Man: Blue #1-5 (2002-2003)"),
+      [1, 2, 3, 4, 5, 6],
+    ],
+    [
+      warMachine,
+      mirrorless("/marvel/u-s-war-machine-1-2/", "U.S. War Machine 2.0 #1-3 (2019)"),
+      [1, 2, 3],
+    ],
+  ] as [Title, Hit, number[]][]) {
+    const request = target(title, units);
+    const [verdict] = decide(request, [release]);
+    assert.equal(bookOffer(request, release, verdict, false, catalog), undefined);
+  }
+});
+
 test("comic collection verification requires explicit edition identity and provenance", () => {
   assert.deepEqual(
     parseComicCollectionRelease(alias, "Alias (2001) TPB Vol. 2 (Digital)"),

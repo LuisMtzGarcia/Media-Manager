@@ -286,7 +286,10 @@ type GetComicsSource =
   | { source: "pixeldrain"; ids: string[]; ref?: string; mirrors?: string[] }
   | { source: "getcomics"; ref: string; mirrors: string[] };
 
-function getComicsSource(release: Hit): GetComicsSource | undefined {
+function getComicsSource(
+  release: Hit,
+  options: { allowMissingMirrors?: boolean } = {},
+): GetComicsSource | undefined {
   if (release.provider !== "getcomics") return;
   const mirrors = getComicsMirrorHints(release);
   const pixel = pixelIds(release);
@@ -304,7 +307,14 @@ function getComicsSource(release: Hit): GetComicsSource | undefined {
       ...(mirrors.length ? { mirrors } : {}),
     };
   }
-  if (!ref || !mirrors.length) return;
+  if (!ref) return;
+  if (!mirrors.length) {
+    // Detail enrichment can leave a valid article reference without stored
+    // mirror hints. Collection offers may resolve that article page at
+    // transfer time, but only when explicitly allowed by the caller.
+    if (!options.allowMissingMirrors) return;
+    return { source: "getcomics", ref, mirrors };
+  }
   // At least one hint or resolvable article path must exist. "intermediate page"
   // and "mega (manual)" hints are resolved to real host links at transfer time.
   const hasHint =
@@ -535,7 +545,7 @@ function comicCollectionOffer(
     source = "nyaa";
     infoHash = release.infoHash;
   } else if (release.provider === "getcomics") {
-    const provider = getComicsSource(release);
+    const provider = getComicsSource(release, { allowMissingMirrors: true });
     if (!provider) return;
     if (release.files !== undefined) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
@@ -549,7 +559,7 @@ function comicCollectionOffer(
       mirrors = provider.mirrors;
     } else {
       ref = provider.ref;
-      mirrors = provider.mirrors;
+      mirrors = provider.mirrors.length ? provider.mirrors : undefined;
     }
   } else return;
   const coverage = units.filter((unit) => target.units.includes(unit));
