@@ -189,7 +189,11 @@ export async function scheduleUnits(
       "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
       [...key, available],
     );
-  const discover = status === "needs_source" && known.rows.some((a: { state: string }) => a.state === "needs_source");
+  const discover =
+    status === "needs_source" &&
+    known.rows.some((a: { state: string }) =>
+      ["needs_source", "held", "prestaged"].includes(a.state),
+    );
   if (discover) {
     await db.query("insert into searches(request) values($1)", [request]);
     if (enableSearch) await db.query("update searches set enabled=true where request=$1", [request]);

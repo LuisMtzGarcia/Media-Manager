@@ -65,7 +65,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        "select request from searches where phase in ('waiting','searching','transferring','review') and (due<=now() or expires<=now()) order by due limit 20",
+        "select request from searches where phase in ('waiting','searching','transferring','review') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
       )
     ).rows as { request: string }[];
   }
@@ -582,13 +582,21 @@ export class Searches {
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
     }
   }
+  private async defer(id: string) {
+    await this.state.pool.query(
+      "update searches set due=greatest(due,now()+interval '15 seconds') where request=$1",
+      [id],
+    );
+  }
   async run(id: string) {
     const client = await this.state.pool.connect();
     try {
       if (
         !(await client.query("select pg_try_advisory_lock(hashtextextended($1,55)) ok", [id])).rows[0].ok
-      )
+      ) {
+        await this.defer(id);
         return;
+      }
       const s = await this.current(id);
       if (!s) return;
       if (!s.units.length)
