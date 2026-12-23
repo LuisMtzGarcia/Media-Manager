@@ -2508,6 +2508,135 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
   });
 });
 
+test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verified torrent root", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const title: Title = {
+    id: "demo-manga",
+    name: "Kagurabachi",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+  };
+  const book = await generateBook({ ...generated, name: "Kagurabachi", year: 2026 }, 133);
+  const normalized = await normalizeBook(book, title, 133, true);
+  const hash = digest(normalized);
+  const packHash = "c".repeat(40);
+  const listingName =
+    "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 40 2026 (Digital) (Rillant)";
+  const torrentRoot =
+    "Weekly Viz, ShonenJump and MangaPlus Chapter Updates (Digital) (Rillant)";
+  const selectedLeaf = "Kagurabachi 133 (2026) (Digital) (Rillant).cbz";
+  const priorLeaf = "Other Series 133.cbz";
+  const otherLeaf = "Another Series 133.cbz";
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/2169764",
+    name: listingName,
+    infoHash: packHash,
+    seeds: 6,
+    issuer: "Rillant",
+    language: "en",
+    files: [
+      `${selectedLeaf} (2.8 MiB)`,
+      `${priorLeaf} (7.0 MiB)`,
+      `${otherLeaf} (7.1 MiB)`,
+    ],
+    bytes: 866752922,
+  };
+  const target: Target = { data: title, season: 1, units: [133] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.file, selectedLeaf);
+  assert.equal(offer.plan.infoHash, packHash);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    unit: 133,
+  });
+  const priorBytes = Buffer.from("prior completed nested pack file");
+  const selectedPath = join(
+    "virtual",
+    "Downloads",
+    "Incomplete",
+    torrentRoot,
+    "Kagurabachi",
+    selectedLeaf,
+  );
+  const priorPath = join(
+    "virtual",
+    "Downloads",
+    "Incomplete",
+    torrentRoot,
+    "Other Series",
+    priorLeaf,
+  );
+  const files = new Map<string, Buffer>([
+    [selectedPath, book],
+    [priorPath, priorBytes],
+  ]);
+  const { storage, published, quarantine } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const qbitFiles: TorrentFile[] = [
+    {
+      name: `${torrentRoot}/Other Series/${priorLeaf}`,
+      index: 0,
+      size: priorBytes.length,
+      priority: 0,
+      progress: 1,
+    },
+    {
+      name: `${torrentRoot}/Kagurabachi/${selectedLeaf}`,
+      index: 1,
+      size: book.length,
+      priority: 0,
+      progress: 0,
+    },
+    {
+      name: `${torrentRoot}/Another Series/${otherLeaf}`,
+      index: 2,
+      size: 1000,
+      priority: 0,
+      progress: 0,
+    },
+  ];
+  qbit.set({ state: "stoppedDL", files: qbitFiles, name: torrentRoot });
+  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.deepEqual(qbit.calls, [
+      ["managed", packHash],
+      ["start", packHash, [1]],
+    ]);
+    assert.equal(fixture.step.state, "downloading");
+    const afterStart = qbit.peek();
+    assert.ok(afterStart);
+    assert.equal(afterStart.files[1].priority, 1);
+    assert.equal(afterStart.files[0].priority, 0);
+    assert.equal(afterStart.files[0].progress, 1, "prior nested file progress is preserved");
+    qbit.set({
+      state: "downloading",
+      name: torrentRoot,
+      files: qbitFiles.map((file) =>
+        file.index === 1 ? { ...file, priority: 1, progress: 1 } : file,
+      ),
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0][1], hash);
+    assert.equal(fixture.sources[0][3], normalized.length);
+    assert.deepEqual(
+      published.map((item) => item.name),
+      [hash + ".cbz"],
+    );
+    assert.equal(quarantine.length, 0);
+    assert.equal(files.get(selectedPath)!.equals(book), true);
+    assert.equal(files.get(priorPath)!.equals(priorBytes), true);
+    const info = await inspectBook(normalized);
+    assert.equal(info.info.Number, 133);
+  });
+});
+
 test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-byte selected file at index 56 stoppedUP without mutation", async () => {
   const packHash = "7".repeat(40);
   const listingName = "Paper Comet v01-07,066-120 (2024-2026) (Digital) (LuCaZ) Listing";
@@ -2719,6 +2848,10 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
   ];
   const root = release.name;
   const rooted = base().map((file) => ({ ...file, name: `${root}/${file.name}` }));
+  const nested = base().map((file) => ({
+    ...file,
+    name: `${root}/Series/${file.name}`,
+  }));
   const cases: { name: string; files: TorrentFile[]; torrentName?: string }[] = [
     {
       name: "missing exact path",
@@ -2790,6 +2923,72 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       files: rooted.map((file) =>
         file.index === 2 ? { ...file, name: `${root}/../evil.cbz` } : file,
       ),
+    },
+    {
+      name: "nested wrong leaf",
+      files: nested.map((file) =>
+        file.index === 1 ? { ...file, name: `${root}/Series/Paper Comet c003.cbz` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested root mismatch",
+      files: nested.map((file) => ({ ...file, name: file.name.replace(root, "Wrong Root") })),
+      torrentName: root,
+    },
+    {
+      name: "nested under arbitrary extra depth",
+      files: nested.map((file) => ({ ...file, name: `prefix/${file.name}` })),
+      torrentName: root,
+    },
+    {
+      name: "nested traversal inside verified root",
+      files: nested.map((file) =>
+        file.index === 2 ? { ...file, name: `${root}/Series/../evil.cbz` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested dot component",
+      files: nested.map((file) =>
+        file.index === 2 ? { ...file, name: `${root}/./${selectedName}` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested empty component",
+      files: nested.map((file) =>
+        file.index === 2 ? { ...file, name: `${root}//${selectedName}` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested absolute path",
+      files: nested.map((file) =>
+        file.index === 1 ? { ...file, name: `/Series/${selectedName}` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested depth four",
+      files: nested.map((file) =>
+        file.index === 1 ? { ...file, name: `${root}/Series/Sub/${selectedName}` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested duplicate leaf in another directory",
+      files: nested.map((file) =>
+        file.index === 2 ? { ...file, name: `${root}/Other/${selectedName}` } : file,
+      ),
+      torrentName: root,
+    },
+    {
+      name: "nested duplicate path",
+      files: nested.map((file) =>
+        file.index === 2 ? { ...file, name: `${root}/Series/${selectedName}` } : file,
+      ),
+      torrentName: root,
     },
   ];
   for (const item of cases) {
