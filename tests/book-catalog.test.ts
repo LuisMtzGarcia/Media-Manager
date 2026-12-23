@@ -381,6 +381,8 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:batman-arkham-asylum-1989",
         "comic:violent-cases-1987",
         "comic:black-orchid-1988",
+        "comic:marvels-1994",
+        "comic:kingdom-come-1996",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
@@ -961,6 +963,58 @@ test("curated Gaiman and McKean one-shots and Black Orchid keep verified finite 
     ["Download Violent Cases 1987 comic", "comic:violent-cases-1987"],
     ["Download Black Orchid 1988 comic", "comic:black-orchid-1988"],
     ["Download Black Orchid comic", "comic:black-orchid-1988"],
+  ] as const) {
+    assert.deepEqual(
+      resolve(query, titles).map((t) => t.id),
+      [id],
+      query,
+    );
+  }
+});
+
+test("curated Marvels and Kingdom Come are finished four-issue miniseries", () => {
+  const byId = new Map(curatedComicTitles().map((comic) => [comic.id, comic]));
+  assert.deepEqual(byId.get("comic:marvels-1994"), {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: ["Marvels 1994", "Marvels Kurt Busiek", "Marvels Alex Ross"],
+    finished: true,
+    released: 4,
+  });
+  assert.deepEqual(byId.get("comic:kingdom-come-1996"), {
+    id: "comic:kingdom-come-1996",
+    name: "Kingdom Come",
+    year: 1996,
+    kind: "comic",
+    aliases: ["Kingdom Come 1996", "Kingdom Come Mark Waid", "Kingdom Come Alex Ross"],
+    finished: true,
+    released: 4,
+  });
+  for (const query of ["Marvels", "Marvels 1994", "Marvels Kurt Busiek", "Marvels Alex Ross"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:marvels-1994", query);
+  }
+  for (const query of [
+    "Kingdom Come",
+    "Kingdom Come 1996",
+    "Kingdom Come Mark Waid",
+    "Kingdom Come Alex Ross",
+  ]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:kingdom-come-1996", query);
+  }
+  assert.deepEqual(searchCuratedComics("Marvels 1995"), []);
+  assert.deepEqual(searchCuratedComics("Kingdom Come 1995"), []);
+  const titles = curatedComicTitles();
+  const marvels = titles.find((t) => t.id === "comic:marvels-1994");
+  const kingdom = titles.find((t) => t.id === "comic:kingdom-come-1996");
+  assert.ok(marvels && kingdom);
+  assert.deepEqual(sample(marvels, 1, true), [1, 2, 3, 4]);
+  assert.deepEqual(sample(kingdom, 1, true), [1, 2, 3, 4]);
+  for (const [query, id] of [
+    ["Download Marvels 1994 comic", "comic:marvels-1994"],
+    ["Download Kingdom Come 1996 comic", "comic:kingdom-come-1996"],
+    ["Download Kingdom Come comic", "comic:kingdom-come-1996"],
   ] as const) {
     assert.deepEqual(
       resolve(query, titles).map((t) => t.id),

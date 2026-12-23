@@ -454,6 +454,30 @@ const curatedComics: BookTitle[] = [
     finished: true,
     released: 3,
   },
+  // - Marvels (Marvel, 1994): four-issue miniseries written by Kurt Busiek and
+  //   painted by Alex Ross, published January-April 1994.
+  //   https://en.wikipedia.org/wiki/Marvels_(comics)
+  {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: ["Marvels 1994", "Marvels Kurt Busiek", "Marvels Alex Ross"],
+    finished: true,
+    released: 4,
+  },
+  // - Kingdom Come (DC, 1996): four-issue miniseries written by Mark Waid and
+  //   painted by Alex Ross, published May-August 1996.
+  //   https://en.wikipedia.org/wiki/Kingdom_Come_(comics)
+  {
+    id: "comic:kingdom-come-1996",
+    name: "Kingdom Come",
+    year: 1996,
+    kind: "comic",
+    aliases: ["Kingdom Come 1996", "Kingdom Come Mark Waid", "Kingdom Come Alex Ross"],
+    finished: true,
+    released: 4,
+  },
 ];
 
 function cloneBook(t: BookTitle): BookTitle {
