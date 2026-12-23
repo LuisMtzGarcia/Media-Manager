@@ -84,36 +84,18 @@ export function authorizedUpdate(update: Update, ids: Set<string>) {
     return null;
   return { actor: "telegram:" + m.from.id, mid: String(update.update_id), text: m.text };
 }
-const OUTBOX_LOCK = 772088;
 const MAX_REPLY_ATTEMPTS = 5;
-const ready = new WeakSet<State>();
 export type DeliveryOptions = {
   limit?: number;
   maxAttempts?: number;
   now?: () => Date;
 };
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
-async function ensureOutbox(state: State) {
-  if (ready.has(state)) return;
-  await state.tx(async (db) => {
-    await db.query("select pg_advisory_xact_lock($1)", [OUTBOX_LOCK]);
-    // The reservation covers only telegram.ts/tests, so the durable outbox is created
-    // idempotently here rather than by a new migration.
-    await db.query(
-      "create table if not exists telegram_outbox(id bigserial primary key,actor text not null,mid text not null,update_id bigint not null,body text not null,state text not null default 'pending' check(state in ('pending','sent','failed')),attempts int not null default 0,next_attempt timestamptz not null default date_trunc('milliseconds',now()),last_error text,created timestamptz not null default now(),sent_at timestamptz,unique(actor,mid))",
-    );
-    await db.query(
-      "create index if not exists telegram_outbox_pending on telegram_outbox(state,next_attempt,id)",
-    );
-  });
-  ready.add(state);
-}
 export async function deliverReplies(
   state: State,
   bot: Messenger,
   options: DeliveryOptions = {},
 ) {
-  await ensureOutbox(state);
   let clock = options.now;
   if (!clock) {
     const row = (await state.pool.query("select now() as now")).rows[0];
@@ -165,7 +147,6 @@ export async function deliverReplies(
   }
 }
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {
-  await ensureOutbox(state);
   const last = Math.max(
     Number(process.env.TELEGRAM_PAIRED_AFTER ?? 0),
     Number(
