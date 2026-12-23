@@ -61,8 +61,12 @@ async function fetchJson(
 // the included Two Shots one-shot; the original serialized manga is 175 chapters.
 // Sources: https://en.wikipedia.org/wiki/Yu_Yu_Hakusho (175 chapters, 19 volumes)
 // and https://api.mangabaka.org/v2/series/5380 (completed, 19 volumes).
+// MangaBaka's aggregate total_chapters for Battle Angel Alita (8221) is 54 because
+// it counts an extra chapter; Wikipedia/Kitsu and the verified English VIZ volumes
+// v01-v09 in data/verified-editions.json cover 53 chapters.
 const mangaOverrides: Record<number, { aliases?: string[]; released?: number }> = {
   5380: { aliases: ["YuYu Hakusho", "Yuu Yuu Hakusho"], released: 175 },
+  8221: { released: 53 },
 };
 
 // Curated, credentialless comic fallbacks with public sources:

@@ -1056,10 +1056,13 @@ test("manga lookup ranks the finished original Battle Angel Alita ahead of seque
   assert.equal(titles[0].year, 1990);
   assert.equal(titles[0].kind, "manga");
   assert.equal(titles[0].finished, true);
-  assert.equal(titles[0].released, 54);
-  assert.deepEqual(titles[0].publication, { through: 54, finished: true, source: "mangabaka" });
+  assert.equal(titles[0].released, 53);
+  assert.deepEqual(titles[0].publication, { through: 53, finished: true, source: "mangabaka" });
   assert.ok(titles[0].aliases.includes("GUNNM"));
   assert.ok(!titles[0].aliases.some((alias) => /last order|mars chronicle/i.test(alias)));
+  assert.equal(titles[1].id, "mangabaka:9001");
+  assert.equal(titles[1].released, 172);
+  assert.deepEqual(titles[1].publication, { through: 172, finished: true, source: "mangabaka" });
 });
 
 test("exact-title-first normalization equates Spider-Man spacing but not unrelated runs", () => {
