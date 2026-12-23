@@ -4093,13 +4093,17 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   const { storage, published } = virtualStorage(files);
   const requests: string[] = [];
   const page =
-    '<html><body><a href="https://files.example.test/alt/book.cbz">MIRROR</a>' +
-    '<a href="https://1fichier.com/?abc123">1FICHIER</a></body></html>';
+    '<html><body><a href="https://getcomics.org/dls/token-1234">MIRROR</a></body></html>';
   const http = async (input: string | URL | Request) => {
     const url = String(input);
     requests.push(url);
     if (url === "https://getcomics.org/comics/signal-harbor-1/")
       return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+    if (url === "https://getcomics.org/dls/token-1234")
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://files.example.test/alt/book.cbz" },
+      });
     if (url === "https://files.example.test/alt/book.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
@@ -4121,6 +4125,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   });
   assert.deepEqual(requests, [
     "https://getcomics.org/comics/signal-harbor-1/",
+    "https://getcomics.org/dls/token-1234",
     "https://files.example.test/alt/book.cbz",
   ]);
   assert.equal(published.length, 1);
@@ -4151,4 +4156,295 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
     );
   });
   assert.equal(unsafeStorage.published.length, 0);
+});
+
+function comicCollectionFixtureOptions(
+  edition: string,
+  first: number,
+  last: number,
+  coverage: number[],
+) {
+  return {
+    unit: coverage[0] as number,
+    units: coverage,
+    volume: { edition, volume_number: 1, first_unit: first, last_unit: last },
+    decision: {
+      planFiles: [
+        {
+          kind: "volume",
+          number: 1,
+          coverage,
+          quality: 85,
+          editionId: edition,
+          editionFirst: first,
+          editionLast: last,
+          editionQuality: 85,
+        },
+      ],
+    },
+  };
+}
+
+test("GetComics one-shot graphic novel CBR with benign extras normalizes as its volume edition", async () => {
+  const title: Title = {
+    id: "comic:batman-digital-justice",
+    name: "Batman: Digital Justice",
+    year: 1990,
+    kind: "comic",
+    aliases: ["Batman Digital Justice", "Digital Justice"],
+    finished: true,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const pages = [await jpeg("#102030"), await jpeg("#405060")];
+  const source = rar4({
+    "Batman Digital Justice 000.jpg": pages[0],
+    "Batman Digital Justice 001.jpg": pages[1],
+    "Batman Digital Justice.sfv": Buffer.from("000.jpg 00000000"),
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/batman-digital-justice-1990/",
+    name: "Batman – Digital Justice (1990)",
+    issuer: "The Comic Guy",
+    mirrors: ["direct:https://files.example.test/batman-digital-justice.cbr"],
+    bytes: source.length,
+  };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.plan.source, "getcomics");
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 1,
+    edition: "batman-digital-justice-hardcover-v01",
+  });
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    comicCollectionFixtureOptions("batman-digital-justice-hardcover-v01", 1, 1, [1]),
+  );
+  const files = new Map<string, Buffer>();
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-digital-justice-"));
+  try {
+    const { storage, published, quarantine } = virtualStorage(files, root);
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === "https://files.example.test/batman-digital-justice.cbr")
+        return new Response(source as unknown as BodyInit, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      throw Error("UNEXPECTED_URL: " + url);
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+    assert.equal(quarantine.length, 0);
+    assert.equal(published.length, 1);
+    const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
+    const inspected = await inspectBook(normalized);
+    assert.equal(inspected.info.Series, "Batman: Digital Justice");
+    assert.equal(inspected.info.Number, 1);
+    assert.equal(inspected.info.Year, 1990);
+    assert.equal(inspected.pages, 2);
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0]![6], "batman-digital-justice-hardcover-v01");
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbered scans", async () => {
+  const title: Title = {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const pages = [await jpeg("#223344"), await jpeg("#556677")];
+  const raw = cbz({
+    "Iron_Man-Crash_000.jpg": pages[0],
+    "Iron_Man-Crash_001.jpg": pages[1],
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/marvel/iron-man-crash-1988-2019-gn/",
+    name: "Iron Man – Crash (1988, 2019) (GN)",
+    issuer: "The Comic Guy",
+    mirrors: ["pixeldrain:IronMan1"],
+    bytes: raw.length,
+  };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 1,
+    edition: "iron-man-crash-collection-v01",
+  });
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    comicCollectionFixtureOptions("iron-man-crash-collection-v01", 1, 1, [1]),
+  );
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url === "https://pixeldrain.com/api/file/IronMan1/info")
+      return Response.json({
+        id: "IronMan1",
+        name: "Iron Man Crash (1988) (GN).cbz",
+        size: raw.length,
+        hash_sha256: digest(raw),
+      });
+    if (url === "https://pixeldrain.com/api/file/IronMan1")
+      return new Response(raw as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(quarantine.length, 0);
+  assert.equal(published.length, 1);
+  const normalized = files.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Iron Man: Crash");
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 1988);
+  assert.equal(inspected.pages, 2);
+  assert.equal(fixture.sources[0]![6], "iron-man-crash-collection-v01");
+});
+
+test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain redirects", async () => {
+  const title: Title = {
+    id: "comic:daredevil-born-again",
+    name: "Daredevil: Born Again",
+    year: 1986,
+    kind: "comic",
+    aliases: ["Daredevil Born Again", "Daredevil"],
+    finished: true,
+  };
+  const units = Array.from({ length: 7 }, (_, index) => 227 + index);
+  const target: Target = { data: title, season: 1, units };
+  const pages = [await jpeg("#445566"), await jpeg("#778899")];
+  const source = rar4({
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+    "Daredevil Born Again.sfv": Buffer.from("001.jpg 00000000"),
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/marvel/daredevil-born-again-tpb-1987/",
+    name: "Daredevil – Born Again (TPB) (1987)",
+    issuer: "The Comic Guy",
+    bytes: source.length,
+  };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.plan.source, "getcomics");
+  assert.equal(offer.plan.ref, release.ref);
+  assert.equal(offer.plan.mirrors, undefined);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 227,
+    last: 233,
+    edition: "daredevil-born-again-tpb-v01",
+  });
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    comicCollectionFixtureOptions("daredevil-born-again-tpb-v01", 227, 233, units),
+  );
+  const files = new Map<string, Buffer>();
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-born-again-"));
+  try {
+    const { storage, published, quarantine } = virtualStorage(files, root);
+    const page =
+      '<html><body><a href="https://getcomics.org/dls/blocked-link">DOWNLOAD</a>' +
+      '<a href="https://getcomics.org/dls/pixeldrain-link">MIRROR</a></body></html>';
+    const requests: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      if (url === "https://getcomics.org/marvel/daredevil-born-again-tpb-1987/")
+        return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+      if (url === "https://getcomics.org/dls/blocked-link")
+        return new Response(null, { status: 403 });
+      if (url === "https://getcomics.org/dls/pixeldrain-link")
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://pixeldrain.com/u/BornAgain1" },
+        });
+      if (url === "https://pixeldrain.com/api/file/BornAgain1/info")
+        return Response.json({
+          id: "BornAgain1",
+          name: "Daredevil Born Again TPB (1987).cbr",
+          size: source.length,
+          hash_sha256: digest(source),
+        });
+      if (url === "https://pixeldrain.com/api/file/BornAgain1")
+        return new Response(source as unknown as BodyInit, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        });
+      throw Error("UNEXPECTED_URL: " + url);
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+    assert.deepEqual(requests, [
+      "https://getcomics.org/marvel/daredevil-born-again-tpb-1987/",
+      "https://getcomics.org/dls/blocked-link",
+      "https://getcomics.org/dls/blocked-link",
+      "https://getcomics.org/dls/pixeldrain-link",
+      "https://pixeldrain.com/api/file/BornAgain1/info",
+      "https://pixeldrain.com/api/file/BornAgain1",
+    ]);
+    assert.equal(quarantine.length, 0);
+    assert.equal(published.length, 1);
+    const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
+    const inspected = await inspectBook(normalized);
+    assert.equal(inspected.info.Series, "Daredevil: Born Again");
+    assert.equal(inspected.info.Number, 1);
+    assert.equal(inspected.info.Year, 1986);
+    assert.equal(inspected.pages, 2);
+    assert.equal(fixture.sources.length, 1);
+    assert.equal(fixture.sources[0]![5], 1);
+    assert.equal(fixture.sources[0]![6], "daredevil-born-again-tpb-v01");
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
 });
