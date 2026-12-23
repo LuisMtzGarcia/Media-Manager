@@ -149,6 +149,18 @@ function decodeEntities(value: string) {
     .replaceAll("&#38;", "&");
 }
 
+// Article pages contain many navigation, category, social and CDN image links.
+// classifyBookUrl accepts those as "direct"; only explicit download providers
+// and GetComics redirect targets are real mirrors.
+function classifyDetailMirror(raw: unknown): BookMirror | undefined {
+  const mirror = classifyBookUrl(raw);
+  if (!mirror) return;
+  if (mirror.kind === "link" && mirror.provider === "direct") return;
+  return mirror;
+}
+
+const MAX_DETAIL_MIRRORS = 50;
+
 // Fetch the GetComics article page and extract every listed provider link.
 export async function getComicsDetailMirrors(
   http: typeof fetch,
@@ -181,13 +193,13 @@ export async function getComicsDetailMirrors(
   const seen = new Set<string>();
   for (const node of walk(parse(body))) {
     if (node.tagName !== "a") continue;
-    const mirror = classifyBookUrl(decodeEntities(attr(node, "href")));
+    const mirror = classifyDetailMirror(decodeEntities(attr(node, "href")));
     if (!mirror) continue;
     const key = mirror.kind === "pixeldrain" ? "pixeldrain:" + mirror.id : mirror.url;
     if (seen.has(key)) continue;
     seen.add(key);
     mirrors.push(mirror);
-    if (mirrors.length >= 20) break;
+    if (mirrors.length >= MAX_DETAIL_MIRRORS) break;
   }
   return mirrors;
 }
