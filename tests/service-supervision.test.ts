@@ -3412,7 +3412,7 @@ throw
     assert.equal(api.status, "Probation");
     assert.equal(worker.status, "Probation");
 
-    let workerRecord: {
+    type WorkerProbeRecord = {
       role: string;
       pid: number;
       cwd: string;
@@ -3421,11 +3421,12 @@ throw
       pwshError: boolean;
       envLoaded: boolean;
       pathEntries: string[];
-    } | null = null;
+    };
+    let workerRecord: WorkerProbeRecord | null = null;
     const workerFile = join(fixture.outDir, "worker.json");
     for (let attempt = 0; attempt < 50 && !workerRecord; attempt++) {
       if (existsSync(workerFile)) {
-        workerRecord = JSON.parse(readFileSync(workerFile, "utf8")) as typeof workerRecord;
+        workerRecord = JSON.parse(readFileSync(workerFile, "utf8")) as WorkerProbeRecord;
         break;
       }
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
