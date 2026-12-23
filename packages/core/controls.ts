@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { bookOffer } from "./book-acquisition";
 import { collectionCommand } from "./collection-commands";
 import { type Title } from "./catalog";
-import { identity, type Hit, type Verdict } from "./selection";
+import { decide, identity, type Hit, type Verdict } from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 
@@ -239,6 +239,61 @@ async function stageMovie(db: PoolClient, s: StageSearch, id: string, key: strin
     " stops managed staging."
   );
 }
+const telegramActor = /^telegram:\d+$/;
+const torrentProviders = new Set(["nyaa", "prowlarr"]);
+const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
+const telegramAuthorizationNotice =
+  "Discovery only. One-time Telegram authorization requires a matching, supported Nyaa or Prowlarr torrent discovery with an exact lowercase 40-character info hash, at least one seeder, no unapproved extras and an exact title, year, season and unit match. No manifest draft or standing trust is created.";
+type TelegramSearch = {
+  kind: string;
+  season: number;
+  units: number[];
+  title_data?: unknown;
+};
+function telegramVideoEligible(s: TelegramSearch, row: { release?: unknown; pack?: unknown }) {
+  if (!videoKinds.has(s.kind)) return false;
+  const h = row.release as Partial<Hit> | undefined;
+  if (!h || typeof h !== "object") return false;
+  if (typeof h.provider !== "string" || !torrentProviders.has(h.provider)) return false;
+  if (typeof h.ref !== "string" || !h.ref.trim() || /^https?:\/\//i.test(h.ref)) return false;
+  if (typeof h.infoHash !== "string" || !/^[a-f0-9]{40}$/.test(h.infoHash)) return false;
+  if (typeof h.name !== "string" || !h.name.trim()) return false;
+  if (h.bytes !== undefined && (!Number.isSafeInteger(h.bytes) || h.bytes <= 0)) return false;
+  if (h.seeds === 0) return false;
+  if (h.extra && !row.pack) return false;
+  if (h.grant) return false;
+  const data = s.title_data as Partial<Title> | undefined;
+  if (
+    !data ||
+    typeof data !== "object" ||
+    typeof data.id !== "string" ||
+    typeof data.name !== "string" ||
+    !Number.isSafeInteger(data.year) ||
+    data.kind !== s.kind ||
+    data.generated ||
+    data.retired
+  )
+    return false;
+  const units = Array.isArray(s.units)
+    ? s.units.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
+    : [];
+  const season = Number(s.season);
+  if (!units.length || !Number.isSafeInteger(season) || season < 1) return false;
+  try {
+    const title: Title = {
+      ...(data as Title),
+      aliases: Array.isArray(data.aliases)
+        ? data.aliases.filter((alias): alias is string => typeof alias === "string")
+        : [],
+    };
+    const [verdict] = decide({ data: title, season, units }, [h as Hit]);
+    if (!verdict || verdict.outcome === "reject") return false;
+    if (!verdict.units.some((unit) => units.includes(unit))) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
 export async function journal(db: PoolClient, id: string, code: string, detail: string, alert = false) {
   await db.query("insert into search_log(request,code,detail) values($1,$2,$3)", [
     id,
@@ -456,6 +511,14 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       return "Choose one requested unit from " + s.units.slice(0, 20).join(", ") + ".";
     if (row.rejected || row.decision.outcome === "reject" || row.release.grant)
       return "Choose an unbound, compatible search result.";
+    if (telegramActor.test(actor) && telegramVideoEligible(s, row))
+      return (
+        "Eligible for one-time Telegram authorization. Use /approve " +
+        id +
+        " " +
+        key +
+        " for this exact release. No manual manifest, standing trust or pack bypass is created."
+      );
     const h: Hit = row.release;
     const pixel = h.mirrors?.find((m) => m.startsWith("pixeldrain:"))?.split(":")[1];
     const book = ["comic", "manga"].includes(s.kind);
@@ -528,8 +591,19 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   }
   if (row.rejected || row.decision.outcome === "reject") return "Incompatible or rejected release.";
   if (op === "/approve" && !row.release.grant) {
-    if (s.kind !== "comic" && s.kind !== "manga")
-      return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
+    if (s.kind !== "comic" && s.kind !== "manga") {
+      if (!telegramActor.test(actor))
+        return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
+      if (!telegramVideoEligible(s, row)) return telegramAuthorizationNotice;
+      await db.query("update searches set enabled=true where request=$1", [request]);
+      await db.query("update discoveries set accepted=true where request=$1 and key=$2", [
+        request,
+        row.key,
+      ]);
+      return refresh(
+        "Approved " + key + " once for this exact release by Telegram. No standing trust, manifest, pack or bypass is created.",
+      );
+    }
     const data = (s.title_data ?? {
       id: s.title,
       name: s.name,
