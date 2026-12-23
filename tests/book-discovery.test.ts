@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
 import { details, rss } from "../packages/core/listings";
 import { decide, type Hit } from "../packages/core/selection";
 import { digest } from "../packages/core/state";
+import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
 
 const comic = (name: string, ref = "/comics/" + name): Hit => ({
   provider: "getcomics",
@@ -1005,6 +1007,166 @@ test("accepted results do not starve unseen anthology packs and requested chapte
     );
     assert.ok(offered?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)));
     assert.ok(second.hits.some((hit) => hit.ref === "/view/9403" && hit.files?.length));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("seeded complete volume pack is inspected and offered for Battle Angel Alita", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const catalogEditions = loadVerifiedEditionCatalogSync();
+    const seriesEntry = catalogEditions.series.find((entry) => entry.title === "mangabaka:8221");
+    assert.ok(seriesEntry);
+    const title: Title = {
+      id: "mangabaka:8221",
+      name: "Battle Angel Alita",
+      year: 1990,
+      kind: "manga",
+      aliases: ["GUNNM"],
+      publication: { through: 53, finished: true, source: "mangabaka" },
+      released: 53,
+      finished: true,
+    };
+    const editions = seriesEntry.editions.map((edition) => ({
+      id: edition.id,
+      format: edition.format,
+      language: edition.language,
+      quality: edition.quality,
+      volume: edition.volume as number,
+      start: edition.start,
+      end: edition.end,
+      released: edition.released,
+    }));
+    const target = {
+      data: title,
+      season: 1,
+      units: Array.from({ length: 53 }, (_, index) => index + 1),
+      mangaCollection: true,
+      editions,
+    };
+    const rows: { id: number; name: string; hash: string; seeds: number }[] = [
+      {
+        id: 1286637,
+        name: "Battle Angel Alita (v01-v09) (2017, New Translation Edition) (Digital) (Minutemen-Excelsior)",
+        hash: "1".repeat(40),
+        seeds: 49,
+      },
+      {
+        id: 1014056,
+        name: "Battle Angel Alita (v01-v09) (2017, New Translation Edition) (Digital) (Minutemen-Excelsior-repack) (1800px)",
+        hash: "2".repeat(40),
+        seeds: 2,
+      },
+      {
+        id: 1086317,
+        name: "Battle Angel Alita (PDF)",
+        hash: "3".repeat(40),
+        seeds: 4,
+      },
+      {
+        id: 2095704,
+        name: "Battle Angel Alita - Mars Chronicle v01-11 (2018-2026) (Digital) (danke-Empire, DeadMan, Ushi)",
+        hash: "4".repeat(40),
+        seeds: 43,
+      },
+      {
+        id: 1014693,
+        name: "Battle Angel Alita - Last Order (2012-2014) (Digital) (danke-Empire)",
+        hash: "5".repeat(40),
+        seeds: 30,
+      },
+      ...Array.from({ length: 9 }, (_, index) => ({
+        id: 1051874 + index,
+        name: `Battle Angel Alita volume ${String(index + 1).padStart(2, "0")}`,
+        hash: (index + 10).toString(16).padStart(40, "0"),
+        seeds: index === 0 ? 3 : index % 2 === 0 ? 1 : 0,
+      })),
+    ];
+    const rssBody = (entries: typeof rows) =>
+      "<rss><channel><title>Nyaa - Home</title>" +
+      entries
+        .map(
+          (row) =>
+            `<item><title>${row.name}</title>` +
+            `<guid isPermaLink="true">https://nyaa.si/view/${row.id}</guid>` +
+            `<link>https://nyaa.si/download/${row.id}.torrent</link>` +
+            `<nyaa:infoHash>${row.hash}</nyaa:infoHash>` +
+            `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>6.0 GiB</nyaa:size>` +
+            `<nyaa:seeders>${row.seeds}</nyaa:seeders></item>`,
+        )
+        .join("") +
+      "</channel></rss>";
+    const detailRequests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(
+      mock.state as never,
+      (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          return new Response(
+            url.searchParams.get("q") === "Battle Angel Alita" ? rssBody(rows) : rssBody([]),
+            { status: 200 },
+          );
+        }
+        if (url.pathname === "/") return new Response("<html><body>No results</body></html>");
+        detailRequests.push(url.pathname);
+        if (url.pathname === "/view/1286637")
+          return new Response(
+            '<div class="torrent-file-list"><ul>' +
+              Array.from(
+                { length: 9 },
+                (_, index) =>
+                  `<li>Battle Angel Alita Vol. ${String(index + 1).padStart(2, "0")} (2017, New Translation Edition) (digital) (Minutemen-Excelsior).cbz (1.0 MiB)</li>`,
+              ).join("") +
+              "</ul></div>",
+          );
+        return new Response(
+          '<div class="torrent-file-list"><ul><li>file.cbz (1.0 MiB)</li></ul></div>',
+        );
+      }) as typeof fetch,
+    );
+    const result = await d.collect("alita-pack", target, async () => true);
+    assert.ok(detailRequests.includes("/view/1286637"));
+    const packHit = result.hits.find(
+      (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
+    );
+    assert.equal(packHit?.files?.length, 9);
+    const ranked = decide(target, result.hits, catalogEditions);
+    const packVerdict = ranked.find((verdict) => verdict.hit.ref === "/view/1286637");
+    assert.ok(packVerdict);
+    assert.notEqual(packVerdict.outcome, "reject");
+    assert.deepEqual(packVerdict.units, target.units);
+    const offer = bookOffer(target, packVerdict.hit, packVerdict, false, catalogEditions);
+    assert.ok(offer);
+    assert.equal(
+      offer.plan.file,
+      "Battle Angel Alita Vol. 01 (2017, New Translation Edition) (digital) (Minutemen-Excelsior).cbz",
+    );
+    assert.deepEqual(offer.plan.volume, { number: 1, first: 1, last: 7, edition: "viz-en-v01" });
+    for (const ref of ["/view/1086317", "/view/2095704", "/view/1014693"]) {
+      const verdict = ranked.find((entry) => entry.hit.ref === ref);
+      assert.ok(verdict);
+      assert.equal(verdict.outcome, "reject", ref);
+      assert.equal(bookDecision(target, verdict, catalogEditions).outcome, "reject", ref);
+      assert.equal(
+        bookOffer(target, verdict.hit, verdict, false, catalogEditions),
+        undefined,
+        ref,
+      );
+    }
+    const second = await d.collect("alita-pack-cached", target, async () => true);
+    const cachedPack = second.hits.find(
+      (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
+    );
+    assert.equal(cachedPack?.files?.length, 9);
+    assert.equal(
+      detailRequests.filter((path) => path === "/view/1286637").length,
+      1,
+      "cached pack detail was re-fetched",
+    );
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
