@@ -13,8 +13,22 @@ import {
 } from "./book-feed-match";
 
 const CHAPTER = /\b(?:chapters?|chaps?|ch\.?|c)\.?\s*#?\s*(\d+(?:\.\d+)?)/i;
+const BARE_CHAPTER = /(?<![\p{L}\p{N}])#?\s*(\d+(?:\.\d+)?)(?![\p{L}\p{N}])/gu;
+const YEAR_NUMBER = /^(?:19|20)\d{2}$/;
 const NON_SINGLE =
   /\b(?:batch|pack|complete|compilation|collection|omnibus|tankobon|all[-\s]?in[-\s]?one|vol(?:ume)?\.?\s*\d)\b/i;
+
+function singleChapterTail(rest: string, allowedYear?: number) {
+  if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
+  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
+  if (/\b(?:bonus|extra|extras|special|variant|omnibus)\b/i.test(rest)) return false;
+  if (isMultiUnitTail(rest, allowedYear) || CHAPTER.test(rest)) return false;
+  const cleaned = rest
+    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
+    .replace(/\bv\d+\b/gi, " ")
+    .replace(/\b(?:19|20)\d{2}\b/g, " ");
+  return !/\d/.test(cleaned);
+}
 
 function attr(node: Dom.Element, key: string) {
   return node.attrs.find((item) => item.name === key)?.value ?? "";
@@ -114,22 +128,37 @@ export function nyaaUnit(raw: string, title: Title): number | undefined {
   if (!full || wrongLanguage(full) || NON_SINGLE.test(full)) return;
   const name = stripLeadingTags(raw);
   if (!name) return;
-  const match = CHAPTER.exec(name);
-  if (!match || match.index === undefined) return;
-  const unit = validUnit(match[1]);
-  if (unit === undefined) return;
-  const prefix = name
-    .slice(0, match.index)
-    .replace(/[\s,;:-]+$/g, "")
-    .trim();
-  const series = matchSeriesPrefix(prefix, title);
-  if (!series) return;
-  if (series.year !== undefined && series.year !== title.year) return;
-  const rest = name.slice(match.index + match[0].length);
-  if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return;
-  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return;
-  if (isMultiUnitTail(rest, title.year) || CHAPTER.test(rest)) return;
-  return unit;
+  const explicit = CHAPTER.exec(name);
+  if (explicit && explicit.index !== undefined) {
+    const unit = validUnit(explicit[1]);
+    if (unit === undefined) return;
+    const prefix = name
+      .slice(0, explicit.index)
+      .replace(/[\s,;:-]+$/g, "")
+      .trim();
+    const series = matchSeriesPrefix(prefix, title);
+    if (!series) return;
+    if (series.year !== undefined && series.year !== title.year) return;
+    const rest = name.slice(explicit.index + explicit[0].length);
+    if (!singleChapterTail(rest, title.year)) return;
+    return unit;
+  }
+  for (const token of name.matchAll(BARE_CHAPTER)) {
+    if (token.index === undefined) continue;
+    const prefix = name
+      .slice(0, token.index)
+      .replace(/[\s,;:#-]+$/g, "")
+      .trim();
+    const series = matchSeriesPrefix(prefix, title);
+    if (!series) continue;
+    if (series.year !== undefined && series.year !== title.year) return;
+    if (YEAR_NUMBER.test(token[1])) continue;
+    const unit = validUnit(token[1]);
+    if (unit === undefined) return;
+    const rest = name.slice(token.index + token[0].length);
+    if (!singleChapterTail(rest, title.year)) return;
+    return unit;
+  }
 }
 
 export function nyaaUnits(hits: Hit[], title: Title) {

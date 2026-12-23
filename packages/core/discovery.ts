@@ -11,7 +11,15 @@ import {
   magnetHash,
   pixeldrainButtons,
 } from "./listings";
-import { decide, queries, type Hit, type Target, type Verdict } from "./selection";
+import {
+  MANGA_UNIT_QUERY_LIMIT,
+  decide,
+  mangaUnitQueries,
+  queries,
+  type Hit,
+  type Target,
+  type Verdict,
+} from "./selection";
 import type { Title } from "./catalog";
 import { log } from "./log";
 
@@ -515,22 +523,36 @@ export class Discovery {
       const anthologyQueryListingLimit = 2;
       const anthologySet = new Set(anthologyNames);
       const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
+      const unitSet = kind === "manga" ? new Set(mangaUnitQueries(target)) : new Set<string>();
+      const unitQueryListingLimit = 1;
+      const unitListingLimit = Math.min(unitSet.size, MANGA_UNIT_QUERY_LIMIT);
+      const generalListingLimit = Math.max(0, baseListingLimit - unitListingLimit);
       const listingNames =
         anthologySet.size > 0
           ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
           : baseNames;
-      let baseListingCount = 0;
+      let generalListingCount = 0;
+      let unitListingCount = 0;
       let anthologyListingCount = 0;
       const queryListingCounts = new Map<string, number>();
       listing: for (const q of listingNames) {
         await check();
         const anthology = anthologySet.has(q);
+        const unit = !anthology && unitSet.has(q);
+        if (unit) {
+          if (unitListingCount >= unitListingLimit) continue;
+        } else if (anthology) {
+          if (anthologyListingCount >= anthologyListingLimit) continue;
+        } else if (generalListingCount >= generalListingLimit) continue;
         let first: Hit[] | undefined;
-        for (const feed of [true, false]) {
+        for (const feed of unit ? [true] : [true, false]) {
           const method = site + (feed ? "-rss" : "-html");
           try {
             for (let p = 1; p <= 3; p++) {
-              if (anthology) {
+              if (unit) {
+                if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
+                unitListingCount++;
+              } else if (anthology) {
                 const used = queryListingCounts.get(q) ?? 0;
                 if (
                   used >= anthologyQueryListingLimit ||
@@ -540,8 +562,8 @@ export class Discovery {
                 queryListingCounts.set(q, used + 1);
                 anthologyListingCount++;
               } else {
-                if (baseListingCount >= baseListingLimit) break listing;
-                baseListingCount++;
+                if (generalListingCount >= generalListingLimit) break;
+                generalListingCount++;
               }
               const url = searchUrl(site, q, cat, feed, p);
               const rows = await this.fetchPage(request, method, url, (s) =>

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Title } from "../packages/core/catalog";
 import { discoverBookFeed, discoverBookUnits } from "../packages/core/book-feed";
-import { parseNyaaFeed } from "../packages/core/book-feed-nyaa";
+import { nyaaUnit, parseNyaaFeed } from "../packages/core/book-feed-nyaa";
 import { BOOK_FEED_REQUEST_LIMIT } from "../packages/core/book-feed-request";
 import {
   GETCOMICS_DAILY_BUDGET,
@@ -70,6 +70,65 @@ const absoluteBatman: Title = {
   kind: "comic",
   aliases: [],
 };
+
+test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges, packs, years and wrong series", () => {
+  for (const [name, unit] of [
+    ["Kagurabachi 121", 121],
+    ["Kagurabachi - 121", 121],
+    ["Kagurabachi #121", 121],
+    ["Kagurabachi # 121", 121],
+    ["[Group] Kagurabachi 121 [English]", 121],
+    ["Kagurabachi 121 (2026) (Digital)", 121],
+    ["Kagurabachi (2023) 121", 121],
+    ["Kagurabachi - Chapter 121 [English]", 121],
+    ["Kagurabachi c121 [English]", 121],
+  ] as const)
+    assert.equal(nyaaUnit(name, kagurabachi), unit, name);
+  for (const name of [
+    "Kagurabachi 121-122",
+    "Kagurabachi 121 + 122",
+    "Kagurabachi 121 & 122",
+    "Kagurabachi 121, 122",
+    "Kagurabachi 121 and 122",
+    "Kagurabachi 121 122",
+    "Kagurabachi 121 [English] 122",
+    "Kagurabachi 121.5",
+    "Kagurabachi 2023",
+    "Kagurabachi 0",
+    "Kagurabachi 121 Part 2",
+    "Kagurabachi 121 Bonus",
+    "Kagurabachi v01",
+    "Kagurabachi v08-09",
+    "Kagurabachi v01-07,066-120",
+    "Kagurabachi Batch 121",
+    "Kagurabachi Complete 121",
+    "Kagurabachi 121 [Spanish]",
+    "Kagurabachi 121 [RAW]",
+    "Kagurabachi (2020) 121",
+    "Kagurabachi Gaiden 121",
+    "Other Manga 121",
+  ])
+    assert.equal(nyaaUnit(name, kagurabachi), undefined, name);
+});
+
+test("discovers bare-number standalone Nyaa chapters and rejects near misses", async () => {
+  const feed = nyaaFeed([
+    nyaaItem("[Group] Kagurabachi 121 [English]"),
+    nyaaItem("Kagurabachi - 122 [English]"),
+    nyaaItem("Kagurabachi #123 [English]"),
+    nyaaItem("Kagurabachi 124-125 [English]"),
+    nyaaItem("Kagurabachi 126 [English] 127"),
+    nyaaItem("Kagurabachi 2024 [English]"),
+    nyaaItem("Other Manga 128 [English]"),
+    nyaaItem("Kagurabachi 129 [Spanish]"),
+  ]);
+  const { http } = recorder((url) => {
+    if (new URL(url).searchParams.get("page") === "rss")
+      return new Response(feed, { status: 200 });
+    return new Response("<html><body>no results</body></html>", { status: 200 });
+  });
+  assert.deepEqual(await discoverBookUnits({ ...kagurabachi, aliases: [] }, http), [121, 122, 123]);
+});
 
 test("discovers recent English Nyaa manga chapters and rejects near misses", async () => {
   const feed = nyaaFeed([
