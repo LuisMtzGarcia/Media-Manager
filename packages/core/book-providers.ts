@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { lstat, open, readFile, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { parse, type DefaultTreeAdapterTypes as Dom } from "parse5";
+import { parse } from "parse5";
+import { attr, walk } from "./html";
 import { megaClient } from "./mega";
 import { bounded } from "./providers";
 import { capacity, component, type Storage } from "./storage";
@@ -121,26 +122,6 @@ export function parseBookMirrors(mirrors: unknown): BookMirror[] {
   }
   return result;
 }
-
-function walk(root: Dom.Node) {
-  const nodes = [root];
-  const elements: Dom.Element[] = [];
-  while (nodes.length) {
-    const node = nodes.pop() as Dom.Node;
-    if ("tagName" in node) {
-      if (["style", "script", "noscript", "template", "iframe"].includes(node.tagName)) continue;
-      elements.push(node);
-    }
-    if ("childNodes" in node)
-      for (let index = node.childNodes.length - 1; index >= 0; index--)
-        nodes.push(node.childNodes[index]);
-    if (nodes.length + elements.length > 60000) throw Error("SIZE_LIMIT");
-  }
-  return elements;
-}
-
-const attr = (node: Dom.Element, name: string) =>
-  node.attrs.find((item) => item.name === name)?.value ?? "";
 
 function decodeEntities(value: string) {
   return value

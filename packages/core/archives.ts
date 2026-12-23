@@ -4,12 +4,18 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
-import { zipSync, strToU8 } from "fflate";
+import { strToU8 } from "fflate";
 import { component, fileHash } from "./storage";
 import { digest } from "./state";
 import type { Grant } from "./grants";
 import type { Title } from "./catalog";
-import { BOOK_LIMIT, bookArchiveLimit, inspectBook, imageFormat } from "./books";
+import {
+  BOOK_LIMIT,
+  bookArchiveLimit,
+  inspectBook,
+  imageFormat,
+  packBook,
+} from "./books";
 
 const run = promisify(execFile);
 const bundledExecutable = resolve(".tools/archives/Files/7-Zip/7z.exe");
@@ -311,7 +317,7 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
     if (title.kind === "manga" || g.sidecar) throw Error("BAD_METADATA");
     files["ComicInfo.xml"] = generated();
   }
-  const bytes = Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+  const bytes = packBook(files);
   await inspectBook(bytes, { mangaVolume });
   return bytes;
 }
