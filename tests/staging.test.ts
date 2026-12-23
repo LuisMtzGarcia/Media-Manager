@@ -981,6 +981,48 @@ test("large Episode-NN season packs fit the pack cap and skip extras while selec
   assert.throws(() => selectEpisodes(tooMany, 1, [1]), /STAGING_UNEXPECTED_FILES/);
 });
 
+test("long unselected episode filenames are skipped while the selected episode stays validated", () => {
+  const longLeaf =
+    "Frieren - Episode 28 - It Would Be Embarrassing When We Met Again 1080p BDRip x265 FLAC 2.0 Kira [SEV] [Multi-Subs] Dual-Audio.mkv";
+  assert.ok(longLeaf.length > 120);
+  const file = (
+    index: number,
+    unit: number,
+    leaf = `Frieren - Episode ${String(unit).padStart(2, "0")} [1080p].mkv`,
+  ): StageFile => ({
+    name: `Frieren/Season 01/${leaf}`,
+    index,
+    priority: index === 0 ? 1 : 0,
+    progress: 0,
+    size: 1000 + unit,
+  });
+  const pack = Array.from({ length: 27 }, (_, index) => file(index, index + 1));
+  const withLong = [...pack, file(27, 28, longLeaf)];
+  assert.deepEqual(
+    selectEpisodes(withLong, 1, [1]).map((entry) => [entry.index, entry.season, entry.episode]),
+    [[0, 1, 1]],
+  );
+  assert.deepEqual(
+    seasonEpisodes(withLong)?.map((entry) => entry.episode),
+    pack.map((_, index) => index + 1),
+  );
+  assert.throws(() => selectEpisodes(withLong, 1, [28]), /UNSAFE_PATH/);
+  assert.throws(() => selectEpisodes([file(0, 28, longLeaf)], 1, [28]), /UNSAFE_PATH/);
+  assert.throws(
+    () => selectEpisodes([file(0, 1, "../Frieren - Episode 01 [1080p].mkv")], 1, [1]),
+    /UNSAFE_PATH/,
+  );
+  assert.throws(
+    () =>
+      selectEpisodes(
+        [file(0, 1, "Frieren - Episode 01 [1080p].mkv"), file(1, 1, "../Show.S01E01.mkv")],
+        1,
+        [1],
+      ),
+    /UNSAFE_PATH/,
+  );
+});
+
 test("Episode, Ep and E naming map exact episode numbers with season context and no ranges", () => {
   const file = (index: number, name: string): StageFile => ({
     name,
