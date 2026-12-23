@@ -887,6 +887,73 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
   }
 });
 
+test("markerless exact-title/year listings map single-work graphic novels and reject wrong years or runs", () => {
+  const arkham: Title = {
+    id: "comic:batman-arkham-asylum-1989",
+    name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+    year: 1989,
+    kind: "comic",
+    aliases: [
+      "Batman: Arkham Asylum",
+      "Batman Arkham Asylum",
+      "Batman: Arkham Asylum - A Serious House on Serious Earth",
+      "Arkham Asylum: A Serious House on Serious Earth",
+      "Arkham Asylum",
+    ],
+    finished: true,
+    released: 1,
+  };
+  const target: Target = { data: arkham, season: 1, units: [1] };
+  const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
+  for (const name of [
+    "Arkham Asylum – A Serious House on Serious Earth (1989)",
+    "Arkham Asylum – A Serious House on Serious Earth (1989) (Digital)",
+    "Batman – Arkham Asylum (1989)",
+  ]) {
+    const release = getComics(name, { mirrors: [] });
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict, false, catalog);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 1, name);
+    assert.equal(offer.plan.source, "getcomics", name);
+    assert.equal(offer.plan.ref, "/comics/alias-tpb/", name);
+    assert.equal(offer.plan.mirrors, undefined, name);
+    assert.deepEqual(offer.plan.coverage, [1], name);
+    assert.deepEqual(
+      offer.plan.volume,
+      { number: 1, first: 1, last: 1, edition: "listing-collection-1-1" },
+      name,
+    );
+    const decided = bookDecision(target, verdict, catalog);
+    assert.equal(decided.outcome, "review", name);
+    assert.deepEqual(decided.units, [1], name);
+    assert.ok(!decided.reasons.includes("spin-off or different title"), name);
+    assert.ok(!decided.reasons.includes("unit mapping required"), name);
+  }
+  for (const wrong of [
+    "Arkham Asylum – A Serious House on Serious Earth (1990)",
+    "Batman – Arkham Asylum New Edition (2020)",
+    "Arkham Asylum – A Serious House on Serious Earth Vol. 1 (1989)",
+  ]) {
+    const release = getComics(wrong, { mirrors: [] });
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, wrong);
+  }
+  // A markerless listing for a serialized run is still not a single-work GN.
+  const serialized = getComics("Alias (2001)");
+  const [serializedVerdict] = decide(seriesTarget([1]), [serialized]);
+  assert.equal(bookOffer(seriesTarget([1]), serialized, serializedVerdict), undefined);
+  // An ongoing series that happens to have one released issue is not a GN either.
+  const ongoingTarget: Target = {
+    data: { ...alias, finished: false, released: 1 },
+    season: 1,
+    units: [1],
+  };
+  const ongoingRelease = getComics("Alias (2001)", { mirrors: [] });
+  const [ongoingVerdict] = decide(ongoingTarget, [ongoingRelease]);
+  assert.equal(bookOffer(ongoingTarget, ongoingRelease, ongoingVerdict), undefined);
+});
+
 test("GetComics-stated TPB runs are trusted despite conflicting catalog collections", () => {
   const daredevil: Title = {
     id: "comic:daredevil-born-again",
