@@ -16,6 +16,8 @@ import { Releases } from "../packages/core/releases";
 import { Searches } from "../packages/core/search";
 import { Discovery } from "../packages/core/discovery";
 import { BookAcquisition } from "../packages/core/book-acquisition";
+import { Acquisition } from "../packages/core/acquire";
+import { localEntries, offerFile } from "../packages/core/local-offers";
 import { Pipeline } from "../packages/core/worker";
 import { control } from "../packages/core/controls";
 import {
@@ -661,5 +663,455 @@ test("isolated real pipeline selects 43 files from two packs using production ma
     assert.equal(profiles.n, 34, "verified acquired chapters retain compact measured profiles");
     assert.equal(profiles.files, 34);
     assert.equal(typeof profiles.min_score, "number");
+  });
+});
+
+test("split scope prioritizes verified local volume/chapter grants with normal approval, extras and installed 120 reuse", async () => {
+  const jpg = await sharp({
+    create: { width: 12, height: 18, channels: 3, background: "#334455" },
+  })
+    .jpeg({ quality: 90 })
+    .toBuffer();
+  await withSchema(async (state) => {
+    const title = {
+      id: "mangabaka:708",
+      name: "Kagurabachi",
+      year: 2023,
+      kind: "manga" as const,
+      aliases: [],
+      finished: false,
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    await state.tx(async (db) => {
+      await state.put(db, title);
+      await db.query(
+        "insert into assets(title,season,unit,state,hash,filename,bytes) values($1,1,120,'available',$2,$3,100)",
+        [title.id, "c".repeat(64), "/synthetic/Kagurabachi c0120.cbz"],
+      );
+      // Chapter 120 was already requested/downloaded for this owner before the
+      // split requests, so it is not duplicated by the series scope.
+      await db.query(
+        "insert into follows(actor,title,season,requested,downloaded) values('local',$1,1,array[120],array[120])",
+        [title.id],
+      );
+    });
+    const remote = {
+      id: 7091,
+      name: "Kagurabachi v01-09 (2023) (Digital) (Deluxe)",
+      hash: "d".repeat(40),
+      issuer: "Deluxe",
+      files: Array.from({ length: 9 }, (_, index) => `Kagurabachi v0${index + 1}.cbz`),
+    };
+    const http = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+      if (url.pathname === "/") {
+        if (url.searchParams.get("page") === "rss")
+          return new Response(
+            `<rss><channel><title>Nyaa - Home</title>${nyaaItem(remote.id, remote.name, remote.hash)}</channel></rss>`,
+            { status: 200 },
+          );
+        throw Error("UNEXPECTED_HTML " + url.href);
+      }
+      if (url.pathname === "/view/" + remote.id)
+        return new Response(detailHtml(remote), { status: 200 });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const requests = new Requests(state);
+    const ask = (msg: string, actor = "local") =>
+      requests.handle(actor, crypto.randomUUID(), msg);
+    const acceptRequest = (units: number[], scope: "sample" | "series") =>
+      state.tx((db) =>
+        requests.accept(db, "local", {
+          id: title.id,
+          season: 1,
+          units,
+          follow: false,
+          manga: { scope },
+        }),
+      );
+    const firstRequest = (await acceptRequest([1, 2, 3], "sample")).request as string;
+    assert.ok(firstRequest);
+    const request = (
+      await acceptRequest(
+        [
+          ...Array.from({ length: 116 }, (_, index) => index + 4),
+          ...Array.from({ length: 23 }, (_, index) => index + 121),
+        ],
+        "series",
+      )
+    ).request as string;
+    assert.ok(request);
+    assert.notEqual(request, firstRequest);
+
+    const scope = (await state.pool.query("select units from requests where id=$1", [request]))
+      .rows[0].units as number[];
+    assert.deepEqual(scope, [
+      ...Array.from({ length: 116 }, (_, index) => index + 4),
+      ...Array.from({ length: 23 }, (_, index) => index + 121),
+    ]);
+    const pendingUnits = (
+      await state.pool.query(
+        "select unit from assets where title=$1 and state='needs_source' order by unit",
+        [title.id],
+      )
+    ).rows.map((row) => Number(row.unit));
+    assert.deepEqual(pendingUnits, [1, 2, 3, ...scope]);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from assets where title=$1 and unit=120 and state='available'",
+          [title.id],
+        )
+      ).rows[0].n,
+      1,
+    );
+
+    const filesMap = new Map<string, Buffer>();
+    const { storage } = virtualStorage(filesMap);
+    const discovery = new Discovery(state, http);
+    const acquisition = new Acquisition(state, storage);
+    const searches = new Searches(state, acquisition, discovery, async (id, titleId) =>
+      localEntries(state, id, titleId),
+    );
+    const runSearch = async () => {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await searches.run(request);
+    };
+    const summary = async () =>
+      (
+        await state.pool.query("select phase,summary from searches where request=$1", [request])
+      ).rows[0] as { phase: string; summary: string };
+
+    // A remote collection plan reaches review first and must stay unapproved.
+    await runSearch();
+    const remoteRow = (
+      await state.pool.query(
+        "select key,accepted,rejected from discoveries where request=$1 and release->>'infoHash'=$2",
+        [request, remote.hash],
+      )
+    ).rows[0];
+    assert.ok(remoteRow);
+    assert.equal(remoteRow.accepted, false);
+    assert.equal((await summary()).phase, "review");
+    assert.match((await summary()).summary, /selected collection plan/);
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", `/retry ${request}`),
+      /Search queued again/,
+    );
+    await runSearch();
+    assert.equal((await summary()).phase, "review");
+    assert.match((await summary()).summary, /selected collection plan/);
+
+    const book = (number: number) =>
+      Buffer.from(
+        zipSync(
+          {
+            "001.jpg": jpg,
+            "ComicInfo.xml": Buffer.from(
+              `<ComicInfo><Series>${title.name}</Series><Number>${number}</Number><Year>${title.year}</Year><LanguageISO>en</LanguageISO><PageCount>1</PageCount></ComicInfo>`,
+            ),
+          },
+          { level: 0 },
+        ),
+      );
+    const volumeUnits = [4, 9, 19, 28, 38, 47, 57, 66, 75];
+    const selected: { unit: number; volume: number | null; edition: string | null }[] = [];
+    await withVirtualFs(filesMap, async () => {
+      for (let volume = 1; volume <= 9; volume++) {
+        const leaf = `local-kagura-v${String(volume).padStart(2, "0")}.cbz`;
+        await storage.publish(["Downloads", "Complete"], leaf, book(volume));
+        await offerFile(
+          state,
+          storage,
+          request,
+          volumeUnits[volume - 1],
+          leaf,
+          "volume-viz-en-v0" + volume,
+        );
+      }
+      for (let chapter = 86; chapter <= 119; chapter++) {
+        const leaf = `local-kagura-c${String(chapter).padStart(3, "0")}.cbz`;
+        await storage.publish(["Downloads", "Complete"], leaf, book(chapter));
+        await offerFile(state, storage, request, chapter, leaf);
+      }
+      assert.equal((await localEntries(state, request, title.id)).length, 43);
+      assert.equal((await localEntries(state, firstRequest, title.id)).length, 0);
+      assert.ok(
+        !(
+          await control(state.pool as unknown as PoolClient, "other", "/searches")
+        ).includes(request.slice(0, 8)),
+      );
+
+      await runSearch();
+      const grants = (
+        await state.pool.query(
+          "select key,release,decision,accepted,pack from discoveries where request=$1 and release ? 'grant' order by key",
+          [request],
+        )
+      ).rows;
+      assert.equal(grants.length, 43);
+      const v01 = grants.find((row) => row.release.volume?.number === 1);
+      assert.ok(v01);
+      assert.deepEqual(v01.release.coverage, [4, 5, 6, 7, 8]);
+      assert.equal(v01.release.extra, true);
+      assert.equal(v01.decision.outcome, "eligible");
+      let current = await summary();
+      assert.equal(current.phase, "review");
+      assert.match(current.summary, /To allow extras use \/pack/);
+      assert.ok(current.summary.includes(v01.key.slice(0, 12)));
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from acquisition_steps")).rows[0].n,
+        0,
+      );
+
+      assert.match(
+        await control(
+          state.pool as unknown as PoolClient,
+          "other",
+          `/pack ${request} ${v01.key}`,
+        ),
+        /Use a unique request ID from \/searches/,
+      );
+      assert.match(
+        await control(
+          state.pool as unknown as PoolClient,
+          "other",
+          `/approve ${request} ${v01.key}`,
+        ),
+        /Use a unique request ID from \/searches/,
+      );
+      assert.equal(
+        (
+          await state.pool.query(
+            "select accepted,pack from discoveries where request=$1 and key=$2",
+            [request, v01.key],
+          )
+        ).rows[0].pack,
+        false,
+      );
+
+      assert.match(
+        await control(state.pool as unknown as PoolClient, "local", `/pack ${request} ${v01.key}`),
+        /^Allowed the entire /,
+      );
+      await runSearch();
+      current = await summary();
+      assert.equal(current.phase, "review");
+      assert.match(current.summary, /Approve once with \/approve/);
+      assert.ok(current.summary.includes(v01.key.slice(0, 12)));
+      assert.match(
+        await control(
+          state.pool as unknown as PoolClient,
+          "local",
+          `/approve ${request} ${v01.key}`,
+        ),
+        /^Approved /,
+      );
+      await runSearch();
+      current = await summary();
+      assert.equal(current.phase, "review");
+      assert.match(current.summary, /Discovery only\. Enable verified transfers with \/acquire/);
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from trusted_sources")).rows[0].n,
+        0,
+      );
+
+      assert.match(
+        await control(state.pool as unknown as PoolClient, "local", `/acquire ${request}`),
+        /Acquisition enabled/,
+      );
+      await runSearch();
+      const firstBound = (
+        await state.pool.query(
+          "select a.id,a.unit from acquisition_steps s join assets a on a.id=s.asset where s.request=$1 and s.state='bound'",
+          [request],
+        )
+      ).rows[0];
+      assert.ok(firstBound);
+      assert.equal(Number(firstBound.unit), 4);
+
+      const pipeline = Object.assign(Object.create(Pipeline.prototype), {
+        state,
+        storage,
+        notify: undefined,
+        library: {
+          verify: async (_filename: string, collection: string) => ({ state: "ready", collection }),
+        },
+      });
+      const processBound = async (boundId: string) => {
+        const row = (
+          await state.pool.query(
+            "select a.unit,src.volume_number,src.edition_id from assets a left join sources src on src.asset=a.id where a.id=$1",
+            [boundId],
+          )
+        ).rows[0];
+        await pipeline.process(boundId);
+        assert.equal(
+          (await state.pool.query("select state from assets where id=$1", [boundId])).rows[0]
+            .state,
+          "available",
+        );
+        selected.push({
+          unit: Number(row.unit),
+          volume: row.volume_number === null ? null : Number(row.volume_number),
+          edition: row.edition_id === null ? null : String(row.edition_id),
+        });
+      };
+      const approvePendingGrants = async () => {
+        const pending = (
+          await state.pool.query(
+            "select key,release,pack,accepted from discoveries where request=$1 and release ? 'grant' and not rejected order by key",
+            [request],
+          )
+        ).rows;
+        for (const row of pending) {
+          if (row.release.extra && !row.pack)
+            assert.match(
+              await control(
+                state.pool as unknown as PoolClient,
+                "local",
+                `/pack ${request} ${row.key}`,
+              ),
+              /^Allowed the entire /,
+            );
+          if (!row.accepted)
+            assert.match(
+              await control(
+                state.pool as unknown as PoolClient,
+                "local",
+                `/approve ${request} ${row.key}`,
+              ),
+              /^Approved /,
+            );
+        }
+      };
+
+      await processBound(firstBound.id);
+      await approvePendingGrants();
+      for (let step = 1; step < 43; step++) {
+        let boundId: string | undefined;
+        for (let attempt = 0; attempt < 30; attempt++) {
+          await runSearch();
+          const bound = (
+            await state.pool.query(
+              "select a.id from assets a join acquisition_steps s on s.asset=a.id where a.title=$1 and s.request=$2 and s.state='bound' and a.state<>'available' order by a.unit limit 1",
+              [title.id, request],
+            )
+          ).rows[0];
+          if (bound) {
+            boundId = bound.id;
+            break;
+          }
+          const stateNow = await summary();
+          if (stateNow.phase === "review") {
+            await approvePendingGrants();
+            continue;
+          }
+        }
+        assert.ok(boundId, "expected a bound asset at step " + (step + 1));
+        await processBound(boundId);
+      }
+    });
+
+    assert.equal(selected.length, 43);
+    assert.deepEqual(
+      selected
+        .filter((row) => row.volume !== null)
+        .map((row) => [row.unit, row.volume, row.edition]),
+      [
+        [4, 1, "viz-en-v01"],
+        [9, 2, "viz-en-v02"],
+        [19, 3, "viz-en-v03"],
+        [28, 4, "viz-en-v04"],
+        [38, 5, "viz-en-v05"],
+        [47, 6, "viz-en-v06"],
+        [57, 7, "viz-en-v07"],
+        [66, 8, "viz-en-v08"],
+        [75, 9, "viz-en-v09"],
+      ],
+    );
+    assert.deepEqual(
+      selected.filter((row) => row.volume === null).map((row) => row.unit),
+      Array.from({ length: 34 }, (_, index) => 86 + index),
+    );
+    const states = (
+      await state.pool.query(
+        "select id,unit,state,covered_by from assets where title=$1 order by unit",
+        [title.id],
+      )
+    ).rows;
+    assert.deepEqual(
+      states.filter((row) => row.state === "available").map((row) => Number(row.unit)),
+      Array.from({ length: 120 }, (_, index) => index + 1),
+    );
+    const parent = states.find((row) => Number(row.unit) === 4);
+    assert.ok(parent);
+    assert.equal(
+      states.filter(
+        (row) => Number(row.unit) >= 1 && Number(row.unit) <= 8 && row.unit !== 4 && row.covered_by === parent.id,
+      ).length,
+      7,
+      "explicitly packed volume 1 covers chapters 1-8 without duplicating the installed 120",
+    );
+    const existing120 = (
+      await state.pool.query(
+        "select state,hash,covered_by,filename from assets where title=$1 and unit=120",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(existing120.state, "available");
+    assert.equal(existing120.hash, "c".repeat(64));
+    assert.equal(existing120.covered_by, null);
+    assert.equal(
+      Number(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from acquisition_steps s join assets a on a.id=s.asset where a.title=$1 and a.unit=120",
+            [title.id],
+          )
+        ).rows[0].n,
+      ),
+      0,
+      "existing chapter 120 is never duplicated",
+    );
+    const sources = (
+      await state.pool.query(
+        "select count(*)::int as total, count(*) filter (where src.volume_number is not null)::int as volumes from sources src join assets a on a.id=src.asset where a.title=$1",
+        [title.id],
+      )
+    ).rows[0];
+    assert.deepEqual(sources, { total: 43, volumes: 9 });
+    const steps = (
+      await state.pool.query(
+        "select count(*)::int as total, count(*) filter (where d.release ? 'grant')::int as local from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.request=$1",
+        [request],
+      )
+    ).rows[0];
+    assert.deepEqual(steps, { total: 43, local: 43 });
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from trusted_sources")).rows[0].n,
+      0,
+    );
+    const remoteFinal = (
+      await state.pool.query(
+        "select accepted,rejected from discoveries where request=$1 and release->>'infoHash'=$2",
+        [request, remote.hash],
+      )
+    ).rows[0];
+    assert.equal(remoteFinal.accepted, false);
+    assert.equal(remoteFinal.rejected, false);
+
+    await runSearch();
+    const finalSearch = await summary();
+    assert.equal(finalSearch.phase, "waiting");
+    assert.match(finalSearch.summary, /Uncovered chapters 121-143/);
+    const collection = (await ask("/collection Kagurabachi")).text;
+    assert.match(collection, /Desired 1-143 · installed 1-120 · pending none · missing 121-143/);
+    assert.match(
+      collection,
+      /Publication independently verified through 143 \(ongoing via mangabaka\) · 23 published chapter\(s\) missing; coverage incomplete\./,
+    );
+    assert.ok(!/Upgrade unit|Edition upgrade|Edition review/.test(collection));
   });
 });

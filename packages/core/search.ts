@@ -231,13 +231,34 @@ export class Searches {
     let option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
     if (s.mangaCollection) {
       const next = s.units.length ? Math.min(...s.units) : undefined;
-      const planned = choices
-        .map((row) => ({ row, offer: offers.get(row.key) }))
-        .filter(
-          (entry) =>
-            !!entry.offer &&
-            (next === undefined || !!entry.offer.plan.coverage?.includes(next)),
-        );
+      // Verified local grants (manifest or request-scoped local offers) already
+      // carry their authorized chapter coverage. Keep them on the grant/approval/
+      // intake path and prefer them over overlapping remote book plans.
+      const localCoverage = new Map<string, number[]>();
+      for (const r of eligible) {
+        if (Array.isArray(r.release.coverage))
+          localCoverage.set(r.key, r.release.coverage.map(Number));
+      }
+      const planned = choices.flatMap((row) => {
+        const offer = offers.get(row.key);
+        if (!offer && !localCoverage.has(row.key)) return [];
+        const coverage = offer?.plan.coverage ?? localCoverage.get(row.key) ?? [];
+        if (next !== undefined && !coverage.includes(next)) return [];
+        const local = !offer;
+        return [
+          {
+            row,
+            local,
+            blockedExtra: local && !!row.release.extra && !row.pack,
+            ready:
+              !!(row.accepted || row.trusted) &&
+              (!row.release.extra || !!row.pack) &&
+              row.release.seeds !== 0,
+            quality: offer ? (offer.plan.quality ?? 0) : Number(row.release.quality ?? 0),
+            coverage: coverage.length,
+          },
+        ];
+      });
       if (!planned.length) {
         const needs = s.mangaPlan?.needs ?? [];
         const missing = formatMangaUnits(s.units);
@@ -256,8 +277,11 @@ export class Searches {
       }
       planned.sort(
         (a, b) =>
-          (b.offer?.plan.quality ?? 0) - (a.offer?.plan.quality ?? 0) ||
-          (b.offer?.plan.coverage?.length ?? 0) - (a.offer?.plan.coverage?.length ?? 0) ||
+          Number(b.local) - Number(a.local) ||
+          Number(a.blockedExtra) - Number(b.blockedExtra) ||
+          (a.local ? Number(b.ready) - Number(a.ready) : 0) ||
+          b.quality - a.quality ||
+          b.coverage - a.coverage ||
           a.row.key.localeCompare(b.row.key),
       );
       option = planned[0].row;
