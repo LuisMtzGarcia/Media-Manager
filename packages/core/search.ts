@@ -596,10 +596,10 @@ export class Searches {
       );
       if (code === "SEARCH_CHANGED") return;
       await this.change(s, async (db) => {
-        await db.query("update discoveries set rejected=true where request=$1 and key=$2", [
-          s.request,
-          option.key,
-        ]);
+        await db.query(
+          "update discoveries set rejected=true,reject_source='auto' where request=$1 and key=$2",
+          [s.request, option.key],
+        );
         await journal(db, s.request, code, "Release " + key + " held. Evaluating alternatives.", true);
       });
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
