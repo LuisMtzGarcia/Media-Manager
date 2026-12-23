@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { PoolClient } from "pg";
 import { html, rss, details, releases, page, magnetHash } from "../packages/core/listings";
@@ -67,6 +68,71 @@ test("independent RSS and HTML parsers distinguish empty feeds, markup drift and
     ).mirrors,
     ["pixeldrain:Test123"],
   );
+});
+test("current GetComics search cards, empty-result marker and review holds", () => {
+  const rows = html(
+    "getcomics",
+    readFileSync("tests/fixtures/getcomics-search.html.txt", "utf8"),
+  );
+  assert.deepEqual(rows, [
+    {
+      provider: "getcomics",
+      ref: "/dc/batman-faces-tpb-1995/",
+      name: "Batman – Faces (TPB) (1995)",
+      bytes: undefined,
+    },
+    {
+      provider: "getcomics",
+      ref: "/dc/absolute-batman-25-2026/",
+      name: "Absolute Batman #25 (2026)",
+      bytes: undefined,
+    },
+  ]);
+  const empty = readFileSync("tests/fixtures/getcomics-empty.html.txt", "utf8");
+  assert.deepEqual(html("getcomics", empty), []);
+  assert.deepEqual(html("getcomics", '<nav class="pagination-noresults"></nav>'), []);
+  assert.throws(
+    () =>
+      html(
+        "getcomics",
+        '<article class="post"><h1 class="post-title">New card without link</h1></article>',
+      ),
+    /LAYOUT_CHANGED/,
+  );
+  assert.throws(() => html("getcomics", "<html><body>Search</body></html>"), /LAYOUT_CHANGED/);
+  for (const href of [
+    "http://getcomics.org/dc/absolute-batman-25-2026/",
+    "https://evil.example/dc/absolute-batman-25-2026/",
+    "https://user:pass@getcomics.org/dc/absolute-batman-25-2026/",
+    "https://getcomics.org/dc/absolute-batman-25-2026/extra/",
+    "https://getcomics.org/dls/opaque-token/",
+  ])
+    assert.throws(
+      () =>
+        html(
+          "getcomics",
+          `<article><h1 class="post-title"><a href="${href}">Absolute Batman #25 (2026)</a></h1></article>`,
+        ),
+      /LAYOUT_CHANGED/,
+      href,
+    );
+  const target = {
+    data: {
+      id: "absolute",
+      name: "Absolute Batman",
+      year: 2024,
+      kind: "comic",
+      aliases: [],
+      finished: false,
+    } as Title,
+    season: 1,
+    units: [25],
+  };
+  const decisions = decide(target, rows);
+  const absolute = decisions.find((d) => d.hit.ref === "/dc/absolute-batman-25-2026/");
+  assert.equal(absolute?.outcome, "review");
+  assert.equal(absolute?.hit.grant, undefined);
+  assert.ok(decisions.every((d) => d.outcome !== "eligible"));
 });
 test("Nyaa category, user, file list, hash and deduplication", () => {
   const hash = "0".repeat(40);
