@@ -176,8 +176,7 @@ export async function resume(
 ) {
   signal.throwIfAborted();
   let n = await part.length();
-  if (!Number.isSafeInteger(total) || total < 1 || total > 128 * 1024 ** 2 || n < 0 || n > total)
-    throw Error("SIZE_LIMIT");
+  if (!Number.isSafeInteger(total) || total < 1 || n < 0 || n > total) throw Error("SIZE_LIMIT");
   if (n === total) return;
   const res = await source.range(n, signal);
   if (res.status === 429) {
@@ -228,12 +227,7 @@ export async function authorizedBook(
   onProgress: (n: number) => void,
   archive?: "zip" | "rar" | "cbr",
 ) {
-  if (
-    !/^[a-f0-9]{64}$/.test(hash) ||
-    !Number.isSafeInteger(total) ||
-    total < 1 ||
-    total > 128 * 1024 ** 2
-  )
+  if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isSafeInteger(total) || total < 1)
     throw Error("BAD_MANIFEST");
   const db = await state.pool.connect();
   try {

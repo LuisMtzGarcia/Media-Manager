@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   resume,
+  authorizedBook,
   accumulatePack,
   selectPack,
   rank,
@@ -48,6 +49,78 @@ test("cancellation, oversized response and provider backpressure stop writes", a
     await assert.rejects(resume(src, part, 4, signal, progress), error);
     await assert.rejects(resume(src, part, 4, AbortSignal.abort(), progress));
   }
+});
+test("resume accepts totals above 128 MiB without buffering and validates ranges", async () => {
+  const total = 128 * 1024 ** 2 + 1;
+  let appended = 0;
+  const part = {
+    length: async () => total - 1,
+    append: async (x: Uint8Array) => {
+      appended += x.length;
+    },
+  };
+  const src: Source = {
+    inspect: async () => ({ name: "comic.cbz", bytes: total }),
+    range: async (n) => {
+      assert.equal(n, total - 1);
+      return new Response("z", {
+        status: 206,
+        headers: { "Content-Range": `bytes ${n}-${total - 1}/${total}` },
+      });
+    },
+  };
+  await resume(src, part, total, new AbortController().signal, () => {});
+  assert.equal(appended, 1);
+  for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) {
+    await assert.rejects(
+      resume(src, part, bad, new AbortController().signal, () => {}),
+      /SIZE_LIMIT/,
+    );
+  }
+  await assert.rejects(
+    resume(
+      src,
+      { ...part, length: async () => total + 1 },
+      total,
+      new AbortController().signal,
+      () => {},
+    ),
+    /SIZE_LIMIT/,
+  );
+  await assert.rejects(
+    resume(src, { ...part, length: async () => -1 }, total, new AbortController().signal, () => {}),
+    /SIZE_LIMIT/,
+  );
+});
+test("authorizedBook accepts manifests above 128 MiB while validating manifest fields", async () => {
+  const total = 128 * 1024 ** 2 + 1;
+  const hash = "a".repeat(64);
+  let connected = 0;
+  const state = {
+    pool: {
+      connect: async () => {
+        connected++;
+        throw Error("CONNECT_PROBE");
+      },
+    },
+  } as unknown as Parameters<typeof authorizedBook>[0];
+  const storage = {} as unknown as Parameters<typeof authorizedBook>[1];
+  await assert.rejects(
+    authorizedBook(state, storage, [], hash, total, new AbortController().signal, () => {}),
+    /CONNECT_PROBE/,
+  );
+  assert.equal(connected, 1);
+  for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) {
+    await assert.rejects(
+      authorizedBook(state, storage, [], hash, bad, new AbortController().signal, () => {}),
+      /BAD_MANIFEST/,
+    );
+  }
+  await assert.rejects(
+    authorizedBook(state, storage, [], "not-a-hash", total, new AbortController().signal, () => {}),
+    /BAD_MANIFEST/,
+  );
+  assert.equal(connected, 1);
 });
 test("pack traversal and executable rejection, exact selection and ranking policy", () => {
   const files = [
