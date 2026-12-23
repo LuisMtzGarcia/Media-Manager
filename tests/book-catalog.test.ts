@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type BookTitle, curatedComicTitles, searchCuratedComics } from "../packages/core/book-catalog";
-import { parse, resolve, sample, type Title } from "../packages/core/catalog";
+import { parse, resolve, sample, titleMatchKey, type Title } from "../packages/core/catalog";
 import { enrich, Metadata } from "../packages/core/providers";
+import { Requests } from "../packages/core/requests";
 import type { State } from "../packages/core/state";
 
 const yuyu = {
@@ -305,6 +306,18 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:spider-man-quality-of-life",
         "comic:batman-year-100",
         "absolute",
+        "comic:daredevil-born-again",
+        "comic:midnight-spider-man",
+        "comic:transformers-2023",
+        "comic:odin-2026",
+        "comic:captain-america-2025",
+        "comic:saga-2012",
+        "comic:alias-2001",
+        "comic:space-relic-hunters-2026",
+        "comic:y-the-last-man-2002",
+        "comic:saviour-1989",
+        "comic:walking-dead-2003",
+        "comic:us-war-machine-2-0-2003",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
@@ -570,6 +583,151 @@ test("metron token lookup preserves the API path and adds only verified curated 
       new Metadata("metron", async () => new Response("", { status: 429 })).search("Comic Query"),
       /RATE_LIMIT/,
     );
+  } finally {
+    if (previous === undefined) delete process.env.METRON_TOKEN;
+    else process.env.METRON_TOKEN = previous;
+  }
+});
+
+class LookupState {
+  readonly titles = new Map<string, Title>();
+  readonly messages = new Map<string, unknown>();
+  readonly conversations = new Map<string, Record<string, unknown>>();
+  private async query(sqlText: string, params: unknown[] = []) {
+    const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
+    if (sql.startsWith("select reply from messages")) {
+      const reply = this.messages.get(`${String(params[0])}|${String(params[1])}`);
+      return reply ? { rows: [{ reply: structuredClone(reply) }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+    if (sql.startsWith("select context from conversations"))
+      return {
+        rows: [{ context: structuredClone(this.conversations.get(String(params[0])) ?? {}) }],
+        rowCount: 1,
+      };
+    if (sql.startsWith("insert into conversations")) {
+      if (!this.conversations.has(String(params[0]))) this.conversations.set(String(params[0]), {});
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.startsWith("update conversations set context")) {
+      this.conversations.set(String(params[1]), structuredClone(params[0] as Record<string, unknown>));
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.startsWith("insert into messages")) {
+      this.messages.set(`${String(params[0])}|${String(params[1])}`, structuredClone(params[2]));
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.startsWith("select data from titles where id=$1")) {
+      const title = this.titles.get(String(params[0]));
+      return title
+        ? { rows: [{ data: structuredClone(title) }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+    if (sql.startsWith("select data from titles where id=any")) {
+      const rows = (params[0] as string[])
+        .map((id) => this.titles.get(id))
+        .filter((title): title is Title => !!title)
+        .map((title) => ({ data: structuredClone(title) }));
+      return { rows, rowCount: rows.length };
+    }
+    throw Error("UNEXPECTED_LOOKUP_QUERY " + sql);
+  }
+  readonly pool = { query: (sql: string, params?: unknown[]) => this.query(sql, params) };
+  async tx<T>(
+    fn: (db: { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[]; rowCount: number }> }) => Promise<T>,
+  ): Promise<T> {
+    return fn({ query: (sql, params) => this.query(sql, params) });
+  }
+  async put(_db: unknown, title: Title) {
+    this.titles.set(title.id, structuredClone(title));
+  }
+  async event() {}
+}
+
+test("curated comic batch metadata keeps verified released counts and finished boundaries", () => {
+  const byId = new Map(curatedComicTitles().map((comic) => [comic.id, comic]));
+  const daredevil = byId.get("comic:daredevil-born-again");
+  assert.ok(daredevil);
+  assert.deepEqual(daredevil.units, [227, 228, 229, 230, 231, 232, 233]);
+  assert.equal(daredevil.finished, true);
+  const expected: [string, boolean, number][] = [
+    ["comic:midnight-spider-man", false, 3],
+    ["comic:transformers-2023", false, 39],
+    ["comic:odin-2026", false, 6],
+    ["comic:captain-america-2025", false, 19],
+    ["comic:saga-2012", false, 72],
+    ["comic:alias-2001", true, 28],
+    ["comic:space-relic-hunters-2026", true, 1],
+    ["comic:y-the-last-man-2002", true, 60],
+    ["comic:saviour-1989", true, 6],
+    ["comic:walking-dead-2003", true, 12],
+    ["comic:us-war-machine-2-0-2003", true, 3],
+  ];
+  for (const [id, finished, released] of expected) {
+    const title = byId.get(id);
+    assert.ok(title, id);
+    assert.equal(title.kind, "comic", id);
+    assert.equal(title.finished, finished, id);
+    assert.equal(title.released, released, id);
+  }
+  assert.equal(byId.get("comic:us-war-machine-2-0-2003")?.name, "U.S. War Machine 2.0");
+  assert.ok(byId.get("comic:us-war-machine-2-0-2003")?.aliases.includes("us war machine 2.0"));
+  assert.ok(byId.get("comic:midnight-spider-man")?.aliases.includes("Midnight Spiderman"));
+  assert.equal(searchCuratedComics("U.S. War Machine").length, 0);
+  assert.equal(searchCuratedComics("U.S. War Machine 20").length, 0);
+});
+
+test("exact-title-first normalization equates Spider-Man spacing but not unrelated runs", () => {
+  assert.equal(titleMatchKey("Midnight Spider-Man"), titleMatchKey("midnight spiderman"));
+  assert.equal(titleMatchKey("Spider Man"), titleMatchKey("Spiderman"));
+  assert.notEqual(titleMatchKey("U.S. War Machine 2.0"), titleMatchKey("U.S. War Machine 20"));
+  assert.notEqual(titleMatchKey("U.S. War Machine 2.0"), titleMatchKey("U.S. War Machine 2"));
+  assert.notEqual(titleMatchKey("Midnight Spider-Woman"), titleMatchKey("Midnight Spider-Man"));
+  for (const query of [
+    "midnight spiderman",
+    "Midnight Spider-Man",
+    "midnight spider man",
+    "MidnightSpiderman",
+  ]) {
+    const found = searchCuratedComics(query);
+    assert.equal(found.length, 1, query);
+    assert.equal(found[0].id, "comic:midnight-spider-man", query);
+  }
+  for (const query of [
+    "Midnight Spider-Man 2",
+    "Midnight Spider-Woman",
+    "Midnight Spider-Man 2099",
+    "Spider-Man",
+    "Superior Spider-Man",
+    "Spider-Man: Quality of Life 2",
+  ]) {
+    assert.ok(
+      !searchCuratedComics(query).some((title) => title.id === "comic:midnight-spider-man"),
+      query,
+    );
+  }
+  for (const query of ["US War Machine 2.0", "us war machine 2.0", "U.S. War Machine 2.0"]) {
+    const found = searchCuratedComics(query);
+    assert.equal(found.length, 1, query);
+    assert.equal(found[0].id, "comic:us-war-machine-2-0-2003", query);
+  }
+  assert.equal(searchCuratedComics("U.S. War Machine").length, 0);
+  assert.equal(searchCuratedComics("U.S. War Machine 2001").length, 0);
+});
+
+test("credentialless lookup resolves midnight spiderman and reports local-only misses", async () => {
+  const previous = process.env.METRON_TOKEN;
+  delete process.env.METRON_TOKEN;
+  try {
+    const state = new LookupState();
+    const requests = new Requests(state as unknown as State);
+    const found = await requests.handle("local", "midnight-1", "/lookup metron midnight spiderman");
+    assert.equal(state.titles.get("comic:midnight-spider-man")?.name, "Midnight Spider-Man");
+    assert.match(found.text, /Midnight Spider-Man \(2026, comic\)/);
+    assert.match(found.text, /#1–3/);
+    const missing = await requests.handle("local", "midnight-2", "/lookup metron Not A Real Comic");
+    assert.match(missing.text, /local curated/i);
+    assert.match(missing.text, /Metron is not configured/i);
+    assert.ok(!missing.text.includes("midnight"));
   } finally {
     if (previous === undefined) delete process.env.METRON_TOKEN;
     else process.env.METRON_TOKEN = previous;

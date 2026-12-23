@@ -103,6 +103,43 @@ export function normalize(s: string) {
     .replace(/&/g, "and")
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
+// Reusable title matching key: punctuation/spacing variants such as
+// Spider-Man, Spider Man and Spiderman share one key, while decimal run
+// markers such as 2.0 remain distinct from 20 and 2.
+export function titleMatchKey(value: string) {
+  const decimal = "\uE000";
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/&/g, "and")
+    .replace(/['\u2018\u2019`]/g, "")
+    .replace(/(?<=\d)\.(?=\d)/g, decimal)
+    .replace(/[^\p{L}\p{N}\uE000]/gu, "")
+    .replaceAll(decimal, ".");
+}
+export function titleMatchRuns(key: string) {
+  return (key.match(/\d+(?:\.\d+)*/g) ?? []).join("|");
+}
+// Loose reusable lookup key used only for exact title matching after removing
+// articles. Punctuation and spacing vanish, but distinguishing words and decimal
+// runs still separate unrelated titles such as U.S. War Machine 2.0 vs 20.
+export function titleLookupKey(value: string) {
+  const decimal = "\uE000";
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/&/g, " and ")
+    .replace(/['\u2018\u2019`]/g, "")
+    .replace(/(?<=\d)\.(?=\d)/g, decimal)
+    .replace(/[^\p{L}\p{N}\uE000]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token && !["the", "a", "an"].includes(token))
+    .map((token) => token.replaceAll(decimal, "."))
+    .join("");
+}
 function stripMovieMarkers(value: string) {
   let text = value.trim();
   // Requests append a lowercase kind marker ("... movie"). Do not remove a
@@ -202,16 +239,22 @@ export function distance(left: string, right: string) {
   }
   return row[right.length];
 }
-const titleKey = (value: string) => normalize(value.replace(/^(?:the|a|an)\s+/i, ""));
+const titleKey = (value: string) => titleMatchKey(value.replace(/^(?:the|a|an)\s+/i, ""));
 export function resolve(text: string, items = catalog) {
   const { query, kind, year } = parse(text);
   const needle = titleKey(query);
   if (!needle || needle.length > 120) return [];
+  const runs = titleMatchRuns(needle);
   return items
     .filter((t) => (!kind || t.kind === kind) && (!year || t.year === year))
     .map((t) => ({
       t,
-      delta: Math.min(...[t.name, ...t.aliases].map((x) => distance(needle, titleKey(x)))),
+      delta: Math.min(
+        ...[t.name, ...t.aliases]
+          .map(titleKey)
+          .filter((key) => titleMatchRuns(key) === runs)
+          .map((key) => distance(needle, key)),
+      ),
     }))
     .filter((x) => x.delta <= Math.floor(needle.length * 0.22))
     .sort((a, b) => a.delta - b.delta || a.t.year - b.t.year)

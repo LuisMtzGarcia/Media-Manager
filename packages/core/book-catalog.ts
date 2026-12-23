@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { distance, normalize, type Title } from "./catalog";
+import { distance, titleLookupKey, titleMatchKey, titleMatchRuns, type Title } from "./catalog";
 
 // QA is adding finished?: boolean to Title in catalog.ts. Keeping the extension here
 // lets providers return and persist the field without editing catalog.ts in this slice.
@@ -133,6 +133,130 @@ const curatedComics: BookTitle[] = [
     aliases: [],
     finished: false,
   },
+  // Additional publisher-verified curated comic metadata:
+  // - Daredevil: Born Again #227-233 (Marvel, 1986, Frank Miller/David Mazzucchelli).
+  // - Midnight Spider-Man #1-3 released as of 2026-12-22 (Marvel, Phillip Kennedy
+  //   Johnson/ScieTronc; ongoing).
+  // - Transformers #1-39 released as of 2026-12-22 (Image/Skybound, 2023; v6 #31-36,
+  //   #40 dated January 2027).
+  // - Odin #1-6 of 9 released as of 2026-12-22 (Image, 2026).
+  // - Captain America #1-19 released as of 2026-12-22 (Marvel, Chip Zdarsky, 2025;
+  //   #20 upcoming).
+  // - Saga #1-72 released as of 2026-12-22 (Image, 2012; hiatus, not finished).
+  // - Alias #1-28 (Marvel, Brian Michael Bendis, 2001; finished; fan omnibus not doubled).
+  // - Space Relic Hunters (Magnetic Press, 2026, standalone by Runberg).
+  // - Y: The Last Man #1-60 (DC/Vertigo, 2002; finished).
+  // - Saviour #1-6 (Trident Comics, 1989, Mark Millar; finished; no earlier anthology debut verified).
+  // - The Walking Dead #1-12 scope: original black-and-white first two TPBs only.
+  // - U.S. War Machine 2.0 #1-3 (Marvel, Chuck Austen, 2003; finished; excludes 2001 run).
+  {
+    id: "comic:daredevil-born-again",
+    name: "Daredevil: Born Again",
+    year: 1986,
+    kind: "comic",
+    aliases: ["Daredevil Born Again", "Daredevil"],
+    finished: true,
+    units: [227, 228, 229, 230, 231, 232, 233],
+  },
+  {
+    id: "comic:midnight-spider-man",
+    name: "Midnight Spider-Man",
+    year: 2026,
+    kind: "comic",
+    aliases: ["Midnight Spiderman", "Midnight Spider Man"],
+    finished: false,
+    released: 3,
+  },
+  {
+    id: "comic:transformers-2023",
+    name: "Transformers",
+    year: 2023,
+    kind: "comic",
+    aliases: ["Skybound Transformers", "Transformers Skybound"],
+    finished: false,
+    released: 39,
+  },
+  {
+    id: "comic:odin-2026",
+    name: "Odin",
+    year: 2026,
+    kind: "comic",
+    aliases: ["Odin 2026"],
+    finished: false,
+    released: 6,
+  },
+  {
+    id: "comic:captain-america-2025",
+    name: "Captain America",
+    year: 2025,
+    kind: "comic",
+    aliases: ["Captain America Chip Zdarsky", "Captain America by Chip Zdarsky"],
+    finished: false,
+    released: 19,
+  },
+  {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+    released: 72,
+  },
+  {
+    id: "comic:alias-2001",
+    name: "Alias",
+    year: 2001,
+    kind: "comic",
+    aliases: ["Alias Jessica Jones"],
+    finished: true,
+    released: 28,
+  },
+  {
+    id: "comic:space-relic-hunters-2026",
+    name: "Space Relic Hunters",
+    year: 2026,
+    kind: "comic",
+    aliases: ["Space Relic Hunters Runberg"],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  },
+  {
+    id: "comic:saviour-1989",
+    name: "Saviour",
+    year: 1989,
+    kind: "comic",
+    aliases: ["The Saviour", "Mark Millar Saviour"],
+    finished: true,
+    released: 6,
+  },
+  {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+    finished: true,
+    released: 12,
+  },
+  {
+    id: "comic:us-war-machine-2-0-2003",
+    name: "U.S. War Machine 2.0",
+    year: 2003,
+    kind: "comic",
+    aliases: ["US War Machine 2.0", "us war machine 2.0"],
+    finished: true,
+    released: 3,
+  },
 ];
 
 function cloneBook(t: BookTitle): BookTitle {
@@ -143,15 +267,17 @@ export function curatedComicTitles(): BookTitle[] {
 }
 
 function matchScore(needle: string, names: string[], allowPrefix: boolean): number | undefined {
+  const needleRuns = titleMatchRuns(needle);
   let best: number | undefined;
   for (const value of names) {
-    const candidate = normalize(value);
+    const candidate = titleMatchKey(value);
     if (!candidate) continue;
+    const sameRuns = titleMatchRuns(candidate) === needleRuns;
     let score: number | undefined;
     if (candidate === needle) score = 0;
     else {
       const delta = distance(needle, candidate);
-      if (delta <= Math.floor(needle.length * 0.22)) score = 1 + delta;
+      if (sameRuns && delta <= Math.floor(needle.length * 0.22)) score = 1 + delta;
       else if (allowPrefix && needle.length >= 3 && candidate.startsWith(needle))
         score = 10 + candidate.length - needle.length;
       else if (
@@ -251,7 +377,7 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
 
 export function parseMangaResults(query: string, payload: unknown): BookTitle[] {
   validBookQuery(query);
-  const needle = normalize(query);
+  const needle = titleMatchKey(query);
   if (!needle) return [];
   const result = record.parse(payload);
   const rows = z.array(record).parse(result.data ?? result.results);
@@ -274,10 +400,11 @@ export async function searchManga(query: string, http: typeof fetch = fetch): Pr
 }
 
 function findCuratedComic(name: string, year: number) {
-  const needle = normalize(name);
+  const needle = titleLookupKey(name);
   return curatedComics.find(
     (comic) =>
-      comic.year === year && [comic.name, ...comic.aliases].some((value) => normalize(value) === needle),
+      comic.year === year &&
+      [comic.name, ...comic.aliases].some((value) => titleLookupKey(value) === needle),
   );
 }
 
@@ -301,15 +428,17 @@ export function parseMetronResults(query: string, payload: unknown): BookTitle[]
 
 export function searchCuratedComics(query: string): BookTitle[] {
   validBookQuery(query);
-  const needle = normalize(query);
+  const needle = titleLookupKey(query);
   if (!needle) return [];
-  const ranked: { title: BookTitle; score: number; index: number }[] = [];
+  // Exact punctuation/spacing equivalence first: retain only titles whose full
+  // normalized name or alias matches exactly, never fuzzy unrelated runs.
+  const ranked: { title: BookTitle; index: number }[] = [];
   for (const [index, comic] of curatedComics.entries()) {
-    const score = matchScore(needle, [comic.name, ...comic.aliases], false);
-    if (score === undefined) continue;
-    ranked.push({ title: cloneBook(comic), score, index });
+    if (![comic.name, ...comic.aliases].some((value) => titleLookupKey(value) === needle))
+      continue;
+    ranked.push({ title: cloneBook(comic), index });
   }
-  return ranked.sort((a, b) => a.score - b.score || a.index - b.index).map((entry) => entry.title);
+  return ranked.sort((a, b) => a.index - b.index).map((entry) => entry.title);
 }
 
 export async function searchMetron(

@@ -205,6 +205,8 @@ export class Requests {
     const lookup = raw
       .trim()
       .match(/^\/lookup\s+(movie|anime|manga|anilist|mangabaka|metron|tmdb)\s+(.{1,120})$/i);
+    const lookupName = lookup?.[1].toLowerCase();
+    const lookupLocalOnly = lookupName === "metron" && !process.env.METRON_TOKEN;
     let found: string[] | undefined;
     let lookupError: string | undefined;
     let movieError: string | undefined;
@@ -290,7 +292,9 @@ export class Requests {
             text:
               lookupError ??
               (found
-                ? "No matching released titles."
+                ? lookupLocalOnly
+                  ? "No local curated comic match. Metron is not configured, so only local curated comics were searched."
+                  : "No matching released titles."
                 : "Use /lookup movie, anime, manga, metron or tmdb followed by a title."),
           };
         else
