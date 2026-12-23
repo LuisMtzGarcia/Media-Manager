@@ -5,6 +5,15 @@ import { lstat, readFile } from "node:fs/promises";
 import { component, capacity, type Storage } from "./storage";
 import { inspectBook } from "./books";
 import { digest } from "./state";
+export async function megaClient(): Promise<string | undefined> {
+  if (!process.env.LOCALAPPDATA) return;
+  const exe = join(process.env.LOCALAPPDATA, "MEGAcmd", "MegaClient.exe");
+  return (await lstat(exe)
+    .then((s) => s.isFile())
+    .catch(() => false))
+    ? exe
+    : undefined;
+}
 export function megaPath(remote: string) {
   if (
     !remote.startsWith("/") ||
@@ -33,14 +42,8 @@ export async function megaBook(
     !/^[a-f0-9]{64}$/.test(expected)
   )
     throw Error("BAD_MANIFEST");
-  if (!process.env.LOCALAPPDATA) throw Error("MEGA_CONFIG");
-  const exe = join(process.env.LOCALAPPDATA, "MEGAcmd", "MegaClient.exe");
-  if (
-    !(await lstat(exe)
-      .then((s) => s.isFile())
-      .catch(() => false))
-  )
-    throw Error("MEGA_CONFIG");
+  const exe = await megaClient();
+  if (!exe) throw Error("MEGA_CONFIG");
   capacity((await storage.verify()).free, size * 3);
   const parts = ["Downloads", "Incomplete", crypto.randomUUID()];
   const dir = await storage.dir(parts, true);

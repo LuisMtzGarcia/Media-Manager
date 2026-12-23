@@ -3,6 +3,7 @@ import { lstat, open, readFile, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parse, type DefaultTreeAdapterTypes as Dom } from "parse5";
+import { megaClient } from "./mega";
 import { bounded } from "./providers";
 import { capacity, component, type Storage } from "./storage";
 import { digest } from "./state";
@@ -303,11 +304,25 @@ function resolveOneFichierForm(html: string, pageUrl: string) {
   return { action: url.href, params };
 }
 
+type MirrorRange = { start: number; ifRange?: string };
+
+function mirrorDownloadHeaders(range?: MirrorRange): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/zip, application/octet-stream;q=0.9, */*;q=0.1",
+  };
+  if (range) {
+    headers.Range = "bytes=" + range.start + "-";
+    if (range.ifRange) headers["If-Range"] = range.ifRange;
+  }
+  return headers;
+}
+
 async function openMirror(
   http: typeof fetch,
   mirror: BookMirror,
   signal: AbortSignal,
   depth = 0,
+  range?: MirrorRange,
 ): Promise<{ response: Response; url: string }> {
   if (depth > 2) throw Error("PROVIDER_REFUSED");
   if (mirror.kind !== "link") throw Error("BAD_MANIFEST");
@@ -315,7 +330,7 @@ async function openMirror(
     return fetchFollowing(
       http,
       mirror.url,
-      { method: "GET", headers: { Accept: "application/zip, application/octet-stream;q=0.9, */*;q=0.1" } },
+      { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
     );
   }
@@ -325,7 +340,7 @@ async function openMirror(
     return fetchFollowing(
       http,
       mirror.url,
-      { method: "GET", headers: { Accept: "application/zip, application/octet-stream;q=0.9, */*;q=0.1" } },
+      { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
     );
   }
@@ -340,7 +355,7 @@ async function openMirror(
   if (mirror.provider === "mediafire") {
     const direct = resolveMediaFireLink(html);
     if (!direct) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, direct, signal, depth + 1);
+    return openMirror(http, direct, signal, depth + 1, range);
   }
   const form = resolveOneFichierForm(html, page.url);
   if (!form) throw Error("PROVIDER_REFUSED");
@@ -352,7 +367,7 @@ async function openMirror(
       body: form.params,
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/zip, application/octet-stream;q=0.9, */*;q=0.1",
+        ...mirrorDownloadHeaders(range),
       },
     },
     signal,
@@ -360,20 +375,14 @@ async function openMirror(
   if (await isHtmlResponse(posted.response)) {
     const nested = resolveMediaFireLink(await readHtml(posted.response, signal));
     if (!nested) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, nested, signal, depth + 1);
+    return openMirror(http, nested, signal, depth + 1, range);
   }
   return posted;
 }
 
 async function megaPublicLink(storage: Storage, url: string, signal: AbortSignal) {
-  if (!process.env.LOCALAPPDATA) throw Error("MEGA_CONFIG");
-  const exe = join(process.env.LOCALAPPDATA, "MEGAcmd", "MegaClient.exe");
-  if (
-    !(await lstat(exe)
-      .then((value) => value.isFile())
-      .catch(() => false))
-  )
-    throw Error("MEGA_CONFIG");
+  const exe = await megaClient();
+  if (!exe) throw Error("MEGA_CONFIG");
   const parts = ["Downloads", "Incomplete", crypto.randomUUID()];
   const dir = await storage.dir(parts, true);
   await promisify(execFile)(exe, ["get", url, dir], {
@@ -402,74 +411,97 @@ function bookMagic(data: Buffer) {
   return undefined;
 }
 
-async function streamDownload(
-  storage: Storage,
-  response: Response,
-  signal: AbortSignal,
-  onProgress: (n: number) => void,
-  expectedSha256?: string,
-): Promise<BookMirrorDownload> {
-  if (!response.body) throw Error("PROVIDER_HTTP");
-  if (await isHtmlResponse(response)) {
-    await response.body.cancel().catch(() => undefined);
-    throw Error("BAD_MAGIC");
-  }
+async function discard(response: Response) {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+function checkDownloadStatus(response: Response) {
+  if (response.status === 429) throw Error("RATE_LIMIT");
+  if (response.status === 401 || response.status === 403) throw Error("PROVIDER_AUTH");
+}
+
+function declaredLength(response: Response, optional: boolean): number | undefined {
   const declared = response.headers.get("content-length");
-  if (declared !== null) {
-    if (!/^\d+$/.test(declared)) {
-      await response.body.cancel().catch(() => undefined);
-      throw Error("BAD_MAGIC");
-    }
-    const length = Number(declared);
-    if (!Number.isSafeInteger(length) || length < 1) {
-      await response.body.cancel().catch(() => undefined);
-      throw Error("BAD_MAGIC");
-    }
-    capacity((await storage.verify()).free, length * 3);
-  } else {
-    await storage.verify();
+  if (declared === null) {
+    if (optional) return undefined;
+    throw Error("BAD_MAGIC");
   }
-  const dir = await storage.dir(["Downloads", "Incomplete"]);
-  const part = join(dir, crypto.randomUUID() + ".part");
-  const reader = response.body.getReader();
-  let total = 0;
-  try {
-    const handle = await open(part, "wx");
-    try {
-      for (;;) {
-        signal.throwIfAborted();
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value.length) continue;
-        total += value.length;
-        if (!Number.isSafeInteger(total) || total < 1) throw Error("SIZE_LIMIT");
-        await handle.writeFile(value);
-        onProgress(total);
-      }
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    await unlink(part).catch(() => undefined);
+  if (!/^\d+$/.test(declared)) throw Error("BAD_MAGIC");
+  const length = Number(declared);
+  if (!Number.isSafeInteger(length) || length < 1) throw Error("BAD_MAGIC");
+  return length;
+}
+
+function responseValidator(response: Response): string | undefined {
+  const etag = response.headers.get("etag")?.trim();
+  if (etag && etag.length <= 256 && !/^W\//i.test(etag)) return etag;
+  const modified = response.headers.get("last-modified")?.trim();
+  if (modified && modified.length <= 128) return modified;
+  return;
+}
+
+function partialToken(validator: string | undefined, expectedSha256: string | undefined) {
+  if (validator !== undefined) {
+    const token = Buffer.from(validator, "utf8").toString("base64url");
+    if (token.length <= 100) return token;
+  }
+  if (expectedSha256 !== undefined && /^[a-f0-9]{64}$/.test(expectedSha256)) return "h";
+  return;
+}
+
+function tokenValidator(token: string) {
+  if (token === "h") return;
+  return Buffer.from(token, "base64url").toString("utf8");
+}
+
+function partialBaseKey(
+  mirror: Extract<BookMirror, { kind: "link" }>,
+  expectedSha256: string | undefined,
+) {
+  return digest(
+    ["book-mirror-part", mirror.provider, mirror.url, expectedSha256 ?? ""].join("\n"),
+  ).slice(0, 40);
+}
+
+type MirrorPartial = { name: string; path: string; total: number; token: string; size: number };
+
+async function mirrorPartials(dir: string, baseKey: string): Promise<MirrorPartial[]> {
+  const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
     throw error;
+  });
+  const result: MirrorPartial[] = [];
+  for (const name of names) {
+    if (!name.startsWith(baseKey + ".") || !name.endsWith(".part")) continue;
+    const middle = name.slice(baseKey.length + 1, -".part".length);
+    const match = middle.match(/^(\d{1,16})\.([A-Za-z0-9_-]{1,100})$/);
+    if (!match) continue;
+    const total = Number(match[1]);
+    if (!Number.isSafeInteger(total) || total < 1) continue;
+    const path = join(dir, name);
+    const stat = await lstat(path).catch(() => null);
+    if (!stat) continue;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw Error("UNSAFE_PATH");
+    result.push({ name, path, total, token: match[2] as string, size: stat.size });
   }
-  if (total < 1) {
-    await unlink(part).catch(() => undefined);
-    throw Error("BAD_MAGIC");
-  }
-  await storage.verify();
-  const data = await readFile(part);
-  if (data.length !== total) {
-    await unlink(part).catch(() => undefined);
-    throw Error("INTERRUPTED");
-  }
+  return result.sort((a, b) => b.size - a.size);
+}
+
+function completedMagic(data: Buffer, expectedSha256: string | undefined) {
   const magic = bookMagic(data);
-  if (!magic) {
-    await unlink(part).catch(() => undefined);
-    throw Error("BAD_MAGIC");
+  if (!magic) return;
+  if (expectedSha256 !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(expectedSha256) || digest(data) !== expectedSha256) return;
   }
+  return magic;
+}
+
+async function finishDownload(
+  part: string,
+  data: Buffer,
+  magic: NonNullable<ReturnType<typeof bookMagic>>,
+  expectedSha256: string | undefined,
+): Promise<BookMirrorDownload> {
   if (expectedSha256 !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(expectedSha256) || digest(data) !== expectedSha256) {
       await unlink(part).catch(() => undefined);
@@ -479,6 +511,82 @@ async function streamDownload(
   if (magic === "rar") return { data, bytes: data.length, path: part, cbr: true };
   await unlink(part).catch(() => undefined);
   return { data, bytes: data.length };
+}
+
+async function legacyCompletePartial(
+  dir: string,
+  total: number,
+  expectedSha256: string | undefined,
+): Promise<{ path: string; data: Buffer; magic: "zip" | "rar" } | undefined> {
+  const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const name of names) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.part$/i.test(name))
+      continue;
+    const path = join(dir, name);
+    const stat = await lstat(path).catch(() => null);
+    if (!stat || stat.size !== total) continue;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw Error("UNSAFE_PATH");
+    const data = await readFile(path);
+    const magic = completedMagic(data, expectedSha256);
+    if (magic) return { path, data, magic };
+  }
+  return;
+}
+
+async function writeStream(
+  part: string,
+  mode: "wx" | "a+",
+  expectedOffset: number,
+  response: Response,
+  signal: AbortSignal,
+  onProgress: (n: number) => void,
+  limit: number | undefined,
+  resumable: boolean,
+): Promise<number> {
+  if (!response.body) throw Error("PROVIDER_HTTP");
+  if (await isHtmlResponse(response)) {
+    await discard(response);
+    if (resumable) await unlink(part).catch(() => undefined);
+    throw Error("BAD_MAGIC");
+  }
+  const reader = response.body.getReader();
+  let total = expectedOffset;
+  try {
+    const handle = await open(part, mode);
+    try {
+      if (mode === "a+") {
+        const size = (await handle.stat()).size;
+        if (size !== expectedOffset) throw Error("RANGE_MISMATCH");
+      }
+      for (;;) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value.length) continue;
+        total += value.length;
+        if (
+          !Number.isSafeInteger(total) ||
+          total < 1 ||
+          total > 128 * 2 ** 30 ||
+          (limit !== undefined && total > limit)
+        )
+          throw Error("SIZE_LIMIT");
+        await handle.writeFile(value);
+        onProgress(total);
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    if (!resumable || total <= 0) await unlink(part).catch(() => undefined);
+    throw error;
+  }
+  return total;
 }
 
 export async function downloadBookMirrorLink(
@@ -514,25 +622,155 @@ export async function downloadBookMirrorLink(
         }
       : { data, bytes: data.length };
   }
-  const opened = await openMirror(http, mirror, options.signal);
-  const { response } = opened;
-  if (response.status === 429) {
-    await response.body?.cancel().catch(() => undefined);
-    throw Error("RATE_LIMIT");
+  const dir = await storage.dir(["Downloads", "Incomplete"]);
+  const baseKey = partialBaseKey(mirror, options.expectedSha256);
+  let resume: MirrorPartial | undefined;
+  for (const partial of await mirrorPartials(dir, baseKey)) {
+    if (partial.size > partial.total) {
+      await unlink(partial.path).catch(() => undefined);
+      continue;
+    }
+    if (partial.size === partial.total) {
+      const data = await readFile(partial.path);
+      if (data.length === partial.total) {
+        const magic = completedMagic(data, options.expectedSha256);
+        if (magic) return finishDownload(partial.path, data, magic, options.expectedSha256);
+      }
+      await unlink(partial.path).catch(() => undefined);
+      continue;
+    }
+    if (partial.size > 0 && !resume) resume = partial;
+    else if (partial.size === 0) await unlink(partial.path).catch(() => undefined);
   }
-  if (response.status === 401 || response.status === 403) {
-    await response.body?.cancel().catch(() => undefined);
-    throw Error("PROVIDER_AUTH");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    options.signal.throwIfAborted();
+    const range: MirrorRange | undefined = resume
+      ? {
+          start: resume.size,
+          ...(resume.token === "h"
+            ? {}
+            : { ifRange: tokenValidator(resume.token) as string }),
+        }
+      : undefined;
+    const opened = await openMirror(http, mirror, options.signal, 0, range);
+    const { response } = opened;
+    checkDownloadStatus(response);
+    if (response.status === 416 && resume) {
+      await discard(response);
+      await unlink(resume.path).catch(() => undefined);
+      resume = undefined;
+      if (attempt === 0) continue;
+      throw Error("RANGE_MISMATCH");
+    }
+    if (response.status === 206) {
+      if (!resume) {
+        await discard(response);
+        throw Error("RANGE_MISMATCH");
+      }
+      const contentRange = response.headers.get("content-range") ?? "";
+      const match = contentRange.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+      const start = Number(match?.[1]);
+      const end = Number(match?.[2]);
+      const total = Number(match?.[3]);
+      if (
+        !match ||
+        start !== resume.size ||
+        !Number.isSafeInteger(total) ||
+        total !== resume.total ||
+        end !== total - 1 ||
+        start > end
+      ) {
+        await discard(response);
+        await unlink(resume.path).catch(() => undefined);
+        throw Error("RANGE_MISMATCH");
+      }
+      const remaining = response.headers.get("content-length");
+      if (remaining !== null) {
+        if (!/^\d+$/.test(remaining) || Number(remaining) !== total - start) {
+          await discard(response);
+          throw Error("RANGE_MISMATCH");
+        }
+      }
+      capacity((await storage.verify()).free, total * 3);
+      const partial = resume;
+      const count = await writeStream(
+        partial.path,
+        "a+",
+        partial.size,
+        response,
+        options.signal,
+        onProgress,
+        total,
+        true,
+      );
+      if (count !== total) throw Error("INTERRUPTED");
+      await storage.verify();
+      const data = await readFile(partial.path);
+      if (data.length !== total) throw Error("INTERRUPTED");
+      const magic = bookMagic(data);
+      if (!magic) {
+        await unlink(partial.path).catch(() => undefined);
+        throw Error("BAD_MAGIC");
+      }
+      return finishDownload(partial.path, data, magic, options.expectedSha256);
+    }
+    if (response.status !== 200) {
+      await discard(response);
+      throw Error("PROVIDER_HTTP");
+    }
+    if (resume) {
+      await unlink(resume.path).catch(() => undefined);
+      resume = undefined;
+    }
+    const total = declaredLength(response, true);
+    if (total !== undefined) capacity((await storage.verify()).free, total * 3);
+    else await storage.verify();
+    if (total !== undefined) {
+      const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
+      if (legacy) {
+        await discard(response);
+        onProgress(total);
+        return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
+      }
+    }
+    const validator = responseValidator(response);
+    const token = total === undefined ? undefined : partialToken(validator, options.expectedSha256);
+    const resumable = total !== undefined && token !== undefined;
+    const part =
+      resumable && token
+        ? join(dir, baseKey + "." + total + "." + token + ".part")
+        : join(dir, crypto.randomUUID() + ".part");
+    if (resumable) await unlink(part).catch(() => undefined);
+    const count = await writeStream(
+      part,
+      "wx",
+      0,
+      response,
+      options.signal,
+      onProgress,
+      total,
+      resumable,
+    );
+    if (count < 1) {
+      await unlink(part).catch(() => undefined);
+      throw Error("BAD_MAGIC");
+    }
+    if (total !== undefined && count !== total) {
+      if (!resumable) await unlink(part).catch(() => undefined);
+      throw Error("INTERRUPTED");
+    }
+    await storage.verify();
+    const data = await readFile(part);
+    if (data.length !== count) {
+      if (!resumable) await unlink(part).catch(() => undefined);
+      throw Error("INTERRUPTED");
+    }
+    const magic = bookMagic(data);
+    if (!magic) {
+      await unlink(part).catch(() => undefined);
+      throw Error("BAD_MAGIC");
+    }
+    return finishDownload(part, data, magic, options.expectedSha256);
   }
-  if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined);
-    throw Error("PROVIDER_HTTP");
-  }
-  return streamDownload(
-    storage,
-    response,
-    options.signal,
-    onProgress,
-    options.expectedSha256,
-  );
+  throw Error("RANGE_MISMATCH");
 }
