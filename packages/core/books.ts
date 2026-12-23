@@ -175,26 +175,37 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
   const limits = bookLimits(data.length, options?.mangaVolume === true);
   const zip = await openBookZip(data);
   const entries = new Map<string, Buffer>();
+  const seen = new Set<string>();
+  let metronInfo = false;
   let total = 0;
+  let count = 0;
   await new Promise<void>((ok, no) => {
     zip.on("error", no).once("end", ok);
     zip.on("entry", (e: Entry) => {
-      const name = e.fileName.toLowerCase();
+      const rawName = e.fileName;
+      const name = rawName.toLowerCase();
+      const isMetronInfo = rawName === "MetronInfo.xml";
       total += e.uncompressedSize;
       if (
-        entries.size >= limits.maxEntries ||
+        ++count > limits.maxEntries ||
         e.uncompressedSize > limits.maxEntryBytes ||
         total > limits.maxExpandedBytes ||
         e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
         e.generalPurposeBitFlag & 1 ||
         ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
-        entries.has(name) ||
-        !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name)
+        seen.has(name) ||
+        (!isMetronInfo && !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name))
       )
         return no(Error("UNSAFE_ARCHIVE"));
+      seen.add(name);
+      if (isMetronInfo) {
+        if (metronInfo || e.uncompressedSize <= 0) return no(Error("UNSAFE_ARCHIVE"));
+        if (e.uncompressedSize > limits.maxXmlBytes) return no(Error("BAD_METADATA"));
+        metronInfo = true;
+      }
       extractBookEntry(zip, e)
         .then((buf) => {
-          entries.set(name, buf);
+          if (!isMetronInfo) entries.set(name, buf);
           zip.readEntry();
         })
         .catch(no);

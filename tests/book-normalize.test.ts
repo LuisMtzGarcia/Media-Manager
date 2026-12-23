@@ -194,6 +194,75 @@ test("validates existing ComicInfo and rejects conflicting series, number, year,
   );
 });
 
+function corruptCentralCrc(archive: Buffer, name: string) {
+  const at = archive.lastIndexOf(Buffer.from(name));
+  assert.ok(at > 46);
+  const corrupted = Buffer.from(archive);
+  corrupted[at - 30] ^= 0xff;
+  return corrupted;
+}
+
+test("accepts one exact root MetronInfo.xml as inert metadata and still rejects unsafe variants", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const metron = strToU8(
+    '<MetronInfo><Series><name>Absolute Batman</name></Series><Notes>inert</Notes></MetronInfo>',
+  );
+  const source = cbz({
+    "ComicInfo.xml": comicInfo("Absolute Batman", 25, 2024, 2, "en"),
+    "MetronInfo.xml": metron,
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  assert.equal(files["MetronInfo.xml"], undefined);
+  assert.equal((await inspectBook(normalized)).pages, 2);
+  assert.equal((await inspectBook(source)).pages, 2);
+
+  const withoutComicInfo = cbz({
+    "MetronInfo.xml": metron,
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  const generated = unzipSync(await normalizeBook(withoutComicInfo, absolute, 25, true));
+  assert.deepEqual(Object.keys(generated).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  assert.equal(generated["MetronInfo.xml"], undefined);
+
+  const base = { "001.jpg": pages[0], "ComicInfo.xml": comicInfo("Absolute Batman", 25, 2024, 1, "en") };
+  const reject = (archive: Buffer, code: RegExp) =>
+    assert.rejects(normalizeBook(archive, absolute, 25, true), code);
+  await reject(cbz({ ...base, "Absolute Batman 025/MetronInfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await reject(cbz({ ...base, "metroninfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await reject(cbz({ ...base, "OtherInfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await reject(
+    cbz({ ...base, "MetronInfo.xml": metron, "METRONINFO.XML": metron }),
+    /UNSAFE_ARCHIVE/,
+  );
+  await reject(
+    cbz({ ...base, "MetronInfo.xml": new Uint8Array(BOOK_LIMIT.maxXmlBytes + 1) }),
+    /BAD_METADATA/,
+  );
+  await reject(
+    corruptCentralCrc(cbz({ ...base, "MetronInfo.xml": metron }), "MetronInfo.xml"),
+    /CORRUPT_ARCHIVE/,
+  );
+
+  const inspectReject = (archive: Buffer, code: RegExp) =>
+    assert.rejects(inspectBook(archive), code);
+  await inspectReject(cbz({ ...base, "Absolute Batman 025/MetronInfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await inspectReject(cbz({ ...base, "metroninfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await inspectReject(cbz({ ...base, "OtherInfo.xml": metron }), /UNSAFE_ARCHIVE/);
+  await inspectReject(
+    cbz({ ...base, "MetronInfo.xml": new Uint8Array(BOOK_LIMIT.maxXmlBytes + 1) }),
+    /BAD_METADATA/,
+  );
+  await inspectReject(
+    corruptCentralCrc(cbz({ ...base, "MetronInfo.xml": metron }), "MetronInfo.xml"),
+    /CORRUPT_ARCHIVE/,
+  );
+});
+
 test("rejects unrelated or conflicting page names instead of relabeling them", async () => {
   const pages = [await jpeg("#135790"), await jpeg("#2468ac")];
   const unrelated = cbz({

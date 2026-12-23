@@ -111,6 +111,7 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
   const pages: Page[] = [];
   const seen = new Set<string>();
   let xml: { parent: string; bytes: Buffer } | undefined;
+  let metronInfo = false;
   let directory: string | undefined;
   let total = 0;
   let count = 0;
@@ -166,7 +167,8 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
             const lower = base.toLowerCase();
             const isXml = lower === "comicinfo.xml";
             const isImage = /\.(?:jpg|jpeg|png|webp)$/.test(lower);
-            if (!isXml && !isImage) throw Error("UNSAFE_ARCHIVE");
+            const isMetronInfo = parent === "" && base === "MetronInfo.xml";
+            if (!isXml && !isImage && !isMetronInfo) throw Error("UNSAFE_ARCHIVE");
             if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
             total += e.uncompressedSize;
             if (
@@ -176,11 +178,15 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
               e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
             )
               throw Error("UNSAFE_ARCHIVE");
-            if (isXml && e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
+            if ((isXml || isMetronInfo) && e.uncompressedSize > limits.maxXmlBytes)
+              throw Error("BAD_METADATA");
             const bytes = await extractBookEntry(zip, e);
             if (isXml) {
               if (xml) throw Error("BAD_METADATA");
               xml = { parent, bytes };
+            } else if (isMetronInfo) {
+              if (metronInfo) throw Error("UNSAFE_ARCHIVE");
+              metronInfo = true;
             } else {
               pages.push({ parent, base, bytes });
             }
