@@ -2071,6 +2071,86 @@ test("mixed Nyaa pack offers select one exact chapter file and keep ambiguous or
   }
 });
 
+test("anthology Nyaa pack offers accept only exact chapter files covering requested units", () => {
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  const hash = "a".repeat(40);
+  const anthology = (
+    files: string[],
+    name = "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 51 2026",
+  ): Hit => ({
+    provider: "nyaa",
+    ref: "/view/9101",
+    name,
+    infoHash: hash,
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files,
+    bytes: 1024,
+  });
+  const release = anthology([
+    "Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)",
+    "Kagurabachi 122.cbz (7.2 MiB)",
+    "Other Series 121.cbz (7.3 MiB)",
+  ]);
+  const [decision] = decide(target, [release]);
+  // inspect still rejects the title mismatch before reading files; the offer
+  // recovers only when explicit detail files cover requested unit 121.
+  assert.equal(decision.outcome, "reject");
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.unit, 121);
+  assert.equal(offer.plan.source, "nyaa");
+  assert.equal(offer.plan.infoHash, hash);
+  assert.equal(offer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  const promoted = bookDecision(target, decision);
+  assert.equal(promoted.outcome, "review");
+  assert.deepEqual(promoted.units, [121]);
+  assert.ok(!promoted.reasons.includes("different title"));
+  assert.ok(!promoted.reasons.includes("possible spin-off"));
+
+  // Title variant omitting MangaPlus is matched by the same anthology rule.
+  const omitted = anthology(
+    ["Kagurabachi 121.cbz (7.1 MiB)"],
+    "Weekly Viz, ShonenJump and Chapter Updates - Week 51 2026",
+  );
+  const [omittedDecision] = decide(target, [omitted]);
+  const omittedOffer = bookOffer(target, omitted, omittedDecision);
+  assert.ok(omittedOffer);
+  assert.equal(omittedOffer.unit, 121);
+  assert.equal(omittedOffer.plan.file, "Kagurabachi 121.cbz");
+
+  // Wrong chapter, range, duplicate chapter and unlisted series files never
+  // become offers for the requested unit.
+  const rejected = [
+    anthology(["Kagurabachi 120.cbz", "Kagurabachi 122.cbz", "Other Series 121.cbz"]),
+    anthology(["Kagurabachi 121-122.cbz"]),
+    anthology(["Kagurabachi 121 (Digital) (A).cbz", "Kagurabachi 121 (Digital) (B).cbz"]),
+    anthology(["Kagurabachi 121.cbz"], "Weekly Something Pack v01 c001-003 (2026)"),
+  ];
+  for (const candidate of rejected) {
+    const [candidateDecision] = decide(target, [candidate]);
+    assert.equal(bookOffer(target, candidate, candidateDecision), undefined);
+    assert.equal(bookDecision(target, candidateDecision).outcome, "reject");
+  }
+
+  // The manga collection plan path accepts the same exact file evidence.
+  const collectionTarget: Target = { data: title, season: 1, units: [121], mangaCollection: true };
+  const [collectionDecision] = decide(collectionTarget, [release]);
+  const collectionOffer = bookOffer(collectionTarget, release, collectionDecision);
+  assert.ok(collectionOffer);
+  assert.equal(collectionOffer.unit, 121);
+  assert.equal(collectionOffer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.deepEqual(collectionOffer.plan.coverage, [121]);
+});
+
 test("Searches approves one exact chapter from a mixed Nyaa pack without pack rights or trust", async () => {
   const packHash = "d".repeat(40);
   const pack: Hit = {

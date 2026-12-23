@@ -113,9 +113,14 @@ test("discovers recent English Nyaa manga chapters and rejects near misses", asy
   });
   const units = await discoverBookUnits(kagurabachi, http);
   assert.deepEqual(units, [87, 89, 91, 98, 99, 100, 101]);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
   assert.equal(calls[0].url, searchUrl("nyaa", "Kagurabachi", "3_1", true));
   assert.equal(calls[1].url, searchUrl("nyaa", "カグラバチ", "3_1", true));
+  assert.equal(calls[2].url, searchUrl("nyaa", "Weekly Viz", "3_1", true));
+  assert.equal(
+    calls[3].url,
+    searchUrl("nyaa", "Weekly Viz, ShonenJump and MangaPlus Chapter Updates", "3_1", true),
+  );
   for (const call of calls) {
     const url = new URL(call.url);
     assert.equal(url.origin, "https://nyaa.si");
@@ -402,11 +407,66 @@ test("discovers only exact chapter files from mixed Nyaa packs and deduplicates 
   assert.deepEqual(result.pack, expected);
   assert.deepEqual(result.units, expected);
   assert.equal(result.pack_complete, true);
-  assert.equal(calls.length, 2);
-  assert.equal(new URL(calls[1].url).origin, "https://nyaa.si");
-  assert.equal(new URL(calls[1].url).pathname, "/view/4242");
-  assert.equal(calls[1].init?.redirect, "error");
-  assert.doesNotMatch(calls[1].url, /download|\.torrent/i);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[1].url, searchUrl("nyaa", "Weekly Viz", "3_1", true));
+  assert.equal(new URL(calls[3].url).origin, "https://nyaa.si");
+  assert.equal(new URL(calls[3].url).pathname, "/view/4242");
+  assert.equal(calls[3].init?.redirect, "error");
+  assert.doesNotMatch(calls[3].url, /download|\.torrent/i);
+});
+
+test("discovers anthology pack chapters from detail files, including omitted-MangaPlus variants", async () => {
+  const packItem = (title: string, id: number, hashChar: string) =>
+    `<item><title>${xml(title)}</title><guid isPermaLink="true">https://nyaa.si/view/${id}</guid>` +
+    `<nyaa:infoHash>${hashChar.repeat(40)}</nyaa:infoHash>` +
+    `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>1.2 GiB</nyaa:size><nyaa:seeders>8</nyaa:seeders></item>`;
+  const fullTitle =
+    "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 51 2026";
+  const omittedTitle = "Weekly Viz, ShonenJump and Chapter Updates - Week 51 2026";
+  const detail = (files: string[]) =>
+    '<div class="torrent-file-list"><ul>' +
+    files.map((file) => `<li>${xml(file)}</li>`).join("") +
+    "</ul></div>";
+  const { http, calls } = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/" && parsed.searchParams.get("page") === "rss") {
+      const q = parsed.searchParams.get("q");
+      if (q === "Weekly Viz")
+        return new Response(
+          nyaaFeed([
+            packItem(fullTitle, 9101, "a"),
+            packItem(omittedTitle, 9102, "b"),
+          ]),
+          { status: 200 },
+        );
+      return new Response(nyaaFeed([]), { status: 200 });
+    }
+    if (parsed.pathname === "/")
+      return new Response("<html><body>no results</body></html>", { status: 200 });
+    if (parsed.pathname === "/view/9101")
+      return new Response(
+        detail([
+          "Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)",
+          "Kagurabachi 122.cbz (7.2 MiB)",
+          "Kagurabachi 123-124.cbz (14.1 MiB)",
+          "Other Series 121.cbz (7.3 MiB)",
+        ]),
+        { status: 200 },
+      );
+    if (parsed.pathname === "/view/9102")
+      return new Response(detail(["Kagurabachi 125.cbz (7.1 MiB)", "Other Series 125.cbz"]), {
+        status: 200,
+      });
+    throw Error("UNEXPECTED_HTTP " + url);
+  });
+  const result = await discoverBookFeed({ ...kagurabachi, aliases: [] }, http);
+  assert.deepEqual(result.pack, [121, 122, 125]);
+  assert.deepEqual(result.units, [121, 122, 125]);
+  assert.equal(result.pack_complete, true);
+  assert.equal(result.packs.length, 2);
+  assert.ok(calls.length <= BOOK_FEED_REQUEST_LIMIT);
+  assert.equal(calls[0].url, searchUrl("nyaa", "Kagurabachi", "3_1", true));
+  assert.equal(calls[1].url, searchUrl("nyaa", "Weekly Viz", "3_1", true));
 });
 
 test("mixed pack detection never infers from title ranges or unrelated files", async () => {
