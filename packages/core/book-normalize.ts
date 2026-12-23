@@ -374,7 +374,7 @@ function collectLabelNumbers(
     add(issue, match[1]);
 }
 
-function validateSourceLabels(pages: Page[], title: Title, unit: number) {
+function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot = false) {
   const candidates = [title.name, ...(title.aliases ?? [])]
     .map((name) => labelTokens(name))
     .filter((tokens) => tokens.length > 0);
@@ -392,7 +392,9 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number) {
     const match = findTitleMatch(tokens, candidates);
     if (match) {
       const next = tokens[match.end];
-      if (next && /^\d+$/.test(next) && !/^(?:19|20)\d{2}$/.test(next)) {
+      // A one-shot graphic novel's page scans may append the page number
+      // directly after the title; that is pagination, not an issue number.
+      if (!oneShot && next && /^\d+$/.test(next) && !/^(?:19|20)\d{2}$/.test(next)) {
         const value = Number(next);
         if (Number.isSafeInteger(value) && value > 0 && value <= 9999) issue.add(value);
       }
@@ -444,6 +446,7 @@ export async function normalizeBook(
   title: Title,
   unit: number,
   english: boolean,
+  options: { oneShot?: boolean } = {},
 ): Promise<Buffer> {
   if (!title || (title.kind !== "comic" && title.kind !== "manga")) throw Error("WRONG_KIND");
   if (
@@ -467,7 +470,7 @@ export async function normalizeBook(
   if (xml) {
     language = existingMetadata(xml, title, unit, english, pages.length);
   } else {
-    validateSourceLabels(pages, title, unit);
+    validateSourceLabels(pages, title, unit, options.oneShot === true);
     language = title.kind === "manga" || english ? "en" : undefined;
   }
   const ordered = [...pages].sort((a, b) => {

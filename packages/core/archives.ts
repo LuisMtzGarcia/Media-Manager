@@ -65,9 +65,11 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
       throw Error("UNSAFE_ARCHIVE");
     seen.add(key);
     if (fields.get("Folder") === "+") return [];
+    if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
+    // Ignore inconsequential release metadata without weakening page checks.
+    if (/\.(?:nfo|txt|url|ion|sfv)$/i.test(name)) return [];
     total += size;
     if (
-      !Number.isSafeInteger(size) ||
       size <= 0 ||
       size > maxEntry ||
       total > maxTotal ||

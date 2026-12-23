@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
 import {
+  classifyBookUrl,
   downloadBookMirrorLink,
   getComicsDetailMirrors,
   parseBookMirrors,
@@ -1295,7 +1296,7 @@ export class BookAcquisition {
         }
         const leafLower = leaf.toLowerCase();
         const cbr = leafLower.endsWith(".cbr");
-        if (!leafLower.endsWith(".cbz") && !(cbr && plan.kind === "comic" && !plan.volume)) {
+        if (!leafLower.endsWith(".cbz") && !(cbr && plan.kind === "comic")) {
           invalid = true;
           continue;
         }
@@ -1406,6 +1407,46 @@ export class BookAcquisition {
     }
   }
 
+  private async resolveGetComicsMirror(
+    mirror: BookMirror,
+    signal: AbortSignal,
+  ): Promise<BookMirror | undefined> {
+    if (mirror.kind !== "link" || mirror.provider !== "getcomics") return mirror;
+    let url: URL;
+    try {
+      url = new URL(mirror.url);
+    } catch {
+      return undefined;
+    }
+    if (url.hostname !== "getcomics.org" || !url.pathname.startsWith("/dls/")) return mirror;
+    const response = await this.http(mirror.url, {
+      method: "GET",
+      redirect: "manual",
+      credentials: "omit",
+      headers: { Accept: "application/zip, application/octet-stream;q=0.9, */*;q=0.1" },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+    });
+    if (response.status === 429) {
+      await response.body?.cancel().catch(() => undefined);
+      throw Error("RATE_LIMIT");
+    }
+    if (![301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel().catch(() => undefined);
+      return mirror;
+    }
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) return undefined;
+    let target: URL;
+    try {
+      target = new URL(location, mirror.url);
+    } catch {
+      return undefined;
+    }
+    if (target.protocol !== "https:") return undefined;
+    return classifyBookUrl(target.href);
+  }
+
   private async downloadGetComics(
     plan: BookPlan,
     signal: AbortSignal,
@@ -1436,8 +1477,21 @@ export class BookAcquisition {
     }
     if (!mirrors.length) throw Error("PROVIDER_REFUSED");
     let last: unknown;
-    for (const mirror of mirrors.slice(0, 20)) {
+    for (const raw of mirrors.slice(0, 20)) {
       signal.throwIfAborted();
+      let mirror: BookMirror | undefined;
+      try {
+        mirror = await this.resolveGetComicsMirror(raw, signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error instanceof Error && error.message === "RATE_LIMIT") throw error;
+        last = error;
+        continue;
+      }
+      if (!mirror) {
+        last = Error("PROVIDER_REFUSED");
+        continue;
+      }
       try {
         if (mirror.kind === "pixeldrain") {
           return await this.downloadPixelDrain(
@@ -1458,12 +1512,10 @@ export class BookAcquisition {
           if (
             [
               "UNSAFE_URL",
-              "UNSAFE_REDIRECT",
               "CHECKSUM",
               "UNSAFE_PATH",
               "QUARANTINED",
               "RATE_LIMIT",
-              "PROVIDER_AUTH",
               "PIXELDRAIN_AUTH",
               "PIXELDRAIN_QUOTA",
               "PIXELDRAIN_BUDGET",
@@ -1521,6 +1573,10 @@ export class BookAcquisition {
       english = true;
     }
     const number = plan.volume?.number ?? plan.unit;
+    const oneShot =
+      plan.volume !== undefined &&
+      plan.volume.first === plan.volume.last &&
+      plan.volume.number === 1;
     let normalized: Buffer;
     try {
       let input = data;
@@ -1528,7 +1584,6 @@ export class BookAcquisition {
         if (
           plan.kind !== "comic" ||
           title.kind !== "comic" ||
-          plan.volume ||
           !downloaded.path
         )
           throw Error("BAD_MANIFEST");
@@ -1542,7 +1597,7 @@ export class BookAcquisition {
             year: title.year,
             kind: "comic",
             season: plan.season,
-            unit: plan.unit,
+            unit: number,
             authorized: true,
             name: title.name.slice(0, 120),
             bytes: data.length,
@@ -1556,7 +1611,7 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      normalized = await normalizeBook(input, title, number, english);
+      normalized = await normalizeBook(input, title, number, english, { oneShot });
     } catch (e) {
       await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
