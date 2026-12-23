@@ -10,8 +10,6 @@ import {
   BadRequestException,
 } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Diagnostics, authorized, query } from "../../packages/core/diagnostics";
 import { z } from "zod";
 import { Requests } from "../../packages/core/requests";
@@ -57,29 +55,4 @@ export async function serve(port = 3210) {
   await app.listen(port, "127.0.0.1");
   log("STARTED", undefined, "api");
   return app;
-}
-export async function mcp() {
-  const state = new State();
-  const server = new McpServer({ name: "media-diagnostics", version: "1.0.0" });
-  server.registerTool(
-    "report",
-    {
-      description: "Read bounded health, job, trace and compatibility data",
-      inputSchema: query.shape,
-      annotations: { readOnlyHint: true, destructiveHint: false },
-    },
-    async (input) => {
-      try {
-        return {
-          content: [{ type: "text", text: JSON.stringify(await new Diagnostics(state).report(input)) }],
-        };
-      } catch {
-        return { isError: true, content: [{ type: "text", text: "REPORT_UNAVAILABLE" }] };
-      }
-    },
-  );
-  server.server.onclose = () => {
-    void state.close();
-  };
-  await server.connect(new StdioServerTransport());
 }
