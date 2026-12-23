@@ -28,15 +28,21 @@ export type StageFile = {
 };
 
 const MAX_FILES = 200;
+const MAX_PACK_FILES = 2000;
 const VIDEO = /\.(?:mkv|mp4)$/i;
 const SUBTITLE = /\.(?:srt|ass|ssa|vtt|sub|idx|sup)$/i;
 const BENIGN_SIDE =
-  /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp)$/i;
+  /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp|avif|tiff?|ttf|otf|woff2?|mka|flac|mp3|m4a|aac|ogg|opus|wav)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
 const SIDE_PATH = /(?:^|\/)(?:extras?|bonus|specials?|featurettes?)(?:\/|$)/i;
-const EPISODE_TOKEN = /(?<![A-Za-z0-9])S(\d{1,3})E(\d{1,4})(?![0-9])/gi;
-const EPISODE_RANGE = /(?<![A-Za-z0-9])S\d{1,3}E\d{1,4}\s*[-~]\s*E?\d/i;
+const EPISODE_TOKEN =
+  /(?<![A-Za-z0-9])(?:S(\d{1,3})E(\d{1,4})|(?:episode|ep|e)[\s._-]*(\d{1,4}))(?![0-9])/gi;
+const EPISODE_RANGE =
+  /(?<![A-Za-z0-9])(?:S\d{1,3}E\d{1,4}\s*[-~]\s*E?\d|(?:episode|ep|e)[\s._-]*\d{1,3}\s*(?:[-~]|to)\s*(?:(?:episode|ep|e)[\s._-]*)?\d{1,3}(?![0-9pPiI]))/i;
+const EPISODE_MULTI =
+  /(?<![A-Za-z0-9])(?:S\d{1,3}E\d{1,4}E\d{1,4}|(?:episode|ep|e)[\s._-]*\d{1,3}E\d{1,3})(?![0-9])/i;
+const SEASON_CONTEXT = /(?<![A-Za-z0-9])(?:season[\s._-]*|s)(\d{1,3})(?![0-9])/gi;
 
 function validatedPath(name: unknown) {
   if (typeof name !== "string" || !name || name.length > 480) throw Error("UNSAFE_PATH");
@@ -61,8 +67,8 @@ type InspectedFile = {
   kind: "video" | "benign" | "subtitle";
 };
 
-function inspectFiles(files: readonly StageFile[]) {
-  if (!Array.isArray(files) || !files.length || files.length > MAX_FILES)
+function inspectFiles(files: readonly StageFile[], maxFiles = MAX_FILES) {
+  if (!Array.isArray(files) || !files.length || files.length > maxFiles)
     throw Error("STAGING_UNEXPECTED_FILES");
   const indexes = new Set<number>();
   const paths = new Set<string>();
@@ -123,15 +129,29 @@ export type EpisodeFile = {
   episode: number;
 };
 
+function contextSeason(path: string) {
+  const matches = [...path.matchAll(SEASON_CONTEXT)];
+  if (!matches.length) return 1;
+  const season = Number(matches[matches.length - 1][1]);
+  return Number.isSafeInteger(season) && season >= 1 ? season : undefined;
+}
+
 function parseEpisode(path: string) {
   const leaf = path.split("/").pop() ?? path;
-  if (EPISODE_RANGE.test(leaf)) throw Error("EPISODE_AMBIGUOUS");
+  if (EPISODE_RANGE.test(leaf) || EPISODE_MULTI.test(leaf)) throw Error("EPISODE_AMBIGUOUS");
   const tokens = [...leaf.matchAll(EPISODE_TOKEN)];
   if (tokens.length > 1) throw Error("EPISODE_AMBIGUOUS");
   if (!tokens.length) return undefined;
-  const season = Number(tokens[0][1]);
-  const episode = Number(tokens[0][2]);
-  if (!Number.isSafeInteger(season) || season < 1 || !Number.isSafeInteger(episode) || episode < 1)
+  const token = tokens[0];
+  const season = token[1] !== undefined ? Number(token[1]) : contextSeason(path);
+  const episode = Number(token[2] ?? token[3]);
+  if (
+    season === undefined ||
+    !Number.isSafeInteger(season) ||
+    season < 1 ||
+    !Number.isSafeInteger(episode) ||
+    episode < 1
+  )
     return undefined;
   return { season, episode };
 }
@@ -141,17 +161,13 @@ function sideVideo(path: string) {
 }
 
 export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | null {
-  const inspected = inspectFiles(files);
+  const inspected = inspectFiles(files, MAX_PACK_FILES);
   const episodes: EpisodeFile[] = [];
-  let unparsed = false;
   for (const item of inspected) {
     if (item.kind !== "video") continue;
     if (sideVideo(item.path)) continue;
     const parsed = parseEpisode(item.path);
-    if (!parsed) {
-      unparsed = true;
-      continue;
-    }
+    if (!parsed) continue;
     if (episodes.some((e) => e.season === parsed.season && e.episode === parsed.episode))
       throw Error("EPISODE_AMBIGUOUS");
     episodes.push({
@@ -164,7 +180,6 @@ export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | nul
     });
   }
   if (!episodes.length) return null;
-  if (unparsed) throw Error("EPISODE_AMBIGUOUS");
   return episodes;
 }
 

@@ -936,6 +936,112 @@ test("season pack maps only requested episodes and skips samples, extras and sub
   );
 });
 
+test("large Episode-NN season packs fit the pack cap and skip extras while selecting only the request", () => {
+  const episode = (index: number, unit: number, overrides: Partial<StageFile> = {}): StageFile => ({
+    name: `Frieren/Season 01/Frieren - Episode ${String(unit).padStart(2, "0")} [1080p].mkv`,
+    index,
+    priority: 0,
+    progress: 0,
+    size: 1000 + unit,
+    ...overrides,
+  });
+  const pack = Array.from({ length: 12 }, (_, index) => episode(index, index + 1));
+  const extras: StageFile[] = [];
+  for (let index = 12; index < 558; index++) {
+    const size = 20 + index;
+    const name = `Frieren/Season 01/${["Extras/Extra", "NCOP", "cover", "subtitle", "readme"].at(index % 5)}-${index}${[
+      ".mkv",
+      ".mkv",
+      ".jpg",
+      ".srt",
+      ".txt",
+    ].at(index % 5)}`;
+    extras.push({ name, index, priority: 0, progress: 0, size });
+  }
+  const files = [...pack, ...extras];
+  assert.equal(files.length, 558);
+  assert.deepEqual(
+    seasonEpisodes(files)?.map((file) => [file.index, file.season, file.episode]),
+    pack.map((_, index) => [index, 1, index + 1]),
+  );
+  assert.deepEqual(
+    selectEpisodes(files, 1, [1]).map((file) => [file.index, file.season, file.episode]),
+    [[0, 1, 1]],
+  );
+  assert.deepEqual(
+    selectEpisodes(files, 1, [12]).map((file) => file.index),
+    [11],
+  );
+  assert.throws(() => selectEpisodes(files, 1, [13]), /EPISODE_MISSING/);
+  const tooMany = Array.from({ length: 2001 }, (_, index) =>
+    episode(index, (index % 12) + 1, {
+      name: `Frieren/Season 01/Frieren - Episode ${String((index % 12) + 1).padStart(2, "0")} - ${index}.mkv`,
+    }),
+  );
+  assert.throws(() => selectEpisodes(tooMany, 1, [1]), /STAGING_UNEXPECTED_FILES/);
+});
+
+test("Episode, Ep and E naming map exact episode numbers with season context and no ranges", () => {
+  const file = (index: number, name: string): StageFile => ({
+    name,
+    index,
+    priority: 0,
+    progress: 0,
+    size: 100 + index,
+  });
+  const named = [
+    file(0, "Show/Season 02/[Sub] Show - Episode 03 [1080p].mkv"),
+    file(1, "Show/Ep 04.mkv"),
+    file(2, "Show/E05.mkv"),
+    file(3, "Show S01/Episode 06.mkv"),
+    file(4, "Season 02/Show - Ep. 07 - 1080p.mkv"),
+    file(5, "Show - Episode 08 - 720p.mkv"),
+    file(6, "Show/Season 03/Episode 09.mkv"),
+    file(7, "Show/Season 03/Episode 10.mkv"),
+  ];
+  assert.deepEqual(
+    seasonEpisodes(named)?.map((episode) => [episode.index, episode.season, episode.episode]),
+    [
+      [0, 2, 3],
+      [1, 1, 4],
+      [2, 1, 5],
+      [3, 1, 6],
+      [4, 2, 7],
+      [5, 1, 8],
+      [6, 3, 9],
+      [7, 3, 10],
+    ],
+  );
+  assert.deepEqual(
+    selectEpisodes(named, 2, [3, 7]).map((episode) => episode.index),
+    [0, 4],
+  );
+  assert.deepEqual(
+    selectEpisodes(named, 1, [8, 4]).map((episode) => episode.index),
+    [5, 1],
+  );
+  assert.throws(() => selectEpisodes(named, 2, [4]), /EPISODE_MISSING/);
+  assert.throws(() => selectEpisodes(named, 1, [11]), /EPISODE_MISSING/);
+  assert.equal(seasonEpisodes([file(0, "Show/NCOP.mkv"), file(1, "Show/Episode 99.mkv")])?.length, 1);
+  assert.equal(seasonEpisodes([file(0, "Show/NCOP.mkv")]), null);
+  for (const name of [
+    "Show/Season 01/Show - Episode 01-02.mkv",
+    "Show/Season 01/Show - Episode 01 to 02.mkv",
+    "Show/Season 01/Show - Episode 01 - Episode 02.mkv",
+    "Show/Season 01/Show - Episode 01 E02.mkv",
+    "Show/Season 01/Show - E01E02.mkv",
+  ])
+    assert.throws(() => seasonEpisodes([file(0, name)]), /EPISODE_AMBIGUOUS/, name);
+  assert.throws(
+    () =>
+      seasonEpisodes([
+        file(0, "Show/Season 01/Show - Episode 01.mkv"),
+        file(1, "Show/Season 01/Show - Ep 01.mkv"),
+      ]),
+    /EPISODE_AMBIGUOUS/,
+  );
+});
+
 test("benign torrent side files are skipped and never selected while unknown files still fail", () => {
   const expected = {
     index: 0,
