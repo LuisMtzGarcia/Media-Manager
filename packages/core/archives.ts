@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { zipSync, strToU8 } from "fflate";
 import { component, fileHash } from "./storage";
 import { digest } from "./state";
@@ -38,7 +40,7 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
     const key = name.toLowerCase().replaceAll("\\", "/");
     if (
       seen.has(key) ||
-      /^[\-@]/.test(name) ||
+      /^[-@]/.test(name) ||
       fields.get("Encrypted") === "+" ||
       fields.get("Split Before") === "+" ||
       fields.get("Split After") === "+" ||
@@ -62,6 +64,161 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
     return [{ name, size }];
   });
 }
+export type RarPage = { path: string; base: string; bytes: Buffer };
+
+export type RarLimits = {
+  maxEntries: number;
+  maxEntryBytes: number;
+  maxRatio: number;
+  maxXmlBytes: number;
+};
+
+function validRarPart(part: string, benign: boolean) {
+  return (
+    !!part &&
+    part.length <= 200 &&
+    part !== "." &&
+    part !== ".." &&
+    (!part.startsWith(".") ||
+      (benign && (part === ".DS_Store" || part.startsWith("._")))) &&
+    !part.startsWith(" ") &&
+    !part.endsWith(".") &&
+    !part.endsWith(" ") &&
+    !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
+    !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
+  );
+}
+
+function rarBenign(parts: string[]) {
+  const first = (parts[0] ?? "").toLowerCase();
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  return (
+    first === "__macosx" ||
+    base === ".ds_store" ||
+    base === "thumbs.db" ||
+    base.startsWith("._") ||
+    /\.(?:nfo|txt|url|ion)$/.test(base)
+  );
+}
+
+function parseRarListing(text: string, limits: RarLimits) {
+  const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
+  if (!blocks.length || blocks.length > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+  const seen = new Set<string>();
+  const entries: { name: string; base: string; size: number; path: string }[] = [];
+  let total = 0;
+  let count = 0;
+  let xmlCount = 0;
+  for (const block of blocks) {
+    const fields = new Map<string, string>();
+    for (const line of block.split(/\r?\n/)) {
+      const i = line.indexOf(" = ");
+      if (i <= 0 || fields.has(line.slice(0, i))) throw Error("UNSAFE_ARCHIVE");
+      fields.set(line.slice(0, i), line.slice(i + 3));
+    }
+    const name = fields.get("Path") ?? "";
+    if (
+      !name ||
+      name.length > 400 ||
+      name.startsWith("/") ||
+      name.startsWith("\\") ||
+      /[\p{Cc}\p{Cf}]/u.test(name) ||
+      /^[-@]/.test(name)
+    )
+      throw Error("UNSAFE_ARCHIVE");
+    const linked = (field: string) => {
+      const value = fields.get(field)?.trim();
+      return value !== undefined && value !== "" && value !== "-";
+    };
+    if (
+      fields.get("Encrypted") === "+" ||
+      fields.get("Split Before") === "+" ||
+      fields.get("Split After") === "+" ||
+      linked("Symbolic Link") ||
+      linked("Hard Link") ||
+      linked("Copy Link") ||
+      /^[^ ]*l[rwx-]{9}/.test(fields.get("Attributes") ?? "")
+    )
+      throw Error("UNSAFE_ARCHIVE");
+    const parts = name.split(/[\\/]/);
+    const benign = rarBenign(parts);
+    if (!parts.length || parts.some((part) => !validRarPart(part, benign)))
+      throw Error("UNSAFE_ARCHIVE");
+    const key = name.toLowerCase().replaceAll("\\", "/");
+    if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
+    seen.add(key);
+    if (fields.get("Folder") === "+") continue;
+    const size = Number(fields.get("Size"));
+    if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
+    if (benign) continue;
+    const base = parts[parts.length - 1];
+    const lower = base.toLowerCase();
+    if (lower === "comicinfo.xml") {
+      if (++xmlCount > 1 || size <= 0 || size > limits.maxXmlBytes) throw Error("BAD_METADATA");
+      continue;
+    }
+    if (!/\.(?:jpe?g|png|webp)$/.test(lower) || size <= 0 || size > limits.maxEntryBytes)
+      throw Error("UNSAFE_ARCHIVE");
+    if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+    total += size;
+    if (!Number.isSafeInteger(total)) throw Error("UNSAFE_ARCHIVE");
+    const packed = Number(fields.get("Packed Size"));
+    if (
+      !Number.isSafeInteger(packed) ||
+      packed < 0 ||
+      size > Math.max(1024, packed * limits.maxRatio)
+    )
+      throw Error("UNSAFE_ARCHIVE");
+    entries.push({ name, base, size, path: parts.join("/") });
+  }
+  return entries;
+}
+
+export async function readRarPages(data: Buffer, limits: RarLimits): Promise<RarPage[]> {
+  const rar4 = Buffer.from("526172211a0700", "hex");
+  const rar5 = Buffer.from("526172211a070100", "hex");
+  if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
+    throw Error("UNSAFE_ARCHIVE");
+  const dir = await mkdtemp(join(tmpdir(), "mm-book-rar-"));
+  const path = join(dir, "book.cbr");
+  try {
+    await writeFile(path, data, { flag: "wx" });
+    const common = ["-sccUTF-8", "-p-", "-bd", "-spd", "-mmt=1", "--", path];
+    let listed: string;
+    try {
+      const result = await run(executable, ["l", "-ba", "-slt", ...common], {
+        timeout: 30000,
+        maxBuffer: 4 * mib,
+        windowsHide: true,
+      });
+      listed = result.stdout;
+    } catch {
+      throw Error("UNSAFE_ARCHIVE");
+    }
+    const entries = parseRarListing(listed, limits);
+    const pages: RarPage[] = [];
+    for (const entry of entries) {
+      let bytes: Buffer;
+      try {
+        const result = await run(executable, ["e", "-so", ...common, entry.name], {
+          timeout: 20000,
+          maxBuffer: entry.size + 1,
+          encoding: "buffer",
+          windowsHide: true,
+        });
+        bytes = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout);
+      } catch {
+        throw Error("UNSAFE_ARCHIVE");
+      }
+      if (bytes.length !== entry.size) throw Error("UNSAFE_ARCHIVE");
+      pages.push({ path: entry.path, base: entry.base, bytes });
+    }
+    return pages;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 export async function prepareArchive(path: string, g: Grant, title: Title) {
   const a = g.archive;
   if (!a || (await fileHash(path)) !== g.sha256) throw Error("CHECKSUM");

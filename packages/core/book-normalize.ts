@@ -1,5 +1,6 @@
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
+import { readRarPages } from "./archives";
 import { normalize as normalizeText, type Title } from "./catalog";
 import {
   bookLimits,
@@ -11,7 +12,13 @@ import {
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
 
-type Page = { parent: string; base: string; bytes: Buffer };
+type Page = {
+  parent: string;
+  base: string;
+  bytes: Buffer;
+  order?: string;
+  nested?: boolean;
+};
 
 const GENERIC_LABEL_TOKENS = new Set([
   "page",
@@ -91,13 +98,28 @@ const GENERIC_LABEL_TOKENS = new Set([
   "d",
 ]);
 
-function validPart(part: string) {
+function benignEntry(parts: string[]) {
+  const first = (parts[0] ?? "").toLowerCase();
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  return (
+    first === "__macosx" ||
+    base === ".ds_store" ||
+    base === "thumbs.db" ||
+    base.startsWith("._") ||
+    /\.(?:nfo|txt|url|ion)$/.test(base)
+  );
+}
+
+function validEntryPart(part: string, benign: boolean) {
   return (
     !!part &&
     part.length <= 200 &&
     part !== "." &&
     part !== ".." &&
-    !part.startsWith(".") &&
+    (!part.startsWith(".") ||
+      (benign &&
+        (part.toLowerCase() === ".ds_store" ||
+          part.startsWith("._")))) &&
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
     !part.endsWith(" ") &&
@@ -106,7 +128,13 @@ function validPart(part: string) {
   );
 }
 
-async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) {
+const MAX_NESTED_ARCHIVE_BYTES = 512 * 1024 ** 2;
+
+async function readArchive(
+  data: Buffer,
+  limits: ReturnType<typeof bookLimits>,
+  depth = 0,
+) {
   const zip = await openBookZip(data);
   const pages: Page[] = [];
   const seen = new Set<string>();
@@ -116,6 +144,8 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
   let total = 0;
   let count = 0;
   let raw = 0;
+  let direct = false;
+  let nested = false;
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -124,7 +154,7 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
         settled = true;
         reject(error);
       };
-      zip.on("error", fail).once("end", () => {
+      zip.on("error", () => fail(Error("UNSAFE_ARCHIVE"))).once("end", () => {
         if (settled) return;
         settled = true;
         resolve();
@@ -148,11 +178,21 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
             const isDirectory = name.endsWith("/");
             const clean = isDirectory ? name.slice(0, -1) : name;
             const parts = clean.split("/");
-            if (!parts.length || parts.some((part) => !validPart(part))) throw Error("UNSAFE_ARCHIVE");
+            const benign = benignEntry(parts);
+            if (!parts.length || parts.some((part) => !validEntryPart(part, benign)))
+              throw Error("UNSAFE_ARCHIVE");
             if (isDirectory) {
+              if (benign) {
+                zip.readEntry();
+                return;
+              }
               if (parts.length !== 1 || e.uncompressedSize !== 0 || directory !== undefined)
                 throw Error("UNSAFE_ARCHIVE");
               directory = parts[0];
+              zip.readEntry();
+              return;
+            }
+            if (benign) {
               zip.readEntry();
               return;
             }
@@ -160,16 +200,63 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
               throw Error("UNSAFE_ARCHIVE");
             const base = parts[parts.length - 1];
             const parent = parts.length === 2 ? parts[0] : "";
-            if (base.startsWith(".")) throw Error("UNSAFE_ARCHIVE");
             const key = clean.toLowerCase();
             if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
             seen.add(key);
+            if (base.startsWith(".")) throw Error("UNSAFE_ARCHIVE");
             const lower = base.toLowerCase();
             const isXml = lower === "comicinfo.xml";
             const isImage = /\.(?:jpg|jpeg|png|webp)$/.test(lower);
             const isMetronInfo = parent === "" && base === "MetronInfo.xml";
-            if (!isXml && !isImage && !isMetronInfo) throw Error("UNSAFE_ARCHIVE");
+            const isNested = /\.(?:cbz|cbr)$/.test(lower);
+            if (!isXml && !isImage && !isMetronInfo && !isNested) throw Error("UNSAFE_ARCHIVE");
             if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+            if (isNested) {
+              if (depth >= 1) throw Error("UNSAFE_ARCHIVE");
+              if (
+                !Number.isSafeInteger(e.uncompressedSize) ||
+                e.uncompressedSize <= 0 ||
+                e.uncompressedSize > MAX_NESTED_ARCHIVE_BYTES ||
+                e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+              )
+                throw Error("UNSAFE_ARCHIVE");
+              const bytes = await extractBookEntry(zip, e);
+              if (lower.endsWith(".cbz")) {
+                const inner = await readArchive(bytes, limits, depth + 1);
+                for (const page of inner.pages) {
+                  pages.push({
+                    parent,
+                    base: page.base,
+                    bytes: page.bytes,
+                    order: key + "/" + (page.order ?? page.base),
+                    nested: true,
+                  });
+                }
+                total += inner.pages.reduce((sum, page) => sum + page.bytes.length, 0);
+              } else {
+                const inner = await readRarPages(bytes, {
+                  maxEntries: limits.maxEntries,
+                  maxEntryBytes: limits.maxEntryBytes,
+                  maxRatio: limits.maxRatio,
+                  maxXmlBytes: limits.maxXmlBytes,
+                });
+                for (const page of inner) {
+                  pages.push({
+                    parent,
+                    base: page.base,
+                    bytes: page.bytes,
+                    order: key + "/" + page.path,
+                    nested: true,
+                  });
+                }
+                total += inner.reduce((sum, page) => sum + page.bytes.length, 0);
+              }
+              if (pages.length > limits.maxEntries || total > limits.maxExpandedBytes)
+                throw Error("UNSAFE_ARCHIVE");
+              nested = true;
+              zip.readEntry();
+              return;
+            }
             total += e.uncompressedSize;
             if (
               e.uncompressedSize <= 0 ||
@@ -188,6 +275,7 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
               if (metronInfo) throw Error("UNSAFE_ARCHIVE");
               metronInfo = true;
             } else {
+              direct = true;
               pages.push({ parent, base, bytes });
             }
             zip.readEntry();
@@ -202,6 +290,7 @@ async function readArchive(data: Buffer, limits: ReturnType<typeof bookLimits>) 
     zip.close();
   }
   if (!pages.length) throw Error("BAD_METADATA");
+  if (direct && nested) throw Error("UNSAFE_ARCHIVE");
   const parent = pages[0].parent;
   if (pages.some((page) => page.parent !== parent)) throw Error("UNSAFE_ARCHIVE");
   if (directory !== undefined && directory !== parent) throw Error("UNSAFE_ARCHIVE");
@@ -291,7 +380,9 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number) {
     .filter((tokens) => tokens.length > 0);
   const labels = [
     ...(pages[0].parent ? [pages[0].parent] : []),
-    ...pages.map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
+    ...pages
+      .filter((page) => !page.nested)
+      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
   ];
   const volume = new Set<number>();
   const chapter = new Set<number>();
@@ -380,11 +471,13 @@ export async function normalizeBook(
     language = title.kind === "manga" || english ? "en" : undefined;
   }
   const ordered = [...pages].sort((a, b) => {
-    const left = a.base.toLowerCase();
-    const right = b.base.toLowerCase();
+    const aKey = a.order ?? a.base;
+    const bKey = b.order ?? b.base;
+    const left = aKey.toLowerCase();
+    const right = bKey.toLowerCase();
     return (
       left.localeCompare(right, "en", { numeric: true }) ||
-      (a.base < b.base ? -1 : a.base > b.base ? 1 : 0)
+      (aKey < bKey ? -1 : aKey > bKey ? 1 : 0)
     );
   });
   const files: Record<string, Uint8Array> = {};
