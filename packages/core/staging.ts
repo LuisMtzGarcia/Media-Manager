@@ -1,5 +1,5 @@
 import { capacity, component, Storage } from "./storage";
-import { QBittorrent } from "./transfer";
+import { explicitPackSelection, QBittorrent } from "./transfer";
 import type { State } from "./state";
 import { log } from "./log";
 
@@ -351,6 +351,25 @@ export class Staging {
     return !!result.rowCount;
   }
 
+  private async recordedSelections(hash: string) {
+    const result = await this.state.pool.query(
+      `select file_index from season_pack_selections where hash=$1 order by file_index`,
+      [hash],
+    );
+    return (result.rows as { file_index: number | string }[]).map((row) => Number(row.file_index));
+  }
+
+  private async rememberSelections(hash: string, indexes: readonly number[]) {
+    const unique = [...new Set(indexes.filter((index) => Number.isSafeInteger(index) && index >= 0))];
+    if (!unique.length) return;
+    await this.state.pool.query(
+      `insert into season_pack_selections(hash,file_index)
+       select $1::text, unnest($2::int[])
+       on conflict (hash,file_index) do nothing`,
+      [hash, unique],
+    );
+  }
+
   private async setActiveError(row: StagingRow, code: string | null) {
     await this.state.pool.query(
       "update acquisition_steps set error=$5,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
@@ -451,12 +470,14 @@ export class Staging {
     let wanted: number[];
     if (episodes) {
       chosen = selectEpisodes(files, Number(row.season), [Number(row.unit)]);
-      const activeEpisodes = episodes
-        .filter((episode) => (files.find((file) => file.index === episode.index)?.priority ?? 0) > 0)
-        .map((episode) => episode.index);
-      wanted = [...new Set([...activeEpisodes, ...chosen.map((file) => file.index)])].sort(
-        (a, b) => a - b,
+      const episodeIndexes = episodes.map((episode) => episode.index);
+      const recorded = (await this.recordedSelections(hash)).filter((index) =>
+        episodeIndexes.includes(index),
       );
+      const activeEpisodes = explicitPackSelection(files, episodeIndexes);
+      wanted = [
+        ...new Set([...recorded, ...activeEpisodes, ...chosen.map((file) => file.index)]),
+      ].sort((a, b) => a - b);
     } else {
       const feature = selectFeature(files);
       chosen = [feature];
@@ -489,6 +510,7 @@ export class Staging {
             return;
           }
           if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+          if (episodes) await this.rememberSelections(hash, wanted);
           const updated = await this.state.pool.query(
             "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='preparing'",
             [row.asset, row.request, row.key, row.revision, totalSize],
@@ -502,6 +524,7 @@ export class Staging {
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
         await this.qb.start(this.storage, hash, wanted, active);
+        if (episodes) await this.rememberSelections(hash, wanted);
         await this.transitionToDownload(row, bytesOf());
         return;
       }
@@ -530,6 +553,7 @@ export class Staging {
           }
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
+        if (episodes) await this.rememberSelections(hash, wanted);
         const updated = await this.state.pool.query(
           "update acquisition_steps set state='prestaged',progress=$5,error=null,changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
           [row.asset, row.request, row.key, row.revision, totalSize],
@@ -542,6 +566,7 @@ export class Staging {
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
         await this.qb.start(this.storage, hash, wanted, active);
+        if (episodes) await this.rememberSelections(hash, wanted);
         await this.updateProgress(row, bytes);
         return;
       }

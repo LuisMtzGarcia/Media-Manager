@@ -364,14 +364,24 @@ export function selectPack(files: { name: string; index: number; size: number }[
       .join("|"),
   };
 }
+export function explicitPackSelection(
+  files: readonly { index: number; priority?: number }[],
+  allowed: readonly number[],
+) {
+  // qBittorrent gives every newly added file priority 1. That default is not
+  // an explicit selection; only a non-default priority state can be prior work.
+  if (!files.length || files.every((file) => (file.priority ?? 0) > 0)) return [];
+  return files
+    .filter((file) => (file.priority ?? 0) > 0 && allowed.includes(file.index))
+    .map((file) => file.index)
+    .sort((a, b) => a - b);
+}
 export function accumulatePack(
   files: { index: number; priority?: number }[],
   allowed: readonly number[],
   requested: readonly number[],
 ) {
-  const active = files
-    .filter((file) => (file.priority ?? 0) > 0 && allowed.includes(file.index))
-    .map((file) => file.index);
+  const active = explicitPackSelection(files, allowed);
   return [...new Set([...active, ...requested])].sort((a, b) => a - b);
 }
 const QBIT_ORIGIN = "http://127.0.0.1:8081";

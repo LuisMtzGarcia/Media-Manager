@@ -79,6 +79,14 @@ test("pack traversal and executable rejection, exact selection and ranking polic
     ),
     [0, 1],
   );
+  assert.deepEqual(
+    accumulatePack(
+      pack.map((file) => ({ ...file, priority: 1 })),
+      [0, 1, 2],
+      [1],
+    ),
+    [1],
+  );
   assert.throws(() => selectPack(pack, [0, -1]), /BAD_SELECTION/);
   assert.throws(() => selectPack(pack, [0, 0]), /BAD_SELECTION/);
   const x = { name: "a.mkv", bytes: 1, allowed: true, source: "local", quality: 2160 };
