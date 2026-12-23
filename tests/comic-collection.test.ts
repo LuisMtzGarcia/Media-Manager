@@ -809,3 +809,157 @@ test("real GetComics collections resolve with catalog-verified release years and
     issues: Array.from({ length: 28 }, (_, index) => index + 1),
   });
 });
+
+test("one-shot graphic novels map to a single book without a catalog entry", () => {
+  const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
+  const titles: [Title, string, string[]][] = [
+    [
+      {
+        id: "comic:batman-digital-justice",
+        name: "Batman: Digital Justice",
+        year: 1990,
+        kind: "comic",
+        aliases: ["Batman Digital Justice", "Digital Justice"],
+        finished: true,
+      },
+      "Batman – Digital Justice (1990) (GN) (Digital)",
+      ["Batman – Digital Justice (1991) (GN) (Digital)"],
+    ],
+    [
+      {
+        id: "comic:iron-man-crash",
+        name: "Iron Man: Crash",
+        year: 1988,
+        kind: "comic",
+        aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+        finished: true,
+      },
+      "Iron Man – Crash (1988) (One-Shot) (GN)",
+      ["Iron Man – Crash (1990) (GN)"],
+    ],
+    [
+      {
+        id: "comic:batman-arkham-asylum-1989",
+        name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+        year: 1989,
+        kind: "comic",
+        aliases: [
+          "Batman: Arkham Asylum",
+          "Batman Arkham Asylum",
+          "Batman: Arkham Asylum - A Serious House on Serious Earth",
+          "Arkham Asylum: A Serious House on Serious Earth",
+          "Arkham Asylum",
+        ],
+        finished: true,
+      },
+      "Batman – Arkham Asylum (1989) (Graphic Novel) (Digital)",
+      ["Batman – Arkham Asylum (1990) (GN)"],
+    ],
+  ];
+  for (const [title, name, wrongYears] of titles) {
+    assert.deepEqual(parseComicCollectionRelease(title, name), { kind: "collection" }, name);
+    const target: Target = { data: title, season: 1, units: [1] };
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict, false, catalog);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 1, name);
+    assert.deepEqual(offer.plan.coverage, [1], name);
+    assert.deepEqual(
+      offer.plan.volume,
+      { number: 1, first: 1, last: 1, edition: "listing-collection-1-1" },
+      name,
+    );
+    const decided = bookDecision(target, verdict, catalog);
+    assert.equal(decided.outcome, "review", name);
+    assert.deepEqual(decided.units, [1], name);
+    assert.ok(!decided.reasons.includes("collection instead of issues"), name);
+    // Wrong years and multi-unit requests stay rejected for a one-shot GN.
+    for (const wrong of wrongYears) {
+      const blocked = getComics(wrong);
+      const [blockedVerdict] = decide(target, [blocked]);
+      assert.equal(bookOffer(target, blocked, blockedVerdict, false, catalog), undefined, wrong);
+    }
+    const multiTarget: Target = { data: title, season: 1, units: [1, 2] };
+    const multiRelease = getComics(name);
+    const [multiVerdict] = decide(multiTarget, [multiRelease]);
+    assert.equal(bookOffer(multiTarget, multiRelease, multiVerdict, false, catalog), undefined);
+  }
+});
+
+test("GetComics-stated TPB runs are trusted despite conflicting catalog collections", () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-born-again",
+    name: "Daredevil: Born Again",
+    year: 1986,
+    kind: "comic",
+    aliases: ["Daredevil Born Again", "Daredevil"],
+    finished: true,
+  };
+  const source = {
+    publisher: "Marvel",
+    url: "https://www.marvel.com/comics/series/daredevil",
+    checked: "2020-01-01",
+  };
+  const catalog = validateVerifiedEditionCatalog({
+    version: 1,
+    updated: "2020-01-01",
+    sources: [
+      { id: "marvel-publisher", role: "publisher", ...source },
+      { id: "marvel-collected", role: "collected-edition", ...source },
+    ],
+    series: [
+      {
+        title: daredevil.id,
+        name: daredevil.name,
+        year: daredevil.year,
+        kind: "comic",
+        provenance: ["marvel-publisher", "marvel-collected"],
+        checked: "2020-01-01",
+        editions: [
+          { ...tpb("daredevil-born-again-tpb-v01", 1, 227, 233), released: "1987-01-01" },
+          { ...tpb("daredevil-born-again-tpb-v02", 1, 227, 233), released: "1990-01-01" },
+          { ...tpb("daredevil-born-again-tpb-v03", 1, 227, 233), released: "1995-01-01" },
+        ],
+      },
+    ],
+  });
+  const units = [227, 228, 229, 230, 231, 232, 233];
+  const target: Target = { data: daredevil, season: 1, units };
+  for (const name of [
+    "Daredevil – Born Again (TPB) (1987) (#227-233)",
+    "Daredevil – Born Again (TPB) (1987) (collects #227-233)",
+    "Daredevil – Born Again TPB (1987) (Digital) (Zone-Empire) (#227-233)",
+  ]) {
+    assert.deepEqual(parseComicCollectionRelease(daredevil, name), {
+      kind: "tpb",
+      issues: units,
+    });
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict, false, catalog);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 227, name);
+    assert.deepEqual(offer.plan.coverage, units, name);
+    assert.deepEqual(
+      offer.plan.volume,
+      { number: 1, first: 227, last: 233, edition: "listing-tpb-227-233" },
+      name,
+    );
+    const decided = bookDecision(target, verdict, catalog);
+    assert.equal(decided.outcome, "review", name);
+    assert.deepEqual(decided.units, units, name);
+    assert.ok(!decided.reasons.includes("collection instead of issues"), name);
+  }
+  // Wrong years, incomplete runs and unstated runs remain rejected.
+  for (const name of [
+    "Daredevil – Born Again (TPB) (2010) (collects #227-233)",
+    "Daredevil – Born Again (TPB) (1985) (#227-233)",
+    "Daredevil – Born Again (TPB) (1987) (collects #227-232)",
+    "Daredevil – Born Again (TPB) (1987)",
+  ]) {
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
+  }
+});

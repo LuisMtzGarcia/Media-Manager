@@ -484,6 +484,8 @@ function defaultVerifiedCatalog(): VerifiedEditionCatalog | undefined {
   }
 }
 
+const GRAPHIC_NOVEL_MARKER = /\b(?:gn|graphic\s+novels?)\b/i;
+
 function comicCollectionOffer(
   target: Target,
   release: Hit,
@@ -493,14 +495,30 @@ function comicCollectionOffer(
   const parsed = parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
   const verified = catalog ? verifiedComicCollection(catalog, target.data, parsed) : undefined;
-  // Owner directive: a GetComics listing that states a run covering the
-  // requested units is trusted as verified contents even without a catalog
-  // entry. Extra listed issues (e.g. #0, or the sibling split request's units
-  // in #1-4) are allowed; a listing missing any requested unit is rejected.
   const listingIssues = verified ? undefined : parsed.issues;
-  if (!verified && !listingIssues?.length) return;
-  const stated = listingIssues
-    ? [...new Set(listingIssues)].sort((a, b) => a - b)
+  // Owner directive 1a: an explicit one-shot graphic-novel marker with no
+  // listed issues or volume maps to a single book unit without a catalog entry.
+  const oneShotGraphicNovel =
+    !verified &&
+    !listingIssues?.length &&
+    parsed.kind === "collection" &&
+    parsed.volume === undefined &&
+    GRAPHIC_NOVEL_MARKER.test(release.name);
+  // Owner directive 2a: a GetComics listing that states a run covering the
+  // requested units is trusted as verified contents even without a catalog
+  // entry, including when multiple catalog collections conflict. Extra listed
+  // issues (e.g. #0, or the sibling split request's units in #1-4) are allowed;
+  // a listing missing any requested unit is rejected.
+  const trustedIssues = verified
+    ? undefined
+    : listingIssues?.length
+      ? listingIssues
+      : oneShotGraphicNovel
+        ? [1]
+        : undefined;
+  if (!verified && !trustedIssues?.length) return;
+  const stated = trustedIssues
+    ? [...new Set(trustedIssues)].sort((a, b) => a - b)
     : undefined;
   const requested = [...new Set(target.units)].sort((a, b) => a - b);
   if (!requested.length) return;
@@ -509,10 +527,18 @@ function comicCollectionOffer(
   if (stated && !listed?.length) return;
   const year = releaseYear(cleanReleaseName(release.name));
   const editionYear = verified ? Number(verified.edition.released.slice(0, 4)) : undefined;
+  // An unverified stated-run collection may carry its first collected edition
+  // year (series year + 1); unrelated later years remain wrong-run rejections.
+  const listedCollectionYear =
+    !verified &&
+    !!listingIssues?.length &&
+    year !== undefined &&
+    year === target.data.year + 1;
   if (
     year !== undefined &&
     year !== target.data.year &&
     year !== editionYear &&
+    !listedCollectionYear &&
     !ongoingComic(target.data, year)
   )
     return;

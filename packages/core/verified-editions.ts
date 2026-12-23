@@ -369,6 +369,7 @@ function collectionResidual(text: string) {
     value = value.replace(new RegExp(pattern.source, "gi"), " ");
   }
   value = value
+    .replace(/\(\s*\)/g, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ")
     .replace(/\b(?:digital|scan|scanned|cbz|cbr|zip|rar|7z)\b/gi, " ")
     .replace(/(?:\s*\([^()\s]+\))+\s*$/g, " ");
@@ -428,14 +429,18 @@ export function parseComicCollectionRelease(
   }
   if (!restTokens?.length) return;
   const rest = restTokens.join(" ");
-  if (COLLECTION_REJECT.test(rest)) return;
+  // A one-shot graphic novel is a single collected work; "one-shot" alone
+  // remains rejected so an individual one-shot issue cannot pose as a collection.
+  const graphicNovel = /\b(?:gn|graphic\s+novels?)\b/i.test(rest);
+  const scan = graphicNovel ? rest.replace(/\bone[-\s]?shots?\b/gi, " ") : rest;
+  if (COLLECTION_REJECT.test(scan)) return;
   const kinds: ComicCollectionKind[] = [];
-  for (const [kind, pattern] of COLLECTION_MARKERS) if (pattern.test(rest)) kinds.push(kind);
+  for (const [kind, pattern] of COLLECTION_MARKERS) if (pattern.test(scan)) kinds.push(kind);
   if (kinds.length > 1) return;
   const volumes = new Set<number>();
   for (let index = 0; index < VOLUME_PATTERNS.length; index++) {
     const pattern = VOLUME_PATTERNS[index] as RegExp;
-    for (const match of rest.matchAll(new RegExp(pattern.source, "gi"))) {
+    for (const match of scan.matchAll(new RegExp(pattern.source, "gi"))) {
       if (index === 0) {
         volumes.add(Number(match[1]));
         volumes.add(Number(match[2]));
@@ -447,27 +452,27 @@ export function parseComicCollectionRelease(
     }
   }
   if (volumes.size > 1) return;
-  const issues = listedIssues(rest);
-  const issueTextPresent = stripListedIssues(rest) !== rest;
+  const issues = listedIssues(scan);
+  const issueTextPresent = stripListedIssues(scan) !== scan;
   if (issueTextPresent && !issues) return;
   // A single bare "#1" stays an individual issue listing, not a collection.
-  if (issues && issues.length === 1 && !/\bcollect(?:s|ing)?\b/i.test(rest)) {
+  if (issues && issues.length === 1 && !/\bcollect(?:s|ing)?\b/i.test(scan)) {
     const hasRange =
-      new RegExp(ISSUE_RANGE.source, "g").test(rest) &&
-      [...rest.matchAll(new RegExp(ISSUE_RANGE.source, "g"))].length > 0;
+      new RegExp(ISSUE_RANGE.source, "g").test(scan) &&
+      [...scan.matchAll(new RegExp(ISSUE_RANGE.source, "g"))].length > 0;
     if (!hasRange) return;
   }
   const kind = kinds[0];
   const volume = volumes.size === 1 ? [...volumes][0] : undefined;
-  const boundary = collectionBoundary(rest);
+  const boundary = collectionBoundary(scan);
   if (kind === undefined && volume === undefined) {
     // Markerless listing: explicit issue numbers or an explicit year with no
     // extra edition/run words. The catalog must resolve a missing volume.
-    if (!issues?.length && !/\b(?:19|20)\d{2}\b/.test(rest)) return;
-    if (collectionResidual(rest) !== "") return;
+    if (!issues?.length && !/\b(?:19|20)\d{2}\b/.test(scan)) return;
+    if (collectionResidual(scan) !== "") return;
   } else {
-    if (collectionResidual(rest.slice(0, boundary)) !== "") return;
-    if (volume === undefined && collectionResidual(rest) !== "") return;
+    if (collectionResidual(scan.slice(0, boundary)) !== "") return;
+    if (volume === undefined && collectionResidual(scan) !== "") return;
   }
   return {
     ...(kind ? { kind } : {}),
