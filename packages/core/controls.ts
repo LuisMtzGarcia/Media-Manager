@@ -7,9 +7,9 @@ import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 
 export const instructions =
-  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
+  "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
 export const command =
-  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|stage|providers|collection)(?:\s|$)/i;
+  /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|unacquire|stage|providers|collection)(?:\s|$)/i;
 
 function stagingProgress(row: { state: string; progress: unknown; error?: string | null }) {
   const bytes = Number(row.progress);
@@ -293,6 +293,44 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   if (/^\/collection(?:\s|$)/i.test(input.trim())) return collectionCommand(db, actor, input);
   const tokens = input.trim().toLowerCase().split(/\s+/);
   const [op, id = "", key = ""] = tokens;
+  if (op === "/unacquire") {
+    if (!/^[a-f0-9-]{8,36}$/.test(id) || tokens.length !== 3 || !/^\d{1,9}$/.test(tokens[2]))
+      return "Use /unacquire ID REVISION from a fresh /results audit. No changes made.";
+    const expected = Number(tokens[2]);
+    const found = await db.query(
+      "select s.request,s.revision,s.enabled,s.phase from searches s join requests r on r.id=s.request where r.actor=$1 and s.request::text like $2 order by s.request limit 2 for update of s",
+      [actor, id + "%"],
+    );
+    const matches = found.rowCount ?? 0;
+    if (matches !== 1)
+      return matches > 1
+        ? "Request ID is ambiguous. Use a longer request ID. No changes made."
+        : "No matching request. No changes made.";
+    const row = found.rows[0];
+    if (!row.enabled)
+      return "Acquisition is already disabled for this request. No changes made.";
+    if (Number(row.revision) !== expected)
+      return "Search revision changed. Refresh /results and audit again. No changes made.";
+    const permission = await db.query(
+      "select 1 from discoveries where request=$1 and (accepted or pack) union all select 1 from acquisition_steps where request=$1 union all select 1 from post_transfers where request=$1 limit 1",
+      [row.request],
+    );
+    if (permission.rowCount)
+      return "Approval, pack or transfer evidence exists. Acquisition permission left unchanged.";
+    const updated = await db.query(
+      "update searches set enabled=false,revision=revision+1,changed=now() where request=$1 and revision=$2 and enabled",
+      [row.request, expected],
+    );
+    if (updated.rowCount !== 1)
+      return "Search changed before update. No changes made.";
+    await journal(
+      db,
+      row.request,
+      "ACQUISITION_DISABLED",
+      "Acquisition disabled for this request only; discovery remains active and follows are unchanged.",
+    );
+    return "Acquisition disabled for this request only; discovery remains active and follows are unchanged.";
+  }
   if (op === "/stage") {
     if (!/^[a-f0-9-]{8,36}$/.test(id)) return stagingUsage;
     if (tokens.length === 2) return stagingUsage;

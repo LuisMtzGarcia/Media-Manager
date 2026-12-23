@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { PoolClient } from "pg";
 import timersPromises = require("node:timers/promises");
+import { command, control, instructions } from "../packages/core/controls";
 import { QBittorrent } from "../packages/core/transfer";
 import type { Storage } from "../packages/core/storage";
 import { megaPath } from "../packages/core/mega";
@@ -12,6 +14,18 @@ function replaceProperty(target: object, key: string, value: unknown) {
     if (previous) Object.defineProperty(target, key, previous);
   };
 }
+
+test("owner-scoped acquisition disable command is documented and rejects malformed requests without database access", async () => {
+  assert.equal(command.test("/unacquire 12345678 7"), true);
+  assert.match(instructions, /\/unacquire ID REVISION/);
+  const db = {
+    query: async () => {
+      throw Error("DB_ACCESSED");
+    },
+  } as unknown as PoolClient;
+  assert.match(await control(db, "local", "/unacquire bad 7"), /No changes made/);
+  assert.match(await control(db, "local", "/unacquire 12345678"), /No changes made/);
+});
 
 test("MEGAcmd only accepts a specific owner account path, no keys or patterns", () => {
   assert.equal(megaPath("/Books/My sample.cbz"), "My sample.cbz");
