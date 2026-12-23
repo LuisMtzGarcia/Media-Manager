@@ -744,25 +744,28 @@ export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEdition
       offers.set(verdict.hit, bookOffer(t, verdict.hit, verdict, false, verifiedCatalog));
   }
   const requested = [...new Set(t.units)].filter((unit) => unit > 0);
-  const covering = (verdict: Verdict) => {
+  const collections = inspected.flatMap((verdict) => {
     const offer = offers.get(verdict.hit);
-    return (
-      !!offer?.plan.volume &&
-      requested.length > 0 &&
-      requested.every((unit) => offer.plan.coverage?.includes(unit))
-    );
-  };
-  const collections = inspected.filter(covering);
+    return offer?.plan.volume ? [offer] : [];
+  });
+  const covered = new Set(collections.flatMap((offer) => offer.plan.coverage ?? []));
+  const fullCollection = collections.some(
+    (offer) =>
+      requested.length > 0 && requested.every((unit) => offer.plan.coverage?.includes(unit)),
+  );
   const candidates = collections.length
     ? inspected.filter((verdict) => {
         const offer = offers.get(verdict.hit);
         if (offer?.plan.volume) return true;
-        // Keep unrelated rejections; suppress single-issue candidates of the
-        // series, including listings for sibling units outside this request.
+        // Keep unrelated rejections; suppress single-issue candidates only for
+        // covered units (or all series singles when a collection covers all).
         const singleIssue =
           verdict.units.some((unit) => requested.includes(unit)) ||
           verdict.reasons.includes("no requested units");
-        return !singleIssue;
+        if (!singleIssue) return true;
+        if (fullCollection) return false;
+        const units = verdict.units.filter((unit) => requested.includes(unit));
+        return !units.length || !units.every((unit) => covered.has(unit));
       })
     : inspected;
   const sorted = candidates

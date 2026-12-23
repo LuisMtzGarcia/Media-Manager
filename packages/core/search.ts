@@ -259,18 +259,36 @@ export class Searches {
     }
     if (s.data.kind === "comic") {
       const requested = [...new Set(s.units)].filter((unit) => unit > 0);
-      const covering = choices.filter((r) => {
+      const collections = choices.filter((r) => {
         const offer = offers.get(r.key);
         return (
           !!offer?.plan.volume &&
           requested.length > 0 &&
-          requested.every((unit) => offer.plan.coverage?.includes(unit))
+          requested.some((unit) => offer.plan.coverage?.includes(unit))
         );
+      });
+      const full = collections.filter((r) => {
+        const offer = offers.get(r.key);
+        return requested.every((unit) => offer?.plan.coverage?.includes(unit));
       });
       // Once an available collection covers the requested units, stop
       // selecting individual issues for those units (including older
       // discoveries or grants persisted before the collection appeared).
-      if (covering.length) choices = covering;
+      // A partial collection suppresses only single issues for its covered
+      // units; uncovered requested units remain independently selectable.
+      if (full.length) choices = full;
+      else if (collections.length) {
+        const covered = new Set(
+          collections.flatMap((r) => offers.get(r.key)?.plan.coverage ?? []),
+        );
+        choices = choices.filter((r) => {
+          const offer = offers.get(r.key);
+          if (!offer || offer.plan.volume) return true;
+          const units = (offer.plan.coverage?.length ? offer.plan.coverage : [offer.unit])
+            .filter((unit) => requested.includes(unit));
+          return !units.length || !units.every((unit) => covered.has(unit));
+        });
+      }
     }
     const bookEligible = choices.filter((r) => offers.has(r.key));
     const grantOption =

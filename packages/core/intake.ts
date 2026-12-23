@@ -540,10 +540,10 @@ export async function bind(
         if (
           a.data.kind === "comic" &&
           (!requested.size ||
-            [...requested].some(
-              (unit) =>
-                !Number.isSafeInteger(unit) || unit < stated.first || unit > stated.last,
-            ))
+            [...requested].some((unit) => !Number.isSafeInteger(unit)) ||
+            a.unit < stated.first ||
+            a.unit > stated.last ||
+            ![...requested].some((unit) => unit >= stated.first && unit <= stated.last))
         )
           throw Error("COVERAGE_NOT_REQUESTED");
         const extras = Array.from(
