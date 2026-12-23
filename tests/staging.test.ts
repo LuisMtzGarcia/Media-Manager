@@ -78,6 +78,7 @@ class MemoryDB {
   trusted = new Set<string>();
   conversations = new Map<string, Record<string, unknown>>();
   messages = new Map<string, unknown>();
+  selections = new Map<string, Set<number>>();
   logs: { request: string; code: string; detail: string }[] = [];
   queries: string[] = [];
   sources: unknown[] = [];
@@ -163,6 +164,24 @@ class MemoryDB {
     const low = sql.toLowerCase();
     this.queries.push(sql);
     if (/s\.(?:units|actor)\b/i.test(sql)) throw Error("WRONG_OWNER_SOURCE");
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(this.selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return this.ok(
+        indexes.map((file_index) => ({ file_index })),
+        indexes.length,
+      );
+    }
+    if (
+      low.startsWith(
+        "insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])",
+      )
+    ) {
+      const hash = String(params[0]);
+      const existing = this.selections.get(hash) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      this.selections.set(hash, existing);
+      return this.ok([], 1);
+    }
     if (low.startsWith("insert into conversations")) {
       const actor = String(params[0]);
       if (!this.conversations.has(actor)) this.conversations.set(actor, {});
@@ -526,7 +545,8 @@ class MemoryDB {
         discovery.rejected ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
-        title.kind !== "movie" ||
+        (title.kind !== "movie" &&
+          !(discovery.accepted && /^telegram:[0-9]+$/.test(request.actor))) ||
         title.retired ||
         title.generated ||
         request.actor !== params[5] ||
@@ -836,6 +856,45 @@ async function stageAuthorized(db: MemoryDB, mid = "stage-1") {
   const requests = new Requests(db.asState());
   const reply = await requests.handle("telegram:42", mid, `/stage ${short} ${keyShort} CONFIRM`);
   return { requests, reply };
+}
+
+async function stageSeasonPackAuthorized(db: MemoryDB, mid: string) {
+  const title = db.titles.get(TITLE)!;
+  title.name = "Harbor Ledger";
+  title.year = 2030;
+  const discovery = db.discoveries.get(REQ + "|" + KEY)!;
+  discovery.release = {
+    provider: "prowlarr",
+    ref: "1:hash",
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    origin: "1337x",
+    infoHash: HASH,
+    bytes: 9000,
+    seeds: 5,
+    issuer: "SyntheticSource",
+  };
+  const requests = new Requests(db.asState());
+  const reply = await requests.handle("telegram:42", mid, `/stage ${short} ${keyShort} CONFIRM`);
+  assert.match(reply.text, /Pre-verification staging authorized once/);
+  return { requests, reply };
+}
+
+function seasonPackFiles(): StageFile[] {
+  const episodes: StageFile[] = Array.from({ length: 27 }, (_, index) => ({
+    name: `Frieren/Season 01/Frieren - Episode ${String(index + 1).padStart(2, "0")} [1080p].mkv`,
+    index,
+    priority: 1,
+    progress: 0,
+    size: 1000,
+  }));
+  const sides: StageFile[] = Array.from({ length: 531 }, (_, index) => ({
+    name: `Frieren/Season 01/side-${String(index).padStart(3, "0")}.srt`,
+    index: 27 + index,
+    priority: 1,
+    progress: 0,
+    size: 10,
+  }));
+  return [...episodes, ...sides];
 }
 
 const video = (index = 0, overrides: Partial<StageFile> = {}): StageFile => ({
@@ -1807,6 +1866,78 @@ test("stoppedUP revoked before adoption transition stops without start or add", 
   assert.equal(db.trusted.size, 0);
   assert.equal(db.assets.get(ASSET)!.state, "needs_source");
   assert.equal(db.sources.length, 0);
+});
+
+test("fresh all-priority-1 558-file season pack selects only the requested episode", async () => {
+  const db = new MemoryDB("tv");
+  await stageSeasonPackAuthorized(db, "fresh-pack");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+
+  await staging.reconcile();
+  assert.equal(qb.adds.length, 1);
+  const files = seasonPackFiles();
+  assert.equal(files.length, 558);
+  assert.ok(files.every((file) => file.priority === 1));
+  qb.ready(files, "stoppedDL");
+  await staging.reconcile();
+
+  assert.equal(qb.starts, 1);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  assert.deepEqual(
+    qb.files.filter((file) => file.priority > 0).map((file) => file.index),
+    [0],
+  );
+  assert.ok(qb.files.every((file) => file.priority === (file.index === 0 ? 1 : 0)));
+  assert.deepEqual(qb.priorities[0], {
+    id: files
+      .slice(1)
+      .map((file) => file.index)
+      .join("|"),
+    priority: "0",
+  });
+  assert.deepEqual(qb.priorities[1], { id: "0", priority: "1" });
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])], [0]);
+});
+
+test("explicit episode selections accumulate on the same torrent hash without deselecting", async () => {
+  const db = new MemoryDB("tv");
+  await stageSeasonPackAuthorized(db, "accumulate-pack");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready(seasonPackFiles(), "stoppedDL");
+  await staging.reconcile();
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])], [0]);
+
+  const request = db.requests.get(REQ)!;
+  request.units = [2];
+  db.assets.get(ASSET)!.unit = 2;
+  const step = db.steps.get(ASSET)!;
+  step.state = STAGING.preparing;
+  step.progress = 0;
+  step.error = null;
+  step.changed = db.tick();
+  qb.setState("stoppedDL");
+  const before = qb.starts;
+  await staging.reconcile();
+
+  assert.equal(qb.starts, before + 1);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  assert.deepEqual(
+    qb.files.filter((file) => file.priority > 0).map((file) => file.index),
+    [0, 1],
+  );
+  assert.ok(qb.files.every((file) => file.priority === (file.index <= 1 ? 1 : 0)));
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])].sort((a, b) => a - b), [0, 1]);
+  const secondStart = qb.priorities.slice(-2);
+  assert.ok(
+    !secondStart.some((entry) => entry.id === "0" && entry.priority === "0"),
+    "Episode 01 must not be deselected",
+  );
+  assert.ok(secondStart.some((entry) => entry.id === "0|1" && entry.priority === "1"));
 });
 
 test("stage command authorizes a Telegram TV season-pack episode discovery once without standing trust", async () => {
