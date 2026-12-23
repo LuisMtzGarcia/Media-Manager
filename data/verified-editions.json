@@ -129,6 +129,22 @@
       "url": "https://openlibrary.org/books/OL2262402M",
       "checked": "2026-12-23",
       "note": "Iron Man: Crash (1988) single-volume Marvel graphic novel, 72 pages"
+    },
+    {
+      "id": "viz-yuyu-volumes",
+      "role": "publisher",
+      "publisher": "VIZ Media",
+      "url": "https://www.viz.com/yuyu-hakusho",
+      "checked": "2026-12-23",
+      "note": "English 19-volume release dates and edition numbering"
+    },
+    {
+      "id": "wikipedia-yuyu-chapters",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/List_of_YuYu_Hakusho_chapters",
+      "checked": "2026-12-23",
+      "note": "Volume chapter boundaries excluding the Two Shots bonus; original serialized chapters 1-175"
     }
   ],
   "series": [
@@ -137,7 +153,10 @@
       "name": "Kagurabachi",
       "year": 2023,
       "kind": "manga",
-      "provenance": ["viz-kagurabachi-volumes", "wikipedia-kagurabachi-chapters"],
+      "provenance": [
+        "viz-kagurabachi-volumes",
+        "wikipedia-kagurabachi-chapters"
+      ],
       "checked": "2026-12-22",
       "editions": [
         {
@@ -237,7 +256,10 @@
       "name": "Alias",
       "year": 2001,
       "kind": "comic",
-      "provenance": ["marvel-comics-publisher", "wikipedia-alias-collected"],
+      "provenance": [
+        "marvel-comics-publisher",
+        "wikipedia-alias-collected"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -280,7 +302,10 @@
       "name": "Daredevil: Born Again",
       "year": 1986,
       "kind": "comic",
-      "provenance": ["marvel-comics-publisher", "wikipedia-born-again-issues"],
+      "provenance": [
+        "marvel-comics-publisher",
+        "wikipedia-born-again-issues"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -301,7 +326,10 @@
       "name": "Y: The Last Man",
       "year": 2002,
       "kind": "comic",
-      "provenance": ["dc-comics-publisher", "wikipedia-y-last-man-collected"],
+      "provenance": [
+        "dc-comics-publisher",
+        "wikipedia-y-last-man-collected"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -421,7 +449,10 @@
       "name": "The Walking Dead",
       "year": 2003,
       "kind": "comic",
-      "provenance": ["image-comics-publisher", "wikipedia-walking-dead-collected"],
+      "provenance": [
+        "image-comics-publisher",
+        "wikipedia-walking-dead-collected"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -453,7 +484,10 @@
       "name": "Batman: Year 100",
       "year": 2006,
       "kind": "comic",
-      "provenance": ["dc-comics-publisher", "wikipedia-batman-year-100"],
+      "provenance": [
+        "dc-comics-publisher",
+        "wikipedia-batman-year-100"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -474,7 +508,10 @@
       "name": "Spider-Man: Quality of Life",
       "year": 2002,
       "kind": "comic",
-      "provenance": ["marvel-comics-publisher", "spiderfan-quality-of-life-issues"],
+      "provenance": [
+        "marvel-comics-publisher",
+        "spiderfan-quality-of-life-issues"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -495,7 +532,10 @@
       "name": "U.S. War Machine 2.0",
       "year": 2003,
       "kind": "comic",
-      "provenance": ["marvel-comics-publisher", "wikipedia-us-war-machine-2"],
+      "provenance": [
+        "marvel-comics-publisher",
+        "wikipedia-us-war-machine-2"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -516,7 +556,10 @@
       "name": "Saviour",
       "year": 1989,
       "kind": "comic",
-      "provenance": ["trident-comics-gcd", "wikipedia-saviour-issues"],
+      "provenance": [
+        "trident-comics-gcd",
+        "wikipedia-saviour-issues"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -537,7 +580,10 @@
       "name": "Batman: Digital Justice",
       "year": 1990,
       "kind": "comic",
-      "provenance": ["dc-comics-publisher", "wikipedia-batman-digital-justice"],
+      "provenance": [
+        "dc-comics-publisher",
+        "wikipedia-batman-digital-justice"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -558,7 +604,10 @@
       "name": "Iron Man: Crash",
       "year": 1988,
       "kind": "comic",
-      "provenance": ["marvel-comics-publisher", "openlibrary-iron-man-crash"],
+      "provenance": [
+        "marvel-comics-publisher",
+        "openlibrary-iron-man-crash"
+      ],
       "checked": "2026-12-23",
       "editions": [
         {
@@ -571,6 +620,209 @@
           "start": 1,
           "end": 1,
           "released": "1988-09-01"
+        }
+      ]
+    },
+    {
+      "title": "mangabaka:5380",
+      "name": "Yu Yu Hakusho",
+      "year": 1990,
+      "kind": "manga",
+      "provenance": [
+        "viz-yuyu-volumes",
+        "wikipedia-yuyu-chapters"
+      ],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "viz-en-v01",
+          "format": "volume",
+          "volume": 1,
+          "language": "en",
+          "quality": 90,
+          "start": 1,
+          "end": 8,
+          "released": "2003-05-01"
+        },
+        {
+          "id": "viz-en-v02",
+          "format": "volume",
+          "volume": 2,
+          "language": "en",
+          "quality": 90,
+          "start": 9,
+          "end": 17,
+          "released": "2003-10-22"
+        },
+        {
+          "id": "viz-en-v03",
+          "format": "volume",
+          "volume": 3,
+          "language": "en",
+          "quality": 90,
+          "start": 18,
+          "end": 26,
+          "released": "2004-01-21"
+        },
+        {
+          "id": "viz-en-v04",
+          "format": "volume",
+          "volume": 4,
+          "language": "en",
+          "quality": 90,
+          "start": 27,
+          "end": 35,
+          "released": "2004-05-19"
+        },
+        {
+          "id": "viz-en-v05",
+          "format": "volume",
+          "volume": 5,
+          "language": "en",
+          "quality": 90,
+          "start": 36,
+          "end": 45,
+          "released": "2004-10-12"
+        },
+        {
+          "id": "viz-en-v06",
+          "format": "volume",
+          "volume": 6,
+          "language": "en",
+          "quality": 90,
+          "start": 46,
+          "end": 55,
+          "released": "2005-02-01"
+        },
+        {
+          "id": "viz-en-v07",
+          "format": "volume",
+          "volume": 7,
+          "language": "en",
+          "quality": 90,
+          "start": 56,
+          "end": 63,
+          "released": "2005-06-08"
+        },
+        {
+          "id": "viz-en-v08",
+          "format": "volume",
+          "volume": 8,
+          "language": "en",
+          "quality": 90,
+          "start": 64,
+          "end": 72,
+          "released": "2005-10-10"
+        },
+        {
+          "id": "viz-en-v09",
+          "format": "volume",
+          "volume": 9,
+          "language": "en",
+          "quality": 90,
+          "start": 73,
+          "end": 81,
+          "released": "2006-04-04"
+        },
+        {
+          "id": "viz-en-v10",
+          "format": "volume",
+          "volume": 10,
+          "language": "en",
+          "quality": 90,
+          "start": 82,
+          "end": 91,
+          "released": "2006-08-01"
+        },
+        {
+          "id": "viz-en-v11",
+          "format": "volume",
+          "volume": 11,
+          "language": "en",
+          "quality": 90,
+          "start": 92,
+          "end": 100,
+          "released": "2006-12-05"
+        },
+        {
+          "id": "viz-en-v12",
+          "format": "volume",
+          "volume": 12,
+          "language": "en",
+          "quality": 90,
+          "start": 101,
+          "end": 109,
+          "released": "2007-05-01"
+        },
+        {
+          "id": "viz-en-v13",
+          "format": "volume",
+          "volume": 13,
+          "language": "en",
+          "quality": 90,
+          "start": 110,
+          "end": 118,
+          "released": "2007-10-07"
+        },
+        {
+          "id": "viz-en-v14",
+          "format": "volume",
+          "volume": 14,
+          "language": "en",
+          "quality": 90,
+          "start": 119,
+          "end": 128,
+          "released": "2008-02-05"
+        },
+        {
+          "id": "viz-en-v15",
+          "format": "volume",
+          "volume": 15,
+          "language": "en",
+          "quality": 90,
+          "start": 129,
+          "end": 138,
+          "released": "2008-07-01"
+        },
+        {
+          "id": "viz-en-v16",
+          "format": "volume",
+          "volume": 16,
+          "language": "en",
+          "quality": 90,
+          "start": 139,
+          "end": 148,
+          "released": "2008-12-02"
+        },
+        {
+          "id": "viz-en-v17",
+          "format": "volume",
+          "volume": 17,
+          "language": "en",
+          "quality": 90,
+          "start": 149,
+          "end": 158,
+          "released": "2009-05-05"
+        },
+        {
+          "id": "viz-en-v18",
+          "format": "volume",
+          "volume": 18,
+          "language": "en",
+          "quality": 90,
+          "start": 159,
+          "end": 167,
+          "released": "2009-10-06"
+        },
+        {
+          "id": "viz-en-v19",
+          "format": "volume",
+          "volume": 19,
+          "language": "en",
+          "quality": 90,
+          "start": 168,
+          "end": 175,
+          "released": "2010-03-02"
         }
       ]
     }
