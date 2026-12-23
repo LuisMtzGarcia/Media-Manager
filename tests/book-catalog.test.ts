@@ -378,6 +378,9 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:daredevil-man-without-fear-1993",
         "comic:batman-the-impostor-2021",
         "comic:spider-man-blue-2002",
+        "comic:batman-arkham-asylum-1989",
+        "comic:violent-cases-1987",
+        "comic:black-orchid-1988",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
@@ -875,6 +878,95 @@ test("curated publisher-verified books keep exact edition scopes and ongoing bou
     "The Last Starfighter Mad Cave",
   ]) {
     assert.equal(searchCuratedComics(query)[0]?.id, "comic:last-starfighter-2026", query);
+  }
+});
+
+test("curated Gaiman and McKean one-shots and Black Orchid keep verified finite contents", () => {
+  const byId = new Map(curatedComicTitles().map((comic) => [comic.id, comic]));
+  assert.deepEqual(byId.get("comic:batman-arkham-asylum-1989"), {
+    id: "comic:batman-arkham-asylum-1989",
+    name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+    year: 1989,
+    kind: "comic",
+    aliases: [
+      "Batman: Arkham Asylum",
+      "Batman Arkham Asylum",
+      "Batman: Arkham Asylum - A Serious House on Serious Earth",
+      "Arkham Asylum: A Serious House on Serious Earth",
+      "Arkham Asylum",
+    ],
+    finished: true,
+    released: 1,
+  });
+  assert.deepEqual(byId.get("comic:violent-cases-1987"), {
+    id: "comic:violent-cases-1987",
+    name: "Violent Cases",
+    year: 1987,
+    kind: "comic",
+    aliases: ["Violent Cases Neil Gaiman", "Violent Cases Gaiman McKean"],
+    finished: true,
+    released: 1,
+  });
+  assert.deepEqual(byId.get("comic:black-orchid-1988"), {
+    id: "comic:black-orchid-1988",
+    name: "Black Orchid",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Black Orchid Neil Gaiman", "Black Orchid Gaiman McKean", "Black Orchid DC"],
+    finished: true,
+    released: 3,
+  });
+  for (const query of [
+    "Batman: Arkham Asylum – A Serious House on Serious Earth",
+    "Batman: Arkham Asylum - A Serious House on Serious Earth",
+    "Batman Arkham Asylum A Serious House on Serious Earth",
+    "Batman: Arkham Asylum",
+    "Arkham Asylum",
+  ]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:batman-arkham-asylum-1989", query);
+  }
+  for (const query of ["Violent Cases", "Violent Cases Neil Gaiman", "Violent Cases Gaiman McKean"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:violent-cases-1987", query);
+  }
+  for (const query of ["Black Orchid", "Black Orchid Gaiman McKean", "Black Orchid DC"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:black-orchid-1988", query);
+  }
+  for (const query of [
+    "Batman: Arkham Asylum 2",
+    "Violent Cases 1988",
+    "Black Orchid 2",
+    "Black Orchid 1989",
+  ]) {
+    assert.ok(
+      !searchCuratedComics(query).some((title) =>
+        [
+          "comic:batman-arkham-asylum-1989",
+          "comic:violent-cases-1987",
+          "comic:black-orchid-1988",
+        ].includes(title.id),
+      ),
+      query,
+    );
+  }
+  const titles = curatedComicTitles();
+  const arkham = titles.find((t) => t.id === "comic:batman-arkham-asylum-1989");
+  const violent = titles.find((t) => t.id === "comic:violent-cases-1987");
+  const orchid = titles.find((t) => t.id === "comic:black-orchid-1988");
+  assert.ok(arkham && violent && orchid);
+  assert.deepEqual(sample(arkham, 1, true), [1]);
+  assert.deepEqual(sample(violent, 1, true), [1]);
+  assert.deepEqual(sample(orchid, 1, true), [1, 2, 3]);
+  for (const [query, id] of [
+    ["Download Batman: Arkham Asylum 1989 comic", "comic:batman-arkham-asylum-1989"],
+    ["Download Violent Cases 1987 comic", "comic:violent-cases-1987"],
+    ["Download Black Orchid 1988 comic", "comic:black-orchid-1988"],
+    ["Download Black Orchid comic", "comic:black-orchid-1988"],
+  ] as const) {
+    assert.deepEqual(
+      resolve(query, titles).map((t) => t.id),
+      [id],
+      query,
+    );
   }
 });
 

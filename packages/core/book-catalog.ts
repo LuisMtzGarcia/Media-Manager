@@ -410,6 +410,50 @@ const curatedComics: BookTitle[] = [
     finished: true,
     released: 6,
   },
+  // - Batman: Arkham Asylum – A Serious House on Serious Earth (DC, 1989):
+  //   single original graphic novel written by Grant Morrison and painted by
+  //   Dave McKean. https://en.wikipedia.org/wiki/Arkham_Asylum:_A_Serious_House_on_Serious_Earth
+  //   and https://www.dc.com/graphic-novels/batman-arkham-asylum-a-serious-house-on-serious-earth
+  //   describe one 1989 graphic novel with no serialized issues.
+  {
+    id: "comic:batman-arkham-asylum-1989",
+    name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+    year: 1989,
+    kind: "comic",
+    aliases: [
+      "Batman: Arkham Asylum",
+      "Batman Arkham Asylum",
+      "Batman: Arkham Asylum - A Serious House on Serious Earth",
+      "Arkham Asylum: A Serious House on Serious Earth",
+      "Arkham Asylum",
+    ],
+    finished: true,
+    released: 1,
+  },
+  // - Violent Cases (1987): single original graphic novel by Neil Gaiman and
+  //   Dave McKean, first published by Escape Books in 1987.
+  //   https://en.wikipedia.org/wiki/Violent_Cases
+  {
+    id: "comic:violent-cases-1987",
+    name: "Violent Cases",
+    year: 1987,
+    kind: "comic",
+    aliases: ["Violent Cases Neil Gaiman", "Violent Cases Gaiman McKean"],
+    finished: true,
+    released: 1,
+  },
+  // - Black Orchid (DC, 1988-1989): three-issue miniseries written by Neil
+  //   Gaiman and painted by Dave McKean, published December 1988-February 1989.
+  //   https://en.wikipedia.org/wiki/Black_Orchid_(comics)
+  {
+    id: "comic:black-orchid-1988",
+    name: "Black Orchid",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Black Orchid Neil Gaiman", "Black Orchid Gaiman McKean", "Black Orchid DC"],
+    finished: true,
+    released: 3,
+  },
 ];
 
 function cloneBook(t: BookTitle): BookTitle {
