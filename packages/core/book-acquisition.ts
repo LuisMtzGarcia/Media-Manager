@@ -16,7 +16,7 @@ import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
-import { PixelDrain, QBittorrent, resume, selectPack } from "./transfer";
+import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
 import type { Job } from "./search";
 
 export type BookKind = "comic" | "manga";
@@ -934,10 +934,11 @@ export class BookAcquisition {
   }
 
   private async pixelInfo(id: string): Promise<PixelInfo> {
-    const response = await this.http("https://pixeldrain.com/api/file/" + id + "/info", {
-      redirect: "error",
-      signal: AbortSignal.timeout(10000),
-    });
+    const response = await pixelDrainFetch(
+      this.http,
+      "https://pixeldrain.com/api/file/" + id + "/info",
+      { signal: AbortSignal.timeout(10000) },
+    );
     const info = JSON.parse((await bounded(response, 65536)).toString()) as Record<string, unknown>;
     if (info.abuse_type || info.availability === "unavailable") throw Error("PROVIDER_REFUSED");
     const sha256 = typeof info.hash_sha256 === "string" ? info.hash_sha256.toLowerCase() : "";
@@ -1033,14 +1034,30 @@ export class BookAcquisition {
           if (
             signal.aborted ||
             e === undefined ||
-            (e instanceof Error && ["RATE_LIMIT", "SIZE_LIMIT", "UNSAFE_PATH"].includes(e.message))
+            (e instanceof Error &&
+              [
+                "RATE_LIMIT",
+                "SIZE_LIMIT",
+                "UNSAFE_PATH",
+                "PIXELDRAIN_AUTH",
+                "PIXELDRAIN_REDIRECT",
+              ].includes(e.message))
           )
             throw e;
           last = e;
         }
       }
       if (invalid && !last) throw Error("BAD_MANIFEST");
-      if (last instanceof Error && ["BAD_MANIFEST", "CHECKSUM", "QUARANTINED"].includes(last.message))
+      if (
+        last instanceof Error &&
+        [
+          "BAD_MANIFEST",
+          "CHECKSUM",
+          "QUARANTINED",
+          "PIXELDRAIN_AUTH",
+          "PIXELDRAIN_REDIRECT",
+        ].includes(last.message)
+      )
         throw last;
       throw Error("TRANSFER_INTERRUPTED");
     } finally {

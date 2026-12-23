@@ -3280,3 +3280,111 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
     assert.equal(inspected.info.LanguageISO, "en");
   });
 });
+
+test("GetComics PixelDrain sends optional local bearer auth and fails closed on auth or redirect", async () => {
+  const previous = process.env.PIXELDRAIN_API_KEY;
+  const key = "synthetic-pd-book-key";
+  try {
+    process.env.PIXELDRAIN_API_KEY = key;
+    const generated = catalog.find((entry) => entry.id === "demo")!;
+    const book = await generateBook(generated, 1);
+    const normalized = await normalizeBook(book, comicTitle, 1, true);
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+      bytes: 2048,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const seen: { url: string; authorization: string | null; redirect?: RequestRedirect }[] = [];
+    const http = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const authorization = headers.get("authorization");
+      assert.equal(authorization, "Bearer " + key);
+      seen.push({ url, authorization, redirect: init?.redirect });
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: digest(book),
+        });
+      return new Response(book, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    };
+    {
+      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const files = new Map<string, Buffer>();
+      const { storage, published } = virtualStorage(files);
+      const acquisition = new BookAcquisition(
+        fixture.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      await withVirtualFs(files, async () => {
+        assert.equal(
+          await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          "bound",
+        );
+      });
+      assert.deepEqual(
+        seen.map((call) => [call.url, call.redirect]),
+        [
+          ["https://pixeldrain.com/api/file/Abcd1234/info", "error"],
+          ["https://pixeldrain.com/api/file/Abcd1234", "error"],
+        ],
+      );
+      assert.deepEqual(
+        published.map((item) => item.name),
+        [digest(normalized) + ".cbz"],
+      );
+    }
+    for (const mode of ["auth", "redirect"] as const) {
+      let calls = 0;
+      const failing = async (_input: string | URL | Request, init?: RequestInit) => {
+        calls++;
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + key);
+        if (mode === "auth") return new Response("denied", { status: 401 });
+        return new Response("", { status: 302, headers: { location: "https://evil.example/x" } });
+      };
+      const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+      const files = new Map<string, Buffer>();
+      const { storage, published, quarantine } = virtualStorage(files);
+      const acquisition = new BookAcquisition(
+        fixture.state,
+        storage,
+        undefined,
+        failing as unknown as typeof fetch,
+      );
+      await withVirtualFs(files, async () => {
+        await assert.rejects(
+          acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          (error: Error) => {
+            assert.match(
+              error.message,
+              mode === "auth" ? /PIXELDRAIN_AUTH/ : /PIXELDRAIN_REDIRECT/,
+            );
+            assert.ok(!error.message.includes(key));
+            return true;
+          },
+        );
+      });
+      assert.equal(calls, 1);
+      assert.equal(published.length, 0);
+      assert.equal(quarantine.length, 0);
+      assert.equal(fixture.sources.length, 0);
+      assert.equal(fixture.asset.state, "needs_source");
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
+    else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});

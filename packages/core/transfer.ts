@@ -18,8 +18,41 @@ export interface Candidate {
   dv?: boolean;
   original?: boolean;
 }
+export function pixelDrainAuth() {
+  const raw = process.env.PIXELDRAIN_API_KEY;
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const key = raw.trim();
+  if (/[\r\n]/.test(key)) throw Error("PIXELDRAIN_AUTH");
+  return "Bearer " + key;
+}
+export function pixelDrainHeaders(extra: Record<string, string> = {}) {
+  const auth = pixelDrainAuth();
+  return { ...extra, ...(auth ? { Authorization: auth } : {}) };
+}
+export async function pixelDrainFetch(
+  http: typeof fetch,
+  url: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const headers = pixelDrainHeaders(
+    init.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)
+      ? (init.headers as Record<string, string>)
+      : {},
+  );
+  const response = await http(url, { ...init, headers, redirect: "error" });
+  if (response.status === 401 || response.status === 403) {
+    await response.body?.cancel();
+    throw Error("PIXELDRAIN_AUTH");
+  }
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel();
+    throw Error("PIXELDRAIN_REDIRECT");
+  }
+  return response;
+}
 export function rank(items: Candidate[], kind: Kind) {
   const anime = kind === "anime" || kind === "animeMovie";
+  const drift = pixelDrainAuth() ? 100 : 50;
   function score(c: Candidate) {
     return (
       c.quality +
@@ -27,7 +60,7 @@ export function rank(items: Candidate[], kind: Kind) {
       Number(!!c.original) * 500 +
       Number(anime && c.language === "ja") * 2000 +
       Number(!!c.dv && !anime) * 100 +
-      Number(c.source === "pixeldrain") * 50
+      Number(c.source === "pixeldrain") * drift
     );
   }
   return items
@@ -79,8 +112,7 @@ export class PixelDrain implements Source {
     this.url = "https://pixeldrain.com/api/file/" + id;
   }
   async inspect() {
-    const res = await this.http(this.url + "/info", {
-      redirect: "error",
+    const res = await pixelDrainFetch(this.http, this.url + "/info", {
       signal: AbortSignal.timeout(10000),
     });
     const info = JSON.parse((await bounded(res, 65536)).toString());
@@ -88,10 +120,9 @@ export class PixelDrain implements Source {
     return { name: String(info.name), bytes: Number(info.size) };
   }
   range(start: number, signal: AbortSignal) {
-    return this.http(this.url, {
+    return pixelDrainFetch(this.http, this.url, {
       headers: start ? { Range: "bytes=" + start + "-" } : {},
       signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-      redirect: "error",
     });
   }
 }
@@ -112,7 +143,18 @@ export async function resume(
     throw Error("SIZE_LIMIT");
   if (n === total) return;
   const res = await source.range(n, signal);
-  if (res.status === 429) throw Error("RATE_LIMIT");
+  if (res.status === 429) {
+    await res.body?.cancel();
+    throw Error("RATE_LIMIT");
+  }
+  if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel();
+    throw Error("PIXELDRAIN_AUTH");
+  }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    throw Error("PIXELDRAIN_REDIRECT");
+  }
   if (
     !res.body ||
     (n === 0
@@ -203,7 +245,14 @@ export async function authorizedBook(
         if (
           signal.aborted ||
           e === undefined ||
-          (e instanceof Error && ["RATE_LIMIT", "SIZE_LIMIT", "UNSAFE_PATH"].includes(e.message))
+          (e instanceof Error &&
+            [
+              "RATE_LIMIT",
+              "SIZE_LIMIT",
+              "UNSAFE_PATH",
+              "PIXELDRAIN_AUTH",
+              "PIXELDRAIN_REDIRECT",
+            ].includes(e.message))
         )
           throw e;
         if (src === sources.slice(0, 3).at(-1)) throw Error("TRANSFER_INTERRUPTED");

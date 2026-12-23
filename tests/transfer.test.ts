@@ -61,6 +61,139 @@ test("pack traversal and executable rejection, exact selection and ranking polic
   assert.equal(rank(items, "anime")[0], x);
   assert.equal(rank(items, "movie")[0].remux, true);
 });
+test("optional PixelDrain bearer auth applies to info and file resume, preserving anonymous mode", async () => {
+  const previous = process.env.PIXELDRAIN_API_KEY;
+  try {
+    delete process.env.PIXELDRAIN_API_KEY;
+    const seen: { url: string; headers: Record<string, string>; redirect?: RequestRedirect }[] = [];
+    const anonymous = new PixelDrain("Abcd1234", async (input, init) => {
+      const url = String(input);
+      const headers = Object.fromEntries(new Headers(init?.headers).entries());
+      seen.push({ url, headers, redirect: init?.redirect });
+      if (url.endsWith("/info")) return Response.json({ name: "comic.cbz", size: 4 });
+      return new Response("abcd", { status: 200 });
+    });
+    assert.deepEqual(await anonymous.inspect(), { name: "comic.cbz", bytes: 4 });
+    const anonBody = await anonymous.range(0, signal);
+    assert.equal(await anonBody.text(), "abcd");
+    assert.ok(seen.every((call) => !("authorization" in call.headers)));
+    assert.ok(seen.every((call) => call.redirect === "error"));
+
+    process.env.PIXELDRAIN_API_KEY = "synthetic-pd-key-123";
+    const authorizedSeen: { url: string; headers: Record<string, string>; redirect?: RequestRedirect }[] =
+      [];
+    const authorized = new PixelDrain("Abcd1234", async (input, init) => {
+      const url = String(input);
+      const headers = Object.fromEntries(new Headers(init?.headers).entries());
+      authorizedSeen.push({ url, headers, redirect: init?.redirect });
+      if (url.endsWith("/info")) return Response.json({ name: "comic.cbz", size: 4 });
+      const range = headers.range;
+      if (range === "bytes=2-")
+        return new Response("cd", {
+          status: 206,
+          headers: { "content-range": "bytes 2-3/4" },
+        });
+      return new Response("abcd", { status: 200 });
+    });
+    assert.deepEqual(await authorized.inspect(), { name: "comic.cbz", bytes: 4 });
+    let data = "ab";
+    const part = {
+      length: async () => data.length,
+      append: async (bytes: Uint8Array) => {
+        data += Buffer.from(bytes).toString();
+      },
+    };
+    await resume(authorized, part, 4, signal, progress);
+    assert.equal(data, "abcd");
+    assert.deepEqual(
+      authorizedSeen.map((call) => [
+        call.url,
+        call.headers.authorization,
+        call.headers.range,
+        call.redirect,
+      ]),
+      [
+        [
+          "https://pixeldrain.com/api/file/Abcd1234/info",
+          "Bearer synthetic-pd-key-123",
+          undefined,
+          "error",
+        ],
+        ["https://pixeldrain.com/api/file/Abcd1234", "Bearer synthetic-pd-key-123", "bytes=2-", "error"],
+      ],
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
+    else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
+test("PixelDrain auth and redirect failures fail closed without fallback or key exposure", async () => {
+  const previous = process.env.PIXELDRAIN_API_KEY;
+  const key = "synthetic-secret-key-never-log";
+  try {
+    process.env.PIXELDRAIN_API_KEY = key;
+    for (const status of [401, 403]) {
+      let calls = 0;
+      const src = new PixelDrain("Abcd1234", async (_input, init) => {
+        calls++;
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + key);
+        return new Response("denied", { status });
+      });
+      await assert.rejects(src.inspect(), (error: Error) => {
+        assert.match(error.message, /PIXELDRAIN_AUTH/);
+        assert.ok(!error.message.includes(key));
+        return true;
+      });
+      assert.equal(calls, 1);
+      let rangeCalls = 0;
+      const ranged = new PixelDrain("Abcd1234", async () => {
+        rangeCalls++;
+        return new Response("denied", { status });
+      });
+      await assert.rejects(
+        resume(ranged, { length: async () => 0, append: async () => {} }, 4, signal, progress),
+        /PIXELDRAIN_AUTH/,
+      );
+      assert.equal(rangeCalls, 1);
+    }
+    const redirected = new PixelDrain(
+      "Abcd1234",
+      async () => new Response("", { status: 302, headers: { location: "https://evil.example/x" } }),
+    );
+    await assert.rejects(redirected.inspect(), /PIXELDRAIN_REDIRECT/);
+    await assert.rejects(redirected.range(0, signal), /PIXELDRAIN_REDIRECT/);
+    process.env.PIXELDRAIN_API_KEY = "bad\r\nheader";
+    await assert.rejects(new PixelDrain("Abcd1234").inspect(), /PIXELDRAIN_AUTH/);
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
+    else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
+test("authorized PixelDrain wins comparable eligible source ranking while anonymous stays neutral", () => {
+  const previous = process.env.PIXELDRAIN_API_KEY;
+  try {
+    const candidates = [
+      { name: "local.mkv", bytes: 1000, source: "local", allowed: true, quality: 1050 },
+      { name: "pixeldrain.mkv", bytes: 1000, source: "pixeldrain", allowed: true, quality: 1000 },
+    ];
+    delete process.env.PIXELDRAIN_API_KEY;
+    assert.deepEqual(
+      rank(candidates, "tv").map((item) => item.name),
+      ["local.mkv", "pixeldrain.mkv"],
+    );
+    process.env.PIXELDRAIN_API_KEY = "synthetic-key";
+    assert.deepEqual(
+      rank(candidates, "tv").map((item) => item.name),
+      ["pixeldrain.mkv", "local.mkv"],
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
+    else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
 test("qBittorrent magnet and torrent submissions are stopped and scoped", async () => {
   const old = process.env.QBIT_SID;
   process.env.QBIT_SID = "test";
