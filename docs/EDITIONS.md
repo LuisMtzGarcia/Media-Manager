@@ -7,7 +7,7 @@
 3. Edition-matching releases (when a preferred edition is set), ranked by technical priority
 4. Non-matching releases, ranked by technical priority
 
-Within a band, technical priority is: 4K HDR first, then everything below 4K HDR ranked by bitrate (file size as proxy).
+Within a band, technical priority is: Criterion 4K > Criterion (non-4K) > 4K HDR Dolby Vision (DoVi/DV/Dolby Vision tags) > 4K HDR (HDR10) > bitrate (file size as proxy). After quality (and audio-preferences/cut tiebreaks), seeder count is graded: more seeders win ties, while zero-seeder releases stay last regardless of quality.
 
 Criterion is the absolute pinnacle. If a Criterion edition exists, no edition research is needed and it outranks everything else, including an edition-matching 4K HDR release.
 
