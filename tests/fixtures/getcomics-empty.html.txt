@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>You searched for ZzqxwvNoSuchComic123 &#8211; GetComics</title>
+</head>
+<body>
+<header class="cover cover-search"><div class="cover-content wrapper"><h1 class="search-title">Search Result</h1><form role="search" method="get" class="cover-search" action="https://getcomics.org/"><input type="text" name="s" class="query" value="ZzqxwvNoSuchComic123" autocomplete="off"></form><span class="cover-article-count">0 Articles </span></div></header>
+<section class="page-container wrapper"><section class="post-list"><nav class="pagination pagination-noresults"><span class="pagination-button"><svg class="svg svg-stroke" viewBox="0 0 24 24" width="24" xmlns="http://www.w3.org/2000/svg"><path d="M18 6L6 18M6 6l12 12"/></svg>No Result: Please try another search query.</span></nav></section></section>
+</body>
+</html>

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<title>You searched for Batman &#8211; Page 1 of 3 &#8211; GetComics</title>
+</head>
+<body>
+<section class="post-list">
+<article id="post-414032" class="post-414032 post type-post status-publish format-standard has-post-thumbnail hentry category-dc tag-batman tag-dc-comics tag-non-0-day tag-tpb">
+<div class="post-header-image"><a href="https://getcomics.org/dc/batman-faces-tpb-1995/"><img src="https://i0.wp.com/getcomics.org/share/uploads/2026/12/Batman-Faces-TPB-1995.jpg?fit=400%2C617&amp;ssl=1" alt="Batman &#8211; Faces (TPB) (1995)"></a></div>
+<div class="post-info"><a class="post-category category-fade" style="background:#7fbb00;" data-category-color="#7fbb00" href="https://getcomics.org/cat/dc/">DC Comics</a><h1 class="post-title"><a href="https://getcomics.org/dc/batman-faces-tpb-1995/">Batman &#8211; Faces (TPB) (1995)</a></h1><p class="post-excerpt"><p style="text-align: center;"><strong>Year : </strong>1995 | <strong>Size :</strong> 91 MB</p>When District Attorney Harvey Dent's face was forever deformed by a vial of acid, his mind was also fractured and the...</p><ul class="post-meta"><li class="post-meta-comments post-meta-align-left"><a href="https://getcomics.org/dc/batman-faces-tpb-1995/#comments"><svg class="svg svg-stroke" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8z"/></svg>0</a></li><li class="post-meta-likes post-meta-align-left"></li><li class="post-meta-date post-meta-align-right"><a href="https://getcomics.org/dc/batman-faces-tpb-1995/"><time datetime="2026-12-21">1 day ago</time></a></li></ul></div>
+</article>
+<article id="post-415001" class="post-415001 post type-post status-publish format-standard has-post-thumbnail hentry category-dc tag-absolute-batman tag-batman">
+<div class="post-header-image"><a href="https://getcomics.org/dc/absolute-batman-25-2026/"><img src="https://i0.wp.com/getcomics.org/share/uploads/2026/12/Absolute-Batman-25.jpg?fit=400%2C617&amp;ssl=1" alt="Absolute Batman #25 (2026)"></a></div>
+<div class="post-info"><a class="post-category category-fade" style="background:#7fbb00;" data-category-color="#7fbb00" href="https://getcomics.org/cat/dc/">DC Comics</a><h1 class="post-title"><a href="https://getcomics.org/dc/absolute-batman-25-2026/">Absolute Batman #25 (2026)</a></h1><p class="post-excerpt"><p style="text-align: center;"><strong>Year : </strong>2026 | <strong>Size :</strong> 59 MB</p></p><ul class="post-meta"><li class="post-meta-date post-meta-align-right"><a href="https://getcomics.org/dc/absolute-batman-25-2026/"><time datetime="2026-12-18">4 days ago</time></a></li></ul></div>
+</article>
+</section>
+</body>
+</html>

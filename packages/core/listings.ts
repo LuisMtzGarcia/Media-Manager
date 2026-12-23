@@ -48,7 +48,12 @@ function size(s: string) {
 }
 export function page(provider: string, ref: string) {
   if (provider === "nyaa" && /^\/view\/\d+$/.test(ref)) return "https://nyaa.si" + ref;
-  if (provider === "getcomics" && /^\/[a-z0-9-]+\/[a-z0-9-]+\/?$/i.test(ref))
+  // /dls/ is a direct-download button target, never an article detail path.
+  if (
+    provider === "getcomics" &&
+    /^\/[a-z0-9-]+\/[a-z0-9-]+\/?$/i.test(ref) &&
+    !/^\/dls\//i.test(ref)
+  )
     return "https://getcomics.org" + ref;
   throw Error("UNSAFE_PAGE");
 }
@@ -56,7 +61,13 @@ function post(provider: string, url: string, name: string, bytes?: number): Hit 
   const root = provider === "nyaa" ? "https://nyaa.si" : "https://getcomics.org";
   if (!URL.canParse(url, root) || !name) throw Error("LAYOUT_CHANGED");
   const u = new URL(url, root);
-  if (u.origin !== root || u.username || u.password || page(provider, u.pathname) !== root + u.pathname)
+  let expected: string | undefined;
+  try {
+    expected = page(provider, u.pathname);
+  } catch {
+    expected = undefined;
+  }
+  if (u.origin !== root || u.username || u.password || expected !== root + u.pathname)
     throw Error("LAYOUT_CHANGED");
   return { provider, ref: u.pathname, name, bytes };
 }
@@ -93,11 +104,17 @@ export function rss(provider: "getcomics" | "nyaa", body: string, category?: str
   });
 }
 export function html(provider: "getcomics" | "nyaa", body: string): Hit[] {
-  const nodes = walk(parse(body));
+  const documentNode = parse(body);
+  const nodes = walk(documentNode);
   const rows: Hit[] = [];
   for (const node of nodes) {
     if (provider === "getcomics" && node.tagName === "article") {
-      const heading = walk(node).find((n) => /^h[1-3]$/.test(n.tagName));
+      // Current GetComics search cards carry the title in h1.post-title > a.
+      // Prefer that heading, with a heading fallback for older captured pages.
+      const descendants = walk(node);
+      const heading =
+        descendants.find((n) => /^h[1-3]$/.test(n.tagName) && cls(n, "post-title")) ??
+        descendants.find((n) => /^h[1-3]$/.test(n.tagName));
       const link = heading && walk(heading).find((n) => n.tagName === "a");
       if (link) rows.push(post(provider, attr(link, "href"), plain(text(link)), size(text(node))));
     }
@@ -121,13 +138,14 @@ export function html(provider: "getcomics" | "nyaa", body: string): Hit[] {
       });
     }
   }
-  if (
-    !rows.length &&
-    !/no (?:results|posts|torrents)|nothing found|couldn.t find|no matches found/i.test(
-      text(parse(body)),
-    )
-  )
-    throw Error("LAYOUT_CHANGED");
+  // Current GetComics renders an explicit no-results page
+  // (nav.pagination-noresults, "No Result: Please try another search query.").
+  const empty =
+    nodes.some((n) => cls(n, "pagination-noresults")) ||
+    /no (?:results?|posts|torrents)|nothing found|couldn.t find|no matches found|please try another search query|\b0 articles?\b/i.test(
+      text(documentNode),
+    );
+  if (!rows.length && !empty) throw Error("LAYOUT_CHANGED");
   return rows.slice(0, 100);
 }
 export function details(h: Hit, body: string): Hit {
