@@ -2259,6 +2259,98 @@ test("anthology Nyaa pack offers accept only exact chapter files covering reques
   assert.deepEqual(collectionOffer.plan.coverage, [121]);
 });
 
+test("bare-number Nyaa manga chapters offer while ranges, packs, years and wrong titles stay rejected", () => {
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const single: Target = { data: title, season: 1, units: [121] };
+  const collection: Target = {
+    data: title,
+    season: 1,
+    units: Array.from({ length: 23 }, (_, index) => 121 + index),
+    mangaCollection: true,
+  };
+  const hash = "f".repeat(40);
+  const hit = (name: string, files?: string[]): Hit => ({
+    provider: "nyaa",
+    ref: "/view/9201",
+    name,
+    infoHash: hash,
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    ...(files ? { files } : {}),
+    bytes: 1024,
+  });
+  const accepted = [
+    "Kagurabachi 121",
+    "Kagurabachi - 121",
+    "Kagurabachi #121",
+    "Kagurabachi # 121",
+    "[Group] Kagurabachi 121 [English]",
+    "Kagurabachi 121 (2026) (Digital)",
+    "Kagurabachi (2023) 121",
+  ];
+  for (const name of accepted) {
+    const release = hit(name);
+    for (const target of [single, collection]) {
+      const [decision] = decide(target, [release]);
+      const offer = bookOffer(target, release, decision);
+      assert.ok(offer, name);
+      assert.equal(offer.unit, 121, name);
+      if (target.mangaCollection) assert.deepEqual(offer.plan.coverage, [121], name);
+      const promoted = bookDecision(target, decision);
+      assert.equal(promoted.outcome, "review", name);
+      assert.deepEqual(promoted.units, [121], name);
+    }
+  }
+  for (const [name, file] of [
+    ["Kagurabachi 121", "Kagurabachi 121.cbz"],
+    ["Kagurabachi - 121", "Kagurabachi - 121.cbz"],
+  ] as const) {
+    const release = hit(name, [file]);
+    for (const target of [single, collection]) {
+      const [decision] = decide(target, [release]);
+      const offer = bookOffer(target, release, decision);
+      assert.ok(offer, name);
+      assert.equal(offer.unit, 121, name);
+    }
+  }
+  for (const name of [
+    "Kagurabachi 121-122",
+    "Kagurabachi 121 + 122",
+    "Kagurabachi 121 & 122",
+    "Kagurabachi 121, 122",
+    "Kagurabachi 121 and 122",
+    "Kagurabachi 121 122",
+    "Kagurabachi 121.5",
+    "Kagurabachi 2026",
+    "Kagurabachi v01",
+    "Kagurabachi vol 1",
+    "Kagurabachi vol. 8-9",
+    "Kagurabachi Complete 121",
+    "Kagurabachi 121 Complete",
+    "Kagurabachi Batch 121",
+    "Kagurabachi 121 batch",
+    "Kagurabachi Gaiden 121",
+    "Other Manga 121",
+    "Kagurabachi 121 [Spanish]",
+  ]) {
+    const release = hit(name);
+    for (const target of [single, collection]) {
+      const [decision] = decide(target, [release]);
+      assert.equal(bookOffer(target, release, decision), undefined, name);
+    }
+  }
+  const wrongUnit = hit("Kagurabachi 122");
+  const [wrongUnitDecision] = decide(single, [wrongUnit]);
+  assert.equal(bookOffer(single, wrongUnit, wrongUnitDecision), undefined);
+});
+
 test("Searches approves one exact chapter from a mixed Nyaa pack without pack rights or trust", async () => {
   const packHash = "d".repeat(40);
   const pack: Hit = {
