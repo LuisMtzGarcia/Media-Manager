@@ -301,7 +301,7 @@ const COLLECTION_MARKERS: readonly [ComicCollectionKind, RegExp][] = [
   ["collection", /\b(?:collected\s+(?:edition|volume|editions)|collection|graphic\s+novels?|gn)\b/i],
 ];
 const COLLECTION_REJECT =
-  /\b(?:variants?|virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|colored|coloured|recolored|annuals?|specials?|one[-\s]?shots?|samples?|preview|prologues?|epilogues?|bonus|extras?|packs?|bundles?|lot|fan[-\s]?made)\b/i;
+  /\b(?:variants?|virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|colored|coloured|recolored|annuals?|specials?|one[-\s]?shots?|samples?|preview|prologues?|epilogues?|bonus|extras?|packs?|bundles?|lot)\b/i;
 const VOLUME_PATTERNS: readonly RegExp[] = [
   /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})\s*[-~]\s*(?:vol(?:ume)?|v)?\.?\s*#?0*(\d{1,4})(?!\d)/i,
   /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})(?!\d)/i,
@@ -369,6 +369,7 @@ function collectionResidual(text: string) {
     value = value.replace(new RegExp(pattern.source, "gi"), " ");
   }
   value = value
+    .replace(/\bfan[-\s]?made\b/gi, " ")
     .replace(/\(\s*\)/g, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ")
     .replace(/\b(?:digital|scan|scanned|cbz|cbr|zip|rar|7z)\b/gi, " ")

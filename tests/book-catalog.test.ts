@@ -1170,11 +1170,37 @@ test("strict-identity comic holds reject GetComics near-miss listings", () => {
     aliases: ["Batman The Impostor", "Batman: Impostor", "Batman Impostor Mattson Tomlin"],
     finished: true,
   };
-  // Real GetComics listings researched 2026-12-23: packs, fan-made editions,
-  // colored Deluxe versions, wrong runs (2011 Impostors / 2016 Savior), and a
+  // Real GetComics listings researched 2026-12-23: packs, colored Deluxe
+  // fan-made editions, wrong runs (2011 Impostors / 2016 Savior), and a
   // year-ambiguous 2006 300 reprint must not resolve to verified editions.
+  // A fan-made omnibus is accepted only when its exact contents resolve.
+  const yFanMade = parseComicCollectionRelease(
+    y,
+    "Y – The Last Man Omnibus (Fan Made) (2019)",
+  );
+  assert.deepEqual(yFanMade, { kind: "omnibus" });
+  assert.ok(yFanMade);
+  const yVerified = verifiedComicCollection(catalog, y, yFanMade, "2026-12-23");
+  assert.equal(yVerified?.edition.id, "y-last-man-omnibus-fan-v01");
+  assert.deepEqual(
+    yVerified?.units,
+    Array.from({ length: 60 }, (_, index) => index + 1),
+  );
+
+  // Original black-and-white Walking Dead TPBs remain verified while the
+  // colorized Deluxe fan-made editions stay rejected.
+  const walkingDeadTpb = parseComicCollectionRelease(
+    walkingDead,
+    "The Walking Dead (2003) TPB Vol. 1",
+  );
+  assert.deepEqual(walkingDeadTpb, { kind: "tpb", volume: 1 });
+  assert.ok(walkingDeadTpb);
+  assert.equal(
+    verifiedComicCollection(catalog, walkingDead, walkingDeadTpb, "2026-12-23")?.edition.id,
+    "walking-dead-tpb-v01",
+  );
+
   const rejected: [Title, string][] = [
-    [y, "Y – The Last Man Omnibus (Fan Made) (2019)"],
     [y, "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)"],
     [y, "Y – The Last Man – Book 1 – 5 (2014-2015)"],
     [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
