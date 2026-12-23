@@ -13,6 +13,7 @@ import {
   type MangaPublication,
 } from "../packages/core/manga";
 import { safeMangaListingRank } from "../packages/core/manga-selection";
+import { MANGA_QUALITY_POLICY } from "../packages/core/manga-quality";
 import {
   collectMangaEvidence,
   decide,
@@ -551,6 +552,180 @@ test("verified edition catalog maps Battle Angel Alita VIZ English volumes 1-9 t
   assert.deepEqual(
     units,
     Array.from({ length: 53 }, (_, index) => index + 1),
+  );
+});
+
+function alitaTarget(): Target {
+  const editions: EditionInput[] = [
+    [1, 1, 7],
+    [2, 8, 12],
+    [3, 13, 17],
+    [4, 18, 22],
+    [5, 23, 29],
+    [6, 30, 35],
+    [7, 36, 41],
+    [8, 42, 47],
+    [9, 48, 53],
+  ].map(([number, start, end]) => ({
+    id: "viz-en-v0" + number,
+    format: "volume",
+    language: "en",
+    quality: 90,
+    start,
+    end,
+    released: "2017-01-01",
+    volume: number,
+  }));
+  return {
+    data: {
+      id: "mangabaka:8221",
+      name: "Battle Angel Alita",
+      year: 1990,
+      kind: "manga",
+      aliases: ["GUNNM"],
+      publication: { through: 53, finished: true, source: "mangabaka" },
+      released: 53,
+      finished: true,
+    },
+    season: 1,
+    units: Array.from({ length: 53 }, (_, index) => index + 1),
+    requested: Array.from({ length: 53 }, (_, index) => index + 1),
+    mangaCollection: true,
+    editions,
+  };
+}
+
+function alitaFile(number: number) {
+  return `Battle Angel Alita Vol. ${String(number).padStart(2, "0")} (2017, New Translation Edition) (digital) (Minutemen-Excelsior).cbz`;
+}
+
+function alitaPack(overrides: Partial<Hit> = {}): Hit {
+  return {
+    provider: "nyaa",
+    ref: "/view/1286637",
+    name: "Battle Angel Alita (v01-v09) (2017, New Translation Edition) (Digital) (Minutemen-Excelsior)",
+    infoHash: "1".repeat(40),
+    seeds: 54,
+    issuer: "Minutemen-Excelsior",
+    language: "en",
+    files: Array.from({ length: 9 }, (_, index) => alitaFile(index + 1)),
+    bytes: 9_000_000,
+    ...overrides,
+  };
+}
+
+function alitaSingle(number: number, id: number, overrides: Partial<Hit> = {}): Hit {
+  return {
+    provider: "nyaa",
+    ref: "/view/" + id,
+    name: `Battle Angel Alita volume ${String(number).padStart(2, "0")}`,
+    infoHash: id.toString(16).padStart(40, "0"),
+    seeds: 10,
+    issuer: "Minutemen-Excelsior",
+    language: "en",
+    files: [alitaFile(number)],
+    bytes: 1_000_000,
+    ...overrides,
+  };
+}
+
+function selectAlitaPlan(target: Target, hits: Hit[]) {
+  const evidence = collectMangaEvidence(target, hits);
+  return selectMangaCollection({
+    desiredUnits: target.requested ?? target.units,
+    availableUnits: target.availableUnits ?? [],
+    candidates: evidence.candidates,
+    unresolved: evidence.unresolved,
+    bonus: evidence.bonus,
+  });
+}
+
+test("verified multi-volume pack keeps all nine volumes over duplicate single-volume hits", () => {
+  const target = alitaTarget();
+  const pack = alitaPack();
+  const singles = [
+    [1, 1050001],
+    [4, 1050002],
+    [5, 1050005],
+    [7, 1050000],
+  ].map(([number, id]) => alitaSingle(number, id));
+  const packKey = collectMangaEvidence(target, [pack]).candidates[0]?.hitKey;
+  assert.ok(packKey);
+  const plan = selectAlitaPlan(target, [pack, ...singles]);
+  assert.deepEqual(
+    plan.selected.map((entry) => entry.kind + ":" + entry.number),
+    Array.from({ length: 9 }, (_, index) => "volume:" + (index + 1)),
+  );
+  assert.ok(
+    plan.selected.every((entry) => entry.hitKey === packKey),
+    "a verified pack must not be split across single-volume hits",
+  );
+  assert.deepEqual(plan.coveredUnits, Array.from({ length: 53 }, (_, index) => index + 1));
+  assert.deepEqual(plan.missingUnits, []);
+  const reverse = selectAlitaPlan(target, [...singles].reverse().concat(pack));
+  assert.deepEqual(
+    reverse.selected.map((entry) => entry.key),
+    plan.selected.map((entry) => entry.key),
+    "pack preference is independent of discovery order",
+  );
+});
+
+test("pack precedence preserves measured quality ordering across packs", () => {
+  const target = alitaTarget();
+  const regular = alitaPack();
+  const better = alitaPack({
+    ref: "/view/1286638",
+    infoHash: "2".repeat(40),
+    seeds: 50,
+    measured: {
+      policy: MANGA_QUALITY_POLICY,
+      status: "measured",
+      profileHash: "a".repeat(64),
+      score: 8000,
+    },
+  });
+  const single = alitaSingle(4, 1050002);
+  const betterKey = collectMangaEvidence(target, [better]).candidates[0]?.hitKey;
+  assert.ok(betterKey);
+  const plan = selectAlitaPlan(target, [regular, better, single]);
+  assert.equal(plan.selected.length, 9);
+  assert.ok(
+    plan.selected.every((entry) => entry.hitKey === betterKey),
+    "a lower-quality pack or single hit must not override the better measured pack",
+  );
+  assert.deepEqual(plan.missingUnits, []);
+});
+
+test("partial pack covers its own volumes while genuine gaps stay searchable", () => {
+  const target = alitaTarget();
+  const partial = alitaPack({
+    files: Array.from({ length: 5 }, (_, index) => alitaFile(index + 1)),
+  });
+  const duplicateVolume2 = alitaSingle(2, 1050100);
+  const gapVolume7 = alitaSingle(7, 1050107);
+  const partialKey = collectMangaEvidence(target, [partial]).candidates[0]?.hitKey;
+  const duplicateKey = collectMangaEvidence(target, [duplicateVolume2]).candidates[0]?.hitKey;
+  const gapKey = collectMangaEvidence(target, [gapVolume7]).candidates[0]?.hitKey;
+  assert.ok(partialKey);
+  assert.ok(duplicateKey);
+  assert.ok(gapKey);
+  const plan = selectAlitaPlan(target, [partial, duplicateVolume2, gapVolume7]);
+  const volumes = plan.selected.filter((entry) => entry.kind === "volume");
+  assert.deepEqual(
+    volumes.filter((entry) => entry.hitKey === partialKey).map((entry) => entry.number),
+    [1, 2, 3, 4, 5],
+  );
+  assert.deepEqual(
+    volumes.filter((entry) => entry.hitKey === gapKey).map((entry) => entry.number),
+    [7],
+  );
+  assert.ok(!volumes.some((entry) => entry.hitKey === duplicateKey));
+  assert.deepEqual(
+    plan.missingUnits,
+    [
+      ...Array.from({ length: 6 }, (_, index) => 30 + index),
+      ...Array.from({ length: 12 }, (_, index) => 42 + index),
+    ],
   );
 });
 
