@@ -375,6 +375,7 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:deicidium-vol-1-returned-2026",
         "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
         "comic:last-starfighter-2026",
+        "comic:daredevil-man-without-fear-1993",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");

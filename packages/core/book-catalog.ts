@@ -374,6 +374,18 @@ const curatedComics: BookTitle[] = [
     finished: true,
     released: 5,
   },
+  // - Daredevil: The Man Without Fear #1-5 (Marvel, 1993-1994): five-issue
+  //   miniseries by Frank Miller and John Romita Jr.
+  //   https://en.wikipedia.org/wiki/Daredevil:_The_Man_Without_Fear
+  {
+    id: "comic:daredevil-man-without-fear-1993",
+    name: "Daredevil: The Man Without Fear",
+    year: 1993,
+    kind: "comic",
+    aliases: ["Daredevil Man Without Fear", "Daredevil: Man Without Fear"],
+    finished: true,
+    released: 5,
+  },
 ];
 
 function cloneBook(t: BookTitle): BookTitle {
