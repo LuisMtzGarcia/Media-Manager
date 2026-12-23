@@ -49,7 +49,8 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
       const value = fields.get(field)?.trim();
       return value !== undefined && value !== "" && value !== "-";
     };
-    for (const part of name.split(/[\\/]/)) component(part);
+    const parts = name.split(/[\\/]/);
+    for (const part of parts) component(part);
     const key = name.toLowerCase().replaceAll("\\", "/");
     if (
       seen.has(key) ||
@@ -67,7 +68,16 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
     if (fields.get("Folder") === "+") return [];
     if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
     // Ignore inconsequential release metadata without weakening page checks.
-    if (/\.(?:nfo|txt|url|ion|sfv)$/i.test(name)) return [];
+    const first = (parts[0] ?? "").toLowerCase();
+    const base = (parts[parts.length - 1] ?? "").toLowerCase();
+    if (
+      first === "__macosx" ||
+      base === ".ds_store" ||
+      base === "thumbs.db" ||
+      base.startsWith("._") ||
+      /\.(?:nfo|txt|url|ion|sfv)$/i.test(name)
+    )
+      return [];
     total += size;
     if (
       size <= 0 ||

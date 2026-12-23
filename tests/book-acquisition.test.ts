@@ -4351,11 +4351,16 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   };
   const units = Array.from({ length: 7 }, (_, index) => 227 + index);
   const target: Target = { data: title, season: 1, units };
-  const pages = [await jpeg("#445566"), await jpeg("#778899")];
+  const pages = [await jpeg("#445566"), await jpeg("#778899"), await jpeg("#aabbcc")];
+  const folder = "Daredevil Born Again TPB (1987) comicsall.net";
   const source = rar4({
-    "001.jpg": pages[0],
-    "002.jpg": pages[1],
-    "Daredevil Born Again.sfv": Buffer.from("001.jpg 00000000"),
+    [`${folder}/dd-000.jpg`]: pages[0],
+    [`${folder}/dd-001.jpg`]: pages[1],
+    [`${folder}/page.jpg`]: pages[2],
+    [`${folder}/Daredevil Born Again.sfv`]: Buffer.from("dd-000.jpg 00000000"),
+    [`${folder}/.DS_Store`]: Buffer.from("junk"),
+    [`${folder}/Thumbs.db`]: Buffer.from("junk"),
+    "__MACOSX/._dd-000.jpg": Buffer.from("junk"),
   });
   const release: Hit = {
     provider: "getcomics",
@@ -4440,7 +4445,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     assert.equal(inspected.info.Series, "Daredevil: Born Again");
     assert.equal(inspected.info.Number, 1);
     assert.equal(inspected.info.Year, 1986);
-    assert.equal(inspected.pages, 2);
+    assert.equal(inspected.pages, 3);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0]![5], 1);
     assert.equal(fixture.sources[0]![6], "daredevil-born-again-tpb-v01");

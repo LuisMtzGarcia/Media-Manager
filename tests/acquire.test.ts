@@ -22,12 +22,24 @@ test("bounded archive list refuses traversal, aliases, links, encryption and bom
     block("a.exe"),
     block("a.jpg") + "\nSplit After = +",
     block("CON.png"),
-    block("x.jpg", 300000000),
+    block("x.jpg", Number.MAX_SAFE_INTEGER + 1),
     block("a.jpg") + "\nSymbolic Link = x",
     block("a.jpg").replace("Encrypted = -", "Encrypted = +"),
     block("a.jpg") + "\n\n" + block("A.JPG"),
+    block("Thumbs.db") + "\nSymbolic Link = x",
+    block("__MACOSX/._a.jpg").replace("Encrypted = -", "Encrypted = +"),
   ])
     assert.throws(() => listing(bad));
+  const folder = "Daredevil Born Again TPB (1987) comicsall.net";
+  const benign = [
+    block(`${folder}/dd-000.jpg`, 1000),
+    block(`${folder}/Thumbs.db`, 750592),
+    block(`${folder}/.DS_Store`, 12),
+    block(`${folder}/release.nfo`, 12),
+    block("__MACOSX/._dd-000.jpg", 12),
+    `Path = ${folder}\nSize = 0\nFolder = +\nAttributes = D`,
+  ].join("\n\n");
+  assert.deepEqual(listing(benign), [{ name: `${folder}/dd-000.jpg`, size: 1000 }]);
 });
 test("torrent identity uses original bytes, rejects duplicates and stalls only without progress", () => {
   const info = "d4:name4:test6:lengthi23ee";
