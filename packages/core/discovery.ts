@@ -11,7 +11,7 @@ import {
   magnetHash,
   pixeldrainButtons,
 } from "./listings";
-import { decide, queries, type Hit, type Target } from "./selection";
+import { decide, queries, type Hit, type Target, type Verdict } from "./selection";
 import type { Title } from "./catalog";
 import { log } from "./log";
 
@@ -125,6 +125,42 @@ export function getcomicsQueries(
     add(shortenedComicQuery(alias));
   }
   return out.slice(0, limit);
+}
+
+// Known weekly manga anthology titles publish individual series chapters only
+// in their detail file lists, never in the anthology release title. Searches
+// are bounded by the caller's request/listing budget.
+export const MANGA_ANTHOLOGY_TITLES = [
+  "Weekly Viz",
+  "Weekly Viz, ShonenJump and MangaPlus Chapter Updates",
+  "Weekly ShonenJump",
+  "MangaPlus",
+] as const;
+
+export function mangaAnthologyQueries(limit: number = MANGA_ANTHOLOGY_TITLES.length) {
+  const max = Number.isSafeInteger(limit)
+    ? Math.max(0, Math.min(MANGA_ANTHOLOGY_TITLES.length, limit))
+    : MANGA_ANTHOLOGY_TITLES.length;
+  return MANGA_ANTHOLOGY_TITLES.slice(0, max);
+}
+
+export function isMangaAnthology(raw: string) {
+  if (typeof raw !== "string") return false;
+  const name = raw
+    .normalize("NFKC")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/[–—−]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:\s*\[[^\]]{0,100}\]\s*)+/, "")
+    .trim()
+    .toLowerCase();
+  if (!name) return false;
+  return (
+    /\bweekly\s+viz\b/.test(name) ||
+    /\bweekly\s+shonen\s*jump\b/.test(name) ||
+    /^manga\s*plus\b/.test(name)
+  );
 }
 
 export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, feed = true, p = 1) {
@@ -418,10 +454,14 @@ export class Discovery {
     const site =
       kind === "comic" ? "getcomics" : kind === "manga" || kind.startsWith("anime") ? "nyaa" : null;
     const cat = kind === "manga" ? "3_1" : "1_2";
-    const names =
+    const baseNames =
       kind === "comic"
         ? [...new Set([...getcomicsQueries(target.data), ...queries(target)])]
         : queries(target);
+    const names =
+      kind === "manga"
+        ? [...new Set([...baseNames, ...mangaAnthologyQueries()])]
+        : baseNames;
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
@@ -474,9 +514,33 @@ export class Discovery {
           record(site, "control", failure(e));
         }
       }
-      const best = decide(target, hits)
-        .filter((v) => v.outcome !== "reject")
-        .slice(0, 4);
+      const ranked = decide(target, hits);
+      const accepted = ranked.filter((v) => v.outcome !== "reject");
+      // Anthology titles intentionally lack the series name; keep a bounded
+      // share of detail-inspection slots for them so their file lists can be
+      // read and validated before any offer is made.
+      const anthologies =
+        kind === "manga"
+          ? ranked.filter(
+              (v) =>
+                v.outcome === "reject" &&
+                v.hit.provider === "nyaa" &&
+                /^\/view\/\d+$/.test(v.hit.ref) &&
+                isMangaAnthology(v.hit.name),
+            )
+          : [];
+      const best: Verdict[] = [];
+      const picked = new Set<Verdict>();
+      for (const v of [
+        ...accepted.slice(0, 2),
+        ...anthologies.slice(0, 2),
+        ...accepted.slice(2),
+      ]) {
+        if (best.length >= 4) break;
+        if (picked.has(v)) continue;
+        picked.add(v);
+        best.push(v);
+      }
       for (const v of best) {
         await check();
         try {

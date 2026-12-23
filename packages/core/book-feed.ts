@@ -1,5 +1,10 @@
 import { normalize, type Title } from "./catalog";
-import { getcomicsQueries, searchUrl } from "./discovery";
+import {
+  getcomicsQueries,
+  isMangaAnthology,
+  mangaAnthologyQueries,
+  searchUrl,
+} from "./discovery";
 import { comicUnits, parseComicFeed, parseComicPage } from "./book-feed-getcomics";
 import { nyaaMixedPack, packChapters } from "./book-feed-match";
 import {
@@ -90,7 +95,7 @@ function eligiblePacks(title: Title, hits: Hit[]) {
   for (const hit of hits) {
     if (hit.provider !== "nyaa" || hit.language !== "en") continue;
     if (!/^\/view\/\d+$/.test(hit.ref)) continue;
-    if (!nyaaMixedPack(hit.name, title)) continue;
+    if (!nyaaMixedPack(hit.name, title) && !isMangaAnthology(hit.name)) continue;
     const key = packKey(hit);
     if (!byKey.has(key)) byKey.set(key, hit);
   }
@@ -195,11 +200,28 @@ export async function discoverBookFeed(
     }
   } else {
     // First try every alias as RSS without spending requests on HTML fallbacks.
+    let rssFailed = false;
     for (const name of names) {
       if (!affordable()) break;
-      const { rows } = await listing(name, true);
+      const { rows, failed } = await listing(name, true);
+      if (failed) rssFailed = true;
       if (rows?.length) addRows(rows);
       else fallbacks.push(name);
+    }
+    // Also search known weekly manga anthologies when Nyaa RSS is healthy.
+    // Keep total search requests bounded so detail inspection still has budget.
+    if (!rssFailed) {
+      const seenNames = new Set(names.map(normalize));
+      const extras = mangaAnthologyQueries(Math.min(2, Math.max(0, 4 - names.length)));
+      for (const name of extras) {
+        if (!affordable()) break;
+        const key = normalize(name);
+        if (!key || seenNames.has(key)) continue;
+        seenNames.add(key);
+        const { rows } = await listing(name, true);
+        if (rows?.length) addRows(rows);
+        else fallbacks.push(name);
+      }
     }
   }
 

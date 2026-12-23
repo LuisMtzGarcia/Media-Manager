@@ -17,6 +17,7 @@ import {
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
+import { isMangaAnthology } from "./discovery";
 import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
@@ -201,6 +202,9 @@ function titleBoundary(kind: Title["kind"], series: string, alias: string) {
 }
 
 function matchesTitle(target: Target, name: string) {
+  // Known weekly anthologies never carry the series title. Acceptance is
+  // deferred to exact chapter-file evidence for the requested units.
+  if (target.data.kind === "manga" && isMangaAnthology(name)) return true;
   const cleaned = cleanReleaseName(name);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
@@ -680,7 +684,9 @@ export function bookOffer(
   if (target.data.generated || target.data.retired) return;
   if (release.grant || release.extra || pack) return;
   if (release.seeds === 0) return;
-  const mixedPack = target.data.kind === "manga" && nyaaMixedPack(release.name, target.data);
+  const anthology = target.data.kind === "manga" && isMangaAnthology(release.name);
+  const mixedPack =
+    target.data.kind === "manga" && (nyaaMixedPack(release.name, target.data) || anthology);
   const collection =
     target.data.kind === "manga" &&
     (!!target.mangaCollection || !!decisionPlanFiles(decision)?.length);
@@ -736,8 +742,17 @@ export function bookOffer(
     return;
   if (reasons.some((reason) => /alternate edition/i.test(reason))) return;
   if (decision.outcome === "reject") {
-    if (!reasons.includes("wrong year or run")) return;
-    if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
+    if (anthology) {
+      const titleOnly = new Set([
+        "different title",
+        "possible spin-off",
+        "spin-off or different title",
+      ]);
+      if (reasons.some((reason) => REJECT_REASONS.has(reason) && !titleOnly.has(reason))) return;
+    } else {
+      if (!reasons.includes("wrong year or run")) return;
+      if (reasons.some((reason) => REJECT_REASONS.has(reason))) return;
+    }
   }
   if (!matchesTitle(target, release.name)) return;
   if (collection) return collectionBookOffer(target, release, decision);
@@ -748,7 +763,7 @@ export function bookOffer(
     // individual chapter file. Volume files, ranges, unrelated files and
     // duplicate chapter files never become candidates.
     if (!isNyaa(release)) return;
-    if (!Array.isArray(release.files) || release.files.length < 2) return;
+    if (!Array.isArray(release.files) || release.files.length < (anthology ? 1 : 2)) return;
     const chapters = packChapters(target.data, release.files);
     const requested = [...new Set(target.units.map(Number))]
       .filter((n) => Number.isSafeInteger(n) && n > 0)
@@ -833,6 +848,12 @@ export function bookDecision(
 ): Verdict {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return verdict;
   const offer = bookOffer(target, verdict.hit, verdict, false, verifiedCatalog);
+  const anthologyOffer = !!offer && target.data.kind === "manga" && isMangaAnthology(offer.plan.name);
+  const titleOnly = (reason: string) =>
+    anthologyOffer &&
+    (reason === "different title" ||
+      reason === "possible spin-off" ||
+      reason === "spin-off or different title");
   if (target.mangaCollection) {
     if (!offer) return verdict;
     return {
@@ -843,7 +864,8 @@ export function bookDecision(
         (reason) =>
           reason !== "wrong year or run" &&
           reason !== "unit mapping required" &&
-          reason !== "unknown coverage",
+          reason !== "unknown coverage" &&
+          !titleOnly(reason),
       ),
     };
   }
@@ -860,6 +882,7 @@ export function bookDecision(
         reason !== "wrong year or run" &&
         reason !== "unit mapping required" &&
         reason !== "unknown coverage" &&
+        !titleOnly(reason) &&
         !(collection && reason === "collection instead of issues") &&
         !(collection && reason === "spin-off or different title") &&
         !(collection && /alternate edition/i.test(reason)),

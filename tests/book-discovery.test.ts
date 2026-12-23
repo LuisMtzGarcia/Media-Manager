@@ -671,3 +671,83 @@ test("PixelDrain button resolution respects clock, budget and cooldown", async (
   const clock = mock.calls.find((call) => call.sql.startsWith("insert into discovery_clock"));
   assert.equal(clock?.params?.[0], "getcomics");
 });
+
+test("Discovery searches bounded manga anthologies and reads their detail file lists", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const items = (rows: { id: number; name: string; hash: string }[]) =>
+      `<rss><channel><title>Nyaa - Home</title>${rows
+        .map(
+          (row) =>
+            `<item><title>${row.name}</title>` +
+            `<guid isPermaLink="true">https://nyaa.si/view/${row.id}</guid>` +
+            `<link>https://nyaa.si/download/${row.id}.torrent</link>` +
+            `<nyaa:infoHash>${row.hash}</nyaa:infoHash>` +
+            `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>1.2 GiB</nyaa:size>` +
+            `<nyaa:seeders>8</nyaa:seeders></item>`,
+        )
+        .join("")}</channel></rss>`;
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(
+            items([
+              {
+                id: 9201,
+                name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 51 2026",
+                hash: "a".repeat(40),
+              },
+              {
+                id: 9202,
+                name: "Weekly Viz, ShonenJump and Chapter Updates - Week 51 2026",
+                hash: "b".repeat(40),
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(items([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>");
+      if (url.pathname === "/view/9201")
+        return new Response(
+          '<div><b>Submitter:</b><a href="/user/Rillant">Rillant</a></div>' +
+            '<div class="torrent-file-list"><ul>' +
+            "<li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li>" +
+            "<li>Other Series 121.cbz (7.3 MiB)</li></ul></div>",
+        );
+      if (url.pathname === "/view/9202")
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            "<li>Kagurabachi 122.cbz (7.2 MiB)</li></ul></div>",
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const result = await d.collect(
+      "anthology-request",
+      {
+        data: title,
+        season: 1,
+        units: [121, 122],
+      },
+      async () => true,
+    );
+    const direct = result.hits.filter((hit) => hit.provider === "nyaa");
+    assert.ok(direct.some((hit) => hit.ref === "/view/9201" && hit.files?.length === 2));
+    assert.ok(direct.some((hit) => hit.ref === "/view/9202" && hit.files?.length === 1));
+    const queries = requests
+      .filter((href) => new URL(href).searchParams.get("page") === "rss")
+      .map((href) => new URL(href).searchParams.get("q"));
+    assert.ok(queries.includes("Weekly Viz"));
+    assert.ok(queries.includes("MangaPlus"));
+    assert.ok(requests.some((href) => new URL(href).pathname === "/view/9201"));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
