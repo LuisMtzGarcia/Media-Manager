@@ -6,6 +6,7 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
+import { archiveExecutable } from "../packages/core/archives";
 import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
@@ -574,9 +575,18 @@ test("rejects traversal and unsafe entries inside nested collection issues", asy
   );
 });
 
+test("finds 7-Zip from the bundled tool directory or a system install", () => {
+  const bundled = resolve(".tools/archives/Files/7-Zip/7z.exe");
+  assert.equal(archiveExecutable((path) => path === bundled), bundled);
+  const system = archiveExecutable((path) => path !== bundled && /7z\.exe$/i.test(path));
+  assert.notEqual(system, bundled);
+  assert.match(system, /7z\.exe$/i);
+  assert.equal(archiveExecutable(() => false), bundled);
+});
+
 test(
   "normalizes a collection archive of nested CBR issues with the archive helper",
-  { skip: !existsSync(resolve(".tools/archives/Files/7-Zip/7z.exe")) },
+  { skip: !existsSync(archiveExecutable()) },
   async () => {
     const marvels: Title = {
       id: "comic:marvels-1994",
