@@ -503,12 +503,18 @@ function comicCollectionOffer(
   const listingIssues = verified ? undefined : parsed.issues;
   // Owner directive 1a: an explicit one-shot graphic-novel marker with no
   // listed issues or volume maps to a single book unit without a catalog entry.
+  // A markerless exact-title/year GetComics listing (e.g. "Arkham Asylum –
+  // A Serious House on Serious Earth (1989)") is also that single work when
+  // the catalog records a finished single released unit; serialized or
+  // still-ongoing runs stay out.
   const oneShotGraphicNovel =
     !verified &&
     !listingIssues?.length &&
-    parsed.kind === "collection" &&
     parsed.volume === undefined &&
-    GRAPHIC_NOVEL_MARKER.test(release.name);
+    ((parsed.kind === "collection" && GRAPHIC_NOVEL_MARKER.test(release.name)) ||
+      (parsed.kind === undefined &&
+        target.data.finished === true &&
+        target.data.released === 1));
   // Owner directive 2a: a GetComics listing that states a run covering the
   // requested units is trusted as verified contents even without a catalog
   // entry, including when multiple catalog collections conflict. Extra listed
@@ -810,7 +816,10 @@ export function bookOffer(
     };
   }
   if (release.provider === "getcomics") {
-    const provider = getComicsSource(release);
+    // A validated detail article reference resolves mirrors from that page at
+    // transfer time, so missing stored mirror hints do not disqualify a single
+    // issue offer (same rule as verified collections).
+    const provider = getComicsSource(release, { allowMissingMirrors: true });
     if (!provider) return;
     const sha =
       release.sha256 && HEX64.test(release.sha256.toLowerCase())
@@ -835,7 +844,7 @@ export function bookOffer(
         ...sha,
         source: "getcomics",
         ref: provider.ref,
-        mirrors: provider.mirrors,
+        ...(provider.mirrors.length ? { mirrors: provider.mirrors } : {}),
       },
       unit,
     };

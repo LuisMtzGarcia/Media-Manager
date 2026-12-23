@@ -761,9 +761,24 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.equal(comicOffer.plan.source, "pixeldrain");
   assert.deepEqual(comicOffer.plan.ids, ["Abcd1234"]);
   assert.equal(comicOffer.plan.identity, "getcomics/getcomics-uploader");
+  // A validated GetComics detail ref resolves mirrors at transfer time, so a
+  // mirrorless single-issue offering still becomes a reviewable offer.
+  const mirrorlessComic = comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [] });
+  const [mirrorlessVerdict] = decide(comicTarget, [mirrorlessComic]);
+  const mirrorlessOffer = bookOffer(comicTarget, mirrorlessComic, mirrorlessVerdict);
+  assert.ok(mirrorlessOffer);
+  assert.equal(mirrorlessOffer.unit, 1);
+  assert.equal(mirrorlessOffer.plan.source, "getcomics");
+  assert.equal(mirrorlessOffer.plan.ref, "/comics/signal-harbor-1/");
+  assert.equal(mirrorlessOffer.plan.mirrors, undefined);
+  assert.equal(bookDecision(comicTarget, mirrorlessVerdict).outcome, "review");
   for (const hit of [
     comic("Signal Harbor #2 – 3 (2026) (Digital)"),
-    comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [] }),
+    comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [], ref: "/dls/not-detail/" }),
+    comic("Signal Harbor #1 (2026) (Digital)", {
+      mirrors: [],
+      ref: "https://getcomics.org/comics/signal-harbor-1/",
+    }),
     comic("Signal Harbor #2 (2026) (Digital)"),
   ]) {
     const [decision] = decide(comicTarget, [hit]);
@@ -1739,7 +1754,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
   }
   const unsafe: Hit = {
     provider: "getcomics",
-    ref: "/comics/signal-harbor-1/",
+    ref: "/dls/unsafe-source/",
     name: "Signal Harbor #1 (2026) (Digital)",
     issuer: "getcomics-uploader",
     mirrors: [],
@@ -4338,6 +4353,69 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   assert.equal(inspected.info.Year, 1988);
   assert.equal(inspected.pages, 2);
   assert.equal(fixture.sources[0]![6], "iron-man-crash-collection-v01");
+});
+
+test("mirrorless GetComics single-issue offer resolves its validated detail article at transfer time", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    bytes: book.length,
+  };
+  const [verdict] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.plan.source, "getcomics");
+  assert.equal(offer.plan.ref, release.ref);
+  assert.equal(offer.plan.mirrors, undefined);
+  assert.equal(bookDecision(comicTarget, verdict).outcome, "review");
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const page =
+    '<html><body><a href="https://getcomics.org/dls/token-1234">MIRROR</a></body></html>';
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://getcomics.org/comics/signal-harbor-1/")
+      return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+    if (url === "https://getcomics.org/dls/token-1234")
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://files.example.test/alt/book.cbz" },
+      });
+    if (url === "https://files.example.test/alt/book.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.deepEqual(requests, [
+    "https://getcomics.org/comics/signal-harbor-1/",
+    "https://getcomics.org/dls/token-1234",
+    "https://files.example.test/alt/book.cbz",
+  ]);
+  assert.equal(quarantine.length, 0);
+  assert.equal(published.length, 1);
+  assert.equal(fixture.sources.length, 1);
+  assert.equal(fixture.asset.state, "queued");
 });
 
 test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain redirects", async () => {
