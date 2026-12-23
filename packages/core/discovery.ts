@@ -318,6 +318,30 @@ export class Discovery {
     );
     return old.rowCount ? (old.rows[0].payload as Hit[]) : undefined;
   }
+  // Accepted or approved discoveries keep their inspected detail files across
+  // search-cache expiry. Reuse those persisted rows instead of losing the plan
+  // when the one-hour detail cache is evicted. Bounded to this request.
+  private async storedDetails(request: string): Promise<Map<string, Hit>> {
+    const rows = await this.state.pool.query<{ release: Hit }>(
+      "select release from discoveries where request=$1 and not rejected and (accepted or pack) and jsonb_typeof(release->'files')='array' and jsonb_array_length(release->'files')>0 order by accepted desc,pack desc,attempt desc,key limit 300",
+      [request],
+    );
+    const details = new Map<string, Hit>();
+    for (const row of rows.rows) {
+      const release = row.release;
+      if (
+        !release ||
+        typeof release.provider !== "string" ||
+        typeof release.ref !== "string" ||
+        !Array.isArray(release.files) ||
+        !release.files.length
+      )
+        continue;
+      const key = release.provider + "\u0000" + release.ref;
+      if (!details.has(key)) details.set(key, release);
+    }
+    return details;
+  }
   async fetchPage(
     request: string,
     provider: string,
@@ -584,6 +608,20 @@ export class Discovery {
                 v.units.length === 0,
             )
           : [];
+      // Prefer complete range/collection packs and well-seeded releases so a
+      // unitless pack cannot be crowded out by weak single-volume discoveries.
+      const packValue = (v: Verdict) =>
+        Number(
+          /\bv(?:ol(?:ume)?)?\.?\s*\d+\s*[-–]\s*v?\d+\b/i.test(v.hit.name) ||
+            /\b(?:collection|omnibus|complete)\b/i.test(v.hit.name),
+        );
+      packs.sort(
+        (a, b) =>
+          packValue(b) - packValue(a) ||
+          (b.hit.seeds ?? 0) - (a.hit.seeds ?? 0) ||
+          b.quality - a.quality ||
+          a.key.localeCompare(b.key),
+      );
       const packDetailLimit = 2;
       // Rotate anthology and volume-pack candidates by discovery attempt so
       // repeated retries reach new packs even after detail cache entries expire.
@@ -600,10 +638,14 @@ export class Discovery {
       ];
       const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
       const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
+      const persistedDetail = await this.storedDetails(request);
       const cachedDetail = async (candidates: Verdict[]) => {
         const cached = new Set<Verdict>();
         for (const v of candidates) {
-          const [known] = (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
+          const [fromCache] =
+            (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
+          const known =
+            fromCache ?? persistedDetail.get(v.hit.provider + "\u0000" + v.hit.ref);
           if (!known) continue;
           cached.add(v);
           hits[hits.indexOf(v.hit)] = {
@@ -615,25 +657,28 @@ export class Discovery {
         }
         return cached;
       };
-      // Reuse detail files already cached on earlier passes without spending a
-      // network/budget slot, then give fresh detail slots to unseen packs.
+      // Reuse detail files already cached or saved on accepted discoveries
+      // without spending a network/budget slot, then give fresh detail slots to
+      // unseen packs first, then anthologies, then remaining accepted results.
       const cachedAnthology = await cachedDetail(rotatedAnthologies);
       const unseenAnthologies = rotatedAnthologies.filter((v) => !cachedAnthology.has(v));
       const cachedPack = await cachedDetail(rotatedPacks);
       const unseenPacks = rotatedPacks.filter((v) => !cachedPack.has(v));
       const best: Verdict[] = [];
       const picked = new Set<Verdict>();
-      for (const v of [
-        ...accepted.slice(0, 2),
-        ...unseenAnthologies.slice(0, anthologyDetailLimit),
-        ...unseenPacks.slice(0, packDetailLimit),
-        ...accepted.slice(2),
-      ]) {
-        if (best.length >= 4) break;
-        if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
-        picked.add(v);
-        best.push(v);
-      }
+      const choose = (candidates: Verdict[], limit: number) => {
+        let added = 0;
+        for (const v of candidates) {
+          if (added >= limit || best.length >= 4) break;
+          if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
+          picked.add(v);
+          best.push(v);
+          added++;
+        }
+      };
+      choose(unseenPacks, packDetailLimit);
+      choose(unseenAnthologies, anthologyDetailLimit);
+      choose(accepted, 4);
       for (const v of best) {
         await check();
         try {
@@ -658,6 +703,24 @@ export class Discovery {
         } catch (e) {
           record(site, "detail", failure(e));
         }
+      }
+      // Reattach persisted accepted/approved detail files even when the detail
+      // cache expired or the release dropped out of the current listing.
+      for (const [key, release] of persistedDetail) {
+        const index = hits.findIndex((h) => h.provider + "\u0000" + h.ref === key);
+        if (index >= 0) {
+          const hit = hits[index];
+          if (Array.isArray(hit.files) && hit.files.length) continue;
+          hits[index] = {
+            ...hit,
+            files: release.files,
+            issuer: hit.issuer || release.issuer,
+            mirrors: hit.mirrors ?? release.mirrors,
+          };
+          continue;
+        }
+        if (release.infoHash && hits.some((h) => h.infoHash === release.infoHash)) continue;
+        hits.push(release);
       }
     }
     if (process.env.PROWLARR_KEY) {
