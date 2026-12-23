@@ -146,10 +146,13 @@ export class Staging {
     if (Number(row.revision) !== Number(row.srevision)) return "SEARCH_CHANGED";
     if (row.rejected || row.outcome === "reject") return "REJECTED";
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
-    if (row.kind !== "movie") return "WRONG_KIND";
+    if (!["movie", "tv", "anime", "animeMovie"].includes(row.kind)) return "WRONG_KIND";
     if (row.retired === "true" || row.generated === "true") return "NOT_ELIGIBLE";
     if (row.asset_state !== "needs_source") return "SEARCH_CHANGED";
-    if (!Array.isArray(row.units) || row.units.length !== 1 || Number(row.units[0]) !== Number(row.unit))
+    if (
+      !Array.isArray(row.units) ||
+      !row.units.map(Number).includes(Number(row.unit))
+    )
       return "WRONG_UNIT";
     if (typeof row.hash !== "string" || !/^[a-f0-9]{40}$/.test(row.hash)) return "BAD_MANIFEST";
     return undefined;
@@ -172,12 +175,13 @@ export class Staging {
          and d.attempt=s.attempt and not d.rejected
          and coalesce(d.decision->>'outcome','')<>'reject'
          and d.release->>'infoHash'=$5
-         and t.data->>'kind'='movie'
+         and t.data->>'kind' in ('movie','tv','anime','animeMovie')
+         and (t.data->>'kind'='movie' or (d.accepted and r.actor ~ '^telegram:[0-9]+$'))
          and coalesce(t.data->>'retired','')<>'true'
          and coalesce(t.data->>'generated','')<>'true'
          and r.actor=$6
          and ast.title=r.title and ast.season=r.season and ast.unit=any(r.units)
-         and ast.state='needs_source' and cardinality(r.units)=1`,
+         and ast.state='needs_source'`,
       [row.asset, row.request, row.key, row.revision, hash, row.actor],
     );
     return !!result.rowCount;

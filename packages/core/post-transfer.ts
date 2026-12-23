@@ -174,6 +174,7 @@ type Selection = {
 };
 
 const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP)$/;
+const VIDEO_KINDS = new Set(["movie", "tv", "anime", "animeMovie"]);
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const SIDE_MARKER =
@@ -381,9 +382,12 @@ export class PostTransfer {
     if (row.phase === "complete" || row.phase === "processing") return "SEARCH_CHANGED";
     if (row.rejected || row.decision?.outcome === "reject") return "REJECTED";
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
-    if (row.title_data.kind !== "movie") return "WRONG_KIND";
+    if (!VIDEO_KINDS.has(row.title_data.kind)) return "WRONG_KIND";
     if (row.title_data.retired || row.title_data.generated) return "NOT_ELIGIBLE";
-    if (!Array.isArray(row.units) || row.units.length !== 1 || Number(row.units[0]) !== Number(row.unit))
+    if (
+      !Array.isArray(row.units) ||
+      !row.units.map(Number).includes(Number(row.unit))
+    )
       return "WRONG_UNIT";
     const hash = row.release?.infoHash;
     if (typeof hash !== "string" || !HEX40.test(hash)) return "BAD_MANIFEST";
@@ -395,10 +399,9 @@ export class PostTransfer {
       row.asset_title !== row.title_id ||
       Number(row.asset_season) !== Number(row.season) ||
       !Array.isArray(row.units) ||
-      row.units.length !== 1 ||
-      Number(row.units[0]) !== Number(row.unit)
+      !row.units.map(Number).includes(Number(row.unit))
     )
-      return "asset does not match the requested movie unit";
+      return "asset does not match the requested video unit";
     if (!selection.path.toLowerCase().endsWith(".mkv"))
       return "unsupported container for verified ingestion";
     const clean = selection.releaseName
@@ -408,7 +411,7 @@ export class PostTransfer {
       .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (SIDE_MARKER.test(clean)) return "side feature is not the selected movie";
+    if (SIDE_MARKER.test(clean)) return "side feature is not the selected release";
     const title = row.title_data;
     const haystack = normalize(clean);
     const names = [title.name, ...(title.aliases ?? [])]
@@ -417,10 +420,32 @@ export class PostTransfer {
       .sort((a, b) => b.length - a.length);
     if (!names.some((name) => haystack.startsWith(name)))
       return "release title does not match the catalog title";
-    const years = [...clean.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
-    if (!years.length) return "release year is missing";
-    if (!years.includes(Number(title.year))) return "release year does not match the catalog year";
-    return undefined;
+    if (title.kind === "movie" || title.kind === "animeMovie") {
+      const years = [...clean.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
+      if (!years.length) return "release year is missing";
+      if (!years.includes(Number(title.year))) return "release year does not match the catalog year";
+      return undefined;
+    }
+    const season = Number(row.season);
+    const unit = Number(row.unit);
+    const episode = clean.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
+    if (episode) {
+      if (Number(episode[1]) !== season) return "release season does not match the requested season";
+      const first = Number(episode[2]);
+      const last = Number(episode[3] ?? episode[2]);
+      if (unit < first || unit > last) return "release episode does not match the requested episode";
+      return undefined;
+    }
+    const absolute = clean.match(/\s-\s*(\d{1,4})(?:v\d)?(?:\s|\[|$)/i);
+    const offset = title.absoluteOffsets?.[season - 1] ?? (season === 1 ? 0 : undefined);
+    if (
+      title.kind === "anime" &&
+      absolute &&
+      offset !== undefined &&
+      unit + offset === Number(absolute[1])
+    )
+      return undefined;
+    return "release season or episode does not match the catalog request";
   }
 
   private rightsIssue(row: Pick<Row, "enabled" | "accepted" | "trusted" | "pack" | "release">) {
@@ -912,7 +937,10 @@ export class PostTransfer {
       ...evidenceDoc,
       identity: {
         ok: true,
-        detail: "catalog title and year matched release name",
+        detail:
+          row.title_data.kind === "movie" || row.title_data.kind === "animeMovie"
+            ? "catalog title and year matched release name"
+            : "catalog title and episode matched release name",
         title: row.title_data.id,
         year: row.title_data.year,
       },
@@ -1029,7 +1057,7 @@ export class PostTransfer {
         key: row.key,
         revision: Number(row.revision),
         actor: row.actor,
-        kind: "movie",
+        kind: row.title_data.kind,
         identity: releaseIdentity(row.release ?? {}),
         hash: selection.infoHash,
       });

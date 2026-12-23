@@ -19,7 +19,7 @@ import {
 } from "./manga";
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
-import { journal } from "./controls";
+import { journal, telegramActorPattern, telegramVideoEligible } from "./controls";
 import { isStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
@@ -172,6 +172,24 @@ export class Searches {
         [s.request, s.attempt, s.actor, s.data.kind],
       )
     ).rows;
+    const oneTime = new Map<string, { unit: number }>();
+    if (telegramActorPattern.test(s.actor)) {
+      for (const row of choices) {
+        if (!row.accepted || row.release?.grant) continue;
+        const target = {
+          kind: s.data.kind,
+          season: s.season,
+          units: s.units,
+          title_data: s.data,
+        };
+        if (!telegramVideoEligible(target, row)) continue;
+        const [verdict] = decide(s, [row.release as Hit]);
+        if (!verdict || verdict.outcome === "reject" || verdict.key !== row.key) continue;
+        const unit = verdict.units.find((n) => s.units.includes(n));
+        if (unit !== undefined) oneTime.set(row.key, { unit });
+      }
+    }
+    const oneTimeOption = choices.find((row) => oneTime.has(row.key));
     const top = choices.find(
       (r) => !r.release.grant || r.release.coverage.some((n: number) => s.units.includes(n)),
     );
@@ -286,6 +304,8 @@ export class Searches {
       );
       option = planned[0].row;
     }
+    if (!offers.has(option.key) && !option.release.grant && oneTimeOption && oneTimeOption.key !== option.key)
+      option = oneTimeOption;
     const offer = offers.get(option.key);
     const h: Hit = option.release;
     const key = s.request.slice(0, 8) + " " + option.key.slice(0, 12);
@@ -294,6 +314,7 @@ export class Searches {
     )
       ? ((option.decision as { planFiles: unknown[] }).planFiles?.length ?? 0)
       : 0;
+    const oneTimeSelection = !offer && !h.grant ? oneTime.get(option.key) : undefined;
     const prompt = offer
       ? !(option.accepted || option.trusted)
         ? "Review source with /why " +
@@ -310,29 +331,33 @@ export class Searches {
         : !s.enabled
           ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
           : ""
-      : !h.grant
-        ? "Review source and permissions with /why " +
-          key +
-          ". Draft with /template " +
-          key +
-          " " +
-          s.units[0]
-        : h.extra && !option.pack
-          ? (h.volume
-              ? "Volume " + h.volume.number + ", chapters " + h.volume.first + "–" + h.volume.last + ", "
-              : "Indivisible archive, ") +
-            h.bytes +
-            " bytes. To allow extras use /pack " +
-            key
-          : !option.accepted && !option.trusted
-            ? "Approve once with /approve " +
-              key +
-              (identity(h)
-                ? " or trust " + identity(h) + " for " + s.data.kind + " with /trust " + key
-                : "")
-            : !s.enabled
-              ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
-              : "";
+      : oneTimeSelection
+        ? !s.enabled
+          ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
+          : ""
+        : !h.grant
+          ? "Review source and permissions with /why " +
+            key +
+            ". Draft with /template " +
+            key +
+            " " +
+            s.units[0]
+          : h.extra && !option.pack
+            ? (h.volume
+                ? "Volume " + h.volume.number + ", chapters " + h.volume.first + "–" + h.volume.last + ", "
+                : "Indivisible archive, ") +
+              h.bytes +
+              " bytes. To allow extras use /pack " +
+              key
+            : !option.accepted && !option.trusted
+              ? "Approve once with /approve " +
+                key +
+                (identity(h)
+                  ? " or trust " + identity(h) + " for " + s.data.kind + " with /trust " + key
+                  : "")
+              : !s.enabled
+                ? "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8)
+                : "";
     const audioNote = (
       option.decision as { audioPreference?: { label?: string } } | null | undefined
     )?.audioPreference?.label;
@@ -343,6 +368,77 @@ export class Searches {
         h.name.slice(0, 100) + " · " + prompt + (audioNote ? " · Audio preference: " + audioNote : ""),
         86400,
       );
+    if (oneTimeSelection) {
+      const planned = await this.state.tx(async (db) => {
+        const result = await db.query(
+          "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+          [s.request, s.revision, s.data.id, s.season, oneTimeSelection.unit],
+        );
+        if (!result.rowCount) return false;
+        const asset = result.rows[0].id;
+        if (h.infoHash) {
+          await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
+          const busy = await db.query(
+            "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+            [asset, h.infoHash],
+          );
+          if (busy.rowCount) return false;
+        }
+        const existing = (
+          await db.query(
+            "select request,key,state,progress,error,revision from acquisition_steps where asset=$1 for update",
+            [asset],
+          )
+        ).rows[0] as
+          | { request: string; key: string; state: string; revision: number | string }
+          | undefined;
+        if (existing) {
+          if (
+            existing.request === s.request &&
+            existing.key === option.key &&
+            Number(existing.revision) === Number(s.revision) &&
+            isStagingState(existing.state)
+          )
+            return true;
+          if (!["failed", "stopped", "prestopped", "prefailed"].includes(existing.state))
+            return false;
+          await db.query(
+            "update acquisition_steps set request=$2,key=$3,revision=$4,state='preparing',progress=0,error=null,failures=0,changed=now(),progress_at=now() where asset=$1",
+            [asset, s.request, option.key, s.revision],
+          );
+          await journal(
+            db,
+            s.request,
+            "STAGING_AUTHORIZED",
+            option.key + " restarted after " + existing.state,
+          );
+          return true;
+        }
+        await db.query(
+          "insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at) values($1,$2,$3,'preparing',$4,0,null,now(),now())",
+          [asset, s.request, option.key, s.revision],
+        );
+        await journal(db, s.request, "STAGING_AUTHORIZED", option.key);
+        return true;
+      });
+      if (!planned)
+        return this.set(
+          s,
+          "transferring",
+          "Another transfer or pre-verification staging step is handling this unit.",
+          30,
+          false,
+        );
+      return this.set(
+        s,
+        "transferring",
+        "One-time Telegram authorization staged for #" +
+          oneTimeSelection.unit +
+          ". Integrity verification and publication remain required.",
+        30,
+        false,
+      );
+    }
     const rule = offer ? offer.plan : entries.find((g) => digest(JSON.stringify(g)) === h.grant);
     const unit = offer
       ? offer.unit
