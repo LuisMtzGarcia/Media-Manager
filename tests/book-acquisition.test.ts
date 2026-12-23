@@ -1,4 +1,4 @@
-import test from "node:test";
+﻿import test from "node:test";
 import assert from "node:assert/strict";
 import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
@@ -773,7 +773,7 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.equal(mirrorlessOffer.plan.mirrors, undefined);
   assert.equal(bookDecision(comicTarget, mirrorlessVerdict).outcome, "review");
   for (const hit of [
-    comic("Signal Harbor #2 – 3 (2026) (Digital)"),
+    comic("Signal Harbor #2 â€“ 3 (2026) (Digital)"),
     comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [], ref: "/dls/not-detail/" }),
     comic("Signal Harbor #1 (2026) (Digital)", {
       mirrors: [],
@@ -4511,7 +4511,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
   const release: Hit = {
     provider: "getcomics",
     ref: "/dc/batman-digital-justice-1990/",
-    name: "Batman – Digital Justice (1990)",
+    name: "Batman â€“ Digital Justice (1990)",
     issuer: "The Comic Guy",
     mirrors: ["direct:https://files.example.test/batman-digital-justice.cbr"],
     bytes: source.length,
@@ -4587,7 +4587,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   const release: Hit = {
     provider: "getcomics",
     ref: "/marvel/iron-man-crash-1988-2019-gn/",
-    name: "Iron Man – Crash (1988, 2019) (GN)",
+    name: "Iron Man â€“ Crash (1988, 2019) (GN)",
     issuer: "The Comic Guy",
     mirrors: ["pixeldrain:IronMan1"],
     bytes: raw.length,
@@ -4735,7 +4735,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   const release: Hit = {
     provider: "getcomics",
     ref: "/marvel/daredevil-born-again-tpb-1987/",
-    name: "Daredevil – Born Again (TPB) (1987)",
+    name: "Daredevil â€“ Born Again (TPB) (1987)",
     issuer: "The Comic Guy",
     bytes: source.length,
   };
@@ -4819,6 +4819,341 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0]![5], 1);
     assert.equal(fixture.sources[0]![6], "daredevil-born-again-tpb-v01");
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async () => {
+  const previous = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = join(tmpdir(), "mm-no-mega-" + Date.now());
+  try {
+    const generated = catalog.find((entry) => entry.id === "demo")!;
+    const book = await generateBook(generated, 1);
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["mega:https://mega.nz/file/AbCdEf#key"],
+      bytes: book.length,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-mega-fallback-"));
+    try {
+      const { storage, published } = virtualStorage(new Map(), root);
+      const page =
+        '<html><body><a href="https://mega.nz/file/AbCdEf#key">MEGA</a>' +
+        '<a href="https://getcomics.org/dls/token-1234">MIRROR</a></body></html>';
+      const requests: string[] = [];
+      const http = async (input: string | URL | Request) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === "https://getcomics.org/comics/signal-harbor-1/")
+          return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+        if (url === "https://getcomics.org/dls/token-1234")
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://files.example.test/alt/book.cbz" },
+          });
+        if (url === "https://files.example.test/alt/book.cbz")
+          return new Response(book as unknown as BodyInit, {
+            status: 200,
+            headers: { "content-type": "application/zip", "content-length": String(book.length) },
+          });
+        throw Error("UNEXPECTED_URL: " + url);
+      };
+      const acquisition = new BookAcquisition(
+        fixture.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "bound",
+      );
+      assert.deepEqual(requests, [
+        "https://getcomics.org/comics/signal-harbor-1/",
+        "https://getcomics.org/dls/token-1234",
+        "https://files.example.test/alt/book.cbz",
+      ]);
+      assert.equal(published.length, 1);
+      assert.equal(fixture.asset.state, "queued");
+    } finally {
+      await fspModule.rm(root, { recursive: true, force: true });
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previous;
+  }
+});
+
+test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", async () => {
+  const previous = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = join(tmpdir(), "mm-no-mega-" + Date.now());
+  try {
+    const generated = catalog.find((entry) => entry.id === "demo")!;
+    const book = await generateBook(generated, 1);
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["mega:https://mega.nz/file/AbCdEf#key"],
+      bytes: book.length,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-mega-only-"));
+    try {
+      const { storage, published } = virtualStorage(new Map(), root);
+      const requests: string[] = [];
+      const http = async (input: string | URL | Request) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === "https://getcomics.org/comics/signal-harbor-1/")
+          return new Response(
+            '<html><body><a href="https://mega.nz/file/AbCdEf#key">MEGA</a></body></html>',
+            { status: 200, headers: { "content-type": "text/html" } },
+          );
+        throw Error("UNEXPECTED_URL: " + url);
+      };
+      const acquisition = new BookAcquisition(
+        fixture.state,
+        storage,
+        undefined,
+        http as unknown as typeof fetch,
+      );
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /MEGA_CONFIG/,
+      );
+      assert.deepEqual(requests, ["https://getcomics.org/comics/signal-harbor-1/"]);
+      assert.equal(published.length, 0);
+    } finally {
+      await fspModule.rm(root, { recursive: true, force: true });
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previous;
+  }
+});
+
+test("GetComics direct mirror resumes a matching partial and finalizes without appending", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor-1.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const url = "https://files.example.test/signal-harbor-1.cbz";
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-resume-"));
+  try {
+    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const firstStorage = virtualStorage(new Map(), root);
+    let sent = false;
+    const brokenHttp = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(Uint8Array.from(book.subarray(0, 20)));
+            } else controller.error(Error("DROP"));
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-length": String(book.length),
+            etag: '"v1"',
+          },
+        },
+      );
+    };
+    const firstAcquisition = new BookAcquisition(
+      first.state,
+      firstStorage.storage,
+      undefined,
+      brokenHttp as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      firstAcquisition.transfer(bookJob(offer.plan, first), async () => true),
+      /DROP/,
+    );
+    const dir = join(root, "Downloads", "Incomplete");
+    const parts = await fspModule.readdir(dir);
+    assert.equal(parts.length, 1);
+    assert.equal((await fspModule.lstat(join(dir, parts[0]!))).size, 20);
+
+    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const secondStorage = virtualStorage(new Map(), root);
+    const requests: { url: string; range: string | null; ifRange: string | null }[] = [];
+    const http = async (input: string | URL | Request, init?: RequestInit) => {
+      const target = String(input);
+      const headers = new Headers(init?.headers);
+      requests.push({
+        url: target,
+        range: headers.get("range"),
+        ifRange: headers.get("if-range"),
+      });
+      assert.equal(target, url);
+      assert.equal(headers.get("range"), "bytes=20-");
+      return new Response(book.subarray(20) as unknown as BodyInit, {
+        status: 206,
+        headers: {
+          "content-type": "application/zip",
+          "content-range": `bytes 20-${book.length - 1}/${book.length}`,
+          "content-length": String(book.length - 20),
+          etag: '"v1"',
+        },
+      });
+    };
+    const secondAcquisition = new BookAcquisition(
+      second.state,
+      secondStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await secondAcquisition.transfer(bookJob(offer.plan, second), async () => true),
+      "bound",
+    );
+    assert.deepEqual(requests, [{ url, range: "bytes=20-", ifRange: '"v1"' }]);
+    assert.equal(secondStorage.published.length, 1);
+    assert.equal(secondStorage.quarantine.length, 0);
+    assert.deepEqual(await fspModule.readdir(dir), []);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("GetComics direct mirror does not append a changed partial and reuses complete legacy partials", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor-1.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const url = "https://files.example.test/signal-harbor-1.cbz";
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-resume-changed-"));
+  try {
+    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const firstStorage = virtualStorage(new Map(), root);
+    let sent = false;
+    const brokenHttp = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(Uint8Array.from(book.subarray(0, 20)));
+            } else controller.error(Error("DROP"));
+          },
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-length": String(book.length),
+            etag: '"v1"',
+          },
+        },
+      );
+    };
+    const firstAcquisition = new BookAcquisition(
+      first.state,
+      firstStorage.storage,
+      undefined,
+      brokenHttp as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      firstAcquisition.transfer(bookJob(offer.plan, first), async () => true),
+      /DROP/,
+    );
+    const dir = join(root, "Downloads", "Incomplete");
+    assert.equal((await fspModule.readdir(dir)).length, 1);
+
+    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const secondStorage = virtualStorage(new Map(), root);
+    const requests: { range: string | null; ifRange: string | null }[] = [];
+    const http = async (input: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(input), url);
+      const headers = new Headers(init?.headers);
+      requests.push({ range: headers.get("range"), ifRange: headers.get("if-range") });
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+          etag: '"v2"',
+        },
+      });
+    };
+    const secondAcquisition = new BookAcquisition(
+      second.state,
+      secondStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await secondAcquisition.transfer(bookJob(offer.plan, second), async () => true),
+      "bound",
+    );
+    assert.deepEqual(requests, [{ range: "bytes=20-", ifRange: '"v1"' }]);
+    assert.equal(secondStorage.published.length, 1);
+    assert.deepEqual(await fspModule.readdir(dir), []);
+
+    const third = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const thirdStorage = virtualStorage(new Map(), root);
+    await fspModule.mkdir(dir, { recursive: true });
+    await fspModule.writeFile(join(dir, "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part"), book);
+    const thirdHttp = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+          etag: '"v3"',
+        },
+      });
+    };
+    const thirdAcquisition = new BookAcquisition(
+      third.state,
+      thirdStorage.storage,
+      undefined,
+      thirdHttp as unknown as typeof fetch,
+    );
+    assert.equal(
+      await thirdAcquisition.transfer(bookJob(offer.plan, third), async () => true),
+      "bound",
+    );
+    assert.equal(thirdStorage.published.length, 1);
+    assert.deepEqual(await fspModule.readdir(dir), []);
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }

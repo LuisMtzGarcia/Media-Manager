@@ -21,6 +21,7 @@ import { catalog, normalize, type Title } from "./catalog";
 import { isMangaAnthology } from "./discovery";
 import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
+import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
 import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
@@ -1477,10 +1478,17 @@ export class BookAcquisition {
     )
       throw Error("BAD_MANIFEST");
     let mirrors: BookMirror[] = parseBookMirrors(plan.mirrors);
-    if (!mirrors.some((mirror) => mirror.kind === "link")) {
-      const extra = await getComicsDetailMirrors(this.http, plan.ref, signal);
+    let megaReady: boolean | undefined;
+    const megaAvailable = async () => {
+      if (megaReady === undefined) megaReady = (await megaClient()) !== undefined;
+      return megaReady;
+    };
+    const mergeDetailMirrors = async () => {
+      const extra = await getComicsDetailMirrors(this.http, plan.ref as string, signal);
       const seen = new Set(
-        mirrors.map((mirror) => (mirror.kind === "pixeldrain" ? "pixeldrain:" + mirror.id : mirror.url)),
+        mirrors.map((mirror) =>
+          mirror.kind === "pixeldrain" ? "pixeldrain:" + mirror.id : mirror.url,
+        ),
       );
       mirrors = [
         ...mirrors,
@@ -1491,10 +1499,55 @@ export class BookAcquisition {
           return true;
         }),
       ];
+    };
+    const needsDetail = !mirrors.some((mirror) => mirror.kind === "link");
+    const hasMega = mirrors.some(
+      (mirror) => mirror.kind === "link" && mirror.provider === "mega",
+    );
+    const hasOther = mirrors.some(
+      (mirror) => mirror.kind === "pixeldrain" || (mirror.kind === "link" && mirror.provider !== "mega"),
+    );
+    // A stored MEGA-only hint must not hide other mirrors on the article page.
+    const megaOnlyUnconfigured =
+      !needsDetail && hasMega && !hasOther && !(await megaAvailable());
+    if (needsDetail || megaOnlyUnconfigured) {
+      try {
+        await mergeDetailMirrors();
+      } catch (error) {
+        if (
+          !megaOnlyUnconfigured ||
+          signal.aborted ||
+          (error instanceof Error &&
+            (error.message === "RATE_LIMIT" || error.message === "SEARCH_CHANGED"))
+        )
+          throw error;
+      }
     }
     if (!mirrors.length) throw Error("PROVIDER_REFUSED");
+    const available: BookMirror[] = [];
+    let skippedMega = false;
+    for (const mirror of mirrors.slice(0, 20)) {
+      if (
+        mirror.kind === "link" &&
+        mirror.provider === "mega" &&
+        !(await megaAvailable())
+      ) {
+        skippedMega = true;
+        continue;
+      }
+      available.push(mirror);
+    }
+    const ordered = [
+      ...available.filter(
+        (mirror) => mirror.kind !== "link" || mirror.provider !== "mega",
+      ),
+      ...available.filter(
+        (mirror) => mirror.kind === "link" && mirror.provider === "mega",
+      ),
+    ];
+    if (!ordered.length) throw Error(skippedMega ? "MEGA_CONFIG" : "PROVIDER_REFUSED");
     let last: unknown;
-    for (const raw of mirrors.slice(0, 20)) {
+    for (const raw of ordered) {
       signal.throwIfAborted();
       let mirror: BookMirror | undefined;
       try {
