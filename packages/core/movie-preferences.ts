@@ -1,6 +1,26 @@
 export type MovieLanguage = "Spanish" | "English";
 export type MovieAudio = MovieLanguage | "original";
 export type MoviePreferences = { audio?: MovieAudio; subtitles?: MovieLanguage };
+export type SubtitleLanguage = "en" | "es";
+
+// English subtitle evidence is always required. Spanish (es or es-419) is only
+// required when the request explicitly asks for Spanish subtitles.
+export function requiredSubtitleLanguages(preference?: unknown): SubtitleLanguage[] {
+  return normalizeMovieLanguage(preference) === "Spanish" ||
+    normalizeAudioLanguage(preference) === "Spanish"
+    ? ["en", "es"]
+    : ["en"];
+}
+
+export function subtitleLanguagesPresent(
+  languages: Iterable<string>,
+  required: readonly SubtitleLanguage[],
+): boolean {
+  const present = new Set(languages);
+  return required.every((language) =>
+    language === "es" ? present.has("es") || present.has("es-419") : present.has(language),
+  );
+}
 
 export type AudioPreferenceState = "none" | "match" | "mismatch" | "unknown";
 export type AudioPreferenceResult = {

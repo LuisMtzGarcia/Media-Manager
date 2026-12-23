@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { checkSubtitles, cues, type Track } from "./subtitles";
+import type { SubtitleLanguage } from "./movie-preferences";
 import { fileHash, type Storage } from "./storage";
 import { digest } from "./state";
 const run = promisify(execFile);
@@ -23,7 +24,12 @@ type Stream = {
   }[];
 };
 type Probe = { streams: Stream[]; format: { duration: string } };
-export function compatibility(probe: Probe, tracks: Track[], release?: string) {
+export function compatibility(
+  probe: Probe,
+  tracks: Track[],
+  release?: string,
+  required: readonly SubtitleLanguage[] = ["en", "es"],
+) {
   const v = probe.streams.find((s) => s.codec_type === "video");
   const dv = v?.side_data_list?.find((x) => x.dv_profile !== undefined);
   const audio = probe.streams
@@ -55,7 +61,7 @@ export function compatibility(probe: Probe, tracks: Track[], release?: string) {
       forced: !!s.disposition?.forced || /forced|signs only/i.test(s.tags?.title ?? ""),
       codec: s.codec_name,
     }));
-  const subtitles = checkSubtitles(tracks, release);
+  const subtitles = checkSubtitles(tracks, release, required);
   const duration = Number(probe.format.duration);
   return {
     profile,
@@ -91,7 +97,12 @@ export function approval(
     grant.allowRemoval === true
   );
 }
-export async function inspectVideo(file: string, tracks: Track[], release?: string) {
+export async function inspectVideo(
+  file: string,
+  tracks: Track[],
+  release?: string,
+  required: readonly SubtitleLanguage[] = ["en", "es"],
+) {
   const { stdout } = await run(
     resolve(".tools/jellyfin/ffprobe.exe"),
     [
@@ -126,7 +137,7 @@ export async function inspectVideo(file: string, tracks: Track[], release?: stri
       if (s.codec_name === "eac3" && audio[i]?.Format_AdditionalFeatures?.split(" ").includes("JOC"))
         s.profile = "JOC";
     });
-  const result = compatibility(probe, tracks, release);
+  const result = compatibility(probe, tracks, release, required);
   if (
     !streams.some((t) => t.type === "video") ||
     !media.some((t) => t["@type"] === "Video") ||

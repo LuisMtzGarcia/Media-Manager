@@ -4,6 +4,7 @@ import { catalog, type Title } from "./catalog";
 import { generateBook } from "./books";
 import { type Grant, manifest } from "./grants";
 import { pendingSubtitleWorkOf, prepare, readSubtitleProof, subtitleSkippable } from "./intake";
+import { requiredSubtitleLanguages } from "./movie-preferences";
 import { sampleClip } from "./video";
 import { type State, digest } from "./state";
 import { type Storage, fileHash } from "./storage";
@@ -82,7 +83,7 @@ export async function offerFile(
   if (!Number.isSafeInteger(unit) || unit < 1) throw Error("INVALID_UNIT");
   const target = (
     await state.pool.query(
-      "select t.data,r.season,a.id,a.unit,r.actor from requests r join titles t on t.id=r.title join assets a on a.title=r.title and a.season=r.season join searches s on s.request=r.id where r.id=$1 and a.unit=$2 and $2=any(r.units) and a.state='needs_source' and s.phase in ('waiting','review','searching')",
+      "select t.data,r.season,a.id,a.unit,r.actor,r.subtitle_preference from requests r join titles t on t.id=r.title join assets a on a.title=r.title and a.season=r.season join searches s on s.request=r.id where r.id=$1 and a.unit=$2 and $2=any(r.units) and a.state='needs_source' and s.phase in ('waiting','review','searching')",
       [request, unit],
     )
   ).rows[0];
@@ -114,6 +115,7 @@ export async function offerFile(
       ...(volume ? { volume_number: volume.volume_number } : {}),
     },
     false,
+    { requiredLanguages: requiredSubtitleLanguages(target.subtitle_preference) },
   );
   const keepSidecar =
     !!sidecar && !(t.kind === "movie" && pendingSubtitleWorkOf(prepared.subtitleEvidence));
