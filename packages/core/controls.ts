@@ -244,13 +244,17 @@ const torrentProviders = new Set(["nyaa", "prowlarr"]);
 const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
 const telegramAuthorizationNotice =
   "Discovery only. One-time Telegram authorization requires a matching, supported Nyaa or Prowlarr torrent discovery with an exact lowercase 40-character info hash, at least one seeder, no unapproved extras and an exact title, year, season and unit match. No manifest draft or standing trust is created.";
-type TelegramSearch = {
+export type TelegramSearch = {
   kind: string;
   season: number;
   units: number[];
   title_data?: unknown;
 };
-function telegramVideoEligible(s: TelegramSearch, row: { release?: unknown; pack?: unknown }) {
+export const telegramActorPattern = telegramActor;
+export function telegramVideoEligible(
+  s: TelegramSearch,
+  row: { release?: unknown; pack?: unknown },
+) {
   if (!videoKinds.has(s.kind)) return false;
   const h = row.release as Partial<Hit> | undefined;
   if (!h || typeof h !== "object") return false;
