@@ -13,8 +13,6 @@ import {
 } from "./listings";
 import { decide, queries, type Hit, type Target } from "./selection";
 import { log } from "./log";
-import { LocalAI } from "./ai";
-import { normalize } from "./catalog";
 
 export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, feed = true, p = 1) {
   if (site === "getcomics")
@@ -513,12 +511,10 @@ export class Discovery {
       }
     }
     if (process.env.BRAVE_SEARCH_KEY) {
-      const hint = await new LocalAI().suggest("title", target.data.name);
-      const validated = target.data.aliases.find((a) => hint && normalize(hint) === normalize(a));
       for (const q of [
         ...new Set([
           site ? "site:" + (site === "nyaa" ? "nyaa.si" : "getcomics.org") + " " + names[0] : names[0],
-          (validated ?? target.data.name) + " " + target.data.year + " " + kind,
+          target.data.name + " " + target.data.year + " " + kind,
         ]),
       ]) {
         await check();
