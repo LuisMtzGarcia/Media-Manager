@@ -169,6 +169,14 @@
       "url": "https://openlibrary.org/isbn/1569310491",
       "checked": "2026-12-23",
       "note": "VIZ English volume release dates; Vol. 2 ISBN 1569310491 record dated 2003-12-06"
+    },
+    {
+      "id": "getcomics-y-last-man-omnibus-fanmade",
+      "role": "collected-edition",
+      "publisher": "GetComics",
+      "url": "https://getcomics.org/dc/y-the-last-man-omnibus-fan-made-2019/",
+      "checked": "2026-12-23",
+      "note": "Fan-made omnibus listing explicitly states it collects Y: The Last Man #1-60 (English, 2019, single packed file)"
     }
   ],
   "series": [
@@ -352,10 +360,22 @@
       "kind": "comic",
       "provenance": [
         "dc-comics-publisher",
-        "wikipedia-y-last-man-collected"
+        "wikipedia-y-last-man-collected",
+        "getcomics-y-last-man-omnibus-fanmade"
       ],
       "checked": "2026-12-23",
       "editions": [
+        {
+          "id": "y-last-man-omnibus-fan-v01",
+          "format": "collection",
+          "collection": "omnibus",
+          "volume": 1,
+          "language": "en",
+          "quality": 85,
+          "start": 1,
+          "end": 60,
+          "released": "2019-01-01"
+        },
         {
           "id": "y-last-man-tpb-v01",
           "format": "collection",

@@ -682,6 +682,14 @@ test("real GetComics collections resolve with catalog-verified release years and
     aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
     finished: true,
   };
+  const yLastMan: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man", "Y The Last Man Brian Vaughan", "Y: The Last Man Vaughan"],
+    finished: true,
+  };
 
   const cases: {
     title: Title;
@@ -692,6 +700,15 @@ test("real GetComics collections resolve with catalog-verified release years and
     first: number;
     last: number;
   }[] = [
+    {
+      title: yLastMan,
+      units: Array.from({ length: 60 }, (_, index) => index + 1),
+      release: "Y – The Last Man Omnibus (Fan Made) (2019)",
+      edition: "y-last-man-omnibus-fan-v01",
+      volume: 1,
+      first: 1,
+      last: 60,
+    },
     {
       title: daredevil,
       units: [227, 228, 229, 230, 231, 232, 233],
@@ -752,13 +769,18 @@ test("real GetComics collections resolve with catalog-verified release years and
     parseComicCollectionRelease(daredevil, "Daredevil – Born Again (TPB) (1987)"),
     { kind: "tpb" },
   );
+  assert.deepEqual(
+    parseComicCollectionRelease(yLastMan, "Y – The Last Man Omnibus (Fan Made) (2019)"),
+    { kind: "omnibus" },
+  );
   assert.deepEqual(parseComicCollectionRelease(justice, "Batman – Digital Justice (1990)"), {});
   assert.deepEqual(
     parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN)"),
     { kind: "collection" },
   );
 
-  // Wrong-run, wrong-year, wrong-edition, fan-made and multi-volume claims stay blocked.
+  // Wrong-run, wrong-year, wrong-edition, colorized fan-made and multi-volume
+  // claims stay blocked.
   const blocked: [Title, string][] = [
     [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (1987)"],
     [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (2026)"],
@@ -798,6 +820,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     [aliasReal, "Alias Ultimate Collection Vol. 1 – 2 (2009-2010)"],
     [aliasReal, "Alias by Brian Michael Bendis Omnibus (2006) (Fan-Made)"],
     [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Deluxe Compendium Vol. 1 (2022) (Fan Made TPB)"],
     [walkingDead, "The Walking Dead Deluxe Compendium Vol. 3 (TPB) (2026)"],
     [walkingDead, "The Walking Dead Vol. 1 – 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
   ] as [Title, string][]) {
