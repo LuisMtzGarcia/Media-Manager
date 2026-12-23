@@ -304,7 +304,6 @@ export class Searches {
     // Movie selection follows quality order even when a lower-ranked release already has a grant.
     let option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
     if (s.mangaCollection) {
-      const next = s.units.length ? Math.min(...s.units) : undefined;
       // Verified local grants (manifest or request-scoped local offers) already
       // carry their authorized chapter coverage. Keep them on the grant/approval/
       // intake path and prefer them over overlapping remote book plans.
@@ -317,7 +316,11 @@ export class Searches {
         const offer = offers.get(row.key);
         if (!offer && !localCoverage.has(row.key)) return [];
         const coverage = offer?.plan.coverage ?? localCoverage.get(row.key) ?? [];
-        if (next !== undefined && !coverage.includes(next)) return [];
+        const missingCoverage = coverage.filter((unit) => s.units.includes(unit));
+        // Candidates that cover no still-missing unit cannot advance this
+        // request. Among useful candidates prefer the earliest missing unit so
+        // one long gap (e.g. 121) never starves approved later chapters.
+        if (!missingCoverage.length) return [];
         const local = !offer;
         return [
           {
@@ -330,6 +333,7 @@ export class Searches {
               row.release.seeds !== 0,
             quality: offer ? (offer.plan.quality ?? 0) : Number(row.release.quality ?? 0),
             coverage: coverage.length,
+            earliestMissing: Math.min(...missingCoverage),
           },
         ];
       });
@@ -351,6 +355,7 @@ export class Searches {
       }
       planned.sort(
         (a, b) =>
+          a.earliestMissing - b.earliestMissing ||
           Number(b.local) - Number(a.local) ||
           Number(a.blockedExtra) - Number(b.blockedExtra) ||
           (a.local ? Number(b.ready) - Number(a.ready) : 0) ||

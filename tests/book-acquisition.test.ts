@@ -1637,6 +1637,99 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
   );
 });
 
+function kaguraGapSearch(hits: Hit[]) {
+  const state = new SearchMemory();
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const units = Array.from({ length: 23 }, (_, index) => index + 121);
+  const request = state.seed(title, "local", units);
+  state.mangaIntents.set(`local|${title.id}|1`, "series");
+  const discovery = new Discovery(state as unknown as State);
+  discovery.collect = async () => ({
+    hits: hits.map((hit) => structuredClone(hit)),
+    notes: [],
+  });
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  return { state, request, transfers, searches, title };
+}
+
+function weeklyVizHit(week: number, chapter: number, hash: string): Hit {
+  return {
+    provider: "nyaa",
+    ref: "/view/" + week,
+    name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + week + " 2026",
+    infoHash: hash,
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: [
+      "Kagurabachi " + chapter + " (2026) (Digital) (Rillant).cbz (7.1 MiB)",
+      "Other Series " + chapter + ".cbz (7.0 MiB)",
+    ],
+    bytes: 1024,
+  };
+}
+
+test("manga collection gaps select accepted later chapters and advance after each is acquired", async () => {
+  const { state, request, transfers, searches, title } = kaguraGapSearch([
+    weeklyVizHit(47, 140, "1".repeat(40)),
+    weeklyVizHit(49, 142, "2".repeat(40)),
+  ]);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "review");
+  assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
+  assert.doesNotMatch(state.searches.get(request)?.summary ?? "", /Uncovered chapters/);
+  for (const discovery of state.discoveries.values()) discovery.accepted = true;
+  state.searches.get(request)!.enabled = true;
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  let plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 140);
+  assert.equal(plan.file, "Kagurabachi 140 (2026) (Digital) (Rillant).cbz");
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  // Once 140 is installed it leaves the missing set; the next later approved
+  // chapter (142) is selected even though 121-139 remain missing.
+  state.assets.get(`${title.id}|1|140`)!.state = "available";
+  await searches.run(request);
+  assert.equal(transfers.length, 2);
+  plan = transfers[1].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 142);
+  assert.equal(plan.file, "Kagurabachi 142 (2026) (Digital) (Rillant).cbz");
+});
+
+test("manga collection gaps still prefer a candidate covering the earliest missing unit", async () => {
+  const { state, request, transfers, searches } = kaguraGapSearch([
+    weeklyVizHit(47, 140, "1".repeat(40)),
+    weeklyVizHit(45, 121, "3".repeat(40)),
+  ]);
+  await searches.run(request);
+  for (const discovery of state.discoveries.values()) discovery.accepted = true;
+  state.searches.get(request)!.enabled = true;
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+});
+
 test("Searches preserves review for packs and forwards direct GetComics PixelDrain issues", async () => {
   const pack: Hit = {
     provider: "nyaa",
