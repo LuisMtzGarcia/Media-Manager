@@ -78,6 +78,25 @@ const mangaOverrides: Record<number, { aliases?: string[]; released?: number }> 
 // - Absolute Batman: Wikipedia https://en.wikipedia.org/wiki/Absolute_Batman and Wikidata
 //   https://www.wikidata.org/wiki/Q130858129 describe the ongoing monthly series begun October 9, 2024.
 //   Its id stays the built-in catalog id "absolute" from packages/core/catalog.ts.
+// Additional publisher-verified finite and ongoing scoped books:
+// - 300: Dark Horse 1998 five-issue limited series by Frank Miller and Lynn Varley.
+// - Superman by Grant Morrison Omnibus (DC, 2021): single 2021 omnibus edition
+//   collecting Action Comics #0-18 and Action Comics Annual #1.
+// - Iron Man Epic Collection Vol. 1: The Golden Avenger (Marvel, 2014): GCD issue
+//   1207731, ISBN 978-0-7851-8863-6, on sale 2014-10-29; collects Tales of Suspense
+//   #39-72. A single collected volume; vol. 12 is not included or aliased.
+// - The Omega Book (Mad Cave, 2026, James Patrick): five-issue series, #5 on sale
+//   2026-12-09 and publisher series bundle lists one TPB plus five digital issues.
+// - Radiant Black (Image, 2021, Kyle Higgins): ongoing main series; #44 released
+//   2026-10-14 and #45 scheduled 2026-12-23.
+// - Deicidium Vol. 1: Returned (Image, 2026): ISBN 978-1-5343-3495-3 trade
+//   paperback released 2026-11-11. The collected volume itself is complete; the
+//   comic feed matches single issues, not future collected volumes.
+// - Amazing Spider-Man Epic Collection Vol. 1: Great Power (Marvel, 2014):
+//   ISBN 978-0-7851-8834-6, released 2014-10-14. Single collected volume; vol. 29
+//   is not included or aliased.
+// - The Last Starfighter (Mad Cave, 2026): five-issue series; #5 on sale
+//   2026-12-02 is the publisher-announced finale.
 // No issue total is set for an ongoing series, and no artwork URL is invented.
 const curatedComics: BookTitle[] = [
   {
@@ -256,6 +275,95 @@ const curatedComics: BookTitle[] = [
     aliases: ["US War Machine 2.0", "us war machine 2.0"],
     finished: true,
     released: 3,
+  },
+  {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300", "Frank Miller's 300"],
+    finished: true,
+    released: 5,
+  },
+  {
+    id: "comic:superman-by-grant-morrison-omnibus-2021",
+    name: "Superman by Grant Morrison Omnibus",
+    year: 2021,
+    kind: "comic",
+    aliases: ["Superman by Grant Morrison Omnibus (2021)", "Superman Grant Morrison Omnibus"],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+    name: "Iron Man Epic Collection Vol. 1: The Golden Avenger",
+    year: 2014,
+    kind: "comic",
+    aliases: [
+      "Iron Man Epic Collection Vol. 1 The Golden Avenger",
+      "Iron Man Epic Collection Vol 1 The Golden Avenger",
+      "Iron Man Epic Collection Volume 1 The Golden Avenger",
+      "Iron Man Epic Collection: The Golden Avenger",
+    ],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:omega-book-2026",
+    name: "The Omega Book",
+    year: 2026,
+    kind: "comic",
+    aliases: ["Omega Book", "The Omega Book James Patrick", "The Omega Book 2026"],
+    finished: true,
+    released: 5,
+  },
+  {
+    id: "comic:radiant-black-2021",
+    name: "Radiant Black",
+    year: 2021,
+    kind: "comic",
+    aliases: ["Radiant Black Image", "Radiant Black Kyle Higgins"],
+    finished: false,
+    released: 44,
+  },
+  {
+    id: "comic:deicidium-vol-1-returned-2026",
+    name: "Deicidium Vol. 1: Returned",
+    year: 2026,
+    kind: "comic",
+    aliases: [
+      "Deicidium",
+      "Deicidium Vol. 1 Returned",
+      "Deicidium Vol 1 Returned",
+      "Deicidium Volume 1 Returned",
+      "Deicidium Vol. 1: Returned TP",
+    ],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+    name: "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+    year: 2014,
+    kind: "comic",
+    aliases: [
+      "Amazing Spider-Man Epic Collection Vol. 1 Great Power",
+      "Amazing Spider-Man Epic Collection Vol 1 Great Power",
+      "Amazing Spider-Man Epic Collection Volume 1 Great Power",
+      "Amazing Spider-Man Epic Collection: Great Power",
+      "The Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+    ],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:last-starfighter-2026",
+    name: "The Last Starfighter",
+    year: 2026,
+    kind: "comic",
+    aliases: ["Last Starfighter", "The Last Starfighter Mad Cave"],
+    finished: true,
+    released: 5,
   },
 ];
 

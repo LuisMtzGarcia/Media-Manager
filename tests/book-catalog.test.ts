@@ -318,6 +318,14 @@ test("credentialless metron lookup returns verified comics without a token or ne
         "comic:saviour-1989",
         "comic:walking-dead-2003",
         "comic:us-war-machine-2-0-2003",
+        "comic:300-1998",
+        "comic:superman-by-grant-morrison-omnibus-2021",
+        "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+        "comic:omega-book-2026",
+        "comic:radiant-black-2021",
+        "comic:deicidium-vol-1-returned-2026",
+        "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+        "comic:last-starfighter-2026",
       ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
@@ -674,6 +682,184 @@ test("curated comic batch metadata keeps verified released counts and finished b
   assert.ok(byId.get("comic:midnight-spider-man")?.aliases.includes("Midnight Spiderman"));
   assert.equal(searchCuratedComics("U.S. War Machine").length, 0);
   assert.equal(searchCuratedComics("U.S. War Machine 20").length, 0);
+});
+
+test("curated publisher-verified books keep exact edition scopes and ongoing boundaries", () => {
+  const byId = new Map(curatedComicTitles().map((comic) => [comic.id, comic]));
+  const expected: [string, string, number, boolean, number][] = [
+    ["comic:300-1998", "300", 1998, true, 5],
+    [
+      "comic:superman-by-grant-morrison-omnibus-2021",
+      "Superman by Grant Morrison Omnibus",
+      2021,
+      true,
+      1,
+    ],
+    [
+      "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+      "Iron Man Epic Collection Vol. 1: The Golden Avenger",
+      2014,
+      true,
+      1,
+    ],
+    ["comic:omega-book-2026", "The Omega Book", 2026, true, 5],
+    ["comic:radiant-black-2021", "Radiant Black", 2021, false, 44],
+    [
+      "comic:deicidium-vol-1-returned-2026",
+      "Deicidium Vol. 1: Returned",
+      2026,
+      true,
+      1,
+    ],
+    [
+      "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+      "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+      2014,
+      true,
+      1,
+    ],
+    ["comic:last-starfighter-2026", "The Last Starfighter", 2026, true, 5],
+  ];
+  for (const [id, name, year, finished, released] of expected) {
+    const title = byId.get(id);
+    assert.ok(title, id);
+    assert.equal(title.name, name, id);
+    assert.equal(title.year, year, id);
+    assert.equal(title.kind, "comic", id);
+    assert.equal(title.finished, finished, id);
+    assert.equal(title.released, released, id);
+    assert.equal(title.units, undefined, id);
+  }
+  for (const query of [
+    "300",
+    "300 Frank Miller",
+    "Frank Miller 300",
+    "Frank Miller's 300",
+  ]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:300-1998", query);
+  }
+  for (const query of [
+    "Superman by Grant Morrison Omnibus",
+    "Superman by Grant Morrison Omnibus 2021",
+    "Superman by Grant Morrison Omnibus (2021)",
+  ]) {
+    assert.equal(
+      searchCuratedComics(query)[0]?.id,
+      "comic:superman-by-grant-morrison-omnibus-2021",
+      query,
+    );
+  }
+  assert.deepEqual(searchCuratedComics("Superman by Grant Morrison Omnibus 2020"), []);
+  for (const query of [
+    "Iron Man Epic Collection Vol. 1: The Golden Avenger",
+    "Iron Man Epic Collection Vol 1 The Golden Avenger",
+    "Iron Man Epic Collection Volume 1 The Golden Avenger",
+    "Iron Man Epic Collection: The Golden Avenger",
+  ]) {
+    assert.equal(
+      searchCuratedComics(query)[0]?.id,
+      "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+      query,
+    );
+  }
+  for (const query of [
+    "Iron Man Epic Collection",
+    "Iron Man Epic Collection Vol. 12",
+    "Iron Man Epic Collection Vol 12",
+    "Iron Man Epic Collection: The Enemy Within",
+  ]) {
+    assert.ok(
+      !searchCuratedComics(query).some(
+        (title) => title.id === "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+      ),
+      query,
+    );
+  }
+  for (const query of ["The Omega Book", "Omega Book", "The Omega Book James Patrick"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:omega-book-2026", query);
+  }
+  for (const query of ["Radiant Black", "Radiant Black Image"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:radiant-black-2021", query);
+  }
+  for (const query of [
+    "Deicidium",
+    "Deicidium Vol. 1: Returned",
+    "Deicidium Vol 1 Returned",
+    "Deicidium Volume 1 Returned",
+  ]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:deicidium-vol-1-returned-2026", query);
+  }
+  assert.deepEqual(searchCuratedComics("Deicidium Vol. 2"), []);
+  for (const query of [
+    "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+    "Amazing Spider-Man Epic Collection Vol 1 Great Power",
+    "Amazing Spider-Man Epic Collection Volume 1 Great Power",
+    "Amazing Spider-Man Epic Collection: Great Power",
+  ]) {
+    assert.equal(
+      searchCuratedComics(query)[0]?.id,
+      "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+      query,
+    );
+  }
+  for (const query of [
+    "Amazing Spider-Man Epic Collection",
+    "Amazing Spider-Man Epic Collection Vol. 29",
+    "Amazing Spider-Man Epic Collection Vol 29",
+  ]) {
+    assert.ok(
+      !searchCuratedComics(query).some(
+        (title) =>
+          title.id === "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+      ),
+      query,
+    );
+  }
+  for (const query of [
+    "The Last Starfighter",
+    "Last Starfighter",
+    "The Last Starfighter Mad Cave",
+  ]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, "comic:last-starfighter-2026", query);
+  }
+});
+
+test("manga lookup ranks the finished original Battle Angel Alita ahead of sequels", async () => {
+  const original = {
+    id: 8221,
+    type: "manga",
+    status: "completed",
+    total_chapters: 54,
+    final_volume: 9,
+    published: { start_date: "1990-12-15", end_date: "1995-04-01" },
+    titles: [
+      { title: "Battle Angel Alita", language: "en", is_primary: true },
+      { title: "GUNNM", language: "ja-Latn", is_primary: true },
+    ],
+    cover: { raw: "https://images.mangabaka.dev/example/battle-angel-alita" },
+  };
+  const sequel = {
+    ...original,
+    id: 9001,
+    status: "completed",
+    total_chapters: 172,
+    published: { start_date: "2000-11-01", end_date: "2014-04-01" },
+    titles: [
+      { title: "Battle Angel Alita: Last Order", language: "en", is_primary: true },
+      { title: "GUNNM: Last Order", language: "ja-Latn", is_primary: true },
+    ],
+  };
+  const fake = mangaHttp([sequel, original], "Battle Angel Alita");
+  const titles = (await new Metadata("mangabaka", fake.http).search("Battle Angel Alita")) as BookTitle[];
+  assert.equal(titles[0].id, "mangabaka:8221");
+  assert.equal(titles[0].name, "Battle Angel Alita");
+  assert.equal(titles[0].year, 1990);
+  assert.equal(titles[0].kind, "manga");
+  assert.equal(titles[0].finished, true);
+  assert.equal(titles[0].released, 54);
+  assert.deepEqual(titles[0].publication, { through: 54, finished: true, source: "mangabaka" });
+  assert.ok(titles[0].aliases.includes("GUNNM"));
+  assert.ok(!titles[0].aliases.some((alias) => /last order|mars chronicle/i.test(alias)));
 });
 
 test("exact-title-first normalization equates Spider-Man spacing but not unrelated runs", () => {
