@@ -187,7 +187,7 @@ export class Searches {
     return done;
   }
   private async choose(s: Search, entries: Grant[]) {
-    const choices = (
+    let choices = (
       await this.state.pool.query(
         "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts on ts.actor=$3 and ts.kind=$4 and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer') where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' order by priority,key",
         [s.request, s.attempt, s.actor, s.data.kind],
@@ -256,6 +256,21 @@ export class Searches {
         const offer = bookOffer(s, r.release, r.decision, !!r.pack);
         if (offer) offers.set(r.key, offer);
       }
+    }
+    if (s.data.kind === "comic") {
+      const requested = [...new Set(s.units)].filter((unit) => unit > 0);
+      const covering = choices.filter((r) => {
+        const offer = offers.get(r.key);
+        return (
+          !!offer?.plan.volume &&
+          requested.length > 0 &&
+          requested.every((unit) => offer.plan.coverage?.includes(unit))
+        );
+      });
+      // Once an available collection covers the requested units, stop
+      // selecting individual issues for those units (including older
+      // discoveries or grants persisted before the collection appeared).
+      if (covering.length) choices = covering;
     }
     const bookEligible = choices.filter((r) => offers.has(r.key));
     const grantOption =
