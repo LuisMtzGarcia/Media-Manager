@@ -462,10 +462,9 @@ export class Discovery {
       kind === "comic"
         ? [...new Set([...getcomicsQueries(target.data), ...queries(target)])]
         : queries(target);
+    const anthologyNames: string[] = kind === "manga" ? mangaAnthologyQueries() : [];
     const names =
-      kind === "manga"
-        ? [...new Set([...baseNames, ...mangaAnthologyQueries()])]
-        : baseNames;
+      kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
@@ -473,15 +472,42 @@ export class Discovery {
     };
     if (site) {
       let empty = true;
-      let listingCount = 0;
-      listing: for (const q of names) {
+      // Manga anthology titles list chapters only inside weekly pack detail
+      // files and never match the series name. Give those queries dedicated,
+      // bounded listing slots first so base queries cannot consume the shared
+      // cap and starve them (Kagurabachi 121+).
+      const baseListingLimit = 24;
+      const anthologyQueryListingLimit = 2;
+      const anthologySet = new Set(anthologyNames);
+      const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
+      const listingNames =
+        anthologySet.size > 0
+          ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
+          : baseNames;
+      let baseListingCount = 0;
+      let anthologyListingCount = 0;
+      const queryListingCounts = new Map<string, number>();
+      listing: for (const q of listingNames) {
         await check();
+        const anthology = anthologySet.has(q);
         let first: Hit[] | undefined;
         for (const feed of [true, false]) {
           const method = site + (feed ? "-rss" : "-html");
           try {
             for (let p = 1; p <= 3; p++) {
-              if (++listingCount > 24) break listing;
+              if (anthology) {
+                const used = queryListingCounts.get(q) ?? 0;
+                if (
+                  used >= anthologyQueryListingLimit ||
+                  anthologyListingCount >= anthologyListingLimit
+                )
+                  break;
+                queryListingCounts.set(q, used + 1);
+                anthologyListingCount++;
+              } else {
+                if (baseListingCount >= baseListingLimit) break listing;
+                baseListingCount++;
+              }
               const url = searchUrl(site, q, cat, feed, p);
               const rows = await this.fetchPage(request, method, url, (s) =>
                 feed ? rss(site, s, cat) : html(site, s),
