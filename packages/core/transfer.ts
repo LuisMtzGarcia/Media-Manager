@@ -344,12 +344,18 @@ export function selectPack(files: { name: string; index: number; size: number }[
     new Set(selected).size !== selected.length
   )
     throw Error("BAD_SELECTION");
+  const wanted = new Set(selected);
   for (const f of files) {
-    for (const name of f.name.split(/[\\/]/)) component(name);
     if (!Number.isSafeInteger(f.index) || f.index < 0 || !Number.isSafeInteger(f.size) || f.size <= 0)
       throw Error("BAD_PACK");
+    try {
+      for (const name of f.name.split(/[\\/]/)) component(name);
+    } catch (e) {
+      // Unselected files stay at priority 0; only selected paths must be safe.
+      if (wanted.has(f.index) || !(e instanceof Error) || e.message !== "UNSAFE_PATH") throw e;
+    }
   }
-  const chosen = files.filter((f) => selected.includes(f.index));
+  const chosen = files.filter((f) => wanted.has(f.index));
   if (
     chosen.length !== selected.length ||
     chosen.some((x) => !/\.(?:mkv|mp4|cbz|srt|cbr|zip|rar)$/i.test(x.name))
