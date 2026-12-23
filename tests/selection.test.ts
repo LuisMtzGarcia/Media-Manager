@@ -88,4 +88,37 @@ test("zero-seeder releases stay last even with better quality", () => {
     ranked.map((verdict) => verdict.hit.ref),
     ["seeded", "zero"],
   );
+  assert.equal(ranked[0].outcome, "review");
+  assert.equal(ranked[1].outcome, "reject");
+  assert.ok(ranked[1].reasons.includes("no confirmed seeder"));
+});
+
+test("torrent releases require confirmed positive seeders before review", () => {
+  const zero = hit("zero", "Transformers 2007 1080p WEB-DL", { seeds: 0 });
+  const unknown = hit("unknown", "Transformers 2007 1080p WEB-DL", { seeds: undefined });
+  const seeded = hit("seeded", "Transformers 2007 1080p WEB-DL", { seeds: 1 });
+  const ranked = decide(target, [zero, unknown, seeded]);
+  const byRef = new Map(ranked.map((verdict) => [verdict.hit.ref, verdict]));
+  assert.equal(byRef.get("zero")?.outcome, "reject");
+  assert.ok(byRef.get("zero")?.reasons.includes("no confirmed seeder"));
+  assert.equal(byRef.get("unknown")?.outcome, "reject");
+  assert.ok(byRef.get("unknown")?.reasons.includes("unknown seeder count"));
+  assert.equal(byRef.get("seeded")?.outcome, "review");
+  assert.equal(ranked[0].hit.ref, "seeded");
+  assert.ok(ranked.slice(1).every((verdict) => verdict.outcome === "reject"));
+});
+
+test("non-torrent providers without seeder counts remain reviewable", () => {
+  const comic = catalog.find((entry) => entry.id === "tmdb:1858");
+  assert.ok(comic);
+  const hitWithoutSeeds: Hit = {
+    provider: "getcomics",
+    ref: "/comics/transformers-1/",
+    name: "Transformers 2007 1080p WEB-DL",
+    issuer: "Publisher",
+  };
+  const [verdict] = decide(target, [hitWithoutSeeds]);
+  assert.equal(verdict.outcome, "review");
+  assert.ok(!verdict.reasons.includes("unknown seeder count"));
+  assert.ok(!verdict.reasons.includes("no confirmed seeder"));
 });

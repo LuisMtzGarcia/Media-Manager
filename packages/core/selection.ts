@@ -97,6 +97,19 @@ export type Verdict = {
   ranking: RankingExplanation;
   audioPreference?: AudioPreferenceResult;
 };
+const torrentProviders = new Set(["nyaa", "prowlarr"]);
+export function isTorrentProvider(provider: string | undefined) {
+  return provider !== undefined && torrentProviders.has(provider);
+}
+// Torrent sources must prove a live seeder before discovery can surface them
+// for review or approval. Non-torrent providers (GetComics, Pixeldrain) have no
+// seeder count and are unaffected. A locally verified grant is already
+// authorized and bypasses the remote-health gate.
+export function hasConfirmedSeeders(hit: { provider: string; seeds?: number; grant?: string }) {
+  if (hit.grant) return true;
+  if (!isTorrentProvider(hit.provider)) return true;
+  return typeof hit.seeds === "number" && Number.isSafeInteger(hit.seeds) && hit.seeds > 0;
+}
 // Indexers often normalize titles to plain words. Keep one bounded movie
 // variant that drops internal apostrophes and turns commas into word spaces.
 function movieTitleVariant(name: string) {
@@ -704,7 +717,9 @@ function inspect(target: Target, h: Hit): Verdict {
     }
     if (!match.length) reasons.push("unknown coverage");
     if (!h.issuer) reasons.push("unknown source");
-    if (h.seeds === 0) reasons.push("no confirmed seeder");
+    if (isTorrentProvider(h.provider) && !hasConfirmedSeeders(h)) {
+      bad(h.seeds === 0 ? "no confirmed seeder" : "unknown seeder count");
+    } else if (h.seeds === 0) reasons.push("no confirmed seeder");
     reasons.push("needs authorized file manifest");
   }
   if (h.grant && !match.length) bad("no requested units");
@@ -779,7 +794,7 @@ export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEdition
           ? Number(a.outcome === "reject") - Number(b.outcome === "reject")
           : weight[a.outcome] - weight[b.outcome]) ||
         Number(!!b.units.length) - Number(!!a.units.length) ||
-        Number(a.hit.seeds === 0) - Number(b.hit.seeds === 0) ||
+        Number(!hasConfirmedSeeders(a.hit)) - Number(!hasConfirmedSeeders(b.hit)) ||
         b.quality - a.quality ||
         // Audio preference breaks only otherwise equal movie quality; it never changes quality.
         (movie ? audioPreferenceRank(b.audioPreference) - audioPreferenceRank(a.audioPreference) : 0) ||

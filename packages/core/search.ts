@@ -7,6 +7,7 @@ import {
   type Target,
   decide,
   fingerprint,
+  hasConfirmedSeeders,
   identity,
 } from "./selection";
 import {
@@ -48,6 +49,14 @@ export type Job = {
   progress: number;
   state: string;
 };
+// Previously stored discoveries may predate rejection of zero/unknown-seeded
+// torrents. Keep them out of selection unless a verified grant authorizes them.
+function storedSeedsConfirmed(release: unknown) {
+  if (!release || typeof release !== "object") return false;
+  const h = release as Partial<Hit>;
+  if (typeof h.provider !== "string") return !!h.grant;
+  return hasConfirmedSeeders({ provider: h.provider, seeds: h.seeds, grant: h.grant });
+}
 export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
@@ -192,7 +201,7 @@ export class Searches {
         "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts on ts.actor=$3 and ts.kind=$4 and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer') where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' order by priority,key",
         [s.request, s.attempt, s.actor, s.data.kind],
       )
-    ).rows;
+    ).rows.filter((row) => storedSeedsConfirmed(row.release));
     const oneTime = new Map<string, { unit: number }>();
     if (telegramActorPattern.test(s.actor)) {
       for (const row of choices) {
@@ -293,14 +302,19 @@ export class Searches {
     const bookEligible = choices.filter((r) => offers.has(r.key));
     const grantOption =
       eligible.find(
-        (r) => (r.accepted || r.trusted) && (!r.release.extra || r.pack) && r.release.seeds !== 0,
+        (r) =>
+          (r.accepted || r.trusted) &&
+          (!r.release.extra || r.pack) &&
+          storedSeedsConfirmed(r.release),
       ) ??
-      eligible.find((r) => r.accepted || r.trusted) ??
-      eligible[0];
+      eligible.find((r) => (r.accepted || r.trusted) && storedSeedsConfirmed(r.release)) ??
+      eligible.find((r) => storedSeedsConfirmed(r.release));
     const bookOption =
-      bookEligible.find((r) => (r.accepted || r.trusted) && r.release.seeds !== 0) ??
-      bookEligible.find((r) => r.accepted || r.trusted) ??
-      bookEligible[0];
+      bookEligible.find(
+        (r) => (r.accepted || r.trusted) && storedSeedsConfirmed(r.release),
+      ) ??
+      bookEligible.find((r) => (r.accepted || r.trusted) && storedSeedsConfirmed(r.release)) ??
+      bookEligible.find((r) => storedSeedsConfirmed(r.release));
     // Movie selection follows quality order even when a lower-ranked release already has a grant.
     let option = s.data.kind === "movie" ? top : (grantOption ?? bookOption ?? top);
     if (s.mangaCollection) {
@@ -330,7 +344,7 @@ export class Searches {
             ready:
               !!(row.accepted || row.trusted) &&
               (!row.release.extra || !!row.pack) &&
-              row.release.seeds !== 0,
+              storedSeedsConfirmed(row.release),
             quality: offer ? (offer.plan.quality ?? 0) : Number(row.release.quality ?? 0),
             coverage: coverage.length,
             earliestMissing: Math.min(...missingCoverage),
