@@ -30,6 +30,8 @@ export type StageFile = {
 const MAX_FILES = 200;
 const VIDEO = /\.(?:mkv|mp4)$/i;
 const SUBTITLE = /\.(?:srt|ass|ssa|vtt|sub|idx|sup)$/i;
+const BENIGN_SIDE =
+  /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
 
@@ -79,6 +81,8 @@ export function selectFeature(files: readonly StageFile[]) {
       if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
       if (SIDE_MARKER.test(path)) throw Error("STAGING_NOT_FEATURE");
       video = { index: item.index, name: item.name, path, size: item.size };
+    } else if (BENIGN_SIDE.test(lower)) {
+      continue;
     } else if (!SUBTITLE.test(lower)) {
       throw Error("STAGING_UNEXPECTED_FILES");
     }

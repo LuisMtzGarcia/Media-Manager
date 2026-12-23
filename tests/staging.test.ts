@@ -871,8 +871,9 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     [[video(0, { progress: 1.2 })], /STAGING_UNSAFE_METADATA/],
     [[video(0), video(2, { name: "other.mp4" })], /STAGING_AMBIGUOUS_VIDEO/],
     [[video(0, { name: "sample.mkv" })], /STAGING_NOT_FEATURE/],
-    [[video(), subtitle(1, { name: "readme.txt" })], /STAGING_UNEXPECTED_FILES/],
+    [[video(), subtitle(1, { name: "payload.bin" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "run.exe" })], /STAGING_UNEXPECTED_FILES/],
+    [[video(), subtitle(1, { name: "archive.zip" })], /STAGING_UNEXPECTED_FILES/],
     [[subtitle()], /STAGING_NO_VIDEO/],
     [[video(), subtitle(1), subtitle(2, { index: 1 })], /STAGING_UNSAFE_METADATA/],
   ];
@@ -881,6 +882,72 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
   assert.match(stagingUsage, /Downloads\/Incomplete/);
   assert.equal(stagingError(Error("STAGING_UNSAFE_METADATA")), "STAGING_UNSAFE_METADATA");
   assert.equal(stagingError(new Error("random")), "STAGING_FAILED");
+});
+
+test("benign torrent side files are skipped and never selected while unknown files still fail", () => {
+  const expected = {
+    index: 0,
+    name: video().name,
+    path: "Synthetic Feature (2021)/Synthetic.Feature.2021.1080p.mkv",
+    size: 5000,
+  };
+  const side = (name: string, index: number): StageFile => ({
+    name: "Synthetic Feature (2021)/" + name,
+    index,
+    priority: 0,
+    progress: 0,
+    size: 20,
+  });
+  assert.deepEqual(selectFeature([video(), subtitle()]), expected);
+  assert.deepEqual(
+    selectFeature([
+      video(),
+      side("[TGx]Downloaded from torrentgalaxy.to .txt", 1),
+      side("release.nfo", 2),
+      side("cover.jpg", 3),
+    ]),
+    expected,
+  );
+  for (const name of [
+    "readme.txt",
+    "release.nfo",
+    "release.sfv",
+    "release.md5",
+    "release.sha1",
+    "release.sha256",
+    "site.url",
+    "playlist.m3u",
+    "disc.cue",
+    "install.log",
+    "cover.jpg",
+    "cover.jpeg",
+    "cover.png",
+    "cover.webp",
+    "cover.gif",
+    "cover.bmp",
+  ])
+    assert.deepEqual(selectFeature([video(), side(name, 1)]), expected, name);
+  for (const name of [
+    "payload.exe",
+    "installer.msi",
+    "archive.rar",
+    "archive.zip",
+    "archive.7z",
+    "image.bin",
+    "run.bat",
+    "run.cmd",
+    "run.ps1",
+    "unknown",
+  ])
+    assert.throws(() => selectFeature([video(), side(name, 1)]), /STAGING_UNEXPECTED_FILES/, name);
+  assert.throws(
+    () => selectFeature([video(0), video(2, { name: "other.mkv" })]),
+    /STAGING_AMBIGUOUS_VIDEO/,
+  );
+  assert.throws(
+    () => selectFeature([video(0, { name: "Synthetic Feature (2021)/sample.mkv" })]),
+    /STAGING_NOT_FEATURE/,
+  );
 });
 
 test("stage command requires explicit owner-scoped current nonrejected movie discovery confirmation", async () => {
@@ -1032,6 +1099,40 @@ test("metadata-only staging selects one feature, confirms priorities and downloa
   assert.equal(qb.calls.length, callsBefore);
   assert.equal(db.steps.get(ASSET)!.state, STAGING.staged);
   assert.equal(db.sources.length, 0);
+});
+
+test("staging skips benign side files and leaves their torrent priority at zero", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "side-file-stage");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const sideTxt: StageFile = {
+    name: "Synthetic Feature (2021)/[TGx]Downloaded from torrentgalaxy.to .txt",
+    index: 1,
+    priority: 0,
+    progress: 0,
+    size: 20,
+  };
+  const sideNfo: StageFile = {
+    name: "Synthetic Feature (2021)/release.nfo",
+    index: 2,
+    priority: 0,
+    progress: 0,
+    size: 20,
+  };
+  qb.ready([video(0, { priority: 0 }), sideTxt, sideNfo], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  assert.equal(qb.starts, 1);
+  assert.deepEqual(qb.priorities, [
+    { id: "1|2", priority: "0" },
+    { id: "0", priority: "1" },
+  ]);
+  assert.equal(qb.files.find((file) => file.index === 0)?.priority, 1);
+  assert.equal(qb.files.find((file) => file.index === 1)?.priority, 0);
+  assert.equal(qb.files.find((file) => file.index === 2)?.priority, 0);
 });
 
 test("restart resumes existing metadata and selections without duplicate submissions or priority drift", async () => {
@@ -1280,7 +1381,7 @@ test("rejection stops managed staging and unsafe metadata is refused after stopp
       error: "STAGING_AMBIGUOUS_VIDEO",
     },
     {
-      files: [video(0), subtitle(1, { name: "Synthetic Feature (2021)/readme.txt" })],
+      files: [video(0), subtitle(1, { name: "Synthetic Feature (2021)/payload.bin" })],
       error: "STAGING_UNEXPECTED_FILES",
     },
     {
