@@ -11,7 +11,15 @@ import { type Storage, fileHash } from "./storage";
 import { control } from "./controls";
 
 export const samples: Title[] = [
-  { id: "sample:manga", name: "Signal Pages", year: 2026, kind: "manga", aliases: [], released: 3 },
+  {
+    id: "sample:manga",
+    name: "Signal Pages",
+    year: 2026,
+    kind: "manga",
+    aliases: [],
+    released: 3,
+    retired: true,
+  },
   {
     id: "sample:anime",
     name: "Meteor Transmission",
@@ -19,8 +27,16 @@ export const samples: Title[] = [
     kind: "anime",
     aliases: [],
     seasons: [{ total: 2, released: 2 }],
+    retired: true,
   },
-  { id: "sample:movie", name: "Midnight Test Pattern", year: 2026, kind: "movie", aliases: [] },
+  {
+    id: "sample:movie",
+    name: "Midnight Test Pattern",
+    year: 2026,
+    kind: "movie",
+    aliases: [],
+    retired: true,
+  },
 ];
 const dir = ["Downloads", "Complete"];
 async function register(db: PoolClient, entry: Grant, request?: string) {
