@@ -16,16 +16,20 @@ import type { Title } from "./catalog";
 import { log } from "./log";
 
 export const GETCOMICS_DAILY_BUDGET = 90;
+export const NYAA_DAILY_BUDGET = 90;
 const GETCOMICS_QUERY_LIMIT = 12;
+const DAILY_BUDGETS: Record<string, { env: string; value: number }> = {
+  getcomics: { env: "GETCOMICS_BUDGET", value: GETCOMICS_DAILY_BUDGET },
+  nyaa: { env: "NYAA_BUDGET", value: NYAA_DAILY_BUDGET },
+};
 
 export function discoveryDailyBudget(host: string, env: NodeJS.ProcessEnv = process.env) {
-  if (host !== "getcomics") return 30;
-  const raw = typeof env.GETCOMICS_BUDGET === "string" ? env.GETCOMICS_BUDGET.trim() : "";
-  if (!/^\d{1,6}$/.test(raw)) return GETCOMICS_DAILY_BUDGET;
+  const config = DAILY_BUDGETS[host];
+  if (!config) return 30;
+  const raw = typeof env[config.env] === "string" ? (env[config.env] as string).trim() : "";
+  if (!/^\d{1,6}$/.test(raw)) return config.value;
   const value = Number(raw);
-  return Number.isSafeInteger(value) && value >= 1 && value <= 100000
-    ? value
-    : GETCOMICS_DAILY_BUDGET;
+  return Number.isSafeInteger(value) && value >= 1 && value <= 100000 ? value : config.value;
 }
 
 function cleanComicQuery(value: string) {

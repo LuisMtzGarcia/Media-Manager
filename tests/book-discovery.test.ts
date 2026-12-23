@@ -546,6 +546,35 @@ test("GetComics acquisition budget reservation uses the raised configurable dail
   }
 });
 
+test("Nyaa acquisition budget reservation uses the raised configurable daily limit", async () => {
+  const previous = process.env.NYAA_BUDGET;
+  try {
+    delete process.env.NYAA_BUDGET;
+    const url = "https://nyaa.si/?q=Weekly+Viz&c=3_1&f=0&page=rss";
+    for (const [override, expected] of [
+      [undefined, "90"],
+      ["150", "150"],
+      ["invalid", "90"],
+      ["0", "90"],
+    ] as const) {
+      if (override === undefined) delete process.env.NYAA_BUDGET;
+      else process.env.NYAA_BUDGET = override;
+      const mock = fakeDiscoveryState();
+      const d = new Discovery(mock.state as never, (async () =>
+        new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch);
+      await d.fetchPage("budget-request", "nyaa-rss", url, () => []);
+      const budget = mock.calls.find((call) =>
+        call.sql.startsWith("insert into acquisition_budget"),
+      );
+      assert.ok(budget);
+      assert.deepEqual(budget.params, ["nyaa", "budget-request", Number(expected)]);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.NYAA_BUDGET;
+    else process.env.NYAA_BUDGET = previous;
+  }
+});
+
 test("detail cache version invalidates stale v1 entries before resolving buttons", async () => {
   const url = "https://getcomics.org/comics/absolute-batman-25/";
   const oldKey = digest("v1/getcomics-detail/" + url);
