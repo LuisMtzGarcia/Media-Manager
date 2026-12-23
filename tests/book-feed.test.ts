@@ -6,6 +6,7 @@ import { parseNyaaFeed } from "../packages/core/book-feed-nyaa";
 import { BOOK_FEED_REQUEST_LIMIT } from "../packages/core/book-feed-request";
 import {
   GETCOMICS_DAILY_BUDGET,
+  NYAA_DAILY_BUDGET,
   discoveryDailyBudget,
   getcomicsQueries,
   searchUrl,
@@ -306,12 +307,19 @@ test("GetComics searches harder after zero hits or wrong-run results and merges 
   );
 });
 
-test("GetComics daily budget is raised and configurable", () => {
+test("GetComics and Nyaa daily budgets are raised and configurable", () => {
   assert.equal(GETCOMICS_DAILY_BUDGET, 90);
   assert.ok(discoveryDailyBudget("getcomics", {}) > 30);
   assert.equal(discoveryDailyBudget("getcomics", { GETCOMICS_BUDGET: "120" }), 120);
   assert.equal(discoveryDailyBudget("getcomics", { GETCOMICS_BUDGET: "invalid" }), 90);
-  assert.equal(discoveryDailyBudget("nyaa", { GETCOMICS_BUDGET: "120" }), 30);
+  assert.equal(discoveryDailyBudget("nyaa", { GETCOMICS_BUDGET: "120" }), NYAA_DAILY_BUDGET);
+  assert.equal(NYAA_DAILY_BUDGET, 90);
+  assert.ok(discoveryDailyBudget("nyaa", {}) > 30);
+  assert.equal(discoveryDailyBudget("nyaa", { NYAA_BUDGET: "150" }), 150);
+  assert.equal(discoveryDailyBudget("nyaa", { NYAA_BUDGET: "invalid" }), 90);
+  assert.equal(discoveryDailyBudget("nyaa", { NYAA_BUDGET: "0" }), 90);
+  assert.equal(discoveryDailyBudget("getcomics", { NYAA_BUDGET: "150" }), 90);
+  assert.equal(discoveryDailyBudget("archive", { NYAA_BUDGET: "150" }), 30);
 });
 
 test("Nyaa RSS category filtering is keyed by listing identity, not row index", () => {
