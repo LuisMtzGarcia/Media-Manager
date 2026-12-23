@@ -19,7 +19,7 @@ import { Searches } from "../packages/core/search";
 import { digest, type State } from "../packages/core/state";
 import { component, type Storage } from "../packages/core/storage";
 import { videoPath } from "../packages/core/intake";
-import { Pipeline } from "../packages/core/worker";
+import { Pipeline, type Notify } from "../packages/core/worker";
 
 type FollowRow = {
   actor: string;
@@ -496,6 +496,51 @@ class MemoryDB {
       return this.ok(rows);
     }
     if (
+      lower.startsWith(
+        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled')",
+      )
+    ) {
+      const channel = String(p[0]);
+      const coverage = (request: RequestRow) => {
+        const units = this.assets
+          .filter(
+            (asset) =>
+              asset.title === request.title &&
+              asset.season === request.season &&
+              request.units.includes(asset.unit) &&
+              asset.state === "available",
+          )
+          .map((asset) => asset.unit)
+          .sort((a, b) => a - b);
+        return { units, code: `PARTIAL_NOTIFIED:${units.join(",")}` };
+      };
+      const rows = this.requests
+        .filter((request) => {
+          if (
+            !(
+              channel === "all" ||
+              (channel === "local" && request.actor === "local") ||
+              (channel === "telegram" && request.actor.startsWith("telegram:"))
+            )
+          )
+            return false;
+          if (
+            [...this.searches.values()].some(
+              (search) => search.request === request.id && search.phase === "cancelled",
+            )
+          )
+            return false;
+          if (request.notified || request.next_notice.getTime() > now.getTime()) return false;
+          const { units, code } = coverage(request);
+          if (units.length === 0 || units.length >= request.units.length) return false;
+          return !this.events.some((event) => event.trace === request.id && event.code === code);
+        })
+        .sort((a, b) => a.created.getTime() - b.created.getTime())
+        .slice(0, 200)
+        .map((row) => ({ id: row.id }));
+      return this.ok(rows);
+    }
+    if (
       lower.startsWith("select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1")
     ) {
       const request = this.requests.find((row) => row.id === String(p[0]));
@@ -508,6 +553,22 @@ class MemoryDB {
         )
       )
         return this.ok([], 0);
+      if (lower.includes("between 1 and cardinality(r.units)-1")) {
+        const units = this.assets
+          .filter(
+            (asset) =>
+              asset.title === request.title &&
+              asset.season === request.season &&
+              request.units.includes(asset.unit) &&
+              asset.state === "available",
+          )
+          .map((asset) => asset.unit)
+          .sort((a, b) => a - b);
+        if (units.length === 0 || units.length >= request.units.length) return this.ok([], 0);
+        const code = `PARTIAL_NOTIFIED:${units.join(",")}`;
+        if (this.events.some((event) => event.trace === request.id && event.code === code))
+          return this.ok([], 0);
+      }
       return this.ok([{ ...this.clone(request), data: this.clone(title) }], 1);
     }
 
@@ -1520,6 +1581,17 @@ class MemoryDB {
       if (!this.notices.has(String(p[0]))) this.notices.set(String(p[0]), String(p[1]));
       return this.ok([], 1);
     }
+    if (
+      lower.startsWith(
+        "select code from events where trace=$1 and code like 'partial_notified:%'",
+      )
+    ) {
+      const matches = this.events.filter(
+        (event) => event.trace === String(p[0]) && event.code.startsWith("PARTIAL_NOTIFIED:"),
+      );
+      const last = matches.at(-1);
+      return last ? this.ok([{ code: last.code }], 1) : this.ok([], 0);
+    }
 
     if (lower.startsWith("select scope from manga_intents where actor=$1")) {
       const row = this.mangaIntents.get(
@@ -2477,4 +2549,99 @@ test("synthetic anime season publishes ordered episodes, continues a missing epi
   );
   assert.ok(publishedVideos.every((path) => path.includes(join("Library", "Anime Shows"))));
   assert.equal(komga.scans.length, 0);
+});
+
+test("partial manga readiness notifies new readable coverage once, lists gaps and never completes early", async (t) => {
+  const { db, storage, state, pipeline } = runtime(t, new Map<string, Buffer>());
+  const manga: Title = {
+    id: "manga-partial",
+    name: "Partial Lanterns",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+  };
+  await state.tx((client) => state.put(client, manga));
+  const requestId = "00000000-0000-4000-8000-000000000101";
+  db.requests.push({
+    id: requestId,
+    actor: "telegram:reader",
+    title: manga.id,
+    season: 1,
+    units: [1, 2, 3],
+    created: db.now,
+    notified: false,
+    next_notice: db.now,
+    notice_attempts: 0,
+  });
+  const addAsset = (unit: number, assetState: string) =>
+    db.assets.push({
+      id: crypto.randomUUID(),
+      title: manga.id,
+      season: 1,
+      unit,
+      state: assetState,
+      attempts: 0,
+      retry_at: db.now,
+      bytes: 0,
+      hash: null,
+      filename: null,
+      report: null,
+      changed: db.now,
+      last_error: null,
+      covered_by: null,
+    });
+  addAsset(1, "available");
+  addAsset(2, "needs_source");
+  addAsset(3, "needs_source");
+  const sent: { actor: string; text: string; id: string }[] = [];
+  const notify: Notify = async (actor, text, id) => {
+    sent.push({ actor, text, id });
+  };
+  (pipeline as unknown as { notify?: Notify }).notify = notify;
+
+  await pipeline.deliver();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].actor, "telegram:reader");
+  assert.equal(
+    sent[0].text,
+    "Partial Lanterns (2024) partially available · new 1 · readable 1 · gaps 2, 3",
+  );
+  assert.equal(db.requests[0].notified, false);
+  assert.equal(db.searches.get(requestId)?.phase, undefined);
+  assert.ok(db.events.some((event) => event.trace === requestId && event.code === "PARTIAL_NOTIFIED:1"));
+
+  await pipeline.deliver();
+  await pipeline.deliver();
+  assert.equal(sent.length, 1);
+
+  const restarted = Object.assign(Object.create(Pipeline.prototype) as Pipeline, {
+    state,
+    storage: storage as unknown as Storage,
+    library: pipeline.library,
+    notify,
+    queue: pipeline.queue,
+  });
+  await restarted.deliver();
+  assert.equal(sent.length, 1);
+
+  const second = db.asset(manga.id, 1, 2);
+  assert.ok(second);
+  second.state = "available";
+  await restarted.deliver();
+  assert.equal(sent.length, 2);
+  assert.equal(
+    sent[1].text,
+    "Partial Lanterns (2024) partially available · new 2 · readable 1, 2 · gaps 3",
+  );
+  assert.equal(db.requests[0].notified, false);
+  await restarted.deliver();
+  assert.equal(sent.length, 2);
+
+  const third = db.asset(manga.id, 1, 3);
+  assert.ok(third);
+  third.state = "available";
+  await pipeline.deliver();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].text, "Partial Lanterns (2024) available · 1, 2, 3");
+  assert.equal(db.requests[0].notified, true);
 });
