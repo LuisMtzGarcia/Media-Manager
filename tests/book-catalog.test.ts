@@ -11,6 +11,11 @@ import { parse, resolve, sample, titleMatchKey, type Title } from "../packages/c
 import { enrich, Metadata } from "../packages/core/providers";
 import { Requests } from "../packages/core/requests";
 import type { State } from "../packages/core/state";
+import {
+  loadVerifiedEditionCatalogSync,
+  parseComicCollectionRelease,
+  verifiedComicCollection,
+} from "../packages/core/verified-editions";
 
 const yuyu = {
   id: 5380,
@@ -1120,5 +1125,71 @@ test("credentialless lookup resolves midnight spiderman and reports local-only m
   } finally {
     if (previous === undefined) delete process.env.METRON_TOKEN;
     else process.env.METRON_TOKEN = previous;
+  }
+});
+
+test("strict-identity comic holds reject GetComics near-miss listings", () => {
+  const catalog = loadVerifiedEditionCatalogSync();
+  const y: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man", "Y The Last Man Brian Vaughan", "Y: The Last Man Vaughan"],
+    finished: true,
+  };
+  const walkingDead: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+    finished: true,
+  };
+  const threeHundred: Title = {
+    id: "comic:300-1998",
+    name: "300",
+    year: 1998,
+    kind: "comic",
+    aliases: ["300 Frank Miller", "Frank Miller 300", "Frank Miller's 300"],
+    finished: true,
+  };
+  const saviour: Title = {
+    id: "comic:saviour-1989",
+    name: "Saviour",
+    year: 1989,
+    kind: "comic",
+    aliases: ["The Saviour", "Mark Millar Saviour", "Saviour Mark Millar"],
+    finished: true,
+  };
+  const impostor: Title = {
+    id: "comic:batman-the-impostor-2021",
+    name: "Batman: The Impostor",
+    year: 2021,
+    kind: "comic",
+    aliases: ["Batman The Impostor", "Batman: Impostor", "Batman Impostor Mattson Tomlin"],
+    finished: true,
+  };
+  // Real GetComics listings researched 2026-12-23: packs, fan-made editions,
+  // colored Deluxe versions, wrong runs (2011 Impostors / 2016 Savior), and a
+  // year-ambiguous 2006 300 reprint must not resolve to verified editions.
+  const rejected: [Title, string][] = [
+    [y, "Y – The Last Man Omnibus (Fan Made) (2019)"],
+    [y, "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)"],
+    [y, "Y – The Last Man – Book 1 – 5 (2014-2015)"],
+    [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Deluxe Vol. 2 – Miles Behind Us (2021) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Deluxe Compendium Vol. 1 (2022) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Vol. 1 – 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
+    [threeHundred, "300 (2006)"],
+    [saviour, "Savior (2016)"],
+    [impostor, "Batman – Impostors (TPB) (2011)"],
+  ];
+  for (const [title, listing] of rejected) {
+    const parsed = parseComicCollectionRelease(title, listing);
+    const verified = parsed
+      ? verifiedComicCollection(catalog, title, parsed, "2026-12-23")
+      : undefined;
+    assert.equal(verified, undefined, listing);
   }
 });
