@@ -122,9 +122,9 @@ test("GetComics listings that state the requested issue run are trusted as verif
     assert.deepEqual(decided.units, [1, 2, 3, 4, 5], name);
     assert.ok(!decided.reasons.includes("collection instead of issues"), name);
   }
-  // Different stated range or run year remains rejected.
+  // Different or incomplete stated ranges and run years remain rejected.
   for (const name of [
-    "Daredevil: The Man Without Fear #1-6 (1993)",
+    "Daredevil: The Man Without Fear #1-4 (1993)",
     "Daredevil: The Man Without Fear #2-5 (1993)",
     "Daredevil: The Man Without Fear #1-5 (2019)",
     "Daredevil: The Man Without Fear (1993) (TPB) (collects #1-3)",
@@ -221,7 +221,7 @@ test("unverified, wrong-edition and wrong-run collections do not map", () => {
   }
   for (const name of [
     "Alias (2001) TPB Vol. 1-2 (collects #1-6)",
-    "Alias (2001) TPB Vol. 2 (collects #1-12)",
+    "Alias (2001) TPB Vol. 2 (collects #2-12)",
     "Alias (2001) TPB Vol. 2 (collects #2-6)",
   ]) {
     const release = getComics(name);
@@ -298,6 +298,120 @@ test("verified collection contents map only verified issue units", () => {
   );
   assert.ok(availableOffer);
   assert.equal(availableOffer.unit, 3);
+});
+
+test("GetComics listed runs cover requested units, allow #0 extras and share one collection for split requests", () => {
+  const marvels: Title = {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: ["Marvels 1994", "Marvels Kurt Busiek", "Marvels Alex Ross"],
+    finished: true,
+  };
+  const kingdom: Title = {
+    id: "comic:kingdom-come-1996",
+    name: "Kingdom Come",
+    year: 1996,
+    kind: "comic",
+    aliases: ["Kingdom Come 1996", "Kingdom Come Mark Waid", "Kingdom Come Alex Ross"],
+    finished: true,
+  };
+  const target = (data: Title, units: number[]): Target => ({ data, season: 1, units });
+  const catalog = loadVerifiedEditionCatalogSync();
+
+  // A stated #1-4 collection covers both split slices (1-3 and 4).
+  const kingdomRelease = getComics("Kingdom Come #1-4 (1996) (Digital).cbz");
+  assert.deepEqual(parseComicCollectionRelease(kingdom, kingdomRelease.name), {
+    issues: [1, 2, 3, 4],
+  });
+  const kingdomSplit = target(kingdom, [1, 2, 3]);
+  const kingdomSibling = target(kingdom, [4]);
+  const [kingdomVerdict] = decide(kingdomSplit, [kingdomRelease]);
+  const [kingdomSiblingVerdict] = decide(kingdomSibling, [kingdomRelease]);
+  const kingdomOffer = bookOffer(kingdomSplit, kingdomRelease, kingdomVerdict, false, catalog);
+  const kingdomSiblingOffer = bookOffer(
+    kingdomSibling,
+    kingdomRelease,
+    kingdomSiblingVerdict,
+    false,
+    catalog,
+  );
+  assert.ok(kingdomOffer && kingdomSiblingOffer);
+  assert.deepEqual(kingdomOffer.plan.coverage, [1, 2, 3]);
+  assert.deepEqual(kingdomSiblingOffer.plan.coverage, [4]);
+  assert.equal(kingdomSiblingOffer.unit, 4);
+  assert.deepEqual(kingdomOffer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 4,
+    edition: "listing-collection-1-4",
+  });
+  assert.deepEqual(kingdomSiblingOffer.plan.volume, kingdomOffer.plan.volume);
+  assert.equal(kingdomSiblingOffer.plan.ref, kingdomOffer.plan.ref);
+  assert.deepEqual(kingdomSiblingOffer.plan.ids, kingdomOffer.plan.ids);
+  assert.equal(bookDecision(kingdomSplit, kingdomVerdict, catalog).outcome, "review");
+  assert.deepEqual(bookDecision(kingdomSplit, kingdomVerdict, catalog).units, [1, 2, 3]);
+  assert.equal(bookDecision(kingdomSibling, kingdomSiblingVerdict, catalog).outcome, "review");
+  assert.deepEqual(bookDecision(kingdomSibling, kingdomSiblingVerdict, catalog).units, [4]);
+
+  // Marvels #0-4 includes an extra #0 but covers the requested #1-4 run.
+  const marvelsRelease = getComics("Marvels #0-4 (1994) (Digital).cbz");
+  assert.deepEqual(parseComicCollectionRelease(marvels, marvelsRelease.name), {
+    issues: [0, 1, 2, 3, 4],
+  });
+  const marvelsTarget = target(marvels, [1, 2, 3, 4]);
+  const [marvelsVerdict] = decide(marvelsTarget, [marvelsRelease]);
+  const marvelsOffer = bookOffer(marvelsTarget, marvelsRelease, marvelsVerdict, false, catalog);
+  assert.ok(marvelsOffer);
+  assert.deepEqual(marvelsOffer.plan.coverage, [1, 2, 3, 4]);
+  assert.deepEqual(marvelsOffer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 4,
+    edition: "listing-collection-1-4",
+  });
+  assert.equal(bookDecision(marvelsTarget, marvelsVerdict, catalog).outcome, "review");
+  assert.deepEqual(bookDecision(marvelsTarget, marvelsVerdict, catalog).units, [1, 2, 3, 4]);
+
+  // A listed run missing any requested unit stays rejected.
+  const incomplete = getComics("Marvels #1-3 (1994) (Digital).cbz");
+  const [incompleteVerdict] = decide(marvelsTarget, [incomplete]);
+  assert.equal(bookOffer(marvelsTarget, incomplete, incompleteVerdict, false, catalog), undefined);
+  for (const name of [
+    "Marvels #0-3 (1994) (Digital).cbz",
+    "Kingdom Come #2-4 (1996) (Digital).cbz",
+  ]) {
+    const release = getComics(name, { ref: "/comics/kingdom-come-1-4/" });
+    const title = name.startsWith("Marvels") ? marvels : kingdom;
+    const units = target(title, [1, 2, 3, 4]);
+    const [verdict] = decide(units, [release]);
+    assert.equal(bookOffer(units, release, verdict, false, catalog), undefined, name);
+  }
+
+  // Wrong run year is rejected even when the listed range covers the request.
+  const wrongYear = getComics("Kingdom Come #1-4 (2019) (Digital).cbz");
+  const [wrongYearVerdict] = decide(kingdomSplit, [wrongYear]);
+  assert.equal(
+    bookOffer(kingdomSplit, wrongYear, wrongYearVerdict, false, catalog),
+    undefined,
+  );
+
+  // A verified collection covering #1-4 also serves split requests from one edition.
+  const verified = catalogWith([tpb("alias-tpb-v01", 1, 1, 4)]);
+  const split = seriesTarget([1, 2, 3]);
+  const sibling = seriesTarget([4]);
+  const verifiedRelease = getComics("Alias (2001) TPB Vol. 1 (Digital).cbz");
+  const [splitVerdict] = decide(split, [verifiedRelease]);
+  const [siblingVerdict] = decide(sibling, [verifiedRelease]);
+  const splitOffer = bookOffer(split, verifiedRelease, splitVerdict, false, verified);
+  const siblingOffer = bookOffer(sibling, verifiedRelease, siblingVerdict, false, verified);
+  assert.ok(splitOffer && siblingOffer);
+  assert.equal(splitOffer.plan.volume?.edition, "alias-tpb-v01");
+  assert.deepEqual(siblingOffer.plan.volume, splitOffer.plan.volume);
+  assert.deepEqual(siblingOffer.plan.ids, splitOffer.plan.ids);
+  assert.deepEqual(splitOffer.plan.coverage, [1, 2, 3]);
+  assert.deepEqual(siblingOffer.plan.coverage, [4]);
 });
 
 test("comic collection verification requires explicit edition identity and provenance", () => {

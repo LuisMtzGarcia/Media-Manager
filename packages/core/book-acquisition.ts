@@ -483,20 +483,20 @@ function comicCollectionOffer(
   const parsed = parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
   const verified = catalog ? verifiedComicCollection(catalog, target.data, parsed) : undefined;
-  // Owner directive: a GetComics listing that states the exact requested issue
-  // run is trusted as verified contents even without a catalog entry. Reject
-  // listings whose stated range differs from the requested run.
+  // Owner directive: a GetComics listing that states a run covering the
+  // requested units is trusted as verified contents even without a catalog
+  // entry. Extra listed issues (e.g. #0, or the sibling split request's units
+  // in #1-4) are allowed; a listing missing any requested unit is rejected.
   const listingIssues = verified ? undefined : parsed.issues;
   if (!verified && !listingIssues?.length) return;
   const stated = listingIssues
     ? [...new Set(listingIssues)].sort((a, b) => a - b)
     : undefined;
   const requested = [...new Set(target.units)].sort((a, b) => a - b);
-  if (
-    stated &&
-    (stated.length !== requested.length || stated.some((issue, index) => issue !== requested[index]))
-  )
-    return;
+  if (!requested.length) return;
+  if (stated && !requested.every((unit) => stated.includes(unit))) return;
+  const listed = stated?.filter((unit) => unit >= 1);
+  if (stated && !listed?.length) return;
   const year = releaseYear(cleanReleaseName(release.name));
   const editionYear = verified ? Number(verified.edition.released.slice(0, 4)) : undefined;
   if (
@@ -506,7 +506,7 @@ function comicCollectionOffer(
     !ongoingComic(target.data, year)
   )
     return;
-  const units = verified ? verified.units : (stated as number[]);
+  const units = verified ? verified.units : (listed as number[]);
   const first = verified ? verified.edition.start : (units[0] as number);
   const last = verified ? verified.edition.end : (units[units.length - 1] as number);
   const volumeNumber = parsed.volume ?? (verified ? verified.edition.volume : 1);
