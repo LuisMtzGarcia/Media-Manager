@@ -571,8 +571,22 @@ export class Discovery {
             )
           : [];
       const anthologyDetailLimit = 2;
-      // Rotate anthology candidates by discovery attempt so repeated retries
-      // reach new weekly packs even after detail cache entries expire.
+      // Accepted Nyaa releases without standalone chapter units (for example a
+      // seeded complete volume pack such as "Title (v01-v09)") need their file
+      // list before volume mappings can be offered. They otherwise rank behind
+      // every individual volume/chapter result and never get a detail slot.
+      const packs =
+        kind === "manga"
+          ? accepted.filter(
+              (v) =>
+                v.hit.provider === "nyaa" &&
+                /^\/view\/\d+$/.test(v.hit.ref) &&
+                v.units.length === 0,
+            )
+          : [];
+      const packDetailLimit = 2;
+      // Rotate anthology and volume-pack candidates by discovery attempt so
+      // repeated retries reach new packs even after detail cache entries expire.
       const attempt =
         Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
           ? (target.attempt as number)
@@ -584,30 +598,39 @@ export class Discovery {
         ...anthologies.slice(offset),
         ...anthologies.slice(0, offset),
       ];
+      const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
+      const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
+      const cachedDetail = async (candidates: Verdict[]) => {
+        const cached = new Set<Verdict>();
+        for (const v of candidates) {
+          const [known] = (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
+          if (!known) continue;
+          cached.add(v);
+          hits[hits.indexOf(v.hit)] = {
+            ...v.hit,
+            files: known.files,
+            issuer: known.issuer || v.hit.issuer,
+            mirrors: known.mirrors,
+          };
+        }
+        return cached;
+      };
       // Reuse detail files already cached on earlier passes without spending a
       // network/budget slot, then give fresh detail slots to unseen packs.
-      const cachedAnthology = new Set<Verdict>();
-      for (const v of rotatedAnthologies) {
-        const [known] = (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
-        if (!known) continue;
-        cachedAnthology.add(v);
-        hits[hits.indexOf(v.hit)] = {
-          ...v.hit,
-          files: known.files,
-          issuer: known.issuer || v.hit.issuer,
-          mirrors: known.mirrors,
-        };
-      }
+      const cachedAnthology = await cachedDetail(rotatedAnthologies);
       const unseenAnthologies = rotatedAnthologies.filter((v) => !cachedAnthology.has(v));
+      const cachedPack = await cachedDetail(rotatedPacks);
+      const unseenPacks = rotatedPacks.filter((v) => !cachedPack.has(v));
       const best: Verdict[] = [];
       const picked = new Set<Verdict>();
       for (const v of [
         ...accepted.slice(0, 2),
         ...unseenAnthologies.slice(0, anthologyDetailLimit),
+        ...unseenPacks.slice(0, packDetailLimit),
         ...accepted.slice(2),
       ]) {
         if (best.length >= 4) break;
-        if (picked.has(v) || cachedAnthology.has(v)) continue;
+        if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
         picked.add(v);
         best.push(v);
       }
