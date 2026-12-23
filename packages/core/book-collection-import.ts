@@ -1,11 +1,11 @@
 import { parse } from "parse5";
-import type { DefaultTreeAdapterTypes as Dom } from "parse5";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
 import { normalize as normalizeText, type Title } from "./catalog";
 import { normalizeBook } from "./book-normalize";
 import { BOOK_LIMIT, bookArchiveLimit, extractBookEntry, inspectBook, openBookZip } from "./books";
 import { manifest } from "./grants";
+import { attr, text as textOf, walk } from "./html";
 import { validateIdentity } from "./intake";
 import { digest } from "./state";
 import { component, type Storage } from "./storage";
@@ -137,34 +137,6 @@ export type CollectionHandoff = {
     sourceSha256: string;
   }[];
 };
-
-function textOf(node: Dom.Node, depth = 0): string {
-  if (depth > 60) return "";
-  if ("value" in node) return node.value;
-  if ("childNodes" in node) return node.childNodes.map((child) => textOf(child, depth + 1)).join("");
-  return "";
-}
-
-function attr(node: Dom.Element, name: string) {
-  return node.attrs.find((item) => item.name === name)?.value ?? "";
-}
-
-function walk(root: Dom.Node) {
-  const nodes = [root];
-  const elements: Dom.Element[] = [];
-  while (nodes.length) {
-    const node = nodes.pop() as Dom.Node;
-    if ("tagName" in node) {
-      if (["style", "script", "noscript", "template", "iframe"].includes(node.tagName)) continue;
-      elements.push(node);
-    }
-    if ("childNodes" in node)
-      for (let index = node.childNodes.length - 1; index >= 0; index--)
-        nodes.push(node.childNodes[index]);
-    if (nodes.length + elements.length > 60000) throw Error("SIZE_LIMIT");
-  }
-  return elements;
-}
 
 function safeDecodedPath(pathname: string) {
   if (
