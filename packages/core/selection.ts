@@ -181,6 +181,16 @@ export function fingerprint(h: Hit) {
 export function evaluateQuality(t: Title, h: Hit, edition?: string) {
   return qualityDetails(h, t, edition);
 }
+// 4K HDR Dolby Vision ranks above 4K HDR10 but below every Criterion band.
+const DOLBY_VISION_TIER = 1_000_000_000;
+function hasDolbyVisionEvidence(h: Hit, ranking: RankingExplanation) {
+  if (ranking.evidence?.dolbyVision) return true;
+  return (
+    ranking.evidence?.uhd === true &&
+    ranking.evidence.hdr === true &&
+    /\b(?:dv|dovi)\b|\bdolby\s*vision\b/i.test(h.name + " " + (h.description ?? ""))
+  );
+}
 function qualityDetails(
   h: Hit,
   t: Title,
@@ -205,7 +215,17 @@ function qualityDetails(
   }
   if (t.kind === "movie" || t.kind === "tv") {
     const ranking = rankMovieRelease(t, h, edition);
-    return { quality: ranking.score, ranking };
+    if (!hasDolbyVisionEvidence(h, ranking))
+      return { quality: ranking.score, ranking };
+    const score = ranking.score + DOLBY_VISION_TIER;
+    return {
+      quality: score,
+      ranking: {
+        ...ranking,
+        score,
+        reasons: [...ranking.reasons, "4K HDR Dolby Vision tier above HDR10"],
+      },
+    };
   }
   const n = h.name.toLowerCase();
   const res = /2160p|\b4k\b/.test(n) ? 4 : /1080p/.test(n) ? 3 : /720p/.test(n) ? 2 : 1;
@@ -727,7 +747,8 @@ export function decide(t: Target, hits: Hit[]) {
         // Movies choose edition and quality first; an existing grant only breaks equal-quality ties.
         (movie ? weight[a.outcome] - weight[b.outcome] : 0) ||
         b.units.length - a.units.length ||
-        Number((b.hit.seeds ?? 1) > 0) - Number((a.hit.seeds ?? 1) > 0) ||
+        // Graded seeder preference at equal quality; zero-seeders remain last above.
+        (b.hit.seeds ?? 0) - (a.hit.seeds ?? 0) ||
         Number(!!a.hit.extra) - Number(!!b.hit.extra) ||
         (a.hit.selected ?? a.hit.bytes ?? Infinity) - (b.hit.selected ?? b.hit.bytes ?? Infinity) ||
         Number(b.hit.provider === "pixeldrain") - Number(a.hit.provider === "pixeldrain") ||
