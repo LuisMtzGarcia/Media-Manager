@@ -21,6 +21,12 @@ import { digest, type State } from "./state";
 import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
 import type { Job } from "./search";
+import {
+  loadVerifiedEditionCatalogSync,
+  parseComicCollectionRelease,
+  verifiedComicCollection,
+  type VerifiedEditionCatalog,
+} from "./verified-editions";
 
 export type BookKind = "comic" | "manga";
 
@@ -407,6 +413,79 @@ function collectionPlan(
   return { plan, unit };
 }
 
+function defaultVerifiedCatalog(): VerifiedEditionCatalog | undefined {
+  try {
+    return loadVerifiedEditionCatalogSync();
+  } catch {
+    return undefined;
+  }
+}
+
+function comicCollectionOffer(
+  target: Target,
+  release: Hit,
+  catalog: VerifiedEditionCatalog,
+): BookOffer | undefined {
+  if (target.data.kind !== "comic") return;
+  const parsed = parseComicCollectionRelease(target.data, release.name);
+  if (!parsed) return;
+  if (!yearAllowed(target, cleanReleaseName(release.name))) return;
+  const verified = verifiedComicCollection(catalog, target.data, parsed);
+  if (!verified) return;
+  let source: "nyaa" | "pixeldrain";
+  let infoHash: string | undefined;
+  let ids: string[] | undefined;
+  if (isNyaa(release)) {
+    if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
+    if (release.files !== undefined) {
+      if (!Array.isArray(release.files) || release.files.length !== 1) return;
+      const canonical = canonicalBookFile(release.files[0]);
+      if (!canonical || !bookPath(canonical)) return;
+    }
+    source = "nyaa";
+    infoHash = release.infoHash;
+  } else if (release.provider === "getcomics") {
+    const pixel = pixelIds(release);
+    if (!pixel.length) return;
+    if (release.files !== undefined) {
+      if (!Array.isArray(release.files) || release.files.length !== 1) return;
+      const canonical = canonicalBookFile(release.files[0]);
+      if (!canonical || !bookPath(canonical)) return;
+    }
+    source = "pixeldrain";
+    ids = pixel;
+  } else return;
+  const coverage = verified.units.filter((unit) => target.units.includes(unit));
+  if (!coverage.length) return;
+  const available = new Set(target.availableUnits ?? []);
+  const unit = coverage.find((candidate) => !available.has(candidate)) ?? coverage[0];
+  const plan: BookPlan = {
+    book: true,
+    title: target.data.id,
+    year: target.data.year,
+    kind: "comic",
+    season: target.season,
+    unit,
+    name: release.name,
+    ...(release.issuer ? { issuer: release.issuer } : {}),
+    quality: verified.edition.quality,
+    source,
+    provider: release.provider,
+    ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
+    ...(infoHash ? { infoHash } : {}),
+    ...(ids ? { ids } : {}),
+    english: true,
+    coverage,
+    volume: {
+      number: parsed.volume,
+      first: verified.edition.start,
+      last: verified.edition.end,
+      edition: verified.edition.id,
+    },
+  };
+  return { plan, unit };
+}
+
 function collectionBookOffer(
   target: Target,
   release: Hit,
@@ -457,6 +536,7 @@ export function bookOffer(
   release: Hit,
   decision: BookDecision | null | undefined,
   pack = false,
+  verifiedCatalog?: VerifiedEditionCatalog,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return;
   if (target.data.generated || target.data.retired) return;
@@ -494,6 +574,27 @@ export function bookOffer(
     )
   )
     return;
+  if (!decision) return;
+  const reasons = Array.isArray(decision.reasons) ? decision.reasons.map(String) : [];
+  // A verified comic collection (TPB/omnibus/etc.) binds its exact verified
+  // issue range. Uploader collection claims are ignored; unverified or
+  // wrong-edition collections never fall through to single-issue matching.
+  if (target.data.kind === "comic") {
+    const parsed = parseComicCollectionRelease(target.data, release.name);
+    if (parsed) {
+      const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
+      const offer = catalog ? comicCollectionOffer(target, release, catalog) : undefined;
+      const blocked = reasons.some(
+        (reason) =>
+          reason === "wrong year or run" ||
+          (REJECT_REASONS.has(reason) &&
+            reason !== "collection instead of issues" &&
+            reason !== "spin-off or different title"),
+      );
+      if (offer && !blocked) return offer;
+      return;
+    }
+  }
   if (
     target.data.kind === "comic" &&
     /\b(?:tpb|trade paperback|omnibus|collected (?:edition|volume)|graphic novel|deluxe edition)\b/i.test(
@@ -501,8 +602,6 @@ export function bookOffer(
     )
   )
     return;
-  if (!decision) return;
-  const reasons = Array.isArray(decision.reasons) ? decision.reasons.map(String) : [];
   if (reasons.some((reason) => /alternate edition/i.test(reason))) return;
   if (decision.outcome === "reject") {
     if (!reasons.includes("wrong year or run")) return;
@@ -569,9 +668,13 @@ export function bookOffer(
   }
 }
 
-export function bookDecision(target: Target, verdict: Verdict): Verdict {
+export function bookDecision(
+  target: Target,
+  verdict: Verdict,
+  verifiedCatalog?: VerifiedEditionCatalog,
+): Verdict {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return verdict;
-  const offer = bookOffer(target, verdict.hit, verdict);
+  const offer = bookOffer(target, verdict.hit, verdict, false, verifiedCatalog);
   if (target.mangaCollection) {
     if (!offer) return verdict;
     return {
@@ -587,17 +690,21 @@ export function bookDecision(target: Target, verdict: Verdict): Verdict {
     };
   }
   if (!offer) return verdict;
-  if (verdict.outcome === "review" && verdict.units.length === 1 && verdict.units[0] === offer.unit)
+  const collection = target.data.kind === "comic" && !!offer.plan.volume;
+  if (!collection && verdict.outcome === "review" && verdict.units.length === 1 && verdict.units[0] === offer.unit)
     return verdict;
   return {
     ...verdict,
     outcome: "review",
-    units: [offer.unit],
+    units: collection ? (offer.plan.coverage ?? [offer.unit]) : [offer.unit],
     reasons: verdict.reasons.filter(
       (reason) =>
         reason !== "wrong year or run" &&
         reason !== "unit mapping required" &&
-        reason !== "unknown coverage",
+        reason !== "unknown coverage" &&
+        !(collection && reason === "collection instead of issues") &&
+        !(collection && reason === "spin-off or different title") &&
+        !(collection && /alternate edition/i.test(reason)),
     ),
   };
 }
