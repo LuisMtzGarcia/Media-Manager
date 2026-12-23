@@ -1,4 +1,4 @@
-import test from "node:test";
+﻿import test from "node:test";
 import assert from "node:assert/strict";
 import type { PoolClient } from "pg";
 import timersPromises = require("node:timers/promises");
@@ -60,11 +60,7 @@ class TelegramControlsMemory {
       this.trustedTouched = true;
       throw Error("TRUSTED_SOURCES_TOUCHED");
     }
-    if (
-      low.startsWith(
-        "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year",
-      )
-    ) {
+    if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year")) {
       const [actor, pattern] = [String(p[0]), String(p[1])];
       const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern;
       return this.ok(
@@ -363,7 +359,11 @@ test("bounded Telegram authorization covers unseen comic and manga through suppo
 test("bounded Telegram authorization refuses generic URLs, unsupported providers, bad hashes, identity mismatches, extras and cross-actor requests", async () => {
   const memory = new TelegramControlsMemory();
   const movie = unseenTitles.movie;
-  const cases: { name: string; release: Hit; options?: Parameters<TelegramControlsMemory["seed"]>[2] }[] = [
+  const cases: {
+    name: string;
+    release: Hit;
+    options?: Parameters<TelegramControlsMemory["seed"]>[2];
+  }[] = [
     {
       name: "web URL",
       release: {
@@ -422,17 +422,29 @@ test("bounded Telegram authorization refuses generic URLs, unsupported providers
       `/approve ${seeded.request} ${seeded.key}`,
     );
     assert.match(reply, /Discovery only\. One-time Telegram authorization requires/, item.name);
-    assert.doesNotMatch(reply, /\.runtime\/sources\.json|add this release to the local sources manifest/i, item.name);
+    assert.doesNotMatch(
+      reply,
+      /\.runtime\/sources\.json|add this release to the local sources manifest/i,
+      item.name,
+    );
     assert.equal(seeded.discovery().accepted, false, item.name);
     assert.equal(seeded.search().enabled, false, item.name);
   }
 
-  const wrongEpisode = memory.seed(unseenTitles.tv, videoRelease("tv", { name: "Harbor Ledger S01E02 1080p WEB-DL" }), {
-    units: [1],
-    decision: { key: "spoofed", outcome: "review", units: [1], reasons: [], quality: 1 },
-  });
+  const wrongEpisode = memory.seed(
+    unseenTitles.tv,
+    videoRelease("tv", { name: "Harbor Ledger S01E02 1080p WEB-DL" }),
+    {
+      units: [1],
+      decision: { key: "spoofed", outcome: "review", units: [1], reasons: [], quality: 1 },
+    },
+  );
   assert.match(
-    await control(memory.asPool(), "telegram:42", `/approve ${wrongEpisode.request} ${wrongEpisode.key}`),
+    await control(
+      memory.asPool(),
+      "telegram:42",
+      `/approve ${wrongEpisode.request} ${wrongEpisode.key}`,
+    ),
     /Discovery only\. One-time Telegram authorization requires/,
   );
   assert.equal(wrongEpisode.discovery().accepted, false);
@@ -524,4 +536,50 @@ test("torrent start requires managed stopped state and re-read priorities, stop 
     if (old) process.env.QBIT_SID = old;
     else delete process.env.QBIT_SID;
   }
+});
+
+test("season-pack video grant drafts map only the requested episode file path and refuse missing or ambiguous episodes", async () => {
+  const memory = new TelegramControlsMemory();
+  const release = videoRelease("tv", {
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    files: [
+      "Season 01/Harbor.Ledger.S01E01.1080p.mkv",
+      "Season 01/Harbor.Ledger.S01E01.1080p.sample.mkv",
+      "Season 01/Harbor.Ledger.S01E02.1080p.mkv",
+      "Season 01/Harbor.Ledger.S01E02.en.srt",
+    ],
+  });
+  const one = memory.seed(unseenTitles.tv, release, { actor: "local", units: [1] });
+  const first = await control(memory.asPool(), "local", `/template ${one.request} ${one.keyShort} 1`);
+  assert.match(first, /Season-pack grants are one entry per requested episode/);
+  const draft = JSON.parse(first.split("\n").slice(1).join("\n"));
+  assert.equal(draft.unit, 1);
+  assert.equal(draft.authorized, false);
+  assert.equal(draft.via.type, "torrent");
+  assert.equal(draft.via.path, "Season 01/Harbor.Ledger.S01E01.1080p.mkv");
+
+  const two = memory.seed(unseenTitles.tv, release, { actor: "local", units: [2] });
+  const second = await control(memory.asPool(), "local", `/template ${two.request} ${two.keyShort} 2`);
+  const secondDraft = JSON.parse(second.split("\n").slice(1).join("\n"));
+  assert.equal(secondDraft.unit, 2);
+  assert.equal(secondDraft.via.path, "Season 01/Harbor.Ledger.S01E02.1080p.mkv");
+
+  const missing = memory.seed(unseenTitles.tv, release, { actor: "local", units: [3] });
+  const third = await control(
+    memory.asPool(),
+    "local",
+    `/template ${missing.request} ${missing.keyShort} 3`,
+  );
+  assert.match(third, /Season-pack video grants are generated per requested episode/);
+  assert.doesNotMatch(third, /"authorized"/);
+
+  const ambiguous = videoRelease("tv", {
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    files: ["Season 01/Harbor.Ledger.S01E01.1080p.mkv", "Season 01/Alt/Harbor.Ledger.S01E01.1080p.mkv"],
+  });
+  const both = memory.seed(unseenTitles.tv, ambiguous, { actor: "local", units: [1] });
+  assert.match(
+    await control(memory.asPool(), "local", `/template ${both.request} ${both.keyShort} 1`),
+    /Season-pack video grants are generated per requested episode/,
+  );
 });

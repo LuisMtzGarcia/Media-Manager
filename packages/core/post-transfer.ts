@@ -12,6 +12,8 @@ import { dismissPostAlerts, insertPostAlert, suppressStalePostAlerts } from "./p
 import { inspectVideo } from "./video";
 import {
   safeStagedPath,
+  seasonEpisodes,
+  selectEpisodes,
   selectFeature,
   selectionConfirmed,
   stagingError,
@@ -384,10 +386,7 @@ export class PostTransfer {
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
     if (!VIDEO_KINDS.has(row.title_data.kind)) return "WRONG_KIND";
     if (row.title_data.retired || row.title_data.generated) return "NOT_ELIGIBLE";
-    if (
-      !Array.isArray(row.units) ||
-      !row.units.map(Number).includes(Number(row.unit))
-    )
+    if (!Array.isArray(row.units) || !row.units.map(Number).includes(Number(row.unit)))
       return "WRONG_UNIT";
     const hash = row.release?.infoHash;
     if (typeof hash !== "string" || !HEX40.test(hash)) return "BAD_MANIFEST";
@@ -428,7 +427,12 @@ export class PostTransfer {
     }
     const season = Number(row.season);
     const unit = Number(row.unit);
-    const episode = clean.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
+    let episode = clean.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
+    if (!episode) {
+      // Season packs name the season on the release and the episode in each file.
+      const leaf = (selection.path.split("/").pop() ?? "").normalize("NFKC").replace(/[._]/g, " ");
+      episode = leaf.match(/\bS(\d{1,3})E(\d{1,4})(?:\s*-\s*E?(\d+))?\b/i);
+    }
     if (episode) {
       if (Number(episode[1]) !== season) return "release season does not match the requested season";
       const first = Number(episode[2]);
@@ -436,6 +440,9 @@ export class PostTransfer {
       if (unit < first || unit > last) return "release episode does not match the requested episode";
       return undefined;
     }
+    const namedSeason = clean.match(/\bS(\d{1,3})\b/i) ?? clean.match(/\bseason\s*(\d{1,3})\b/i);
+    if (namedSeason && Number(namedSeason[1]) !== season)
+      return "release season does not match the requested season";
     const absolute = clean.match(/\s-\s*(\d{1,4})(?:v\d)?(?:\s|\[|$)/i);
     const offset = title.absoluteOffsets?.[season - 1] ?? (season === 1 ? 0 : undefined);
     if (
@@ -488,19 +495,52 @@ export class PostTransfer {
         throw new HoldError("SELECTION_REVIEW", "torrent is not stopped");
       const files = managed.files;
       if (!Array.isArray(files)) throw new HoldError("IDENTITY_REVIEW", "unsafe file metadata");
-      let feature: ReturnType<typeof selectFeature>;
-      try {
-        feature = selectFeature(files);
-      } catch (error) {
-        throw new HoldError("IDENTITY_REVIEW", stagingError(error));
+      const episodic = row.title_data.kind === "tv" || row.title_data.kind === "anime";
+      let episodes: ReturnType<typeof seasonEpisodes> = null;
+      if (episodic) {
+        try {
+          episodes = seasonEpisodes(files);
+        } catch (error) {
+          throw new HoldError("IDENTITY_REVIEW", stagingError(error));
+        }
       }
-      if (!selectionConfirmed(files, feature.index))
-        throw new HoldError("SELECTION_REVIEW", "selection is not confirmed");
-      const chosen = files.find((file) => file.index === feature.index);
-      if (!chosen || chosen.progress !== 1)
-        throw new HoldError("SELECTION_REVIEW", "selected feature is incomplete");
-      if (feature.size !== stepBytes) throw new HoldError("IDENTITY_REVIEW", "selected size changed");
-      selected = { path: feature.path, index: feature.index, bytes: feature.size };
+      if (episodes) {
+        let chosen: ReturnType<typeof selectEpisodes>[number];
+        try {
+          chosen = selectEpisodes(files, Number(row.season), [Number(row.unit)])[0];
+        } catch (error) {
+          throw new HoldError("IDENTITY_REVIEW", stagingError(error));
+        }
+        const episode = files.find((file) => file.index === chosen.index);
+        if (!episode || episode.progress !== 1)
+          throw new HoldError("SELECTION_REVIEW", "selected episode is incomplete");
+        if (episode.priority <= 0) throw new HoldError("SELECTION_REVIEW", "selection is not confirmed");
+        // Earlier requested episodes may remain enabled on the same torrent hash.
+        // Every enabled file must still be a completed episode of this pack.
+        const episodeIndexes = new Set(episodes.map((file) => file.index));
+        if (
+          files.some(
+            (file) => file.priority > 0 && (!episodeIndexes.has(file.index) || file.progress !== 1),
+          )
+        )
+          throw new HoldError("SELECTION_REVIEW", "selection is not confirmed");
+        if (chosen.size !== stepBytes) throw new HoldError("IDENTITY_REVIEW", "selected size changed");
+        selected = { path: chosen.path, index: chosen.index, bytes: chosen.size };
+      } else {
+        let feature: ReturnType<typeof selectFeature>;
+        try {
+          feature = selectFeature(files);
+        } catch (error) {
+          throw new HoldError("IDENTITY_REVIEW", stagingError(error));
+        }
+        if (!selectionConfirmed(files, feature.index))
+          throw new HoldError("SELECTION_REVIEW", "selection is not confirmed");
+        const chosen = files.find((file) => file.index === feature.index);
+        if (!chosen || chosen.progress !== 1)
+          throw new HoldError("SELECTION_REVIEW", "selected feature is incomplete");
+        if (feature.size !== stepBytes) throw new HoldError("IDENTITY_REVIEW", "selected size changed");
+        selected = { path: feature.path, index: feature.index, bytes: feature.size };
+      }
       if (post.path !== null) {
         let path: string;
         try {
@@ -784,7 +824,12 @@ export class PostTransfer {
     const asset = await this.assetState(row.asset);
     if (asset.state !== "needs_source") {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
+        await this.handed(
+          row.asset,
+          row.request,
+          subtitlesPending(post.evidence),
+          audioPreferenceNote(post.evidence),
+        );
         return;
       }
       const reason = this.stopReason(row);
@@ -796,7 +841,12 @@ export class PostTransfer {
     }
     if (asset.source_hash) {
       if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
+        await this.handed(
+          row.asset,
+          row.request,
+          subtitlesPending(post.evidence),
+          audioPreferenceNote(post.evidence),
+        );
         return;
       }
       throw new HoldError("CONFLICT", "existing source differs");
@@ -1020,7 +1070,12 @@ export class PostTransfer {
     const currentAsset = await this.assetState(row.asset);
     if (currentAsset.state !== "needs_source") {
       if (currentAsset.source_hash === hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
+        await this.handed(
+          row.asset,
+          row.request,
+          subtitlesPending(post.evidence),
+          audioPreferenceNote(post.evidence),
+        );
         return;
       }
       throw new HoldError("CONFLICT", "asset no longer awaits a source");
@@ -1065,7 +1120,12 @@ export class PostTransfer {
       const code = errorCode(error, "HANDOFF_FAILED");
       const current = await this.assetState(row.asset);
       if (current.state !== "needs_source" && current.source_hash === hash) {
-        await this.handed(row.asset, row.request, subtitlesPending(post.evidence), audioPreferenceNote(post.evidence));
+        await this.handed(
+          row.asset,
+          row.request,
+          subtitlesPending(post.evidence),
+          audioPreferenceNote(post.evidence),
+        );
         return;
       }
       if (code === "SEARCH_CHANGED") {
@@ -1106,12 +1166,7 @@ export class PostTransfer {
         throw new HoldError(code);
       throw new HoldError("HANDOFF_FAILED", code);
     }
-    await this.handed(
-      row.asset,
-      row.request,
-      pendingSubtitles,
-      audioPreferenceNote(post.evidence),
-    );
+    await this.handed(row.asset, row.request, pendingSubtitles, audioPreferenceNote(post.evidence));
   }
 
   private async release(lock: { db?: PoolClient } | null) {

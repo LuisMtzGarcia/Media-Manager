@@ -154,6 +154,7 @@ class MemoryDB {
       catalog_year: String(t.year),
       name: t.name,
       kind: t.kind,
+      title_data: structuredClone(t),
       expired: s.expires <= Date.now(),
     };
   }
@@ -906,7 +907,10 @@ test("season pack maps only requested episodes and skips samples, extras and sub
     selectEpisodes(files, 1, [1]).map((file) => [file.index, file.season, file.episode]),
     [[0, 1, 1]],
   );
-  assert.deepEqual(selectEpisodes(files, 1, [2]).map((file) => file.index), [1]);
+  assert.deepEqual(
+    selectEpisodes(files, 1, [2]).map((file) => file.index),
+    [1],
+  );
   assert.deepEqual(
     selectEpisodes(files, 1, [2, 1]).map((file) => file.index),
     [1, 0],
@@ -922,12 +926,7 @@ test("season pack maps only requested episodes and skips samples, extras and sub
     /EPISODE_AMBIGUOUS/,
   );
   assert.throws(
-    () =>
-      selectEpisodes(
-        [...pack, episode(12, 13, { name: "Season 01/Show.S01E13-E14.mkv" })],
-        1,
-        [1],
-      ),
+    () => selectEpisodes([...pack, episode(12, 13, { name: "Season 01/Show.S01E13-E14.mkv" })], 1, [1]),
     /EPISODE_AMBIGUOUS/,
   );
   const single = [episode(0, 2)];
@@ -1027,7 +1026,10 @@ test("stage command requires explicit owner-scoped current nonrejected movie dis
 
   const originalTitle = db.titles.get(TITLE)!;
   db.titles.set(TITLE, { ...originalTitle, kind: "tv" });
-  assert.match((await ask(`/stage ${short} ${keyShort} CONFIRM`)).text, /limited to movie/);
+  assert.match(
+    (await ask(`/stage ${short} ${keyShort} CONFIRM`)).text,
+    /One-time Telegram authorization requires/,
+  );
   db.titles.set(TITLE, originalTitle);
   const discovery = db.discoveries.get(REQ + "|" + KEY)!;
   discovery.rejected = true;
@@ -1656,5 +1658,36 @@ test("stoppedUP revoked before adoption transition stops without start or add", 
   assert.ok(qb.stops >= 1);
   assert.equal(db.trusted.size, 0);
   assert.equal(db.assets.get(ASSET)!.state, "needs_source");
+  assert.equal(db.sources.length, 0);
+});
+
+test("stage command authorizes a Telegram TV season-pack episode discovery once without standing trust", async () => {
+  const db = new MemoryDB("tv");
+  const title = db.titles.get(TITLE)!;
+  title.name = "Harbor Ledger";
+  title.year = 2030;
+  const discovery = db.discoveries.get(REQ + "|" + KEY)!;
+  discovery.release = {
+    provider: "prowlarr",
+    ref: "1:hash",
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    origin: "1337x",
+    infoHash: HASH,
+    bytes: 9000,
+    seeds: 5,
+    issuer: "SyntheticSource",
+  };
+  const requests = new Requests(db.asState());
+  const reply = await requests.handle(
+    "telegram:42",
+    crypto.randomUUID(),
+    `/stage ${REQ.slice(0, 8)} ${KEY.slice(0, 12)} CONFIRM`,
+  );
+  assert.match(reply.text, /Pre-verification staging authorized once/);
+  assert.match(reply.text, /No standing trust, other source, pack, subtitle/);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.preparing);
+  assert.equal(db.steps.get(ASSET)!.revision, db.searches.get(REQ)!.revision);
+  assert.equal(db.discoveries.get(REQ + "|" + KEY)!.accepted, true);
+  assert.equal(db.trusted.size, 0);
   assert.equal(db.sources.length, 0);
 });

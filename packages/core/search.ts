@@ -206,7 +206,9 @@ export class Searches {
         if (!telegramVideoEligible(target, row)) continue;
         const [verdict] = decide(s, [row.release as Hit]);
         if (!verdict || verdict.outcome === "reject" || verdict.key !== row.key) continue;
-        const unit = verdict.units.find((n) => s.units.includes(n));
+        const unit = [...verdict.units]
+          .filter((n) => s.units.includes(n))
+          .sort((a, b) => a - b)[0];
         if (unit !== undefined) oneTime.set(row.key, { unit });
       }
     }
