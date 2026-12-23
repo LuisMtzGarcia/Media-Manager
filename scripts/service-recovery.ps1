@@ -1289,11 +1289,101 @@ function New-RecoveryDependencyResult {
     }
 }
 
+function Get-RecoveryPostgresExpectedCluster {
+    param(
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [AllowNull()][AllowEmptyString()][string]$DataDirectory=$null
+    )
+    $expectedExe=Get-RecoveryCanonicalPathOrFull $ExpectedPath
+    $repoRoot=$null
+    $binDir=Split-Path -Parent $expectedExe
+    $pgsqlDir=Split-Path -Parent $binDir
+    $toolsDir=Split-Path -Parent $pgsqlDir
+    if((Split-Path -Leaf $toolsDir) -ieq '.tools'){$repoRoot=Split-Path -Parent $toolsDir}
+    if([string]::IsNullOrWhiteSpace($DataDirectory)){
+        if([string]::IsNullOrWhiteSpace($repoRoot)){$DataDirectory=$null}else{$DataDirectory=Join-Path (Join-Path $repoRoot '.runtime') 'pg'}
+    }
+    $canonicalData=$null
+    if(-not [string]::IsNullOrWhiteSpace($DataDirectory)){$canonicalData=Get-RecoveryCanonicalPathOrFull $DataDirectory}
+    $relativeData=$null
+    if(-not [string]::IsNullOrWhiteSpace($repoRoot) -and -not [string]::IsNullOrWhiteSpace($canonicalData)){
+        $rootWithSeparator=$repoRoot.TrimEnd([char[]]@('\','/'))+[IO.Path]::DirectorySeparatorChar
+        if($canonicalData.StartsWith($rootWithSeparator,[StringComparison]::OrdinalIgnoreCase)){
+            $relativeData=$canonicalData.Substring($rootWithSeparator.Length).Replace('\','/').TrimEnd([char[]]@('/'))
+        }
+    }
+    return [pscustomobject]@{
+        ExpectedPath=$expectedExe
+        DataDirectory=$canonicalData
+        RepositoryRoot=$repoRoot
+        RelativeDataDirectory=$relativeData
+    }
+}
+
+function Get-RecoveryPostgresPostmasterRecord {
+    param(
+        [Parameter(Mandatory=$true)][string]$DataDirectory,
+        [hashtable]$Adapters=@{}
+    )
+    $pidFile=Join-Path $DataDirectory 'postmaster.pid'
+    $readPid=Get-RecoveryAdapter $Adapters 'ReadPostgresPostmasterPid' {
+        param($path)
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{
+            $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if($null -eq $item -or (Test-RecoveryReparseItem $item) -or -not [string]::IsNullOrEmpty((Get-RecoveryItemLinkType $item))){return $null}
+            return @([IO.File]::ReadAllLines($path))
+        }catch{return $null}
+    }
+    $lines=@(& $readPid $pidFile)
+    if($lines.Count -lt 2){return $null}
+    $pidText=([string]$lines[0]).Trim()
+    if($pidText -notmatch '^[1-9][0-9]{0,9}$'){return $null}
+    $ownerPid=0
+    if(-not [int]::TryParse($pidText,[ref]$ownerPid)){return $null}
+    $dataText=([string]$lines[1]).Trim()
+    if([string]::IsNullOrWhiteSpace($dataText) -or -not [IO.Path]::IsPathRooted($dataText)){return $null}
+    $canonicalData=Get-RecoveryCanonicalPathOrFull $dataText
+    $port=$null
+    if($lines.Count -ge 4){
+        $portText=([string]$lines[3]).Trim()
+        if($portText -match '^[1-9][0-9]{0,4}$'){
+            $portValue=0
+            if([int]::TryParse($portText,[ref]$portValue)){$port=$portValue}
+        }
+    }
+    return [pscustomobject]@{ ProcessId=[int]$ownerPid; DataDirectory=$canonicalData; Port=$port }
+}
+
+function Get-RecoveryPostgresCommandDataDirectory {
+    param([AllowNull()][AllowEmptyString()][string]$CommandLine)
+    if([string]::IsNullOrWhiteSpace($CommandLine)){return $null}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $CommandLine)
+    if($tokens.Count -lt 2){return $null}
+    $found=@()
+    for($index=1;$index -lt $tokens.Count;$index++){
+        $token=[string]$tokens[$index]
+        if($token -ieq '-D'){
+            if(($index+1) -ge $tokens.Count){return $null}
+            $found+=[string]$tokens[$index+1]
+            $index++
+            continue
+        }
+        if($token -match '^-D(.+)$'){
+            $found+=$token.Substring(2)
+        }
+    }
+    if($found.Count -ne 1){return $null}
+    return [string]$found[0]
+}
+
 function Test-RecoveryPostgresListenerOwnership {
     param(
         $Listeners,
         [Parameter(Mandatory=$true)][scriptblock]$GetProcess,
-        [Parameter(Mandatory=$true)][string]$ExpectedPath
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [AllowNull()][AllowEmptyString()][string]$DataDirectory=$null,
+        [hashtable]$Adapters=@{}
     )
     $status=Get-RecoveryListenerStatus -Listeners $Listeners -AllowedAddresses @('127.0.0.1','::1')
     if(-not $status.Present){return [pscustomobject]@{ Present=$false; Valid=$true; OwnerId=$null; Detail='no listener' }}
@@ -1303,9 +1393,44 @@ function Test-RecoveryPostgresListenerOwnership {
     $owner=$null
     try{$owner=& $GetProcess $ownerId}catch{$owner=$null}
     if($null -eq $owner){return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener owner unavailable' }}
-    $matcher={ param($Process) $commandLine=[string](Get-RecoveryField $Process 'CommandLine'); return ($commandLine -match '(?i)(^|[\\/])\.runtime[\\/]pg([\\/"]|$)') }
-    if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -Matcher $matcher)){
+    $expected=Get-RecoveryPostgresExpectedCluster -ExpectedPath $ExpectedPath -DataDirectory $DataDirectory
+    if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $expected.ExpectedPath)){
         return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener is not the managed PostgreSQL executable' }
+    }
+    if([string]::IsNullOrWhiteSpace($expected.DataDirectory)){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='expected PostgreSQL data directory unavailable' }
+    }
+    $commandLine=[string](Get-RecoveryField $owner 'CommandLine')
+    $commandData=Get-RecoveryPostgresCommandDataDirectory -CommandLine $commandLine
+    if([string]::IsNullOrWhiteSpace($commandData)){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener command line lacks one managed -D data directory' }
+    }
+    $dataValue=$commandData.Trim()
+    if([IO.Path]::IsPathRooted($dataValue)){
+        $canonicalCommandData=$null
+        try{$canonicalCommandData=Get-RecoveryCanonicalPath -Path $dataValue}catch{$canonicalCommandData=$null}
+        if($null -eq $canonicalCommandData -or -not (Test-RecoveryPathEqual $canonicalCommandData $expected.DataDirectory)){
+            return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener command line targets another PostgreSQL cluster' }
+        }
+    }else{
+        $normalized=$dataValue.Replace('\','/').TrimEnd([char[]]@('/'))
+        while($normalized.StartsWith('./')){$normalized=$normalized.Substring(2)}
+        if([string]::IsNullOrWhiteSpace($expected.RelativeDataDirectory) -or [string]::IsNullOrWhiteSpace($normalized) -or $normalized -eq '..' -or $normalized.StartsWith('../') -or -not [string]::Equals($normalized,$expected.RelativeDataDirectory,[StringComparison]::OrdinalIgnoreCase)){
+            return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='listener command line targets another relative PostgreSQL cluster path' }
+        }
+    }
+    $postmaster=Get-RecoveryPostgresPostmasterRecord -DataDirectory $expected.DataDirectory -Adapters $Adapters
+    if($null -eq $postmaster){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid missing or invalid for expected PostgreSQL cluster' }
+    }
+    if([int]$postmaster.ProcessId -ne $ownerId){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid PID does not match listener owner' }
+    }
+    if(-not (Test-RecoveryPathEqual $postmaster.DataDirectory $expected.DataDirectory)){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid data directory does not match expected cluster' }
+    }
+    if($null -ne $postmaster.Port -and [int]$postmaster.Port -ne 15432){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid port does not match 15432' }
     }
     return [pscustomobject]@{ Present=$true; Valid=$true; OwnerId=$ownerId; Detail=$null }
 }
@@ -1341,7 +1466,7 @@ function Invoke-RecoveryPostgresDependency {
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
-    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe
+    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe -DataDirectory $dataDirectory -Adapters $Adapters
     if($listenerCheck.Present -and -not $listenerCheck.Valid){
         throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
     }
@@ -1360,7 +1485,7 @@ function Invoke-RecoveryPostgresDependency {
     $wait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $waitCheck -Sleep $sleep
     if(-not $wait.Ready){throw 'PostgreSQL unavailable'}
     $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
-    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe
+    $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe -DataDirectory $dataDirectory -Adapters $Adapters
     if($listenerCheck.Present -and -not $listenerCheck.Valid){
         throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
     }

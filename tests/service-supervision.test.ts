@@ -2773,26 +2773,37 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ names=@($defs | ForEach-Object { [s
   }
 });
 
-test("PostgreSQL listener ownership requires a single loopback managed postgres process", () => {
+test("PostgreSQL listener ownership requires quoted relative cluster path proven by expected postmaster.pid", () => {
   const script = `${driverPrefix()}
 $expected='C:\\repo\\.tools\\pgsql\\bin\\postgres.exe'
 $processes=@{
-  700=[pscustomobject]@{ Id=700; Path=$expected; CommandLine=('"'+$expected+'" -D C:\\repo\\.runtime\\pg') }
-  701=[pscustomobject]@{ Id=701; Path='C:\\other\\postgres.exe'; CommandLine='C:\\other\\postgres.exe -D C:\\repo\\.runtime\\pg' }
+  700=[pscustomobject]@{ Id=700; Path=$expected; CommandLine='"C:/repo/.tools/pgsql/bin/postgres.exe"  -D ".runtime/pg"  ' }
+  701=[pscustomobject]@{ Id=701; Path='C:\\other\\postgres.exe'; CommandLine='C:\\other\\postgres.exe -D ".runtime/pg"' }
   702=[pscustomobject]@{ Id=702; Path=$expected; CommandLine=('"'+$expected+'" -D C:\\other\\pg') }
+  703=[pscustomobject]@{ Id=703; Path=$expected; CommandLine=('"'+$expected+'" -D ".runtime/other"') }
+  704=[pscustomobject]@{ Id=704; Path=$expected; CommandLine=('"'+$expected+'" --fake .runtime/pg') }
+  705=[pscustomobject]@{ Id=705; Path=$expected; CommandLine=('"'+$expected+'" -D ".runtime/pg/../other"') }
+  706=[pscustomobject]@{ Id=706; Path=$expected; CommandLine=('"'+$expected+'" -D ".runtime/pg"') }
+  707=[pscustomobject]@{ Id=707; Path=$expected; CommandLine=('"'+$expected+'" -D ".runtime/pg"') }
 }
 $getProcess={ param($processId) if($processes.ContainsKey([int]$processId)){ return $processes[[int]$processId] }; return $null }.GetNewClosure()
-function Check([object[]]$listeners){
-  $result=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $expected
+function Check([object[]]$listeners,[int]$postmasterPid=700,[string]$postmasterData='C:/repo/.runtime/pg'){
+  $adapters=@{ ReadPostgresPostmasterPid={ param($path) return @([string]$postmasterPid,$postmasterData,'','15432') }.GetNewClosure() }
+  $result=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $expected -DataDirectory 'C:\\repo\\.runtime\\pg' -Adapters $adapters
   return [ordered]@{ present=[bool]$result.Present; valid=[bool]$result.Valid; owner=$result.OwnerId; detail=$result.Detail }
 }
 $out=[ordered]@{
   none=(Check @())
-  loopback=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }))
+  quotedRelative=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 }))
   nonloopback=(Check @([pscustomobject]@{ LocalAddress='0.0.0.0'; LocalPort=15432; OwningProcess=700 }))
   duplicate=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=700 },[pscustomobject]@{ LocalAddress='::1'; LocalPort=15432; OwningProcess=701 }))
   foreign=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=701 }))
-  otherData=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=702 }))
+  absoluteOther=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=702 }))
+  relativeOther=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=703 }))
+  arbitrarySuffix=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=704 }))
+  traversalSuffix=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=705 }))
+  pidMismatch=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=706 }) 999 'C:/repo/.runtime/pg')
+  dataMismatch=(Check @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=15432; OwningProcess=707 }) 707 'C:/repo/.runtime/other')
 }
 Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 `;
@@ -2802,17 +2813,27 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   >;
   assert.equal(raw.none.present, false);
   assert.equal(raw.none.valid, true);
-  assert.equal(raw.loopback.present, true);
-  assert.equal(raw.loopback.valid, true);
-  assert.equal(raw.loopback.owner, 700);
+  assert.equal(raw.quotedRelative.present, true);
+  assert.equal(raw.quotedRelative.valid, true, raw.quotedRelative.detail ?? "");
+  assert.equal(raw.quotedRelative.owner, 700);
   assert.equal(raw.nonloopback.valid, false);
   assert.match(raw.nonloopback.detail ?? "", /not loopback/);
   assert.equal(raw.duplicate.valid, false);
   assert.match(raw.duplicate.detail ?? "", /multiple listener owners/);
   assert.equal(raw.foreign.valid, false);
   assert.match(raw.foreign.detail ?? "", /managed PostgreSQL/);
-  assert.equal(raw.otherData.valid, false);
-  assert.match(raw.otherData.detail ?? "", /managed PostgreSQL/);
+  assert.equal(raw.absoluteOther.valid, false);
+  assert.match(raw.absoluteOther.detail ?? "", /another PostgreSQL cluster/);
+  assert.equal(raw.relativeOther.valid, false);
+  assert.match(raw.relativeOther.detail ?? "", /another relative PostgreSQL cluster/);
+  assert.equal(raw.arbitrarySuffix.valid, false);
+  assert.match(raw.arbitrarySuffix.detail ?? "", /lacks one managed -D/);
+  assert.equal(raw.traversalSuffix.valid, false);
+  assert.match(raw.traversalSuffix.detail ?? "", /another relative PostgreSQL cluster/);
+  assert.equal(raw.pidMismatch.valid, false);
+  assert.match(raw.pidMismatch.detail ?? "", /PID does not match/);
+  assert.equal(raw.dataMismatch.valid, false);
+  assert.match(raw.dataMismatch.detail ?? "", /data directory does not match/);
 });
 
 test("real layout fixture aligns sign-in startup and supervisor on pinned snapshot root and canonical verified shared runtime", () => {
