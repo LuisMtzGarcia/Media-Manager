@@ -1,4 +1,5 @@
-import { zipSync, strToU8 } from "fflate";
+import { strToU8 } from "fflate";
+import { packBook } from "./books";
 import { bounded } from "./providers";
 import { digest } from "./state";
 
@@ -42,10 +43,5 @@ export async function downloadXkcd(n: number, http: typeof fetch = fetch) {
 <Year>2006</Year><Writer>Randall Munroe</Writer><Penciller>Randall Munroe</Penciller>
 <Web>https://xkcd.com/${n}/</Web><Summary>xkcd by Randall Munroe. Original image from https://xkcd.com/${n}/ under CC BY-NC 2.5. https://xkcd.com/license.html</Summary>
 <LanguageISO>en</LanguageISO><PageCount>1</PageCount></ComicInfo>`;
-  return Buffer.from(
-    zipSync(
-      { "001.jpg": page, "ComicInfo.xml": strToU8(xml) },
-      { level: 0, mtime: new Date(2020, 0, 1) },
-    ),
-  );
+  return packBook({ "001.jpg": page, "ComicInfo.xml": strToU8(xml) });
 }
