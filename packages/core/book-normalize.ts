@@ -1,7 +1,7 @@
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
 import { readRarPages } from "./archives";
-import { normalize as normalizeText, type Title } from "./catalog";
+import { normalize as normalizeText, titleBookStatus, type Title } from "./catalog";
 import {
   bookLimits,
   extractBookEntry,
@@ -300,10 +300,17 @@ async function readArchive(
 
 function existingMetadata(xml: Buffer, title: Title, unit: number, english: boolean, pages: number) {
   const info = parseComicInfo(xml.toString());
+  // An ongoing comic's later issues carry a cover year after the series year.
+  const coverYear = info.Year;
+  const yearMatches =
+    coverYear === title.year ||
+    (title.kind === "comic" &&
+      titleBookStatus(title) === "ongoing" &&
+      coverYear > title.year);
   if (
     (info.Series !== title.name && !(title.aliases ?? []).includes(info.Series)) ||
     info.Number !== unit ||
-    info.Year !== title.year ||
+    !yearMatches ||
     !Number.isSafeInteger(Number(info.PageCount)) ||
     Number(info.PageCount) !== pages
   )

@@ -228,6 +228,39 @@ test("validates existing ComicInfo and rejects conflicting series, number, year,
   );
 });
 
+test("accepts later cover year in ComicInfo for an ongoing comic and normalizes to series year", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const transformers: Title = {
+    id: "comic:transformers-2023",
+    name: "Transformers",
+    year: 2023,
+    kind: "comic",
+    aliases: ["Skybound Transformers"],
+    finished: false,
+  };
+  const source = cbz({
+    "ComicInfo.xml": comicInfo("Transformers", 2, 2024, 2, "EN"),
+    "Transformers 002-0000.jpg": pages[0],
+    "Transformers 002-0001.jpg": pages[1],
+  });
+  const normalized = await normalizeBook(source, transformers, 2, true);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Transformers");
+  assert.equal(inspected.info.Number, 2);
+  assert.equal(inspected.info.Year, 2023);
+  assert.equal(inspected.info.LanguageISO, "en");
+  assert.doesNotThrow(() => validateIdentity(transformers, 2, inspected.info));
+
+  const earlierYear = cbz({
+    "ComicInfo.xml": comicInfo("Transformers", 2, 2022, 2, "EN"),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  await assert.rejects(normalizeBook(earlierYear, transformers, 2, true), /BAD_METADATA/);
+  const finished = { ...transformers, finished: true };
+  await assert.rejects(normalizeBook(source, finished, 2, true), /BAD_METADATA/);
+});
+
 function corruptCentralCrc(archive: Buffer, name: string) {
   const at = archive.lastIndexOf(Buffer.from(name));
   assert.ok(at > 46);
