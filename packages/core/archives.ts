@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
@@ -11,7 +12,19 @@ import type { Title } from "./catalog";
 import { BOOK_LIMIT, bookArchiveLimit, inspectBook, imageFormat } from "./books";
 
 const run = promisify(execFile);
-const executable = resolve(".tools/archives/Files/7-Zip/7z.exe");
+const bundledExecutable = resolve(".tools/archives/Files/7-Zip/7z.exe");
+export function archiveExecutable(exists: (path: string) => boolean = existsSync) {
+  const candidates = [
+    process.env.ARCHIVE_7Z,
+    bundledExecutable,
+    process.env.ProgramFiles && join(process.env.ProgramFiles, "7-Zip", "7z.exe"),
+    process.env["ProgramFiles(x86)"] && join(process.env["ProgramFiles(x86)"], "7-Zip", "7z.exe"),
+    "C:\\Program Files\\7-Zip\\7z.exe",
+    "C:\\Program Files (x86)\\7-Zip\\7z.exe",
+  ].filter((candidate): candidate is string => !!candidate);
+  return candidates.find((candidate) => exists(candidate)) ?? bundledExecutable;
+}
+const executable = archiveExecutable();
 const mib = 1024 ** 2;
 export function listing(text: string, options?: { mangaVolume?: boolean }) {
   const seen = new Set<string>();
