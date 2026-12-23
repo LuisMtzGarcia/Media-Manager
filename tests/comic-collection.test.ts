@@ -84,6 +84,57 @@ function seriesTarget(units: number[], availableUnits?: number[]): Target {
   };
 }
 
+test("GetComics listings that state the requested issue run are trusted as verified contents", () => {
+  const manWithoutFear: Title = {
+    id: "comic:daredevil-man-without-fear",
+    name: "Daredevil: The Man Without Fear",
+    year: 1993,
+    kind: "comic",
+    aliases: ["Daredevil Man Without Fear"],
+    finished: true,
+  };
+  const target: Target = { data: manWithoutFear, season: 1, units: [1, 2, 3, 4, 5] };
+  const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
+  const cases: [string, string][] = [
+    ["Daredevil: The Man Without Fear #1-5 (1993) (Digital)", "listing-collection-1-5"],
+    ["Daredevil: The Man Without Fear (1993) (TPB) (collects #1-5)", "listing-tpb-1-5"],
+    ["Daredevil: The Man Without Fear collects #1-5 (1993)", "listing-collection-1-5"],
+  ];
+  for (const [name, edition] of cases) {
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict, false, catalog);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 1, name);
+    assert.deepEqual(offer.plan.coverage, [1, 2, 3, 4, 5], name);
+    assert.deepEqual(
+      offer.plan.volume,
+      {
+        number: 1,
+        first: 1,
+        last: 5,
+        edition,
+      },
+      name,
+    );
+    const decided = bookDecision(target, verdict, catalog);
+    assert.equal(decided.outcome, "review", name);
+    assert.deepEqual(decided.units, [1, 2, 3, 4, 5], name);
+    assert.ok(!decided.reasons.includes("collection instead of issues"), name);
+  }
+  // Different stated range or run year remains rejected.
+  for (const name of [
+    "Daredevil: The Man Without Fear #1-6 (1993)",
+    "Daredevil: The Man Without Fear #2-5 (1993)",
+    "Daredevil: The Man Without Fear #1-5 (2019)",
+    "Daredevil: The Man Without Fear (1993) (TPB) (collects #1-3)",
+  ]) {
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
+  }
+});
+
 test("verified TPB covering #1-6 is offered and approvable for a series request", () => {
   const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
   const target = seriesTarget([1, 2, 3, 4, 5, 6]);
@@ -146,17 +197,32 @@ test("unverified, wrong-edition and wrong-run collections do not map", () => {
   const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
   const target = seriesTarget([1, 2, 3, 4, 5, 6]);
 
-  // A bare uploader "collects #1-6" claim for an unverified edition is ignored.
+  // A listing that states the exact requested issue run is trusted as verified
+  // contents even without a catalog entry.
   const unverified = getComics("Alias (2001) TPB Vol. 2 (collects #1-6)");
   const [unverifiedVerdict] = decide(target, [unverified]);
-  assert.equal(bookOffer(target, unverified, unverifiedVerdict, false, catalog), undefined);
-  assert.equal(bookDecision(target, unverifiedVerdict, catalog).outcome, "reject");
+  const unverifiedOffer = bookOffer(target, unverified, unverifiedVerdict, false, catalog);
+  assert.ok(unverifiedOffer);
+  assert.deepEqual(unverifiedOffer.plan.coverage, [1, 2, 3, 4, 5, 6]);
+  assert.equal(unverifiedOffer.plan.volume?.number, 2);
+  assert.equal(unverifiedOffer.plan.volume?.edition, "listing-tpb-1-6");
+  assert.equal(unverifiedOffer.plan.quality, 0);
+  assert.equal(bookDecision(target, unverifiedVerdict, catalog).outcome, "review");
 
-  // Verified TPB v1 does not satisfy an omnibus v1 or TPB v2 release name.
+  // The same stated run is accepted for another collection kind; ambiguous
+  // multi-volume claims and differing ranges stay blocked.
   for (const name of [
     "Alias (2001) Omnibus Vol. 1 (collects #1-6)",
     "Alias (2001) TPB Vol. 2 (collects #1-6)",
+  ]) {
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    assert.ok(bookOffer(target, release, verdict, false, catalog), name);
+  }
+  for (const name of [
     "Alias (2001) TPB Vol. 1-2 (collects #1-6)",
+    "Alias (2001) TPB Vol. 2 (collects #1-12)",
+    "Alias (2001) TPB Vol. 2 (collects #2-6)",
   ]) {
     const release = getComics(name);
     const [verdict] = decide(target, [release]);
@@ -449,7 +515,6 @@ test("real GetComics collections resolve with catalog-verified release years and
     [daredevil, "Daredevil – Born Again (2010)"],
     [daredevil, "Marvel Premier Collection – Daredevil – Born Again (TPB) (2025)"],
     [justice, "Batman – Digital Justice (1991)"],
-    [quality, "Spider-Man – Quality of Life #1 – 4 (2002)"],
   ];
   for (const [title, name] of blocked) {
     const target: Target = {
@@ -481,11 +546,15 @@ test("real GetComics collections resolve with catalog-verified release years and
   for (const [title, name] of [
     [aliasReal, "Alias Ultimate Collection Vol. 1 – 2 (2009-2010)"],
     [aliasReal, "Alias by Brian Michael Bendis Omnibus (2006) (Fan-Made)"],
-    [aliasReal, "Alias #1 – 28 (2001)"],
     [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
     [walkingDead, "The Walking Dead Deluxe Compendium Vol. 3 (TPB) (2026)"],
     [walkingDead, "The Walking Dead Vol. 1 – 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
   ] as [Title, string][]) {
     assert.equal(parseComicCollectionRelease(title, name), undefined, name);
   }
+  // A GetComics pack that explicitly states its issue range exposes those
+  // issues for the exact-run trust check.
+  assert.deepEqual(parseComicCollectionRelease(aliasReal, "Alias #1 – 28 (2001)"), {
+    issues: Array.from({ length: 28 }, (_, index) => index + 1),
+  });
 });

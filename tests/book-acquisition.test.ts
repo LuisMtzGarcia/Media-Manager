@@ -763,7 +763,6 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.equal(comicOffer.plan.identity, "getcomics/getcomics-uploader");
   for (const hit of [
     comic("Signal Harbor #1 – 3 (2026) (Digital)"),
-    comic("Signal Harbor #1 (2026) (Digital)", { mirrors: ["intermediate page"] }),
     comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [] }),
     comic("Signal Harbor #2 (2026) (Digital)"),
   ]) {
@@ -1743,7 +1742,7 @@ test("book approvals reject packs, extras and unsafe sources while other media k
     ref: "/comics/signal-harbor-1/",
     name: "Signal Harbor #1 (2026) (Digital)",
     issuer: "getcomics-uploader",
-    mirrors: ["intermediate page"],
+    mirrors: [],
     bytes: 2048,
   };
   const denied = seed(comicTitle, unsafe);
@@ -2031,13 +2030,13 @@ test("mixed Nyaa pack offers select one exact chapter file and keep ambiguous or
   assert.equal(offer.plan.identity, "nyaa/Group");
   assert.equal(bookOffer(mangaTarget, hit(files), decision, true), undefined);
   assert.equal(
-    bookOffer(
-      mangaTarget,
-      { ...release, bytes: 64 * 1024 ** 3 + 1 },
-      decision,
-    ),
+    bookOffer(mangaTarget, { ...release, bytes: 0 }, decision),
     undefined,
-    "unsafe pack totals remain bounded",
+    "malformed sizes remain rejected",
+  );
+  assert.ok(
+    bookOffer(mangaTarget, { ...release, bytes: 64 * 1024 ** 3 + 1 }, decision),
+    "no pack size ceiling",
   );
   const standalone: Hit = {
     provider: "nyaa",
@@ -2051,10 +2050,9 @@ test("mixed Nyaa pack offers select one exact chapter file and keep ambiguous or
     bytes: 128 * 1024 ** 2 + 1,
   };
   const [standaloneDecision] = decide(mangaTarget, [standalone]);
-  assert.equal(
+  assert.ok(
     bookOffer(mangaTarget, standalone, standaloneDecision),
-    undefined,
-    "standalone single-chapter 128 MiB cap is preserved",
+    "standalone single-chapter size ceiling is removed",
   );
   // Missing exact chapter file, duplicate chapter files, volume-only files,
   // unknown files and malformed names never produce an inferred offer.
@@ -2559,9 +2557,9 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       files: base().map((file) => (file.index === 1 ? { ...file, size: 0 } : file)),
     },
     {
-      name: "oversized selected file",
+      name: "oversized selected file metadata",
       files: base().map((file) =>
-        file.index === 1 ? { ...file, size: 128 * 1024 ** 2 + 1 } : file,
+        file.index === 1 ? { ...file, size: 64 * 1024 ** 3 + 1 } : file,
       ),
     },
     {
@@ -3944,4 +3942,133 @@ test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before 
     assert.equal(fixture.sources.length, 0);
     assert.equal(fixture.asset.state, "needs_source");
   }
+});
+
+test("GetComics non-PixelDrain direct links download, normalize and bind with integrity checks", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor-1.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.source, "getcomics");
+  assert.equal(offer.plan.ref, "/comics/signal-harbor-1/");
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(files);
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://files.example.test/signal-harbor-1.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.deepEqual(requests, ["https://files.example.test/signal-harbor-1.cbz"]);
+  assert.equal(published.length, 1);
+  assert.equal(published[0]?.parts[1], "Complete");
+  assert.equal(fixture.sources.length, 1);
+  assert.equal(fixture.asset.state, "queued");
+});
+
+test("GetComics article page fallback resolves other providers and rejects unsafe redirects", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["intermediate page"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  assert.equal(offer.plan.source, "getcomics");
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(files);
+  const requests: string[] = [];
+  const page =
+    '<html><body><a href="https://files.example.test/alt/book.cbz">MIRROR</a>' +
+    '<a href="https://1fichier.com/?abc123">1FICHIER</a></body></html>';
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://getcomics.org/comics/signal-harbor-1/")
+      return new Response(page, { status: 200, headers: { "content-type": "text/html" } });
+    if (url === "https://files.example.test/alt/book.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.deepEqual(requests, [
+    "https://getcomics.org/comics/signal-harbor-1/",
+    "https://files.example.test/alt/book.cbz",
+  ]);
+  assert.equal(published.length, 1);
+  assert.equal(fixture.asset.state, "queued");
+
+  const unsafeRelease: Hit = {
+    ...release,
+    mirrors: ["direct:https://files.example.test/redirect.cbz"],
+  };
+  const [unsafeDecision] = decide(comicTarget, [unsafeRelease]);
+  const unsafeOffer = bookOffer(comicTarget, unsafeRelease, unsafeDecision);
+  assert.ok(unsafeOffer);
+  const unsafeFixture = fakeBookState(comicTitle, unsafeRelease as unknown as Record<string, unknown>);
+  const unsafeFiles = new Map<string, Buffer>();
+  const unsafeStorage = virtualStorage(unsafeFiles);
+  const unsafeHttp = async () =>
+    new Response(null, { status: 302, headers: { location: "https://127.0.0.1/secret" } });
+  const unsafeAcquisition = new BookAcquisition(
+    unsafeFixture.state,
+    unsafeStorage.storage,
+    undefined,
+    unsafeHttp as unknown as typeof fetch,
+  );
+  await withVirtualFs(unsafeFiles, async () => {
+    await assert.rejects(
+      unsafeAcquisition.transfer(bookJob(unsafeOffer.plan, unsafeFixture), async () => true),
+      /UNSAFE_REDIRECT/,
+    );
+  });
+  assert.equal(unsafeStorage.published.length, 0);
 });

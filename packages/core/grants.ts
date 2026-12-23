@@ -4,7 +4,6 @@ import { component } from "./storage";
 import { digest } from "./state";
 import type { Hit, Target } from "./selection";
 import { megaPath } from "./mega";
-import { bookArchiveLimit } from "./books";
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const label = z
   .string()
@@ -71,10 +70,7 @@ const rule = z
   .superRefine((r, c) => {
     const problem = () => c.addIssue({ code: "custom", message: "BAD_MANIFEST" });
     const book = ["comic", "manga"].includes(r.kind);
-    const mangaVolume = r.kind === "manga" && !!r.sidecar?.startsWith("volume-");
-    const comicCollection = r.kind === "comic" && !!r.sidecar && volumeSidecar.test(r.sidecar);
     const volumeBacked = r.sidecar !== undefined && volumeSidecar.test(r.sidecar);
-    if (book && r.bytes > bookArchiveLimit(mangaVolume || comicCollection)) problem();
     if (
       !book &&
       (r.archive ||

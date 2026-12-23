@@ -1,7 +1,13 @@
 import { lstat, open, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
+import {
+  downloadBookMirrorLink,
+  getComicsDetailMirrors,
+  parseBookMirrors,
+  type BookMirror,
+} from "./book-providers";
 import {
   bookFileParts,
   canonicalBookFile,
@@ -9,7 +15,7 @@ import {
   packChapters,
 } from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
-import { BOOK_LIMIT, inspectBook, openBookZip } from "./books";
+import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
@@ -40,10 +46,14 @@ export type BookPlan = {
   name: string;
   issuer?: string;
   quality?: number;
-  source: "nyaa" | "pixeldrain";
+  source: "nyaa" | "pixeldrain" | "getcomics";
   provider: string;
   identity?: string;
   infoHash?: string;
+  // GetComics article path and provider hints for non-PixelDrain hosts.
+  ref?: string;
+  mirrors?: string[];
+  sha256?: string;
   // Exact individual CBZ path selected from a multi-file Nyaa pack. When
   // absent, a single-file Nyaa torrent is expected instead.
   file?: string;
@@ -82,7 +92,6 @@ export function isBookPlan(value: unknown): value is BookPlan {
   return !!value && typeof value === "object" && (value as { book?: unknown }).book === true;
 }
 
-const MAX_BYTES = 128 * 1024 ** 2;
 const MAX_PACK_BYTES = 64 * 1024 ** 3;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -262,6 +271,50 @@ function pixelIds(hit: Hit) {
   return ids;
 }
 
+function getComicsMirrorHints(release: Hit) {
+  if (!Array.isArray(release.mirrors)) return [];
+  const mirrors: string[] = [];
+  for (const raw of release.mirrors.slice(0, 20)) {
+    if (typeof raw !== "string" || !raw || raw.length > 2048) continue;
+    if (/[\p{Cc}\p{Cf}]/u.test(raw)) continue;
+    if (!mirrors.includes(raw)) mirrors.push(raw);
+  }
+  return mirrors;
+}
+
+type GetComicsSource =
+  | { source: "pixeldrain"; ids: string[]; ref?: string; mirrors?: string[] }
+  | { source: "getcomics"; ref: string; mirrors: string[] };
+
+function getComicsSource(release: Hit): GetComicsSource | undefined {
+  if (release.provider !== "getcomics") return;
+  const mirrors = getComicsMirrorHints(release);
+  const pixel = pixelIds(release);
+  const ref =
+    typeof release.ref === "string" &&
+    /^\/[a-z0-9-]+\/[a-z0-9-]+\/?$/i.test(release.ref) &&
+    !/^\/dls\//i.test(release.ref)
+      ? release.ref
+      : undefined;
+  if (pixel.length) {
+    return {
+      source: "pixeldrain",
+      ids: pixel,
+      ...(ref ? { ref } : {}),
+      ...(mirrors.length ? { mirrors } : {}),
+    };
+  }
+  if (!ref || !mirrors.length) return;
+  // At least one hint or resolvable article path must exist. "intermediate page"
+  // and "mega (manual)" hints are resolved to real host links at transfer time.
+  const hasHint =
+    mirrors.length > 0 &&
+    (mirrors.some((mirror) => mirror !== "intermediate page") ||
+      mirrors.includes("intermediate page"));
+  if (!hasHint) return;
+  return { source: "getcomics", ref, mirrors };
+}
+
 function isNyaa(hit: Hit) {
   return (
     hit.provider === "nyaa" || (hit.provider === "prowlarr" && /^nyaa(?:\.si)?$/i.test(hit.origin ?? ""))
@@ -424,15 +477,28 @@ function defaultVerifiedCatalog(): VerifiedEditionCatalog | undefined {
 function comicCollectionOffer(
   target: Target,
   release: Hit,
-  catalog: VerifiedEditionCatalog,
+  catalog?: VerifiedEditionCatalog,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic") return;
   const parsed = parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
-  const verified = verifiedComicCollection(catalog, target.data, parsed);
-  if (!verified) return;
+  const verified = catalog ? verifiedComicCollection(catalog, target.data, parsed) : undefined;
+  // Owner directive: a GetComics listing that states the exact requested issue
+  // run is trusted as verified contents even without a catalog entry. Reject
+  // listings whose stated range differs from the requested run.
+  const listingIssues = verified ? undefined : parsed.issues;
+  if (!verified && !listingIssues?.length) return;
+  const stated = listingIssues
+    ? [...new Set(listingIssues)].sort((a, b) => a - b)
+    : undefined;
+  const requested = [...new Set(target.units)].sort((a, b) => a - b);
+  if (
+    stated &&
+    (stated.length !== requested.length || stated.some((issue, index) => issue !== requested[index]))
+  )
+    return;
   const year = releaseYear(cleanReleaseName(release.name));
-  const editionYear = Number(verified.edition.released.slice(0, 4));
+  const editionYear = verified ? Number(verified.edition.released.slice(0, 4)) : undefined;
   if (
     year !== undefined &&
     year !== target.data.year &&
@@ -440,16 +506,25 @@ function comicCollectionOffer(
     !ongoingComic(target.data, year)
   )
     return;
-  const volumeNumber = parsed.volume ?? verified.edition.volume;
+  const units = verified ? verified.units : (stated as number[]);
+  const first = verified ? verified.edition.start : (units[0] as number);
+  const last = verified ? verified.edition.end : (units[units.length - 1] as number);
+  const volumeNumber = parsed.volume ?? (verified ? verified.edition.volume : 1);
   if (
     typeof volumeNumber !== "number" ||
     !Number.isSafeInteger(volumeNumber) ||
     volumeNumber < 1
   )
     return;
-  let source: "nyaa" | "pixeldrain";
+  const editionId = verified
+    ? verified.edition.id
+    : "listing-" + (parsed.kind ?? "collection") + "-" + first + "-" + last;
+  const quality = verified ? verified.edition.quality : (release.quality ?? 0);
+  let source: "nyaa" | "pixeldrain" | "getcomics";
   let infoHash: string | undefined;
   let ids: string[] | undefined;
+  let ref: string | undefined;
+  let mirrors: string[] | undefined;
   if (isNyaa(release)) {
     if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
     if (release.files !== undefined) {
@@ -460,17 +535,24 @@ function comicCollectionOffer(
     source = "nyaa";
     infoHash = release.infoHash;
   } else if (release.provider === "getcomics") {
-    const pixel = pixelIds(release);
-    if (!pixel.length) return;
+    const provider = getComicsSource(release);
+    if (!provider) return;
     if (release.files !== undefined) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
       const canonical = canonicalBookFile(release.files[0]);
       if (!canonical || !bookPath(canonical)) return;
     }
-    source = "pixeldrain";
-    ids = pixel;
+    source = provider.source;
+    if (provider.source === "pixeldrain") {
+      ids = provider.ids;
+      ref = provider.ref;
+      mirrors = provider.mirrors;
+    } else {
+      ref = provider.ref;
+      mirrors = provider.mirrors;
+    }
   } else return;
-  const coverage = verified.units.filter((unit) => target.units.includes(unit));
+  const coverage = units.filter((unit) => target.units.includes(unit));
   if (!coverage.length) return;
   const available = new Set(target.availableUnits ?? []);
   const unit = coverage.find((candidate) => !available.has(candidate)) ?? coverage[0];
@@ -483,19 +565,24 @@ function comicCollectionOffer(
     unit,
     name: release.name,
     ...(release.issuer ? { issuer: release.issuer } : {}),
-    quality: verified.edition.quality,
+    quality,
     source,
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
     ...(infoHash ? { infoHash } : {}),
     ...(ids ? { ids } : {}),
+    ...(ref ? { ref } : {}),
+    ...(mirrors ? { mirrors } : {}),
+    ...(release.sha256 && HEX64.test(release.sha256.toLowerCase())
+      ? { sha256: release.sha256.toLowerCase() }
+      : {}),
     english: true,
     coverage,
     volume: {
       number: volumeNumber,
-      first: verified.edition.start,
-      last: verified.edition.end,
-      edition: verified.edition.id,
+      first,
+      last,
+      edition: editionId,
     },
   };
   return { plan, unit };
@@ -561,18 +648,11 @@ export function bookOffer(
   const collection =
     target.data.kind === "manga" &&
     (!!target.mangaCollection || !!decisionPlanFiles(decision)?.length);
-  const maxBytes = collection
-    ? canonicalReleaseFiles(release).length > 1
-      ? MAX_PACK_BYTES
-      : BOOK_LIMIT.mangaVolumeBytes
-    : mixedPack
-      ? MAX_PACK_BYTES
-      : MAX_BYTES;
+  // No book size ceiling. Malformed sizes are still rejected; actual transfer
+  // sizes are validated by the downloader and archive checks.
   if (
     release.bytes !== undefined &&
-    (!Number.isSafeInteger(release.bytes) ||
-      release.bytes < 1 ||
-      release.bytes > maxBytes)
+    (!Number.isSafeInteger(release.bytes) || release.bytes < 1)
   )
     return;
   if (
@@ -598,7 +678,7 @@ export function bookOffer(
     const parsed = parseComicCollectionRelease(target.data, release.name);
     if (parsed) {
       const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
-      const offer = catalog ? comicCollectionOffer(target, release, catalog) : undefined;
+      const offer = comicCollectionOffer(target, release, catalog);
       // The verified offer already validates release year against either the
       // series year or the collected edition's verified release year.
       const blocked = reasons.some(
@@ -678,9 +758,35 @@ export function bookOffer(
     };
   }
   if (release.provider === "getcomics") {
-    const ids = pixelIds(release);
-    if (!ids.length) return;
-    return { plan: { ...base, source: "pixeldrain", ids }, unit };
+    const provider = getComicsSource(release);
+    if (!provider) return;
+    const sha =
+      release.sha256 && HEX64.test(release.sha256.toLowerCase())
+        ? { sha256: release.sha256.toLowerCase() }
+        : {};
+    if (provider.source === "pixeldrain") {
+      return {
+        plan: {
+          ...base,
+          ...sha,
+          ...(provider.ref ? { ref: provider.ref } : {}),
+          ...(provider.mirrors ? { mirrors: provider.mirrors } : {}),
+          source: "pixeldrain",
+          ids: provider.ids,
+        },
+        unit,
+      };
+    }
+    return {
+      plan: {
+        ...base,
+        ...sha,
+        source: "getcomics",
+        ref: provider.ref,
+        mirrors: provider.mirrors,
+      },
+      unit,
+    };
   }
 }
 
@@ -808,7 +914,7 @@ function managedPackFile(
   files: unknown,
   expected: string,
   rootName?: string,
-  maxFileBytes = MAX_BYTES,
+  maxFileBytes?: number,
 ): ManagedFile {
   if (!Array.isArray(files) || !files.length || files.length > 5000) throw Error("UNSUPPORTED_PACK");
   const indexes = new Set<number>();
@@ -873,7 +979,11 @@ function managedPackFile(
   }
   if (matches.length !== 1) throw Error("BAD_MANIFEST");
   const selected = matches[0].file;
-  if (!bookPath(selected.name) || selected.size > maxFileBytes) throw Error("BAD_MANIFEST");
+  if (
+    !bookPath(selected.name) ||
+    (maxFileBytes !== undefined && selected.size > maxFileBytes)
+  )
+    throw Error("BAD_MANIFEST");
   return selected;
 }
 
@@ -937,8 +1047,7 @@ export class BookAcquisition {
     const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
     if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
     type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
-    const maxFileBytes = plan.volume ? BOOK_LIMIT.mangaVolumeBytes : MAX_BYTES;
-    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db, maxFileBytes);
+    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
     if (expected === undefined) return run();
     return serialPack(hash, () =>
       this.state.tx(async (db) => {
@@ -961,7 +1070,7 @@ export class BookAcquisition {
     expected: string | undefined,
     active: () => Promise<boolean>,
     db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
-    maxFileBytes = MAX_BYTES,
+    maxFileBytes?: number,
   ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
       if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
@@ -1002,7 +1111,7 @@ export class BookAcquisition {
         (only?.index as number) < 0 ||
         !Number.isSafeInteger(only?.size) ||
         (only?.size as number) < 1 ||
-        (only?.size as number) > maxFileBytes
+        (maxFileBytes !== undefined && (only?.size as number) > maxFileBytes)
       )
         throw Error("BAD_MANIFEST");
       file = {
@@ -1033,11 +1142,15 @@ export class BookAcquisition {
         stat.isSymbolicLink() ||
         stat.nlink !== 1 ||
         stat.size !== file.size ||
-        stat.size > maxFileBytes
+        (maxFileBytes !== undefined && stat.size > maxFileBytes)
       )
         throw Error("BAD_MANIFEST");
       const data = await readFile(path);
-      if (data.length !== file.size || data.length > maxFileBytes) throw Error("BAD_MANIFEST");
+      if (
+        data.length !== file.size ||
+        (maxFileBytes !== undefined && data.length > maxFileBytes)
+      )
+        throw Error("BAD_MANIFEST");
       return { data, bytes: data.length };
     }
     if (STOPPED.has(state)) {
@@ -1128,7 +1241,7 @@ export class BookAcquisition {
           continue;
         }
         const total = Number(info?.bytes);
-        if (!Number.isSafeInteger(total) || total < 1 || total > MAX_BYTES) {
+        if (!Number.isSafeInteger(total) || total < 1) {
           invalid = true;
           continue;
         }
@@ -1234,6 +1347,79 @@ export class BookAcquisition {
     }
   }
 
+  private async downloadGetComics(
+    plan: BookPlan,
+    signal: AbortSignal,
+    onProgress: (n: number) => void,
+  ): Promise<Download> {
+    if (
+      typeof plan.ref !== "string" ||
+      !/^\/[a-z0-9-]+\/[a-z0-9-]+\/?$/i.test(plan.ref) ||
+      /^\/dls\//i.test(plan.ref) ||
+      (plan.mirrors !== undefined && !Array.isArray(plan.mirrors))
+    )
+      throw Error("BAD_MANIFEST");
+    let mirrors: BookMirror[] = parseBookMirrors(plan.mirrors);
+    if (!mirrors.some((mirror) => mirror.kind === "link")) {
+      const extra = await getComicsDetailMirrors(this.http, plan.ref, signal);
+      const seen = new Set(
+        mirrors.map((mirror) => (mirror.kind === "pixeldrain" ? "pixeldrain:" + mirror.id : mirror.url)),
+      );
+      mirrors = [
+        ...mirrors,
+        ...extra.filter((mirror) => {
+          const key = mirror.kind === "pixeldrain" ? "pixeldrain:" + mirror.id : mirror.url;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        }),
+      ];
+    }
+    if (!mirrors.length) throw Error("PROVIDER_REFUSED");
+    let last: unknown;
+    for (const mirror of mirrors.slice(0, 20)) {
+      signal.throwIfAborted();
+      try {
+        if (mirror.kind === "pixeldrain") {
+          return await this.downloadPixelDrain(
+            { ...plan, source: "pixeldrain", ids: [mirror.id] },
+            signal,
+            onProgress,
+          );
+        }
+        const downloaded = await downloadBookMirrorLink(this.http, this.storage, mirror, {
+          signal,
+          onProgress,
+          ...(plan.sha256 ? { expectedSha256: plan.sha256 } : {}),
+        });
+        return downloaded;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error instanceof Error) {
+          if (
+            [
+              "UNSAFE_URL",
+              "UNSAFE_REDIRECT",
+              "CHECKSUM",
+              "UNSAFE_PATH",
+              "QUARANTINED",
+              "RATE_LIMIT",
+              "PROVIDER_AUTH",
+              "PIXELDRAIN_AUTH",
+              "PIXELDRAIN_QUOTA",
+              "PIXELDRAIN_BUDGET",
+              "PIXELDRAIN_REDIRECT",
+              "SEARCH_CHANGED",
+            ].includes(error.message)
+          )
+            throw error;
+        }
+        last = error;
+      }
+    }
+    throw last instanceof Error ? last : Error("TRANSFER_INTERRUPTED");
+  }
+
   private async quarantine(hash: string, data: Buffer) {
     await this.storage.publish(["Quarantine"], hash + ".blocked", data);
   }
@@ -1284,8 +1470,7 @@ export class BookAcquisition {
           plan.kind !== "comic" ||
           title.kind !== "comic" ||
           plan.volume ||
-          !downloaded.path ||
-          !Array.isArray(plan.ids)
+          !downloaded.path
         )
           throw Error("BAD_MANIFEST");
         const rar4 = Buffer.from("526172211a0700", "hex");
@@ -1303,7 +1488,10 @@ export class BookAcquisition {
             name: title.name.slice(0, 120),
             bytes: data.length,
             sha256: originalHash,
-            via: { type: "pixeldrain", ids: plan.ids },
+            via:
+              Array.isArray(plan.ids) && plan.ids.length
+                ? { type: "pixeldrain" as const, ids: plan.ids }
+                : { type: "local" as const, file: basename(downloaded.path) },
             archive: { format: "cbr" },
           },
         ]);
@@ -1315,8 +1503,7 @@ export class BookAcquisition {
       const code = e instanceof Error ? e.message : "";
       throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
     }
-    const normalizedLimit = plan.volume ? BOOK_LIMIT.mangaVolumeBytes : MAX_BYTES;
-    if (normalized.length < 1 || normalized.length > normalizedLimit) {
+    if (normalized.length < 1) {
       await this.quarantine(originalHash, data);
       throw Error("BAD_MANIFEST");
     }
@@ -1348,7 +1535,7 @@ export class BookAcquisition {
     let downloaded: Download | undefined;
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);
-    } else if (plan.source === "pixeldrain") {
+    } else if (plan.source === "pixeldrain" || plan.source === "getcomics") {
       const cancel = new AbortController();
       let running = false;
       let received = 0;
@@ -1365,9 +1552,34 @@ export class BookAcquisition {
         }
       }, 1500);
       try {
-        downloaded = await this.downloadPixelDrain(plan, cancel.signal, (n) => {
-          received = n;
-        });
+        if (plan.source === "getcomics") {
+          downloaded = await this.downloadGetComics(plan, cancel.signal, (n) => {
+            received = n;
+          });
+        } else {
+          try {
+            downloaded = await this.downloadPixelDrain(plan, cancel.signal, (n) => {
+              received = n;
+            });
+          } catch (e) {
+            if (cancel.signal.aborted && cancel.signal.reason instanceof Error)
+              throw cancel.signal.reason;
+            const fallback =
+              plan.ref &&
+              (parseBookMirrors(plan.mirrors).some((mirror) => mirror.kind === "link") ||
+                getComicsMirrorHints({ provider: "getcomics", ref: plan.ref, name: plan.name, ...(plan.mirrors ? { mirrors: plan.mirrors } : {}) }).some(
+                  (hint) => !hint.startsWith("pixeldrain:"),
+                ));
+            if (!fallback) throw e;
+            downloaded = await this.downloadGetComics(
+              { ...plan, source: "getcomics" },
+              cancel.signal,
+              (n) => {
+                received = n;
+              },
+            );
+          }
+        }
       } catch (e) {
         if (cancel.signal.aborted && cancel.signal.reason instanceof Error) throw cancel.signal.reason;
         throw e;
