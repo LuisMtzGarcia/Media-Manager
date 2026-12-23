@@ -28,6 +28,17 @@ CREATE TABLE IF NOT EXISTS usage(
  event TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
  provider TEXT NOT NULL, tokens INTEGER CHECK(tokens>=0),
  usd_micros INTEGER CHECK(usd_micros>=0), created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS cycles(
+ id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
+ owner TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('failed','blocked')),
+ revision TEXT NOT NULL, note TEXT NOT NULL,
+ created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS reassessments(
+ id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id),
+ owner TEXT NOT NULL, revision TEXT NOT NULL, through_cycle INTEGER NOT NULL,
+ objective TEXT NOT NULL, evidence TEXT NOT NULL, alternative TEXT NOT NULL,
+ required TEXT NOT NULL, deferred TEXT NOT NULL, approach TEXT NOT NULL,
+ acceptance TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
 """
 
 def location():
@@ -51,21 +62,45 @@ def resource(raw):
 def rows(db, sql, *params):
     return [dict(r) for r in db.execute(sql, params)]
 
+def cycle_state(db, task):
+    counts = {r['kind']: r['n'] for r in rows(db,
+        'SELECT kind,count(*) AS n FROM cycles WHERE task=? GROUP BY kind', task)}
+    last_assessment = db.execute(
+        'SELECT coalesce(max(through_cycle),0) FROM reassessments WHERE task=?',
+        (task,)).fetchone()[0]
+    failed_since = db.execute(
+        "SELECT count(*) FROM cycles WHERE task=? AND kind='failed' AND id>?",
+        (task, last_assessment)).fetchone()[0]
+    assessments = db.execute(
+        'SELECT count(*) FROM reassessments WHERE task=?', (task,)).fetchone()[0]
+    return {
+        'failed_cycles': counts.get('failed', 0),
+        'blocked_cycles': counts.get('blocked', 0),
+        'failed_since_reassessment': failed_since,
+        'reassessment_count': assessments,
+        'reassessment_required': failed_since >= 2,
+    }
+
 def run(db, a):
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     db.execute('BEGIN IMMEDIATE' if a.cmd not in ('status','show') else 'BEGIN')
     if a.cmd == 'status':
-        return rows(db, """SELECT t.*,group_concat(c.resource) resources FROM tasks t
+        result = rows(db, """SELECT t.*,group_concat(c.resource) resources FROM tasks t
           LEFT JOIN claims c ON c.task=t.id WHERE t.state IN ('active','blocked')
           GROUP BY t.id ORDER BY t.updated DESC""")
+        for item in result:
+            item.update(cycle_state(db, item['id']))
+        return result
     task = db.execute('SELECT * FROM tasks WHERE id=?',(a.task,)).fetchone()
     if a.cmd == 'show':
         if not task:
             raise ValueError('Unknown task')
-        return {'task':dict(task), **{table:rows(db,
+        payload = {'task':dict(task), **{table:rows(db,
             f'SELECT * FROM {table} WHERE task=? ORDER BY rowid DESC LIMIT 10', a.task)
-            for table in ('claims','decisions','findings','checkpoints','usage')}}
+            for table in ('claims','decisions','findings','checkpoints','cycles','reassessments','usage')}}
+        payload['task'].update(cycle_state(db, a.task))
+        return payload
     if a.cmd == 'start':
         if task:
             raise ValueError('Existing task. Use show or resume.')
@@ -83,14 +118,29 @@ def run(db, a):
         if a.cmd == 'resume':
             if task['state'] != 'blocked':
                 raise ValueError('Only blocked tasks resume')
+            if cycle_state(db, a.task)['reassessment_required']:
+                raise ValueError('Reassessment required after two failed cycles before resume')
             db.execute("UPDATE tasks SET state='active' WHERE id=?",(a.task,))
         elif a.cmd in ('finding','decision'):
             db.execute(f'INSERT INTO {a.cmd}s(task,note) VALUES(?,?)',(a.task,a.note))
+        elif a.cmd == 'cycle':
+            db.execute('INSERT INTO cycles(task,owner,kind,revision,note) VALUES(?,?,?,?,?)',
+                       (a.task,a.owner,a.kind,a.revision,a.note))
+        elif a.cmd == 'reassess':
+            through_cycle = db.execute(
+                'SELECT coalesce(max(id),0) FROM cycles WHERE task=?', (a.task,)).fetchone()[0]
+            db.execute("""INSERT INTO reassessments(task,owner,revision,through_cycle,objective,
+                       evidence,alternative,required,deferred,approach,acceptance)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                       (a.task,a.owner,a.revision,through_cycle,a.objective,a.evidence,
+                        a.alternative,a.required,a.deferred,a.approach,a.acceptance))
         elif a.cmd == 'handoff':
             db.execute('UPDATE tasks SET owner=? WHERE id=?',(a.new_owner,a.task))
         elif a.cmd == 'checkpoint':
             if a.state=='active' and task['state']=='blocked':
                 raise ValueError('Resume and reacquire resources first')
+            if a.state=='active' and cycle_state(db, a.task)['reassessment_required']:
+                raise ValueError('Reassessment required after two failed cycles before active checkpoint')
             db.execute('UPDATE tasks SET state=? WHERE id=?',(a.state,a.task))
             if a.state != 'active':
                 db.execute('DELETE FROM claims WHERE task=?',(a.task,))
@@ -113,7 +163,7 @@ def run(db, a):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest='cmd',required=True)
-    for name in 'init status show start resume checkpoint finding decision handoff usage'.split():
+    for name in 'init status show start resume checkpoint finding decision handoff usage cycle reassess'.split():
         p = subs.add_parser(name)
         if name in ('init','status'):
             continue
@@ -130,10 +180,16 @@ def main():
             p.add_argument('new_owner')
         if name == 'checkpoint':
             p.add_argument('state',choices=['active','blocked','done','cancelled'])
-        if name in ('checkpoint','handoff','resume'):
+        if name == 'cycle':
+            p.add_argument('kind',choices=['failed','blocked'])
+        if name in ('checkpoint','handoff','resume','cycle','reassess'):
             p.add_argument('revision')
-        if name in ('checkpoint','finding','decision','handoff','resume'):
+        if name in ('checkpoint','finding','decision','handoff','resume','cycle'):
             p.add_argument('note')
+        if name == 'reassess':
+            for field in ('objective','evidence','alternative','required','deferred',
+                          'approach','acceptance'):
+                p.add_argument(field)
         if name == 'usage':
             for arg in ('event','provider'):
                 p.add_argument(arg)
@@ -150,8 +206,8 @@ def main():
         parser.error('Run init once in this repository')
     try:
         with sqlite3.connect(path,timeout=5) as db:
+            db.executescript(SCHEMA)
             if a.cmd == 'init':
-                db.executescript(SCHEMA)
                 result = {'ready':True}
             else:
                 result = run(db,a)
