@@ -355,6 +355,17 @@ function Set-ServiceSupervisionChildPath {
     [Environment]::SetEnvironmentVariable('Path',$value,'Process')
 }
 
+function Set-ServiceSupervisionProviderEnvironment {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    if(-not (Test-Path -LiteralPath $DeploymentRoot -PathType Container)){return}
+    $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $DeploymentRoot
+    $configPath=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer\config.xml'
+    if(-not (Test-Path -LiteralPath $configPath -PathType Leaf)){return}
+    try{$xml=([xml](Get-Content -Raw -LiteralPath $configPath)).Config}catch{throw 'Check private indexer settings'}
+    if($xml.BindAddress -ne '127.0.0.1' -or $xml.Port -ne '9696' -or $xml.ApiKey -notmatch '^[a-f0-9]{32}$' -or $xml.AuthenticationMethod -ne 'Forms' -or $xml.AuthenticationRequired -ne 'Enabled'){throw 'Check private indexer settings'}
+    $env:PROWLARR_KEY=[string]$xml.ApiKey
+}
+
 function Assert-ServiceSupervisionCycleSettings {
     param(
         [int]$WaitForVolumeSeconds=0,
@@ -1525,6 +1536,7 @@ function Invoke-ServiceSupervision {
                 return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
             }
             Set-ServiceSupervisionChildPath -NodePath $config.NodePath -PowerShellPath $config.PowerShellPath
+            Set-ServiceSupervisionProviderEnvironment -DeploymentRoot $config.DeploymentRoot
             $verifyVolume=Get-RecoveryAdapter $Adapters 'VerifyVolume' {
                 param($rootPath)
                 Push-Location -LiteralPath $rootPath
