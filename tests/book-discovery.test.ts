@@ -868,3 +868,145 @@ test("manga anthology queries keep dedicated listing slots when base queries fil
     else process.env.PROWLARR_KEY = previousProwlarr;
   }
 });
+
+function anthologyRss(rows: { id: number; name: string; hash: string; category?: string }[]) {
+  return (
+    "<rss><channel><title>Nyaa - Home</title>" +
+    rows
+      .map(
+        (row) =>
+          `<item><title>${row.name}</title>` +
+          `<guid isPermaLink="true">https://nyaa.si/view/${row.id}</guid>` +
+          `<link>https://nyaa.si/download/${row.id}.torrent</link>` +
+          `<nyaa:infoHash>${row.hash}</nyaa:infoHash>` +
+          `<nyaa:categoryId>${row.category ?? "3_1"}</nyaa:categoryId>` +
+          `<nyaa:size>1.2 GiB</nyaa:size><nyaa:seeders>8</nyaa:seeders></item>`,
+      )
+      .join("") +
+    "</channel></rss>"
+  );
+}
+
+test("Discovery rotates anthology detail inspection across retries and skips known detail cache", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const packs = [0, 1, 2, 3].map((index) => ({
+      id: 9300 + index,
+      hash: String(index + 1).repeat(40),
+      name: `Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week ${48 + index} 2026`,
+      unit: 130 + index,
+    }));
+    const requests: string[] = [];
+    const detailsRequested: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>");
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack) {
+        detailsRequested.push(pack.name);
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit}.cbz (7.1 MiB)</li></ul></div>`,
+        );
+      }
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [130, 131, 132, 133] };
+    const first = await d.collect("rotation-a", { ...target, attempt: 0 }, async () => true);
+    assert.equal(detailsRequested.length, 2);
+    const firstInspected = new Set(detailsRequested);
+    const firstDetailed = new Set(
+      first.hits.filter((hit) => hit.provider === "nyaa" && hit.files?.length).map((hit) => hit.ref),
+    );
+    assert.equal(firstDetailed.size, 2);
+    const second = await d.collect("rotation-b", { ...target, attempt: 1 }, async () => true);
+    assert.equal(detailsRequested.length, 4);
+    for (const pack of packs) {
+      assert.ok(detailsRequested.includes(pack.name), `missing detail ${pack.name}`);
+    }
+    for (const name of firstInspected) {
+      assert.equal(
+        detailsRequested.filter((entry) => entry === name).length,
+        1,
+        `cached detail ${name} was re-fetched`,
+      );
+    }
+    const secondDetailed = new Set(
+      second.hits.filter((hit) => hit.provider === "nyaa" && hit.files?.length).map((hit) => hit.ref),
+    );
+    assert.equal(secondDetailed.size, 4);
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("accepted results do not starve unseen anthology packs and requested chapters are offered", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const packs = [0, 1, 2, 3].map((index) => ({
+      id: 9400 + index,
+      hash: String(index + 5).repeat(40),
+      name: `Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week ${19 + index * 10} 2026`,
+      unit: index === 3 ? 141 : 120 + index,
+    }));
+    const standalones = [0, 1, 2].map((index) => ({
+      id: 9500 + index,
+      hash: String(index + 9).repeat(40),
+      name: `Kagurabachi c${120 + index} [English]`,
+    }));
+    const detailRequests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        if (url.searchParams.get("q") === "Kagurabachi")
+          return new Response(anthologyRss(standalones), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>");
+      detailRequests.push(url.pathname);
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack)
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit}.cbz (7.1 MiB)</li></ul></div>`,
+        );
+      const standalone = standalones.find((entry) => url.pathname === "/view/" + entry.id);
+      if (standalone)
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${standalone.name.match(/c(\d+)/)?.[1]}.cbz (7.1 MiB)</li></ul></div>`,
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [141] };
+    await d.collect("starvation-a", { ...target, attempt: 0 }, async () => true);
+    const second = await d.collect("starvation-b", { ...target, attempt: 0 }, async () => true);
+    const inspectedPacks = packs
+      .filter((pack) => detailRequests.includes("/view/" + pack.id))
+      .map((pack) => pack.id);
+    assert.deepEqual(inspectedPacks.sort(), packs.map((pack) => pack.id).sort());
+    const offered = second.hits.find(
+      (hit) => hit.provider === "nyaa" && hit.ref === "/view/9403",
+    );
+    assert.ok(offered?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)));
+    assert.ok(second.hits.some((hit) => hit.ref === "/view/9403" && hit.files?.length));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});

@@ -306,6 +306,18 @@ export class Discovery {
       ]);
     }
   }
+  private cacheKey(provider: string, url: string) {
+    // Detail payloads gained resolved PixelDrain mirrors; never reuse v1 detail
+    // entries that predate button resolution.
+    return digest((provider.endsWith("-detail") ? "v2/" : "v1/") + provider + "/" + url);
+  }
+  private async cachedPage(provider: string, url: string): Promise<Hit[] | undefined> {
+    const old = await this.state.pool.query(
+      "select payload from search_cache where cache_key=$1 and expires>now()",
+      [this.cacheKey(provider, url)],
+    );
+    return old.rowCount ? (old.rows[0].payload as Hit[]) : undefined;
+  }
   async fetchPage(
     request: string,
     provider: string,
@@ -313,14 +325,9 @@ export class Discovery {
     parse: (s: string) => Hit[] | Promise<Hit[]>,
     headers: Record<string, string> = {},
   ) {
-    // Detail payloads gained resolved PixelDrain mirrors; never reuse v1 detail
-    // entries that predate button resolution.
-    const key = digest((provider.endsWith("-detail") ? "v2/" : "v1/") + provider + "/" + url);
-    const old = await this.state.pool.query(
-      "select payload from search_cache where cache_key=$1 and expires>now()",
-      [key],
-    );
-    if (old.rowCount) return old.rows[0].payload as Hit[];
+    const key = this.cacheKey(provider, url);
+    const cached = await this.cachedPage(provider, url);
+    if (cached) return cached;
     await this.reserve(request, provider);
     let retry = 0;
     try {
@@ -451,7 +458,11 @@ export class Discovery {
     }
     return { ...hit, mirrors: [...mirrors].sort().slice(0, 20) };
   }
-  async collect(request: string, target: Target, stillActive: () => Promise<boolean>) {
+  async collect(
+    request: string,
+    target: Target & { attempt?: number },
+    stillActive: () => Promise<boolean>,
+  ) {
     const hits: Hit[] = [],
       notes: string[] = [];
     const kind = target.data.kind;
@@ -559,15 +570,44 @@ export class Discovery {
                 isMangaAnthology(v.hit.name),
             )
           : [];
+      const anthologyDetailLimit = 2;
+      // Rotate anthology candidates by discovery attempt so repeated retries
+      // reach new weekly packs even after detail cache entries expire.
+      const attempt =
+        Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
+          ? (target.attempt as number)
+          : 0;
+      const offset = anthologies.length
+        ? (attempt * anthologyDetailLimit) % anthologies.length
+        : 0;
+      const rotatedAnthologies = [
+        ...anthologies.slice(offset),
+        ...anthologies.slice(0, offset),
+      ];
+      // Reuse detail files already cached on earlier passes without spending a
+      // network/budget slot, then give fresh detail slots to unseen packs.
+      const cachedAnthology = new Set<Verdict>();
+      for (const v of rotatedAnthologies) {
+        const [known] = (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
+        if (!known) continue;
+        cachedAnthology.add(v);
+        hits[hits.indexOf(v.hit)] = {
+          ...v.hit,
+          files: known.files,
+          issuer: known.issuer || v.hit.issuer,
+          mirrors: known.mirrors,
+        };
+      }
+      const unseenAnthologies = rotatedAnthologies.filter((v) => !cachedAnthology.has(v));
       const best: Verdict[] = [];
       const picked = new Set<Verdict>();
       for (const v of [
         ...accepted.slice(0, 2),
-        ...anthologies.slice(0, 2),
+        ...unseenAnthologies.slice(0, anthologyDetailLimit),
         ...accepted.slice(2),
       ]) {
         if (best.length >= 4) break;
-        if (picked.has(v)) continue;
+        if (picked.has(v) || cachedAnthology.has(v)) continue;
         picked.add(v);
         best.push(v);
       }
