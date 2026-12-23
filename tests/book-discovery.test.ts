@@ -509,6 +509,43 @@ function fakeDiscoveryState(
   };
 }
 
+test("GetComics acquisition budget reservation uses the raised configurable daily limit", async () => {
+  const previous = process.env.GETCOMICS_BUDGET;
+  try {
+    delete process.env.GETCOMICS_BUDGET;
+    const detail = details(
+      comic("Absolute Batman #25 (2026)"),
+      '<a href="https://getcomics.org/dls/token12345">PIXELDRAIN</a>',
+    );
+    for (const [override, expected] of [
+      [undefined, "90"],
+      ["120", "120"],
+      ["invalid", "90"],
+    ] as const) {
+      if (override === undefined) delete process.env.GETCOMICS_BUDGET;
+      else process.env.GETCOMICS_BUDGET = override;
+      const mock = fakeDiscoveryState();
+      const d = new Discovery(mock.state as never, (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://pixeldrain.com/u/AbCd1234" },
+        })) as typeof fetch);
+      await d.resolvePixeldrain(detail, undefined, {
+        request: "budget-request",
+        provider: "getcomics-detail",
+      });
+      const budget = mock.calls.find((call) =>
+        call.sql.startsWith("insert into acquisition_budget"),
+      );
+      assert.ok(budget);
+      assert.deepEqual(budget.params, ["getcomics", "budget-request", Number(expected)]);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.GETCOMICS_BUDGET;
+    else process.env.GETCOMICS_BUDGET = previous;
+  }
+});
+
 test("detail cache version invalidates stale v1 entries before resolving buttons", async () => {
   const url = "https://getcomics.org/comics/absolute-batman-25/";
   const oldKey = digest("v1/getcomics-detail/" + url);

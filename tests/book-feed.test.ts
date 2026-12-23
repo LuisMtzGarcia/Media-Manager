@@ -4,7 +4,12 @@ import type { Title } from "../packages/core/catalog";
 import { discoverBookFeed, discoverBookUnits } from "../packages/core/book-feed";
 import { parseNyaaFeed } from "../packages/core/book-feed-nyaa";
 import { BOOK_FEED_REQUEST_LIMIT } from "../packages/core/book-feed-request";
-import { searchUrl } from "../packages/core/discovery";
+import {
+  GETCOMICS_DAILY_BUDGET,
+  discoveryDailyBudget,
+  getcomicsQueries,
+  searchUrl,
+} from "../packages/core/discovery";
 
 const xml = (value: string) =>
   value
@@ -200,6 +205,108 @@ test("matches aliases and distinct series runs without accepting sequels", async
   ]);
   const { http } = recorder(() => new Response(feed, { status: 200 }));
   assert.deepEqual(await discoverBookUnits(superior, http), [1, 2]);
+});
+
+test("GetComics query variants cover punctuation, subtitles, short titles, aliases and year", () => {
+  const amazing = getcomicsQueries({
+    name: "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+    aliases: ["Amazing Spider-Man Epic Collection Vol. 1 Great Power"],
+    year: 2014,
+  });
+  assert.equal(amazing[0], "Amazing Spider-Man Epic Collection Vol. 1: Great Power");
+  assert.ok(amazing.includes("Amazing Spider-Man Epic Collection Vol. 1"));
+  assert.ok(amazing.includes("Amazing Spider-Man Epic Collection"));
+  assert.ok(amazing.includes("Amazing Spider-Man Epic Collection Vol. 1: Great Power 2014"));
+  const batman = getcomicsQueries({
+    name: "Batman: The Impostor",
+    aliases: ["Batman The Impostor", "batman the impostor"],
+    year: 2021,
+  });
+  assert.equal(
+    batman.filter((query) => query.toLowerCase() === "batman the impostor").length,
+    1,
+  );
+  assert.ok(batman.includes("Batman"));
+  assert.ok(batman.includes("Batman: The Impostor 2021"));
+  const threeHundred = getcomicsQueries({
+    name: "300",
+    aliases: ["300 Frank Miller", "Frank Miller 300"],
+    year: 1998,
+  });
+  assert.deepEqual(threeHundred.slice(0, 4), [
+    "300",
+    "300 Frank Miller",
+    "Frank Miller 300",
+    "300 1998",
+  ]);
+  assert.ok(getcomicsQueries({ name: "Superman by Grant Morrison Omnibus", aliases: [], year: 2021 }).includes("Superman Grant Morrison"));
+});
+
+test("GetComics searches harder after zero hits or wrong-run results and merges exact matches", async () => {
+  const impostor: Title = {
+    id: "comic:batman-the-impostor-2021",
+    name: "Batman: The Impostor",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+  };
+  const zeroHit = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.searchParams.get("feed") !== "rss2")
+      return new Response("<html><body>no results</body></html>", { status: 200 });
+    if (parsed.searchParams.get("s") === "Batman The Impostor")
+      return new Response(
+        comicFeed([comicItem("Batman - The Impostor #1 (2021)", "batman-impostor-1")]),
+        { status: 200 },
+      );
+    return new Response(comicFeed([]), { status: 200 });
+  });
+  assert.deepEqual(await discoverBookUnits(impostor, zeroHit.http), [1]);
+  assert.deepEqual(
+    zeroHit.calls.map((call) => new URL(call.url).searchParams.get("s")),
+    ["Batman: The Impostor", "Batman The Impostor"],
+  );
+  assert.ok(zeroHit.calls.length <= BOOK_FEED_REQUEST_LIMIT);
+
+  const walkingDead: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+  };
+  const wrongRun = recorder((url) => {
+    const parsed = new URL(url);
+    if (parsed.searchParams.get("feed") !== "rss2")
+      return new Response("<html><body>no results</body></html>", { status: 200 });
+    if (parsed.searchParams.get("s") === "Walking Dead")
+      return new Response(
+        comicFeed([
+          comicItem("Walking Dead #1 (2003)", "walking-dead-1"),
+          comicItem("Walking Dead #1 (2003)", "walking-dead-1-dup"),
+        ]),
+        { status: 200 },
+      );
+    if (parsed.searchParams.get("s") === "The Walking Dead")
+      return new Response(
+        comicFeed([comicItem("The Walking Dead Deluxe #1 (2020)", "walking-dead-deluxe-1")]),
+        { status: 200 },
+      );
+    return new Response(comicFeed([]), { status: 200 });
+  });
+  assert.deepEqual(await discoverBookUnits(walkingDead, wrongRun.http), [1]);
+  assert.deepEqual(
+    wrongRun.calls.map((call) => new URL(call.url).searchParams.get("s")),
+    ["The Walking Dead", "Walking Dead"],
+  );
+});
+
+test("GetComics daily budget is raised and configurable", () => {
+  assert.equal(GETCOMICS_DAILY_BUDGET, 90);
+  assert.ok(discoveryDailyBudget("getcomics", {}) > 30);
+  assert.equal(discoveryDailyBudget("getcomics", { GETCOMICS_BUDGET: "120" }), 120);
+  assert.equal(discoveryDailyBudget("getcomics", { GETCOMICS_BUDGET: "invalid" }), 90);
+  assert.equal(discoveryDailyBudget("nyaa", { GETCOMICS_BUDGET: "120" }), 30);
 });
 
 test("Nyaa RSS category filtering is keyed by listing identity, not row index", () => {

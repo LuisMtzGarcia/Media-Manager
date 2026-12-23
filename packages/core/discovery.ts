@@ -12,7 +12,120 @@ import {
   pixeldrainButtons,
 } from "./listings";
 import { decide, queries, type Hit, type Target } from "./selection";
+import type { Title } from "./catalog";
 import { log } from "./log";
+
+export const GETCOMICS_DAILY_BUDGET = 90;
+const GETCOMICS_QUERY_LIMIT = 12;
+
+export function discoveryDailyBudget(host: string, env: NodeJS.ProcessEnv = process.env) {
+  if (host !== "getcomics") return 30;
+  const raw = typeof env.GETCOMICS_BUDGET === "string" ? env.GETCOMICS_BUDGET.trim() : "";
+  if (!/^\d{1,6}$/.test(raw)) return GETCOMICS_DAILY_BUDGET;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 100000
+    ? value
+    : GETCOMICS_DAILY_BUDGET;
+}
+
+function cleanComicQuery(value: string) {
+  return value
+    .normalize("NFKC")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+}
+
+function punctuationNormalizedQuery(value: string) {
+  return cleanComicQuery(
+    value
+      .replace(/[‘’`]/g, "'")
+      .replace(/[–—−]/g, "-")
+      .replace(/&/g, " and ")
+      .replace(/:/g, " ")
+      .replace(/[,;]+/g, " ")
+      .replace(/[()[\]{}]/g, " ")
+      .replace(/['"]/g, "")
+      .replace(/\s+-\s+/g, " "),
+  );
+}
+
+function subtitleStrippedQuery(value: string) {
+  const index = value.search(/[:–—]/);
+  if (index <= 0) return "";
+  return cleanComicQuery(value.slice(0, index));
+}
+
+function shortenedComicQuery(raw: string) {
+  const subtitle = subtitleStrippedQuery(raw);
+  const base =
+    subtitle.length >= 3 && /\p{L}/u.test(subtitle)
+      ? subtitle
+      : punctuationNormalizedQuery(raw);
+  const short = cleanComicQuery(
+    base
+      .replace(/^(?:the|a|an)\s+/i, "")
+      .replace(/\b(?:vol(?:ume)?\.?|book)\s*\d+\b/gi, " ")
+      .replace(/\s+by\s+/gi, " ")
+      .replace(/[\s,;:-]+$/g, ""),
+  );
+  return short.length >= 3 ? short : "";
+}
+
+function trimmedEditionQuery(raw: string) {
+  const short = shortenedComicQuery(raw);
+  if (!/\b(?:omnibus|deluxe|complete)\b/i.test(short)) return "";
+  return cleanComicQuery(short.replace(/\b(?:omnibus|deluxe|complete)\b/gi, " "));
+}
+
+// GetComics is a WordPress search that matches literal title tokens. Build a
+// bounded, ordered set of variants so alternate listings (punctuation changes,
+// subtitle-less editions, short series names, curated aliases/authors, year)
+// can be discovered without unbounded searching.
+export function getcomicsQueries(
+  title: Pick<Title, "name" | "aliases" | "year">,
+  limit = GETCOMICS_QUERY_LIMIT,
+) {
+  if (!title || typeof title.name !== "string") return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: unknown) => {
+    if (typeof raw !== "string" || out.length >= limit) return;
+    const value = cleanComicQuery(raw);
+    if (!value) return;
+    const key = value.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(value);
+  };
+  const name = cleanComicQuery(title.name);
+  if (!name) return [];
+  const aliases = (Array.isArray(title.aliases) ? title.aliases : [])
+    .filter((alias): alias is string => typeof alias === "string")
+    .map(cleanComicQuery)
+    .filter(Boolean);
+  const year =
+    Number.isSafeInteger(title.year) && title.year >= 1800 && title.year <= 2100
+      ? String(title.year)
+      : "";
+  add(name);
+  for (const alias of aliases.slice(0, 2)) add(alias);
+  add(punctuationNormalizedQuery(name));
+  const subtitle = subtitleStrippedQuery(name);
+  if (subtitle.length >= 3 && /\p{L}/u.test(subtitle)) add(subtitle);
+  if (year && !name.includes(year)) add(name + " " + year);
+  add(shortenedComicQuery(name));
+  add(trimmedEditionQuery(name));
+  for (const alias of aliases.slice(2)) add(alias);
+  for (const alias of aliases.slice(0, 4)) {
+    add(punctuationNormalizedQuery(alias));
+    const aliasSubtitle = subtitleStrippedQuery(alias);
+    if (aliasSubtitle.length >= 3 && /\p{L}/u.test(aliasSubtitle)) add(aliasSubtitle);
+    add(shortenedComicQuery(alias));
+  }
+  return out.slice(0, limit);
+}
 
 export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, feed = true, p = 1) {
   if (site === "getcomics")
@@ -127,8 +240,8 @@ export class Discovery {
       );
       if (state.rowCount) throw Error("COOLDOWN");
       const quota = await db.query(
-        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<30 returning used",
-        [host, request],
+        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
+        [host, request, discoveryDailyBudget(host)],
       );
       if (!quota.rowCount) throw Error("BUDGET");
       return (
@@ -305,7 +418,10 @@ export class Discovery {
     const site =
       kind === "comic" ? "getcomics" : kind === "manga" || kind.startsWith("anime") ? "nyaa" : null;
     const cat = kind === "manga" ? "3_1" : "1_2";
-    const names = queries(target);
+    const names =
+      kind === "comic"
+        ? [...new Set([...getcomicsQueries(target.data), ...queries(target)])]
+        : queries(target);
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
