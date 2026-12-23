@@ -84,7 +84,7 @@ export type VerifiedEditionSeries = z.infer<typeof seriesSchema>;
 export type VerifiedEditionSource = z.infer<typeof sourceSchema>;
 export type VerifiedEditionInput = z.infer<typeof editionSchema>;
 export type ComicCollectionKind = NonNullable<VerifiedEditionInput["collection"]>;
-export type ParsedComicCollectionRelease = { kind: ComicCollectionKind; volume: number };
+export type ParsedComicCollectionRelease = { kind?: ComicCollectionKind; volume?: number };
 
 export function validateVerifiedEditionCatalog(
   input: unknown,
@@ -294,14 +294,55 @@ const COLLECTION_MARKERS: readonly [ComicCollectionKind, RegExp][] = [
   ["compendium", /\bcompendiums?\b/i],
   ["tpb", /\b(?:tpb|trade\s+paperback|trade\s+edition)\b/i],
   ["hardcover", /\b(?:hardcover|hard\s*cover|deluxe(?:\s+edition)?|library\s+edition)\b/i],
-  ["collection", /\b(?:collected\s+(?:edition|volume|editions)|collection)\b/i],
+  ["collection", /\b(?:collected\s+(?:edition|volume|editions)|collection|graphic\s+novels?|gn)\b/i],
 ];
 const COLLECTION_REJECT =
-  /\b(?:variants?|virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|colored|coloured|recolored|annuals?|specials?|one[-\s]?shots?|samples?|preview|prologues?|epilogues?|bonus|extras?|packs?|bundles?|lot)\b/i;
+  /\b(?:variants?|virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|colored|coloured|recolored|annuals?|specials?|one[-\s]?shots?|samples?|preview|prologues?|epilogues?|bonus|extras?|packs?|bundles?|lot|fan[-\s]?made)\b/i;
+const VOLUME_PATTERNS: readonly RegExp[] = [
+  /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})\s*[-~]\s*(?:vol(?:ume)?|v)?\.?\s*#?0*(\d{1,4})(?!\d)/i,
+  /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})(?!\d)/i,
+  /\btpb\s*#?0*(\d{1,4})(?!\d)/i,
+];
 
-// A collected edition is only a candidate when its exact series, collection
-// type and volume number are explicit in the release name. Printed claims such
-// as "collects #1-6" are never parsed or trusted here.
+// Remove only tokens that are explicitly part of a collection release identity
+// (marker, volume, year, neutral media tag). Anything else is an unverified
+// edition/run claim and must not be silently accepted.
+function collectionResidual(text: string) {
+  let value = text.replace(
+    /\bcollects?\s*#?\s*\d{1,5}(?:\s*[-~]\s*#?\s*\d{1,5})?/gi,
+    " ",
+  );
+  for (const pattern of VOLUME_PATTERNS) {
+    value = value.replace(new RegExp(pattern.source, "gi"), " ");
+  }
+  for (const [, pattern] of COLLECTION_MARKERS) {
+    value = value.replace(new RegExp(pattern.source, "gi"), " ");
+  }
+  value = value
+    .replace(/\b(?:19|20)\d{2}\b/g, " ")
+    .replace(/\b(?:digital|scan|scanned|cbz|cbr|zip|rar|7z)\b/gi, " ")
+    .replace(/(?:\s*\([^()\s]+\))+\s*$/g, " ");
+  return value.replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function collectionBoundary(rest: string) {
+  let index = rest.length;
+  for (const [, pattern] of COLLECTION_MARKERS) {
+    const match = new RegExp(pattern.source, "i").exec(rest);
+    if (match?.index !== undefined) index = Math.min(index, match.index);
+  }
+  for (const pattern of VOLUME_PATTERNS) {
+    const match = new RegExp(pattern.source, "i").exec(rest);
+    if (match?.index !== undefined) index = Math.min(index, match.index);
+  }
+  return index;
+}
+
+// A collected edition is only a candidate when its exact series identity is
+// explicit and any edition marker is unambiguous. Printed claims such as
+// "collects #1-6" are never parsed or trusted here. A TPB/GN/unique collected
+// release may omit the volume marker only when the verified catalog resolves it
+// uniquely (see verifiedComicCollection).
 export function parseComicCollectionRelease(
   title: Pick<Title, "name" | "year" | "kind" | "aliases">,
   raw: string,
@@ -339,26 +380,38 @@ export function parseComicCollectionRelease(
   if (COLLECTION_REJECT.test(rest)) return;
   const kinds: ComicCollectionKind[] = [];
   for (const [kind, pattern] of COLLECTION_MARKERS) if (pattern.test(rest)) kinds.push(kind);
-  if (kinds.length !== 1) return;
+  if (kinds.length > 1) return;
   const volumes = new Set<number>();
-  for (const match of rest.matchAll(
-    /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})\s*[-~]\s*(?:vol(?:ume)?|v)?\.?\s*#?0*(\d{1,4})(?!\d)/gi,
-  )) {
-    volumes.add(Number(match[1]));
-    volumes.add(Number(match[2]));
-  }
-  for (const pattern of [
-    /\b(?:vol(?:ume)?|v|book|bk|tome|part|pt)\.?\s*#?0*(\d{1,4})(?!\d)/gi,
-    /\btpb\s*#?0*(\d{1,4})(?!\d)/gi,
-  ]) {
-    for (const match of rest.matchAll(pattern)) {
-      const value = Number(match[1]);
-      if (!Number.isSafeInteger(value) || value < 1 || value > 100000) return;
-      volumes.add(value);
+  for (let index = 0; index < VOLUME_PATTERNS.length; index++) {
+    const pattern = VOLUME_PATTERNS[index] as RegExp;
+    for (const match of rest.matchAll(new RegExp(pattern.source, "gi"))) {
+      if (index === 0) {
+        volumes.add(Number(match[1]));
+        volumes.add(Number(match[2]));
+      } else {
+        const value = Number(match[1]);
+        if (!Number.isSafeInteger(value) || value < 1 || value > 100000) return;
+        volumes.add(value);
+      }
     }
   }
-  if (volumes.size !== 1) return;
-  return { kind: kinds[0], volume: [...volumes][0] };
+  if (volumes.size > 1) return;
+  const kind = kinds[0];
+  const volume = volumes.size === 1 ? [...volumes][0] : undefined;
+  const boundary = collectionBoundary(rest);
+  if (kind === undefined && volume === undefined) {
+    // Markerless one-shot/graphic-novel listing: require an explicit year and
+    // no extra edition/run words. The catalog must have exactly one collection.
+    if (!/\b(?:19|20)\d{2}\b/.test(rest)) return;
+    if (collectionResidual(rest) !== "") return;
+  } else {
+    if (collectionResidual(rest.slice(0, boundary)) !== "") return;
+    if (volume === undefined && collectionResidual(rest) !== "") return;
+  }
+  return {
+    ...(kind ? { kind } : {}),
+    ...(volume !== undefined ? { volume } : {}),
+  };
 }
 
 export type VerifiedComicCollection = {
@@ -368,7 +421,9 @@ export type VerifiedComicCollection = {
 };
 
 // Exact verified collection contents for a comic series. Multiple matching
-// verified editions are ambiguous and never guessed.
+// verified editions are ambiguous and never guessed. A missing volume marker
+// is resolved only when the catalog has exactly one matching verified edition
+// (or, for a markerless listing, exactly one collection edition for the series).
 export function verifiedComicCollection(
   catalog: VerifiedEditionCatalog,
   title: Pick<Title, "id" | "name" | "year" | "kind">,
@@ -379,15 +434,10 @@ export function verifiedComicCollection(
   const matches: { series: VerifiedEditionSeries; edition: VerifiedEditionInput }[] = [];
   for (const series of catalog.series) {
     if (series.kind !== "comic" || !verifiedCatalogIdentity(series, title)) continue;
-    for (const edition of series.editions) {
-      if (
-        edition.format !== "collection" ||
-        edition.collection !== parsed.kind ||
-        edition.volume !== parsed.volume
-      )
-        continue;
-      if (!/^en(?:-|$)/i.test(edition.language)) continue;
-      if (edition.released > day) continue;
+    const usable = series.editions.filter((edition) => {
+      if (edition.format !== "collection" || !edition.collection) return false;
+      if (!/^en(?:-|$)/i.test(edition.language)) return false;
+      if (edition.released > day) return false;
       if (
         !Number.isSafeInteger(edition.quality) ||
         edition.quality < 0 ||
@@ -398,12 +448,32 @@ export function verifiedComicCollection(
         edition.end < edition.start ||
         edition.end - edition.start > 500
       )
-        continue;
-      matches.push({ series, edition });
+        return false;
+      return true;
+    });
+    if (parsed.kind !== undefined) {
+      const kindMatches = usable.filter((edition) => edition.collection === parsed.kind);
+      if (parsed.volume !== undefined) {
+        for (const edition of kindMatches) {
+          if (edition.volume === parsed.volume) matches.push({ series, edition });
+        }
+      } else if (kindMatches.length === 1) {
+        matches.push({ series, edition: kindMatches[0] as VerifiedEditionInput });
+      }
+    } else if (parsed.volume !== undefined) {
+      const volumeMatches = usable.filter((edition) => edition.volume === parsed.volume);
+      if (volumeMatches.length === 1)
+        matches.push({ series, edition: volumeMatches[0] as VerifiedEditionInput });
+    } else if (usable.length === 1) {
+      matches.push({ series, edition: usable[0] as VerifiedEditionInput });
     }
   }
   if (matches.length !== 1) return;
-  const { series, edition } = matches[0];
+  const { series, edition } = matches[0] as {
+    series: VerifiedEditionSeries;
+    edition: VerifiedEditionInput;
+  };
+  if (!Number.isSafeInteger(edition.volume) || (edition.volume as number) < 1) return;
   const units = Array.from(
     { length: edition.end - edition.start + 1 },
     (_, index) => edition.start + index,

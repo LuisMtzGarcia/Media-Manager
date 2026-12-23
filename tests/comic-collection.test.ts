@@ -4,6 +4,7 @@ import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import {
+  loadVerifiedEditionCatalogSync,
   parseComicCollectionRelease,
   validateVerifiedEditionCatalog,
   verifiedComicCollection,
@@ -238,7 +239,7 @@ test("comic collection verification requires explicit edition identity and prove
     parseComicCollectionRelease(alias, "Alias (2001) TPB Vol. 2 (Digital)"),
     { kind: "tpb", volume: 2 },
   );
-  assert.equal(parseComicCollectionRelease(alias, "Alias (2001) TPB"), undefined);
+  assert.deepEqual(parseComicCollectionRelease(alias, "Alias (2001) TPB"), { kind: "tpb" });
   assert.equal(
     parseComicCollectionRelease(alias, "Alias (2001) TPB Vol. 1 Variant Cover"),
     undefined,
@@ -317,4 +318,174 @@ test("verified comic collection resolver rejects ambiguous editions", () => {
   assert.deepEqual(parsed, { kind: "tpb", volume: 1 });
   assert.ok(parsed);
   assert.equal(verifiedComicCollection(catalog, alias, parsed, "2026-12-23"), undefined);
+
+  // A missing volume marker resolves only a single verified edition of that kind.
+  const noVolume = parseComicCollectionRelease(alias, "Alias (2001) TPB");
+  assert.deepEqual(noVolume, { kind: "tpb" });
+  assert.ok(noVolume);
+  assert.equal(verifiedComicCollection(catalog, alias, noVolume, "2026-12-23"), undefined);
+  const unique = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
+  assert.equal(
+    verifiedComicCollection(unique, alias, noVolume, "2026-12-23")?.edition.id,
+    "alias-tpb-v01",
+  );
+});
+
+test("real GetComics collections resolve with catalog-verified release years and unique editions", () => {
+  const catalog = loadVerifiedEditionCatalogSync();
+  const daredevil: Title = {
+    id: "comic:daredevil-born-again",
+    name: "Daredevil: Born Again",
+    year: 1986,
+    kind: "comic",
+    aliases: ["Daredevil Born Again", "Daredevil"],
+    finished: true,
+  };
+  const quality: Title = {
+    id: "comic:spider-man-quality-of-life",
+    name: "Spider-Man: Quality of Life",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Spider-Man Quality of Life"],
+    finished: true,
+  };
+  const justice: Title = {
+    id: "comic:batman-digital-justice",
+    name: "Batman: Digital Justice",
+    year: 1990,
+    kind: "comic",
+    aliases: ["Batman Digital Justice", "Digital Justice"],
+    finished: true,
+  };
+  const crash: Title = {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+  };
+
+  const cases: {
+    title: Title;
+    units: number[];
+    release: string;
+    edition: string;
+    volume: number;
+    first: number;
+    last: number;
+  }[] = [
+    {
+      title: daredevil,
+      units: [227, 228, 229, 230, 231, 232, 233],
+      release: "Daredevil – Born Again (TPB) (1987)",
+      edition: "daredevil-born-again-tpb-v01",
+      volume: 1,
+      first: 227,
+      last: 233,
+    },
+    {
+      title: quality,
+      units: [1, 2, 3, 4],
+      release: "Spider-Man – Quality of Life (TPB) (2002)",
+      edition: "spider-man-quality-of-life-collection-v01",
+      volume: 1,
+      first: 1,
+      last: 4,
+    },
+    {
+      title: justice,
+      units: [1],
+      release: "Batman – Digital Justice (1990)",
+      edition: "batman-digital-justice-hardcover-v01",
+      volume: 1,
+      first: 1,
+      last: 1,
+    },
+    {
+      title: crash,
+      units: [1],
+      release: "Iron Man – Crash (1988, 2019) (GN)",
+      edition: "iron-man-crash-collection-v01",
+      volume: 1,
+      first: 1,
+      last: 1,
+    },
+  ];
+
+  for (const item of cases) {
+    const target: Target = { data: item.title, season: 1, units: item.units };
+    const release = getComics(item.release);
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict, false, catalog);
+    assert.ok(offer, item.release);
+    assert.deepEqual(offer.plan.coverage, item.units);
+    assert.deepEqual(offer.plan.volume, {
+      number: item.volume,
+      first: item.first,
+      last: item.last,
+      edition: item.edition,
+    });
+    const decided = bookDecision(target, verdict, catalog);
+    assert.equal(decided.outcome, "review", item.release);
+    assert.deepEqual(decided.units, item.units);
+  }
+
+  assert.deepEqual(
+    parseComicCollectionRelease(daredevil, "Daredevil – Born Again (TPB) (1987)"),
+    { kind: "tpb" },
+  );
+  assert.deepEqual(parseComicCollectionRelease(justice, "Batman – Digital Justice (1990)"), {});
+  assert.deepEqual(
+    parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN)"),
+    { kind: "collection" },
+  );
+
+  // Wrong-run, wrong-year, wrong-edition, fan-made and multi-volume claims stay blocked.
+  const blocked: [Title, string][] = [
+    [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (1987)"],
+    [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (2026)"],
+    [daredevil, "Daredevil – Born Again (TPB) (2010)"],
+    [daredevil, "Daredevil – Born Again (2010)"],
+    [daredevil, "Marvel Premier Collection – Daredevil – Born Again (TPB) (2025)"],
+    [justice, "Batman – Digital Justice (1991)"],
+    [quality, "Spider-Man – Quality of Life #1 – 4 (2002)"],
+  ];
+  for (const [title, name] of blocked) {
+    const target: Target = {
+      data: title,
+      season: 1,
+      units: title.id === daredevil.id ? [227, 228, 229, 230, 231, 232, 233] : [1, 2, 3, 4],
+    };
+    const release = getComics(name);
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
+  }
+
+  const aliasReal: Title = {
+    id: "comic:alias-2001",
+    name: "Alias",
+    year: 2001,
+    kind: "comic",
+    aliases: ["Alias Jessica Jones"],
+    finished: true,
+  };
+  const walkingDead: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+    finished: true,
+  };
+  for (const [title, name] of [
+    [aliasReal, "Alias Ultimate Collection Vol. 1 – 2 (2009-2010)"],
+    [aliasReal, "Alias by Brian Michael Bendis Omnibus (2006) (Fan-Made)"],
+    [aliasReal, "Alias #1 – 28 (2001)"],
+    [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Deluxe Compendium Vol. 3 (TPB) (2026)"],
+    [walkingDead, "The Walking Dead Vol. 1 – 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
+  ] as [Title, string][]) {
+    assert.equal(parseComicCollectionRelease(title, name), undefined, name);
+  }
 });
