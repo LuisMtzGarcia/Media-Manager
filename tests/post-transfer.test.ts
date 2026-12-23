@@ -1702,6 +1702,92 @@ test("pure quality evidence compares release claims with measured video metadata
   assert.equal(dv.code, "DV_REVIEW");
 });
 
+test("season pack Episode NN leaf naming matches release season and requested unit", () => {
+  const db = new MemoryDB();
+  const title: Title = { id: TITLE, name: "Frieren", year: 2023, kind: "tv", aliases: [] };
+  const post = new PostTransfer(db.asState(), {} as Storage, {} as QBittorrent);
+  const identity = (
+    releaseName: string,
+    leaf: string,
+    season = 1,
+    unit = 1,
+    titleData: Title = title,
+  ) =>
+    (
+      post as unknown as {
+        identityIssue(
+          row: {
+            asset_title: string;
+            title_id: string;
+            asset_season: number;
+            season: number;
+            units: number[];
+            unit: number;
+            title_data: Title;
+          },
+          selection: { path: string; releaseName: string },
+        ): string | undefined;
+      }
+    ).identityIssue(
+      {
+        asset_title: TITLE,
+        title_id: TITLE,
+        asset_season: season,
+        season,
+        units: [unit],
+        unit,
+        title_data: titleData,
+      },
+      { path: `Season ${String(season).padStart(2, "0")}/${leaf}`, releaseName },
+    );
+  const seasonOne = "Frieren Beyond Journey's End Season 01 S01 1080p";
+  assert.equal(identity(seasonOne, "Frieren.Episode.01.1080p.mkv"), undefined);
+  assert.equal(identity(seasonOne, "Frieren.Ep.01.1080p.mkv"), undefined);
+  assert.equal(identity(seasonOne, "Frieren.E.01.1080p.mkv"), undefined);
+  assert.equal(
+    identity(seasonOne, "Frieren.Episode.02.1080p.mkv"),
+    "release episode does not match the requested episode",
+  );
+  assert.equal(
+    identity("Frieren Beyond Journey's End Season 02 S02 1080p", "Frieren.Episode.01.1080p.mkv"),
+    "release season does not match the requested season",
+  );
+  assert.equal(
+    identity("Frieren S01E01 1080p", "Frieren.S01E01.1080p.mkv"),
+    undefined,
+  );
+  assert.equal(
+    identity("Frieren S02E01 1080p", "Frieren.S01E01.1080p.mkv"),
+    "release season does not match the requested season",
+  );
+  assert.equal(
+    identity("Frieren S01E02 1080p", "Frieren.S01E01.1080p.mkv"),
+    "release episode does not match the requested episode",
+  );
+  assert.equal(
+    identity("Frieren - 01 1080p", "Frieren - 01.mkv", 1, 1, {
+      ...title,
+      kind: "anime",
+    }),
+    undefined,
+  );
+  assert.equal(
+    identity("Another Show Season 01 S01 1080p", "Another.Show.Episode.01.mkv"),
+    "release title does not match the catalog title",
+  );
+  assert.equal(
+    identity("Frieren Beyond Journey's End Season 01 S01 1080p", "Frieren.Episode.01.mkv", 1, 1, {
+      ...title,
+      kind: "movie",
+    }),
+    "release year is missing",
+  );
+  assert.equal(
+    identity("Frieren 2024 1080p", "Frieren.mkv", 1, 1, { ...title, kind: "movie" }),
+    "release year does not match the catalog year",
+  );
+});
+
 test("real staging reaches prestaged then autonomous post-transfer measures evidence and binds verified ingestion", async (t) => {
   const db = new MemoryDB();
   db.steps.get(ASSET)!.state = STAGING.preparing;
