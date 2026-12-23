@@ -505,6 +505,55 @@ test("verified edition catalog exposes exact Kagurabachi volume boundaries and v
   assert.throws(() => validateVerifiedEditionCatalog(overlap), /EDITION_CONFLICT/);
 });
 
+test("verified edition catalog maps Battle Angel Alita VIZ English volumes 1-9 to chapters 1-53", async () => {
+  const catalog = await loadVerifiedEditionCatalog();
+  const series = catalog.series.find((entry) => entry.title === "mangabaka:8221");
+  assert.ok(series);
+  assert.equal(series.name, "Battle Angel Alita");
+  assert.equal(series.year, 1990);
+  assert.equal(series.kind, "manga");
+  assert.ok(series.provenance.some((id) => /^viz-/.test(id)));
+  assert.ok(series.provenance.some((id) => /^wikipedia-/.test(id)));
+  assert.deepEqual(
+    series.editions.map((edition) => [edition.id, edition.volume, edition.start, edition.end]),
+    [
+      ["viz-en-v01", 1, 1, 7],
+      ["viz-en-v02", 2, 8, 12],
+      ["viz-en-v03", 3, 13, 17],
+      ["viz-en-v04", 4, 18, 22],
+      ["viz-en-v05", 5, 23, 29],
+      ["viz-en-v06", 6, 30, 35],
+      ["viz-en-v07", 7, 36, 41],
+      ["viz-en-v08", 8, 42, 47],
+      ["viz-en-v09", 9, 48, 53],
+    ],
+  );
+  assert.ok(
+    series.editions.every(
+      (edition) =>
+        edition.format === "volume" &&
+        edition.language === "en" &&
+        edition.quality === 90,
+    ),
+  );
+  assert.equal(
+    verifiedCatalogIdentity(series, {
+      id: "mangabaka:8221",
+      name: "Battle Angel Alita",
+      year: 1990,
+      kind: "manga",
+    }),
+    true,
+  );
+  const units = series.editions.flatMap((edition) =>
+    Array.from({ length: edition.end - edition.start + 1 }, (_, index) => edition.start + index),
+  );
+  assert.deepEqual(
+    units,
+    Array.from({ length: 53 }, (_, index) => index + 1),
+  );
+});
+
 test("coverage over 500 chapters reports the missing tail truthfully", () => {
   const title: Title = {
     ...base,

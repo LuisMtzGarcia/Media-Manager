@@ -145,6 +145,30 @@
       "url": "https://en.wikipedia.org/wiki/List_of_YuYu_Hakusho_chapters",
       "checked": "2026-12-23",
       "note": "Volume chapter boundaries excluding the Two Shots bonus; original serialized chapters 1-175"
+    },
+    {
+      "id": "viz-alita-volumes",
+      "role": "publisher",
+      "publisher": "VIZ Media",
+      "url": "https://web.archive.org/web/20121006200611/http://www.viz.com/battle-angel-alita",
+      "checked": "2026-12-23",
+      "note": "Archived VIZ series page (2012-10-06): English Battle Angel Alita Vols. 1-9 (2nd Edition); live viz.com/battle-angel-alita page now returns 404"
+    },
+    {
+      "id": "wikipedia-alita-chapters",
+      "role": "chapter-list",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/List_of_Battle_Angel_Alita_chapters",
+      "checked": "2026-12-23",
+      "note": "English VIZ volume chapter lists and first-edition release dates: 9 volumes, 53 chapters total (Japanese original also 53)"
+    },
+    {
+      "id": "openlibrary-alita-volumes",
+      "role": "collected-edition",
+      "publisher": "Open Library",
+      "url": "https://openlibrary.org/isbn/1569310491",
+      "checked": "2026-12-23",
+      "note": "VIZ English volume release dates; Vol. 2 ISBN 1569310491 record dated 2003-12-06"
     }
   ],
   "series": [
@@ -823,6 +847,110 @@
           "start": 168,
           "end": 175,
           "released": "2010-03-02"
+        }
+      ]
+    },
+    {
+      "title": "mangabaka:8221",
+      "name": "Battle Angel Alita",
+      "year": 1990,
+      "kind": "manga",
+      "provenance": [
+        "viz-alita-volumes",
+        "wikipedia-alita-chapters",
+        "openlibrary-alita-volumes"
+      ],
+      "checked": "2026-12-23",
+      "editions": [
+        {
+          "id": "viz-en-v01",
+          "format": "volume",
+          "volume": 1,
+          "language": "en",
+          "quality": 90,
+          "start": 1,
+          "end": 7,
+          "released": "1995-07-06"
+        },
+        {
+          "id": "viz-en-v02",
+          "format": "volume",
+          "volume": 2,
+          "language": "en",
+          "quality": 90,
+          "start": 8,
+          "end": 12,
+          "released": "2003-12-06"
+        },
+        {
+          "id": "viz-en-v03",
+          "format": "volume",
+          "volume": 3,
+          "language": "en",
+          "quality": 90,
+          "start": 13,
+          "end": 17,
+          "released": "1995-11-05"
+        },
+        {
+          "id": "viz-en-v04",
+          "format": "volume",
+          "volume": 4,
+          "language": "en",
+          "quality": 90,
+          "start": 18,
+          "end": 22,
+          "released": "1995-11-05"
+        },
+        {
+          "id": "viz-en-v05",
+          "format": "volume",
+          "volume": 5,
+          "language": "en",
+          "quality": 90,
+          "start": 23,
+          "end": 29,
+          "released": "1996-04-05"
+        },
+        {
+          "id": "viz-en-v06",
+          "format": "volume",
+          "volume": 6,
+          "language": "en",
+          "quality": 90,
+          "start": 30,
+          "end": 35,
+          "released": "1997-01-05"
+        },
+        {
+          "id": "viz-en-v07",
+          "format": "volume",
+          "volume": 7,
+          "language": "en",
+          "quality": 90,
+          "start": 36,
+          "end": 41,
+          "released": "1997-11-05"
+        },
+        {
+          "id": "viz-en-v08",
+          "format": "volume",
+          "volume": 8,
+          "language": "en",
+          "quality": 90,
+          "start": 42,
+          "end": 47,
+          "released": "1998-03-08"
+        },
+        {
+          "id": "viz-en-v09",
+          "format": "volume",
+          "volume": 9,
+          "language": "en",
+          "quality": 90,
+          "start": 48,
+          "end": 53,
+          "released": "1998-12-06"
         }
       ]
     }
