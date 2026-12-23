@@ -53,6 +53,26 @@ export function isXkcd(t: Title) {
     t.released === 4
   );
 }
+const placeholderIds = new Set([
+  "demo",
+  "demo-manga",
+  "demo-tv",
+  "sample:anime",
+  "sample:manga",
+  "sample:movie",
+  "xkcd:sample",
+]);
+// Built-in generated demos, sample titles and the pinned xkcd sampler are
+// retired fixtures. Never publish them to Komga/Jellyfin or offer them again.
+export function isPlaceholderTitle(
+  t: Pick<Title, "id" | "name" | "year" | "generated">,
+) {
+  return (
+    t.generated === true ||
+    placeholderIds.has(t.id) ||
+    (t.name.toLowerCase() === "xkcd" && t.year === 2006)
+  );
+}
 export const catalog: Title[] = [
   {
     id: "demo",

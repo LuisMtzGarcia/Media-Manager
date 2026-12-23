@@ -2,7 +2,7 @@ import { log } from "./log";
 import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
-import { catalog, normalize, parse, resolve, type Title } from "./catalog";
+import { catalog, isPlaceholderTitle, normalize, parse, resolve, type Title } from "./catalog";
 import { syncAllVerifiedEditions, syncVerifiedEditions } from "./verified-editions";
 import { Queue } from "bullmq";
 export const digest = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
@@ -90,7 +90,8 @@ export class State {
       }
       for (const t of catalog) {
         const found = await db.query("select id from titles where id=$1", [t.id]);
-        if (!found.rowCount) await this.put(db, t);
+        if (!found.rowCount)
+          await this.put(db, isPlaceholderTitle(t) ? { ...t, retired: true } : t);
       }
       await syncAllVerifiedEditions(db);
     });

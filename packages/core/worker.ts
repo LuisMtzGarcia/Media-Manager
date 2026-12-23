@@ -13,7 +13,7 @@ import { PostTransfer } from "./post-transfer";
 
 import { setTimeout as wait } from "node:timers/promises";
 import { downloadXkcd } from "./xkcd";
-import { isXkcd, type Title } from "./catalog";
+import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
 import { suppressStalePostAlerts } from "./post-alerts";
@@ -72,6 +72,9 @@ export class Pipeline {
       ).rows[0];
       if (!a) return;
       const t: Title = a.data;
+      // Retired placeholders, generated demos, sample titles and xkcd are
+      // never published. A scan or retry cannot recreate them in Komga/Jellyfin.
+      if (t.retired || isPlaceholderTitle(t)) throw Error("RETIRED");
 
       const source = (
         await db.query<Authorized>(
@@ -213,6 +216,7 @@ export class Pipeline {
         "AUDIO_REVIEW",
         "STALE_EVIDENCE",
         "NEEDS_SOURCE",
+        "RETIRED",
       ].includes(code);
       if (locked) {
         await db.query(
