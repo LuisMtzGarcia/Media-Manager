@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type BookTitle, curatedComicTitles, searchCuratedComics } from "../packages/core/book-catalog";
-import type { Title } from "../packages/core/catalog";
+import { parse, resolve, sample, type Title } from "../packages/core/catalog";
 import { enrich, Metadata } from "../packages/core/providers";
 import type { State } from "../packages/core/state";
 
@@ -298,7 +298,14 @@ test("credentialless metron lookup returns verified comics without a token or ne
     assert.equal(calls, 0);
     assert.deepEqual(
       curatedComicTitles().map((t) => t.id),
-      ["comic:batman-the-dark-knight-returns", "absolute"],
+      [
+        "comic:batman-the-dark-knight-returns",
+        "comic:iron-man-crash",
+        "comic:batman-digital-justice",
+        "comic:spider-man-quality-of-life",
+        "comic:batman-year-100",
+        "absolute",
+      ],
     );
     assert.equal(searchCuratedComics("Absolute Batman")[0].id, "absolute");
     const copy = curatedComicTitles();
@@ -308,6 +315,125 @@ test("credentialless metron lookup returns verified comics without a token or ne
     if (previous === undefined) delete process.env.METRON_TOKEN;
     else process.env.METRON_TOKEN = previous;
   }
+});
+
+test("credentialless curated Iron Man: Crash is the finished 1988 one-shot only", () => {
+  const titles = searchCuratedComics("Iron Man Crash");
+  assert.equal(titles.length, 1);
+  assert.deepEqual(titles[0], {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+    released: 1,
+  });
+  for (const query of ["Iron Man: Crash", "Iron Man Crash", "Marvel Iron Man: Crash"]) {
+    const found = searchCuratedComics(query);
+    assert.equal(found.length, 1, query);
+    assert.equal(found[0].id, "comic:iron-man-crash", query);
+  }
+  assert.equal(curatedComicTitles().find((t) => t.id === "comic:iron-man-crash")?.released, 1);
+  for (const query of ["Iron Man", "Iron Man 2020", "Crash", "Iron Man: Crash ongoing"]) {
+    assert.deepEqual(searchCuratedComics(query), [], query);
+  }
+  const copy = curatedComicTitles().find((t) => t.id === "comic:iron-man-crash");
+  assert.ok(copy);
+  copy.aliases.push("mutated");
+  assert.ok(
+    !curatedComicTitles()
+      .find((t) => t.id === "comic:iron-man-crash")
+      ?.aliases.includes("mutated"),
+  );
+});
+
+test("curated 1990, 2002 and 2006 comics keep finite units and numeric title parsing", () => {
+  const spider = searchCuratedComics("Spider-Man: Quality of Life");
+  assert.equal(spider.length, 1);
+  assert.deepEqual(spider[0], {
+    id: "comic:spider-man-quality-of-life",
+    name: "Spider-Man: Quality of Life",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Spider-Man Quality of Life"],
+    finished: true,
+    released: 4,
+  });
+  assert.equal(searchCuratedComics("Spider-Man Quality of Life")[0]?.id, spider[0].id);
+  const digital = searchCuratedComics("Batman: Digital Justice");
+  assert.equal(digital.length, 1);
+  assert.deepEqual(digital[0], {
+    id: "comic:batman-digital-justice",
+    name: "Batman: Digital Justice",
+    year: 1990,
+    kind: "comic",
+    aliases: ["Batman Digital Justice", "Digital Justice"],
+    finished: true,
+    released: 1,
+  });
+  for (const query of ["Batman Digital Justice", "Digital Justice"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, digital[0].id, query);
+  }
+  const year100 = searchCuratedComics("Batman: Year 100");
+  assert.equal(year100.length, 1);
+  assert.deepEqual(year100[0], {
+    id: "comic:batman-year-100",
+    name: "Batman: Year 100",
+    year: 2006,
+    kind: "comic",
+    aliases: ["Batman Year 100", "Year 100"],
+    finished: true,
+    released: 4,
+  });
+  for (const query of ["Batman Year 100", "Year 100"]) {
+    assert.equal(searchCuratedComics(query)[0]?.id, year100[0].id, query);
+  }
+  assert.deepEqual(searchCuratedComics("Batman: Year One"), []);
+  assert.deepEqual(searchCuratedComics("Batman: Year 100 2007"), []);
+  const titles = curatedComicTitles();
+  assert.deepEqual(parse("Download Spider-Man: Quality of Life 2002 comic"), {
+    query: "Spider-Man: Quality of Life",
+    kind: "comic",
+    year: 2002,
+  });
+  assert.deepEqual(parse("Download Batman: Digital Justice 1990 comic"), {
+    query: "Batman: Digital Justice",
+    kind: "comic",
+    year: 1990,
+  });
+  assert.deepEqual(parse("Download Batman: Year 100 2006 comic"), {
+    query: "Batman: Year 100",
+    kind: "comic",
+    year: 2006,
+  });
+  assert.deepEqual(parse("Download Batman: Year 100 comic"), {
+    query: "Batman: Year 100",
+    kind: "comic",
+    year: undefined,
+  });
+  for (const [query, id] of [
+    ["Download Spider-Man: Quality of Life 2002 comic", "comic:spider-man-quality-of-life"],
+    ["Download Batman: Digital Justice 1990 comic", "comic:batman-digital-justice"],
+    ["Download Batman: Year 100 2006 comic", "comic:batman-year-100"],
+    ["Download Batman: Year 100 comic", "comic:batman-year-100"],
+  ] as const) {
+    assert.deepEqual(
+      resolve(query, titles).map((t) => t.id),
+      [id],
+      query,
+    );
+  }
+  assert.deepEqual(resolve("Download Batman: Year One comic", titles), []);
+  const spiderTitle = titles.find((t) => t.id === spider[0].id);
+  const year100Title = titles.find((t) => t.id === year100[0].id);
+  const digitalTitle = titles.find((t) => t.id === digital[0].id);
+  assert.ok(spiderTitle);
+  assert.ok(year100Title);
+  assert.ok(digitalTitle);
+  assert.deepEqual(sample(spiderTitle, 1, true), [1, 2, 3, 4]);
+  assert.deepEqual(sample(year100Title, 1, true), [1, 2, 3, 4]);
+  assert.deepEqual(sample(digitalTitle, 1, true), [1]);
 });
 
 test("catalog refresh preserves validated units, progress, installed state and finished metadata when counts are omitted", async () => {

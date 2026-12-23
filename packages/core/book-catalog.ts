@@ -60,6 +60,21 @@ const mangaOverrides: Record<number, { aliases?: string[]; released?: number }> 
 // Curated, credentialless comic fallbacks with public sources:
 // - Batman: The Dark Knight Returns: Wikipedia https://en.wikipedia.org/wiki/The_Dark_Knight_Returns
 //   and Wikidata https://www.wikidata.org/wiki/Q810863 describe the completed 1986 four-issue miniseries.
+// - Iron Man: Crash: Wikipedia https://en.wikipedia.org/wiki/List_of_Iron_Man_titles and
+//   https://en.wikipedia.org/wiki/Mike_Saenz identify the September 1988 Marvel graphic novel
+//   written and drawn by Mike Saenz; Open Library https://openlibrary.org/books/OL2262402M
+//   records the 1988 Epic Comics/Marvel 72-page edition. It is a single finished graphic novel.
+// - Batman: Digital Justice: Pepe Moreno Studio
+//   https://pepemorenostudio.com/products/batman-digital-justice-graphic-novel and Wikipedia
+//   https://en.wikipedia.org/wiki/Batman:_Digital_Justice describe the single 1990 DC graphic novel.
+// - Spider-Man: Quality of Life: SpiderFan
+//   https://spiderfan.org/title/comics/spiderman_quality_life.html and
+//   https://spiderfan.org/review/comics/spiderman_quality_life/004.html list the four-issue
+//   limited series #1-4 (July-October 2002); Wikipedia
+//   https://en.wikipedia.org/wiki/List_of_limited_series identifies the 2002 Marvel Comics run.
+// - Batman: Year 100: DC
+//   https://www.dc.com/graphic-novels/batman-year-100-2006/batman-year-100 identifies the 2006
+//   four-issue miniseries by Paul Pope; its collected bonus story is not counted as a unit.
 // - Absolute Batman: Wikipedia https://en.wikipedia.org/wiki/Absolute_Batman and Wikidata
 //   https://www.wikidata.org/wiki/Q130858129 describe the ongoing monthly series begun October 9, 2024.
 //   Its id stays the built-in catalog id "absolute" from packages/core/catalog.ts.
@@ -71,6 +86,42 @@ const curatedComics: BookTitle[] = [
     year: 1986,
     kind: "comic",
     aliases: ["The Dark Knight Returns", "Batman: The Dark Knight"],
+    finished: true,
+    released: 4,
+  },
+  {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:batman-digital-justice",
+    name: "Batman: Digital Justice",
+    year: 1990,
+    kind: "comic",
+    aliases: ["Batman Digital Justice", "Digital Justice"],
+    finished: true,
+    released: 1,
+  },
+  {
+    id: "comic:spider-man-quality-of-life",
+    name: "Spider-Man: Quality of Life",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Spider-Man Quality of Life"],
+    finished: true,
+    released: 4,
+  },
+  {
+    id: "comic:batman-year-100",
+    name: "Batman: Year 100",
+    year: 2006,
+    kind: "comic",
+    aliases: ["Batman Year 100", "Year 100"],
     finished: true,
     released: 4,
   },
