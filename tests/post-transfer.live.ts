@@ -907,7 +907,7 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
     assert.equal(alerts[1].error_code, null);
     assert.match(
       alerts[1].body,
-      /Post-transfer checks passed .* subtitles pending for English and Spanish and will be sought later/,
+      /Post-transfer checks passed .* subtitles pending for English and will be sought later/,
     );
 
     assert.equal(await post.reconcile(), 0);
@@ -938,7 +938,7 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
         detail: string;
       };
       assert.equal(ownerSubtitle.status, "pending");
-      assert.deepEqual(ownerSubtitle.languages, ["en", "es"]);
+      assert.deepEqual(ownerSubtitle.languages, ["en"]);
       assert.match(ownerSubtitle.detail, /skipped: invalid/);
       const ownerSource = (
         await restarted.pool.query("select evidence from sources where asset=$1", [owner.asset])
@@ -947,7 +947,7 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
         pendingSubtitles: {
           status: "pending",
           verifiedFor: MOVIE_HASH,
-          languages: ["en", "es"],
+          languages: ["en"],
         },
       });
       assert.equal(
@@ -981,7 +981,7 @@ test("post-transfer alerts are durable, owner-scoped, deduplicated and guarded i
       assert.match(handedAlert.body, /handed off for library import/);
       assert.match(
         handedAlert.body,
-        /subtitles pending for English and Spanish and will be sought later/,
+        /subtitles pending for English and will be sought later/,
       );
       assert.match(handedAlert.body, /Not yet available in the library/);
       assert.equal(handedAlert.body.includes(STAGED), false);

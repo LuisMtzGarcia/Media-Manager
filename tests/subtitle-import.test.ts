@@ -14,6 +14,7 @@ import {
   verifyPublishedTracks,
 } from "../packages/core/intake";
 import { digest } from "../packages/core/state";
+import { requiredSubtitleLanguages } from "../packages/core/movie-preferences";
 import type { Storage } from "../packages/core/storage";
 
 const MOVIE_ID = "tmdb:1858";
@@ -84,12 +85,12 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>) {
       audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }],
       embedded: [{ language: "eng", forced: false, codec: "subrip" }],
       subtitles: {
-        ready: tracks.length === 2,
-        missing: tracks.length === 2 ? [] : ["en", "es"],
+        ready: tracks.length >= 1,
+        missing: tracks.length >= 1 ? [] : ["en"],
       },
       mediaInfo: ["AVC", "AAC"],
       mkvTracks: 3,
-      ready: tracks.length === 2,
+      ready: tracks.length >= 1,
     };
   }) as unknown as typeof videoModule.inspectVideo);
   t.after(() => {
@@ -194,6 +195,27 @@ function addProof(files: Map<string, Buffer>, hash: string) {
   return proof;
 }
 
+function addEnglishProof(files: Map<string, Buffer>, hash: string) {
+  const en = Buffer.from(EN_SRT);
+  const dir = join("virtual", "Downloads", "Complete");
+  files.set(join(dir, "en.srt"), en);
+  const proof = {
+    verifiedFor: hash,
+    tracks: [
+      {
+        name: "en.srt",
+        hash: digest(en),
+        language: "en",
+        full: true as const,
+        forced: false as const,
+        verifiedDriftMs: 0,
+      },
+    ],
+  };
+  files.set(join(dir, "proof.json"), Buffer.from(JSON.stringify(proof)));
+  return proof;
+}
+
 test("movie publication imports without subtitles, skips unverified sidecars and never reports ready", async (t) => {
   for (const evidence of [null, "invalid", "stale", "incomplete", "corrupt"] as const) {
     const env = fixture(t);
@@ -228,16 +250,16 @@ test("movie publication imports without subtitles, skips unverified sidecars and
     const report = videoReport(result);
     assert.equal(report.ready, false);
     assert.equal(report.subtitles.ready, false);
-    assert.deepEqual(report.subtitles.missing, ["en", "es"]);
+    assert.deepEqual(report.subtitles.missing, ["en"]);
     assert.deepEqual(report.pendingSubtitles, {
       status: "pending",
       verifiedFor: env.hash,
-      languages: ["en", "es"],
+      languages: ["en"],
     });
     assert.deepEqual(pendingSubtitleWorkOf(result.subtitleEvidence), {
       status: "pending",
       verifiedFor: env.hash,
-      languages: ["en", "es"],
+      languages: ["en"],
     });
     assert.equal(
       env.storage.published.some((path) => path.endsWith(".srt")),
@@ -354,4 +376,105 @@ test("verified movie subtitles still publish and reject tampered sidecars while 
     ),
     /STALE_EVIDENCE/,
   );
+});
+
+test("English-only subtitle evidence passes by default for movies and TV, including Frieren-style episodes", async (t) => {
+  assert.deepEqual(requiredSubtitleLanguages(undefined), ["en"]);
+  assert.deepEqual(requiredSubtitleLanguages("English"), ["en"]);
+  assert.deepEqual(requiredSubtitleLanguages("Spanish"), ["en", "es"]);
+  assert.deepEqual(requiredSubtitleLanguages("es-419"), ["en", "es"]);
+
+  for (const kind of ["movie", "tv"] as const) {
+    const env = fixture(t, kind);
+    const proof = addEnglishProof(env.files, env.hash);
+    const result = await prepare(
+      env.storage.storage,
+      { id: env.target.id, data: env.target, season: 1, unit: 1 },
+      env.source(proof),
+      true,
+    );
+    const report = videoReport(result);
+    assert.equal(report.ready, true, kind);
+    assert.equal(report.subtitles.ready, true, kind);
+    assert.equal("pendingSubtitles" in report, false, kind);
+    assert.deepEqual(report.subtitles.missing, [], kind);
+    assert.deepEqual(result.subtitleEvidence, proof, kind);
+    assert.equal(
+      env.storage.published.some((path) => path.endsWith(".en.srt")),
+      true,
+      kind,
+    );
+    assert.equal(
+      env.storage.published.some((path) => path.endsWith(".es.srt") || path.endsWith(".es-419.srt")),
+      false,
+      kind,
+    );
+    assert.equal(
+      await verifyPublishedTracks(
+        env.storage.storage,
+        { id: env.target.id, data: env.target, season: 1, unit: 1 },
+        result.filename,
+        env.hash,
+        { hash: env.hash, evidence: proof },
+      ),
+      "verified",
+      kind,
+    );
+  }
+});
+
+test("a request with a Spanish subtitle preference still requires Spanish evidence", async (t) => {
+  const required = requiredSubtitleLanguages("Spanish");
+
+  const movie = fixture(t, "movie");
+  const englishOnly = addEnglishProof(movie.files, movie.hash);
+  const pending = await prepare(
+    movie.storage.storage,
+    { id: movie.target.id, data: movie.target, season: 1, unit: 1 },
+    movie.source(englishOnly),
+    true,
+    { requiredLanguages: required },
+  );
+  const pendingReport = videoReport(pending);
+  assert.equal(pendingReport.ready, false);
+  assert.equal(pendingReport.subtitles.ready, false);
+  assert.deepEqual(pendingReport.subtitles.missing, ["en", "es"]);
+  assert.deepEqual(pendingReport.pendingSubtitles, {
+    status: "pending",
+    verifiedFor: movie.hash,
+    languages: ["en", "es"],
+  });
+  assert.deepEqual(pendingSubtitleWorkOf(pending.subtitleEvidence), {
+    status: "pending",
+    verifiedFor: movie.hash,
+    languages: ["en", "es"],
+  });
+
+  const tv = fixture(t, "tv");
+  const tvEnglishOnly = addEnglishProof(tv.files, tv.hash);
+  await assert.rejects(
+    prepare(
+      tv.storage.storage,
+      { id: tv.target.id, data: tv.target, season: 1, unit: 1 },
+      tv.source(tvEnglishOnly),
+      true,
+      { requiredLanguages: required },
+    ),
+    /SUBTITLE_REVIEW/,
+  );
+
+  const complete = fixture(t, "tv");
+  const completeProof = addProof(complete.files, complete.hash);
+  const verified = await prepare(
+    complete.storage.storage,
+    { id: complete.target.id, data: complete.target, season: 1, unit: 1 },
+    complete.source(completeProof),
+    true,
+    { requiredLanguages: required },
+  );
+  const completeReport = videoReport(verified);
+  assert.equal(completeReport.ready, true);
+  assert.equal(completeReport.subtitles.ready, true);
+  assert.equal("pendingSubtitles" in completeReport, false);
+  assert.deepEqual(verified.subtitleEvidence, completeProof);
 });

@@ -1,3 +1,4 @@
+import type { SubtitleLanguage } from "./movie-preferences";
 export type Track = {
   language: string;
   forced: boolean;
@@ -13,7 +14,11 @@ export function language(value: string) {
   if (/^(?:es|spa|spanish)(?:-|$)/.test(tag)) return "es";
   return "unknown";
 }
-export function checkSubtitles(tracks: Track[], release?: string) {
+export function checkSubtitles(
+  tracks: Track[],
+  release?: string,
+  required: readonly SubtitleLanguage[] = ["en", "es"],
+) {
   const reliable = tracks.filter(
     (t) =>
       !t.forced &&
@@ -28,11 +33,15 @@ export function checkSubtitles(tracks: Track[], release?: string) {
   const es =
     reliable.find((t) => language(t.language) === "es-419") ??
     reliable.find((t) => language(t.language) === "es");
+  const missing = [
+    ...(required.includes("en") && !en ? ["en"] : []),
+    ...(required.includes("es") && !es ? ["es"] : []),
+  ];
   return {
-    ready: !!(en && es),
+    ready: missing.length === 0,
     english: en,
     spanish: es,
-    missing: [...(!en ? ["en"] : []), ...(!es ? ["es"] : [])],
+    missing,
   };
 }
 export function cues(srt: string, duration: number) {

@@ -7,6 +7,11 @@ import { type State, digest } from "./state";
 import { component, fileHash, type Storage } from "./storage";
 import { inspectVideo } from "./video";
 import { cues, language } from "./subtitles";
+import {
+  requiredSubtitleLanguages,
+  subtitleLanguagesPresent,
+  type SubtitleLanguage,
+} from "./movie-preferences";
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const track = z
   .object({
@@ -21,10 +26,9 @@ const track = z
     verifiedDriftMs: z.number().min(-500).max(500),
   })
   .strict();
-export const evidence = z.object({ verifiedFor: hash, tracks: z.array(track).min(2).max(4) }).strict();
+export const evidence = z.object({ verifiedFor: hash, tracks: z.array(track).min(1).max(4) }).strict();
 type Evidence = z.infer<typeof evidence>;
-export const requiredLanguages = ["en", "es"] as const;
-export type RequiredLanguage = (typeof requiredLanguages)[number];
+export type RequiredLanguage = SubtitleLanguage;
 export type PendingSubtitles = {
   status: "pending";
   verifiedFor: string;
@@ -36,7 +40,7 @@ const pendingSubtitles = z
     status: z.literal("pending"),
     verifiedFor: hash,
     languages: z
-      .array(z.enum(requiredLanguages))
+      .array(z.enum(["en", "es"]))
       .min(1)
       .max(2)
       .refine((items) => new Set(items).size === items.length),
@@ -45,7 +49,7 @@ const pendingSubtitles = z
 const pendingEvidence = z.object({ pendingSubtitles }).strict();
 export function pendingSubtitleWork(
   verifiedFor: string,
-  languages: RequiredLanguage[] = [...requiredLanguages],
+  languages: RequiredLanguage[] = requiredSubtitleLanguages(),
 ): PendingSubtitleEvidence {
   return {
     pendingSubtitles: {
@@ -240,12 +244,18 @@ export async function verifyPublishedTracks(
     )
       throw Error("SUBTITLE_REVIEW");
   }
-  if (!languages.has("en") || !(languages.has("es") || languages.has("es-419")))
-    throw Error("SUBTITLE_REVIEW");
+  if (!languages.has("en")) throw Error("SUBTITLE_REVIEW");
   return "verified" as const;
 }
-export async function prepare(storage: Storage, a: Target, source: Authorized, publish: boolean) {
+export async function prepare(
+  storage: Storage,
+  a: Target,
+  source: Authorized,
+  publish: boolean,
+  options?: { requiredLanguages?: readonly RequiredLanguage[] },
+) {
   const t = a.data;
+  const required = options?.requiredLanguages ?? requiredSubtitleLanguages();
   const { path, bytes } = await storage.intake(source.source_name);
   if (bytes !== Number(source.size_bytes) || (await fileHash(path)) !== source.hash)
     throw Error("CHECKSUM");
@@ -283,33 +293,36 @@ export async function prepare(storage: Storage, a: Target, source: Authorized, p
     const recorded = pendingSubtitleWorkOf(source.evidence);
     if (recorded) {
       if (recorded.verifiedFor !== source.hash) throw Error("STALE_EVIDENCE");
-      pending = { ...recorded, languages: [...recorded.languages] };
+      pending = { ...recorded, languages: [...required] };
     } else if (source.evidence !== null) {
       try {
         const parsed = evidence.parse(source.evidence);
         if (parsed.verifiedFor !== source.hash) throw Error("STALE_EVIDENCE");
         const verified = await verifiedTracks(storage, parsed, source.hash, base.duration);
         const tags = new Set(verified.map((item) => item.tag));
-        if (!tags.has("en") || !(tags.has("es") || tags.has("es-419"))) throw Error("SUBTITLE_REVIEW");
+        if (!subtitleLanguagesPresent(tags, required)) throw Error("SUBTITLE_REVIEW");
         subs = verified;
         proof = parsed;
       } catch (error) {
         if (!subtitleSkippable(error)) throw error;
-        pending = pendingSubtitleWork(source.hash).pendingSubtitles;
+        pending = pendingSubtitleWork(source.hash, [...required]).pendingSubtitles;
       }
     } else {
-      pending = pendingSubtitleWork(source.hash).pendingSubtitles;
+      pending = pendingSubtitleWork(source.hash, [...required]).pendingSubtitles;
     }
   } else {
     const parsed = evidence.safeParse(source.evidence);
     if (!parsed.success) throw Error("SUBTITLE_REVIEW");
     subs = await verifiedTracks(storage, parsed.data, source.hash, base.duration);
+    const tags = new Set(subs.map((item) => item.tag));
+    if (!subtitleLanguagesPresent(tags, required)) throw Error("SUBTITLE_REVIEW");
     proof = parsed.data;
   }
   const inspected = await inspectVideo(
     path,
     subs.map((s) => s.track),
     source.hash,
+    required,
   );
   const report = pending
     ? {
@@ -363,6 +376,7 @@ export async function bind(
     hash?: string;
     file?: string;
     volume?: { number: number; first: number; last: number; edition: string };
+    subtitlePreference?: unknown;
   },
 ) {
   z.uuid().parse(id);
@@ -437,7 +451,18 @@ export async function bind(
     hash: expected,
     evidence: proof,
   };
-  const prepared = await prepare(storage, a, source, false);
+  let subtitlePreference = approval?.subtitlePreference;
+  if (
+    subtitlePreference === undefined &&
+    approval?.request &&
+    ["movie", "tv", "anime", "animeMovie"].includes(a.data.kind)
+  ) {
+    subtitlePreference = (
+      await state.pool.query("select subtitle_preference from requests where id=$1", [approval.request])
+    ).rows[0]?.subtitle_preference;
+  }
+  const required = requiredSubtitleLanguages(subtitlePreference);
+  const prepared = await prepare(storage, a, source, false, { requiredLanguages: required });
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(

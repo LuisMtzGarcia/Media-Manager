@@ -1588,38 +1588,42 @@ function fakeStorage(files: Map<string, Buffer>) {
 
 function addSubtitles(
   files: Map<string, Buffer>,
-  options: { name?: string; sidecarHash?: string; en?: string; es?: string } = {},
+  options: { name?: string; sidecarHash?: string; en?: string; es?: string; spanish?: boolean } = {},
 ) {
   const en = Buffer.from(options.en ?? EN_SRT);
   const es = Buffer.from(options.es ?? ES_SRT);
   const complete = ["virtual", "Downloads", "Complete"];
   files.set([...complete, "en.srt"].join("/"), en);
-  files.set([...complete, "es-419.srt"].join("/"), es);
+  const tracks = [
+    {
+      name: "en.srt",
+      hash: digest(en),
+      language: "en",
+      full: true,
+      forced: false,
+      verifiedDriftMs: 0,
+    },
+  ];
+  if (options.spanish !== false) {
+    files.set([...complete, "es-419.srt"].join("/"), es);
+    tracks.push({
+      name: "es-419.srt",
+      hash: digest(es),
+      language: "es-MX",
+      full: true,
+      forced: false,
+      verifiedDriftMs: 0,
+    });
+  }
   const sidecar = {
     verifiedFor: options.sidecarHash ?? MOVIE_HASH,
-    tracks: [
-      {
-        name: "en.srt",
-        hash: digest(en),
-        language: "en",
-        full: true,
-        forced: false,
-        verifiedDriftMs: 0,
-      },
-      {
-        name: "es-419.srt",
-        hash: digest(es),
-        language: "es-MX",
-        full: true,
-        forced: false,
-        verifiedDriftMs: 0,
-      },
-    ],
+    tracks,
   };
   files.set(
     [...complete, (options.name ?? MOVIE_HASH) + ".json"].join("/"),
     Buffer.from(JSON.stringify(sidecar)),
   );
+  return sidecar;
 }
 
 function fixture(
@@ -2172,7 +2176,7 @@ test("missing, stale and invalid movie subtitle sidecars are skipped while hando
   assert.deepEqual(missingEvidence.subtitle, {
     sidecar: MOVIE_HASH + ".json",
     status: "pending",
-    languages: ["en", "es"],
+    languages: ["en"],
     detail: "subtitle evidence skipped: missing",
   });
   assert.equal(missing.db.assets.get(ASSET)!.state, "queued");
@@ -2181,16 +2185,13 @@ test("missing, stale and invalid movie subtitle sidecars are skipped while hando
     pendingSubtitles: {
       status: "pending",
       verifiedFor: MOVIE_HASH,
-      languages: ["en", "es"],
+      languages: ["en"],
     },
   });
   assert.equal(missing.storage.copies.length, 1);
   const missingPending = missing.db.alerts.filter((alert) => alert.sent === null);
   assert.equal(missingPending.length, 1);
-  assert.match(
-    missingPending[0].body,
-    /subtitles pending for English and Spanish and will be sought later/,
-  );
+  assert.match(missingPending[0].body, /subtitles pending for English and will be sought later/);
 
   // Sidecars bound to another hash are skipped, never published or held.
   const stale = fixture(t, { subtitles: false });
@@ -2207,7 +2208,7 @@ test("missing, stale and invalid movie subtitle sidecars are skipped while hando
     pendingSubtitles: {
       status: "pending",
       verifiedFor: MOVIE_HASH,
-      languages: ["en", "es"],
+      languages: ["en"],
     },
   });
   assert.equal(stale.storage.copies.length, 1);
@@ -2231,6 +2232,66 @@ test("missing, stale and invalid movie subtitle sidecars are skipped while hando
   assert.equal(((recovered.db.sources[0].evidence as { tracks?: unknown[] }).tracks ?? []).length, 2);
   // Original subtitle evidence is retained unchanged in Complete.
   assert.deepEqual(recovered.files.get(complete + "proof.json"), proof);
+});
+
+test("English-only subtitle evidence hands off by default while Spanish preference still requires Spanish", async (t) => {
+  const english = fixture(t, { subtitles: false });
+  const proof = addSubtitles(english.files, { spanish: false });
+  await english.post.reconcile();
+  let row = english.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
+  assert.deepEqual((row.evidence as Record<string, unknown>).subtitle, {
+    sidecar: MOVIE_HASH + ".json",
+    status: "verified",
+    tracks: proof.tracks,
+  });
+  assert.deepEqual(english.db.sources[0].evidence, proof);
+  assert.equal(
+    english.db.sources[0].evidence && "pendingSubtitles" in english.db.sources[0].evidence,
+    false,
+  );
+
+  const spanishEnglishOnly = fixture(t, { subtitles: false });
+  spanishEnglishOnly.db.requests.get(REQ)!.subtitle_preference = "Spanish";
+  addSubtitles(spanishEnglishOnly.files, { spanish: false });
+  await spanishEnglishOnly.post.reconcile();
+  row = spanishEnglishOnly.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
+  assert.equal(
+    ((row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>).status,
+    "pending",
+  );
+  assert.deepEqual(
+    ((row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>).languages,
+    ["en", "es"],
+  );
+  assert.deepEqual(spanishEnglishOnly.db.sources[0].evidence, {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor: MOVIE_HASH,
+      languages: ["en", "es"],
+    },
+  });
+  const spanishPending = spanishEnglishOnly.db.alerts.filter((alert) => alert.sent === null);
+  assert.equal(spanishPending.length, 1);
+  assert.match(
+    spanishPending[0].body,
+    /subtitles pending for English and Spanish and will be sought later/,
+  );
+
+  const spanishComplete = fixture(t, { subtitles: false });
+  spanishComplete.db.requests.get(REQ)!.subtitle_preference = "Spanish";
+  const completeProof = addSubtitles(spanishComplete.files, { name: "proof" });
+  await spanishComplete.post.reconcile();
+  row = spanishComplete.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed");
+  assert.equal(row.error, null);
+  const completeSubtitle = (row.evidence as Record<string, unknown>).subtitle as Record<string, unknown>;
+  assert.equal(completeSubtitle.status, "verified");
+  assert.equal(completeSubtitle.sidecar, "proof.json");
+  assert.deepEqual(spanishComplete.db.sources[0].evidence, completeProof);
 });
 
 test("identity, selection and quality failures hold safely and can be repaired", async (t) => {
@@ -2597,7 +2658,7 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
   assert.equal(pending().length, 1);
   assert.match(
     pending()[0].body,
-    /Post-transfer checks passed · handed off for library import; subtitles pending for English and Spanish and will be sought later\./,
+    /Post-transfer checks passed · handed off for library import; subtitles pending for English and will be sought later\./,
   );
   assert.match(pending()[0].body, /Not yet available in the library/);
   assert.equal(pending()[0].request, REQ);
@@ -2622,7 +2683,7 @@ test("post-transfer alerts deduplicate across replay and restart, stay safe and 
     pendingSubtitles: {
       status: "pending",
       verifiedFor: MOVIE_HASH,
-      languages: ["en", "es"],
+      languages: ["en"],
     },
   });
   const delivered = pending();
@@ -2662,7 +2723,7 @@ test("post-transfer probes verify requested movie audio and surface mismatch or 
     mismatchAlert.body,
     /Audio preference: Spanish audio mismatch \(probed streams: English\)/,
   );
-  assert.match(mismatchAlert.body, /subtitles pending for English and Spanish and will be sought later/);
+  assert.match(mismatchAlert.body, /subtitles pending for English and will be sought later/);
 
   const matched = fixture(t, {
     subtitles: false,
@@ -2706,6 +2767,13 @@ test("post-transfer hold notifications contain only fixed safe text and actionab
   assert.match(
     postAlertBody(REQ, "handed", null, { subtitlesPending: true }),
     /subtitles pending for English and Spanish and will be sought later/,
+  );
+  assert.match(
+    postAlertBody(REQ, "handed", null, {
+      subtitlesPending: true,
+      subtitleLanguages: ["en"],
+    }),
+    /subtitles pending for English and will be sought later/,
   );
 });
 

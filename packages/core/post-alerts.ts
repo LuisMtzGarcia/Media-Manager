@@ -30,17 +30,28 @@ export function postAlertBody(
   request: string,
   state: PostAlertState,
   code?: string | null,
-  options?: { subtitlesPending?: boolean; audioPreference?: string },
+  options?: {
+    subtitlesPending?: boolean;
+    audioPreference?: string;
+    subtitleLanguages?: readonly string[];
+  },
 ) {
   const id = safeRequest(request);
   if (state === "handed") {
     const audioNote = options?.audioPreference
       ? " Audio preference: " + options.audioPreference.slice(0, 180)
       : "";
+    const languages = options?.subtitleLanguages;
+    const subtitleNote =
+      languages?.length && !languages.includes("es")
+        ? "subtitles pending for English and will be sought later."
+        : "subtitles pending for English and Spanish and will be sought later.";
     return (
       id +
       (options?.subtitlesPending
-        ? " · Post-transfer checks passed · handed off for library import; subtitles pending for English and Spanish and will be sought later. Not yet available in the library; library scan and availability notice are still pending."
+        ? " · Post-transfer checks passed · handed off for library import; " +
+          subtitleNote +
+          " Not yet available in the library; library scan and availability notice are still pending."
         : " · Post-transfer verification passed · handed off for library import. Not yet available in the library; library scan and availability notice are still pending.") +
       audioNote
     );
@@ -86,6 +97,7 @@ export async function insertPostAlert(
   code: string | null = null,
   subtitlesPending = false,
   audioPreference?: string,
+  subtitleLanguages?: readonly string[],
 ) {
   await state.pool.query(
     `insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)
@@ -101,7 +113,7 @@ export async function insertPostAlert(
      on conflict do nothing`,
     [
       asset,
-      postAlertBody(request, kind, code, { subtitlesPending, audioPreference }),
+      postAlertBody(request, kind, code, { subtitlesPending, audioPreference, subtitleLanguages }),
       request,
       kind,
       code,

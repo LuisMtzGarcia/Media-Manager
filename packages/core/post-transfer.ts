@@ -1,10 +1,12 @@
 import { readFile, readdir } from "node:fs/promises";
 import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
-import { bind, evidence, requiredLanguages, type RequiredLanguage, verifiedTracks } from "./intake";
+import { bind, evidence, type RequiredLanguage, verifiedTracks } from "./intake";
 import {
   evaluateMovieAudioPreference,
   normalizeMovieAudio,
+  requiredSubtitleLanguages,
+  subtitleLanguagesPresent,
   type AudioPreferenceResult,
 } from "./movie-preferences";
 import { log } from "./log";
@@ -165,6 +167,10 @@ function subtitlesPending(evidence: Partial<EvidenceDoc> | null | undefined) {
 
 function audioPreferenceNote(evidence: Partial<EvidenceDoc> | null | undefined) {
   return evidence?.audioPreference?.label || undefined;
+}
+
+function pendingSubtitleLanguages(evidence: Partial<EvidenceDoc> | null | undefined) {
+  return evidence?.subtitle?.status === "pending" ? evidence.subtitle.languages : undefined;
 }
 
 type Selection = {
@@ -666,6 +672,7 @@ export class PostTransfer {
     request: string,
     subtitlesArePending = false,
     audioPreference?: string,
+    subtitleLanguages?: readonly string[],
   ) {
     await this.state.pool.query(
       "update post_transfers set state='handed',error=null,handed_at=now(),changed=now() where asset=$1",
@@ -684,6 +691,7 @@ export class PostTransfer {
       null,
       subtitlesArePending,
       audioPreference,
+      subtitleLanguages,
     );
   }
 
@@ -720,7 +728,8 @@ export class PostTransfer {
     });
   }
 
-  private async subtitle(hash: string, duration: number) {
+  private async subtitle(hash: string, duration: number, subtitlePreference?: unknown) {
+    const required = requiredSubtitleLanguages(subtitlePreference);
     const canonical = hash + ".json";
     const candidates = [
       canonical,
@@ -783,7 +792,7 @@ export class PostTransfer {
         continue;
       }
       const languages = new Set(tracks.map((track) => track.tag));
-      if (!languages.has("en") || !(languages.has("es") || languages.has("es-419"))) {
+      if (!subtitleLanguagesPresent(languages, required)) {
         skipped ??= { sidecar, code: "incomplete" };
         continue;
       }
@@ -803,7 +812,7 @@ export class PostTransfer {
       evidence: {
         sidecar: recorded.sidecar,
         status: "pending" as const,
-        languages: [...requiredLanguages],
+        languages: [...required],
         detail: "subtitle evidence skipped: " + recorded.code,
       },
     };
@@ -842,6 +851,7 @@ export class PostTransfer {
           row.request,
           subtitlesPending(post.evidence),
           audioPreferenceNote(post.evidence),
+          pendingSubtitleLanguages(post.evidence),
         );
         return;
       }
@@ -859,6 +869,7 @@ export class PostTransfer {
           row.request,
           subtitlesPending(post.evidence),
           audioPreferenceNote(post.evidence),
+          pendingSubtitleLanguages(post.evidence),
         );
         return;
       }
@@ -1052,7 +1063,7 @@ export class PostTransfer {
       }
     }
 
-    const subtitle = await this.subtitle(hash, technical.duration);
+    const subtitle = await this.subtitle(hash, technical.duration, row.subtitle_preference);
     if (JSON.stringify(evidenceDoc.subtitle ?? null) !== JSON.stringify(subtitle.evidence ?? null)) {
       evidenceDoc = { ...evidenceDoc, subtitle: subtitle.evidence };
       await this.setEvidence(row.asset, post, evidenceDoc);
@@ -1088,6 +1099,7 @@ export class PostTransfer {
           row.request,
           subtitlesPending(post.evidence),
           audioPreferenceNote(post.evidence),
+          pendingSubtitleLanguages(post.evidence),
         );
         return;
       }
@@ -1128,6 +1140,7 @@ export class PostTransfer {
         kind: row.title_data.kind,
         identity: releaseIdentity(row.release ?? {}),
         hash: selection.infoHash,
+        subtitlePreference: row.subtitle_preference,
       });
     } catch (error) {
       const code = errorCode(error, "HANDOFF_FAILED");
@@ -1138,6 +1151,7 @@ export class PostTransfer {
           row.request,
           subtitlesPending(post.evidence),
           audioPreferenceNote(post.evidence),
+          pendingSubtitleLanguages(post.evidence),
         );
         return;
       }
@@ -1179,7 +1193,13 @@ export class PostTransfer {
         throw new HoldError(code);
       throw new HoldError("HANDOFF_FAILED", code);
     }
-    await this.handed(row.asset, row.request, pendingSubtitles, audioPreferenceNote(post.evidence));
+    await this.handed(
+      row.asset,
+      row.request,
+      pendingSubtitles,
+      audioPreferenceNote(post.evidence),
+      pendingSubtitleLanguages(post.evidence),
+    );
   }
 
   private async release(lock: { db?: PoolClient } | null) {
