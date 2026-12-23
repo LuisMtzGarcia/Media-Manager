@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type BookTitle, curatedComicTitles, searchCuratedComics } from "../packages/core/book-catalog";
+import {
+  type BookTitle,
+  curatedComicTitles,
+  parseMangaResults,
+  parseMetronResults,
+  searchCuratedComics,
+} from "../packages/core/book-catalog";
 import { parse, resolve, sample, titleMatchKey, type Title } from "../packages/core/catalog";
 import { enrich, Metadata } from "../packages/core/providers";
 import { Requests } from "../packages/core/requests";
@@ -215,6 +221,49 @@ test("manga lookup only marks reliable completion states and finite chapter coun
   assert.equal(Object.hasOwn(hiatus[0], "finished"), false);
   assert.equal(Object.hasOwn(hiatus[0], "released"), false);
   assert.equal(Object.hasOwn(hiatus[0], "publication"), false);
+});
+
+test("provider statuses map to finished, cancelled, hiatus, ongoing and unknown distinctly", () => {
+  const cases = [
+    ["completed", "finished"],
+    ["releasing", "ongoing"],
+    ["hiatus", "hiatus"],
+    ["cancelled", "cancelled"],
+    ["canceled", "cancelled"],
+    ["on hold", "hiatus"],
+    ["mystery", "unknown"],
+    [undefined, "unknown"],
+  ] as const;
+  for (const [provider, expected] of cases) {
+    const row = {
+      id: 9000,
+      type: "manga",
+      ...(provider === undefined ? {} : { status: provider }),
+      total_chapters: 10,
+      published: { start_date: "2020-01-01" },
+      titles: [{ title: "Status Series", language: "en", is_primary: true }],
+    };
+    const [manga] = parseMangaResults("Status Series", { data: [row] });
+    assert.ok(manga, String(provider));
+    assert.equal(manga.status, expected, "manga " + String(provider));
+    if (expected === "finished") assert.equal(manga.finished, true);
+    else assert.notEqual(manga.finished, true, "manga " + String(provider));
+    if (expected === "ongoing") assert.equal(manga.finished, false);
+    const [comic] = parseMetronResults("Status Comic", {
+      results: [
+        {
+          id: 9001,
+          name: "Status Comic",
+          year_began: 2020,
+          ...(provider === undefined ? {} : { status: provider }),
+        },
+      ],
+    });
+    assert.ok(comic, String(provider));
+    assert.equal(comic.status, expected, "metron " + String(provider));
+    if (expected === "finished") assert.equal(comic.finished, true);
+    else assert.notEqual(comic.finished, true, "metron " + String(provider));
+  }
 });
 
 test("manga lookup reports negatives and provider failures without inventing matches", async () => {

@@ -6,7 +6,16 @@ import type { MoviePreferences } from "./movie-preferences";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
-import { isXkcd, label, normalize, parse, sample, type Kind, type Title } from "./catalog";
+import {
+  isXkcd,
+  label,
+  normalize,
+  parse,
+  sample,
+  titleBookStatus,
+  type Kind,
+  type Title,
+} from "./catalog";
 import { LocalAI } from "./ai";
 import {
   MANGA_COLLECTION_LIMIT,
@@ -101,6 +110,7 @@ async function startMangaMonitor(
   season: number,
   baseline: "existing" | "future",
 ) {
+  const status = titleBookStatus(title);
   const publicationFloor = mangaPublication(title)?.through ?? null;
   if (baseline === "future") {
     await db.query(
@@ -111,6 +121,10 @@ async function startMangaMonitor(
       "update book_monitors set state='pending',complete=false,auto_acquire=true,checked=null,error=null,publication_floor=$4,future_only=true where actor=$1 and title=$2 and season=$3",
       [actor, title.id, season, publicationFloor],
     );
+    await db.query(
+      "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+      [actor, title.id, season, status],
+    );
     return;
   }
   const packState = JSON.stringify({
@@ -120,6 +134,10 @@ async function startMangaMonitor(
   await db.query(
     "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked,publication_floor,future_only,pack_state) values($1,$2,$3,$4,$5,false,true,null,$6,false,$7::jsonb) on conflict(actor,title,season) do update set state=$4,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null,publication_floor=excluded.publication_floor,future_only=false,pack_state=excluded.pack_state",
     [actor, title.id, season, "active", [], publicationFloor, packState],
+  );
+  await db.query(
+    "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+    [actor, title.id, season, status],
   );
 }
 export type Reply = { text: string; request?: string };
@@ -578,7 +596,10 @@ export class Requests {
           more &&
           !isXkcd(t) &&
           ["comic", "manga", "anime", "tv"].includes(t.kind) &&
-          !(["comic", "manga"].includes(t.kind) && t.finished);
+          !(
+            ["comic", "manga"].includes(t.kind) &&
+            ["finished", "cancelled"].includes(titleBookStatus(t))
+          );
       }
       if (!units.length && manga?.scope !== "future") continue;
       choices.push({
@@ -674,7 +695,8 @@ export class Requests {
       return { text: "Stopped monitoring. " + label(t) };
     }
     const season = Number(row.season);
-    if (t.finished) {
+    const status = titleBookStatus(t);
+    if (status === "finished") {
       if (!complete) {
         return {
           text:
@@ -701,6 +723,10 @@ export class Requests {
         "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'finished',$4,false,now()) on conflict(actor,title,season) do update set state='finished',seen=excluded.seen,complete=false,checked=now(),error=null",
         [...key, scheduled.units],
       );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, "finished"],
+      );
       return {
         ...(scheduled.request ? { request: scheduled.request } : {}),
         text:
@@ -711,6 +737,27 @@ export class Requests {
           " is finished; monitoring is not needed.",
       };
     }
+    if (status === "cancelled") {
+      await db.query(
+        "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped',now()) on conflict(actor,title,season) do update set state='stopped',complete=false,auto_acquire=false,checked=now(),error=null",
+        key,
+      );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, "cancelled"],
+      );
+      return { text: label(t) + " is cancelled; monitoring is not needed." };
+    }
+    const statusNote =
+      status === "hiatus"
+        ? " Status: hiatus; not finished, monitoring continues."
+        : status === "unknown"
+          ? " Status: unknown; completion is not assumed."
+          : "";
     await db.query(
       "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
       key,
@@ -756,6 +803,10 @@ export class Requests {
         "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,true,true,null) on conflict(actor,title,season) do update set state=case when book_monitors.state in ('pending','active') then book_monitors.state else excluded.state end,seen=case when book_monitors.state in ('pending','active') then book_monitors.seen else excluded.seen end,complete=true,auto_acquire=true,checked=null,error=null",
         [...key, state, baseline],
       );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, status],
+      );
       return {
         ...(scheduled.request ? { request: scheduled.request } : {}),
         text:
@@ -764,11 +815,14 @@ export class Requests {
             : "Already requested. ") +
           "Monitoring enabled. Following " +
           label(t) +
-          ".",
+          "." +
+          statusNote,
       };
     }
     if (current?.enabled && (monitor?.state === "active" || monitor?.state === "pending")) {
-      if (monitor.auto_acquire) return { text: "Already following " + label(t) + "." };
+      if (monitor.auto_acquire) {
+        return { text: "Already following " + label(t) + "." + statusNote };
+      }
       await db.query(
         "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
         key,
@@ -777,7 +831,11 @@ export class Requests {
         "update book_monitors set auto_acquire=true,checked=null,error=null where actor=$1 and title=$2 and season=$3",
         key,
       );
-      return { text: "Monitoring enabled. Following " + label(t) + "." };
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, status],
+      );
+      return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
     }
     await db.query(
       "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
@@ -787,7 +845,11 @@ export class Requests {
       "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked,pack_state) values($1,$2,$3,$4,$5,false,true,null,$6::jsonb) on conflict(actor,title,season) do update set state=excluded.state,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null,pack_state=case when book_monitors.pack_state='{}'::jsonb then excluded.pack_state else book_monitors.pack_state end",
       [...key, state, baseline, JSON.stringify({ mode: "follow" })],
     );
-    return { text: "Monitoring enabled. Following " + label(t) + "." };
+    await db.query(
+      "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+      [...key, status],
+    );
+    return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
   }
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
     const t = await title(db, o.id);

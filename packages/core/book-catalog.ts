@@ -1,9 +1,17 @@
 import { z } from "zod";
-import { distance, titleLookupKey, titleMatchKey, titleMatchRuns, type Title } from "./catalog";
+import {
+  distance,
+  parseBookStatus,
+  titleLookupKey,
+  titleMatchKey,
+  titleMatchRuns,
+  type BookStatus,
+  type Title,
+} from "./catalog";
 
 // QA is adding finished?: boolean to Title in catalog.ts. Keeping the extension here
 // lets providers return and persist the field without editing catalog.ts in this slice.
-export type BookTitle = Title & { finished?: boolean };
+export type BookTitle = Title & { finished?: boolean; status?: BookStatus };
 
 const record = z.record(z.string(), z.unknown());
 const titleEntry = z.object({
@@ -220,6 +228,7 @@ const curatedComics: BookTitle[] = [
     kind: "comic",
     aliases: [],
     finished: false,
+    status: "hiatus",
     released: 72,
   },
   {
@@ -451,8 +460,8 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
   const artwork = typeof cover?.raw === "string" ? [cover.raw] : [];
   const override = mangaOverrides[id];
   const aliases = cleanAliases(name, [...(override?.aliases ?? []), ...names.map((n) => n.title)]);
-  const status = typeof row.data.status === "string" ? row.data.status.toLowerCase() : "";
-  const finished = status === "completed" ? true : status === "releasing" ? false : undefined;
+  const status = parseBookStatus(row.data.status);
+  const finished = status === "finished" ? true : status === "ongoing" ? false : undefined;
   const chapters = row.data.total_chapters;
   const total =
     typeof chapters === "number" && Number.isSafeInteger(chapters) && chapters > 0
@@ -478,6 +487,7 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
     aliases,
     artwork,
     ...(finished === undefined ? {} : { finished }),
+    status,
     ...(released === undefined ? {} : { released }),
     ...(publication ? { publication } : {}),
   };
@@ -528,8 +538,21 @@ export function parseMetronResults(query: string, payload: unknown): BookTitle[]
     const year = Number(row.year_began);
     if (!name || !Number.isSafeInteger(year) || year < 1800 || year > 2100) continue;
     const curated = findCuratedComic(name, year);
-    if (curated) items.push(cloneBook(curated));
-    else items.push({ id: "metron:" + id, name, year, kind: "comic", aliases: [] });
+    if (curated) {
+      items.push(cloneBook(curated));
+      continue;
+    }
+    const status = parseBookStatus(row.status);
+    const finished = status === "finished" ? true : status === "ongoing" ? false : undefined;
+    items.push({
+      id: "metron:" + id,
+      name,
+      year,
+      kind: "comic",
+      aliases: [],
+      ...(finished === undefined ? {} : { finished }),
+      status,
+    });
   }
   return items;
 }
