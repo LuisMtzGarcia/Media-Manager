@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
@@ -36,6 +39,36 @@ async function png(color: string) {
 }
 function cbz(files: Record<string, Uint8Array>, level: 0 | 6 = 0) {
   return Buffer.from(zipSync(files, { level, mtime: new Date(2020, 0, 1) }));
+}
+function rar(files: Record<string, Uint8Array>) {
+  function header(type: number, flags: number, length: number) {
+    const b = Buffer.alloc(length);
+    b[2] = type;
+    b.writeUInt16LE(flags, 3);
+    b.writeUInt16LE(length, 5);
+    return b;
+  }
+  function checksum(b: Buffer) {
+    b.writeUInt16LE(crc32(b.subarray(2)) & 65535, 0);
+    return b;
+  }
+  const parts = [Buffer.from("526172211a0700", "hex"), checksum(header(0x73, 0, 13))];
+  for (const [path, bytes] of Object.entries(files)) {
+    const name = Buffer.from(path);
+    const h = header(0x74, 0x8000, 32 + name.length);
+    h.writeUInt32LE(bytes.length, 7);
+    h.writeUInt32LE(bytes.length, 11);
+    h[15] = 2;
+    h.writeUInt32LE(crc32(bytes), 16);
+    h[24] = 20;
+    h[25] = 0x30;
+    h.writeUInt16LE(name.length, 26);
+    h[28] = 32;
+    name.copy(h, 32);
+    parts.push(checksum(h), Buffer.from(bytes));
+  }
+  parts.push(checksum(header(0x7b, 0, 7)));
+  return Buffer.concat(parts);
 }
 function comicInfo(series: string, number: number, year: number, pages: number, language?: string) {
   const escapeText = (value: string) =>
@@ -442,3 +475,141 @@ test("grants have no book size ceiling and keep chapter coverage explicit", () =
   assert.deepEqual(hit.coverage, [2]);
   assert.equal(hit.volume?.number, 1);
 });
+
+test("skips benign real-world comic archive extras without weakening page checks", async () => {
+  const pages = [await jpeg("#112233"), await jpeg("#332211")];
+  const source = cbz({
+    "Absolute Batman 025/": new Uint8Array(0),
+    "Absolute Batman 025/001.jpg": pages[0],
+    "Absolute Batman 025/002.jpg": pages[1],
+    "Absolute Batman 025/info.nfo": strToU8("release notes"),
+    "Absolute Batman 025/descript.ion": strToU8("metadata"),
+    "Absolute Batman 025/readme.txt": strToU8("notes"),
+    "Absolute Batman 025/source.url": strToU8("[InternetShortcut]"),
+    "Absolute Batman 025/.DS_Store": strToU8("junk"),
+    "Absolute Batman 025/Thumbs.db": strToU8("junk"),
+    "__MACOSX/": new Uint8Array(0),
+    "__MACOSX/Absolute Batman 025/._001.jpg": strToU8("junk"),
+  });
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(Object.keys(files).sort(), ["0001.jpg", "0002.jpg", "ComicInfo.xml"]);
+  assert.deepEqual(Buffer.from(files["0001.jpg"]), pages[0]);
+  assert.deepEqual(Buffer.from(files["0002.jpg"]), pages[1]);
+  assert.equal((await inspectBook(normalized)).pages, 2);
+});
+
+test("normalizes a collection archive of nested CBZ issues in natural issue and page order", async () => {
+  const marvels: Title = {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: [],
+  };
+  const pages = [
+    await jpeg("#010101"),
+    await jpeg("#020202"),
+    await jpeg("#030303"),
+    await jpeg("#040404"),
+  ];
+  const credit = await jpeg("#050505");
+  const issue1 = cbz({
+    "Issue 001/002.jpg": pages[1],
+    "Issue 001/001.jpg": pages[0],
+    "Issue 001/WallZone.jpg": credit,
+    "Issue 001/descript.ion": strToU8("metadata"),
+  });
+  const issue2 = cbz({ "Issue 002/001.jpg": pages[2], "Issue 002/002.jpg": pages[3] });
+  const folder = "Marvels 00-04 (1994) GetComics.INFO";
+  const outer = cbz({
+    [`${folder}/`]: new Uint8Array(0),
+    [`${folder}/Marvels 002 (1994).cbz`]: issue2,
+    [`${folder}/Marvels 001 (1994).cbz`]: issue1,
+    [`${folder}/readme.txt`]: strToU8("collection notes"),
+  });
+  const normalized = await normalizeBook(outer, marvels, 1, true);
+  const files = unzipSync(normalized);
+  assert.deepEqual(
+    Object.keys(files).sort(),
+    ["0001.jpg", "0002.jpg", "0003.jpg", "0004.jpg", "0005.jpg", "ComicInfo.xml"],
+  );
+  const expected = [pages[0], pages[1], credit, pages[2], pages[3]];
+  for (let index = 0; index < expected.length; index++)
+    assert.deepEqual(
+      Buffer.from(files[String(index + 1).padStart(4, "0") + ".jpg"]),
+      expected[index],
+    );
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Marvels");
+  assert.equal(inspected.pages, 5);
+});
+
+test("rejects traversal and unsafe entries inside nested collection issues", async () => {
+  const page = await jpeg("#abcdef");
+  const unsafeIssue = cbz({ "../escape.jpg": page });
+  const outer = cbz({
+    "Marvels 001-002 (1994) GetComics.INFO/Marvels 001.cbz": unsafeIssue,
+  });
+  await assert.rejects(
+    normalizeBook(
+      outer,
+      { id: "comic:marvels-1994", name: "Marvels", year: 1994, kind: "comic", aliases: [] },
+      1,
+      true,
+    ),
+    /UNSAFE_ARCHIVE/,
+  );
+  await assert.rejects(
+    normalizeBook(
+      cbz({
+        "Absolute Batman 025/001.jpg": page,
+        "Absolute Batman 025/run.exe": page,
+      }),
+      absolute,
+      25,
+      true,
+    ),
+    /UNSAFE_ARCHIVE/,
+  );
+});
+
+test(
+  "normalizes a collection archive of nested CBR issues with the archive helper",
+  { skip: !existsSync(resolve(".tools/archives/Files/7-Zip/7z.exe")) },
+  async () => {
+    const marvels: Title = {
+      id: "comic:marvels-1994",
+      name: "Marvels",
+      year: 1994,
+      kind: "comic",
+      aliases: [],
+    };
+    const pages = [
+      await jpeg("#111111"),
+      await jpeg("#222222"),
+      await jpeg("#333333"),
+      await jpeg("#444444"),
+    ];
+    const issue1 = rar({
+      "002.jpg": pages[1],
+      "001.jpg": pages[0],
+      "descript.ion": strToU8("metadata"),
+    });
+    const issue2 = rar({ "001.jpg": pages[2], "002.jpg": pages[3] });
+    const folder = "Marvels 001-002 (1994) GetComics.INFO";
+    const outer = cbz({
+      [`${folder}/`]: new Uint8Array(0),
+      [`${folder}/Marvels 001.cbr`]: issue1,
+      [`${folder}/Marvels 002.cbr`]: issue2,
+    });
+    const normalized = await normalizeBook(outer, marvels, 1, true);
+    const files = unzipSync(normalized);
+    for (let index = 0; index < pages.length; index++)
+      assert.deepEqual(
+        Buffer.from(files[String(index + 1).padStart(4, "0") + ".jpg"]),
+        pages[index],
+      );
+    assert.equal((await inspectBook(normalized)).pages, 4);
+  },
+);

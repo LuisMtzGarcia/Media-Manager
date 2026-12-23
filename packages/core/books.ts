@@ -10,7 +10,7 @@ export const BOOK_MIB = 1024 ** 2;
 // Books have no total-size ceiling. Per-entry, entry-count and ratio limits
 // still bound memory while inspecting archives.
 export const BOOK_LIMIT = {
-  maxEntries: 500,
+  maxEntries: 2000,
   maxEntryBytes: 16 * BOOK_MIB,
   maxXmlChars: 65536,
   maxXmlBytes: 256 * 1024,
@@ -110,9 +110,15 @@ export async function extractBookEntry(zip: ZipFile, e: Entry) {
   return data;
 }
 export function openBookZip(data: Buffer) {
-  return new Promise<ZipFile>((ok, no) =>
-    fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) => (err ? no(err) : ok(z))),
-  );
+  return new Promise<ZipFile>((ok, no) => {
+    try {
+      fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) =>
+        err ? no(Error("UNSAFE_ARCHIVE")) : ok(z),
+      );
+    } catch {
+      no(Error("UNSAFE_ARCHIVE"));
+    }
+  });
 }
 export function packBook(files: Record<string, Uint8Array>) {
   return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
