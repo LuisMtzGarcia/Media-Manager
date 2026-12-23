@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
-import { authorizedBook, PixelDrain, QBittorrent, selectPack } from "./transfer";
+import { authorizedBook, accumulatePack, PixelDrain, QBittorrent, selectPack } from "./transfer";
+import { seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
@@ -144,17 +145,44 @@ export class Acquisition implements Transport {
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
-    selectPack(files, [v.index]);
-    const file = files.find((f) => f.index === v.index);
-    const path = v.path.replaceAll("\\", "/");
-    if (!file || file.name.replaceAll("\\", "/") !== path || file.size !== g.bytes)
-      throw Error("BAD_MANIFEST");
-    const bytes = Math.floor((file.progress ?? 0) * file.size);
-    if (file.progress === 1) {
-      if (files.some((f) => (f.index === v.index) !== f.priority > 0))
-        throw Error("SELECTION_NOT_CONFIRMED");
-      await this.stopHash(v.hash);
-      const parts = path.split("/"),
+    const episodeMode = g.kind === "tv" || g.kind === "anime";
+    const episodes = episodeMode ? seasonEpisodes(files) : null;
+    let target: { index: number; name: string; path: string; size: number; progress?: number };
+    let wanted: number[];
+    if (episodes) {
+      const pick = selectEpisodes(files, g.season, [g.unit])[0];
+      const path = v.path.replaceAll("\\", "/");
+      if (pick.index !== v.index || pick.path.replaceAll("\\", "/") !== path || pick.size !== g.bytes)
+        throw Error("BAD_MANIFEST");
+      const file = files.find((item) => item.index === pick.index);
+      if (!file) throw Error("BAD_MANIFEST");
+      target = { ...file, path: pick.path };
+      wanted = accumulatePack(
+        files,
+        episodes.map((episode) => episode.index),
+        [pick.index],
+      );
+      selectPack(files, wanted);
+    } else {
+      selectPack(files, [v.index]);
+      const file = files.find((f) => f.index === v.index);
+      const path = v.path.replaceAll("\\", "/");
+      if (!file || file.name.replaceAll("\\", "/") !== path || file.size !== g.bytes)
+        throw Error("BAD_MANIFEST");
+      target = { ...file, path };
+      wanted = [v.index];
+    }
+    const selectedSet = new Set(wanted);
+    const confirmed = files.every((file) => selectedSet.has(file.index) === file.priority > 0);
+    const bytes = Math.floor((target.progress ?? 0) * target.size);
+    if (target.progress === 1) {
+      if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
+      const wantedComplete = wanted.every((index) => {
+        const file = files.find((item) => item.index === index);
+        return file?.progress === 1;
+      });
+      if (!episodes || wantedComplete) await this.stopHash(v.hash);
+      const parts = target.path.split("/"),
         source = parts.pop();
       if (!source) throw Error("BAD_MANIFEST");
       const ext = g.archive?.format ?? (["comic", "manga"].includes(g.kind) ? "cbz" : "mkv");
@@ -165,9 +193,13 @@ export class Acquisition implements Transport {
     if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
     if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.qb.start(this.storage, v.hash, [v.index], active);
-    } else if (files.some((f) => (f.index === v.index) !== f.priority > 0))
-      throw Error("SELECTION_NOT_CONFIRMED");
+      await this.qb.start(this.storage, v.hash, wanted, active);
+    } else if (!confirmed) {
+      if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.stopHash(v.hash);
+      return;
+    }
     await this.mark(job, "downloading", bytes);
     return;
   }

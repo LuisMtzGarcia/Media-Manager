@@ -5,9 +5,11 @@ import { Requests } from "../packages/core/requests";
 import {
   stagingError,
   Staging,
+  selectEpisodes,
   selectFeature,
   STAGING,
   stagingUsage,
+  seasonEpisodes,
   type StageFile,
 } from "../packages/core/staging";
 import type { State } from "../packages/core/state";
@@ -882,6 +884,57 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
   assert.match(stagingUsage, /Downloads\/Incomplete/);
   assert.equal(stagingError(Error("STAGING_UNSAFE_METADATA")), "STAGING_UNSAFE_METADATA");
   assert.equal(stagingError(new Error("random")), "STAGING_FAILED");
+});
+
+test("season pack maps only requested episodes and skips samples, extras and subtitles", () => {
+  const episode = (index: number, unit: number, overrides: Partial<StageFile> = {}): StageFile => ({
+    name: `Season 01/Show.S01E${String(unit).padStart(2, "0")}.1080p.mkv`,
+    index,
+    priority: 0,
+    progress: 0,
+    size: 1000 + unit,
+    ...overrides,
+  });
+  const pack = Array.from({ length: 12 }, (_, index) => episode(index, index + 1));
+  const files = [
+    ...pack,
+    episode(12, 2, { name: "Season 01/Show.S01E02.sample.mkv", size: 50 }),
+    { name: "Season 01/Extras/NCOP.mkv", index: 13, priority: 0, progress: 0, size: 40 },
+    episode(14, 2, { name: "Season 01/Show.S01E02.en.srt", size: 30 }),
+  ];
+  assert.deepEqual(
+    selectEpisodes(files, 1, [1]).map((file) => [file.index, file.season, file.episode]),
+    [[0, 1, 1]],
+  );
+  assert.deepEqual(selectEpisodes(files, 1, [2]).map((file) => file.index), [1]);
+  assert.deepEqual(
+    selectEpisodes(files, 1, [2, 1]).map((file) => file.index),
+    [1, 0],
+  );
+  assert.deepEqual(
+    seasonEpisodes(files)?.map((file) => file.episode),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+  );
+  assert.throws(() => selectEpisodes(files, 1, [13]), /EPISODE_MISSING/);
+  assert.throws(() => selectEpisodes(files, 2, [1]), /EPISODE_MISSING/);
+  assert.throws(
+    () => selectEpisodes([...pack, episode(12, 2, { name: "Season 01/Show.S01E02.Alt.mkv" })], 1, [1]),
+    /EPISODE_AMBIGUOUS/,
+  );
+  assert.throws(
+    () =>
+      selectEpisodes(
+        [...pack, episode(12, 13, { name: "Season 01/Show.S01E13-E14.mkv" })],
+        1,
+        [1],
+      ),
+    /EPISODE_AMBIGUOUS/,
+  );
+  const single = [episode(0, 2)];
+  assert.deepEqual(
+    selectEpisodes(single, 1, [2]).map((file) => [file.index, file.path]),
+    [[0, single[0].name]],
+  );
 });
 
 test("benign torrent side files are skipped and never selected while unknown files still fail", () => {

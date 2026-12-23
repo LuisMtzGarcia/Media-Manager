@@ -542,6 +542,35 @@ test("renews only from the managed loopback origin and without disclosing creden
   });
 });
 
+test("start selects multiple episode indexes and keeps previously selected episodes active", async () => {
+  const files: SyntheticFile[] = [
+    { name: "E01.mkv", index: 0, size: 10, priority: 1 },
+    { name: "E02.mkv", index: 1, size: 10, priority: 0 },
+    { name: "E03.mkv", index: 2, size: 10, priority: 0 },
+    { name: "E02.srt", index: 3, size: 1, priority: 0 },
+  ];
+  await withSid("sid-old", async () => {
+    const creds = syntheticCredentials();
+    const fake = fakeQb({ sid: "sid-old", state: "stoppedUP", files });
+    const qb = new QBittorrent(fake.http, { readPassword: creds.readPassword });
+    await qb.start(storage, HASH, [0, 1]);
+    assert.deepEqual(fake.state.applied.priorities, [
+      { id: "2|3", priority: "0" },
+      { id: "0|1", priority: "1" },
+    ]);
+    assert.equal(fake.state.applied.start, 1);
+    assert.deepEqual(
+      fake.state.files.map((file) => [file.index, file.priority]),
+      [
+        [0, 1],
+        [1, 1],
+        [2, 0],
+        [3, 0],
+      ],
+    );
+  });
+});
+
 test("start retries once and preserves caller authorization and selection gates", async () => {
   const files: SyntheticFile[] = [
     { name: "0.mkv", index: 0, size: 10, priority: 0 },

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   resume,
+  accumulatePack,
   selectPack,
   rank,
   PixelDrain,
@@ -56,6 +57,30 @@ test("pack traversal and executable rejection, exact selection and ranking polic
   assert.deepEqual(selectPack(files, [0]), { wanted: "0", unwanted: "1", bytes: 500 });
   assert.throws(() => selectPack(files, [1]));
   assert.throws(() => selectPack([{ ...files[0], name: "../a.mkv" }], [0]));
+  const pack = [
+    { name: "Season 01/Show.S01E01.mkv", index: 0, size: 100, priority: 1 },
+    { name: "Season 01/Show.S01E02.mkv", index: 1, size: 200, priority: 0 },
+    { name: "Season 01/Show.S01E03.mkv", index: 2, size: 300, priority: 0 },
+    { name: "Season 01/Show.S01E02.srt", index: 3, size: 10, priority: 0 },
+  ];
+  assert.deepEqual(selectPack(pack, [0, 1]), {
+    wanted: "0|1",
+    unwanted: "2|3",
+    bytes: 300,
+  });
+  assert.deepEqual(accumulatePack(pack, [0, 1, 2], [1]), [0, 1]);
+  assert.deepEqual(accumulatePack(pack, [0, 1, 2], [2]), [0, 2]);
+  assert.deepEqual(accumulatePack(pack, [0], [3]), [0, 3]);
+  assert.deepEqual(
+    accumulatePack(
+      pack.map((file, index) => (index === 3 ? { ...file, priority: 1 } : file)),
+      [0, 1, 2],
+      [1],
+    ),
+    [0, 1],
+  );
+  assert.throws(() => selectPack(pack, [0, -1]), /BAD_SELECTION/);
+  assert.throws(() => selectPack(pack, [0, 0]), /BAD_SELECTION/);
   const x = { name: "a.mkv", bytes: 1, allowed: true, source: "local", quality: 2160 };
   const items = [x, { ...x, remux: true }, { ...x, quality: 5000, allowed: false }];
   assert.equal(rank(items, "anime")[0], x);

@@ -337,7 +337,13 @@ export async function authorizedBook(
   }
 }
 export function selectPack(files: { name: string; index: number; size: number }[], selected: number[]) {
-  if (!selected.length || new Set(selected).size !== selected.length) throw Error("BAD_SELECTION");
+  if (
+    !Array.isArray(selected) ||
+    !selected.length ||
+    selected.some((index) => !Number.isSafeInteger(index) || index < 0) ||
+    new Set(selected).size !== selected.length
+  )
+    throw Error("BAD_SELECTION");
   for (const f of files) {
     for (const name of f.name.split(/[\\/]/)) component(name);
     if (!Number.isSafeInteger(f.index) || f.index < 0 || !Number.isSafeInteger(f.size) || f.size <= 0)
@@ -357,6 +363,16 @@ export function selectPack(files: { name: string; index: number; size: number }[
       .map((x) => x.index)
       .join("|"),
   };
+}
+export function accumulatePack(
+  files: { index: number; priority?: number }[],
+  allowed: readonly number[],
+  requested: readonly number[],
+) {
+  const active = files
+    .filter((file) => (file.priority ?? 0) > 0 && allowed.includes(file.index))
+    .map((file) => file.index);
+  return [...new Set([...active, ...requested])].sort((a, b) => a - b);
 }
 const QBIT_ORIGIN = "http://127.0.0.1:8081";
 const QBIT_USERNAME = "media-manager";
