@@ -290,48 +290,116 @@ test("approved GetComics listing collections bind covering runs and split reques
   }
 });
 
-test("collections missing any requested unit, wrong editions or mismatched runs stay rejected", async () => {
+test("partial collections bind covered requested units and leave uncovered units acquirable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mm-collection-partial-"));
+  try {
+    const book = await tempBook(dir, marvels, "Marvels.cbz");
+    const storage = {
+      intake: async () => ({ path: book.path, bytes: book.bytes }),
+    } as unknown as Storage;
+    const cases: {
+      units: number[];
+      assetUnit: number;
+      edition: Edition;
+      volume: { number: number; first: number; last: number; edition: string };
+      extras: number[] | undefined;
+    }[] = [
+      {
+        units: Array.from({ length: 69 }, (_, index) => index + 4),
+        assetUnit: 4,
+        edition: { volume_number: 1, first_unit: 4, last_unit: 54 },
+        volume: { number: 1, first: 4, last: 54, edition: "marvels-collection-4-54" },
+        extras: undefined,
+      },
+      {
+        units: [1, 2, 3, 4],
+        assetUnit: 2,
+        edition: { volume_number: 1, first_unit: 2, last_unit: 4 },
+        volume: { number: 1, first: 2, last: 4, edition: "marvels-collection-2-4" },
+        extras: undefined,
+      },
+      {
+        units: [1, 2, 3, 4],
+        assetUnit: 1,
+        edition: { volume_number: 1, first_unit: 0, last_unit: 3 },
+        volume: { number: 1, first: 0, last: 3, edition: "marvels-collection-0-3" },
+        extras: [0],
+      },
+    ];
+    let id = 10;
+    for (const item of cases) {
+      const fx = fixture({
+        title: marvels,
+        assetUnit: item.assetUnit,
+        edition: item.edition,
+        editionId: item.volume.edition,
+        units: item.units,
+        planFiles: planFile(item.volume, item.volume.edition === "marvels-collection-4-54"
+          ? item.units.filter((unit) => unit >= 4 && unit <= 54)
+          : item.units),
+      });
+      const assetId = "00000000-0000-4000-8000-0000000000" + String(id++);
+      const bound = await bind(
+        fx.state,
+        storage,
+        assetId,
+        book.name,
+        book.hash,
+        `volume-${item.volume.edition}`,
+        approvalFor(item.volume),
+      );
+      assert.deepEqual(bound, { id: assetId, status: "queued" });
+      // Only the collection's covered range is marked covered; uncovered
+      // requested units outside the range remain needs_source for search.
+      assert.deepEqual(fx.covered(), [
+        assetId,
+        marvels.id,
+        1,
+        item.volume.first,
+        item.volume.last,
+      ]);
+      assert.deepEqual(fx.extras(), item.extras, item.volume.edition);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("collections with no requested overlap, wrong editions or mismatched runs stay rejected", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mm-collection-reject-"));
   try {
     const book = await tempBook(dir, marvels, "Marvels.cbz");
     const storage = {
       intake: async () => ({ path: book.path, bytes: book.bytes }),
     } as unknown as Storage;
-    const missing: { edition: Edition; assetUnit: number; volume: { number: number; first: number; last: number; edition: string } }[] = [
-      {
-        edition: { volume_number: 1, first_unit: 2, last_unit: 4 },
-        assetUnit: 2,
-        volume: { number: 1, first: 2, last: 4, edition: "marvels-collection-2-4" },
-      },
-      {
-        edition: { volume_number: 1, first_unit: 0, last_unit: 3 },
-        assetUnit: 1,
-        volume: { number: 1, first: 0, last: 3, edition: "marvels-collection-0-3" },
-      },
-    ];
-    for (const item of missing) {
-      const fx = fixture({
-        title: marvels,
-        assetUnit: item.assetUnit,
-        edition: item.edition,
-        editionId: item.volume.edition,
-        units: [1, 2, 3, 4],
-        planFiles: planFile(item.volume, [1, 2, 3, 4]),
-      });
-      await assert.rejects(
-        bind(
-          fx.state,
-          storage,
-          "00000000-0000-4000-8000-000000000003",
-          book.name,
-          book.hash,
-          `volume-${item.volume.edition}`,
-          approvalFor(item.volume),
-        ),
-        /COVERAGE_NOT_REQUESTED/,
-        item.volume.edition,
-      );
-    }
+    // An approved listing range that covers none of the requested units and
+    // does not contain the bound asset remains rejected.
+    const disjointVolume = {
+      number: 1,
+      first: 5,
+      last: 8,
+      edition: "listing-collection-5-8",
+    };
+    const disjoint = fixture({
+      title: marvels,
+      assetUnit: 2,
+      edition: null,
+      editionId: disjointVolume.edition,
+      units: [1, 2, 3, 4],
+      planFiles: planFile(disjointVolume, [1, 2, 3, 4]),
+    });
+    await assert.rejects(
+      bind(
+        disjoint.state,
+        storage,
+        "00000000-0000-4000-8000-000000000003",
+        book.name,
+        book.hash,
+        `volume-${disjointVolume.edition}`,
+        approvalFor(disjointVolume),
+      ),
+      /COVERAGE_NOT_REQUESTED/,
+    );
 
     // Unknown editions and listing ids whose encoded range disagrees with the
     // approved plan remain rejected before any binding occurs.

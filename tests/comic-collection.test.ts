@@ -1093,3 +1093,56 @@ test("covering Born Again TPB outranks and suppresses individual issue candidate
   assert.ok(mixed.some((row) => row.hit === partialCollection));
   assert.ok(mixed.some((row) => row.hit === partialSingles[0]));
 });
+
+test("partial verified collections approve covered units while uncovered requested units remain selectable", () => {
+  // Verified collection maps issues 4-54 of a requested 4-72 run. Covered
+  // units use the collection; remaining units stay independently acquirable.
+  const covered = Array.from({ length: 51 }, (_, index) => index + 4);
+  const catalog = catalogWith([tpb("alias-tpb-v01", 1, 4, 54)]);
+  const requested = Array.from({ length: 69 }, (_, index) => index + 4);
+  const target = seriesTarget(requested);
+  const collection = getComics("Alias (2001) TPB Vol. 1 (Digital).cbz", {
+    ref: "/comics/alias-tpb-1/",
+    mirrors: ["pixeldrain:AliasTpb1"],
+  });
+  const singles = [4, 55, 70, 71, 72].map((unit) =>
+    getComics(`Alias #${unit} (2001) (Digital)`, {
+      ref: `/comics/alias-${unit}/`,
+      mirrors: [`pixeldrain:Alias${unit}`],
+    }),
+  );
+  const [verdict] = decide(target, [collection]);
+  const offer = bookOffer(target, collection, verdict, false, catalog);
+  assert.ok(offer);
+  assert.equal(offer.unit, 4);
+  assert.deepEqual(offer.plan.coverage, covered);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 4,
+    last: 54,
+    edition: "alias-tpb-v01",
+  });
+  const decided = bookDecision(target, verdict, catalog);
+  assert.equal(decided.outcome, "review");
+  assert.deepEqual(decided.units, covered);
+
+  // The collection suppresses singles only for covered units. Uncovered 55
+  // and 70-72 remain selectable candidates alongside the collection.
+  const rows = decide(target, [...singles, collection], catalog);
+  assert.ok(rows.some((row) => row.hit === collection));
+  assert.ok(!rows.some((row) => row.hit === singles[0]));
+  for (const single of singles.slice(1)) assert.ok(rows.some((row) => row.hit === single));
+
+  // Wrong-run years remain rejected even for a partial verified mapping.
+  const wrongYear = getComics("Alias (2019) TPB Vol. 1 (Digital).cbz", {
+    ref: "/comics/alias-tpb-1/",
+    mirrors: ["pixeldrain:AliasTpb1"],
+  });
+  const [wrongVerdict] = decide(target, [wrongYear]);
+  assert.equal(bookOffer(target, wrongYear, wrongVerdict, false, catalog), undefined);
+  // A verified collection with no overlap with the requested units is not offered.
+  const disjoint = catalogWith([tpb("alias-tpb-v01", 1, 1, 3)]);
+  const disjointTarget = seriesTarget([55, 56, 57]);
+  const [disjointVerdict] = decide(disjointTarget, [collection]);
+  assert.equal(bookOffer(disjointTarget, collection, disjointVerdict, false, disjoint), undefined);
+});
