@@ -7,6 +7,7 @@ import fspModule = require("node:fs/promises");
 import videoModule = require("../packages/core/video");
 import { torrentId, stalled, Acquisition } from "../packages/core/acquire";
 import { listing } from "../packages/core/archives";
+import { BOOK_LIMIT } from "../packages/core/books";
 import { catalog, type Title } from "../packages/core/catalog";
 import { manifest } from "../packages/core/grants";
 import type { Job } from "../packages/core/search";
@@ -40,6 +41,30 @@ test("bounded archive list refuses traversal, aliases, links, encryption and bom
     `Path = ${folder}\nSize = 0\nFolder = +\nAttributes = D`,
   ].join("\n\n");
   assert.deepEqual(listing(benign), [{ name: `${folder}/dd-000.jpg`, size: 1000 }]);
+});
+test("archive listing allows large collected editions and skips benign watermark extras", () => {
+  const block = (name: string, n = 12) =>
+    "Path = " + name + "\nSize = " + n + "\nFolder = -\nEncrypted = -\nCRC = 9912";
+  const folder = "Amazing Spider-Man Epic Collection - Great Power";
+  const entries = [
+    ...Array.from({ length: 505 }, (_, index) =>
+      block(`${folder}-${String(index).padStart(3, "0")}.jpg`, 1000 + index),
+    ),
+    block("zWater.jpg", 750766),
+    block("ComicInfo.xml", 1422),
+  ];
+  const listed = listing(entries.join("\n\n"));
+  assert.equal(listed.filter((entry) => entry.name.endsWith(".jpg")).length, 505);
+  assert.equal(listed.some((entry) => entry.name === "zWater.jpg"), false);
+  assert.equal(listed.some((entry) => entry.name === "ComicInfo.xml"), true);
+  const huge = Array.from({ length: BOOK_LIMIT.maxEntries * 2 + 1 }, (_, index) =>
+    block(`page-${index}.jpg`),
+  );
+  assert.throws(() => listing(huge.join("\n\n")), /UNSAFE_ARCHIVE/);
+  assert.throws(
+    () => listing(block("zWater.jpg").replace("Encrypted = -", "Encrypted = +")),
+    /UNSAFE_ARCHIVE/,
+  );
 });
 test("torrent identity uses original bytes, rejects duplicates and stalls only without progress", () => {
   const info = "d4:name4:test6:lengthi23ee";

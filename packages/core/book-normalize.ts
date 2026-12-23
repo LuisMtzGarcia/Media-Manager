@@ -105,8 +105,9 @@ function benignEntry(parts: string[]) {
     first === "__macosx" ||
     base === ".ds_store" ||
     base === "thumbs.db" ||
+    base === "zwater.jpg" ||
     base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion)$/.test(base)
+    /\.(?:nfo|txt|url|ion|sfv)$/.test(base)
   );
 }
 

@@ -34,7 +34,8 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
     : BOOK_LIMIT.ordinaryExpandedBytes;
   let total = 0;
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
-  if (blocks.length > 500) throw Error("UNSAFE_ARCHIVE");
+  // Bound raw entries while allowing benign release metadata alongside the pages.
+  if (blocks.length > BOOK_LIMIT.maxEntries * 2) throw Error("UNSAFE_ARCHIVE");
   return blocks.flatMap((block) => {
     const lines = block.split(/\r?\n/);
     const fields = new Map<string, string>();
@@ -74,6 +75,7 @@ export function listing(text: string, options?: { mangaVolume?: boolean }) {
       first === "__macosx" ||
       base === ".ds_store" ||
       base === "thumbs.db" ||
+      base === "zwater.jpg" ||
       base.startsWith("._") ||
       /\.(?:nfo|txt|url|ion|sfv)$/i.test(name)
     )
@@ -121,8 +123,9 @@ function rarBenign(parts: string[]) {
     first === "__macosx" ||
     base === ".ds_store" ||
     base === "thumbs.db" ||
+    base === "zwater.jpg" ||
     base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion)$/.test(base)
+    /\.(?:nfo|txt|url|ion|sfv)$/.test(base)
   );
 }
 
@@ -277,7 +280,8 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
   const pages = entries
     .filter((f) => !f.name.toLowerCase().endsWith(".xml"))
     .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
-  if (!pages.length || pages.length > 499) throw Error("UNSAFE_ARCHIVE");
+  // The normalized CBZ adds ComicInfo.xml, so pages must leave room in BOOK_LIMIT.maxEntries.
+  if (!pages.length || pages.length >= BOOK_LIMIT.maxEntries) throw Error("UNSAFE_ARCHIVE");
   const files: Record<string, Uint8Array> = {};
   for (const file of pages) {
     const bytes = await extract(file);
@@ -285,11 +289,9 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
   }
   const existing = entries.filter((f) => /\.xml$/i.test(f.name));
   if (existing.length > 1) throw Error("BAD_METADATA");
-  if (existing.length) files["ComicInfo.xml"] = await extract(existing[0]);
-  else {
-    if (title.kind === "manga" || g.sidecar) throw Error("BAD_METADATA");
+  const generated = () => {
     const series = title.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-    files["ComicInfo.xml"] = strToU8(
+    return strToU8(
       "<ComicInfo><Series>" +
         series +
         "</Series><Year>" +
@@ -300,6 +302,14 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
         pages.length +
         "</PageCount></ComicInfo>",
     );
+  };
+  // Scraped ComicInfo in comic archives often omits Number/Year or uses a series
+  // variant; rebuild it from the authorized grant instead of preserving it.
+  if (title.kind === "comic") files["ComicInfo.xml"] = generated();
+  else if (existing.length) files["ComicInfo.xml"] = await extract(existing[0]);
+  else {
+    if (title.kind === "manga" || g.sidecar) throw Error("BAD_METADATA");
+    files["ComicInfo.xml"] = generated();
   }
   const bytes = Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
   await inspectBook(bytes, { mangaVolume });
