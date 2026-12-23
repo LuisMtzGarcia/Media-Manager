@@ -12,8 +12,12 @@ import {
 import {
   bookFileParts,
   canonicalBookFile,
+  isMultiUnitTail,
+  matchSeriesPrefix,
   nyaaMixedPack,
   packChapters,
+  validUnit,
+  wrongLanguage,
 } from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
@@ -204,6 +208,51 @@ function titleBoundary(kind: Title["kind"], series: string, alias: string) {
   );
 }
 
+const BARE_MANGA_CHAPTER = /(?<![\p{L}\p{N}])#?\s*(\d+(?:\.\d+)?)(?![\p{L}\p{N}])/gu;
+const MANGA_CHAPTER_MARKER = /\b(?:chapters?|chaps?|ch\.?|c)\.?\s*#?\s*(\d+(?:\.\d+)?)/i;
+const MANGA_YEAR_NUMBER = /^(?:19|20)\d{2}$/;
+const MANGA_NON_SINGLE =
+  /\b(?:batch|pack|packs|complete|compilation|collection|collected|omnibus|tankobon|all[-\s]?in[-\s]?one|vol(?:ume)?\.?\s*\d)\b/i;
+
+function bareMangaTail(rest: string, allowedYear?: number) {
+  if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
+  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
+  if (/\b(?:bonus|extra|extras|special|variant|omnibus)\b/i.test(rest)) return false;
+  if (/\bv\d+\b/i.test(rest)) return false;
+  if (isMultiUnitTail(rest, allowedYear) || MANGA_CHAPTER_MARKER.test(rest)) return false;
+  const stripped = rest
+    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
+    .replace(/\b(?:19|20)\d{2}\b/g, " ");
+  return !/\d/.test(stripped);
+}
+
+function bareMangaChapter(target: Target, raw: string) {
+  const title = target.data;
+  if (title.kind !== "manga") return;
+  const cleaned = cleanReleaseName(raw);
+  if (!cleaned || wrongLanguage(raw) || wrongLanguage(cleaned)) return;
+  if (MANGA_NON_SINGLE.test(cleaned)) return;
+  for (const token of cleaned.matchAll(BARE_MANGA_CHAPTER)) {
+    if (token.index === undefined) continue;
+    const prefix = cleaned
+      .slice(0, token.index)
+      .replace(/[\s,;:#-]+$/g, "")
+      .trim();
+    if (!prefix) continue;
+    const series = matchSeriesPrefix(prefix, title);
+    if (!series) continue;
+    if (series.year !== undefined && series.year !== title.year) return;
+    const digits = token[1].replace(/^0+(?=\d)/, "");
+    if (MANGA_YEAR_NUMBER.test(digits)) continue;
+    const unit = validUnit(digits);
+    if (unit === undefined) return;
+    const rest = cleaned.slice(token.index + token[0].length);
+    if (!bareMangaTail(rest, title.year)) return;
+    return { unit, name: `${prefix} ${token[1]}${rest}`.trim() };
+  }
+  return;
+}
+
 function matchesTitle(target: Target, name: string) {
   // Known weekly anthologies never carry the series title. Acceptance is
   // deferred to exact chapter-file evidence for the requested units.
@@ -216,6 +265,7 @@ function matchesTitle(target: Target, name: string) {
     .sort((a, b) => b.length - a.length);
   if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
+    if (bareMangaChapter(target, name)) return true;
     const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
@@ -223,12 +273,14 @@ function matchesTitle(target: Target, name: string) {
   return true;
 }
 
-function exactIssueUnit(kind: BookKind, name: string): number | undefined {
+function exactIssueUnit(target: Target, name: string): number | undefined {
+  const kind = target.data.kind;
   const cleaned = cleanReleaseName(name);
   if (kind === "manga") {
     const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
     const matches = [...cleaned.matchAll(pattern)];
-    if (matches.length !== 1) return;
+    if (matches.length > 1) return;
+    if (!matches.length) return bareMangaChapter(target, name)?.unit;
     const match = matches[0];
     if (match[2] !== undefined) return;
     const unit = Number(match[1]);
@@ -653,7 +705,34 @@ function collectionBookOffer(
     }
     return;
   }
-  const evidence = mangaFileEvidence(target, release);
+  let evidence = mangaFileEvidence(target, release);
+  if (!evidence.candidates.length) {
+    const bare = bareMangaChapter(target, release.name);
+    if (!bare) return;
+    const files = Array.isArray(release.files) ? release.files : [];
+    if (files.length > 1) return;
+    if (files.length === 1) {
+      const canonical = canonicalBookFile(files[0]);
+      if (!canonical || !bookPath(canonical)) return;
+      const named = mangaFileEvidence(target, { ...release, name: bare.name, files: undefined });
+      const candidate = named.candidates.find(
+        (entry) =>
+          entry.kind === "chapter" &&
+          entry.number === bare.unit &&
+          entry.coverage.length === 1 &&
+          entry.coverage[0] === bare.unit,
+      );
+      if (!candidate) return;
+      return collectionPlan(target, release, {
+        file: canonical,
+        kind: candidate.kind,
+        number: candidate.number,
+        coverage: candidate.coverage,
+        quality: candidate.quality,
+      });
+    }
+    evidence = mangaFileEvidence(target, { ...release, name: bare.name });
+  }
   if (!evidence.candidates.length) return;
   const plan = selectMangaCollection({
     desiredUnits: target.units,
@@ -765,7 +844,7 @@ export function bookOffer(
   }
   if (!matchesTitle(target, release.name)) return;
   if (collection) return collectionBookOffer(target, release, decision);
-  let unit = mixedPack ? undefined : exactIssueUnit(target.data.kind, release.name);
+  let unit = mixedPack ? undefined : exactIssueUnit(target, release.name);
   let selectedFile: string | undefined;
   if (mixedPack) {
     // A mixed volume/chapter pack is selectable only through one unambiguous
