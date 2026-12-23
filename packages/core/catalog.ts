@@ -1,4 +1,23 @@
 export type Kind = "movie" | "tv" | "anime" | "animeMovie" | "comic" | "manga";
+export type BookStatus = "finished" | "cancelled" | "hiatus" | "ongoing" | "unknown";
+export function parseBookStatus(value: unknown): BookStatus {
+  if (typeof value !== "string") return "unknown";
+  const key = value.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  if (["completed", "complete", "finished", "ended", "end"].includes(key)) return "finished";
+  if (["cancelled", "canceled", "discontinued", "aborted"].includes(key)) return "cancelled";
+  if (["hiatus", "on hold", "paused", "suspended"].includes(key)) return "hiatus";
+  if (["releasing", "ongoing", "publishing", "active", "continuing", "running", "present"].includes(key))
+    return "ongoing";
+  return "unknown";
+}
+export function titleBookStatus(
+  title: Pick<Title, "status" | "finished" | "publication">,
+): BookStatus {
+  if (typeof title.status === "string") return parseBookStatus(title.status);
+  if (title.finished === true || title.publication?.finished === true) return "finished";
+  if (title.finished === false || title.publication?.finished === false) return "ongoing";
+  return "unknown";
+}
 export interface MangaPublicationEndpoint {
   through: number;
   finished: boolean;
@@ -15,6 +34,8 @@ export interface Title {
   firstVolume?: number[];
   released?: number;
   finished?: boolean;
+  // Provider status values normalize to BookStatus; persisted legacy rows may carry other strings.
+  status?: string;
   publication?: MangaPublicationEndpoint;
   volumesOnly?: boolean;
   generated?: boolean;

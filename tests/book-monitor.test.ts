@@ -39,6 +39,7 @@ type MonitorRow = {
   title: string;
   season: number;
   state: string;
+  status: string;
   seen: number[];
   complete: boolean;
   autoAcquire: boolean;
@@ -441,6 +442,7 @@ class MemoryDB {
           title,
           season,
           state: "pending",
+          status: "unknown",
           seen: [],
           complete: false,
           autoAcquire: false,
@@ -463,6 +465,7 @@ class MemoryDB {
         title,
         season,
         state: "stopped",
+        status: "unknown",
         seen: [],
         complete: false,
         autoAcquire: false,
@@ -485,6 +488,7 @@ class MemoryDB {
         title,
         season,
         state: "finished",
+        status: "unknown",
         seen: [...(p[3] as number[])],
         complete: false,
         autoAcquire: false,
@@ -525,6 +529,7 @@ class MemoryDB {
         title,
         season,
         state: preserve ? existing.state : String(p[3]),
+        status: existing?.status ?? "unknown",
         seen: preserve ? [...existing.seen] : [...(p[4] as number[])],
         complete,
         autoAcquire: true,
@@ -608,6 +613,23 @@ class MemoryDB {
     if (lower.startsWith("select state from book_monitors where actor=$1")) {
       const monitor = this.monitor(...key());
       return monitor ? this.ok([{ state: monitor.state }], 1) : this.ok([], 0);
+    }
+    if (lower.startsWith("update book_monitors set status=$4 where actor=$1")) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.status = String(p[3]);
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update book_monitors set state='stopped',complete=false,auto_acquire=false")) {
+      const monitor = this.monitor(...key());
+      if (!monitor) return this.ok([], 0);
+      monitor.state = "stopped";
+      monitor.complete = false;
+      monitor.autoAcquire = false;
+      monitor.seen = [...(p[3] as number[])];
+      monitor.checked = now;
+      monitor.error = null;
+      return this.ok([], 1);
     }
     if (lower.startsWith("update book_monitors set checked=now(),error=$4")) {
       const monitor = this.monitor(...key());
@@ -1341,6 +1363,7 @@ test("finished series is finite and explicit complete requests only known units"
   assert.equal(db.asset(title.id, 1, 5)?.state, "needs_source");
   assert.equal(db.follow("local", title.id)?.enabled, false);
   assert.equal(db.monitor("local", title.id)?.state, "finished");
+  assert.equal(db.monitor("local", title.id)?.status, "finished");
 
   let calls = 0;
   const releases = new Releases(db.asState(), fetch, async () => {
@@ -1359,6 +1382,110 @@ test("finished series is finite and explicit complete requests only known units"
   const accepted = await ask(requests, "yes");
   assert.equal(accepted.request, request, "repeated confirmation retains the confirmed request ID");
   assert.equal(db.follow("local", title.id)?.enabled, false);
+});
+
+test("cancelled series stops polling and is not marked finished", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:cancelled",
+    name: "Cancelled Run",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    released: 2,
+    status: "cancelled",
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Cancelled Run sample");
+  const reply = await ask(requests, `/follow ${request}`);
+  assert.match(reply.text, /cancelled/);
+  assert.ok(!/finished/i.test(reply.text));
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+  assert.equal(db.monitor("local", title.id)?.status, "cancelled");
+
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return [1, 2, 3];
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 0);
+  assert.equal(calls, 0, "cancelled series must not poll");
+  assert.notEqual(db.monitor("local", title.id)?.state, "finished");
+});
+
+test("hiatus series keeps polling without ever being declared finished", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:hiatus",
+    name: "Hiatus Run",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    released: 3,
+    status: "hiatus",
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Hiatus Run sample");
+  const reply = await ask(requests, `/follow ${request}`);
+  assert.match(reply.text, /hiatus/i);
+  assert.ok(!/is finished/i.test(reply.text));
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.status, "hiatus");
+
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return [1, 2, 3, 4];
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 1);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.status, "hiatus");
+  assert.ok(db.requests.some((row) => row.title === title.id && row.units.includes(4)));
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.notEqual(db.monitor("local", title.id)?.state, "finished");
+});
+
+test("unknown-status series is never treated as finished", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "manga:unknown-status",
+    name: "Unknown Status Run",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    status: "unknown",
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const request = await confirm(requests, "Unknown Status Run sample");
+  const reply = await ask(requests, `/follow ${request}`);
+  assert.match(reply.text, /unknown/i);
+  assert.ok(!/is finished/i.test(reply.text));
+  assert.equal(db.monitor("local", title.id)?.status, "unknown");
+  assert.notEqual(db.monitor("local", title.id)?.state, "finished");
+
+  let calls = 0;
+  const releases = new Releases(db.asState(), fetch, async () => {
+    calls++;
+    return [1, 2, 3, 4];
+  });
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.equal(calls, 1);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.status, "unknown");
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  assert.notEqual(db.monitor("local", title.id)?.state, "finished");
+  assert.equal(db.monitor("local", title.id)?.status, "unknown");
 });
 
 test("monitor releases keep normal acquisition permissions without extra confirmation", async () => {
@@ -1615,6 +1742,7 @@ test("ordinary and legacy requests never auto-enable acquisition", async () => {
     title: title.id,
     season: 1,
     state: "pending",
+    status: "unknown",
     seen: [],
     complete: false,
     autoAcquire: false,

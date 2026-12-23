@@ -3,7 +3,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import type { State } from "./state";
-import { isXkcd, sample, type Title } from "./catalog";
+import { isXkcd, sample, titleBookStatus, type Title } from "./catalog";
 import { AnimeMetadata } from "./anime";
 import { bounded } from "./providers";
 import { coverage } from "./books";
@@ -580,16 +580,21 @@ export class Releases {
     ).rows[0];
     if (!monitor || !["pending", "active"].includes(monitor.state)) return;
     const t = row.data;
-    if (failure || (!t.finished && snapshot === undefined)) {
+    const status = titleBookStatus(t);
+    if (failure || ((status !== "finished" && status !== "cancelled") && snapshot === undefined)) {
       await db.query(
         "update book_monitors set checked=now(),error=$4 where actor=$1 and title=$2 and season=$3",
         [...key, failure ?? "BOOK_FEED_UNAVAILABLE"],
+      );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, status],
       );
       await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
       return;
     }
     const seen = (monitor.seen ?? []).map(Number);
-    if (t.finished) {
+    if (status === "finished") {
       // Finished series are finite. Only an explicit complete request expands known units.
       const complete = monitor.complete ? sample(t, row.season, true) : [];
       if (complete.length)
@@ -601,6 +606,26 @@ export class Releases {
       await db.query(
         "update book_monitors set state='finished',complete=false,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
         [...key, [...new Set([...seen, ...complete])].sort((a, b) => a - b)],
+      );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, "finished"],
+      );
+      return;
+    }
+    if (status === "cancelled") {
+      // Cancelled series are terminal for monitoring but are not complete runs.
+      await db.query(
+        "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
+        key,
+      );
+      await db.query(
+        "update book_monitors set state='stopped',complete=false,auto_acquire=false,seen=$4,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
+        [...key, seen],
+      );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, "cancelled"],
       );
       return;
     }
@@ -685,6 +710,10 @@ export class Releases {
       await db.query(
         "update book_monitors set state='active',seen=$4,complete=false,pack_state=$5::jsonb,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
         [...key, merged, nextPackState],
+      );
+      await db.query(
+        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+        [...key, status],
       );
       if (!request)
         await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
@@ -824,6 +853,10 @@ export class Releases {
       "update book_monitors set state='active',seen=$4,complete=false,pack_state=$5::jsonb,checked=now(),error=null where actor=$1 and title=$2 and season=$3",
       [...key, merged, nextPackState],
     );
+    await db.query(
+      "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
+      [...key, status],
+    );
     if (!request)
       await db.query("update follows set checked=now() where actor=$1 and title=$2 and season=$3", key);
   }
@@ -861,7 +894,8 @@ export class Releases {
     for (const group of groups.values()) {
       let snapshot: BookFeedSnapshot | undefined;
       let failure: string | undefined;
-      if (!group.title.finished) {
+      const status = titleBookStatus(group.title);
+      if (status !== "finished" && status !== "cancelled") {
         try {
           const cursor = Math.min(...group.rows.map((row) => packCursor(row.pack_state)));
           snapshot = discoveredFeed(await discover(group.title, this.http, { pack_cursor: cursor }));

@@ -1,5 +1,14 @@
 import type { PoolClient } from "pg";
-import { label, normalize, parse, resolve, type Kind, type Title } from "./catalog";
+import {
+  label,
+  normalize,
+  parse,
+  parseBookStatus,
+  resolve,
+  titleBookStatus,
+  type Kind,
+  type Title,
+} from "./catalog";
 import {
   type CollectionAdvice,
   type CollectionRecommendation,
@@ -170,6 +179,10 @@ function parseTitle(raw: unknown): Title | undefined {
   }
   if (value.volumesOnly === true) title.volumesOnly = true;
   if (value.generated === true) title.generated = true;
+  if (typeof value.finished === "boolean") title.finished = value.finished;
+  if (typeof value.status === "string") title.status = parseBookStatus(value.status);
+  else if (value.finished === true) title.status = "finished";
+  else if (value.finished === false) title.status = "ongoing";
   const publication = validMangaPublication(value.publication);
   if (publication) title.publication = publication;
   return title;
@@ -881,14 +894,39 @@ export async function collectionCommand(db: PoolClient, actor: string, input: st
       " · missing " +
       formatUnits(mangaPlan ? mangaPlan.missingUnits : advice.missingUnits),
   ];
+  const bookStatus = titleBookStatus(title);
+  if (title.kind === "comic" || title.kind === "manga") {
+    const statusText =
+      bookStatus === "finished"
+        ? "finished (completed)"
+        : bookStatus === "cancelled"
+          ? "cancelled (not complete; monitoring stops)"
+          : bookStatus === "hiatus"
+            ? "hiatus (not finished; monitoring continues without declaring completion)"
+            : bookStatus === "ongoing"
+              ? "ongoing"
+              : "unknown (completion is not assumed)";
+    lines.push("Status: " + statusText + ".");
+  }
   if (mangaPlan) {
     const publication = mangaPlan.publication;
     if (publication) {
-      const state = publication.finished ? "finished" : "ongoing";
+      const state =
+        bookStatus === "finished"
+          ? "finished"
+          : bookStatus === "cancelled"
+            ? "cancelled"
+            : bookStatus === "hiatus"
+              ? "hiatus"
+              : bookStatus === "unknown"
+                ? "unknown"
+                : "ongoing";
       const status = mangaPlan.complete
         ? "collection complete"
         : mangaPlan.caughtUp
-          ? "current published chapters covered; ongoing series is not complete"
+          ? "current published chapters covered; " +
+            (bookStatus === "hiatus" ? "hiatus" : "ongoing") +
+            " series is not complete"
           : mangaPlan.missingUnits.length + " published chapter(s) missing; coverage incomplete";
       lines.push(
         "Publication independently verified through " +

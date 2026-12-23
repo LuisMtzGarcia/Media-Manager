@@ -1353,6 +1353,34 @@ test("collection plans verified volumes 1-65 plus files 66-120 against published
   assert.match(ownedSql, /a\.covered_by is not null/);
 });
 
+test("collection reports book status distinctions without conflating cancelled, hiatus or unknown", async () => {
+  const state = new MemoryState();
+  const cases = [
+    ["status-finished", "finished", /Status: finished \(completed\)\./],
+    ["status-cancelled", "cancelled", /Status: cancelled \(not complete; monitoring stops\)\./],
+    ["status-hiatus", "hiatus", /Status: hiatus \(not finished; monitoring continues without declaring completion\)\./],
+    ["status-ongoing", "ongoing", /Status: ongoing\./],
+    ["status-unknown", "unknown", /Status: unknown \(completion is not assumed\)\./],
+  ] as const;
+  for (const [id, status] of cases) {
+    state.titles.set(id, {
+      id,
+      name: "Status Book " + status,
+      year: 2024,
+      kind: "comic",
+      aliases: [],
+      released: 2,
+      status,
+    });
+  }
+  const requests = new Requests(state as unknown as State);
+  for (const [id, , expected] of cases) {
+    const reply = await requests.handle("local", "status-" + id, "/collection " + id);
+    assert.match(reply.text, expected, id);
+    assert.ok(!/collection complete/i.test(reply.text), id);
+  }
+});
+
 test("collection limits cap desired units, queries and output for oversized titles", async () => {
   const state = new MemoryState();
   state.titles.set("huge-run", {
