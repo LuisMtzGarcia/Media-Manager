@@ -429,9 +429,24 @@ function comicCollectionOffer(
   if (target.data.kind !== "comic") return;
   const parsed = parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
-  if (!yearAllowed(target, cleanReleaseName(release.name))) return;
   const verified = verifiedComicCollection(catalog, target.data, parsed);
   if (!verified) return;
+  const year = releaseYear(cleanReleaseName(release.name));
+  const editionYear = Number(verified.edition.released.slice(0, 4));
+  if (
+    year !== undefined &&
+    year !== target.data.year &&
+    year !== editionYear &&
+    !ongoingComic(target.data, year)
+  )
+    return;
+  const volumeNumber = parsed.volume ?? verified.edition.volume;
+  if (
+    typeof volumeNumber !== "number" ||
+    !Number.isSafeInteger(volumeNumber) ||
+    volumeNumber < 1
+  )
+    return;
   let source: "nyaa" | "pixeldrain";
   let infoHash: string | undefined;
   let ids: string[] | undefined;
@@ -477,7 +492,7 @@ function comicCollectionOffer(
     english: true,
     coverage,
     volume: {
-      number: parsed.volume,
+      number: volumeNumber,
       first: verified.edition.start,
       last: verified.edition.end,
       edition: verified.edition.id,
@@ -584,12 +599,13 @@ export function bookOffer(
     if (parsed) {
       const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
       const offer = catalog ? comicCollectionOffer(target, release, catalog) : undefined;
+      // The verified offer already validates release year against either the
+      // series year or the collected edition's verified release year.
       const blocked = reasons.some(
         (reason) =>
-          reason === "wrong year or run" ||
-          (REJECT_REASONS.has(reason) &&
-            reason !== "collection instead of issues" &&
-            reason !== "spin-off or different title"),
+          REJECT_REASONS.has(reason) &&
+          reason !== "collection instead of issues" &&
+          reason !== "spin-off or different title",
       );
       if (offer && !blocked) return offer;
       return;
