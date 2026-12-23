@@ -67,15 +67,15 @@ type InspectedFile = {
   kind: "video" | "benign" | "subtitle";
 };
 
-function inspectFiles(files: readonly StageFile[], maxFiles = MAX_FILES) {
+function readFiles(files: readonly StageFile[], maxFiles: number, skipUnsafePaths: boolean) {
   if (!Array.isArray(files) || !files.length || files.length > maxFiles)
     throw Error("STAGING_UNEXPECTED_FILES");
   const indexes = new Set<number>();
   const paths = new Set<string>();
   const inspected: InspectedFile[] = [];
+  const skipped: StageFile[] = [];
   for (const item of files) {
     if (!item || typeof item !== "object") throw Error("STAGING_UNSAFE_METADATA");
-    const path = validatedPath(item.name);
     if (
       !Number.isSafeInteger(item.index) ||
       item.index < 0 ||
@@ -90,8 +90,20 @@ function inspectFiles(files: readonly StageFile[], maxFiles = MAX_FILES) {
           item.progress > 1))
     )
       throw Error("STAGING_UNSAFE_METADATA");
+    if (indexes.has(item.index)) throw Error("STAGING_UNSAFE_METADATA");
+    let path: string;
+    try {
+      path = validatedPath(item.name);
+    } catch (e) {
+      if (skipUnsafePaths && e instanceof Error && e.message === "UNSAFE_PATH") {
+        indexes.add(item.index);
+        skipped.push(item);
+        continue;
+      }
+      throw e;
+    }
     const lower = path.toLowerCase();
-    if (indexes.has(item.index) || paths.has(lower)) throw Error("STAGING_UNSAFE_METADATA");
+    if (paths.has(lower)) throw Error("STAGING_UNSAFE_METADATA");
     indexes.add(item.index);
     paths.add(lower);
     if (VIDEO.test(lower)) {
@@ -104,7 +116,11 @@ function inspectFiles(files: readonly StageFile[], maxFiles = MAX_FILES) {
       inspected.push({ index: item.index, name: item.name, path, size: item.size, kind: "subtitle" });
     }
   }
-  return inspected;
+  return { inspected, skipped };
+}
+
+function inspectFiles(files: readonly StageFile[], maxFiles = MAX_FILES) {
+  return readFiles(files, maxFiles, false).inspected;
 }
 
 export function selectFeature(files: readonly StageFile[]) {
@@ -160,8 +176,8 @@ function sideVideo(path: string) {
   return SIDE_MARKER.test(path) || SIDE_PATH.test(path);
 }
 
-export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | null {
-  const inspected = inspectFiles(files, MAX_PACK_FILES);
+function packEpisodes(files: readonly StageFile[]) {
+  const { inspected, skipped } = readFiles(files, MAX_PACK_FILES, true);
   const episodes: EpisodeFile[] = [];
   for (const item of inspected) {
     if (item.kind !== "video") continue;
@@ -179,17 +195,43 @@ export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | nul
       episode: parsed.episode,
     });
   }
-  if (!episodes.length) return null;
-  return episodes;
+  return { episodes, skipped };
 }
 
-export function selectEpisodes(
-  files: readonly StageFile[],
-  season: number,
-  units: readonly number[],
-) {
-  const episodes = seasonEpisodes(files);
-  if (!episodes) throw Error("EPISODE_MISSING");
+export function seasonEpisodes(files: readonly StageFile[]): EpisodeFile[] | null {
+  const { episodes } = packEpisodes(files);
+  return episodes.length ? episodes : null;
+}
+
+function skippedRequestedEpisode(skipped: readonly StageFile[], season: number, unit: number) {
+  return skipped.some((file) => {
+    if (typeof file.name !== "string" || !file.name) return false;
+    const path = file.name.replace(/\\/g, "/");
+    if (!VIDEO.test(path) || sideVideo(path)) return false;
+    let parsed: { season: number; episode: number } | undefined;
+    try {
+      parsed = parseEpisode(path);
+    } catch {
+      return false;
+    }
+    return parsed?.season === season && parsed.episode === unit;
+  });
+}
+
+export function selectEpisodes(files: readonly StageFile[], season: number, units: readonly number[]) {
+  const { episodes, skipped } = packEpisodes(files);
+  const requestedUnsafe = () =>
+    Number.isSafeInteger(season) &&
+    season >= 1 &&
+    Array.isArray(units) &&
+    units.some(
+      (unit) =>
+        Number.isSafeInteger(unit) && unit >= 1 && skippedRequestedEpisode(skipped, season, unit),
+    );
+  if (!episodes.length) {
+    if (requestedUnsafe()) throw Error("UNSAFE_PATH");
+    throw Error("EPISODE_MISSING");
+  }
   if (
     !Number.isSafeInteger(season) ||
     season < 1 ||
@@ -201,6 +243,7 @@ export function selectEpisodes(
     throw Error("EPISODE_MISSING");
   return units.map((unit) => {
     const matches = episodes.filter((e) => e.season === season && e.episode === unit);
+    if (skippedRequestedEpisode(skipped, season, unit)) throw Error("UNSAFE_PATH");
     if (!matches.length) throw Error("EPISODE_MISSING");
     if (matches.length > 1) throw Error("EPISODE_AMBIGUOUS");
     return matches[0];
