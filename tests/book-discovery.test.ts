@@ -461,11 +461,14 @@ function fakeDiscoveryState(
 ) {
   const calls: { sql: string; params?: unknown[] }[] = [];
   const cache = new Map<string, unknown>();
+  const discoveries: unknown[] = [];
   const successes: unknown[][] = [];
   const failures: unknown[][] = [];
   let alerts = 0;
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
+    if (sql.startsWith("select release from discoveries"))
+      return { rowCount: discoveries.length, rows: discoveries.map((release) => ({ release })) };
     if (sql.startsWith("select payload from search_cache"))
       return cache.has(String(params[0]))
         ? { rowCount: 1, rows: [{ payload: cache.get(String(params[0])) }] }
@@ -505,6 +508,7 @@ function fakeDiscoveryState(
     },
     calls,
     cache,
+    discoveries,
     successes,
     failures,
     alerts: () => alerts,
@@ -1085,7 +1089,13 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
         seeds: index === 0 ? 3 : index % 2 === 0 ? 1 : 0,
       })),
     ];
-    const rssBody = (entries: typeof rows) =>
+    const anthologies = Array.from({ length: 6 }, (_, index) => ({
+      id: 2000000 + index,
+      name: `Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week ${20 + index} 2026`,
+      hash: (index + 20).toString(16).padStart(40, "0"),
+      seeds: 12,
+    }));
+    const rssBody = (entries: { id: number; name: string; hash: string; seeds: number }[]) =>
       "<rss><channel><title>Nyaa - Home</title>" +
       entries
         .map(
@@ -1106,8 +1116,13 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
       (async (input: RequestInfo | URL) => {
         const url = new URL(String(input));
         if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          const q = url.searchParams.get("q");
           return new Response(
-            url.searchParams.get("q") === "Battle Angel Alita" ? rssBody(rows) : rssBody([]),
+            q === "Battle Angel Alita"
+              ? rssBody(rows)
+              : q === "Weekly Viz"
+                ? rssBody(anthologies)
+                : rssBody([]),
             { status: 200 },
           );
         }
@@ -1123,6 +1138,10 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
               ).join("") +
               "</ul></div>",
           );
+        if (anthologies.some((entry) => url.pathname === "/view/" + entry.id))
+          return new Response(
+            '<div class="torrent-file-list"><ul><li>Other Series 130.cbz (7.1 MiB)</li></ul></div>',
+          );
         return new Response(
           '<div class="torrent-file-list"><ul><li>file.cbz (1.0 MiB)</li></ul></div>',
         );
@@ -1130,6 +1149,12 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
     );
     const result = await d.collect("alita-pack", target, async () => true);
     assert.ok(detailRequests.includes("/view/1286637"));
+    assert.equal(
+      detailRequests.filter((path) => /^\/view\/20000\d\d$/.test(path)).length,
+      2,
+      "anthology flood exceeded its reserved detail slots",
+    );
+    assert.ok(detailRequests.length <= 4, "detail budget exceeded");
     const packHit = result.hits.find(
       (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
     );
@@ -1167,6 +1192,25 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
       1,
       "cached pack detail was re-fetched",
     );
+    // Expire the detail cache: the accepted pack must rehydrate from saved
+    // discovery files even when attempt rotation gives its fresh slot away.
+    mock.cache.clear();
+    mock.discoveries.push({ ...cachedPack, files: cachedPack?.files });
+    const expired = await d.collect("alita-pack-expired", { ...target, attempt: 2 }, async () => true);
+    const expiredPack = expired.hits.find(
+      (hit) => hit.provider === "nyaa" && hit.ref === "/view/1286637",
+    );
+    assert.equal(expiredPack?.files?.length, 9);
+    assert.equal(
+      detailRequests.filter((path) => path === "/view/1286637").length,
+      1,
+      "expired accepted pack detail was re-fetched instead of rehydrated",
+    );
+    const expiredVerdict = decide(target, expired.hits, catalogEditions).find(
+      (verdict) => verdict.hit.ref === "/view/1286637",
+    );
+    assert.ok(expiredVerdict);
+    assert.ok(bookOffer(target, expiredVerdict.hit, expiredVerdict, false, catalogEditions));
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
