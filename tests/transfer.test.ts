@@ -89,6 +89,30 @@ test("pack traversal and executable rejection, exact selection and ranking polic
   );
   assert.throws(() => selectPack(pack, [0, -1]), /BAD_SELECTION/);
   assert.throws(() => selectPack(pack, [0, 0]), /BAD_SELECTION/);
+  const longLeaf =
+    "Frieren - Episode 28 - It Would Be Embarrassing When We Met Again 1080p BDRip x265 FLAC 2.0 Kira [SEV] [Multi-Sub] Dual-Audio.mkv";
+  assert.equal(longLeaf.length, 129);
+  const season = Array.from({ length: 558 }, (_, index) => ({
+    name:
+      index === 557
+        ? `Frieren/Season 01/${longLeaf}`
+        : `Frieren/Season 01/Frieren - Episode ${String(index + 1).padStart(2, "0")} [1080p].mkv`,
+    index,
+    size: 1000 + index,
+  }));
+  const picked = selectPack(season, [0]);
+  assert.equal(picked.wanted, "0");
+  assert.equal(picked.bytes, 1000);
+  assert.equal(picked.unwanted.split("|").length, 557);
+  assert.ok(picked.unwanted.split("|").includes("557"));
+  assert.throws(
+    () => selectPack([{ name: `Frieren/Season 01/${longLeaf}`, index: 0, size: 10 }], [0]),
+    /UNSAFE_PATH/,
+  );
+  assert.throws(
+    () => selectPack([{ name: "../Show.S01E01.mkv", index: 0, size: 10 }], [0]),
+    /UNSAFE_PATH/,
+  );
   const x = { name: "a.mkv", bytes: 1, allowed: true, source: "local", quality: 2160 };
   const items = [x, { ...x, remux: true }, { ...x, quality: 5000, allowed: false }];
   assert.equal(rank(items, "anime")[0], x);
