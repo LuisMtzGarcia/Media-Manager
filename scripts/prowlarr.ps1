@@ -5,7 +5,7 @@ if(!(Test-Path '.tools/FlareSolverr/flaresolverr/flaresolverr.exe')){& "$PSScrip
 & "$PSScriptRoot\flaresolverr.ps1"
 $exePath='.tools/Prowlarr/Prowlarr.Console.exe'
 if(!(Test-Path -LiteralPath $exePath -PathType Leaf)){throw 'Run scripts/prowlarr-tools.ps1 first'}
-$exe=(Resolve-Path -LiteralPath $exePath).Path
+$exe=Get-RecoveryCanonicalPathOrFull $exePath
 $folder=Join-Path $PWD '.runtime\indexer'
 $pidFile=Join-Path $folder 'profile.pid'
 $cfg=Join-Path $folder 'config.xml'
@@ -33,7 +33,7 @@ $workingDirectory=Split-Path $exe
 $outputLog=Join-Path $folder 'stdout.log'
 $errorLog=Join-Path $folder 'stderr.log'
 $start={
-    Start-Process -FilePath $exe -ArgumentList ('-nobrowser -data="'+$folder+'"') -WindowStyle Hidden -WorkingDirectory $workingDirectory -PassThru -RedirectStandardOutput $outputLog -RedirectStandardError $errorLog
+    Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('-nobrowser -data="'+$folder+'"') -WorkingDirectory $workingDirectory -StandardOutputPath $outputLog -StandardErrorPath $errorLog
 }.GetNewClosure()
 $apiKey=[string]$xml.ApiKey
 $headers=@{'X-Api-Key'=$apiKey}

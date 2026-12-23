@@ -64,6 +64,8 @@ if($Stop){
     return
 }
 New-Item .runtime/queue -Type Directory -Force | Out-Null
+$deploymentRoot=Get-RecoveryCanonicalPathOrFull $PWD.Path
+$pgCtlPath=Get-RecoveryCanonicalPathOrFull (Join-Path $tools 'pgsql\bin\pg_ctl.exe')
 if(!(Test-Path .runtime/pg/PG_VERSION)){
     Set-Content .runtime/init.password $env:PGPASSWORD -Encoding ascii
     try {
@@ -75,8 +77,9 @@ if(!(Test-Path .runtime/pg/PG_VERSION)){
 }
 pg_ctl -D .runtime/pg status | Out-Null
 if($LASTEXITCODE){
-    pg_ctl -D .runtime/pg -l .runtime/postgres.log -w start
-    if($LASTEXITCODE){throw 'postgres failed'}
+    $pgData=Join-Path $deploymentRoot '.runtime\pg'
+    $pgLog=Join-Path $deploymentRoot '.runtime\postgres.log'
+    $null=Start-RecoveryDetachedProcess -FilePath $pgCtlPath -Arguments ('-D '+(ConvertTo-RecoveryWindowsArgument $pgData)+' -l '+(ConvertTo-RecoveryWindowsArgument $pgLog)+' -w start') -WorkingDirectory $deploymentRoot
 }
 $pgCheck={
     param($attempt)
@@ -88,13 +91,13 @@ $pgCheck={
 $pgWait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $pgCheck
 if(!$pgWait.Ready){throw 'PostgreSQL unavailable'}
 if(!(Test-Path -LiteralPath $memurai -PathType Leaf)){throw 'Run scripts/services.ps1 first'}
-$redisExe=(Resolve-Path -LiteralPath $memurai).Path
+$redisExe=Get-RecoveryCanonicalPathOrFull $memurai
 $queueDir=Join-Path $PWD '.runtime\queue'
 $localConf=Join-Path $queueDir 'local.conf'
 $redisPassword=$env:REDIS_PASSWORD
 $startRedis={
     Set-Content -LiteralPath $localConf @('bind 127.0.0.1','port 16379','protected-mode yes','appendonly yes','maxmemory-policy noeviction',("requirepass "+$redisPassword),'logfile memurai.log') -Encoding ascii
-    Start-Process -FilePath $redisExe -WorkingDirectory $queueDir -ArgumentList 'local.conf' -WindowStyle Hidden -PassThru
+    Start-RecoveryDetachedProcess -FilePath $redisExe -Arguments 'local.conf' -WorkingDirectory $queueDir
 }.GetNewClosure()
 $redisProbe={
     try{
