@@ -780,3 +780,91 @@ test("Discovery searches bounded manga anthologies and reads their detail file l
     else process.env.PROWLARR_KEY = previousProwlarr;
   }
 });
+
+test("manga anthology queries keep dedicated listing slots when base queries fill the cap", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      aliases: ["Kagurabachi Alias One", "Kagurabachi Alias Two"],
+    };
+    const items = (rows: { id: number; name: string; hash: string }[]) =>
+      `<rss><channel><title>Nyaa - Home</title>${rows
+        .map(
+          (row) =>
+            `<item><title>${row.name}</title>` +
+            `<guid isPermaLink="true">https://nyaa.si/view/${row.id}</guid>` +
+            `<link>https://nyaa.si/download/${row.id}.torrent</link>` +
+            `<nyaa:infoHash>${row.hash}</nyaa:infoHash>` +
+            `<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>1.2 GiB</nyaa:size>` +
+            `<nyaa:seeders>8</nyaa:seeders></item>`,
+        )
+        .join("")}</channel></rss>`;
+    const anthologyTitles = new Set([
+      "Weekly Viz",
+      "Weekly Viz, ShonenJump and MangaPlus Chapter Updates",
+      "Weekly ShonenJump",
+      "MangaPlus",
+    ]);
+    const requests: string[] = [];
+    let next = 5000;
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        const q = url.searchParams.get("q") ?? "";
+        if (q === "Weekly Viz")
+          return new Response(
+            items([
+              {
+                id: 9201,
+                name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 51 2026",
+                hash: "a".repeat(40),
+              },
+            ]),
+            { status: 200 },
+          );
+        if (anthologyTitles.has(q)) return new Response(items([]), { status: 200 });
+        return new Response(
+          items(
+            Array.from({ length: 75 }, () => {
+              const id = next++;
+              return {
+                id,
+                name: `Unrelated Series ${id}`,
+                hash: id.toString(16).padStart(40, "0"),
+              };
+            }),
+          ),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>");
+      if (url.pathname === "/view/9201")
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            "<li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li>" +
+            "<li>Other Series 121.cbz (7.3 MiB)</li></ul></div>",
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const result = await d.collect(
+      "anthology-cap-request",
+      { data: title, season: 1, units: [121] },
+      async () => true,
+    );
+    const listing = requests.filter((href) => new URL(href).pathname === "/");
+    const queried = listing
+      .filter((href) => new URL(href).searchParams.get("page") === "rss")
+      .map((href) => new URL(href).searchParams.get("q"));
+    for (const q of anthologyTitles) assert.ok(queried.includes(q), `missing ${q}`);
+    assert.ok(listing.length <= 24 + 2 * anthologyTitles.size);
+    const pack = result.hits.find((hit) => hit.provider === "nyaa" && hit.ref === "/view/9201");
+    assert.ok(pack?.files?.length === 2);
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
