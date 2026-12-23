@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { PoolClient } from "pg";
 import type { Title } from "../packages/core/catalog";
@@ -153,6 +154,103 @@ test("isolated PG /retry clears hard-failure rejection but preserves explicit /r
       control(db, actor, `/approve ${requestId} ${key}`),
     );
     assert.match(refusedAfterReject, /Incompatible or rejected release\./);
+  } finally {
+    await state.close().catch(() => undefined);
+    await admin.pool.query("drop schema if exists " + schema + " cascade");
+    await admin.close();
+  }
+});
+
+test("isolated PG 0115 backfill marks hard-failure rejections auto and explicit rejections user", async () => {
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  const admin = new State();
+  const state = new State(schema);
+  try {
+    await admin.pool.query("create schema " + schema);
+    await state.migrate();
+
+    const title: Title = {
+      id: "movie:backfill-probe",
+      name: "Backfill Probe",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    const requestId = crypto.randomUUID();
+    const actor = "telegram:4242";
+    const autoKey = "a".repeat(12);
+    const userKey = "b".repeat(12);
+    const openKey = "c".repeat(12);
+
+    // Simulate pre-0115 rows, then apply the migration file itself.
+    await state.tx(async (db) => {
+      await db.query("alter table discoveries drop constraint discoveries_reject_source_consistent");
+      await db.query("alter table discoveries drop column reject_source");
+      await state.put(db, title);
+      await db.query("insert into requests(id,actor,title,season,units) values($1,$2,$3,1,$4)", [
+        requestId,
+        actor,
+        title.id,
+        [1],
+      ]);
+      await db.query(
+        "insert into searches(request,phase,due,expires,attempt,revision,enabled,summary) values($1,'transferring',now()-interval '1 second',now()+interval '1 day',1,1,true,'')",
+        [requestId],
+      );
+      await db.query(
+        "insert into discoveries(request,key,release,decision,priority,attempt,rejected,accepted,pack) values ($1,$2,'{}'::jsonb,'{}'::jsonb,0,1,true,false,false), ($1,$3,'{}'::jsonb,'{}'::jsonb,0,1,true,false,false), ($1,$4,'{}'::jsonb,'{}'::jsonb,0,1,false,true,false)",
+        [requestId, autoKey, userKey, openKey],
+      );
+      await db.query(
+        "insert into search_log(request,code,detail) values ($1,'UNSAFE_ARCHIVE',$2), ($1,'REVIEW',$3)",
+        [
+          requestId,
+          "Release " + autoKey + " held. Evaluating alternatives.",
+          "Rejected " + userKey + ".",
+        ],
+      );
+    });
+
+    const migration = readFileSync("migrations/0115_discovery_reject_source.sql", "utf8");
+    await state.tx(async (db) => {
+      await db.query(migration);
+    });
+
+    const backfilled = (
+      await state.pool.query(
+        "select key,rejected,reject_source from discoveries where request=$1 order by key",
+        [requestId],
+      )
+    ).rows;
+    assert.deepEqual(backfilled, [
+      { key: autoKey, rejected: true, reject_source: "auto" },
+      { key: userKey, rejected: true, reject_source: "user" },
+      { key: openKey, rejected: false, reject_source: null },
+    ]);
+
+    await assert.rejects(
+      state.pool.query("update discoveries set rejected=false where request=$1 and key=$2", [
+        requestId,
+        userKey,
+      ]),
+      /discoveries_reject_source_consistent/,
+    );
+
+    const retried = await state.tx((db: PoolClient) =>
+      control(db, actor, `/retry ${requestId.slice(0, 8)}`),
+    );
+    assert.match(retried, /Search queued again/);
+    const afterRetry = (
+      await state.pool.query(
+        "select key,rejected,reject_source from discoveries where request=$1 order by key",
+        [requestId],
+      )
+    ).rows;
+    assert.deepEqual(afterRetry, [
+      { key: autoKey, rejected: false, reject_source: null },
+      { key: userKey, rejected: true, reject_source: "user" },
+      { key: openKey, rejected: false, reject_source: null },
+    ]);
   } finally {
     await state.close().catch(() => undefined);
     await admin.pool.query("drop schema if exists " + schema + " cascade");
