@@ -451,6 +451,17 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
       ...(raw.editionId ? { editionId: raw.editionId } : {}),
     });
   }
+  // A single release (hit) can describe several verified files. Prefer a hit's
+  // own candidates for every volume it covers over an equally-ranked single-file
+  // hit that would split the collection across sources.
+  const hitCoverage = new Map<string, Set<number>>();
+  for (const candidate of candidates.values()) {
+    const units = hitCoverage.get(candidate.hitKey) ?? new Set<number>();
+    for (const unit of candidate.coverage) units.add(unit);
+    hitCoverage.set(candidate.hitKey, units);
+  }
+  const hitCoverageCount = (candidate: MangaCollectionCandidate) =>
+    hitCoverage.get(candidate.hitKey)?.size ?? candidate.coverage.length;
   const selected: (MangaCollectionCandidate & { adds: number[] })[] = [];
   const selectedKeys = new Set<string>();
   const skipped = new Set<number>();
@@ -477,6 +488,7 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
         (b.editionQuality ?? 0) - (a.editionQuality ?? 0) ||
         overlapA - overlapB ||
         Number(b.kind === "volume") - Number(a.kind === "volume") ||
+        hitCoverageCount(b) - hitCoverageCount(a) ||
         b.coverage.length - a.coverage.length ||
         a.coverage[0] - b.coverage[0] ||
         (a.claimOrderKey ?? a.key).localeCompare(b.claimOrderKey ?? b.key) ||
