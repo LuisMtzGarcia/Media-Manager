@@ -105,6 +105,27 @@ export class Searches {
     const rows = decide(s, hits)
       .map((verdict) => bookDecision(s, verdict))
       .slice(0, 300);
+    if (s.data.kind === "comic") {
+      for (const row of rows) {
+        const offer = bookOffer(s, row.hit, row);
+        if (!offer?.plan.volume || !offer.plan.coverage?.length) continue;
+        const volume = offer.plan.volume;
+        const target = row as unknown as Record<string, unknown>;
+        target.planFiles = [
+          {
+            ...(offer.plan.file ? { file: offer.plan.file } : {}),
+            kind: "volume",
+            number: volume.number,
+            coverage: offer.plan.coverage,
+            quality: offer.plan.quality ?? 0,
+            editionId: volume.edition,
+            editionFirst: volume.first,
+            editionLast: volume.last,
+            ...(offer.plan.quality !== undefined ? { editionQuality: offer.plan.quality } : {}),
+          },
+        ];
+      }
+    }
     if (s.mangaCollection && s.mangaPlan) {
       const planFiles = new Map<string, Record<string, unknown>[]>();
       for (const selected of s.mangaPlan.selected) {
@@ -662,14 +683,32 @@ export class Searches {
             s.availableUnits = coverage.installedUnits;
           }
         }
+        if (s.data.kind === "comic") {
+          const editionRows = await client.query(
+            "select id,format,language,quality,volume_number as volume,first_unit as start,last_unit as finish,to_char(released,'YYYY-MM-DD') as released from editions where title=$1 and format='collection' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500 order by volume_number,quality desc,id limit 500",
+            [s.data.id],
+          );
+          s.editions = editionRows.rows.map((row) => ({
+            id: String(row.id),
+            format: String(row.format),
+            language: String(row.language),
+            quality: Number(row.quality),
+            volume: Number(row.volume),
+            start: Number(row.start),
+            end: Number(row.finish),
+            released: String(row.released),
+          })) as MangaEditionMapping[];
+        }
         const records = await this.load(s.request, s.data.id);
-        if (s.data.kind === "manga") {
+        if (s.data.kind === "manga" || s.data.kind === "comic") {
           const editions = records
             .filter((g) => g.title === s.data.id && g.sidecar?.startsWith("volume-"))
             .map((g) => g.sidecar?.slice(7));
           if (editions.length) {
             const rows = await client.query(
-              "select id,first_unit,last_unit,volume_number from editions where title=$1 and id=any($2::text[]) and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500",
+              s.data.kind === "comic"
+                ? "select id,first_unit,last_unit,volume_number from editions where title=$1 and id=any($2::text[]) and format='collection' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500"
+                : "select id,first_unit,last_unit,volume_number from editions where title=$1 and id=any($2::text[]) and format='volume' and (language='en' or language like 'en-%') and released<=current_date and volume_number>0 and last_unit-first_unit<=500",
               [s.data.id, editions],
             );
             s.volumes = new Map(

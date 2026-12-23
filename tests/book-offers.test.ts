@@ -33,5 +33,14 @@ test("volume offers require a verified English edition covering the requested un
   const empty = { pool: { query: async () => ({ rows: [] }) } } as unknown as State;
   await assert.rejects(verifiedVolume(empty, manga, 9, "volume-viz-en-v01"), /VOLUME_REQUIRED/);
   const comic = { ...manga, kind: "comic" as const };
-  await assert.rejects(verifiedVolume(state, comic, 1, "volume-viz-en-v01"), /BAD_MANIFEST/);
+  const before = calls.length;
+  assert.deepEqual(await verifiedVolume(state, comic, 2, "volume-viz-en-v01"), {
+    ...row,
+    edition: "viz-en-v01",
+  });
+  assert.equal(calls.length, before + 1);
+  assert.match(String(calls[before]?.[0]), /format='collection'/);
+  assert.deepEqual(calls[before]?.[1], [comic.id, "viz-en-v01", 2]);
+  const other = { ...manga, kind: "movie" as const };
+  await assert.rejects(verifiedVolume(state, other, 1, "volume-viz-en-v01"), /BAD_MANIFEST/);
 });
