@@ -954,6 +954,122 @@ test("markerless exact-title/year listings map single-work graphic novels and re
   assert.equal(bookOffer(ongoingTarget, ongoingRelease, ongoingVerdict), undefined);
 });
 
+test("single collected-volume catalog titles map exact GetComics listings including year-suffixed aliases", () => {
+  const titles: [Title, string][] = [
+    [
+      {
+        id: "comic:space-relic-hunters-2026",
+        name: "Space Relic Hunters",
+        year: 2026,
+        kind: "comic",
+        aliases: ["Space Relic Hunters Runberg", "Runberg Space Relic Hunters"],
+        finished: true,
+        released: 1,
+      },
+      "Space Relic Hunters (2026)",
+    ],
+    [
+      {
+        id: "comic:superman-by-grant-morrison-omnibus-2021",
+        name: "Superman by Grant Morrison Omnibus",
+        year: 2021,
+        kind: "comic",
+        aliases: [
+          "Superman by Grant Morrison Omnibus (2021)",
+          "Superman Grant Morrison Omnibus",
+          "Superman by Grant Morrison",
+          "Grant Morrison Superman Omnibus",
+        ],
+        finished: true,
+        released: 1,
+      },
+      "Superman by Grant Morrison Omnibus (2021)",
+    ],
+    [
+      {
+        id: "comic:iron-man-epic-collection-vol-1-golden-avenger-2014",
+        name: "Iron Man Epic Collection Vol. 1: The Golden Avenger",
+        year: 2014,
+        kind: "comic",
+        aliases: [
+          "Iron Man Epic Collection Vol. 1 The Golden Avenger",
+          "Iron Man Epic Collection Vol 1 The Golden Avenger",
+          "Iron Man Epic Collection Volume 1 The Golden Avenger",
+          "Iron Man Epic Collection: The Golden Avenger",
+        ],
+        finished: true,
+        released: 1,
+      },
+      "Iron Man Epic Collection Vol. 1 – The Golden Avenger (2014)",
+    ],
+    [
+      {
+        id: "comic:deicidium-vol-1-returned-2026",
+        name: "Deicidium Vol. 1: Returned",
+        year: 2026,
+        kind: "comic",
+        aliases: [
+          "Deicidium",
+          "Deicidium Vol. 1 Returned",
+          "Deicidium Vol 1 Returned",
+          "Deicidium Volume 1 Returned",
+          "Deicidium Vol. 1: Returned TP",
+        ],
+        finished: true,
+        released: 1,
+      },
+      "Deicidium Vol. 1 – Returned (2026)",
+    ],
+    [
+      {
+        id: "comic:amazing-spider-man-epic-collection-vol-1-great-power-2014",
+        name: "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+        year: 2014,
+        kind: "comic",
+        aliases: [
+          "Amazing Spider-Man Epic Collection Vol. 1 Great Power",
+          "Amazing Spider-Man Epic Collection Vol 1 Great Power",
+          "Amazing Spider-Man Epic Collection Volume 1 Great Power",
+          "Amazing Spider-Man Epic Collection: Great Power",
+          "The Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+        ],
+        finished: true,
+        released: 1,
+      },
+      "Amazing Spider-Man Epic Collection Vol. 1 – Great Power (2014)",
+    ],
+  ];
+  for (const [title, name] of titles) {
+    const target: Target = { data: title, season: 1, units: [1] };
+    const release = getComics(name, { mirrors: [] });
+    const [verdict] = decide(target, [release]);
+    const offer = bookOffer(target, release, verdict);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 1, name);
+    assert.equal(offer.plan.source, "getcomics", name);
+    assert.deepEqual(offer.plan.coverage, [1], name);
+    assert.deepEqual(
+      offer.plan.volume,
+      { number: 1, first: 1, last: 1, edition: "listing-collection-1-1" },
+      name,
+    );
+    const decided = bookDecision(target, verdict);
+    assert.equal(decided.outcome, "review", name);
+    assert.deepEqual(decided.units, [1], name);
+  }
+  // Alias-with-year matching still rejects wrong listing years and volumes.
+  const superman = titles[1] as [Title, string];
+  for (const wrong of [
+    "Superman by Grant Morrison Omnibus (2022)",
+    "Superman by Grant Morrison Omnibus Vol. 2 (2021)",
+  ]) {
+    const release = getComics(wrong, { mirrors: [] });
+    const target: Target = { data: superman[0], season: 1, units: [1] };
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict), undefined, wrong);
+  }
+});
+
 test("GetComics-stated TPB runs are trusted despite conflicting catalog collections", () => {
   const daredevil: Title = {
     id: "comic:daredevil-born-again",

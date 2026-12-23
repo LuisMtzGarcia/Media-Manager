@@ -415,6 +415,7 @@ export function parseComicCollectionRelease(
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
   let restTokens: string[] | undefined;
+  let matchedAlias = "";
   for (const alias of aliases) {
     let joined = "";
     for (let index = 0; index < tokens.length; index++) {
@@ -422,12 +423,24 @@ export function parseComicCollectionRelease(
       if (joined.length > alias.length) break;
       if (joined === alias) {
         restTokens = tokens.slice(index + 1);
+        matchedAlias = alias;
         break;
       }
     }
     if (restTokens) break;
   }
-  if (!restTokens?.length) return;
+  if (!restTokens) return;
+  if (!restTokens.length) {
+    // An alias can itself end with the title's release year (for example
+    // "Superman by Grant Morrison Omnibus (2021)"). When a listing is exactly
+    // that alias, the year was consumed as part of the identity; keep it as the
+    // explicit listing year so the markerless single-work checks still apply.
+    const years = [...matchedAlias.matchAll(/(?<!\d)((?:19|20)\d{2})(?!\d)/g)].map((match) =>
+      Number(match[1]),
+    );
+    if (years.length !== 1 || years[0] !== title.year) return;
+    restTokens = [String(years[0])];
+  }
   const rest = restTokens.join(" ");
   // A one-shot graphic novel is a single collected work; "one-shot" alone
   // remains rejected so an individual one-shot issue cannot pose as a collection.
