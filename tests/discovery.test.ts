@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { PoolClient } from "pg";
 import { html, rss, details, releases, page, magnetHash } from "../packages/core/listings";
 import { Discovery } from "../packages/core/discovery";
-import { catalog, type Title } from "../packages/core/catalog";
+import { catalog, resolve, type Title } from "../packages/core/catalog";
 import { decide, queries, type Hit } from "../packages/core/selection";
 import { AnimeMetadata } from "../packages/core/anime";
+import { Requests, type Reply } from "../packages/core/requests";
+import type { State } from "../packages/core/state";
 test("AniList uses released episodes, separates relations and requires mapped absolute numbering", async () => {
   const meta = new AnimeMetadata(async () =>
     Response.json({
@@ -230,4 +233,396 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
     ],
   );
   assert.equal(restored[0].hit.name, "Transformers 2007 Criterion 2160p DV");
+});
+
+class ResolverState {
+  readonly titles = new Map<string, Title>(catalog.map((entry) => [entry.id, entry]));
+  readonly conversations = new Map<string, Record<string, unknown>>();
+  readonly messages = new Map<string, Reply>();
+  private follows = new Map<string, { requested: number[] }>();
+  private assets = new Map<string, string>();
+  private next = 0;
+  readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
+  add(title: Title) {
+    this.titles.set(title.id, title);
+  }
+  async tx<T>(fn: (db: PoolClient) => Promise<T>): Promise<T> {
+    const db = {
+      query: (sql: string, params: unknown[] = []) => this.query(sql, params),
+    } as unknown as PoolClient;
+    return fn(db);
+  }
+  async search(_db: PoolClient, text: string) {
+    return resolve(
+      text,
+      [...this.titles.values()].filter((entry) => !entry.retired),
+    );
+  }
+  async put(_db: PoolClient, title: Title) {
+    this.titles.set(title.id, title);
+  }
+  async event() {}
+  private async query(sqlText: string, params: unknown[]) {
+    const sql = sqlText.replace(/\s+/g, " ").trim();
+    const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
+    if (sql.startsWith("insert into conversations")) {
+      const actor = String(params[0]);
+      if (!this.conversations.has(actor)) this.conversations.set(actor, {});
+      return ok([], 0);
+    }
+    if (sql.startsWith("select context from conversations"))
+      return ok([{ context: structuredClone(this.conversations.get(String(params[0])) ?? {}) }]);
+    if (sql.startsWith("select reply from messages")) {
+      const key = `${String(params[0])}|${String(params[1])}`;
+      return this.messages.has(key) ? ok([{ reply: this.messages.get(key) }]) : ok([], 0);
+    }
+    if (sql.startsWith("update conversations set context")) {
+      this.conversations.set(String(params[1]), structuredClone(params[0] as Record<string, unknown>));
+      return ok([], 1);
+    }
+    if (sql.startsWith("insert into messages values")) {
+      this.messages.set(`${String(params[0])}|${String(params[1])}`, params[2] as Reply);
+      return ok([], 1);
+    }
+    if (sql.startsWith("select data from titles where id="))
+      return ok([{ data: this.titles.get(String(params[0])) }]);
+    if (sql.startsWith("insert into follows")) {
+      const key = [params[0], params[1], params[2]].join("|");
+      if (!this.follows.has(key)) this.follows.set(key, { requested: [] });
+      return ok([], 0);
+    }
+    if (sql.startsWith("select requested from follows")) {
+      const key = [params[0], params[1], params[2]].join("|");
+      return ok([{ requested: this.follows.get(key)?.requested ?? [] }]);
+    }
+    if (sql.startsWith("update follows set requested")) {
+      const key = [params[0], params[1], params[2]].join("|");
+      const row = this.follows.get(key) ?? { requested: [] };
+      row.requested = [...row.requested, ...(params[3] as number[])];
+      this.follows.set(key, row);
+      return ok([], 1);
+    }
+    if (sql.startsWith("insert into requests")) {
+      const id = `req-${++this.next}`;
+      return ok([{ id }], 1);
+    }
+    if (sql.startsWith("insert into assets")) {
+      for (const unit of params[2] as number[])
+        this.assets.set([params[0], params[1], unit].join("|"), String(params[3]));
+      return ok([], 0);
+    }
+    if (sql.startsWith("select unit,state from assets")) {
+      const rows = (params[2] as number[]).flatMap((unit) => {
+        const state = this.assets.get([params[0], params[1], unit].join("|"));
+        return state ? [{ unit, state }] : [];
+      });
+      return ok(rows);
+    }
+    if (sql.startsWith("update follows set downloaded")) return ok([], 1);
+    if (sql.startsWith("insert into searches")) return ok([], 1);
+    if (sql.startsWith("insert into events")) return ok([], 1);
+    if (sql.startsWith("insert into manga_intents")) return ok([], 0);
+    throw Error(`unexpected sql: ${sql}`);
+  }
+}
+
+const sixKinds: { kind: Title["kind"]; marker: string; name: string; typo: string; title: Title }[] = [
+  {
+    kind: "movie",
+    marker: "movie",
+    name: "Quantum Harbor",
+    typo: "qntm hrb",
+    title: { id: "test-movie", name: "Quantum Harbor", year: 2024, kind: "movie", aliases: [] },
+  },
+  {
+    kind: "tv",
+    marker: "tv show",
+    name: "Velvet Horizon",
+    typo: "vlvt hrzon",
+    title: {
+      id: "test-tv",
+      name: "Velvet Horizon",
+      year: 2024,
+      kind: "tv",
+      aliases: [],
+      seasons: [{ total: 4, released: 4 }],
+    },
+  },
+  {
+    kind: "animeMovie",
+    marker: "anime movie",
+    name: "Amber Meridian",
+    typo: "ambr mrdan",
+    title: { id: "test-anime-movie", name: "Amber Meridian", year: 2024, kind: "animeMovie", aliases: [] },
+  },
+  {
+    kind: "anime",
+    marker: "anime",
+    name: "Cobalt Lantern",
+    typo: "cblt lntrn",
+    title: {
+      id: "test-anime",
+      name: "Cobalt Lantern",
+      year: 2024,
+      kind: "anime",
+      aliases: [],
+      seasons: [{ total: 6, released: 6 }],
+    },
+  },
+  {
+    kind: "comic",
+    marker: "comic",
+    name: "Signal Lantern",
+    typo: "sgnl lntrn",
+    title: {
+      id: "test-comic",
+      name: "Signal Lantern",
+      year: 2024,
+      kind: "comic",
+      aliases: [],
+      released: 4,
+    },
+  },
+  {
+    kind: "manga",
+    marker: "manga",
+    name: "Silent Tide",
+    typo: "slnt td",
+    title: {
+      id: "test-manga",
+      name: "Silent Tide",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      released: 4,
+      finished: true,
+      publication: { through: 4, finished: true, source: "test" },
+    },
+  },
+];
+
+function resolverState() {
+  const state = new ResolverState();
+  for (const entry of sixKinds) state.add(entry.title);
+  return state;
+}
+
+test("literal matches use zero title inference with Brave enabled across all six media types", async () => {
+  const previous = process.env.BRAVE_SEARCH_KEY;
+  process.env.BRAVE_SEARCH_KEY = "test-brave-key";
+  try {
+    const state = resolverState();
+    let calls = 0;
+    const requests = new Requests(
+      state as unknown as State,
+      () => ({ search: async () => [] }),
+      undefined,
+      {
+        suggest: async () => {
+          calls++;
+          return null;
+        },
+      },
+    );
+    for (const [index, entry] of sixKinds.entries()) {
+      const reply = await requests.handle(
+        "telegram:42",
+        `literal-${index}`,
+        `download ${entry.name} ${entry.marker}`,
+      );
+      assert.match(reply.text, new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`), entry.kind);
+      assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
+    }
+    assert.equal(calls, 0);
+  } finally {
+    if (previous === undefined) delete process.env.BRAVE_SEARCH_KEY;
+    else process.env.BRAVE_SEARCH_KEY = previous;
+  }
+});
+
+test("unresolved typos use optional local inference with Brave disabled across all six media types", async () => {
+  const previous = process.env.BRAVE_SEARCH_KEY;
+  delete process.env.BRAVE_SEARCH_KEY;
+  try {
+    const state = resolverState();
+    const inputs: string[] = [];
+    const requests = new Requests(
+      state as unknown as State,
+      () => ({ search: async () => [] }),
+      undefined,
+      {
+        suggest: async (task, input) => {
+          assert.equal(task, "title");
+          inputs.push(input);
+          return sixKinds.find((entry) => input.includes(entry.typo))?.name ?? null;
+        },
+      },
+    );
+    for (const [index, entry] of sixKinds.entries()) {
+      const reply = await requests.handle(
+        "telegram:42",
+        `typo-${index}`,
+        `download ${entry.typo} ${entry.marker}`,
+      );
+      assert.match(reply.text, new RegExp(`${entry.name} \\(2024, ${entry.kind}\\)`), entry.kind);
+      assert.match(reply.text, /Reply yes to confirm, or cancel\./, entry.kind);
+    }
+    assert.equal(inputs.length, sixKinds.length);
+  } finally {
+    if (previous !== undefined) process.env.BRAVE_SEARCH_KEY = previous;
+  }
+});
+
+test("unresolved input keeps a usable clarification or retry path on every inference failure", async () => {
+  const state = resolverState();
+  const provider = () => ({ search: async () => [] });
+  const ask = (requests: Requests, mid: string, text: string) =>
+    requests.handle("telegram:42", mid, text);
+
+  const offline = new Requests(state as unknown as State, provider, undefined, {
+    suggest: async () => null,
+  });
+  for (const [mid, text] of [
+    ["offline-1", "download zorblax movie"],
+    ["offline-2", "download zorblax comic"],
+  ]) {
+    const reply = await ask(offline, mid, text);
+    assert.match(reply.text, /No reliable match/);
+    assert.match(reply.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
+  }
+
+  const throws = new Requests(state as unknown as State, provider, undefined, {
+    suggest: async () => {
+      throw Error("AI_OFFLINE");
+    },
+  });
+  const crashed = await ask(throws, "throw-1", "download zorblax tv show");
+  assert.match(crashed.text, /No reliable match/);
+  assert.match(crashed.text, /\/lookup/);
+
+  for (const [index, bad] of [
+    "",
+    "   ",
+    "line\nbreak",
+    "x".repeat(121),
+    "bad\u0000output",
+    42,
+  ].entries()) {
+    const invalid = new Requests(state as unknown as State, provider, undefined, {
+      suggest: async () => bad as unknown as string,
+    });
+    const reply = await ask(invalid, `bad-${index}`, "download zorblax manga");
+    assert.match(reply.text, /No reliable match/);
+    assert.match(reply.text, /\/lookup/);
+    assert.ok(!reply.text.includes("Did you mean"), `bad output leaked: ${String(bad)}`);
+  }
+
+  const unmatched = new Requests(state as unknown as State, provider, undefined, {
+    suggest: async () => "Unknown Garbage",
+  });
+  const clarified = await ask(unmatched, "unmatched-1", "download zorblax comic");
+  assert.match(clarified.text, /No reliable match\. Did you mean "Unknown Garbage"\?/);
+  assert.match(clarified.text, /\/lookup/);
+
+  for (const [index, failure] of ["TMDB_CONFIG", "PROVIDER_DOWN"].entries()) {
+    const outage = new Requests(
+      state as unknown as State,
+      () => ({
+        search: async () => {
+          throw Error(failure);
+        },
+      }),
+      undefined,
+      {
+        suggest: async (_task, input) =>
+          input.includes("qntm hrb") ? "Quantum Harbor" : null,
+      },
+    );
+    const recovered = await ask(outage, `outage-${index}-ok`, "download qntm hrb movie");
+    assert.match(recovered.text, /Quantum Harbor \(2024, movie\)/);
+    assert.match(
+      recovered.text,
+      failure === "TMDB_CONFIG" ? /TMDB_CONFIG/ : /Metadata provider unavailable/,
+    );
+    const fallback = await ask(outage, `outage-${index}-miss`, "download zorblax comic");
+    assert.match(fallback.text, /No reliable match/);
+  }
+});
+
+function discoveryState() {
+  const dbQuery = async (sql: string) => {
+    const q = sql.replace(/\s+/g, " ").trim();
+    if (q.startsWith("select 1 from discovery_health")) return { rows: [], rowCount: 0 };
+    if (q.startsWith("insert into acquisition_budget")) return { rows: [{ used: 1 }], rowCount: 1 };
+    if (q.startsWith("insert into discovery_clock")) return { rows: [{ delay: 0 }], rowCount: 1 };
+    return { rows: [], rowCount: 1 };
+  };
+  return {
+    pool: {
+      query: async (sql: string) => {
+        const q = sql.replace(/\s+/g, " ").trim();
+        if (q.startsWith("select payload from search_cache")) return { rows: [], rowCount: 0 };
+        if (q.startsWith("insert into discovery_health"))
+          return { rows: [{ failures: 1 }], rowCount: 1 };
+        return { rows: [], rowCount: 1 };
+      },
+    },
+    tx: async (fn: (db: { query: typeof dbQuery }) => Promise<unknown>) =>
+      fn({ query: dbQuery }),
+  } as unknown as State;
+}
+
+test("discovery never runs local title inference when Brave is enabled, including provider outage", async () => {
+  const previousBrave = process.env.BRAVE_SEARCH_KEY;
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  const originalFetch = globalThis.fetch;
+  process.env.BRAVE_SEARCH_KEY = "test-brave-key";
+  delete process.env.PROWLARR_KEY;
+  const globalCalls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    globalCalls.push(String(input));
+    throw Error("UNEXPECTED_GLOBAL_FETCH");
+  }) as typeof fetch;
+  try {
+    const film = catalog.find((entry) => entry.id === "tmdb:1858");
+    assert.ok(film);
+    const target = { data: film, season: 1, units: [1] };
+    const seen: string[] = [];
+    const http: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      seen.push(url.href);
+      if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
+      if (url.hostname === "api.search.brave.com")
+        return Response.json({ web: { results: [] } });
+      throw Error("UNEXPECTED_PROVIDER");
+    };
+    const healthy = await new Discovery(discoveryState(), http).collect(
+      "resolver-literal",
+      target,
+      async () => true,
+    );
+    assert.deepEqual(globalCalls, []);
+    assert.ok(seen.some((url) => url.includes("api.search.brave.com")));
+    assert.ok(healthy.notes.some((note) => note.startsWith("web")));
+
+    const outageHttp: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
+      if (url.hostname === "api.search.brave.com") return new Response("down", { status: 503 });
+      throw Error("UNEXPECTED_PROVIDER");
+    };
+    const degraded = await new Discovery(discoveryState(), outageHttp).collect(
+      "resolver-outage",
+      target,
+      async () => true,
+    );
+    assert.deepEqual(globalCalls, []);
+    assert.ok(degraded.notes.some((note) => note.includes("RATE_LIMIT")));
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousBrave === undefined) delete process.env.BRAVE_SEARCH_KEY;
+    else process.env.BRAVE_SEARCH_KEY = previousBrave;
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
 });

@@ -6,7 +6,8 @@ import type { MoviePreferences } from "./movie-preferences";
 import { AnimeMetadata } from "./anime";
 import { Metadata, enrich, type MetadataProvider } from "./providers";
 import type { PoolClient } from "pg";
-import { isXkcd, label, sample, type Title } from "./catalog";
+import { isXkcd, label, normalize, parse, sample, type Kind, type Title } from "./catalog";
+import { LocalAI } from "./ai";
 import {
   MANGA_COLLECTION_LIMIT,
   mangaPublication,
@@ -152,6 +153,14 @@ function preferenceNotesFromLanguages(preference: MoviePreferences | undefined) 
     );
   return notes.map((note) => " · " + note).join("");
 }
+const kindQuery: Record<Kind, string> = {
+  movie: "movie",
+  tv: "tv show",
+  anime: "anime",
+  animeMovie: "anime movie",
+  comic: "comic",
+  manga: "manga",
+};
 const title = async (db: PoolClient, id: string): Promise<Title> =>
   (await db.query("select data from titles where id=$1", [id])).rows[0].data;
 export function metadataProvider(name: string): MetadataProvider {
@@ -190,7 +199,31 @@ export class Requests {
     private state: State,
     private provider: (name: string) => MetadataProvider = metadataProvider,
     private releases = new Releases(state),
+    private ai: Pick<LocalAI, "suggest"> = new LocalAI(),
   ) {}
+  private async interpretTitle(text: string): Promise<string | undefined> {
+    let hint: string | null;
+    try {
+      hint = await this.ai.suggest("title", text);
+    } catch {
+      return;
+    }
+    if (typeof hint !== "string") return;
+    const value = hint
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, "")
+      .trim();
+    if (!value || value.length > 120) return;
+    if (
+      Array.from(value).some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })
+    )
+      return;
+    if (normalize(value) === normalize(text)) return;
+    return value;
+  }
   private async prepareSeason(id: string, season: number) {
     try {
       await this.releases.refresh(id, season);
@@ -417,18 +450,36 @@ export class Requests {
           .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
           .trim();
     const contextual = next || more || ((explicit || one || qualifier) && !clean);
-    const items =
+    let items =
       selected ??
       (contextual
         ? ctx.current
           ? [await title(db, ctx.current)]
           : []
         : await this.state.search(db, clean));
+    let suggestion: string | undefined;
+    if (!items.length && !selected && !contextual && clean) {
+      const hint = await this.interpretTitle(clean);
+      if (hint) {
+        suggestion = hint;
+        const parsed = parse(clean);
+        const retry = [
+          hint,
+          parsed.kind ? kindQuery[parsed.kind] : "",
+          parsed.year !== undefined ? String(parsed.year) : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        items = await this.state.search(db, retry);
+      }
+    }
     if (!items.length)
       return {
         text: contextual
           ? "Confirm a title first."
-          : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+          : suggestion
+            ? `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.`
+            : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
       };
     const choices: Offer[] = [],
       lines: string[] = [];
