@@ -296,6 +296,70 @@ export class Pipeline {
           );
           await this.state.event("NOTIFICATION_FAILED", id, "messaging");
         });
+    const partial = (
+      await this.state.pool.query(
+        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
+        [channel],
+      )
+    ).rows;
+    for (const { id } of partial)
+      await this.state
+        .tx(async (db) => {
+          const r = (
+            await db.query(
+              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) for update of r skip locked",
+              [id],
+            )
+          ).rows[0];
+          if (!r) return;
+          const rows = (
+            await db.query(
+              "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+              [r.title, r.season, r.units],
+            )
+          ).rows as { unit: number; state: string }[];
+          const available = rows
+            .filter((row) => row.state === "available")
+            .map((row) => Number(row.unit))
+            .sort((a, b) => a - b);
+          const gaps = (r.units as number[])
+            .filter((unit) => !available.includes(unit))
+            .sort((a, b) => a - b);
+          if (available.length === 0 || gaps.length === 0) return;
+          const prior = (
+            await db.query(
+              "select code from events where trace=$1 and code like 'PARTIAL_NOTIFIED:%' order by id desc limit 1",
+              [id],
+            )
+          ).rows[0];
+          const announced = prior
+            ? new Set(
+                String(prior.code)
+                  .slice("PARTIAL_NOTIFIED:".length)
+                  .split(",")
+                  .filter(Boolean)
+                  .map(Number),
+              )
+            : new Set<number>();
+          const fresh = available.filter((unit) => !announced.has(unit));
+          if (fresh.length === 0) return;
+          const body =
+            `${r.data.name} (${r.data.year}) partially available · new ${fresh.join(", ")}` +
+            ` · readable ${available.join(", ")} · gaps ${gaps.join(", ")}`;
+          if (r.actor !== "local") {
+            if (!this.notify) return;
+            await this.notify(r.actor, body, id);
+          }
+          const coverage = `PARTIAL_NOTIFIED:${available.join(",")}`;
+          await db.query("insert into events(trace,code) values($1,$2)", [id, coverage]);
+        })
+        .catch(async () => {
+          await this.state.pool.query(
+            "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
+            [id],
+          );
+          await this.state.event("NOTIFICATION_FAILED", id, "messaging");
+        });
   }
   async run(once: boolean) {
     const acquisition = new Acquisition(this.state, this.storage);
