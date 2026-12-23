@@ -380,34 +380,30 @@ test("rejects unsafe archive shapes, bad pages and decompression bombs while pre
   await assert.rejects(inspectBook(cbz({ "001.jpg": Buffer.alloc(2 * mib) }, 6)), /UNSAFE_ARCHIVE/);
 });
 
-test("bounds ordinary books at 128 MiB and authenticated English manga at 320 MiB with scaled anti-bomb caps", async () => {
-  assert.equal(bookArchiveLimit(false), 128 * mib);
-  assert.equal(bookArchiveLimit(true), 320 * mib);
+test("books have no total-size ceiling while archive structure stays bounded", async () => {
+  assert.equal(bookArchiveLimit(false), Number.MAX_SAFE_INTEGER);
+  assert.equal(bookArchiveLimit(true), Number.MAX_SAFE_INTEGER);
   assert.equal(BOOK_LIMIT.maxEntryBytes, 16 * mib);
   assert.equal(BOOK_LIMIT.maxRatio, 150);
-  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, 192 * mib);
-  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, 330 * mib);
-  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, 480 * mib);
+  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
   assert.throws(() => bookLimits(0, true), /ARCHIVE_LIMIT/);
-  assert.throws(() => bookLimits(128 * mib + 1, false), /ARCHIVE_LIMIT/);
-  assert.equal(bookLimits(128 * mib + 1, true).maxExpandedBytes, Math.floor((128 * mib + 1) * 1.5));
-  assert.throws(() => bookLimits(320 * mib + 1, true), /ARCHIVE_LIMIT/);
+  assert.equal(bookLimits(128 * mib + 1, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(bookLimits(320 * mib + 1, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
 
   const oversized = Buffer.alloc(128 * mib + 1);
   try {
-    await assert.rejects(normalizeBook(oversized, absolute, 1, true), /ARCHIVE_LIMIT/);
-    await assert.rejects(normalizeBook(oversized, onePiece, 1, false), /BAD_METADATA/);
     await assert.rejects(
-      normalizeBook(oversized, onePiece, 1, true),
+      inspectBook(oversized),
       (error: Error) => error.message !== "ARCHIVE_LIMIT",
     );
-    await assert.rejects(inspectBook(oversized), /ARCHIVE_LIMIT/);
   } finally {
     oversized.fill(0);
   }
 });
 
-test("grants allow 320 MiB only for explicitly sidecar-backed manga volumes and keep chapter coverage explicit", () => {
+test("grants have no book size ceiling and keep chapter coverage explicit", () => {
   const volume = {
     title: onePiece.id,
     year: onePiece.year,
@@ -423,10 +419,15 @@ test("grants allow 320 MiB only for explicitly sidecar-backed manga volumes and 
   };
   assert.equal(manifest([volume]).length, 1);
   assert.equal(manifest([{ ...volume, bytes: 320 * mib }]).length, 1);
-  assert.throws(() => manifest([{ ...volume, bytes: 320 * mib + 1 }]), /BAD_MANIFEST/);
-  assert.throws(() => manifest([{ ...volume, bytes: 200 * mib, sidecar: undefined }]), /BAD_MANIFEST/);
+  assert.equal(manifest([{ ...volume, bytes: 320 * mib + 1 }]).length, 1);
+  assert.equal(manifest([{ ...volume, bytes: 1024 * 1024 ** 2 }]).length, 1);
+  assert.equal(manifest([{ ...volume, bytes: 200 * mib, sidecar: undefined }]).length, 1);
+  assert.equal(
+    manifest([{ ...volume, kind: "comic", bytes: 200 * mib, sidecar: undefined }]).length,
+    1,
+  );
   assert.throws(
-    () => manifest([{ ...volume, kind: "comic", bytes: 200 * mib, sidecar: undefined }]),
+    () => manifest([{ ...volume, sidecar: "not-a-volume" }]),
     /BAD_MANIFEST/,
   );
   const [grant] = manifest([{ ...volume, unit: 2 }]);

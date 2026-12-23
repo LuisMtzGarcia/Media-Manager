@@ -76,9 +76,10 @@ test("comic volume sidecar grants map across verified issue ranges and unverifie
     () => manifest([{ ...grant, sidecar: "volume-../bad" }]),
     /BAD_MANIFEST/,
   );
-  assert.throws(
-    () => manifest([{ ...grant, bytes: 320 * 1024 ** 2 + 1 }]),
-    /BAD_MANIFEST/,
+  assert.equal(
+    manifest([{ ...grant, bytes: 320 * 1024 ** 2 + 1 }]).length,
+    1,
+    "books have no size ceiling",
   );
   const volumes = new Map([["walking-dead-tpb-v01", { first: 1, last: 6, number: 1 }]]);
   const [hit] = authorizedHits({ ...target, volumes }, [grant]);
@@ -109,9 +110,28 @@ test("comic volume sidecar grants map across verified issue ranges and unverifie
   });
   assert.equal(bookDecision(target, verdict, catalog).outcome, "review");
 
-  const unverified: Hit = {
+  // The listing states the exact requested run, so it is trusted as verified
+  // contents even though the catalog has no Vol. 3 entry.
+  const stated: Hit = {
     ...release,
     name: "The Walking Dead (2003) TPB Vol. 3 (collects #1-6).cbz",
+  };
+  const [statedVerdict] = decide(target, [stated]);
+  const statedOffer = bookOffer(target, stated, statedVerdict, false, catalog);
+  assert.ok(statedOffer);
+  assert.deepEqual(statedOffer.plan.coverage, units);
+  assert.deepEqual(statedOffer.plan.volume, {
+    number: 3,
+    first: 1,
+    last: 6,
+    edition: "listing-tpb-1-6",
+  });
+  assert.equal(bookDecision(target, statedVerdict, catalog).outcome, "review");
+
+  // A listing that states a different range stays rejected.
+  const unverified: Hit = {
+    ...release,
+    name: "The Walking Dead (2003) TPB Vol. 3 (collects #1-5).cbz",
   };
   const [unverifiedVerdict] = decide(target, [unverified]);
   assert.equal(bookOffer(target, unverified, unverifiedVerdict, false, catalog), undefined);

@@ -7,28 +7,29 @@ import type { Title } from "./catalog";
 import { component } from "./storage";
 
 export const BOOK_MIB = 1024 ** 2;
+// Books have no total-size ceiling. Per-entry, entry-count and ratio limits
+// still bound memory while inspecting archives.
 export const BOOK_LIMIT = {
   maxEntries: 500,
   maxEntryBytes: 16 * BOOK_MIB,
   maxXmlChars: 65536,
   maxXmlBytes: 256 * 1024,
   maxRatio: 150,
-  ordinaryBytes: 128 * BOOK_MIB,
-  mangaVolumeBytes: 320 * BOOK_MIB,
-  ordinaryExpandedBytes: 192 * BOOK_MIB,
-  mangaVolumeExpandedBytes: 480 * BOOK_MIB,
+  ordinaryBytes: Number.MAX_SAFE_INTEGER,
+  mangaVolumeBytes: Number.MAX_SAFE_INTEGER,
+  ordinaryExpandedBytes: Number.MAX_SAFE_INTEGER,
+  mangaVolumeExpandedBytes: Number.MAX_SAFE_INTEGER,
 } as const;
 
-export function bookArchiveLimit(mangaVolume = false) {
-  return mangaVolume ? BOOK_LIMIT.mangaVolumeBytes : BOOK_LIMIT.ordinaryBytes;
+export function bookArchiveLimit(_mangaVolume = false) {
+  return Number.MAX_SAFE_INTEGER;
 }
 
-export function bookLimits(dataLength: number, mangaVolume = false) {
-  if (!Number.isSafeInteger(dataLength) || dataLength <= 0 || dataLength > bookArchiveLimit(mangaVolume))
+export function bookLimits(dataLength: number, _mangaVolume = false) {
+  if (!Number.isSafeInteger(dataLength) || dataLength <= 0)
     throw Error("ARCHIVE_LIMIT");
-  const cap = mangaVolume ? BOOK_LIMIT.mangaVolumeExpandedBytes : BOOK_LIMIT.ordinaryExpandedBytes;
   const maxExpandedBytes = Math.min(
-    cap,
+    Number.MAX_SAFE_INTEGER,
     Math.max(BOOK_LIMIT.ordinaryExpandedBytes, Math.floor((dataLength * 3) / 2)),
   );
   return {

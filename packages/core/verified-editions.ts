@@ -84,7 +84,11 @@ export type VerifiedEditionSeries = z.infer<typeof seriesSchema>;
 export type VerifiedEditionSource = z.infer<typeof sourceSchema>;
 export type VerifiedEditionInput = z.infer<typeof editionSchema>;
 export type ComicCollectionKind = NonNullable<VerifiedEditionInput["collection"]>;
-export type ParsedComicCollectionRelease = { kind?: ComicCollectionKind; volume?: number };
+export type ParsedComicCollectionRelease = {
+  kind?: ComicCollectionKind;
+  volume?: number;
+  issues?: number[];
+};
 
 export function validateVerifiedEditionCatalog(
   input: unknown,
@@ -304,14 +308,60 @@ const VOLUME_PATTERNS: readonly RegExp[] = [
   /\btpb\s*#?0*(\d{1,4})(?!\d)/i,
 ];
 
+const MAX_LISTED_ISSUES = 500;
+const ISSUE_CLAUSE =
+  /\bcollect(?:s|ing)?\s+(?:issues?\s*)?((?:#\s*)?\d{1,4}(?:\s*[-~]\s*(?:#\s*)?\d{1,4})?(?:\s*(?:,|&|\+|\band\b)\s*(?:#\s*)?\d{1,4}(?:\s*[-~]\s*(?:#\s*)?\d{1,4})?)*)/gi;
+const ISSUE_RANGE = /#\s*0*(\d{1,4})\s*[-~]\s*#?\s*0*(\d{1,4})(?!\d)/g;
+
+function addIssueRange(units: Set<number>, rawFirst: string, rawLast?: string) {
+  const first = Number(rawFirst);
+  const last = rawLast === undefined ? first : Number(rawLast);
+  if (
+    !Number.isSafeInteger(first) ||
+    !Number.isSafeInteger(last) ||
+    first < 1 ||
+    last < first ||
+    last > 99999 ||
+    last - first > MAX_LISTED_ISSUES
+  )
+    return false;
+  for (let unit = first; unit <= last; unit++) {
+    units.add(unit);
+    if (units.size > MAX_LISTED_ISSUES) return false;
+  }
+  return true;
+}
+
+// Parse issue numbers explicitly stated by a GetComics listing: "collects #1-5",
+// "collects issues #1, #3-5", or a standalone range like "#1-5". Returns
+// undefined when no explicit list is present or the list is unsafe.
+function listedIssues(rest: string): number[] | undefined {
+  const units = new Set<number>();
+  let invalid = false;
+  for (const match of rest.matchAll(new RegExp(ISSUE_CLAUSE.source, "gi"))) {
+    const segment = match[1] ?? "";
+    for (const token of segment.matchAll(/(?:#\s*)?0*(\d{1,4})(?:\s*[-~]\s*(?:#\s*)?0*(\d{1,4}))?/g)) {
+      if (!addIssueRange(units, token[1] as string, token[2])) invalid = true;
+    }
+  }
+  for (const match of rest.matchAll(new RegExp(ISSUE_RANGE.source, "g"))) {
+    if (!addIssueRange(units, match[1] as string, match[2])) invalid = true;
+  }
+  if (invalid || !units.size) return undefined;
+  return [...units].sort((a, b) => a - b);
+}
+
+function stripListedIssues(text: string) {
+  return text
+    .replace(new RegExp(ISSUE_CLAUSE.source, "gi"), " ")
+    .replace(new RegExp(ISSUE_RANGE.source, "g"), " ");
+}
+
 // Remove only tokens that are explicitly part of a collection release identity
 // (marker, volume, year, neutral media tag). Anything else is an unverified
 // edition/run claim and must not be silently accepted.
 function collectionResidual(text: string) {
-  let value = text.replace(
-    /\bcollects?\s*#?\s*\d{1,5}(?:\s*[-~]\s*#?\s*\d{1,5})?/gi,
-    " ",
-  );
+  let value = stripListedIssues(text);
   for (const pattern of VOLUME_PATTERNS) {
     value = value.replace(new RegExp(pattern.source, "gi"), " ");
   }
@@ -339,10 +389,11 @@ function collectionBoundary(rest: string) {
 }
 
 // A collected edition is only a candidate when its exact series identity is
-// explicit and any edition marker is unambiguous. Printed claims such as
-// "collects #1-6" are never parsed or trusted here. A TPB/GN/unique collected
-// release may omit the volume marker only when the verified catalog resolves it
-// uniquely (see verifiedComicCollection).
+// explicit and any edition marker is unambiguous. Issue numbers explicitly
+// listed by GetComics ("collects #1-5", "#1-5") are returned as `issues` and
+// trusted as that listing's contents when they match the requested run. A
+// TPB/GN/unique collected release may omit the volume marker only when the
+// verified catalog resolves it uniquely (see verifiedComicCollection).
 export function parseComicCollectionRelease(
   title: Pick<Title, "name" | "year" | "kind" | "aliases">,
   raw: string,
@@ -396,13 +447,23 @@ export function parseComicCollectionRelease(
     }
   }
   if (volumes.size > 1) return;
+  const issues = listedIssues(rest);
+  const issueTextPresent = stripListedIssues(rest) !== rest;
+  if (issueTextPresent && !issues) return;
+  // A single bare "#1" stays an individual issue listing, not a collection.
+  if (issues && issues.length === 1 && !/\bcollect(?:s|ing)?\b/i.test(rest)) {
+    const hasRange =
+      new RegExp(ISSUE_RANGE.source, "g").test(rest) &&
+      [...rest.matchAll(new RegExp(ISSUE_RANGE.source, "g"))].length > 0;
+    if (!hasRange) return;
+  }
   const kind = kinds[0];
   const volume = volumes.size === 1 ? [...volumes][0] : undefined;
   const boundary = collectionBoundary(rest);
   if (kind === undefined && volume === undefined) {
-    // Markerless one-shot/graphic-novel listing: require an explicit year and
-    // no extra edition/run words. The catalog must have exactly one collection.
-    if (!/\b(?:19|20)\d{2}\b/.test(rest)) return;
+    // Markerless listing: explicit issue numbers or an explicit year with no
+    // extra edition/run words. The catalog must resolve a missing volume.
+    if (!issues?.length && !/\b(?:19|20)\d{2}\b/.test(rest)) return;
     if (collectionResidual(rest) !== "") return;
   } else {
     if (collectionResidual(rest.slice(0, boundary)) !== "") return;
@@ -411,6 +472,7 @@ export function parseComicCollectionRelease(
   return {
     ...(kind ? { kind } : {}),
     ...(volume !== undefined ? { volume } : {}),
+    ...(issues?.length ? { issues } : {}),
   };
 }
 
