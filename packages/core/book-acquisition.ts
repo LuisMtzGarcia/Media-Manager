@@ -95,6 +95,7 @@ export function isBookPlan(value: unknown): value is BookPlan {
 }
 
 const MAX_PACK_BYTES = 64 * 1024 ** 3;
+const MAX_PACK_DEPTH = 3;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
@@ -997,7 +998,8 @@ function managedPackFile(
     const canonical = canonicalBookFile(file.name);
     if (!canonical || canonical.length > 480) throw Error("BAD_MANIFEST");
     const parts = canonical.split("/");
-    if (!parts.length || parts.some((part) => !part) || parts.length > 2) throw Error("BAD_MANIFEST");
+    if (!parts.length || parts.some((part) => !part) || parts.length > MAX_PACK_DEPTH)
+      throw Error("BAD_MANIFEST");
     try {
       for (const part of parts) component(part);
     } catch {
@@ -1036,15 +1038,21 @@ function managedPackFile(
   const flat = entries.every((entry) => entry.parts.length === 1);
   const rooted =
     !!rootName &&
-    entries.every((entry) => entry.parts.length === 2 && entry.parts[0] === rootName);
+    entries.every(
+      (entry) =>
+        entry.parts.length >= 2 &&
+        entry.parts.length <= MAX_PACK_DEPTH &&
+        entry.parts[0] === rootName,
+    );
   if (!flat && !rooted) throw Error("BAD_MANIFEST");
   const expectedParts = expected.split("/");
   let matches: typeof entries;
   if (flat) {
     matches = entries.filter((entry) => entry.canonical === expected);
   } else {
-    if (expectedParts.length !== 1 || expectedParts.some((part) => !part)) throw Error("BAD_MANIFEST");
-    matches = entries.filter((entry) => entry.parts[1] === expected);
+    if (expectedParts.length !== 1 || expectedParts.some((part) => !part))
+      throw Error("BAD_MANIFEST");
+    matches = entries.filter((entry) => entry.parts.at(-1) === expected);
   }
   if (matches.length !== 1) throw Error("BAD_MANIFEST");
   const selected = matches[0].file;
