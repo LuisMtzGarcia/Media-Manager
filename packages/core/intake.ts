@@ -390,7 +390,7 @@ export async function bind(
       ? sidecar.slice(7)
       : undefined;
   if (edition && !/^[A-Za-z0-9._-]{1,90}$/.test(edition)) throw Error("BAD_MANIFEST");
-  const volume = edition
+  let volume = edition
     ? (
         await state.pool.query(
           a.data.kind === "comic"
@@ -400,6 +400,34 @@ export async function bind(
         )
       ).rows[0]
     : undefined;
+  // GetComics-stated collection runs are accepted from the approved plan even
+  // without a verified catalog row. Only approval-backed listing editions with
+  // a matching encoded range qualify; all wrong-run checks still apply below.
+  const listed = a.data.kind === "comic" ? approval?.volume : undefined;
+  const listing =
+    listed && edition && listed.edition === edition
+      ? /^listing-(?:tpb|omnibus|compendium|hardcover|collection)-(\d+)-(\d+)$/.exec(edition)
+      : null;
+  if (
+    !volume &&
+    listed &&
+    listing &&
+    Number.isSafeInteger(listed.number) &&
+    listed.number > 0 &&
+    Number.isSafeInteger(listed.first) &&
+    Number.isSafeInteger(listed.last) &&
+    listed.first >= 0 &&
+    listed.last >= listed.first &&
+    listed.last - listed.first <= 500 &&
+    listing[1] === String(listed.first) &&
+    listing[2] === String(listed.last)
+  ) {
+    volume = {
+      volume_number: listed.number,
+      first_unit: listed.first,
+      last_unit: listed.last,
+    };
+  }
   if ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume))
     throw Error("VOLUME_REQUIRED");
   const source = {
@@ -484,12 +512,24 @@ export async function bind(
             throw Error("SEARCH_CHANGED");
         }
         const requested = new Set<number>(consent.units);
+        if (
+          a.data.kind === "comic" &&
+          (!requested.size ||
+            [...requested].some(
+              (unit) =>
+                !Number.isSafeInteger(unit) || unit < stated.first || unit > stated.last,
+            ))
+        )
+          throw Error("COVERAGE_NOT_REQUESTED");
         const extras = Array.from(
           { length: stated.last - stated.first + 1 },
           (_, i) => stated.first + i,
         ).filter((n) => !requested.has(n));
         if (extras.length) {
-          if (!consent.pack || !consent.release.extra) throw Error("COVERAGE_NOT_REQUESTED");
+          // Collections cover the requested run and may include extra issues;
+          // manga volumes still require explicit pack consent for extras.
+          if (a.data.kind !== "comic" && (!consent.pack || !consent.release.extra))
+            throw Error("COVERAGE_NOT_REQUESTED");
           // Record permitted chapters for reuse, without creating requests or changing anyone's reading progress.
           await db.query(
             "insert into assets(title,season,unit,state) select $1,$2,n,'needs_source' from unnest($3::int[]) n on conflict do nothing",
