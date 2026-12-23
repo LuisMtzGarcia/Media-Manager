@@ -4,7 +4,7 @@ import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
 import { details, rss } from "../packages/core/listings";
-import { decide, type Hit } from "../packages/core/selection";
+import { decide, mangaUnitQueries, queries, type Hit } from "../packages/core/selection";
 import { digest } from "../packages/core/state";
 import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
 
@@ -1211,6 +1211,90 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
     );
     assert.ok(expiredVerdict);
     assert.ok(bookOffer(target, expiredVerdict.hit, expiredVerdict, false, catalogEditions));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("chapter-number Nyaa queries find a bare-number chapter and map requested unit 121", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const units = Array.from({ length: 23 }, (_, index) => 121 + index);
+    const target = { data: title, season: 1, units, mangaCollection: true, attempt: 0 };
+    const firstQueries = queries(target);
+    assert.ok(firstQueries.includes("Kagurabachi 121"));
+    assert.equal(firstQueries.filter((query) => /^Kagurabachi \d+$/.test(query)).length, 6);
+    assert.ok(!firstQueries.includes("Kagurabachi 127"));
+    const secondQueries = queries({ ...target, attempt: 1 });
+    assert.ok(secondQueries.includes("Kagurabachi 127"));
+    assert.ok(!secondQueries.includes("Kagurabachi 121"));
+    const covered = new Set<number>();
+    for (let attempt = 0; attempt < 4; attempt++)
+      for (const query of mangaUnitQueries({ ...target, attempt }))
+        covered.add(Number(query.split(" ").at(-1)));
+    assert.deepEqual(
+      [...covered].sort((a, b) => a - b),
+      units,
+    );
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Kagurabachi 121")
+          return new Response(
+            anthologyRss([
+              { id: 9601, name: "Kagurabachi 121", hash: "1".repeat(40) },
+              { id: 9602, name: "[Group] Kagurabachi 121 [English]", hash: "2".repeat(40) },
+              { id: 9603, name: "Other Series 121", hash: "3".repeat(40) },
+            ]),
+            { status: 200 },
+          );
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      if (url.pathname === "/view/9601" || url.pathname === "/view/9602")
+        return new Response(
+          '<div class="torrent-file-list"><ul><li>Kagurabachi 121.cbz (7.1 MiB)</li></ul></div>',
+          { status: 200 },
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const result = await d.collect("chapter-unit-flow", target, async () => true);
+    const listing = requests.filter((href) => new URL(href).pathname === "/");
+    const queried = listing.map((href) => new URL(href).searchParams.get("q"));
+    assert.ok(queried.includes("Kagurabachi 121"));
+    assert.ok(listing.length <= 24 + 2 * 4, "listing cap exceeded");
+    const hit = result.hits.find((entry) => entry.provider === "nyaa" && entry.ref === "/view/9601");
+    assert.ok(hit);
+    assert.deepEqual(hit.files, ["Kagurabachi 121.cbz (7.1 MiB)"]);
+    const ranked = decide(target, result.hits);
+    const verdict = ranked.find((entry) => entry.hit.ref === "/view/9601");
+    assert.ok(verdict);
+    assert.equal(verdict.outcome, "review");
+    assert.deepEqual(verdict.units, [121]);
+    const decision = bookDecision(target, verdict);
+    assert.equal(decision.outcome, "review");
+    assert.deepEqual(decision.units, [121]);
+    const wrong = ranked.find((entry) => entry.hit.ref === "/view/9603");
+    assert.ok(wrong);
+    assert.equal(wrong.outcome, "reject");
+    assert.ok(wrong.reasons.includes("different title"));
+    const outside = decide(target, [
+      {
+        ...hit,
+        ref: "/view/9699",
+        infoHash: "9".repeat(40),
+        name: "Kagurabachi 120",
+        files: undefined,
+      },
+    ])[0];
+    assert.ok(outside);
+    assert.deepEqual(outside.units, []);
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;

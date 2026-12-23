@@ -161,7 +161,7 @@ export function fileChapter(t: Title, file: string) {
         end = i + 3;
       } else {
         const bare = next.match(/^#?(\d{1,5})$/);
-        if (!bare) return undefined;
+        if (!bare || /^(?:19|20)\d{2}$/.test(bare[1])) return undefined;
         unit = Number(bare[1]);
       }
       if (!Number.isSafeInteger(unit) || unit < 1 || unit > 100000) return undefined;
@@ -171,7 +171,8 @@ export function fileChapter(t: Title, file: string) {
           (token) =>
             /^(?:part|pt)\.?$/i.test(token) ||
             /^(?:part|pt)\.?\d+/i.test(token) ||
-            /^(?:bonus|extra|extras|special|variant|omnibus)$/i.test(token),
+            /^(?:bonus|extra|extras|special|variant|omnibus)$/i.test(token) ||
+            (/^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token)),
         )
       )
         return undefined;
@@ -239,6 +240,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
         numberToken = following.replace(/[,;:)\]]+$/g, "").replace(/\.+$/g, "");
         tailStart = index + 2;
       } else if (/^#?\d+(?:\.\d+)?(?:[-~]\d+)?$/.test(first)) {
+        if (/^#?(?:19|20)\d{2}$/.test(first)) return;
         marker = "chapter";
         numberToken = first;
         tailStart = index + 1;
@@ -257,6 +259,15 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
           canonical,
         };
       if (tokens.slice(tailStart).some(isUnsupportedTail)) return;
+      if (
+        tokens
+          .slice(tailStart)
+          .some(
+            (token) =>
+              /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
+          )
+      )
+        return;
       return { kind: marker, number: whole, canonical };
     }
   }

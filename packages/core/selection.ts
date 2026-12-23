@@ -46,6 +46,7 @@ export type Target = {
   editions?: MangaEditionMapping[];
   mangaCollection?: boolean;
   availableUnits?: number[];
+  attempt?: number;
 };
 export type Hit = {
   provider: string;
@@ -121,6 +122,35 @@ function movieTitleVariant(name: string) {
     .trim();
 }
 
+export const MANGA_UNIT_QUERY_LIMIT = 6;
+
+// Plain-number Nyaa chapter uploads (for example "Kagurabachi 121") are not
+// matched by the generic title/alias queries. Search a bounded, attempt-rotated
+// slice of requested units per discovery pass so later missing chapters are
+// covered over retries without exhausting the shared daily request budget.
+export function mangaUnitQueries(target: Target) {
+  if (target.data.kind !== "manga") return [];
+  const available = new Set(target.availableUnits ?? []);
+  const units = [
+    ...new Set(
+      target.units.filter(
+        (unit) => Number.isSafeInteger(unit) && unit > 0 && unit <= 100000 && !available.has(unit),
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  if (!units.length) return [];
+  const limit = Math.min(MANGA_UNIT_QUERY_LIMIT, units.length);
+  const rawAttempt = target.attempt;
+  const attempt =
+    Number.isSafeInteger(rawAttempt) && (rawAttempt as number) > 0 ? (rawAttempt as number) : 0;
+  const offset = (attempt * limit) % units.length;
+  const name = target.data.name.replace(/\s+/g, " ").trim().slice(0, 120);
+  if (!name) return [];
+  const slice: number[] = [];
+  for (let index = 0; index < limit; index++) slice.push(units[(offset + index) % units.length]);
+  return slice.map((unit) => (name + " " + unit).replace(/\s+/g, " ").trim().slice(0, 160));
+}
+
 export function queries(target: Target) {
   const { data: t, season, units } = target;
   const n = Math.min(...units),
@@ -165,6 +195,7 @@ export function queries(target: Target) {
     ...aliases.map((a) => [a, ""]),
     ...suffix.slice(3).map((x) => [t.name, x]),
     ...aliases.map((a) => [a, suffix[0]]),
+    ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
   ];
   return [...new Set(list.map(([a, b]) => (a + " " + b).replace(/\s+/g, " ").trim().slice(0, 160)))];
 }
@@ -709,7 +740,7 @@ function inspect(target: Target, h: Hit): Verdict {
         if (!h.language) reasons.push("verify English pages");
         const prefix = name
           .split(
-            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[/i,
+            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
           )[0]
           .replace(/\b(?:digital|colored|coloured|edition|scan|scanlation)\b/gi, " ");
         if (!aliases.includes(normalize(prefix))) bad("possible spin-off");
