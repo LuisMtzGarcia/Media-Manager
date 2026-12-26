@@ -25,4 +25,6 @@ Module._load = function (req, ...rest) {
   return origLoad.call(this, req, ...rest);
 };
 globalThis.fetch = async () => { throw Error("READINESS_NETWORK_BLOCKED"); };
+globalThis.__READINESS_ISOLATION_ACTIVE__ = true;
+globalThis.__READINESS_PG_PORT__ = target;
 module.exports = { IsolatedPool };
