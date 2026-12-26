@@ -36,6 +36,7 @@ type DiscoveryRow = {
   priority: number;
   attempt: number;
   rejected: boolean;
+  reject_source?: string | null;
   accepted: boolean;
   pack: boolean;
 };
@@ -218,6 +219,7 @@ class MemoryState {
             priority: row.priority,
             attempt,
             rejected: false,
+            reject_source: null,
             accepted: false,
             pack: false,
           });
@@ -329,6 +331,32 @@ class MemoryState {
         )
         .slice(0, 2);
       return this.ok(rows);
+    }
+    if (lower.startsWith("update discoveries set rejected=true,reject_source='auto'")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row) return this.ok([], 0);
+      row.rejected = true;
+      row.reject_source = "auto";
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update discoveries set rejected=true,reject_source='user'")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row) return this.ok([], 0);
+      row.rejected = true;
+      row.reject_source = "user";
+      row.accepted = false;
+      row.pack = false;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update discoveries set rejected=false,reject_source=null")) {
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== String(p[0]) || row.reject_source !== "auto") continue;
+        row.rejected = false;
+        row.reject_source = null;
+        count++;
+      }
+      return this.ok([], count);
     }
     if (
       lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false") ||

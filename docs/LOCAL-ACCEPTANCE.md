@@ -38,6 +38,18 @@ Run the [disposable database procedure](LOCAL-SETUP.md#disposable-request-and-te
 
 The tests exercise simultaneous replay, isolation between actors, delayed replies, crash recovery, failed volume verification and notification retry. The search test selects the numbered 2013 comic choice after indicating the media kind. It confirms two searches sharing three missing assets. Test IDs replace retired demo IDs. Existing TV availability and a source row for the retry test are synthetic setup. This group does not demonstrate a real acquisition, a catalog miss, or a Redis restart.
 
+## Movie and episode regression group
+
+Run from the isolated checkout with the tools on PATH as described in the [runbook](LOCAL-SETUP.md).
+
+```powershell
+pnpm.cmd run build
+if ($LASTEXITCODE) { throw 'Build failed' }
+node --test --test-concurrency=1 dist/tests/acquire.test.js dist/tests/quality-first.test.js dist/tests/post-transfer.test.js dist/tests/pipeline-manga-anime.test.js
+```
+
+Baseline had 41 passes and 9 failures. After correcting the in-memory SQL handlers, the independent run passed all 50 original test names with zero skips. The doubles now model missing subtitle preferences, distinguish automatic rejection from operator rejection, clear only automatic rejections on retry and retain file indices per season-pack hash. The season-pack check covers selective reuse. These tests do not query a live provider or exercise weekly polling against an actual indexer. No production behavior or acquisition check changed.
+
 ## Reproduced baseline failures
 
 This is the initial comparison, before fixes. The original PowerShell harness failed twice after its initialization banner, even though the standalone setup and two migrations succeeded. The two attempts exceeded 120 and 180 seconds. No leftover disposable cluster or listener was found after cleanup. The replacement uses bounded child processes without inherited database startup pipes and checks the role, port and data directory through the database client before any migration.

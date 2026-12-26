@@ -80,6 +80,7 @@ type DiscoveryRow = {
   decision: Record<string, unknown>;
   attempt: number;
   rejected: boolean;
+  reject_source?: string | null;
   accepted: boolean;
   pack: boolean;
   priority: number;
@@ -147,6 +148,7 @@ class MemoryDB {
   }[] = [];
   queries: string[] = [];
   locks = new Set<string>();
+  selections = new Map<string, Set<number>>();
 
   constructor() {
     this.titles.set(TITLE, {
@@ -556,12 +558,26 @@ class MemoryDB {
       row.accepted = true;
       return this.ok([], 1);
     }
+    if (low.startsWith("update discoveries set rejected=false,reject_source=null")) {
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== String(params[0]) || row.reject_source !== "auto") continue;
+        row.rejected = false;
+        row.reject_source = null;
+        count++;
+      }
+      return this.ok([], count);
+    }
     if (low.startsWith("update discoveries set rejected=true")) {
       const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
       if (!row) return this.ok([], 0);
       row.rejected = true;
-      row.accepted = false;
-      row.pack = false;
+      if (low.includes("reject_source='user'")) row.reject_source = "user";
+      else if (low.includes("reject_source='auto'")) row.reject_source = "auto";
+      if (low.includes("accepted=false")) {
+        row.accepted = false;
+        row.pack = false;
+      }
       return this.ok([], 1);
     }
     if (low.startsWith("delete from trusted_sources where actor=$1 and kind=$2 and identity=$3")) {
@@ -1321,6 +1337,16 @@ class MemoryDB {
         volume_number: (params[5] ?? null) as number | null,
         edition_id: (params[6] ?? null) as string | null,
       });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(this.selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return this.ok(indexes.map((file_index) => ({ file_index })), indexes.length);
+    }
+    if (low.startsWith("insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])")) {
+      const existing = this.selections.get(String(params[0])) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      this.selections.set(String(params[0]), existing);
       return this.ok([], 1);
     }
     throw Error("UNEXPECTED_SQL: " + sql);

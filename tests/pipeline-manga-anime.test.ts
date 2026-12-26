@@ -1642,6 +1642,10 @@ class MemoryDB {
       row.status = "cancelled";
       return this.ok([], 1);
     }
+    if (lower.startsWith("select subtitle_preference from requests where id=$1")) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      return request ? this.ok([{ subtitle_preference: null }], 1) : this.ok([], 0);
+    }
     throw Error(`unexpected synthetic SQL: ${sql}`);
   }
 }

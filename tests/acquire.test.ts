@@ -442,6 +442,10 @@ function syntheticDurableState(job: Job, title: Title) {
       });
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes("select subtitle_preference from requests where id=$1")) {
+      // No stored preference: intake falls back to English-only requirements.
+      return { rows: [{ subtitle_preference: null }], rowCount: 1 };
+    }
     throw Error("UNEXPECTED_SQL: " + sql);
   };
   const state = {
