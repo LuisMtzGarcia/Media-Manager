@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
+import { seedReadinessFixtures, FIXTURE_IDS } from "./readiness-fixtures";
 test("serialized duplicate messages, continuation, contextual season and actor isolation", async () => {
   const real = new State();
   await real.migrate();
@@ -11,10 +12,11 @@ test("serialized duplicate messages, continuation, contextual season and actor i
   await real.pool.query("create schema " + schema);
   const s = new State(schema);
   const actor = "test-" + crypto.randomUUID(),
-    r = new Requests(s);
+    r = new Requests(s, undefined, undefined, { suggest: async () => null });
   const ask = (mid: string, text: string) => r.handle(actor, mid, text);
   try {
     await s.migrate();
+    await seedReadinessFixtures(s);
     assert.equal((await s.pool.query("select current_schema()")).rows[0].current_schema, schema);
     assert.match((await ask("1", "Download Superior Spidermna")).text, /2023/);
     assert.equal((await ask("2", "yes")).request, undefined);
@@ -34,7 +36,7 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     assert.match((await ask("12", "Download Paper Comet chapter 1")).text, /Paper Comet/);
     await ask("13", "yes");
     assert.equal(
-      (await s.pool.query("select season from requests where actor=$1 and title='demo-manga'", [actor]))
+      (await s.pool.query("select season from requests where actor=$1 and title=$2", [actor, FIXTURE_IDS.paperComet]))
         .rows[0].season,
       1,
     );
@@ -60,7 +62,10 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       if (calls === 1) throw Error("test");
     });
     try {
-      const id = (await s.pool.query("select id from assets where title='demo' limit 1")).rows[0].id;
+      const id = (await s.pool.query("select id from assets where title=$1 limit 1", [FIXTURE_IDS.signalHarbor])).rows[0].id;
+      // Test-only authorization: one source row so process() reaches storage.verify.
+      await s.pool.query("insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'test-only',1,'{}'::jsonb)", [id, "test-only-" + id]);
+      await s.pool.query("update assets set state='retry' where id=$1", [id]);
       pipeline.storage.verify = async () => {
         throw Error("VOLUME_OFFLINE");
       };
@@ -69,7 +74,8 @@ test("serialized duplicate messages, continuation, contextual season and actor i
         (await s.pool.query("select state from assets where id=$1", [id])).rows[0].state,
         "retry",
       );
-      await s.pool.query("update assets set state='available' where title='demo'");
+      await s.pool.query("update assets set state='available' where title=$1", [FIXTURE_IDS.signalHarbor]);
+      await s.pool.query("update requests set notified=true where title=$1", [FIXTURE_IDS.harborLights]);
       pipeline.storage.verify = async () => ({ free: 1e11, total: 2e11 });
       await pipeline.deliver();
       assert.equal((await s.pool.query("select * from notices")).rowCount, 0);

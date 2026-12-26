@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { State } from "../packages/core/state";
+import { seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
   deliverReplies,
@@ -21,6 +22,7 @@ async function withSchema<T>(fn: (state: State) => Promise<T>): Promise<T> {
     await parent.pool.query("create schema " + schema);
     state = new State(schema);
     await state.migrate();
+    await seedReadinessFixtures(state);
     return await fn(state);
   } finally {
     try {

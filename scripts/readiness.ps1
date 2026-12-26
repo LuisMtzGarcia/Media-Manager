@@ -1,0 +1,22 @@
+# Thin front end: scripts/readiness.cjs owns all PG lifecycle. Prefers an
+# explicitly supplied -ToolsRoot, then this checkout's local .tools; no master
+# env script, no cwd dependence, no shared state.
+param([string]$ToolsRoot, [switch]$Keep, [string[]]$Tests)
+$ErrorActionPreference = "Stop"
+$root = (Resolve-Path "$PSScriptRoot/..").Path
+if (-not $ToolsRoot) {
+  $local = Join-Path $root ".tools"
+  if (Test-Path -LiteralPath "$local/pgsql/bin/initdb.exe" -PathType Leaf) { $ToolsRoot = $local }
+}
+if (-not $ToolsRoot -or -not (Test-Path -LiteralPath "$ToolsRoot/pgsql/bin/initdb.exe" -PathType Leaf)) { throw "Pass -ToolsRoot with bundled .tools (pgsql/bin/initdb.exe)" }
+$allowed = @("dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js")
+if ($Tests -and ($Tests | Where-Object { $_ -notin $allowed }).Count) { throw "Only allowlisted isolated tests may run" }
+$ToolsRoot = (Resolve-Path -LiteralPath $ToolsRoot).Path
+$nodeExe = Join-Path $ToolsRoot "node-v24.24.0-win-x64/node.exe"
+if (-not (Test-Path -LiteralPath $nodeExe -PathType Leaf)) { throw "Bundled node.exe not found" }
+$readiness = Join-Path $PSScriptRoot "readiness.cjs"
+$argsList = @($readiness, "--tools", $ToolsRoot)
+if ($Keep) { $argsList += "--keep" }
+if ($Tests) { $argsList += @("--tests", ($Tests -join ",")) }
+& $nodeExe @argsList
+if ($LASTEXITCODE) { throw "readiness failed: $LASTEXITCODE" }
