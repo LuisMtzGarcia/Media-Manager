@@ -545,6 +545,7 @@ function bareComicHeading(name: string, aliases: string[]) {
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
+    .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
     .replace(/[–—−]/g, "-")
     .replace(/[._]/g, " ")

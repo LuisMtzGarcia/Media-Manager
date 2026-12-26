@@ -778,6 +778,24 @@ test("real GetComics collections resolve with catalog-verified release years and
     parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN)"),
     { kind: "collection" },
   );
+  // The evidenced mojibake en-dash (U+00E2 U+20AC U+201C) parses identically.
+  assert.deepEqual(
+    parseComicCollectionRelease(justice, "Batman \u00e2\u20ac\u201c Digital Justice (1990)"),
+    {},
+  );
+  assert.deepEqual(
+    parseComicCollectionRelease(crash, "Iron Man \u00e2\u20ac\u201c Crash (1988, 2019) (GN)"),
+    { kind: "collection" },
+  );
+  // Conflicting series or a bare issue number stay rejected.
+  assert.equal(
+    parseComicCollectionRelease(justice, "Iron Man – Crash (1988, 2019) (GN)"),
+    undefined,
+  );
+  assert.equal(
+    parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN) #5"),
+    undefined,
+  );
 
   // Wrong-run, wrong-year, wrong-edition, colorized fan-made and multi-volume
   // claims stay blocked.

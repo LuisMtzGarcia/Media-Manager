@@ -773,7 +773,7 @@ test("book offers require exact single authorized-compatible chapters and direct
   assert.equal(mirrorlessOffer.plan.mirrors, undefined);
   assert.equal(bookDecision(comicTarget, mirrorlessVerdict).outcome, "review");
   for (const hit of [
-    comic("Signal Harbor #2 â€“ 3 (2026) (Digital)"),
+    comic("Signal Harbor #2 \u00e2\u20ac\u201c 3 (2026) (Digital)"),
     comic("Signal Harbor #1 (2026) (Digital)", { mirrors: [], ref: "/dls/not-detail/" }),
     comic("Signal Harbor #1 (2026) (Digital)", {
       mirrors: [],
@@ -4603,7 +4603,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
   const release: Hit = {
     provider: "getcomics",
     ref: "/dc/batman-digital-justice-1990/",
-    name: "Batman â€“ Digital Justice (1990)",
+    name: "Batman \u00e2\u20ac\u201c Digital Justice (1990)",
     issuer: "The Comic Guy",
     mirrors: ["direct:https://files.example.test/batman-digital-justice.cbr"],
     bytes: source.length,
@@ -4679,7 +4679,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   const release: Hit = {
     provider: "getcomics",
     ref: "/marvel/iron-man-crash-1988-2019-gn/",
-    name: "Iron Man â€“ Crash (1988, 2019) (GN)",
+    name: "Iron Man \u00e2\u20ac\u201c Crash (1988, 2019) (GN)",
     issuer: "The Comic Guy",
     mirrors: ["pixeldrain:IronMan1"],
     bytes: raw.length,
@@ -4827,7 +4827,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   const release: Hit = {
     provider: "getcomics",
     ref: "/marvel/daredevil-born-again-tpb-1987/",
-    name: "Daredevil â€“ Born Again (TPB) (1987)",
+    name: "Daredevil \u00e2\u20ac\u201c Born Again (TPB) (1987)",
     issuer: "The Comic Guy",
     bytes: source.length,
   };

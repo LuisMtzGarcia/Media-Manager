@@ -38,6 +38,16 @@ Run the [disposable database procedure](LOCAL-SETUP.md#disposable-request-and-te
 
 The tests exercise simultaneous replay, isolation between actors, delayed replies, crash recovery, failed volume verification and notification retry. The search test selects the numbered 2013 comic choice after indicating the media kind. It confirms two searches sharing three missing assets. Test IDs replace retired demo IDs. Existing TV availability and a source row for the retry test are synthetic setup. This group does not demonstrate a real acquisition, a catalog miss, or a Redis restart.
 
+## Book regressions and first complete offline repeat
+
+Run the [offline test commands](LOCAL-SETUP.md#offline-tests-with-generated-media) after the build. The focused group covers only `book-acquisition` and `book-monitor`. The full run also executes `comic-collection`.
+
+The baseline failed three GetComics acquisitions and two monitoring cases. The first revision passed the focused 62 tests using revised release names, but two original one-shots still failed. The accepted revision restores all four original strings as Unicode escapes. It handles the misdecoded en dash (U+00E2 U+20AC U+201C) in listing, selection and acquisition. The monitoring double now answers edition lookups. No production permission, content or checksum check was removed.
+
+The four original compiled examples from `838f032` passed unchanged against the rebuilt packages. These cover the issue range, two one-shots and the redirected TPB. The expanded collection assertions passed for a clean dash, the malformed dash, a conflicting series and an unexpected issue number. The focused group passed 62/62. These are controlled inputs. They establish no live download or Komga import.
+
+The full repeat covered all 64 compiled test files and all 586 original names. Both groups passed (80 + 506), with 15 failures resolved, zero regressions, missing names, skips, cancellations or pending tests. Type checking, build and lint exited 0. Biome reported 444 warnings and 1,112 informational diagnostics. The separate PostgreSQL group passed 5/5 again and left no new cluster. Recheck both groups after further changes.
+
 ## Movie and episode regression group
 
 Run from the isolated checkout with the tools on PATH as described in the [runbook](LOCAL-SETUP.md).

@@ -139,6 +139,7 @@ function stalled(progress: number, previous: number, since: Date, now = Date.now
 
 function releaseName(name: string) {
   return name
+    .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
     .replace(/[–—−]/g, "-")
     .replace(/[._]/g, " ")

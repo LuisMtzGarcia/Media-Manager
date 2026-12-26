@@ -6,6 +6,7 @@ const WRONG_LANGUAGE =
 
 export function normalizeListing(value: string) {
   return value
+    .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
     .replace(/[\p{Cc}\p{Cf}]/gu, " ")
     .replace(/[–—−]/g, "-")

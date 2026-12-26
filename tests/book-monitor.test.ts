@@ -1047,6 +1047,12 @@ class MemoryDB {
       monitor.error = null;
       return this.ok([], 1);
     }
+    if (
+      lower.startsWith("select id,format,language,quality,volume_number as volume") ||
+      lower.startsWith("select id,first_unit,last_unit,volume_number from editions")
+    ) {
+      return this.ok([], 0);
+    }
     throw Error("unexpected synthetic SQL: " + sql);
   }
 }
