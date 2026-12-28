@@ -163,14 +163,14 @@ class MemoryState {
       }
       return this.ok([], 1);
     }
-    if (lower.startsWith("select unit,state from assets")) {
+    if (lower.startsWith("select unit,state") && lower.includes("from assets")) {
       const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
       const rows = [...this.assets.values()]
         .filter(
           (row) =>
             row.title === title && row.season === season && units.includes(row.unit),
         )
-        .map(({ unit, state }) => ({ unit, state }));
+        .map(({ unit, state }) => ({ unit, state, last_error: null }));
       return this.ok(rows);
     }
     if (lower.startsWith("update follows set downloaded")) {

@@ -84,9 +84,8 @@ class ScheduleDb {
       return this.ok([], count);
     }
     if (
-      lower.startsWith(
-        "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
-      )
+      lower.startsWith("select unit,state") &&
+      lower.includes("from assets where title=$1 and season=$2 and unit=any($3::int[])")
     ) {
       const [id, season, units] = [
         String(params[0]),
@@ -96,7 +95,7 @@ class ScheduleDb {
       const rows = units
         .map((unit) => this.assets.get([id, season, unit].join("|")))
         .filter((row): row is { unit: number; state: string } => !!row)
-        .map((row) => ({ unit: row.unit, state: row.state }))
+        .map((row) => ({ unit: row.unit, state: row.state, last_error: null }))
         .sort((a, b) => a.unit - b.unit);
       return this.ok(rows);
     }
@@ -123,7 +122,7 @@ class ScheduleDb {
 }
 
 for (const state of ["held", "prestaged"]) {
-  test(`scheduleUnits creates a discovery-only search when an existing ${state} asset blocks the insert`, async () => {
+  test(`scheduleUnits reports an existing ${state} asset without creating a search`, async () => {
     const db = new ScheduleDb();
     db.assets.set("absolute|1|1", { unit: 1, state });
     const result = await scheduleUnits(
@@ -135,13 +134,11 @@ for (const state of ["held", "prestaged"]) {
       true,
       false,
     );
-    assert.equal(result.discover, true);
+    assert.equal(result.discover, false);
     assert.equal(result.status, "needs_source");
     assert.deepEqual(result.units, [1]);
-    assert.equal(db.searches.size, 1);
-    const search = db.searches.get(result.request as string);
-    assert.ok(search);
-    assert.equal(search.enabled, false);
+    assert.deepEqual(result.assets, [{ unit: 1, state, last_error: null }]);
+    assert.equal(db.searches.size, 0);
     assert.deepEqual(db.events, [{ trace: result.request, code: "CONFIRMED" }]);
   });
 }

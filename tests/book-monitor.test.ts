@@ -398,7 +398,10 @@ class MemoryDB {
       }
       return this.ok([], count);
     }
-    if (lower.startsWith("select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])")) {
+    if (
+      lower.startsWith("select unit,state") &&
+      lower.includes("from assets where title=$1 and season=$2 and unit=any($3::int[])")
+    ) {
       const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
       return this.ok(
         this.assets
@@ -407,7 +410,7 @@ class MemoryDB {
               asset.title === title && asset.season === season && units.includes(asset.unit),
           )
           .sort((a, b) => a.unit - b.unit)
-          .map((asset) => ({ unit: asset.unit, state: asset.state })),
+          .map((asset) => ({ unit: asset.unit, state: asset.state, last_error: null })),
       );
     }
     if (lower.startsWith("insert into searches(request) values($1)")) {

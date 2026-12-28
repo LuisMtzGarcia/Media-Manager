@@ -98,3 +98,87 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     await real.close();
   }
 });
+
+async function withSchema<T>(fn: (state: State) => Promise<T>): Promise<T> {
+  const parent = new State();
+  await parent.migrate();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    await seedReadinessFixtures(state);
+    return await fn(state);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema if exists " + schema + " cascade");
+    await parent.close();
+  }
+}
+
+test("requests report every asset state and never create a second download", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const ask = (actor: string, mid: string, text: string) => requests.handle(actor, mid, text);
+    const titleId = FIXTURE_IDS.signalHarbor;
+    const cases: Array<[string, RegExp, string | null]> = [
+      ["held", /on hold.*checksum/i, "CHECKSUM"],
+      ["queued", /downloading/i, null],
+      ["running", /downloading/i, null],
+      ["retry", /downloading/i, null],
+      ["published", /being added/i, null],
+      ["prestaged", /being added/i, null],
+      ["covered", /being added/i, null],
+      ["available", /already in library/i, null],
+    ];
+    for (const [assetState, expected, error] of cases) {
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error) values($1,1,1,$2,$3) on conflict(title,season,unit) do update set state=excluded.state,last_error=excluded.last_error",
+        [titleId, assetState, error],
+      );
+      const actor = "state-" + assetState;
+      const offer = await ask(actor, assetState + "-offer", "Download Signal Harbor issue 1");
+      assert.match(offer.text, /Signal Harbor/, assetState);
+      const reply = await ask(actor, assetState + "-yes", "yes");
+      assert.match(reply.text, expected, assetState);
+      assert.ok(!/already processing/i.test(reply.text), assetState);
+      if (assetState === "held") assert.ok(!/CHECKSUM/.test(reply.text), "plain hold reason");
+      assert.ok(reply.request, assetState);
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from searches s join requests r on r.id=s.request where r.actor=$1",
+          [actor],
+        )).rows[0].n,
+        0,
+        assetState + " must not create a search",
+      );
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from assets where title=$1", [titleId])).rows[0].n,
+        1,
+        assetState + " must not create a second asset",
+      );
+    }
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values($1,1,1,'queued',null) on conflict(title,season,unit) do update set state='queued',last_error=null",
+      [titleId],
+    );
+    for (const actor of ["queued-a", "queued-b"]) {
+      await ask(actor, actor + "-offer", "Download Signal Harbor issue 1");
+      const reply = await ask(actor, actor + "-yes", "yes");
+      assert.match(reply.text, /downloading/i, actor);
+      assert.ok(reply.request, actor);
+    }
+    assert.equal(
+      (await state.pool.query(
+        "select count(*)::int n from requests where title=$1 and actor in ('queued-a','queued-b')",
+        [titleId],
+      )).rows[0].n,
+      2,
+      "each requester has a request row for one outcome notice",
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from assets where title=$1", [titleId])).rows[0].n,
+      1,
+    );
+  });
+});

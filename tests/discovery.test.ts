@@ -386,10 +386,10 @@ class ResolverState {
         this.assets.set([params[0], params[1], unit].join("|"), String(params[3]));
       return ok([], 0);
     }
-    if (sql.startsWith("select unit,state from assets")) {
+    if (sql.startsWith("select unit,state") && sql.includes("from assets")) {
       const rows = (params[2] as number[]).flatMap((unit) => {
         const state = this.assets.get([params[0], params[1], unit].join("|"));
-        return state ? [{ unit, state }] : [];
+        return state ? [{ unit, state, last_error: null }] : [];
       });
       return ok(rows);
     }

@@ -88,12 +88,18 @@ export type BookUnitDiscovery = (
   http: typeof fetch,
   options?: BookFeedOptions,
 ) => Promise<number[] | BookFeedSnapshot>;
+export type ScheduledAsset = {
+  unit: number;
+  state: string;
+  last_error?: string | null;
+};
 export type ScheduledUnits = {
   request?: string;
   units: number[];
   available: number[];
   discover: boolean;
   status: "queued" | "needs_source";
+  assets?: ScheduledAsset[];
   preferences?: MoviePreferences;
   preferenceUpdated?: boolean;
   installed?: boolean;
@@ -130,10 +136,9 @@ export async function scheduleUnits(
   const audio = t.kind === "movie" ? preference?.audio : undefined;
   const subtitles = t.kind === "movie" ? preference?.subtitles : undefined;
   if (!units.length) {
-    if (t.kind !== "movie") return { units, available: [], discover: false, status };
     let preferenceUpdated = false;
     let storedPreferences: MoviePreferences | undefined;
-    if (audio || subtitles) {
+    if (t.kind === "movie" && (audio || subtitles)) {
       const updated = await db.query(
         "update requests set audio_preference=coalesce($4,audio_preference),subtitle_preference=coalesce($5,subtitle_preference) where id=(select id from requests where actor=$1 and title=$2 and season=$3 order by created desc, id desc limit 1) and (audio_preference is distinct from coalesce($4,audio_preference) or subtitle_preference is distinct from coalesce($5,subtitle_preference)) returning id,audio_preference,subtitle_preference",
         [actor, t.id, season, audio ?? null, subtitles ?? null],
@@ -147,12 +152,13 @@ export async function scheduleUnits(
       }
     }
     const known = await db.query(
-      "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+      "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[])",
       [t.id, season, candidates],
     );
-    const available = known.rows
-      .filter((x: { state: string }) => x.state === "available")
-      .map((x: { unit: number }) => x.unit);
+    const assets = known.rows as ScheduledAsset[];
+    const available = assets
+      .filter((x) => x.state === "available")
+      .map((x) => x.unit);
     const installed =
       candidates.length > 0 && candidates.every((n) => available.includes(n));
     return {
@@ -160,6 +166,7 @@ export async function scheduleUnits(
       available,
       discover: false,
       status,
+      assets,
       ...(storedPreferences ? { preferences: storedPreferences } : {}),
       ...(preferenceUpdated ? { preferenceUpdated: true } : {}),
       ...(installed ? { installed: true } : {}),
@@ -178,22 +185,20 @@ export async function scheduleUnits(
     [t.id, season, units, status],
   );
   const known = await db.query(
-    "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+    "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[])",
     [t.id, season, units],
   );
-  const available = known.rows
-    .filter((x: { state: string }) => x.state === "available")
-    .map((x: { unit: number }) => x.unit);
+  const assets = known.rows as ScheduledAsset[];
+  const available = assets
+    .filter((x) => x.state === "available")
+    .map((x) => x.unit);
   if (available.length)
     await db.query(
       "update follows set downloaded=array(select distinct unnest(downloaded||$4::int[])) where actor=$1 and title=$2 and season=$3",
       [...key, available],
     );
   const discover =
-    status === "needs_source" &&
-    known.rows.some((a: { state: string }) =>
-      ["needs_source", "held", "prestaged"].includes(a.state),
-    );
+    status === "needs_source" && assets.some((a) => a.state === "needs_source");
   if (discover) {
     await db.query("insert into searches(request) values($1)", [request]);
     if (enableSearch) await db.query("update searches set enabled=true where request=$1", [request]);
@@ -207,6 +212,7 @@ export async function scheduleUnits(
     available,
     discover,
     status,
+    assets,
     ...(preferences ? { preferences } : {}),
   };
 }
