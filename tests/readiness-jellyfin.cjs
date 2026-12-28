@@ -106,6 +106,65 @@ const stage = async (kind, name, unit, sampleUnit, lang) => {
       },
     );
   }
+  if (process.env.AUDIT_SUITE) {
+    phase = "isolated-db";
+    await require("../scripts/readiness-library.cjs").runLibraryTests("jellyfin");
+    phase = "inventory";
+    await check();
+    const expected = [
+      { kind: "movie", name: "Signal Harbor", year: 2026, unit: 1 },
+      { kind: "animeMovie", name: "Moonlit Archive", year: 2025, unit: 1 },
+      { kind: "tv", name: "Copper Valley", year: 2024, unit: 1 },
+      { kind: "tv", name: "Copper Valley", year: 2024, unit: 2 },
+      { kind: "tv", name: "Copper Valley", year: 2024, unit: 3 },
+      { kind: "tv", name: "Copper Valley", year: 2024, unit: 4 },
+      { kind: "tv", name: "Copper Headland", year: 2026, unit: 4 },
+    ];
+    const items = (
+      await api("Items?Recursive=true&IncludeItemTypes=Episode,Movie&Fields=Path&Limit=100")
+    ).Items;
+    assert.equal(items.length, expected.length, "unexpected extra library items");
+    assert.equal(new Set(items.map((x) => x.Id)).size, expected.length);
+    const adapter = new Jellyfin(storage);
+    for (const entry of expected) {
+      const target = videoPath(entry, 1, entry.unit);
+      const file = path.join(await storage.dir(target.parts), target.stem + ".mkv");
+      const matches = items.filter((item) => item.Path === file);
+      assert.equal(matches.length, 1, "expected one item for " + entry.name + " " + entry.unit);
+      const item = matches[0];
+      assert.equal(item.Type, entry.kind === "tv" ? "Episode" : "Movie");
+      if (entry.kind === "tv") {
+        assert.equal(item.ParentIndexNumber, 1);
+        assert.equal(item.IndexNumber, entry.unit);
+      }
+      assert.equal(await adapter.verify(file, await fileHash(file)), item.Id);
+    }
+    const refused = path.join(
+      await storage.dir(["Library", "Anime Movies"]),
+      "Moonlit Archive Dub (2025)",
+      "Moonlit Archive Dub (2025).mkv",
+    );
+    assert.equal(items.some((item) => item.Path === refused), false);
+    const after = (
+      await api("Items?Recursive=true&IncludeItemTypes=Episode,Movie&Fields=Path&Limit=100")
+    ).Items;
+    assert.deepEqual(
+      after.map((item) => item.Id).sort(),
+      items.map((item) => item.Id).sort(),
+    );
+    console.log(
+      "JELLY_DB_OBSERVED",
+      JSON.stringify({
+        suite: process.env.AUDIT_SUITE,
+        items: items.length,
+        movies: items.filter((item) => item.Type === "Movie").length,
+        episodes: items.filter((item) => item.Type === "Episode").length,
+        unique: new Set(items.map((item) => item.Id)).size,
+        rescan: "same IDs",
+      }),
+    );
+    return;
+  }
   phase = "toolchain";
   const adapter = new Jellyfin(storage);
   await stage("movie", "Cloud Piers", 1, 21, "eng");
