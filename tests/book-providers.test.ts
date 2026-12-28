@@ -580,11 +580,12 @@ test("GetComics article pages expose mega, mediafire, 1fichier and direct mirror
   );
 });
 
-test("mirror downloads use an idle timeout that resets on progress plus an overall bound", async () => {
+test("mirror downloads use an idle timeout that resets on progress plus an overall bound", async (t) => {
   const previousIdle = process.env.MM_DOWNLOAD_IDLE_MS;
   const previousTotal = process.env.MM_DOWNLOAD_TOTAL_MS;
   const root = await mkdtemp(join(tmpdir(), "mm-mirror-timeout-"));
   try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     process.env.MM_DOWNLOAD_IDLE_MS = "40";
     process.env.MM_DOWNLOAD_TOTAL_MS = "1000";
     const storage = {
@@ -613,33 +614,64 @@ test("mirror downloads use an idle timeout that resets on progress plus an overa
       provider: "direct" as const,
       url: "https://files.example.test/book.cbz",
     };
-    const downloaded = await downloadBookMirrorLink(
-      makeHttp(Array(data.length).fill(15)) as unknown as typeof fetch,
-      storage,
-      mirror,
-      { signal: new AbortController().signal, resolver: publicResolver },
-    );
-    assert.equal(downloaded.data.equals(data), true);
-    await assert.rejects(
+    const drive = async <T>(promise: Promise<T>) => {
+      let settled = false;
+      let failure: unknown;
+      let value: T | undefined;
+      const tracked = promise.then(
+        (result) => {
+          settled = true;
+          value = result;
+        },
+        (error) => {
+          settled = true;
+          failure = error;
+        },
+      );
+      for (let step = 0; step < 400 && !settled; step++) {
+        t.mock.timers.tick(5);
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await tracked;
+      if (failure) throw failure;
+      return value as T;
+    };
+    const downloaded = await drive(
       downloadBookMirrorLink(
-        makeHttp([0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) as unknown as typeof fetch,
+        makeHttp(Array(data.length).fill(15)) as unknown as typeof fetch,
         storage,
         mirror,
         { signal: new AbortController().signal, resolver: publicResolver },
+      ),
+    );
+    assert.equal(downloaded.data.equals(data), true);
+    await assert.rejects(
+      drive(
+        downloadBookMirrorLink(
+          makeHttp([0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) as unknown as typeof fetch,
+          storage,
+          mirror,
+          { signal: new AbortController().signal, resolver: publicResolver },
+        ),
       ),
       /DOWNLOAD_TIMEOUT/,
     );
     process.env.MM_DOWNLOAD_TOTAL_MS = "60";
     await assert.rejects(
-      downloadBookMirrorLink(
-        makeHttp(Array(data.length).fill(10)) as unknown as typeof fetch,
-        storage,
-        mirror,
-        { signal: new AbortController().signal, resolver: publicResolver },
+      drive(
+        downloadBookMirrorLink(
+          makeHttp(Array(data.length).fill(10)) as unknown as typeof fetch,
+          storage,
+          mirror,
+          { signal: new AbortController().signal, resolver: publicResolver },
+        ),
       ),
       /DOWNLOAD_TIMEOUT/,
     );
   } finally {
+    t.mock.timers.reset();
     if (previousIdle === undefined) delete process.env.MM_DOWNLOAD_IDLE_MS;
     else process.env.MM_DOWNLOAD_IDLE_MS = previousIdle;
     if (previousTotal === undefined) delete process.env.MM_DOWNLOAD_TOTAL_MS;
