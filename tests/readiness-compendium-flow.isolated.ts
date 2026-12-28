@@ -292,9 +292,12 @@ test("authorized compendium grants bind exactly one C4 and two C5 files", async 
           for (let unit = range.first + 1; unit <= range.last; unit++)
             assert.equal(assets.find((asset) => asset.unit === unit)!.covered_by, anchor.id);
         }
+        const acquiredIds = spec.ranges
+          .slice(0, batchIndex + 1)
+          .map((range) => (spec.title === c4 ? "c4pack" : "c5pack") + range.volume);
         assert.equal(
           new Set(assets.map((asset) => asset.report?.remote).filter(Boolean)).size,
-          expectedIds.length,
+          acquiredIds.length,
         );
         assert.equal(
           (
@@ -302,7 +305,7 @@ test("authorized compendium grants bind exactly one C4 and two C5 files", async 
               assets.map((asset) => asset.id),
             ])
           ).rowCount,
-          expectedIds.length,
+          acquiredIds.length,
         );
         assert.equal(
           (await state.pool.query("select * from follows where title=$1 and enabled", [spec.title.id]))
