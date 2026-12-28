@@ -69,6 +69,8 @@ const RETRY_TRANSFER_CODES = new Set([
   "LOW_SPACE",
   "VOLUME_OFFLINE",
   "RATE_LIMIT",
+  "COOLDOWN",
+  "BUDGET",
   "PIXELDRAIN_BUDGET",
   "PIXELDRAIN_QUOTA",
   "TRANSFER_BUSY",
@@ -83,6 +85,8 @@ const TEMPORARY_TRANSFER_CODES = new Set([
   "TIMEOUT",
   "ETIMEDOUT",
   "PROVIDER_TIMEOUT",
+  "PROVIDER_DNS",
+  "PROVIDER_TEMPORARY",
   "TRANSFER_TIMEOUT",
   "ECONNRESET",
   "ECONNREFUSED",
@@ -110,10 +114,17 @@ const TEMPORARY_TRANSFER_CODES = new Set([
   "STOP_REQUIRED",
   "STALLED",
 ]);
+const FINAL_TRANSFER_CODES = new Set([
+  "PROVIDER_HTTP_4XX",
+  "BAD_MAGIC_HTML",
+  "BAD_MAGIC_NO_LENGTH",
+  "BAD_MAGIC_WRONG_TYPE",
+]);
 export function classifyTransferFailure(code: string): TransferFailureClass {
   if (REVIEW_TRANSFER_CODES.has(code)) return "review";
   if (RETRY_TRANSFER_CODES.has(code)) return "retry";
   if (TEMPORARY_TRANSFER_CODES.has(code) || code.startsWith("UND_ERR_")) return "temporary";
+  if (FINAL_TRANSFER_CODES.has(code)) return "final";
   return "final";
 }
 function transferFailureCode(error: unknown) {
@@ -243,6 +254,48 @@ export class Searches {
       if (s.summary !== summary || s.phase !== phase)
         await journal(db, s.request, phase.toUpperCase(), summary, alert && s.summary !== summary);
     });
+  }
+  private async exhaustedTemporary(s: Search, job: Job, key: string, delay?: number) {
+    const others = await this.state.pool.query(
+      "select release from discoveries where request=$1 and attempt=$2 and key<>$3 and not rejected and decision->>'outcome'<>'reject' limit 50",
+      [s.request, s.attempt, key],
+    );
+    if (others.rows.some((row) => storedSeedsConfirmed(row.release))) {
+      await this.state.pool.query(
+        "update acquisition_steps set state='failed',error='PROVIDER_TEMPORARY',changed=now() where asset=$1 and state in ('planned','downloading','checking','staging')",
+        [job.asset],
+      );
+      return this.set(
+        s,
+        "transferring",
+        "Evaluating alternatives after PROVIDER_TEMPORARY",
+        1,
+        false,
+      );
+    }
+    let wait = delay;
+    if (wait === undefined) {
+      const step = (
+        await this.state.pool.query("select changed from acquisition_steps where asset=$1", [
+          job.asset,
+        ])
+      ).rows[0] as { changed?: Date | string } | undefined;
+      const changed =
+        step?.changed instanceof Date
+          ? step.changed.getTime()
+          : Date.parse(String(step?.changed ?? ""));
+      wait =
+        Number.isFinite(changed) && changed > Date.now()
+          ? Math.max(1, Math.ceil((changed - Date.now()) / 1000))
+          : 86400;
+    }
+    return this.set(
+      s,
+      "transferring",
+      "Source temporarily unavailable after retries. Retrying slowly.",
+      wait,
+      true,
+    );
   }
   private async save(s: Search, hits: Hit[], notes: string[]) {
     const rows = decide(s, hits)
@@ -376,7 +429,9 @@ export class Searches {
       const limits = result.rows
         .map((row) => row.detail.split(" · ").at(-1))
         .filter((c) =>
-          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|CONTROL|PROVIDER_HTTP/.test(c),
+          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
+            c,
+          ),
         );
       return this.set(
         s,
@@ -778,7 +833,17 @@ export class Searches {
     try {
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const status = await this.transport.transfer(job, active);
-      if (status === "pending")
+      if (status === "pending") {
+        const step = (
+          await this.state.pool.query(
+            "select failures,changed,error from acquisition_steps where asset=$1",
+            [job.asset],
+          )
+        ).rows[0] as
+          | { failures?: unknown; changed?: Date | string; error?: string | null }
+          | undefined;
+        if (step?.error === "PROVIDER_TEMPORARY")
+          return await this.exhaustedTemporary(s, job, option.key);
         return this.set(
           s,
           "transferring",
@@ -786,6 +851,7 @@ export class Searches {
           10,
           false,
         );
+      }
       await this.state.pool.query(
         "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
         [job.asset],
@@ -833,18 +899,31 @@ export class Searches {
             : 300,
         );
       if (failureClass === "temporary") {
+        if (code === "PROVIDER_TEMPORARY")
+          return await this.exhaustedTemporary(s, job, option.key);
         const updated = await this.state.pool.query(
           "update acquisition_steps set failures=failures+1,error=$2 where asset=$1 returning failures",
           [job.asset, code],
         );
-        const retries = updated.rows[0]?.failures;
+        const retries = Number(updated.rows[0]?.failures ?? 1);
         if (retries <= 3)
           return this.set(
             s,
             "transferring",
             code + " · retry " + retries,
             temporaryRetryDelay(retries),
+            false,
           );
+        await this.state.pool.query(
+          "update acquisition_steps set error=$2,changed=now()+$3*interval '1 second' where asset=$1",
+          [job.asset, "PROVIDER_TEMPORARY", 86400],
+        );
+        await this.state.pool.query(
+          "update discoveries set priority=priority+1000 where request=$1 and key=$2",
+          [s.request, option.key],
+        );
+        await this.transport.stop(job).catch(() => undefined);
+        return await this.exhaustedTemporary(s, job, option.key, 86400);
       }
       await this.transport.stop(job);
       await this.state.pool.query(

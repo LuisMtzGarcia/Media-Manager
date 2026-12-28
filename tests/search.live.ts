@@ -996,14 +996,32 @@ test("temporary transfer errors retry with growing minute delays and final error
     await runWith(temporary, "PROVIDER_HTTP_5XX");
     const exhausted = (
       await state.pool.query(
-        "select s.summary,d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,d.priority,a.failures,a.error,a.state step_state,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
         [temporary.request, temporary.key],
       )
     ).rows[0];
-    assert.equal(exhausted.rejected, true);
-    assert.equal(exhausted.reject_source, "auto");
-    assert.equal(exhausted.step_state, "failed");
-    assert.match(exhausted.summary, /Evaluating alternatives/);
+    assert.equal(exhausted.rejected, false);
+    assert.equal(exhausted.reject_source, null);
+    assert.notEqual(exhausted.step_state, "failed");
+    assert.equal(exhausted.failures, 4);
+    assert.equal(exhausted.error, "PROVIDER_TEMPORARY");
+    assert.equal(exhausted.priority, 1000);
+    assert.match(exhausted.summary, /temporarily unavailable/i);
+    assert.ok(exhausted.delay >= 86000, "slow retry: " + exhausted.delay);
+    assert.equal(exhausted.alerts, 1);
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      temporary.request,
+    ]);
+    await runWith(temporary, "PROVIDER_HTTP_5XX");
+    const repeated = (
+      await state.pool.query(
+        "select d.rejected,a.error,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [temporary.request, temporary.key],
+      )
+    ).rows[0];
+    assert.equal(repeated.rejected, false);
+    assert.equal(repeated.error, "PROVIDER_TEMPORARY");
+    assert.equal(repeated.alerts, 1, "owner is told once");
     for (const code of [
       "PROVIDER_HTTP_4XX",
       "BAD_MAGIC_HTML",
@@ -1040,6 +1058,207 @@ test("temporary transfer errors retry with growing minute delays and final error
       assert.equal(row.rejected, false, code);
       assert.equal(row.failures, 1, code);
     }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("PROVIDER_TEMPORARY tries another allowed source, asks the owner, or waits slowly", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:temporary-alternatives",
+      name: "Temporary Alternatives",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grants = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Temporary Alternatives 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "b".repeat(40), index: 0, path: "Temporary.Alternatives.2026.mkv" },
+      },
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Temporary Alternatives 2026 720p",
+        bytes: 90,
+        sha256: "c".repeat(64),
+        via: { type: "torrent", hash: "d".repeat(40), index: 0, path: "Temporary.Alternatives.2026.720p.mkv" },
+      },
+    ]);
+    const [hit, otherHit] = authorizedHits({ data: title, season: 1, units: [1] }, grants);
+    const key = fingerprint(hit);
+    const otherKey = fingerprint(otherHit);
+    assert.notEqual(key, otherKey);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted,priority) values($1,$2,$3,$4,1,true,0),($1,$5,$6,$7,1,false,500)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+        otherKey,
+        JSON.stringify(otherHit),
+        JSON.stringify({ key: otherKey, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    const calls: string[] = [];
+    const transport: Transport = {
+      transfer: async (job) => {
+        calls.push(job.key);
+        if (job.key === key) {
+          await state.pool.query(
+            "update discoveries set priority=priority+1000 where request=$1 and key=$2",
+            [request, key],
+          );
+          throw Error("PROVIDER_TEMPORARY");
+        }
+        return "bound";
+      },
+      stop: async () => undefined,
+    };
+    const searches = new Searches(state, transport, undefined, async () => grants);
+    await searches.run(request);
+    const first = (
+      await state.pool.query(
+        "select s.phase,s.summary,d.rejected from searches s join discoveries d on d.request=s.request and d.key=$2 where s.request=$1",
+        [request, key],
+      )
+    ).rows[0];
+    assert.equal(first.phase, "transferring");
+    assert.match(first.summary, /Evaluating alternatives after PROVIDER_TEMPORARY/);
+    assert.equal(first.rejected, false);
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      request,
+    ]);
+    await searches.run(request);
+    const asked = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0];
+    assert.equal(asked.phase, "review");
+    assert.match(asked.summary, /Approve once with \/approve/);
+    assert.deepEqual(calls, [key], "unapproved alternative must not start");
+    await state.pool.query(
+      "update discoveries set accepted=true where request=$1 and key=$2",
+      [request, otherKey],
+    );
+    await state.pool.query(
+      "update searches set phase='transferring',due=now()-interval '1 second' where request=$1",
+      [request],
+    );
+    await searches.run(request);
+    const after = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0];
+    assert.deepEqual(calls, [key, otherKey], JSON.stringify(after));
+
+    const soloTitle: Title = {
+      id: "tmdb:temporary-solo",
+      name: "Temporary Solo",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, soloTitle));
+    const soloGrant = manifest([
+      {
+        title: soloTitle.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Temporary Solo 2026 1080p",
+        bytes: 100,
+        sha256: "e".repeat(64),
+        via: { type: "torrent", hash: "f".repeat(40), index: 0, path: "Temporary.Solo.2026.mkv" },
+      },
+    ])[0];
+    const soloHit = authorizedHits({ data: soloTitle, season: 1, units: [1] }, [soloGrant])[0];
+    const soloKey = fingerprint(soloHit);
+    const soloRequest = crypto.randomUUID();
+    const soloAsset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [soloRequest, soloTitle.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+      [soloRequest],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [soloAsset, soloTitle.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        soloRequest,
+        soloKey,
+        JSON.stringify(soloHit),
+        JSON.stringify({ key: soloKey, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    await state.pool.query(
+      "insert into acquisition_steps(asset,request,key,state,revision,failures,error,changed) values($1,$2,$3,'planned',0,8,'PROVIDER_TEMPORARY',now()+interval '4 hours')",
+      [soloAsset, soloRequest, soloKey],
+    );
+    const solo: Transport = {
+      transfer: async () => {
+        throw Error("PROVIDER_TEMPORARY");
+      },
+      stop: async () => undefined,
+    };
+    await new Searches(state, solo, undefined, async () => [soloGrant]).run(soloRequest);
+    const waiting = (
+      await state.pool.query(
+        "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [soloRequest, soloKey],
+      )
+    ).rows[0];
+    assert.equal(waiting.rejected, false);
+    assert.equal(waiting.failures, 8, "exhausted failure is not counted twice");
+    assert.match(waiting.summary, /temporarily unavailable/i);
+    assert.ok(waiting.delay >= 14000, "slow retry follows stored time: " + waiting.delay);
+    assert.equal(waiting.alerts, 1);
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");
@@ -1154,6 +1373,10 @@ test("transfer failure classification treats network, disk and session failures 
     "QBIT_AUTH",
     "PIXELDRAIN_AUTH",
     "PROVIDER_AUTH",
+    "PROVIDER_HTTP_5XX",
+    "PROVIDER_TIMEOUT",
+    "PROVIDER_DNS",
+    "PROVIDER_TEMPORARY",
     "TORRENT_MISSING",
     "STOP_REQUIRED",
     "STALLED",
@@ -1166,6 +1389,8 @@ test("transfer failure classification treats network, disk and session failures 
     "LOW_SPACE",
     "VOLUME_OFFLINE",
     "RATE_LIMIT",
+    "COOLDOWN",
+    "BUDGET",
     "PIXELDRAIN_BUDGET",
     "PIXELDRAIN_QUOTA",
     "TRANSFER_BUSY",
@@ -1174,6 +1399,10 @@ test("transfer failure classification treats network, disk and session failures 
   ])
     assert.equal(classifyTransferFailure(code), "retry", code);
   for (const code of [
+    "PROVIDER_HTTP_4XX",
+    "BAD_MAGIC_HTML",
+    "BAD_MAGIC_NO_LENGTH",
+    "BAD_MAGIC_WRONG_TYPE",
     "CHECKSUM",
     "BAD_MANIFEST",
     "UNSAFE_PATH",
