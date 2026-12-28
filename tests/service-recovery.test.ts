@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
@@ -1462,6 +1462,59 @@ test("rehearsal preserves live-port owners for every managed service and multipl
     multiple.processes.map((p) => p.id).sort((a, b) => a - b),
     [500, 501, 9001],
   );
+});
+
+test("Stop-RecoveryVerifiedProcess enforces the recorded start time and preserves mismatches", () => {
+  const script = `${driverPrefix()}
+$state=@{ current=[pscustomobject]@{ Id=707; Path='C:/synthetic/worker.exe'; CommandLine='C:/synthetic/worker.exe --unit' }; stops=0 }
+$adapters=@{
+  GetProcess={ param($id) if([int]$id -eq 707){ return $state.current }; return $null }.GetNewClosure()
+  GetProcessStartIdentity={ param($id) return 'start:new' }.GetNewClosure()
+  StopProcess={ param($id) $state.stops++; $state.current=$null }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+}
+$mismatch=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity 'start:old'
+$stopsAfterMismatch=[int]$state.stops
+$match=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity 'start:new'
+$out=[ordered]@{
+  mismatchPreserved=[bool]$mismatch.Preserved
+  mismatchGone=[bool]$mismatch.Gone
+  stopsAfterMismatch=$stopsAfterMismatch
+  matchStopped=[bool]$match.Stopped
+  matchGone=[bool]$match.Gone
+  stops=[int]$state.stops
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    mismatchPreserved: boolean;
+    mismatchGone: boolean;
+    stopsAfterMismatch: number;
+    matchStopped: boolean;
+    matchGone: boolean;
+    stops: number;
+  };
+  assert.deepEqual(output, {
+    mismatchPreserved: true,
+    mismatchGone: true,
+    stopsAfterMismatch: 0,
+    matchStopped: true,
+    matchGone: true,
+    stops: 1,
+  });
+});
+
+test("infra shutdown requires recorded PID, start time and port ownership and fails closed", () => {
+  const infra = readFileSync(resolve(projectRoot, "scripts/infra.ps1"), "utf8");
+  assert.match(infra, /Read-RecoveryPidFile -Path \$redisPidFile/);
+  assert.match(infra, /Redis PID record lacks a verified start time; preserving Memurai/);
+  assert.match(infra, /Get-RecoveryNativeProcessStartIdentity \$redisProcessId/);
+  assert.match(infra, /Redis start time does not match PID record; preserving Memurai/);
+  assert.match(infra, /Get-RecoveryListenerStatus \$listeners/);
+  assert.match(infra, /Redis port 16379 is not owned by the recorded process; preserving Memurai/);
+  assert.match(infra, /ExpectedStartIdentity \$currentStart -Port 16379/);
+  assert.doesNotMatch(infra, /\$redisProcessId=\$ownerId/);
+  assert.doesNotMatch(infra, /if\(\$null -eq \$redisProcessId\)/);
 });
 
 test("production PowerShell scripts parse cleanly with the test shell", () => {

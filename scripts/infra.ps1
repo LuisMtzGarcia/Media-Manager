@@ -30,36 +30,45 @@ if($Stop){
     }
     if(Test-Path -LiteralPath $memurai -PathType Leaf){
         $redisExeStop=(Resolve-Path -LiteralPath $memurai).Path
-        $redisProcessId=$null
         $pidInfo=Read-RecoveryPidFile -Path $redisPidFile
-        if($pidInfo.Valid){
-            $tracked=Get-RecoveryNativeProcessInfo $pidInfo.Value
-            if(Test-RecoveryProcessIdentity -Process $tracked -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')){$redisProcessId=$pidInfo.Value}
+        $listeners=@(Get-RecoveryNativeListeners 16379 | Where-Object { $null -ne $_ })
+        $status=Get-RecoveryListenerStatus $listeners
+        if(!$pidInfo.Exists -and !$status.Present){return}
+        if(!$pidInfo.Valid){throw 'Redis PID record is missing or invalid; preserving Memurai'}
+        $redisProcessId=[int]$pidInfo.Value
+        $recordedStart=[string]$pidInfo.StartIdentity
+        if([string]::IsNullOrWhiteSpace($recordedStart)){throw 'Redis PID record lacks a verified start time; preserving Memurai'}
+        $tracked=Get-RecoveryNativeProcessInfo $redisProcessId
+        if($null -eq $tracked -or -not (Test-RecoveryProcessIdentity -Process $tracked -ExpectedPath $redisExeStop -RequiredTokens @('local.conf'))){
+            throw 'Redis PID record does not match the managed process; preserving Memurai'
         }
-        if($null -eq $redisProcessId){
-            $listeners=@(Get-RecoveryNativeListeners 16379 | Where-Object { $null -ne $_ })
-            $status=Get-RecoveryListenerStatus $listeners
-            if($status.Present -and $status.ValidLoopback -and $status.OwnerIds.Count -eq 1){
-                $ownerId=[int]$status.OwnerIds[0]
-                $owner=Get-RecoveryNativeProcessInfo $ownerId
-                if(Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')){$redisProcessId=$ownerId}
-            }
+        $currentStart=Get-RecoveryNativeProcessStartIdentity $redisProcessId
+        if([string]::IsNullOrWhiteSpace($currentStart) -or $currentStart -cne $recordedStart){
+            throw 'Redis start time does not match PID record; preserving Memurai'
         }
-        if($null -ne $redisProcessId){
-            & memurai-cli -p 16379 shutdown save | Out-Null
-            $getProcessInfo=${function:Get-RecoveryNativeProcessInfo}
-            $testIdentity=${function:Test-RecoveryProcessIdentity}
-            $stopCheck={
-                param($attempt)
-                $now=& $getProcessInfo $redisProcessId
-                return ($null -eq $now -or -not (& $testIdentity -Process $now -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')))
-            }.GetNewClosure()
-            $wait=Wait-RecoveryCondition -Attempts 25 -DelayMilliseconds 200 -Check $stopCheck
-            if(!$wait.Ready){
-                $null=Stop-RecoveryService -ProcessId $redisProcessId -PidFile $redisPidFile -ExpectedPath $redisExeStop -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200
-            }else{
-                Remove-RecoveryPidFileIfMatch -Path $redisPidFile -ProcessId $redisProcessId
-            }
+        if(!$status.Present -or !$status.ValidLoopback -or $status.OwnerIds.Count -ne 1 -or [int]$status.OwnerIds[0] -ne $redisProcessId){
+            throw 'Redis port 16379 is not owned by the recorded process; preserving Memurai'
+        }
+        if((Test-RecoveryRehearsalMode) -and (Test-RecoveryProcessOwnsLivePort -ProcessId $redisProcessId -GetListeners ${function:Get-RecoveryNativeListeners})){
+            throw 'Rehearsal mode refuses to stop Memurai on a live port'
+        }
+        & memurai-cli -p 16379 shutdown save | Out-Null
+        $getProcessInfo=${function:Get-RecoveryNativeProcessInfo}
+        $getStartIdentity=${function:Get-RecoveryNativeProcessStartIdentity}
+        $testIdentity=${function:Test-RecoveryProcessIdentity}
+        $stopCheck={
+            param($attempt)
+            $now=& $getProcessInfo $redisProcessId
+            if($null -eq $now){return $true}
+            $nowStart=[string](& $getStartIdentity $redisProcessId)
+            if([string]::IsNullOrWhiteSpace($nowStart) -or $nowStart -cne $currentStart){return $true}
+            return (-not (& $testIdentity -Process $now -ExpectedPath $redisExeStop -RequiredTokens @('local.conf')))
+        }.GetNewClosure()
+        $wait=Wait-RecoveryCondition -Attempts 25 -DelayMilliseconds 200 -Check $stopCheck
+        if(!$wait.Ready){
+            $null=Stop-RecoveryService -ProcessId $redisProcessId -PidFile $redisPidFile -ExpectedPath $redisExeStop -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200 -ExpectedStartIdentity $currentStart -Port 16379
+        }else{
+            Remove-RecoveryPidFileIfMatch -Path $redisPidFile -ProcessId $redisProcessId
         }
     }
     return
