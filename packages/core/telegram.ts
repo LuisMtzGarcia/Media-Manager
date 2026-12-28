@@ -171,6 +171,29 @@ export type DeliveryOptions = {
   now?: () => Date;
 };
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
+function tokenRejected(error: unknown) {
+  if (error instanceof TelegramConfigError)
+    return error.setting === "TELEGRAM_TOKEN" && /rejected/i.test(error.problem);
+  return error instanceof Error && error.message === "TELEGRAM_CONFIG";
+}
+async function setTokenRejected(state: State, rejected: boolean) {
+  try {
+    const changed = await state.pool.query(
+      `insert into telegram_state(id,token_rejected,changed) values(1,$1,now())
+       on conflict(id) do update set token_rejected=excluded.token_rejected,changed=now()
+       where telegram_state.token_rejected<>excluded.token_rejected returning id`,
+      [rejected],
+    );
+    if (changed.rowCount)
+      await state.event(
+        rejected ? "TELEGRAM_TOKEN_REJECTED" : "TELEGRAM_TOKEN_ACCEPTED",
+        undefined,
+        "messaging",
+      );
+  } catch {
+    log("DELIVERY_FAILED", undefined, "messaging");
+  }
+}
 export async function deliverReplies(
   state: State,
   bot: Sender,
@@ -231,7 +254,9 @@ export async function deliverReplies(
         // Delivery is at-least-once: a crash after send but before the record commit can resend once.
         await bot.send(claimed.actor, claimed.body, claimed.request ?? undefined);
       } catch (error) {
+        const rejected = tokenRejected(error);
         const permanent =
+          !rejected &&
           error instanceof Error &&
           ((error as { permanent?: boolean }).permanent === true ||
             error.message === "DENIED" ||
@@ -257,6 +282,7 @@ export async function deliverReplies(
         } catch {
           log("DELIVERY_FAILED", undefined, "messaging");
         }
+        if (rejected) await setTokenRejected(state, true);
         log(permanent ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
         continue;
       }
@@ -267,6 +293,7 @@ export async function deliverReplies(
             [id, attempts, await now(), claimed.lease],
           );
         });
+        await setTokenRejected(state, false);
       } catch {
         log("DELIVERY_FAILED", undefined, "messaging");
       }

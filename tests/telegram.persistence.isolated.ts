@@ -9,6 +9,7 @@ import {
   consume,
   deliverReplies,
   listen,
+  Telegram,
   type Messenger,
   type Update,
 } from "../packages/core/telegram";
@@ -145,6 +146,117 @@ test("permanent send failure is terminal and not retried", async () => {
     assert.equal(row.state, "failed");
     assert.equal(row.attempts, 1);
   });
+});
+
+test("rejected Telegram token keeps messages pending, reports diagnostics and logs once per state change", async () => {
+  const previous = {
+    token: process.env.TELEGRAM_TOKEN,
+    users: process.env.TELEGRAM_USERS,
+  };
+  process.env.TELEGRAM_TOKEN = "123456:" + "a".repeat(35);
+  process.env.TELEGRAM_USERS = "42";
+  try {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      `insert into telegram_outbox(actor,mid,update_id,body,created,next_attempt) values
+       ('telegram:42','t1',1,'first',now()-interval '2 minutes',date_trunc('milliseconds',now())),
+       ('telegram:42','t2',2,'second',now()-interval '1 minute',date_trunc('milliseconds',now()))`,
+    );
+    const token = "123456:" + "a".repeat(35);
+    let status = 401;
+    const sent: string[] = [];
+    const http: typeof fetch = async (_url, init) => {
+      if (status === 401)
+        return Response.json({ ok: false, description: "Unauthorized" }, { status: 401 });
+      sent.push(JSON.parse(String(init?.body)).text);
+      return Response.json({ ok: true, result: {} });
+    };
+    const bot = new Telegram(token, http);
+    bot.allowed.clear();
+    bot.allowed.add("42");
+    const events = async (code: string) =>
+      (
+        await state.pool.query("select count(*)::int n from events where code=$1", [code])
+      ).rows[0].n as number;
+    const t0 = new Date();
+    await deliverReplies(state, bot, { now: () => t0 });
+    let rows = (
+      await state.pool.query(
+        "select mid,state,attempts,last_error,next_attempt from telegram_outbox order by mid",
+      )
+    ).rows;
+    assert.equal(rows[0].state, "pending");
+    assert.equal(rows[0].attempts, 1);
+    assert.equal(rows[0].last_error, "TELEGRAM_CONFIG");
+    assert.equal(rows[1].state, "pending");
+    assert.equal(rows[1].attempts, 0);
+    let report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+      status?: string;
+      pending?: number;
+    };
+    assert.equal(report.status, "not working: check TELEGRAM_TOKEN");
+    assert.equal(report.pending, 2);
+    assert.equal(await events("TELEGRAM_TOKEN_REJECTED"), 1);
+    const retry = new Date(rows[0].next_attempt);
+    await deliverReplies(state, bot, { now: () => retry });
+    rows = (
+      await state.pool.query(
+        "select mid,state,attempts,last_error,next_attempt from telegram_outbox order by mid",
+      )
+    ).rows;
+    assert.equal(rows[0].state, "pending");
+    assert.equal(rows[0].attempts, 2);
+    assert.equal(await events("TELEGRAM_TOKEN_REJECTED"), 1);
+    status = 200;
+    const after = new Date(rows[0].next_attempt);
+    await deliverReplies(state, bot, { now: () => after });
+    assert.deepEqual(sent, ["first", "second"]);
+    rows = (
+      await state.pool.query("select state from telegram_outbox order by mid")
+    ).rows;
+    assert.ok(rows.every((row) => row.state === "sent"));
+    report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+      status?: string;
+    };
+    assert.equal(report.status, "configured");
+    assert.equal(await events("TELEGRAM_TOKEN_ACCEPTED"), 1);
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','t3',3,'third',date_trunc('milliseconds',now()))",
+    );
+    status = 401;
+    await deliverReplies(state, bot, { now: () => new Date(after.getTime() + 3600000) });
+    assert.equal(await events("TELEGRAM_TOKEN_REJECTED"), 2);
+  });
+  } finally {
+    if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
+    else process.env.TELEGRAM_TOKEN = previous.token;
+    if (previous.users === undefined) delete process.env.TELEGRAM_USERS;
+    else process.env.TELEGRAM_USERS = previous.users;
+  }
+});
+
+test("Telegram 403 and 400 send failures stay permanent", async () => {
+  for (const status of [400, 403]) {
+    await withSchema(async (state) => {
+      await state.pool.query(
+        "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','bad',1,'hello',date_trunc('milliseconds',now()))",
+      );
+      const bot = new Telegram("123456:" + "a".repeat(35), async () =>
+        Response.json({ ok: false, description: "Bad Request" }, { status }),
+      );
+      bot.allowed.clear();
+      bot.allowed.add("42");
+      await deliverReplies(state, bot);
+      const row = (
+        await state.pool.query(
+          "select state,attempts,last_error from telegram_outbox where mid='bad'",
+        )
+      ).rows[0];
+      assert.equal(row.state, "failed", String(status));
+      assert.equal(row.attempts, 1, String(status));
+      assert.equal(row.last_error, "TELEGRAM_HTTP", String(status));
+    });
+  }
 });
 
 test("diagnostics reports pending and failed outbox counts without message text or user ids", async () => {

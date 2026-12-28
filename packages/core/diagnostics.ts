@@ -67,6 +67,20 @@ function telegramConfigured() {
     (after === "" || (/^\d+$/.test(after) && Number.isSafeInteger(Number(after))))
   );
 }
+async function telegramTokenRejected(state: State) {
+  try {
+    const row = (
+      await state.pool.query("select token_rejected from telegram_state where id=1")
+    ).rows[0] as { token_rejected?: boolean } | undefined;
+    return row?.token_rejected === true;
+  } catch {
+    return false;
+  }
+}
+function telegramStatus(configured: boolean, rejected: boolean) {
+  if (rejected) return "not working: check TELEGRAM_TOKEN";
+  return configured ? "configured" : "not configured";
+}
 export class Diagnostics {
   constructor(private state: State) {}
   async report(input: unknown) {
@@ -95,8 +109,9 @@ export class Diagnostics {
           "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
         );
         const configured = telegramConfigured();
+        const rejected = await telegramTokenRejected(this.state);
         return {
-          status: configured ? "configured" : "not configured",
+          status: telegramStatus(configured, rejected),
           configured,
           pending: Number(rows[0]?.pending ?? 0),
           failed: Number(rows[0]?.failed ?? 0),
@@ -134,25 +149,27 @@ export class Diagnostics {
       case "jobs":
         return sql(jobs + "order by changed desc limit $1 offset $2", page);
       default: {
-        const [db, queue, searchQueue, disk, komga, jellyfin, ai, outbox] = await Promise.all([
-          sql("select 1")
-            .then(() => true)
-            .catch(() => false),
-          queueHealth(queueName),
-          queueHealth(searchQueueName),
-          storage.verify().catch(() => null),
-          probe("http://127.0.0.1:25601/api/v1/claim"),
-          probe("http://127.0.0.1:18096/health"),
-          probe("http://127.0.0.1:8080/v1/models"),
-          sql(
-            "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
-          )
-            .then((rows) => rows[0])
-            .catch(() => ({ pending: 0, failed: 0 })),
-        ]);
+        const [db, queue, searchQueue, disk, komga, jellyfin, ai, outbox, rejected] =
+          await Promise.all([
+            sql("select 1")
+              .then(() => true)
+              .catch(() => false),
+            queueHealth(queueName),
+            queueHealth(searchQueueName),
+            storage.verify().catch(() => null),
+            probe("http://127.0.0.1:25601/api/v1/claim"),
+            probe("http://127.0.0.1:18096/health"),
+            probe("http://127.0.0.1:8080/v1/models"),
+            sql(
+              "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
+            )
+              .then((rows) => rows[0])
+              .catch(() => ({ pending: 0, failed: 0 })),
+            telegramTokenRejected(this.state),
+          ]);
         const configured = telegramConfigured();
         const telegram = {
-          status: configured ? "configured" : "not configured",
+          status: telegramStatus(configured, rejected),
           configured,
           pending: Number(outbox?.pending ?? 0),
           failed: Number(outbox?.failed ?? 0),
