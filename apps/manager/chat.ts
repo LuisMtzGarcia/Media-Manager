@@ -6,7 +6,7 @@ import { storage } from "../../packages/core/diagnostics";
 import { downloadBunny } from "../../packages/core/bunny";
 export const help = `Media Manager
   chat                          Interactive local requests
-  say "Download Signal Harbor"  Request a title, then say yes or a number
+  say "Download Superior Spider-Man 2013 issue 1"  Request a title, then say yes or a number
   say status | library          Check requests or installed media
   pending | retry <asset UUID>  Review work or retry a transient failure
   worker | drain                Process continuously or drain due jobs
@@ -23,6 +23,8 @@ export const help = `Media Manager
   download-bunny               Stage the official Big Buck Bunny sample (CC BY 3.0)
 ${instructions}
 See README.md and docs/OPERATIONS.md for providers, private access and studies.`;
+export const chatIntro =
+  "Media Manager • Local chat\nTry “Download Superior Spider-Man 2013 issue 1” or “What is downloading?” Enter /exit to leave.";
 export async function say(state: State, raw: string) {
   const disk = /storage/i.test(raw)
     ? await storage
@@ -50,9 +52,7 @@ export async function say(state: State, raw: string) {
 export async function chat(state: State) {
   let since = (await state.pool.query("select clock_timestamp()::text as started")).rows[0].started;
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "You > " });
-  console.log(
-    "Media Manager • Local chat\nTry “Download Paper Comet” or “What is downloading?” Enter /exit to leave.",
-  );
+  console.log(chatIntro);
   let busy = false;
   const tick = setInterval(async () => {
     if (busy) return;

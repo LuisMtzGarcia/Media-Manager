@@ -394,6 +394,15 @@ export function movieRequest(raw: string): MovieRequest | undefined {
     ...(intent.audioNote ? { audio: intent.audioNote } : {}),
   };
 }
+export const startHelp = [
+  "Media Manager is connected.",
+  instructions,
+  "Try Download Superior Spider-Man 2013 issue 1.",
+  "Try Download Transformers 2007 movie.",
+  "Use /collection Superior Spider-Man 2013 season 1 for read-only missing-unit and upgrade advice.",
+  "Review the offer, then reply yes or cancel.",
+  "Use /status for your requests or ask How much storage do I have?",
+].join("\n");
 export class Requests {
   constructor(
     private state: State,
@@ -570,17 +579,7 @@ export class Requests {
     if (command.test(text)) return { text: await control(db, actor, text) };
     const explicitRequest = requestLead.test(text.trim());
     if (!explicitRequest && /^\/?(?:start|help|ayuda)[.!?]*$/i.test(text.trim()))
-      return {
-        text: [
-          "Media Manager is connected.",
-          instructions,
-          "Try Download xkcd to fetch three real comics from xkcd.com for personal reading.",
-          "Try Download Harbor Lights episode 2 for a generated video.",
-          "Use /collection Harbor Lights season 2 for read-only missing-unit and upgrade advice.",
-          "Review the offer, then reply yes or cancel.",
-          "Use /status for your requests or ask How much storage do I have?",
-        ].join("\n"),
-      };
+      return { text: startHelp };
     if (!explicitRequest && /^(?:hi|hello|hey|hola)[.!?]*$/i.test(text.trim()))
       return {
         text: "Hi. Send Download <title> to request something, or /help for commands.",

@@ -10,7 +10,7 @@ The command checks both SHA-256 digests and saves `D:/MediaManager/Downloads/Com
 
 (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org. [CC BY 3.0 and attribution](https://peach.blender.org/about/).
 
-For comics, enter `Download xkcd`, review the offered issues and confirm with `yes`. Check `/status` and open Komga when available.
+For comics, enter `Download Superior Spider-Man 2013 issue 1`, review the offered issue and confirm with `yes`. Check `/status` and open Komga when available.
 
 ## Try a search
 
@@ -28,17 +28,15 @@ For a title outside the catalog, use a lookup below. A lookup offers choices. Re
 
 After a confirmed continuation, the hourly monitor batches up to 30 followed [AniList entries](https://anilist.gitbook.io/anilist-apiv2-docs/docs/guide/rate-limiting) by ID. It skips finished entries, ignores a different year, rejects declining counts and never follows linked sequels automatically. A valid new episode creates a discovery request with transfers disabled. Use `Stop following this series` in the same chat. TV follow-up uses [TMDB season details](https://developer.themoviedb.org/reference/tv-season-details) when configured. If verification fails, the existing catalog may still have a previous season snapshot.
 
-The default sample is three issues or chapters, or up to six episodes based on available season metadata. Generated demos and the licensed xkcd sampler have dedicated sources. New confirmed requests for missing ordinary units create durable searches. Older pending imports remain available for manual binding.
+The default sample is three issues or chapters, or up to six episodes based on available season metadata. Built-in catalog titles resolve without a source manifest. New confirmed requests for missing ordinary units create durable searches. Older pending imports remain available for manual binding.
 
 Movie lookup checks up to eight search results for a recognized [film type](https://www.wikidata.org/wiki/Q11424) and a [publication date](https://www.wikidata.org/wiki/Property:P577) precise to at least the year. It uses the earliest qualifying year. Check the displayed title and year, especially for festival releases and remakes. All three public lookups send the title to the relevant catalog. They require no private catalog keys.
 
 ## Try the running libraries
 
-Open [Komga](http://127.0.0.1:25601) for **Signal Pages** chapters 1–3. Open [Jellyfin](http://127.0.0.1:18096) for **Meteor Transmission** S01E01 or **Midnight Test Pattern**. These are generated test files. The six-second clips use test patterns, tones and bilingual cues.
+Open [Komga](http://127.0.0.1:25601) for imported comics and manga. Open [Jellyfin](http://127.0.0.1:18096) for imported movies and shows. The retired generated samples are not offered on a normal database.
 
-On a fresh installation, run `./mm.ps1 samples` once after startup to stage the examples. This registers inputs without requesting them or enabling transfers.
-
-For a fresh request, type `Download Meteor Transmission episode 2` in local chat. Confirm episode 2, then run `/searches`. Substitute the displayed request ID and release key into these commands, in order.
+For a fresh request, type `Download Superior Spider-Man 2013 issue 1` in local chat. Confirm issue 1, then run `/searches`. Substitute the displayed request ID and release key into these commands, in order.
 
 ```text
 /results ID
@@ -48,7 +46,7 @@ For a fresh request, type `Download Meteor Transmission episode 2` in local chat
 /status
 ```
 
-Approve only the expected generated file. Check `/results ID` again for progress.
+Approve only the expected release. Check `/results ID` again for progress.
 
 ## Offer an authorized local file
 
@@ -116,7 +114,7 @@ Books are capped at 128 MiB; an explicitly sidecar-backed English manga volume m
 ## Local setup and limits
 
 - For a fresh checkout after bootstrap, run `./scripts/archives.ps1` for the pinned 7-Zip tool. For optional private Prowlarr run `./scripts/prowlarr-tools.ps1` and `./scripts/indexer-setup.ps1` before starting the worker. `indexer-setup.ps1` installs the pinned FlareSolverr 3.5.2 package with `./scripts/flaresolverr-tools.ps1` when needed, starts it privately on 127.0.0.1:8191, configures the separate Prowlarr profile with the FlareSolverr proxy and 1337x (raising its Prowlarr query limit to 1000 per day because 1337x requests several listing pages per query) and tests Nyaa and 1337x. Normal launch reuses the profile, starts FlareSolverr and lets Prowlarr refresh the Cloudflare clearance cookie as needed.
-- Optional `BRAVE_SEARCH_KEY` in .env enables [broader web discovery](https://api-dashboard.search.brave.com/documentation/quickstart). Search terms leave the PC. Results retain a title, domain and fingerprint. Review new sources manually. TMDB and Metron also need credentials. No keys are required for the built-in sampler.
+- Optional `BRAVE_SEARCH_KEY` in .env enables [broader web discovery](https://api-dashboard.search.brave.com/documentation/quickstart). Search terms leave the PC. Results retain a title, domain and fingerprint. Review new sources manually. TMDB and Metron also need credentials. No keys are required for the built-in catalog examples.
 - Production torrents require a dedicated [qBittorrent v5 Web API](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29) session on 127.0.0.1 port 8081, with `QBIT_SID` supplied privately to the worker. Disable external programs. A session can expire. `./scripts/qbittorrent.ps1` starts the dedicated loopback profile under ignored `.runtime/qbittorrent` (password file kept private), verifies safe settings and save path, and refreshes `QBIT_SID` in ignored `.env`; `./scripts/start.ps1` runs it before the worker. The normal desktop client profile is untouched. A separate loopback-only test with generated bytes and local peers is available through `./scripts/test-torrent.ps1` when qBittorrent is closed. The test leaves the normal profile alone.
 - Operator API on 127.0.0.1 port 3210 accepts POST /v1/searches with bearer OPERATOR_TOKEN, JSON fields id (a fresh UUID for each command, reused on retry) and command (a review command such as /searches). It acts as local chat. Diagnostics and MCP remain read-only. Never send local keys through Telegram.
 - Run `./scripts/start.ps1` after reboot. Restart the affected processes after changing their environment. No public ports, automatic transfers from scraped listings or automatic Windows startup are enabled.

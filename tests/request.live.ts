@@ -312,3 +312,15 @@ test("ordinary phrases and polite confirmations work without clearing offers", a
     assert.match((await ask("c5", "cancel please")).text, /Selection cleared/);
   });
 });
+
+test("start and help examples use active catalog titles", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    for (const command of ["/start", "/help", "help"]) {
+      const reply = await requests.handle("help-actor", command, command);
+      assert.match(reply.text, /Superior Spider-Man 2013 issue 1/);
+      assert.match(reply.text, /Transformers 2007 movie/);
+      assert.ok(!/xkcd|Harbor Lights/i.test(reply.text));
+    }
+  });
+});
