@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
-import { markAlertsSeen, say, unseenAlerts } from "../apps/manager/chat";
+import { markAlertsSeen, say, sayAndDisplay, unseenAlerts } from "../apps/manager/chat";
 import { seedReadinessFixtures, FIXTURE_IDS } from "./readiness-fixtures";
 test("serialized duplicate messages, continuation, contextual season and actor isolation", async () => {
   const real = new State();
@@ -555,6 +555,41 @@ test("local chat marks actor notices only after display", async () => {
       "notice stays unseen until the caller displays it",
     );
     await markAlertsSeen(state, result.pending ?? []);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and delivered is null",
+        )
+      ).rows[0].n,
+      0,
+    );
+  });
+});
+
+test("one-shot say marks actor notices only after display", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into actor_notices(actor,mid,body,created) values('local','say-display','say-body',now())",
+    );
+    await assert.rejects(
+      sayAndDisplay(state, "status", () => {
+        throw Error("DISPLAY_FAILED");
+      }),
+      /DISPLAY_FAILED/,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and delivered is null",
+        )
+      ).rows[0].n,
+      1,
+      "a failed display must not mark the notice",
+    );
+    const printed: string[] = [];
+    const result = await sayAndDisplay(state, "status", (text) => printed.push(text));
+    assert.match(printed.join("\n"), /say-body/);
+    assert.equal(result.pending?.length, 1);
     assert.equal(
       (
         await state.pool.query(

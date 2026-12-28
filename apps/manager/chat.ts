@@ -93,6 +93,16 @@ export async function say(
       }
     : result;
 }
+export async function sayAndDisplay(
+  state: State,
+  raw: string,
+  print: (text: string) => void = (text) => console.log(text),
+) {
+  const result = await say(state, raw, { deferMark: true });
+  print(result.text);
+  if (result.pending?.length) await markAlertsSeen(state, result.pending);
+  return result;
+}
 export async function chat(state: State) {
   let since = (await state.pool.query("select clock_timestamp()::text as started")).rows[0].started;
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "You > " });

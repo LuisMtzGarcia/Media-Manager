@@ -1,6 +1,6 @@
 import { installSamples, offerFile } from "../../packages/core/local-offers";
 import { metadataProvider } from "../../packages/core/requests";
-import { chat, help, say } from "./chat";
+import { chat, help, sayAndDisplay } from "./chat";
 import { megaBook } from "../../packages/core/mega";
 import { QBittorrent } from "../../packages/core/transfer";
 import { readFile } from "node:fs/promises";
@@ -124,7 +124,10 @@ class Command {
       if (verb === "dv")
         return JSON.stringify(await dvCommand(new DvJobs(state, new Storage()), args), null, 2);
       if (verb === "chat") return await chat(state);
-      if (verb === "say") return await say(state, args.join(" "));
+      if (verb === "say") {
+        await sayAndDisplay(state, args.join(" "));
+        return undefined;
+      }
       if (verb === "mega-cbz") return await megaBook(new Storage(), args[0], args[1], Number(args[2]));
       if (verb?.startsWith("torrent-")) {
         const qb = new QBittorrent();
@@ -187,7 +190,8 @@ async function main() {
   }
   const app = await NestFactory.createApplicationContext(App, { logger: false, abortOnError: false });
   try {
-    console.log(await app.get(Command).run(process.argv.slice(2)));
+    const output = await app.get(Command).run(process.argv.slice(2));
+    if (output !== undefined) console.log(output);
   } finally {
     await app.close();
   }
