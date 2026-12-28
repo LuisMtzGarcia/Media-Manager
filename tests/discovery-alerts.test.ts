@@ -66,6 +66,7 @@ function fakeState() {
     state: { pool: { query: handle }, tx } as unknown as State,
     health,
     alerts,
+    handle,
   };
 }
 
@@ -139,4 +140,37 @@ test("comic intake LAYOUT_CHANGED pauses without creating a search alert", async
     await fail({ comicIntake: 1 });
   assert.equal(mock.alerts.length, 0);
   assert.ok(mock.health.get("getcomics-rss")?.pausedUntil);
+});
+
+test("recordFailure reuses a caller transaction instead of opening a nested one", async () => {
+  const mock = fakeState();
+  const state = {
+    pool: {
+      query: async () => {
+        throw Error("POOL_USED");
+      },
+    },
+    tx: async () => {
+      throw Error("NESTED_TX");
+    },
+  } as unknown as State;
+  const discovery = new Discovery(state, (async () => {
+    throw Error("UNEXPECTED_HTTP");
+  }) as typeof fetch);
+  const record = (
+    discovery as unknown as {
+      recordFailure: (
+        provider: string,
+        request: string,
+        code: string,
+        retry: number,
+        db: { query: typeof mock.handle },
+      ) => Promise<void>;
+    }
+  ).recordFailure.bind(discovery);
+  for (let index = 0; index < 3; index++)
+    await record("getcomics-rss", "request-a", "LAYOUT_CHANGED", 0, { query: mock.handle });
+  assert.equal(mock.alerts.length, 1);
+  assert.equal(mock.alerts[0]?.request, "request-a");
+  assert.equal(mock.health.get("getcomics-rss")?.failures, 3);
 });

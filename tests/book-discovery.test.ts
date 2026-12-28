@@ -507,7 +507,14 @@ test("direct PixelDrain links remain mirrors alongside a validated button", asyn
 });
 
 function fakeDiscoveryState(
-  options: { cooldown?: boolean; budget?: boolean; delay?: number } = {},
+  options: {
+    cooldown?: boolean;
+    budget?: boolean;
+    delay?: number;
+    activeTitles?: number;
+    sharedBudget?: number;
+    budgetAfter?: number;
+  } = {},
 ) {
   const calls: { sql: string; params?: unknown[] }[] = [];
   const cache = new Map<string, unknown>();
@@ -515,10 +522,37 @@ function fakeDiscoveryState(
   const successes: unknown[][] = [];
   const failures: unknown[][] = [];
   const health = new Map<string, { failures: number; pausedUntil: number | null }>();
+  const progress = new Map<string, { searched: number[]; generalDone: boolean }>();
+  const budgetUsed = new Map<string, number>();
+  let budgetCalls = 0;
+  let sharedUsed = 0;
   let alerts = 0;
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
     if (sql.startsWith("select pg_advisory_xact_lock")) return { rowCount: 1, rows: [{}] };
+    if (sql.startsWith("select count(*)::int as n from searches"))
+      return { rowCount: 1, rows: [{ n: options.activeTitles ?? 1 }] };
+    if (sql.startsWith("select searched, general_done from discovery_unit_progress")) {
+      const row = progress.get(String(params[0]));
+      return row
+        ? { rowCount: 1, rows: [{ searched: row.searched, general_done: row.generalDone }] }
+        : { rowCount: 0, rows: [] };
+    }
+    if (sql.startsWith("insert into discovery_unit_progress")) {
+      progress.set(String(params[0]), {
+        searched: Array.isArray(params[1]) ? (params[1] as number[]) : [],
+        generalDone: params[2] === true,
+      });
+      return { rowCount: 1, rows: [] };
+    }
+    if (sql.startsWith("insert into discovery_shared_budget")) {
+      const limit = Number(params[1]);
+      if (options.sharedBudget !== undefined && sharedUsed >= options.sharedBudget)
+        return { rowCount: 0, rows: [] };
+      if (sharedUsed >= limit) return { rowCount: 0, rows: [] };
+      sharedUsed++;
+      return { rowCount: 1, rows: [{ used: sharedUsed }] };
+    }
     if (sql.startsWith("select failures, paused_until")) {
       const row = health.get(String(params[0]));
       if (!row) return { rowCount: 0, rows: [] };
@@ -533,8 +567,8 @@ function fakeDiscoveryState(
         ],
       };
     }
-    if (sql.startsWith("select release from discoveries")) {
-      const includesReview = sql.includes("decision->>'outcome'='review'");
+    if (sql.startsWith("select release")) {
+      const includesReview = sql.includes("decision->>'outcome'");
       const rows = discoveries.filter((entry) => {
         const row = entry as {
           release?: unknown;
@@ -545,12 +579,16 @@ function fakeDiscoveryState(
         if (!row || typeof row !== "object") return false;
         if (!("decision" in row) && !("accepted" in row) && !("pack" in row)) return true;
         if (row.accepted || row.pack) return true;
-        return includesReview && row.decision?.outcome === "review";
+        return (
+          includesReview &&
+          (row.decision?.outcome === "review" || row.decision?.outcome === "reject")
+        );
       });
       return {
         rowCount: rows.length,
         rows: rows.map((entry) => ({
           release: (entry as { release?: unknown }).release ?? entry,
+          outcome: (entry as { decision?: { outcome?: string } }).decision?.outcome,
         })),
       };
     }
@@ -560,11 +598,18 @@ function fakeDiscoveryState(
         : { rowCount: 0, rows: [] };
     if (sql.startsWith("select 1 from discovery_health"))
       return { rowCount: options.cooldown ? 1 : 0, rows: options.cooldown ? [{}] : [] };
-    if (sql.startsWith("insert into acquisition_budget"))
-      return {
-        rowCount: options.budget ? 0 : 1,
-        rows: options.budget ? [] : [{ used: 1 }],
-      };
+    if (sql.startsWith("insert into acquisition_budget")) {
+      if (options.budget) return { rowCount: 0, rows: [] };
+      budgetCalls++;
+      if (options.budgetAfter !== undefined && budgetCalls > options.budgetAfter)
+        return { rowCount: 0, rows: [] };
+      const key = String(params[1]);
+      const limit = Number(params[2]);
+      const used = (budgetUsed.get(key) ?? 0) + 1;
+      if (used > limit) return { rowCount: 0, rows: [] };
+      budgetUsed.set(key, used);
+      return { rowCount: 1, rows: [{ used }] };
+    }
     if (sql.startsWith("insert into discovery_clock"))
       return { rowCount: 1, rows: [{ delay: options.delay ?? 0 }] };
     if (sql.startsWith("insert into discovery_health(provider,last_success)")) {
@@ -615,6 +660,11 @@ function fakeDiscoveryState(
     successes,
     failures,
     alerts: () => alerts,
+    resetBudget: () => {
+      budgetUsed.clear();
+      budgetCalls = 0;
+      sharedUsed = 0;
+    },
   };
 }
 
@@ -1564,6 +1614,158 @@ test("review anthology pack survives cache expiry and stays preferred for missin
     const decision = bookDecision(target, verdict);
     assert.equal(decision.outcome, "review");
     assert.deepEqual(decision.units, [141]);
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("stored rejected weekly pack offers its missing chapter after cache expiry and all 17 packs rotate", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const packs = Array.from({ length: 17 }, (_, index) => ({
+      id: 9800 + index,
+      hash: (index + 1).toString(16).padStart(40, "0"),
+      name: `Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week ${index + 1} 2026`,
+      unit: index === 0 ? 141 : 100 + index,
+    }));
+    const detailRequests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack) {
+        detailRequests.push(url.pathname);
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit}.cbz (7.1 MiB)</li></ul></div>`,
+        );
+      }
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [141], mangaCollection: true };
+    const stored = {
+      provider: "nyaa",
+      ref: "/view/9800",
+      name: packs[0].name,
+      infoHash: packs[0].hash,
+      seeds: 8,
+      language: "en",
+      files: ["Kagurabachi 141.cbz (7.1 MiB)"],
+    };
+    mock.discoveries.push({
+      release: stored,
+      decision: { outcome: "reject" },
+      accepted: false,
+      pack: false,
+    });
+    mock.cache.clear();
+    let offered = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const result = await d.collect("stored-pack-17", { ...target, attempt }, async () => true);
+      const kept = result.hits.find((hit) => hit.provider === "nyaa" && hit.ref === "/view/9800");
+      assert.ok(kept?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)), `attempt ${attempt}`);
+      const verdict = decide(target, result.hits).find((entry) => entry.hit.ref === "/view/9800");
+      assert.ok(verdict);
+      const decision = bookDecision(target, verdict);
+      assert.equal(decision.outcome, "review");
+      assert.deepEqual(decision.units, [141]);
+      offered = true;
+    }
+    assert.ok(offered);
+    assert.equal(
+      detailRequests.filter((path) => path === "/view/9800").length,
+      0,
+      "stored pack detail was re-fetched instead of rehydrated",
+    );
+    for (const pack of packs.slice(1))
+      assert.ok(detailRequests.includes("/view/" + pack.id), `missing ${pack.name}`);
+    assert.equal(new Set(detailRequests).size, 16);
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("comic unit queries rotate by units actually searched", () => {
+  const absolute = catalog.find((entry) => entry.id === "absolute");
+  assert.ok(absolute);
+  const units = Array.from({ length: 13 }, (_, index) => index + 1);
+  const target = { data: absolute, season: 1, units };
+  assert.deepEqual(
+    comicUnitQueries({ ...target, searchedUnits: [1, 2, 3, 4, 5, 6] }),
+    [7, 8, 9, 10, 11, 12].map((unit) => `Absolute Batman ${unit}`),
+  );
+  assert.deepEqual(comicUnitQueries({ ...target, searchedUnits: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] }), [
+    "Absolute Batman 13",
+  ]);
+  assert.deepEqual(
+    comicUnitQueries({ ...target, searchedUnits: units }),
+    [1, 2, 3, 4, 5, 6].map((unit) => `Absolute Batman ${unit}`),
+  );
+});
+
+test("GetComics daily budget is shared fairly across waiting titles", async () => {
+  const mock = fakeDiscoveryState({ activeTitles: 17 });
+  const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
+  for (let index = 0; index < 5; index++)
+    await d.fetchPage("fair-request", "getcomics-rss", `https://getcomics.org/?s=fair${index}`, () => []);
+  await assert.rejects(
+    d.fetchPage("fair-request", "getcomics-rss", "https://getcomics.org/?s=over", () => []),
+    /BUDGET/,
+  );
+  const budgets = mock.calls.filter((call) => call.sql.startsWith("insert into acquisition_budget"));
+  assert.equal(budgets.length, 6);
+  assert.ok(budgets.every((call) => call.params?.[2] === 5));
+  assert.ok(mock.calls.some((call) => call.sql.startsWith("insert into discovery_shared_budget")));
+});
+
+test("limited comic pass does not skip unsearched units on the next pass", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const absolute = catalog.find((entry) => entry.id === "absolute");
+    assert.ok(absolute);
+    const units = Array.from({ length: 13 }, (_, index) => index + 1);
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState({ budgetAfter: 2 });
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("feed") === "rss2")
+        return new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 });
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: absolute, season: 1, units, attempt: 0 };
+    await d.collect("limited-pass", target, async () => true);
+    const firstQueries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("s"));
+    assert.ok(firstQueries.length > 0);
+    assert.ok(!firstQueries.some((q) => /^Absolute Batman \d+$/.test(q ?? "")));
+    mock.resetBudget();
+    requests.length = 0;
+    await d.collect("limited-pass", { ...target, attempt: 1 }, async () => true);
+    const secondQueries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("s"));
+    assert.deepEqual(secondQueries, ["Absolute Batman 1", "Absolute Batman 2"]);
+    mock.resetBudget();
+    requests.length = 0;
+    await d.collect("limited-pass", { ...target, attempt: 2 }, async () => true);
+    const thirdQueries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("s"));
+    assert.deepEqual(thirdQueries, ["Absolute Batman 3", "Absolute Batman 4"]);
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;

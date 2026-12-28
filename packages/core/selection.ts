@@ -47,6 +47,7 @@ export type Target = {
   mangaCollection?: boolean;
   availableUnits?: number[];
   attempt?: number;
+  searchedUnits?: number[];
 };
 export type Hit = {
   provider: string;
@@ -125,27 +126,36 @@ function movieTitleVariant(name: string) {
 export const MANGA_UNIT_QUERY_LIMIT = 6;
 export const COMIC_UNIT_QUERY_LIMIT = 6;
 
-function missingUnitQueries(target: Target, kind: "manga" | "comic", limit: number) {
+export function missingUnitNumbers(target: Target, kind: "manga" | "comic") {
   if (target.data.kind !== kind) return [];
   const available = new Set(target.availableUnits ?? []);
-  const units = [
+  return [
     ...new Set(
       target.units.filter(
         (unit) => Number.isSafeInteger(unit) && unit > 0 && unit <= 100000 && !available.has(unit),
       ),
     ),
   ].sort((a, b) => a - b);
+}
+
+function missingUnitQueries(target: Target, kind: "manga" | "comic", limit: number) {
+  const units = missingUnitNumbers(target, kind);
   if (!units.length) return [];
-  const sliceLimit = Math.min(limit, units.length);
+  const searched = Array.isArray(target.searchedUnits)
+    ? new Set(target.searchedUnits.filter((unit) => Number.isSafeInteger(unit) && unit > 0))
+    : undefined;
+  const pending = searched ? units.filter((unit) => !searched.has(unit)) : units;
+  const pool = pending.length ? pending : units;
+  const sliceLimit = Math.min(limit, pool.length);
   const rawAttempt = target.attempt;
   const attempt =
     Number.isSafeInteger(rawAttempt) && (rawAttempt as number) > 0 ? (rawAttempt as number) : 0;
-  const offset = (attempt * sliceLimit) % units.length;
+  const offset = searched ? 0 : (attempt * sliceLimit) % pool.length;
   const name = target.data.name.replace(/\s+/g, " ").trim().slice(0, 120);
   if (!name) return [];
   const slice: number[] = [];
   for (let index = 0; index < sliceLimit; index++)
-    slice.push(units[(offset + index) % units.length]);
+    slice.push(pool[(offset + index) % pool.length]);
   return slice.map((unit) => (name + " " + unit).replace(/\s+/g, " ").trim().slice(0, 160));
 }
 
