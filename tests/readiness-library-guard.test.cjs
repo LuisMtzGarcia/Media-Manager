@@ -1,9 +1,11 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+const path = require("node:path");
 const test = require("node:test");
 const { validate } = require("../scripts/readiness-library-guard.cjs");
 const { runDatabase } = require("../scripts/readiness-db.cjs");
+const { readStartIdentity, verifyProcessIdentity } = require("../scripts/readiness-queue.cjs");
 test("ordinary DB entry rejects media suites, duplicate tests and empty selections before launching anything", async () => {
   for (const tests of [
     [],
@@ -94,6 +96,36 @@ test("library sandbox rejects a service port, the database port, and invalid pro
     );
   for (const key of Object.keys(env))
     assert.throws(() => validate({ ...env, [key]: undefined }, "komga"), /READINESS_LIBRARY_REQUIRED/);
+});
+test("queue process identity requires the recorded PID start time before shutdown", async () => {
+  const tools = process.env.MM_SUPERVISION_TOOLS;
+  const pwsh = tools ? path.join(tools, "pwsh", "pwsh.exe") : "pwsh";
+  const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, COMSPEC: process.env.COMSPEC, PATH: path.join(process.env.SystemRoot, "System32"), TEMP: process.env.TEMP, TMP: process.env.TMP };
+  const child = spawn(
+    process.execPath,
+    ["-e", "const net=require('node:net');const s=net.createServer();s.listen(0,'127.0.0.1',()=>console.log(s.address().port));setInterval(()=>{},1000);"],
+    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true, env },
+  );
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let text = "";
+      child.stdout.on("data", (chunk) => {
+        text += chunk;
+        const line = text.split(/\r?\n/)[0];
+        if (/^\d+$/.test(line)) resolve(Number(line));
+      });
+      child.once("exit", () => reject(new Error("child exited")));
+      setTimeout(() => reject(new Error("port timeout")), 8000);
+    });
+    const startIdentity = readStartIdentity(child.pid, pwsh, env);
+    assert.match(startIdentity, /^\d{4}-\d{2}-\d{2}T/);
+    const input = { pid: child.pid, startIdentity, exe: process.execPath, port };
+    assert.equal(verifyProcessIdentity(pwsh, env, input), true);
+    assert.equal(verifyProcessIdentity(pwsh, env, { ...input, startIdentity: "2000-01-01T00:00:00.0000000Z" }), false);
+    assert.equal(verifyProcessIdentity(pwsh, env, { ...input, port: port + 1 }), false);
+  } finally {
+    child.kill();
+  }
 });
 test("library sandbox rejects wrong service, traversal, non-owned and installation paths", () => {
   assert.throws(() => validate(env, "jellyfin"), /READINESS_LIBRARY_REQUIRED/);

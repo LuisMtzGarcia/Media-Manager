@@ -11,6 +11,51 @@ const { setTimeout: wait } = require("node:timers/promises");
 const { runDatabase } = require("./readiness-db.cjs");
 const safe = (port) => Number.isInteger(port) && port >= 20000 && port <= 65535 && port !== 25601;
 
+function readStartIdentity(pid, pwsh, env) {
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$env:CHECK_PROCESS) -ErrorAction SilentlyContinue",
+    "if($null -eq $item -or -not ($item.CreationDate -is [DateTime])){''} else {$item.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}",
+  ].join(";");
+  const r = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...env, CHECK_PROCESS: String(pid) },
+    windowsHide: true,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 12000,
+  });
+  return !r.error && r.status === 0 ? r.stdout.trim() : "";
+}
+
+function verifyProcessIdentity(pwsh, env, { pid, startIdentity, exe, port }) {
+  if (!pid || !startIdentity) return false;
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$env:CHECK_PROCESS) -ErrorAction SilentlyContinue",
+    "if($null -eq $item -or -not ($item.CreationDate -is [DateTime])){exit 2}",
+    "$created=$item.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)",
+    "if($created -cne $env:CHECK_START){exit 5}",
+    "$p=Get-Process -Id ([int]$env:CHECK_PROCESS)",
+    "if($p.Path -ne $env:CHECK_BINARY){exit 2}",
+    "$listeners=@(Get-NetTCPConnection -OwningProcess $p.Id -State Listen -ErrorAction SilentlyContinue)",
+    "if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $listeners[0].LocalPort -ne [int]$env:CHECK_PORT){exit 3}",
+    "if (@(Get-NetTCPConnection -LocalPort ([int]$env:CHECK_PORT) -State Listen).Count -ne 1){exit 4}",
+  ].join(";");
+  const r = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    env: {
+      ...env,
+      CHECK_BINARY: exe,
+      CHECK_PROCESS: String(pid),
+      CHECK_PORT: String(port),
+      CHECK_START: startIdentity,
+    },
+    windowsHide: true,
+    stdio: "ignore",
+    timeout: 12000,
+  });
+  return !r.error && r.status === 0;
+}
+
 function isolate() {
   const pg = Number(process.env.READINESS_PG_PORT),
     queue = Number(process.env.READINESS_QUEUE_PORT);
@@ -83,23 +128,15 @@ async function main(tools) {
     TMP: root,
   };
   let server;
+  let startIdentity = "";
   const verifyProcess = () => {
     if (!server?.pid || server.exitCode !== null || server.signalCode !== null) return false;
-    const script = [
-      "$ErrorActionPreference='Stop'",
-      "$p=Get-Process -Id ([int]$env:CHECK_PROCESS)",
-      "if($p.Path -ne $env:CHECK_BINARY){exit 2}",
-      "$listeners=@(Get-NetTCPConnection -OwningProcess $p.Id -State Listen -ErrorAction SilentlyContinue)",
-      "if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or $listeners[0].LocalPort -ne [int]$env:CHECK_PORT){exit 3}",
-      "if (@(Get-NetTCPConnection -LocalPort ([int]$env:CHECK_PORT) -State Listen).Count -ne 1){exit 4}",
-    ].join(";");
-    const r = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], {
-      env: { ...env, CHECK_BINARY: exe, CHECK_PROCESS: String(server.pid), CHECK_PORT: String(port) },
-      windowsHide: true,
-      stdio: "ignore",
-      timeout: 12000,
+    return verifyProcessIdentity(pwsh, env, {
+      pid: server.pid,
+      startIdentity,
+      exe,
+      port,
     });
-    return !r.error && r.status === 0;
   };
   const redis = (...args) =>
     spawnSync(cli, ["-h", "127.0.0.1", "-p", String(port), "--raw", ...args], {
@@ -129,6 +166,12 @@ async function main(tools) {
     server.once("error", () => {
       failed = true;
     });
+    for (let i = 0; i < 10 && !startIdentity; i++) {
+      if (failed || server.exitCode !== null) break;
+      startIdentity = readStartIdentity(server.pid, pwsh, env);
+      if (!startIdentity) await wait(200);
+    }
+    if (!startIdentity) throw Error("READINESS_QUEUE_START");
     let ready = false;
     for (let i = 0; i < 5; i++) {
       await wait(500);
@@ -183,4 +226,4 @@ if (require.main === module)
     );
     process.exitCode = 1;
   });
-module.exports = { isolate };
+module.exports = { isolate, readStartIdentity, verifyProcessIdentity };
