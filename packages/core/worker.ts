@@ -16,7 +16,7 @@ import { downloadXkcd } from "./xkcd";
 import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
-import { deliverWebAlerts } from "./web-outbox";
+import { deliverWebAlerts, notifyWebItems } from "./web-outbox";
 import { notifyHeldItems, notifyRetryItems } from "./item-notices";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
@@ -308,11 +308,16 @@ export class Pipeline {
   async deliver(channel: "telegram" | "local" | "web" | "all" = this.notify ? "all" : "local") {
     if (channel === "local" || (channel === "all" && !this.notify)) await this.deliver("web");
     await suppressStalePostAlerts(this.state);
-    await notifyHeldItems(this.state, channel);
-    await notifyRetryItems(this.state, channel);
+    if (channel !== "web") {
+      await notifyHeldItems(this.state, channel);
+      await notifyRetryItems(this.state, channel);
+    }
     if (this.notify && channel !== "local" && channel !== "web")
       await deliverAlerts(this.state, this.notify);
-    if (channel === "web" || channel === "all") await deliverWebAlerts(this.state);
+    if (channel === "web" || channel === "all") {
+      await notifyWebItems(this.state);
+      await deliverWebAlerts(this.state);
+    }
     if (!this.notify && channel !== "local" && channel !== "web") channel = "local";
     const pending = (
       await this.state.pool.query(

@@ -21,6 +21,7 @@ import {
 import {
   encryptWebPush,
   pushPayload,
+  sendWebPush,
   validSubscription,
   vapidAuthorization,
   type VapidKeys,
@@ -57,18 +58,27 @@ test("session cookie is HttpOnly, Secure, SameSite=Strict and clears", () => {
   assert.deepEqual(parseCookies("a=1; mm_session=abc%2Fdef; a=2"), { a: "1", mm_session: "abc/def" });
 });
 
-test("origin checks reject cross-origin and missing-origin state changes", () => {
+test("origin checks require configured origin plus loopback and reject foreign hosts", () => {
   const req = (headers: Record<string, string>) => ({ headers }) as never;
+  const configured = "https://pc.tailnet.ts.net";
   const same = req({ host: "127.0.0.1:3220", origin: "http://127.0.0.1:3220" });
-  assert.equal(originAllowed(same, { requireOrigin: true }), true);
+  assert.equal(originAllowed(same, { requireOrigin: true, configured, port: 3220 }), true);
   assert.equal(
     originAllowed(req({ host: "127.0.0.1:3220", origin: "https://evil.example" }), {
       requireOrigin: true,
+      configured,
+      port: 3220,
     }),
     false,
   );
-  assert.equal(originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: true }), false);
-  assert.equal(originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: false }), true);
+  assert.equal(
+    originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: true, configured, port: 3220 }),
+    false,
+  );
+  assert.equal(
+    originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: false, configured, port: 3220 }),
+    true,
+  );
   assert.equal(
     originAllowed(
       req({
@@ -76,22 +86,40 @@ test("origin checks reject cross-origin and missing-origin state changes", () =>
         origin: "http://127.0.0.1:3220",
         "sec-fetch-site": "cross-site",
       }),
-      { requireOrigin: true },
+      { requireOrigin: true, configured, port: 3220 },
     ),
     false,
   );
   assert.equal(
     originAllowed(req({ host: "pc.tailnet.ts.net", origin: "https://pc.tailnet.ts.net" }), {
       requireOrigin: true,
+      configured,
+      port: 3220,
     }),
     true,
   );
   assert.equal(
+    originAllowed(req({ host: "evil.example", origin: "https://evil.example" }), {
+      requireOrigin: true,
+      configured,
+      port: 3220,
+    }),
+    false,
+  );
+  assert.equal(
     originAllowed(req({ host: "127.0.0.1:3220", origin: "https://pc.tailnet.ts.net" }), {
       requireOrigin: true,
-      configured: "https://pc.tailnet.ts.net",
+      configured,
+      port: 3220,
     }),
-    true,
+    false,
+  );
+  assert.equal(
+    originAllowed(req({ host: "127.0.0.1:3220", origin: "http://127.0.0.1:3220" }), {
+      requireOrigin: true,
+      port: 3220,
+    }),
+    false,
   );
 });
 
@@ -124,15 +152,48 @@ test("body reader enforces JSON content type and size limit", async () => {
   await assert.rejects(readJsonBody(request("{bad")), /invalid request/);
 });
 
-test("push subscriptions require HTTPS and valid key lengths", () => {
+test("push subscriptions allow only Apple HTTPS default-port endpoints without credentials or IP literals", () => {
   const ecdh = createECDH("prime256v1");
   ecdh.generateKeys();
   const p256dh = ecdh.getPublicKey().toString("base64url");
   const auth = randomBytes(16).toString("base64url");
-  assert.ok(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh, auth } }));
-  assert.equal(validSubscription({ endpoint: "http://push.example/x", keys: { p256dh, auth } }), undefined);
-  assert.equal(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh: "bad", auth } }), undefined);
-  assert.equal(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh, auth: "bad" } }), undefined);
+  const keys = { p256dh, auth };
+  assert.ok(validSubscription({ endpoint: "https://web.push.apple.com/x", keys }));
+  for (const endpoint of [
+    "http://web.push.apple.com/x",
+    "https://push.example/x",
+    "https://web.push.apple.com:8443/x",
+    "https://user:pass@web.push.apple.com/x",
+    "https://127.0.0.1/x",
+    "https://[::1]/x",
+    "https://web.push.apple.com.evil.example/x",
+  ])
+    assert.equal(validSubscription({ endpoint, keys }), undefined, endpoint);
+  assert.equal(validSubscription({ endpoint: "https://web.push.apple.com/x", keys: { p256dh: "bad", auth } }), undefined);
+  assert.equal(validSubscription({ endpoint: "https://web.push.apple.com/x", keys: { p256dh, auth: "bad" } }), undefined);
+});
+
+test("sendWebPush revalidates the endpoint before any network call", async () => {
+  const keys: VapidKeys = {
+    publicKey: "x".repeat(87),
+    privateKey: "x".repeat(87),
+    subject: "mailto:owner@localhost.invalid",
+  };
+  let called = 0;
+  const http: typeof fetch = async () => {
+    called++;
+    return new Response(null, { status: 201 });
+  };
+  await assert.rejects(
+    sendWebPush(
+      { endpoint: "https://push.example/x", p256dh: "x".repeat(87), auth: "x".repeat(22) },
+      "{}",
+      keys,
+      { http },
+    ),
+    /BAD_SUBSCRIPTION/,
+  );
+  assert.equal(called, 0);
 });
 
 test("push payload is generic by default and never contains approval links", () => {
@@ -218,4 +279,6 @@ test("page shell has no inline script or inline handlers and renders text safely
   assert.doesNotMatch(app, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(render, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.match(render, /textContent/);
+  assert.match(html, /id="message-hint"/);
+  assert.doesNotMatch(html, /Download a title or reply with a number/);
 });

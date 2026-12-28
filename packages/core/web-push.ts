@@ -102,17 +102,27 @@ export function pushPayload(showTitles: boolean, body: string) {
   return JSON.stringify({ title: "Media Manager", body: text, tag: "media-manager", url: "/" });
 }
 
-export function validSubscription(input: unknown): PushSubscriptionRecord | undefined {
-  if (!input || typeof input !== "object") return undefined;
-  const value = input as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
-  if (typeof value.endpoint !== "string" || value.endpoint.length > 2048) return undefined;
+export function validPushEndpoint(endpoint: unknown): string | undefined {
+  if (typeof endpoint !== "string" || endpoint.length > 2048) return undefined;
   let url: URL;
   try {
-    url = new URL(value.endpoint);
+    url = new URL(endpoint);
   } catch {
     return undefined;
   }
   if (url.protocol !== "https:") return undefined;
+  if (url.username || url.password) return undefined;
+  if (url.port && url.port !== "443") return undefined;
+  if (url.hostname.toLowerCase() !== "web.push.apple.com") return undefined;
+  if (url.pathname.length <= 1) return undefined;
+  return url.toString();
+}
+
+export function validSubscription(input: unknown): PushSubscriptionRecord | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const value = input as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } };
+  const endpoint = validPushEndpoint(value.endpoint);
+  if (!endpoint) return undefined;
   const p256dh = value.keys?.p256dh;
   const auth = value.keys?.auth;
   if (typeof p256dh !== "string" || typeof auth !== "string") return undefined;
@@ -121,7 +131,7 @@ export function validSubscription(input: unknown): PushSubscriptionRecord | unde
   } catch {
     return undefined;
   }
-  return { endpoint: value.endpoint, p256dh, auth };
+  return { endpoint, p256dh, auth };
 }
 
 export async function sendWebPush(
@@ -130,9 +140,11 @@ export async function sendWebPush(
   keys: VapidKeys,
   options: { http?: typeof fetch; nowSeconds?: number } = {},
 ) {
+  const endpoint = validPushEndpoint(subscription.endpoint);
+  if (!endpoint) throw Error("BAD_SUBSCRIPTION");
   const http = options.http ?? fetch;
   const body = encryptWebPush(Buffer.from(payload, "utf8"), subscription);
-  const response = await http(subscription.endpoint, {
+  const response = await http(endpoint, {
     method: "POST",
     redirect: "error",
     headers: {
@@ -140,7 +152,7 @@ export async function sendWebPush(
       "Content-Type": "application/octet-stream",
       TTL: "86400",
       Urgency: "normal",
-      Authorization: vapidAuthorization(subscription.endpoint, keys, options.nowSeconds),
+      Authorization: vapidAuthorization(endpoint, keys, options.nowSeconds),
     },
     body,
     signal: AbortSignal.timeout(10000),

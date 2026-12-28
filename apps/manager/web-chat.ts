@@ -3,6 +3,7 @@ import type { State } from "../../packages/core/state";
 import {
   createPairingCode,
   listSessions,
+  pruneWebState,
   revokeAllSessions,
   revokeSession,
 } from "../../packages/core/web-auth";
@@ -26,7 +27,19 @@ function formatDate(value: Date | string | null | undefined) {
 export async function webChatCommand(state: State, args: string[]): Promise<unknown> {
   const sub = (args[0] ?? "start").toLowerCase();
   if (sub === "start") {
-    const server = await createWebChatServer({ state });
+    let server: Awaited<ReturnType<typeof createWebChatServer>>;
+    try {
+      server = await createWebChatServer({ state });
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("WEB_CHAT_ORIGIN")) {
+        console.error(
+          "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://<pc-tailnet-name> (for example https://pc.tailnet.ts.net) in .env or the environment.",
+        );
+        process.exitCode = 1;
+        return undefined;
+      }
+      throw error;
+    }
     console.log(`Web chat listening on loopback ${server.host}:${server.port}.`);
     await new Promise<void>((resolveStop) => {
       const stop = () => resolveStop();
@@ -79,6 +92,7 @@ export async function webChatCommand(state: State, args: string[]): Promise<unkn
     return revoked ? `Revoked device ${match.id}.` : "Device was already revoked.";
   }
   if (sub === "status") {
+    await pruneWebState(state);
     const [channels, sessions, subscriptions, outbox, keys] = await Promise.all([
       state.pool.query(
         "select channel,count(*)::int count,count(*) filter (where revoked_at is null and verified)::int active from owner_channels group by channel order by channel",

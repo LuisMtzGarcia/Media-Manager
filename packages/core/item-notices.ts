@@ -2,7 +2,7 @@ import type { Title } from "./catalog";
 import { holdReason } from "./releases";
 import type { State } from "./state";
 
-type Channel = "telegram" | "local" | "web" | "all";
+type Channel = "telegram" | "local" | "all";
 
 async function queueItemNotice(
   state: State,
@@ -21,11 +21,6 @@ async function queueItemNotice(
       "insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt) values($1,$2,0,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
       [actor, mid, body, request],
     );
-  } else if (actor.startsWith("web:")) {
-    await state.pool.query(
-      "insert into web_outbox(actor,mid,direction,body,request,state,next_attempt) values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
-      [actor, mid, body, request],
-    );
   }
 }
 
@@ -39,7 +34,7 @@ export async function notifyRetryItems(state: State, channel: Channel = "all") {
        where a.state='retry' and a.attempts>=4
          and a.last_error in ('SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')
          and r.actor is not null and r.actor<>''
-         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%') or ($1='web' and r.actor like 'web:%'))
+         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%'))
          and not exists (select 1 from searches s where s.request=r.id and s.phase in ('cancelled','expired'))
        order by a.changed,a.id,r.id limit 200`,
       [channel],
@@ -73,7 +68,7 @@ export async function notifyHeldItems(state: State, channel: Channel = "all") {
        join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units)
        where a.state='held'
          and r.actor is not null and r.actor<>''
-         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%') or ($1='web' and r.actor like 'web:%'))
+         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%'))
          and not exists (select 1 from searches s where s.request=r.id and s.phase in ('cancelled','expired'))
        order by a.changed,a.id,r.id limit 200`,
       [channel],

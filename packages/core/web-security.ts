@@ -48,31 +48,68 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return result;
 }
 
-export function allowedOrigins(req: IncomingMessage, configured?: string): Set<string> {
-  const result = new Set<string>();
-  const fixed = (configured ?? "").trim().replace(/\/+$/, "");
-  if (fixed) {
-    result.add(fixed);
-    return result;
+export function normalizeConfiguredOrigin(configured?: string): string {
+  const value = (configured ?? "").trim().replace(/\/+$/, "");
+  if (!value) throw Error("WEB_CHAT_ORIGIN_REQUIRED");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw Error("WEB_CHAT_ORIGIN_INVALID");
   }
-  const host = (req.headers.host ?? "").trim().toLowerCase();
-  if (host && /^[a-z0-9.\-:[\]]+$/i.test(host)) {
-    result.add(`http://${host}`);
-    result.add(`https://${host}`);
-  }
-  return result;
+  if (url.protocol !== "https:" || url.username || url.password || (url.pathname !== "/" && url.pathname !== ""))
+    throw Error("WEB_CHAT_ORIGIN_INVALID");
+  return url.origin;
+}
+
+export function allowedOrigins(configured: string, port: number): Set<string> {
+  const origin = normalizeConfiguredOrigin(configured);
+  return new Set([
+    origin,
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+    `http://[::1]:${port}`,
+  ]);
+}
+
+export function hostAllowed(req: IncomingMessage, configured: string, port: number): boolean {
+  const origin = new URL(normalizeConfiguredOrigin(configured));
+  const host = String(req.headers.host ?? "").trim().toLowerCase();
+  if (!host || !/^[a-z0-9.\-:[\]]+$/i.test(host)) return false;
+  const allowed = new Set([
+    origin.host.toLowerCase(),
+    origin.hostname.toLowerCase(),
+    `${origin.hostname.toLowerCase()}:443`,
+    `127.0.0.1:${port}`,
+    `localhost:${port}`,
+    `[::1]:${port}`,
+  ]);
+  return allowed.has(host);
 }
 
 export function originAllowed(
   req: IncomingMessage,
-  options: { requireOrigin: boolean; configured?: string },
+  options: { requireOrigin: boolean; configured?: string; port?: number },
 ): boolean {
+  if (!options.configured || !options.port) return false;
+  if (!hostAllowed(req, options.configured, options.port)) return false;
   const site = req.headers["sec-fetch-site"];
   if (typeof site === "string" && site && site !== "same-origin" && site !== "none") return false;
   const origin = req.headers.origin;
   if (!origin) return !options.requireOrigin;
   if (origin === "null") return false;
-  return allowedOrigins(req, options.configured).has(origin.trim().toLowerCase());
+  const normalized = origin.trim().toLowerCase();
+  if (!allowedOrigins(options.configured, options.port).has(normalized)) return false;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(normalized);
+  } catch {
+    return false;
+  }
+  const host = String(req.headers.host ?? "").trim().toLowerCase();
+  const defaultPort = originUrl.protocol === "https:" ? ":443" : ":80";
+  const normalizedHost = host.endsWith(defaultPort) ? host.slice(0, -defaultPort.length) : host;
+  return normalizedHost === originUrl.host.toLowerCase();
 }
 
 export class RateLimiter {

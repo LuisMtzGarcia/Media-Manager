@@ -26,7 +26,7 @@ export async function ensureTelegramOwner(db: Queryable, actor: string): Promise
   await db.query(
     `insert into owner_channels(actor,channel,verified,approval_rights,verified_at)
      values($1,'telegram',true,true,now())
-     on conflict(actor) do update set verified=true,approval_rights=true,revoked_at=null,
+     on conflict(actor) do update set verified=true,approval_rights=true,
        verified_at=coalesce(owner_channels.verified_at,now())`,
     [actor],
   );

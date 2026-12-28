@@ -160,6 +160,7 @@ async function sendMessage(text, mid) {
       method: "POST",
       body: JSON.stringify({ mid: messageMid, text: value }),
     });
+    mergeMessage(data.inbound);
     mergeMessage(data.message);
     render();
     if (messageInput.value.trim() === value) messageInput.value = "";

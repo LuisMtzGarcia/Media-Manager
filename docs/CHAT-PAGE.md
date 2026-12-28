@@ -16,6 +16,15 @@ address; the server refuses to start on a non-loopback address.
 
 ## 2. Start the page and publish it
 
+Set the explicit public origin in `.env` (or the environment) before starting.
+The server refuses to start without it and rejects foreign `Host` values.
+Loopback origins (`http://127.0.0.1:3220`, `http://localhost:3220`) remain
+allowed for local use only.
+
+```dotenv
+WEB_CHAT_ORIGIN=https://<pc-tailnet-name>
+```
+
 From PowerShell 7 in the Media Manager checkout (or deployed snapshot):
 
 ```powershell
@@ -35,12 +44,17 @@ Open `https://<pc-tailnet-name>/` on the iPhone. Do not use `tailscale funnel`.
 
 ## 3. Pair the iPhone
 
-On the PC, create a one-time code (shown only on the PC, expires in 10 minutes,
-invalid after 5 wrong guesses):
+On the PC, create a one-time code (shown only on the PC, expires in 10 minutes):
 
 ```powershell
 .\mm.ps1 web-chat pair
 ```
+
+Codes are 16 characters from a 32-symbol alphabet: `32^16 = 2^80 ≈ 1.2 × 10^24`.
+Even 1,000 guesses per second for the 10-minute lifetime is 600,000 guesses,
+a success chance of about `5 × 10^-19`. Wrong guesses do not burn other active
+codes, and rate limiting is per caller without trusting forwarded headers; a
+valid code still pairs while another caller is limited.
 
 On the iPhone page, enter the code and a device name, then tap **Pair device**.
 The session cookie is HttpOnly, Secure, SameSite=Strict, stored hashed in
@@ -56,7 +70,9 @@ as sign-in and cannot bypass pairing.
 4. Notifications are generic by default ("Media Manager has an update") because
    push passes through Apple. Turn on **Show titles in notifications** only if
    you accept that. Push notifications never contain approval links that act
-   without a signed-in page.
+   without a signed-in page. Push endpoints are restricted to Apple
+   `https://web.push.apple.com/...` on the default HTTPS port, with no
+   credentials, IP literals or redirects, and are revalidated before every send.
 
 ## 5. Check and revoke a lost phone
 
@@ -67,9 +83,13 @@ as sign-in and cannot bypass pairing.
 .\mm.ps1 web-chat revoke --all
 ```
 
-Revoking a session takes effect immediately; the phone must pair again with a
-new code. `status` shows active sessions, push subscriptions and pending
-delivery counts without printing secrets or codes.
+Revoking a device takes effect immediately, including from the CLI in a
+separate process: its open live streams are closed, its push subscription is
+removed, and further live or push delivery is blocked. Revoke-all and session
+expiry also remove push subscriptions. The phone must pair again with a new
+code. `status` shows active sessions, push subscriptions and pending delivery
+counts without printing secrets or codes. Web history is bounded to the newest
+200 messages per owner; no web rows are created until a device has been paired.
 
 ## 6. Turn it off
 

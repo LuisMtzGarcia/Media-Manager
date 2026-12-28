@@ -58,13 +58,7 @@ export async function redeemPairingCode(
 ) {
   const now = options.now ?? new Date();
   const normalized = normalizePairingCode(rawCode);
-  if (!/^[A-Z2-9]{16}$/.test(normalized)) {
-    await state.pool.query(
-      "update web_pairing_codes set attempts=attempts+1 where used_at is null and expires_at>$1",
-      [now],
-    );
-    return undefined;
-  }
+  if (!/^[A-Z2-9]{16}$/.test(normalized)) return undefined;
   const codeHash = hashToken(normalized);
   return state.tx(async (db) => {
     const row = (
@@ -75,13 +69,7 @@ export async function redeemPairingCode(
     ).rows[0] as
       | { id: string; attempts: number; max_attempts: number; expires_at: Date | string; used_at: Date | string | null }
       | undefined;
-    if (!row) {
-      await db.query(
-        "update web_pairing_codes set attempts=attempts+1 where used_at is null and expires_at>$1",
-        [now],
-      );
-      return undefined;
-    }
+    if (!row) return undefined;
     const expired = new Date(row.expires_at).getTime() <= now.getTime();
     if (row.used_at || expired || Number(row.attempts) >= Number(row.max_attempts)) {
       await db.query("update web_pairing_codes set attempts=attempts+1 where id=$1", [row.id]);
@@ -144,8 +132,14 @@ export async function authenticateSession(
         show_titles: boolean;
       }
     | undefined;
-  if (!row || row.revoked_at || row.channel_revoked || !row.verified) return undefined;
-  if (new Date(row.expires_at).getTime() <= now.getTime()) return undefined;
+  if (!row || row.revoked_at || row.channel_revoked || !row.verified) {
+    if (row) await state.pool.query("delete from web_push_subscriptions where session_id=$1", [row.id]);
+    return undefined;
+  }
+  if (new Date(row.expires_at).getTime() <= now.getTime()) {
+    await state.pool.query("delete from web_push_subscriptions where session_id=$1", [row.id]);
+    return undefined;
+  }
   await state.pool.query("update web_sessions set last_seen_at=$2 where id=$1", [row.id, now]);
   return {
     id: row.id,
@@ -166,19 +160,60 @@ export function clearSessionCookie() {
 
 export async function revokeSession(state: State, id: string): Promise<boolean> {
   if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
+  return state.tx(async (db) => {
+    const result = await db.query(
+      "update web_sessions set revoked_at=now() where id=$1 and revoked_at is null returning id",
+      [id],
+    );
+    if (!result.rowCount) return false;
+    await db.query("delete from web_push_subscriptions where session_id=$1", [id]);
+    await db.query("select pg_notify('web_session_revoked',$1)", [id]);
+    return true;
+  });
+}
+
+export async function revokeAllSessions(state: State, actor = WEB_OWNER_ACTOR): Promise<number> {
+  return state.tx(async (db) => {
+    const result = await db.query(
+      "update web_sessions set revoked_at=now() where actor=$1 and revoked_at is null returning id",
+      [actor],
+    );
+    await db.query(
+      "delete from web_push_subscriptions where session_id in (select id from web_sessions where actor=$1)",
+      [actor],
+    );
+    await db.query("select pg_notify('web_sessions_revoked',$1)", [actor]);
+    return result.rowCount ?? 0;
+  });
+}
+
+export async function sessionActive(state: State, sessionId: string): Promise<boolean> {
   const result = await state.pool.query(
-    "update web_sessions set revoked_at=now() where id=$1 and revoked_at is null",
-    [id],
+    `select 1 from web_sessions s join owner_channels oc on oc.actor=s.actor
+     where s.id=$1 and s.revoked_at is null and s.expires_at>now()
+       and oc.verified and oc.revoked_at is null limit 1`,
+    [sessionId],
   );
   return Boolean(result.rowCount);
 }
 
-export async function revokeAllSessions(state: State, actor = WEB_OWNER_ACTOR): Promise<number> {
-  const result = await state.pool.query(
-    "update web_sessions set revoked_at=now() where actor=$1 and revoked_at is null",
-    [actor],
+export async function pruneWebState(state: State): Promise<void> {
+  await state.pool.query(
+    "delete from web_push_subscriptions where session_id in (select id from web_sessions where revoked_at is not null or expires_at<=now())",
   );
-  return result.rowCount ?? 0;
+  await state.pool.query(
+    "delete from web_deliveries where session_id in (select id from web_sessions where revoked_at is not null or expires_at<=now())",
+  );
+  await state.pool.query(
+    `delete from web_outbox where id in (
+       select id from (
+         select id, row_number() over (partition by actor order by id desc) rn from web_outbox
+       ) ranked where rn > 200
+     )`,
+  );
+  await state.pool.query(
+    "delete from web_pairing_codes where expires_at < now() - interval '1 day'",
+  );
 }
 
 export async function listSessions(state: State, actor = WEB_OWNER_ACTOR) {

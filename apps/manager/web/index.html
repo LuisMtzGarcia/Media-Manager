@@ -47,13 +47,14 @@
         <form id="message-form" class="composer" novalidate>
           <label for="message-input" class="sr-only">Message</label>
           <textarea id="message-input" name="message" rows="1" maxlength="500"
-            placeholder="Download a title or reply with a number…" aria-label="Message"></textarea>
+            placeholder="Message or number…" aria-label="Message" aria-describedby="message-hint"></textarea>
           <button id="send-button" type="submit" class="primary">Send</button>
         </form>
         <div class="composer-tools">
           <button id="retry-button" type="button" class="ghost" hidden>Retry send</button>
           <p id="send-status" class="status" role="status" aria-live="polite"></p>
         </div>
+        <p id="message-hint" class="hint">Reply with a number or yes.</p>
 
         <section class="settings card" aria-labelledby="settings-title">
           <h2 id="settings-title">Notifications</h2>

@@ -5,8 +5,10 @@ import type { State } from "../../packages/core/state";
 import { log } from "../../packages/core/log";
 import {
   authenticateSession,
+  pruneWebState,
   redeemPairingCode,
   SESSION_COOKIE,
+  sessionActive,
   sessionCookie,
   type WebSession,
 } from "../../packages/core/web-auth";
@@ -28,7 +30,9 @@ import {
 import {
   applySecurityHeaders,
   bindHost,
+  hostAllowed,
   HttpError,
+  normalizeConfiguredOrigin,
   originAllowed,
   parseCookies,
   RateLimiter,
@@ -89,18 +93,29 @@ export async function createWebChatServer(options: WebChatServerOptions) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw Error("WEB_CHAT_PORT_INVALID");
   const runtimeDir = options.runtimeDir ?? ".runtime";
   const staticDir = options.staticDir ?? resolve(process.cwd(), "apps/manager/web");
-  const configuredOrigin = options.configuredOrigin ?? process.env.WEB_CHAT_ORIGIN;
+  let configuredOrigin: string;
+  try {
+    configuredOrigin = normalizeConfiguredOrigin(options.configuredOrigin ?? process.env.WEB_CHAT_ORIGIN);
+  } catch {
+    throw Error(
+      "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://<pc-tailnet-name> (for example https://pc.tailnet.ts.net)",
+    );
+  }
   const vapid = options.vapid ?? (await loadOrCreateVapidKeys(runtimeDir));
-  const connections = new Map<string, Set<LiveConnection>>();
+  const connections = new Map<string, LiveConnection>();
+  const streams = new Map<string, { res: ServerResponse; actor: string }>();
   const openResponses = new Set<ServerResponse>();
   const pairLimiter = new RateLimiter(10, 5 * 60_000);
   const messageLimiter = new RateLimiter(60, 60_000);
   const pushLimiter = new RateLimiter(30, 60_000);
   let running = true;
+  let actualPort = port;
+  let tickCount = 0;
 
   const now = () => (options.now ? options.now() : new Date());
   const csrf = (req: IncomingMessage, res: ServerResponse) => {
-    if (originAllowed(req, { requireOrigin: true, configured: configuredOrigin })) return true;
+    if (originAllowed(req, { requireOrigin: true, configured: configuredOrigin, port: actualPort }))
+      return true;
     sendError(res, 403, "forbidden");
     return false;
   };
@@ -122,9 +137,60 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     return false;
   };
 
+  const closeStream = (sessionId: string) => {
+    const stream = streams.get(sessionId);
+    const connection = connections.get(sessionId);
+    streams.delete(sessionId);
+    connections.delete(sessionId);
+    try {
+      connection?.close?.();
+    } catch {
+      // already closed
+    }
+    if (stream) {
+      try {
+        stream.res.end();
+      } catch {
+        // already closed
+      }
+    }
+  };
+  const closeActorStreams = (actor: string) => {
+    for (const [sessionId, stream] of [...streams])
+      if (stream.actor === actor) closeStream(sessionId);
+  };
+  const listener = await state.pool.connect();
+  listener.on("notification", (message) => {
+    if (message.channel === "web_session_revoked" && message.payload) closeStream(message.payload);
+    if (message.channel === "web_sessions_revoked" && message.payload) closeActorStreams(message.payload);
+  });
+  await listener.query("listen web_session_revoked");
+  await listener.query("listen web_sessions_revoked");
+
   const tick = async () => {
     if (!running) return;
     try {
+      tickCount++;
+      if (tickCount % 10 === 1) await pruneWebState(state);
+      for (const [sessionId, connection] of [...connections]) {
+        if (!(await sessionActive(state, sessionId))) {
+          connections.delete(sessionId);
+          const stream = streams.get(sessionId);
+          if (stream) {
+            streams.delete(sessionId);
+            try {
+              stream.res.end();
+            } catch {
+              // already closed
+            }
+          }
+          try {
+            connection.close?.();
+          } catch {
+            // already closed
+          }
+        }
+      }
       await deliverWebLive(state, connections, { now: options.now });
       await deliverWebPush(state, { vapid, http: options.http, now: options.now });
     } catch {
@@ -172,7 +238,6 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     }
     if (pathname === "/api/pair" && method === "POST") {
       if (!csrf(req, res)) return;
-      if (!limit(pairLimiter, clientKey(req), res)) return;
       const body = (await readJsonBody(req)) as { code?: unknown; label?: unknown };
       if (!body || typeof body !== "object" || typeof body.code !== "string" || body.code.length > 64) {
         sendError(res, 400, "invalid request");
@@ -180,6 +245,7 @@ export async function createWebChatServer(options: WebChatServerOptions) {
       }
       const session = await redeemPairingCode(state, body.code, body.label, { now: now() });
       if (!session) {
+        if (!limit(pairLimiter, clientKey(req), res)) return;
         sendError(res, 401, "pairing failed");
         return;
       }
@@ -216,12 +282,16 @@ export async function createWebChatServer(options: WebChatServerOptions) {
         sendError(res, 400, "invalid request");
         return;
       }
-      const message = await handleWebMessage(state, session.actor, body.mid, body.text);
-      if (!message) {
+      const result = await handleWebMessage(state, session.actor, body.mid, body.text);
+      if (!result) {
         sendError(res, 500, "request failed");
         return;
       }
-      sendJson(res, 200, { ok: true, message: publicMessage(message) });
+      sendJson(res, 200, {
+        ok: true,
+        inbound: publicMessage(result.inbound),
+        message: publicMessage(result.outbound),
+      });
       void tick();
       return;
     }
@@ -247,7 +317,13 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     if (pathname === "/api/events" && method === "GET") {
       const session = await requireSession(req, res);
       if (!session) return;
-      if (!originAllowed(req, { requireOrigin: false, configured: configuredOrigin })) {
+      if (
+        !originAllowed(req, {
+          requireOrigin: false,
+          configured: configuredOrigin,
+          port: actualPort,
+        })
+      ) {
         sendError(res, 403, "forbidden");
         return;
       }
@@ -258,13 +334,14 @@ export async function createWebChatServer(options: WebChatServerOptions) {
       res.setHeader("X-Accel-Buffering", "no");
       res.writeHead(200);
       res.write("event: ready\ndata: {}\n\n");
-      const connection: LiveConnection = { write: (chunk) => res.write(chunk) };
-      let set = connections.get(session.actor);
-      if (!set) {
-        set = new Set();
-        connections.set(session.actor, set);
-      }
-      set.add(connection);
+      const connection: LiveConnection = {
+        sessionId: session.id,
+        actor: session.actor,
+        write: (chunk) => res.write(chunk),
+        close: () => res.end(),
+      };
+      connections.set(session.id, connection);
+      streams.set(session.id, { res, actor: session.actor });
       openResponses.add(res);
       const heartbeat = setInterval(() => {
         try {
@@ -277,10 +354,8 @@ export async function createWebChatServer(options: WebChatServerOptions) {
       const cleanup = () => {
         clearInterval(heartbeat);
         openResponses.delete(res);
-        const current = connections.get(session.actor);
-        if (!current) return;
-        current.delete(connection);
-        if (!current.size) connections.delete(session.actor);
+        if (connections.get(session.id) === connection) connections.delete(session.id);
+        if (streams.get(session.id)?.res === res) streams.delete(session.id);
       };
       req.on("close", cleanup);
       res.on("error", cleanup);
@@ -305,10 +380,15 @@ export async function createWebChatServer(options: WebChatServerOptions) {
         return;
       }
       await state.pool.query(
-        `insert into web_push_subscriptions(actor,endpoint,p256dh,auth,updated_at)
-         values($1,$2,$3,$4,now())
-         on conflict(endpoint) do update set actor=excluded.actor,p256dh=excluded.p256dh,auth=excluded.auth,updated_at=now(),failure_count=0`,
-        [session.actor, subscription.endpoint, subscription.p256dh, subscription.auth],
+        "delete from web_push_subscriptions where endpoint=$1 and session_id<>$2",
+        [subscription.endpoint, session.id],
+      );
+      await state.pool.query(
+        `insert into web_push_subscriptions(actor,session_id,endpoint,p256dh,auth,updated_at)
+         values($1,$2,$3,$4,$5,now())
+         on conflict(session_id) do update set endpoint=excluded.endpoint,p256dh=excluded.p256dh,
+           auth=excluded.auth,updated_at=now(),failure_count=0`,
+        [session.actor, session.id, subscription.endpoint, subscription.p256dh, subscription.auth],
       );
       sendJson(res, 200, { ok: true });
       return;
@@ -322,10 +402,10 @@ export async function createWebChatServer(options: WebChatServerOptions) {
         sendError(res, 400, "invalid request");
         return;
       }
-      await state.pool.query("delete from web_push_subscriptions where actor=$1 and endpoint=$2", [
-        session.actor,
-        body.endpoint,
-      ]);
+      await state.pool.query(
+        "delete from web_push_subscriptions where session_id=$1 and endpoint=$2",
+        [session.id, body.endpoint],
+      );
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -347,6 +427,10 @@ export async function createWebChatServer(options: WebChatServerOptions) {
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     try {
+      if (!hostAllowed(req, configuredOrigin, actualPort)) {
+        sendError(res, 403, "invalid host");
+        return;
+      }
       const url = new URL(req.url ?? "/", "http://localhost");
       const pathname = url.pathname;
       if (pathname === "/favicon.ico") {
@@ -378,9 +462,11 @@ export async function createWebChatServer(options: WebChatServerOptions) {
   });
   const address = server.address();
   if (!address || typeof address === "string" || !["127.0.0.1", "::1"].includes(address.address)) {
+    listener.release();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw Error("WEB_CHAT_LOOPBACK_ONLY");
   }
+  actualPort = address.port;
   return {
     server,
     host: address.address,
@@ -389,15 +475,20 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     close: async () => {
       running = false;
       clearInterval(timer);
-      for (const set of connections.values())
-        for (const connection of set) {
-          try {
-            connection.write("event: close\ndata: {}\n\n");
-          } catch {
-            // ignore closed streams
-          }
+      listener.removeAllListeners("notification");
+      await listener.query("unlisten web_session_revoked").catch(() => {});
+      await listener.query("unlisten web_sessions_revoked").catch(() => {});
+      listener.release();
+      for (const connection of connections.values()) {
+        try {
+          connection.write("event: close\ndata: {}\n\n");
+          connection.close?.();
+        } catch {
+          // ignore closed streams
         }
+      }
       connections.clear();
+      streams.clear();
       for (const response of openResponses) {
         try {
           response.end();

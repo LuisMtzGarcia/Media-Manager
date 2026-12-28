@@ -3,6 +3,9 @@ import { Requests, type Reply } from "./requests";
 import { storage } from "./diagnostics";
 import { log } from "./log";
 import { pushPayload, sendWebPush, type VapidKeys } from "./web-push";
+import { sessionActive } from "./web-auth";
+import { holdReason } from "./releases";
+import type { Title } from "./catalog";
 
 export type WebMessage = {
   id: string;
@@ -17,6 +20,7 @@ export type WebMessage = {
 };
 
 export const WEB_MID = /^[A-Za-z0-9_-]{8,64}$/;
+const MESSAGE_COLUMNS = "id,actor,mid,direction,body,request,state,created,sent_at";
 
 export async function queueWebOutbound(
   db: { query: State["pool"]["query"] },
@@ -29,7 +33,7 @@ export async function queueWebOutbound(
     `insert into web_outbox(actor,mid,direction,body,request,state,next_attempt)
      values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now()))
      on conflict(actor,mid,direction) do nothing
-     returning id,actor,mid,direction,body,request,state,created,sent_at`,
+     returning ${MESSAGE_COLUMNS}`,
     [actor, mid, body, request ?? null],
   );
   return result.rows[0] as WebMessage | undefined;
@@ -40,7 +44,7 @@ export async function handleWebMessage(
   actor: string,
   mid: string,
   raw: string,
-): Promise<WebMessage | undefined> {
+): Promise<{ inbound: WebMessage; outbound: WebMessage } | undefined> {
   if (!actor.startsWith("web:") || !WEB_MID.test(mid)) throw Error("INVALID_MESSAGE");
   const text = raw.trim();
   if (!text || text.length > 500) throw Error("INVALID_MESSAGE");
@@ -49,13 +53,20 @@ export async function handleWebMessage(
      values($1,$2,'in',$3,'sent',now()) on conflict(actor,mid,direction) do nothing`,
     [actor, mid, text],
   );
-  const existing = (
+  const inbound = (
     await state.pool.query(
-      "select id,actor,mid,direction,body,request,state,created,sent_at from web_outbox where actor=$1 and mid=$2 and direction='out'",
+      `select ${MESSAGE_COLUMNS} from web_outbox where actor=$1 and mid=$2 and direction='in'`,
       [actor, mid],
     )
   ).rows[0] as WebMessage | undefined;
-  if (existing) return existing;
+  if (!inbound) throw Error("INVALID_MESSAGE");
+  const existing = (
+    await state.pool.query(
+      `select ${MESSAGE_COLUMNS} from web_outbox where actor=$1 and mid=$2 and direction='out'`,
+      [actor, mid],
+    )
+  ).rows[0] as WebMessage | undefined;
+  if (existing) return { inbound, outbound: existing };
   const disk = /storage/i.test(text)
     ? await storage
         .verify()
@@ -71,20 +82,22 @@ export async function handleWebMessage(
   }
   const body = reply.text + (reply.request ? `\nRequest ${reply.request}` : "");
   const inserted = await queueWebOutbound(state.pool, actor, mid, body, reply.request);
-  if (inserted) return inserted;
-  return (
-    await state.pool.query(
-      "select id,actor,mid,direction,body,request,state,created,sent_at from web_outbox where actor=$1 and mid=$2 and direction='out'",
-      [actor, mid],
-    )
-  ).rows[0] as WebMessage | undefined;
+  const outbound =
+    inserted ??
+    ((
+      await state.pool.query(
+        `select ${MESSAGE_COLUMNS} from web_outbox where actor=$1 and mid=$2 and direction='out'`,
+        [actor, mid],
+      )
+    ).rows[0] as WebMessage | undefined);
+  if (!outbound) throw Error("MESSAGE_NOT_QUEUED");
+  return { inbound, outbound };
 }
 
 export async function listWebHistory(state: State, actor: string, after = 0, limit = 100) {
   const bounded = Math.min(100, Math.max(1, Math.trunc(limit)));
   const result = await state.pool.query(
-    `select id,actor,mid,direction,body,request,state,created,sent_at
-     from web_outbox where actor=$1 and id>$2 order by id limit $3`,
+    `select ${MESSAGE_COLUMNS} from web_outbox where actor=$1 and id>$2 order by id limit $3`,
     [actor, after, bounded],
   );
   return result.rows as WebMessage[];
@@ -121,19 +134,59 @@ export async function webOutboxStats(state: State) {
     await state.pool.query(
       `select
         count(*) filter (where direction='out' and state='pending')::int pending,
-        count(*) filter (where direction='out' and state='failed')::int failed,
-        count(*) filter (where direction='out' and state='pending' and pushed_at is null)::int unpushed
+        count(*) filter (where direction='out' and state='failed')::int failed
        from web_outbox`,
     )
-  ).rows[0] as { pending: number; failed: number; unpushed: number };
+  ).rows[0] as { pending: number; failed: number };
   return row;
 }
 
-export type LiveConnection = { write: (chunk: string) => boolean };
+export async function notifyWebItems(state: State) {
+  const rows = (
+    await state.pool.query(
+      `select a.id as asset,a.unit,a.last_error as reason,a.state,t.data,r.id as request,r.actor
+       from assets a
+       join titles t on t.id=a.title
+       join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units)
+       where r.actor like 'web:%' and r.actor<>''
+         and not exists (select 1 from searches s where s.request=r.id and s.phase in ('cancelled','expired'))
+         and (a.state='held' or (a.state='retry' and a.attempts>=4 and a.last_error in ('SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')))
+       order by a.changed,a.id,r.id limit 200`,
+    )
+  ).rows as Array<{
+    asset: string;
+    unit: number;
+    reason: string | null;
+    state: "held" | "retry";
+    data: Title;
+    request: string;
+    actor: string;
+  }>;
+  for (const row of rows) {
+    const reason = row.reason ?? "UNKNOWN";
+    const inserted = await state.pool.query(
+      "insert into item_notices(asset,kind,reason,actor) values($1,$2,$3,$4) on conflict do nothing returning asset",
+      [row.asset, row.state, reason, row.actor],
+    );
+    if (!inserted.rowCount) continue;
+    const body =
+      row.state === "held"
+        ? `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}.`
+        : `${row.data.name} (${row.data.year}) #${row.unit} is still waiting: ${holdReason(row.reason)}. It will keep retrying automatically.`;
+    await queueWebOutbound(state.pool, row.actor, `${row.state}:${row.asset}:${reason}`, body, row.request);
+  }
+}
+
+export type LiveConnection = {
+  sessionId: string;
+  actor: string;
+  write: (chunk: string) => boolean;
+  close?: () => void;
+};
 
 export async function deliverWebLive(
   state: State,
-  connections: Map<string, Set<LiveConnection>>,
+  connections: Map<string, LiveConnection>,
   options: { now?: () => Date; limit?: number } = {},
 ) {
   const clock = options.now;
@@ -143,7 +196,7 @@ export async function deliverWebLive(
     return new Date(row.now);
   };
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
-  const actors = [...connections.keys()];
+  const actors = [...new Set([...connections.values()].map((connection) => connection.actor))];
   if (!actors.length) return;
   let processed = 0;
   while (processed < limit) {
@@ -184,16 +237,9 @@ export async function deliverWebLive(
       if (!claimed) continue;
       processed++;
       progress = true;
-      const targets = connections.get(claimed.actor);
-      if (!targets || targets.size === 0) {
-        await state.pool
-          .query("update web_outbox set lease_until=null where id=$1 and lease_until=$2::timestamptz", [
-            id,
-            claimed.lease,
-          ])
-          .catch(() => {});
-        break;
-      }
+      const targets = [...connections.values()].filter(
+        (connection) => connection.actor === claimed.actor,
+      );
       const payload = JSON.stringify({
         id: String(claimed.id),
         mid: claimed.mid,
@@ -203,31 +249,52 @@ export async function deliverWebLive(
         created: at.toISOString(),
       });
       let delivered = false;
-      for (const connection of [...targets]) {
+      for (const connection of targets) {
+        if (!(await sessionActive(state, connection.sessionId))) {
+          connections.delete(connection.sessionId);
+          try {
+            connection.close?.();
+          } catch {
+            // already closed
+          }
+          continue;
+        }
         try {
           connection.write(`event: message\ndata: ${payload}\n\n`);
           delivered = true;
+          await state.pool.query(
+            `insert into web_deliveries(outbox_id,session_id,live_delivered_at,push_state)
+             values($1,$2,$3,'skipped')
+             on conflict(outbox_id,session_id) do update set
+               live_delivered_at=coalesce(web_deliveries.live_delivered_at,excluded.live_delivered_at),
+               push_state=case when web_deliveries.push_state='sent' then 'sent' else 'skipped' end`,
+            [claimed.id, connection.sessionId, at],
+          );
         } catch {
-          targets.delete(connection);
+          connections.delete(connection.sessionId);
+          try {
+            connection.close?.();
+          } catch {
+            // already closed
+          }
         }
       }
       try {
         if (delivered)
           await state.pool.query(
-            `update web_outbox set state='sent',attempts=attempts+1,last_error=null,sent_at=$2,
-               lease_until=null,pushed_at=coalesce(pushed_at,$2)
+            `update web_outbox set state='sent',attempts=attempts+1,last_error=null,sent_at=$2,lease_until=null
              where id=$1 and state='pending' and lease_until=$3::timestamptz`,
             [id, at, claimed.lease],
           );
         else
           await state.pool.query(
-            `update web_outbox set attempts=attempts+1,last_error='DELIVERY_FAILED',next_attempt=$2,lease_until=null
-             where id=$1 and state='pending' and lease_until=$3::timestamptz`,
-            [id, new Date(at.getTime() + 5000), claimed.lease],
+            `update web_outbox set lease_until=null where id=$1 and state='pending' and lease_until=$2::timestamptz`,
+            [id, claimed.lease],
           );
       } catch {
         log("DELIVERY_FAILED", undefined, "web-chat");
       }
+      if (!delivered) break;
     }
     if (!progress) break;
   }
@@ -248,9 +315,18 @@ export async function deliverWebPush(
   const rows = (
     await state.pool.query(
       `select o.id,o.actor,o.body from web_outbox o
-       where o.direction='out' and o.state='pending' and o.pushed_at is null and o.push_next_attempt<=$1
-         and not exists (select 1 from web_outbox p where p.actor=o.actor and p.direction='out' and p.state='pending' and p.pushed_at is null and (p.created,p.id)<(o.created,o.id))
-       order by o.created,o.id limit $2`,
+       where o.direction='out' and o.created > $1::timestamptz - interval '7 days'
+         and exists (
+           select 1 from web_sessions s join owner_channels oc on oc.actor=s.actor
+           join web_push_subscriptions sub on sub.session_id=s.id
+           where s.actor=o.actor and s.revoked_at is null and s.expires_at>now()
+             and oc.verified and oc.revoked_at is null
+             and not exists (
+               select 1 from web_deliveries d where d.outbox_id=o.id and d.session_id=s.id
+                 and (d.live_delivered_at is not null or d.push_state in ('sent','skipped'))
+             )
+         )
+       order by o.id limit $2`,
       [at, limit],
     )
   ).rows as Array<{ id: string; actor: string; body: string }>;
@@ -260,18 +336,57 @@ export async function deliverWebPush(
     ).rows[0] as { show_titles: boolean } | undefined;
     const subscriptions = (
       await state.pool.query(
-        "select id,endpoint,p256dh,auth from web_push_subscriptions where actor=$1 order by id",
+        `select sub.id,sub.session_id,sub.endpoint,sub.p256dh,sub.auth
+         from web_push_subscriptions sub
+         join web_sessions s on s.id=sub.session_id
+         join owner_channels oc on oc.actor=s.actor
+         where s.actor=$1 and s.revoked_at is null and s.expires_at>now()
+           and oc.verified and oc.revoked_at is null
+         order by sub.id`,
         [row.actor],
       )
-    ).rows as Array<{ id: string; endpoint: string; p256dh: string; auth: string }>;
-    if (!subscriptions.length) {
-      await state.pool.query("update web_outbox set pushed_at=$2 where id=$1", [row.id, at]);
-      continue;
-    }
+    ).rows as Array<{
+      id: string;
+      session_id: string;
+      endpoint: string;
+      p256dh: string;
+      auth: string;
+    }>;
     const payload = pushPayload(Boolean(owner?.show_titles), row.body);
-    let success = false;
-    let transient = false;
     for (const subscription of subscriptions) {
+      const claimed = (
+        await state.pool.query(
+          `insert into web_deliveries(outbox_id,session_id,push_state,push_lease_until,push_attempts)
+           select $1,$2,'sending',$3::timestamptz+interval '2 minutes',1
+           from web_sessions s join owner_channels oc on oc.actor=s.actor
+           where s.id=$2 and s.revoked_at is null and s.expires_at>now()
+             and oc.verified and oc.revoked_at is null
+           on conflict(outbox_id,session_id) do update set
+             push_state='sending',push_lease_until=excluded.push_lease_until,
+             push_attempts=web_deliveries.push_attempts+1
+           where web_deliveries.live_delivered_at is null
+             and web_deliveries.push_state in ('pending','failed')
+             and web_deliveries.push_next_attempt<=$3
+             and (web_deliveries.push_lease_until is null or web_deliveries.push_lease_until<=$3)
+           returning session_id`,
+          [row.id, subscription.session_id, at],
+        )
+      ).rows[0] as { session_id: string } | undefined;
+      if (!claimed) continue;
+      const stillActive = await sessionActive(state, subscription.session_id);
+      const stillSubscribed = (
+        await state.pool.query(
+          "select 1 from web_push_subscriptions where id=$1 and session_id=$2",
+          [subscription.id, subscription.session_id],
+        )
+      ).rowCount;
+      if (!stillActive || !stillSubscribed) {
+        await state.pool.query(
+          "update web_deliveries set push_state='skipped',push_lease_until=null where outbox_id=$1 and session_id=$2",
+          [row.id, subscription.session_id],
+        );
+        continue;
+      }
       try {
         const result = await sendWebPush(
           { endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth },
@@ -281,40 +396,50 @@ export async function deliverWebPush(
         );
         if (result.expired) {
           await state.pool.query("delete from web_push_subscriptions where id=$1", [subscription.id]);
+          await state.pool.query(
+            "update web_deliveries set push_state='skipped',push_lease_until=null where outbox_id=$1 and session_id=$2",
+            [row.id, subscription.session_id],
+          );
         } else if (result.ok) {
-          success = true;
           await state.pool.query(
             "update web_push_subscriptions set last_success_at=$2,failure_count=0,updated_at=$2 where id=$1",
             [subscription.id, at],
           );
+          await state.pool.query(
+            "update web_deliveries set push_state='sent',push_sent_at=$3,push_lease_until=null where outbox_id=$1 and session_id=$2",
+            [row.id, subscription.session_id, at],
+          );
         } else {
-          transient = true;
           await state.pool.query(
             "update web_push_subscriptions set failure_count=failure_count+1,updated_at=$2 where id=$1",
             [subscription.id, at],
           );
+          await state.pool.query(
+            `update web_deliveries set push_state='pending',push_next_attempt=$3,push_lease_until=null
+             where outbox_id=$1 and session_id=$2`,
+            [row.id, subscription.session_id, new Date(at.getTime() + 60_000)],
+          );
         }
-      } catch {
-        transient = true;
-        await state.pool.query(
-          "update web_push_subscriptions set failure_count=failure_count+1,updated_at=$2 where id=$1",
-          [subscription.id, at],
-        );
+      } catch (error) {
+        const permanent = error instanceof Error && error.message === "BAD_SUBSCRIPTION";
+        if (permanent) {
+          await state.pool.query("delete from web_push_subscriptions where id=$1", [subscription.id]);
+          await state.pool.query(
+            "update web_deliveries set push_state='skipped',push_lease_until=null where outbox_id=$1 and session_id=$2",
+            [row.id, subscription.session_id],
+          );
+        } else {
+          await state.pool.query(
+            "update web_push_subscriptions set failure_count=failure_count+1,updated_at=$2 where id=$1",
+            [subscription.id, at],
+          );
+          await state.pool.query(
+            `update web_deliveries set push_state='pending',push_next_attempt=$3,push_lease_until=null
+             where outbox_id=$1 and session_id=$2`,
+            [row.id, subscription.session_id, new Date(at.getTime() + 60_000)],
+          );
+        }
       }
-    }
-    if (success) {
-      await state.pool.query("update web_outbox set pushed_at=$2 where id=$1", [row.id, at]);
-    } else if (transient) {
-      const attempts = (
-        await state.pool.query(
-          "update web_outbox set push_attempts=push_attempts+1,push_next_attempt=$2 where id=$1 returning push_attempts",
-          [row.id, new Date(at.getTime() + 60_000)],
-        )
-      ).rows[0] as { push_attempts: number };
-      if (Number(attempts.push_attempts) >= 8)
-        await state.pool.query("update web_outbox set pushed_at=$2 where id=$1", [row.id, at]);
-    } else {
-      await state.pool.query("update web_outbox set pushed_at=$2 where id=$1", [row.id, at]);
     }
   }
 }

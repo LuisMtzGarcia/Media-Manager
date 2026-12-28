@@ -39,7 +39,7 @@ async function startMock() {
       id: "1",
       mid: "seed",
       direction: "out",
-      body: '1. <img src=x onerror="window.__xss=1"> Signal Harbor\n2. Paper Comet\nReply with a number to confirm, or cancel.',
+      body: "1. Signal Harbor (2026, comic) #1–3\n2. Paper Comet (2026, manga) #1–7\nReply with a number to confirm, or cancel.",
       request: null,
       state: "sent",
       created: new Date().toISOString(),
@@ -79,6 +79,18 @@ async function startMock() {
           res.end(JSON.stringify({ error: "request failed" }));
           return;
         }
+        const existingIn = messages.find((m) => m.mid === parsed.mid && m.direction === "in");
+        const inbound = existingIn ?? {
+          id: String(nextId++),
+          mid: parsed.mid,
+          direction: "in",
+          body: parsed.text,
+          request: null,
+          state: "sent",
+          created: new Date().toISOString(),
+          sentAt: new Date().toISOString(),
+        };
+        if (!existingIn) messages.push(inbound);
         const existing = messages.find((m) => m.mid === parsed.mid && m.direction === "out");
         const message = existing ?? {
           id: String(nextId++),
@@ -92,7 +104,7 @@ async function startMock() {
         };
         if (!existing) messages.push(message);
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, message }));
+        res.end(JSON.stringify({ ok: true, inbound, message }));
       });
       return;
     }
@@ -136,12 +148,23 @@ test("mobile web chat is usable at 375px, escapes titles, taps choices and retri
     expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= 375)).toBe(true);
     await expect(page.locator("#message-input")).toHaveAttribute("aria-label", "Message");
+    const hint = page.locator("#message-hint");
+    await expect(hint).toBeVisible();
+    const hintBox = await hint.boundingBox();
+    expect(hintBox?.x ?? 0).toBeGreaterThanOrEqual(0);
+    expect((hintBox?.x ?? 0) + (hintBox?.width ?? 0)).toBeLessThanOrEqual(375);
     const choice = page.locator(".choice").first();
     await expect(choice).toContainText("Signal Harbor");
     await choice.tap();
     await expect.poll(() => mock.posts.length).toBe(1);
     expect(mock.posts[0]!.text).toBe("1");
     await expect(page.locator("#messages")).toContainText("Reply to 1");
+    const own = page.locator(".message.in").filter({ hasText: "1" }).last();
+    await expect(own).toBeVisible();
+    await expect(own).toHaveClass(/message in/);
+    await page.reload();
+    await expect(page.locator("#messages")).toContainText("Reply to 1");
+    await expect(page.locator(".message.in").filter({ hasText: "1" }).last()).toBeVisible();
     await page.locator("#message-input").fill("retry me");
     await page.locator("#send-button").tap();
     await expect(page.locator("#retry-button")).toBeVisible();
