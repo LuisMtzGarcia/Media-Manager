@@ -122,3 +122,115 @@ test("search reconcile completes only fulfilled stale processing, idempotently",
     await parent.close();
   }
 });
+
+test("search reconcile treats bound as finished but blocks active imports and unverified units", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    type AssetSpec = { unit: number; state: string; source?: boolean; hashMatch?: boolean };
+    const mk = async (
+      units: number[],
+      assets: AssetSpec[],
+      opts: {
+        phase?: string;
+        enabled?: boolean;
+        expired?: boolean;
+        steps?: { unit: number; state: string }[];
+        posts?: { unit: number; state: string }[];
+      } = {},
+    ) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [id, title, `{${units.join(",")}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,$2,$3,now()-interval '1 hour',case when $4 then now()-interval '1 hour' else now()+interval '30 days' end)",
+        [id, opts.phase ?? "processing", opts.enabled ?? true, opts.expired ?? false],
+      );
+      const byUnit = new Map<number, string>();
+      for (const a of assets) {
+        const aid = crypto.randomUUID();
+        byUnit.set(a.unit, aid);
+        await state.pool.query(
+          "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,$3,$4,$5)",
+          [aid, title, a.unit, a.state, title + "-" + a.unit],
+        );
+        if (a.source)
+          await state.pool.query(
+            "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+            [aid, a.hashMatch === false ? "wrong" : title + "-" + a.unit],
+          );
+      }
+      if (opts.steps?.length || opts.posts?.length)
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+          [id],
+        );
+      for (const st of opts.steps ?? [])
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+          [byUnit.get(st.unit), id, st.state],
+        );
+      for (const pt of opts.posts ?? [])
+        await state.pool.query(
+          "insert into post_transfers(asset,request,key,revision,state) values($1,$2,'k',0,$3)",
+          [byUnit.get(pt.unit), id, pt.state],
+        );
+      return id;
+    };
+    const ready: AssetSpec = { unit: 1, state: "available", source: true };
+    const finished = await mk([1], [ready], { steps: [{ unit: 1, state: "bound" }] });
+    const activePost = await mk([1], [ready], {
+      steps: [{ unit: 1, state: "bound" }],
+      posts: [{ unit: 1, state: "working" }],
+    });
+    const activeStep = await mk(
+      [1, 2],
+      [ready, { unit: 2, state: "available", source: true }],
+      { steps: [{ unit: 1, state: "bound" }, { unit: 2, state: "planned" }] },
+    );
+    const missing = await mk([1, 2], [ready], { steps: [{ unit: 1, state: "bound" }] });
+    const failed = await mk([1], [{ unit: 1, state: "held", source: true }], {
+      steps: [{ unit: 1, state: "bound" }],
+    });
+    const queued = await mk([1], [{ unit: 1, state: "queued", source: true }], {
+      steps: [{ unit: 1, state: "bound" }],
+    });
+    const cancelled = await mk([1], [ready], {
+      phase: "cancelled",
+      steps: [{ unit: 1, state: "bound" }],
+    });
+    const disabled = await mk([1], [ready], {
+      enabled: false,
+      steps: [{ unit: 1, state: "bound" }],
+    });
+    const expired = await mk([1], [ready], {
+      expired: true,
+      steps: [{ unit: 1, state: "bound" }],
+    });
+    const s = new Searches(state, undefined as never);
+    const [a, b] = await Promise.all([s.reconcile(), s.reconcile()]);
+    assert.equal(a + b, 1);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [finished])).rows[0].phase,
+      "complete",
+    );
+    for (const id of [activePost, activeStep, missing, failed, queued, cancelled, disabled, expired])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        id === cancelled ? "cancelled" : "processing",
+      );
+    assert.equal(await s.reconcile(), 0);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
