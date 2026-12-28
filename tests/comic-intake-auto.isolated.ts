@@ -1448,6 +1448,18 @@ test("0127 records already-held items as known so first upgrade does not flood",
     );
     await notifyHeldItems(state);
     assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 1);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error,attempts) values('old-held',1,3,'retry','KOMGA_HTTP',4)",
+    );
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('telegram:42','old-held',1,'{3}')",
+    );
+    await state.pool.query("delete from item_notices where kind='retry'");
+    await state.pool.query(sql);
+    const { notifyRetryItems } = await import("../packages/core/item-notices.js");
+    await notifyRetryItems(state);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'retry:%'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from item_notices where kind='retry'"), 1);
   } finally {
     if (state) await state.close();
     await parent.pool.query("drop schema if exists " + schema + " cascade");

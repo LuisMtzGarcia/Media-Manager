@@ -26,3 +26,11 @@ FROM assets a
 JOIN requests r ON r.title=a.title AND r.season=a.season AND a.unit=any(r.units)
 WHERE a.state='held' AND r.actor IS NOT NULL AND r.actor<>''
 ON CONFLICT DO NOTHING;
+INSERT INTO item_notices(asset, kind, reason, actor)
+SELECT DISTINCT a.id, 'retry', a.last_error, r.actor
+FROM assets a
+JOIN requests r ON r.title=a.title AND r.season=a.season AND a.unit=any(r.units)
+WHERE a.state='retry' AND a.attempts>=4
+  AND a.last_error IN ('SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')
+  AND r.actor IS NOT NULL AND r.actor<>''
+ON CONFLICT DO NOTHING;
