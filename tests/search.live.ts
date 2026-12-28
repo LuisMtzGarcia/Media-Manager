@@ -4,6 +4,9 @@ import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { Searches } from "../packages/core/search";
+import { Acquisition } from "../packages/core/acquire";
+import type { Storage } from "../packages/core/storage";
+import type { QBittorrent } from "../packages/core/transfer";
 
 test("search creation shares request transaction, replay and actor isolation", async () => {
   const parent = new State(),
@@ -228,6 +231,82 @@ test("search reconcile treats bound as finished but blocks active imports and un
         id === cancelled ? "cancelled" : "processing",
       );
     assert.equal(await s.reconcile(), 0);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("acquisition reconcile repairs bound rows only with verified asset and source evidence", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      step: string;
+      asset: string;
+      source?: "match" | "wrong" | "none";
+      hash?: string;
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      const hash = opts.hash ?? title + "-hash";
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+        [id, title],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,'transferring',true,now(),now()+interval '30 days')",
+        [id],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,'k',$2,'{}',0,true)",
+        [id, JSON.stringify({ infoHash: "a".repeat(40), provider: "prowlarr", seeds: 5 })],
+      );
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,1,$3,$4)",
+        [asset, title, opts.asset, hash],
+      );
+      if (opts.source && opts.source !== "none")
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [asset, opts.source === "match" ? hash : "wrong-" + hash],
+        );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+        [asset, id, opts.step],
+      );
+      return { request: id, asset };
+    };
+    const repairedQueued = await mk({ step: "checking", asset: "queued", source: "match" });
+    const repairedAvailable = await mk({ step: "checking", asset: "available", source: "match" });
+    const missingSource = await mk({ step: "checking", asset: "queued", source: "none" });
+    const wrongSource = await mk({ step: "checking", asset: "queued", source: "wrong" });
+    const stillNeeds = await mk({ step: "checking", asset: "needs_source", source: "match" });
+    const stopped = await mk({ step: "stopped", asset: "queued", source: "match" });
+    const failed = await mk({ step: "failed", asset: "queued", source: "match" });
+    const acquisition = new Acquisition(
+      state,
+      {} as Storage,
+      { stop: async () => undefined } as unknown as QBittorrent,
+    );
+    await acquisition.reconcile();
+    const stepOf = async (asset: string) =>
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [asset]))
+        .rows[0].state as string;
+    assert.equal(await stepOf(repairedQueued.asset), "bound");
+    assert.equal(await stepOf(repairedAvailable.asset), "bound");
+    assert.equal(await stepOf(missingSource.asset), "checking");
+    assert.equal(await stepOf(wrongSource.asset), "checking");
+    assert.equal(await stepOf(stillNeeds.asset), "checking");
+    assert.equal(await stepOf(stopped.asset), "stopped");
+    assert.equal(await stepOf(failed.asset), "failed");
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");

@@ -330,6 +330,19 @@ function fakeBookState(
     if (sql.startsWith("select a.state,exists(select 1 from acquisition_steps o")) {
       return ok([{ state: step.state, other: false }], 1);
     }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       if (
         step.asset === params[0] &&
@@ -565,6 +578,20 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
             hashOf(candidate) === params[3],
         );
       return step ? ok([{ state: step.state, other }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.get(String(params[0]));
+      if (
+        step &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       const step = steps.get(String(params[0]));
@@ -1963,7 +1990,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
     qbit.set({ state: "downloading", files: [{ ...file, priority: 1, progress: 1 }] });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", nyAAHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][0], fixture.asset.id);
@@ -2474,7 +2501,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
@@ -3344,8 +3371,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     });
     assert.equal(await sessionA.transfer(refreshJob(job1, first), async () => true), "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Complete", hash1 + ".cbz"))!.equals(normalized1), true);
-    assert.equal(shared.steps.get(first.asset.id)!.state, "checking");
-    shared.steps.get(first.asset.id)!.state = "bound";
+    assert.equal(shared.steps.get(first.asset.id)!.state, "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Incomplete", priorFile))!.equals(priorBytes), true);
 
     // Restart the second worker/session. Once the first is bound, the waiting
@@ -3446,7 +3472,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       "https://pixeldrain.com/api/file/Abcd1234/info",
       "https://pixeldrain.com/api/file/Abcd1234",
     ]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);

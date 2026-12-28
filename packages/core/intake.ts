@@ -595,6 +595,11 @@ export async function bind(
         edition,
       ],
     );
+    if (approval)
+      await db.query(
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('planned','downloading','checking','staging')",
+        [id, approval.request, approval.key, approval.revision],
+      );
   });
   return { id, status: "queued" };
 }

@@ -378,6 +378,19 @@ function syntheticDurableState(job: Job, title: Title) {
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[1] &&
+          row.key === params[2] &&
+          row.revision === params[3],
+      );
+      if (!step || !["planned", "downloading", "checking", "staging"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      step.state = "bound";
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes("update acquisition_steps set state=$2")) {
       const step = steps.find(
         (row) =>
@@ -585,7 +598,7 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.ok(intakeNames.includes("en.srt"));
     assert.ok(intakeNames.includes("es-419.srt"));
     assert.ok(!intakeNames.some((name) => /0[13]\.mkv/.test(name)));
-    assert.deepEqual(durable.steps.map((step) => step.state), ["checking"]);
+    assert.deepEqual(durable.steps.map((step) => step.state), ["bound"]);
     assert.equal(durable.asset.state, "queued");
     assert.equal(durable.sources.length, 1);
     const proof = virtualFiles.get("virtual/proof.json");
@@ -614,9 +627,8 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.deepEqual(inspectCalls[0], ["virtual/" + published, []]);
     assert.equal((inspectCalls[1][1] as unknown[]).length, 2);
 
-    // The worker marks the bound step after transfer returns; redelivery must not
+    // bind marks the step bound in the same transaction; redelivery must not
     // duplicate the approved source or move that durable step back to checking.
-    durable.steps[0].state = "bound";
     durable.steps[0].progress = movie.length;
     const sourcesBefore = structuredClone(durable.sources);
     await assert.rejects(acquisition.transfer(job, active), /NOT_REQUESTED/);
@@ -629,6 +641,27 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.deepEqual(publications[1], publications[0]);
     assert.equal(durable.bindSelects, 2);
   });
+});
+
+test("bind never revives stopped or failed acquisition steps", async () => {
+  for (const terminal of ["stopped", "failed"]) {
+    const fixture = syntheticMovieFixture();
+    const { job, title, movie, virtualFiles } = fixture;
+    const files: TorrentFile[] = [
+      { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 1 },
+    ];
+    const { state, durable } = syntheticDurableState(job, title);
+    durable.steps[0].state = terminal;
+    const { storage } = syntheticStorage(fixture);
+    const qbControl = syntheticQb("stoppedUP", files);
+    const acquisition = new Acquisition(state, storage, qbControl.qb);
+    await withSyntheticRuntime(virtualFiles, async () => {
+      assert.equal(await acquisition.transfer(job, async () => true), "bound");
+      assert.equal(durable.asset.state, "queued");
+      assert.equal(durable.sources.length, 1);
+      assert.equal(durable.steps[0].state, terminal);
+    });
+  }
 });
 
 test("completed torrent checksum mismatch never binds or mutates the durable asset", async () => {

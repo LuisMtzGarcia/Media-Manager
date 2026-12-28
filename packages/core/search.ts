@@ -649,7 +649,7 @@ export class Searches {
           false,
         );
       await this.state.pool.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1",
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
         [job.asset],
       );
       return this.set(
