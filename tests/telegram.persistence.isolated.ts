@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { State } from "../packages/core/state";
 import { Diagnostics } from "../packages/core/diagnostics";
+import { deliverAlerts } from "../packages/core/controls";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
@@ -237,6 +238,62 @@ test("crash between send and record resends once after the lease expires and nev
     assert.deepEqual(sends, ["hello", "hello"]);
     row = (await state.pool.query("select state from telegram_outbox where mid='crash'")).rows[0];
     assert.equal(row.state, "sent");
+  });
+});
+
+test("alerts use the durable outbox and denied or removed users become terminal", async () => {
+  await withSchema(async (state) => {
+    const ids = [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+      "33333333-3333-4333-8333-333333333333",
+    ];
+    for (const [index, actor] of ["telegram:42", "telegram:43", "telegram:44"].entries()) {
+      await state.tx(async (db) => {
+        await db.query(
+          "insert into requests(id,actor,title,season,units) values($1,$2,'demo',1,array[1])",
+          [ids[index], actor],
+        );
+        await db.query("insert into searches(request,phase) values($1,'review')", [ids[index]]);
+        await db.query("insert into search_alerts(request,body) values($1,$2)", [
+          ids[index],
+          "Alert body " + index,
+        ]);
+      });
+    }
+    const sends: { actor: string; body: string; request: string }[] = [];
+    const send = async (actor: string, body: string, request: string) => {
+      if (actor === "telegram:42") throw Error("DENIED");
+      if (actor === "telegram:43") {
+        const error = Error("TELEGRAM_HTTP") as Error & { permanent?: boolean };
+        error.permanent = true;
+        throw error;
+      }
+      sends.push({ actor, body, request });
+    };
+    await deliverAlerts(state, send);
+    assert.deepEqual(sends, [
+      { actor: "telegram:44", body: "Alert body 2", request: ids[2] },
+    ]);
+    const rows = (
+      await state.pool.query(
+        "select actor,state,last_error,request from telegram_outbox order by actor",
+      )
+    ).rows;
+    assert.deepEqual(
+      rows.map((row) => [row.actor, row.state, row.last_error, row.request]),
+      [
+        ["telegram:42", "failed", "DENIED", ids[0]],
+        ["telegram:43", "failed", "TELEGRAM_HTTP", ids[1]],
+        ["telegram:44", "sent", null, ids[2]],
+      ],
+    );
+    const alerts = (
+      await state.pool.query("select count(*)::int n from search_alerts where sent is null")
+    ).rows[0].n;
+    assert.equal(alerts, 0);
+    await deliverAlerts(state, send);
+    assert.equal(sends.length, 1);
   });
 });
 

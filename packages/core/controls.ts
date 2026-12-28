@@ -11,6 +11,7 @@ import {
 } from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
+import { deliverReplies } from "./telegram";
 
 export const instructions =
   "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
@@ -750,21 +751,21 @@ export async function deliverAlerts(
     "select a.id from search_alerts a join requests r on r.id=a.request where r.actor like 'telegram:%' and sent is null and due<=now() order by a.id limit 10",
   );
   for (const { id } of rows.rows)
-    await state
-      .tx(async (db) => {
-        const row = (
-          await db.query(
-            "select a.*,r.actor from search_alerts a join requests r on r.id=a.request where a.id=$1 and sent is null and due<=now() for update of a skip locked",
-            [id],
-          )
-        ).rows[0];
-        if (!row) return;
-        await send(row.actor, row.body, row.request);
-        await db.query("update search_alerts set sent=now() where id=$1", [id]);
-      })
-      .catch(async () => {
-        await state.pool.query("update search_alerts set due=now()+interval '1 minute' where id=$1", [
-          id,
-        ]);
-      });
+    await state.tx(async (db) => {
+      const row = (
+        await db.query(
+          "select a.id,a.request,a.body,r.actor from search_alerts a join requests r on r.id=a.request where a.id=$1 and sent is null and due<=now() for update of a skip locked",
+          [id],
+        )
+      ).rows[0];
+      if (!row) return;
+      await db.query(
+        "insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt) values($1,$2,0,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+        [row.actor, "alert:" + row.id, row.body, row.request],
+      );
+      await db.query("update search_alerts set sent=now() where id=$1", [row.id]);
+    });
+  await deliverReplies(state, {
+    send: (actor, body, request) => send(actor, body, request ?? ""),
+  });
 }

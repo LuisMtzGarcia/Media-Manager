@@ -12,8 +12,10 @@ export type Update = {
     chat: { type: string; id: number };
   };
 };
-export interface Messenger {
-  send(actor: string, body: string): Promise<void>;
+export interface Sender {
+  send(actor: string, body: string, request?: string): Promise<void>;
+}
+export interface Messenger extends Sender {
   poll(offset: number): Promise<Update[]>;
 }
 export class Telegram implements Messenger {
@@ -93,7 +95,7 @@ export type DeliveryOptions = {
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
 export async function deliverReplies(
   state: State,
-  bot: Messenger,
+  bot: Sender,
   options: DeliveryOptions = {},
 ) {
   const clock = options.now;
@@ -109,12 +111,14 @@ export async function deliverReplies(
     [at, limit],
   );
   for (const { id } of due.rows) {
-    let claimed: { id: string; actor: string; body: string; attempts: number } | undefined;
+    let claimed:
+      | { id: string; actor: string; body: string; attempts: number; request?: string | null }
+      | undefined;
     try {
       claimed = await state.tx(async (db) => {
         const row = (
           await db.query(
-            "update telegram_outbox set lease_until=$2::timestamptz+interval '2 minutes' where id=$1 and state='pending' and next_attempt<=$2 and (lease_until is null or lease_until<=$2) returning id,actor,body,attempts",
+            "update telegram_outbox set lease_until=$2::timestamptz+interval '2 minutes' where id=$1 and state='pending' and next_attempt<=$2 and (lease_until is null or lease_until<=$2) returning id,actor,body,attempts,request",
             [id, at],
           )
         ).rows[0];
@@ -128,7 +132,7 @@ export async function deliverReplies(
     const attempts = Number(claimed.attempts) + 1;
     try {
       // Delivery is at-least-once: a crash after send but before the record commit can resend once.
-      await bot.send(claimed.actor, claimed.body);
+      await bot.send(claimed.actor, claimed.body, claimed.request ?? undefined);
     } catch (error) {
       const permanent =
         error instanceof Error &&
