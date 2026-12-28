@@ -9,6 +9,25 @@ import { inspectBook } from "./books";
 import { bounded } from "./providers";
 import type { Kind } from "./catalog";
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
+// Advisory lock registry and order (all locks are PostgreSQL advisory locks):
+//   0     session try-lock, key job id: one publication worker per asset.
+//   55    session try-lock, key request id: one Searches.run per request.
+//   56    xact lock, key torrent infoHash: torrent hash ownership/start
+//         serialization across search selection and book Nyaa acquisition
+//         (single-file and pack). Held only for the busy check and ownership
+//         mark; never across network calls.
+//   57    xact lock, key torrent hash: season-pack selection memory
+//         (recorded/accumulate/remember selections). DB-only transaction.
+//   58    session try-lock, key asset id: one post-transfer reconciliation per
+//         asset.
+//   61    xact lock, key 'pixeldrain-budget': rolling PixelDrain budget rows.
+//   772015 xact lock: schema migrations.
+//   772087 session try-lock: single Telegram listener.
+//   772088 session try-lock: single PixelDrain transfer writer.
+//   887710 xact lock: publication disk-capacity reservation.
+// Order: 55 -> 56, 55 -> 57, 55 -> 772088 -> 61. Locks 56, 57 and 61 are
+// transaction-scoped and never nested with each other; 772088 is a non-blocking
+// try-lock. No transaction or advisory lock is held across a network call.
 export const APP_STOPPED = "APP_STOPPED";
 export const OWNER_PAUSED = "OWNER_PAUSED";
 export function qbitStoppedByClient(t: unknown) {

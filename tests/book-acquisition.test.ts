@@ -228,6 +228,7 @@ function fakeBookState(
     cooldownSeconds?: number;
     budgetExhausted?: boolean;
     clockDelay?: number;
+    busy?: boolean | (() => boolean);
   } = {},
 ) {
   const unit = options.unit ?? 1;
@@ -342,7 +343,10 @@ function fakeBookState(
       return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
     if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
-    if (sql.startsWith("select 1 from acquisition_steps a join discoveries d")) return ok([], 0);
+    if (sql.startsWith("select 1 from acquisition_steps a join discoveries d")) {
+      const busy = typeof options.busy === "function" ? options.busy() : !!options.busy;
+      return busy ? ok([{ "?column?": 1 }], 1) : ok([], 0);
+    }
     if (sql.startsWith("select failures,changed from acquisition_steps")) {
       return step.asset === params[0] &&
         step.request === params[1] &&
@@ -753,13 +757,14 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
     }
     if (
       sql.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('downloading','checking','staging','preparing','predownloading','prestaged','prestop') and d.release->>'infohash'=$2",
+        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and d.release->>'infohash'=$2 and (a.state in ('downloading','checking','staging','preparing','predownloading','prestaged','prestop') or (a.state='planned' and a.asset<$1 and a.changed>now()-interval '1 hour'))",
       )
     ) {
       const busy = [...steps.values()].some(
         (step) =>
           step.asset !== params[0] &&
-          [
+          hashOf(step) === params[1] &&
+          ([
             "downloading",
             "checking",
             "staging",
@@ -767,8 +772,10 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
             "predownloading",
             "prestaged",
             "prestop",
-          ].includes(step.state) &&
-          hashOf(step) === params[1],
+          ].includes(step.state) ||
+            (step.state === "planned" &&
+              step.asset < String(params[0]) &&
+              Date.now() - step.changed.getTime() < 3600000)),
       );
       return ok(busy ? [{ "?column?": 1 }] : [], busy ? 1 : 0);
     }
@@ -2411,6 +2418,123 @@ test("book torrents keep owner pause and app-stopped restart behavior", async ()
       ["managed", nyAAHash],
       ["start", nyAAHash, [0]],
     ]);
+  });
+});
+
+test("Nyaa single-file and pack paths share hash lock 56 and wait on busy without network calls", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const single: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const singleOffer = bookOffer(mangaTarget, single, decide(mangaTarget, [single])[0]);
+  assert.ok(singleOffer);
+  assert.equal(singleOffer.plan.file, undefined);
+  const pack: Hit = {
+    provider: "nyaa",
+    ref: "/view/2",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: "c".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet v01.cbz (101.2 MiB)",
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const packOffer = bookOffer(mangaTarget, pack, decide(mangaTarget, [pack])[0]);
+  assert.ok(packOffer);
+  assert.ok(packOffer.plan.file);
+  for (const [label, release, offer] of [
+    ["single", single, singleOffer],
+    ["pack", pack, packOffer],
+  ] as const) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+      busy: true,
+    });
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+        label,
+      );
+    });
+    assert.deepEqual(qbit.calls, [], label + " must not touch qBittorrent while busy");
+    assert.ok(
+      fixture.queries.some((sql) => sql.includes("pg_advisory_xact_lock(hashtextextended($1,56))")),
+      label + " must take hash lock 56",
+    );
+    assert.ok(
+      !fixture.queries.some((sql) => sql.includes("hashtextextended($1,57)")),
+      label + " must not take lock 57",
+    );
+  }
+});
+
+test("single-file Nyaa request waits for the active owner and later continues", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const firstFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const secondFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    busy: () => ["staging", "downloading", "checking"].includes(firstFixture.step.state),
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const first = newBookAcquisition(firstFixture.state, storage, qbit.qb);
+  const second = newBookAcquisition(secondFixture.state, storage, qbit.qb);
+  const firstJob = bookJob(offer.plan, firstFixture);
+  const secondJob = bookJob(offer.plan, secondFixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await first.transfer(firstJob, async () => true), "pending");
+    assert.equal(firstFixture.step.state, "staging");
+    const calls = qbit.calls.length;
+    assert.equal(await second.transfer(secondJob, async () => true), "pending");
+    assert.equal(qbit.calls.length, calls, "waiting request must not touch qBittorrent");
+    assert.equal(secondFixture.step.state, "planned");
+    qbit.set({
+      state: "downloading",
+      files: [
+        {
+          name: "Paper Comet c001.cbz",
+          index: 0,
+          size: book.length,
+          priority: 1,
+          progress: 1,
+        },
+      ],
+    });
+    assert.equal(await first.transfer(refreshJob(firstJob, firstFixture), async () => true), "bound");
+    assert.equal(firstFixture.step.state, "bound");
+    assert.equal(await second.transfer(refreshJob(secondJob, secondFixture), async () => true), "bound");
+    assert.equal(secondFixture.step.state, "bound");
   });
 });
 

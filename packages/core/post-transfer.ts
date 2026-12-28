@@ -1359,7 +1359,7 @@ export class PostTransfer {
     if (typeof pool.connect !== "function") return { db: undefined };
     const db = await pool.connect();
     try {
-      const result = await db.query("select pg_try_advisory_lock(hashtextextended($1,57)) ok", [asset]);
+      const result = await db.query("select pg_try_advisory_lock(hashtextextended($1,58)) ok", [asset]);
       if (!result.rows[0]?.ok) {
         db.release();
         return null;

@@ -1369,6 +1369,17 @@ export class BookAcquisition {
     );
   }
 
+  private async claimNyaa(job: Job, hash: string) {
+    return this.state.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [hash]);
+      const busy = await db.query(
+        `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and d.release->>'infoHash'=$2 and (a.state in (${BOOK_ACTIVE_TRANSFER_SQL}) or (a.state='planned' and a.asset<$1 and a.changed>now()-interval '1 hour')) limit 1`,
+        [job.asset, hash],
+      );
+      return !busy.rowCount;
+    });
+  }
+
   private async nyaa(
     job: Job,
     plan: BookPlan,
@@ -1378,22 +1389,10 @@ export class BookAcquisition {
     const hash = plan.infoHash;
     const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
     if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
-    type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
-    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
-    if (expected === undefined) return run();
-    return serialPack(hash, () =>
-      this.state.tx(async (db) => {
-        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
-          "book-pack:" + hash,
-        ]);
-        const busy = await db.query(
-          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
-          [job.asset, hash],
-        );
-        if (busy.rowCount) return undefined;
-        return run(db);
-      }),
-    );
+    return serialPack(hash, async () => {
+      if (!(await this.claimNyaa(job, hash))) return undefined;
+      return this.nyaaManaged(job, hash, expected, active);
+    });
   }
 
   private async nyaaManaged(
@@ -1401,7 +1400,6 @@ export class BookAcquisition {
     hash: string,
     expected: string | undefined,
     active: () => Promise<boolean>,
-    db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
     maxFileBytes?: number,
   ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
@@ -1412,7 +1410,7 @@ export class BookAcquisition {
       if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
       if (!(await active())) throw Error("SEARCH_CHANGED");
       await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
-      await this.mark(job, "staging", 0, db);
+      await this.mark(job, "staging", 0);
       return;
     }
     const { files, t } = existing;
@@ -1448,13 +1446,13 @@ export class BookAcquisition {
       return;
     }
     if (WAITING.test(state)) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
+      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0);
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
     if (ERROR_STATE.test(state)) throw Error("TORRENT_INVALID");
     if (!Array.isArray(files) || !files.length) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
+      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0);
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;
     }
@@ -1492,7 +1490,7 @@ export class BookAcquisition {
     const confirmed = hasSelection(files as { index: number; priority?: number }[], file.index);
     if (progress === 1 && confirmed) {
       if (expected !== undefined && job.state === "planned")
-        await this.mark(job, "downloading", Math.floor(progress * file.size), db);
+        await this.mark(job, "downloading", Math.floor(progress * file.size));
       await this.stopHash(hash);
       const dir = await this.storage.dir(["Downloads", "Incomplete"]);
       const path = join(dir, ...parts);
@@ -1527,9 +1525,9 @@ export class BookAcquisition {
       const disk = await this.storage.verify();
       capacity(disk.free, file.size * 3);
       if (expected !== undefined && job.state === "planned")
-        await this.mark(job, "staging", Math.floor(progress * file.size), db);
+        await this.mark(job, "staging", Math.floor(progress * file.size));
       if ((await this.qb.start(this.storage, hash, [file.index], active)) === "pending") return;
-      await this.mark(job, "downloading", Math.floor(progress * file.size), db);
+      await this.mark(job, "downloading", Math.floor(progress * file.size));
       return;
     }
     if (RUNNING.test(state)) {
@@ -1537,7 +1535,7 @@ export class BookAcquisition {
       const bytes = Math.floor(progress * file.size);
       if (job.error !== OWNER_PAUSED && stalled(bytes, job.progress, job.started))
         throw Error("STALLED");
-      await this.mark(job, "downloading", bytes, db);
+      await this.mark(job, "downloading", bytes);
       return;
     }
     if (stalled(Math.floor(progress * file.size), job.progress, job.started)) throw Error("STALLED");
