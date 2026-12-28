@@ -232,6 +232,84 @@ test("validates existing ComicInfo and rejects conflicting series, number, year,
   );
 });
 
+test("one-shot and collection comics rebuild unusable ComicInfo numbers but keep series and year strict", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const superman: Title = {
+    id: "comic:superman-by-grant-morrison-omnibus",
+    name: "Superman by Grant Morrison Omnibus",
+    year: 2021,
+    kind: "comic",
+    aliases: [
+      "Superman by Grant Morrison Omnibus (2021)",
+      "Superman Grant Morrison Omnibus",
+      "Superman by Grant Morrison",
+      "Grant Morrison Superman Omnibus",
+    ],
+    finished: true,
+    released: 1,
+  };
+  const xml = (number: string, series = superman.name, year = 2021) =>
+    strToU8(
+      "<ComicInfo><Series>" +
+        series +
+        "</Series><Number>" +
+        number +
+        "</Number><Year>" +
+        year +
+        "</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    );
+  const archive = (number: string, series = superman.name, year = 2021) =>
+    cbz({ "ComicInfo.xml": xml(number, series, year), "001.jpg": pages[0], "002.jpg": pages[1] });
+  const normalized = await normalizeBook(archive("[nn]"), superman, 1, true, {
+    oneShot: true,
+    collection: true,
+  });
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, superman.name);
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 2021);
+  await assert.rejects(
+    normalizeBook(archive("[nn]", "Superman"), superman, 1, true, {
+      oneShot: true,
+      collection: true,
+    }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(
+    normalizeBook(archive("[nn]", superman.name, 2020), superman, 1, true, {
+      oneShot: true,
+      collection: true,
+    }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(
+    normalizeBook(archive("2"), superman, 1, true, { oneShot: true, collection: true }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(normalizeBook(archive("[nn]"), superman, 1, true), /BAD_METADATA/);
+  const radiant: Title = {
+    id: "comic:radiant-black-2021",
+    name: "Radiant Black",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+    released: 44,
+  };
+  const collection = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": xml("[nn]", "Radiant Black", 2021),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    radiant,
+    1,
+    true,
+    { collection: true },
+  );
+  assert.equal((await inspectBook(collection)).info.Number, 1);
+});
+
 test("accepts later cover year in ComicInfo for an ongoing comic and normalizes to series year", async () => {
   const pages = [await jpeg("#123456"), await jpeg("#654321")];
   const transformers: Title = {

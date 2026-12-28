@@ -150,7 +150,10 @@ export type BookInfo = {
   LanguageISO?: unknown;
   [key: string]: unknown;
 };
-export function parseComicInfo(xml: string): BookInfo {
+export function parseComicInfo(
+  xml: string,
+  options?: { allowUnusableNumber?: boolean },
+): BookInfo {
   if (
     !xml ||
     xml.length > BOOK_LIMIT.maxXmlChars ||
@@ -165,12 +168,14 @@ export function parseComicInfo(xml: string): BookInfo {
     Array.isArray(info) ||
     typeof info.Series !== "string" ||
     info.Series.length > 220 ||
-    typeof info.Number !== "number" ||
-    !Number.isSafeInteger(info.Number) ||
     typeof info.Year !== "number" ||
     !Number.isSafeInteger(info.Year)
   )
     throw Error("BAD_METADATA");
+  if (typeof info.Number !== "number" || !Number.isSafeInteger(info.Number)) {
+    if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
+    info.Number = Number.NaN;
+  }
   info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
   if (!info.Series) throw Error("BAD_METADATA");
   if (

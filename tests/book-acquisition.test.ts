@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32 } from "node:zlib";
 import sharp from "sharp";
-import { unzipSync, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
 import { normalizeBook } from "../packages/core/book-normalize";
 import { generateBook, inspectBook } from "../packages/core/books";
@@ -4814,6 +4814,80 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   assert.equal(inspected.info.Year, 1988);
   assert.equal(inspected.pages, 2);
   assert.equal(fixture.sources[0]![6], "iron-man-crash-collection-v01");
+});
+
+test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata from the plan", async () => {
+  const title: Title = {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const pages = [await jpeg("#223344"), await jpeg("#556677")];
+  const raw = cbz({
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Iron Man: Crash</Series><Number>[nn]</Number><Year>1988</Year><PageCount>2</PageCount></ComicInfo>",
+    ),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/marvel/iron-man-crash-1988-2019-gn/",
+    name: "Iron Man \u00e2\u20ac\u201c Crash (1988, 2019) (GN)",
+    issuer: "The Comic Guy",
+    mirrors: ["pixeldrain:IronMan1"],
+    bytes: raw.length,
+  };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    comicCollectionFixtureOptions("iron-man-crash-collection-v01", 1, 1, [1]),
+  );
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url === "https://pixeldrain.com/api/file/IronMan1/info")
+      return Response.json({
+        id: "IronMan1",
+        name: "Iron Man Crash 001.cbz",
+        size: raw.length,
+        hash_sha256: digest(raw),
+      });
+    if (url === "https://pixeldrain.com/api/file/IronMan1")
+      return new Response(raw as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(quarantine.length, 0);
+  assert.equal(published.length, 1);
+  const normalized = files.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Iron Man: Crash");
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 1988);
+  assert.equal(inspected.pages, 2);
 });
 
 test("mirrorless GetComics single-issue offer resolves its validated detail article at transfer time", async () => {

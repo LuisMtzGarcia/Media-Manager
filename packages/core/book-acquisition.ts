@@ -1726,6 +1726,7 @@ export class BookAcquisition {
       english = true;
     }
     const number = plan.volume?.number ?? plan.unit;
+    const collection = plan.volume !== undefined;
     const oneShot =
       plan.volume !== undefined &&
       plan.volume.first === plan.volume.last &&
@@ -1767,6 +1768,7 @@ export class BookAcquisition {
       const processingDir = await this.storage.dir(["Processing"]);
       normalized = await normalizeBook(input, title, number, english, {
         oneShot,
+        collection,
         processingDir,
       });
     } catch (e) {

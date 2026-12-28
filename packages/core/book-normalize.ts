@@ -304,8 +304,15 @@ async function readArchive(
   return { pages, xml: xml?.bytes };
 }
 
-function existingMetadata(xml: Buffer, title: Title, unit: number, english: boolean, pages: number) {
-  const info = parseComicInfo(xml.toString());
+function existingMetadata(
+  xml: Buffer,
+  title: Title,
+  unit: number,
+  english: boolean,
+  pages: number,
+  allowUnusableNumber = false,
+) {
+  const info = parseComicInfo(xml.toString(), { allowUnusableNumber });
   // An ongoing comic's later issues carry a cover year after the series year.
   const coverYear = info.Year;
   const yearMatches =
@@ -313,9 +320,12 @@ function existingMetadata(xml: Buffer, title: Title, unit: number, english: bool
     (title.kind === "comic" &&
       titleBookStatus(title) === "ongoing" &&
       coverYear > title.year);
+  const numberMatches = allowUnusableNumber
+    ? !Number.isSafeInteger(info.Number) || info.Number === unit
+    : info.Number === unit;
   if (
     (info.Series !== title.name && !(title.aliases ?? []).includes(info.Series)) ||
-    info.Number !== unit ||
+    !numberMatches ||
     !yearMatches ||
     !Number.isSafeInteger(Number(info.PageCount)) ||
     Number(info.PageCount) !== pages
@@ -459,7 +469,7 @@ export async function normalizeBook(
   title: Title,
   unit: number,
   english: boolean,
-  options: { oneShot?: boolean; processingDir?: string } = {},
+  options: { oneShot?: boolean; collection?: boolean; processingDir?: string } = {},
 ): Promise<Buffer> {
   if (!title || (title.kind !== "comic" && title.kind !== "manga")) throw Error("WRONG_KIND");
   if (
@@ -481,7 +491,9 @@ export async function normalizeBook(
   const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
   let language: string | undefined;
   if (xml) {
-    language = existingMetadata(xml, title, unit, english, pages.length);
+    const allowUnusableNumber =
+      title.kind === "comic" && (options.oneShot === true || options.collection === true);
+    language = existingMetadata(xml, title, unit, english, pages.length, allowUnusableNumber);
   } else {
     validateSourceLabels(pages, title, unit, options.oneShot === true);
     language = title.kind === "manga" || english ? "en" : undefined;
