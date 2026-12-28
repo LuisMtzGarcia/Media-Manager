@@ -608,8 +608,8 @@ export class Staging {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
-        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
+        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         await this.transitionToDownload(row, bytesOf());
         return;
       }
@@ -655,8 +655,8 @@ export class Staging {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
-        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
+        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         await this.updateProgress(row, bytes);
         return;
       }
