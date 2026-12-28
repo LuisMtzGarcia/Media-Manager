@@ -474,8 +474,27 @@ function fakeDiscoveryState(
   let alerts = 0;
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
-    if (sql.startsWith("select release from discoveries"))
-      return { rowCount: discoveries.length, rows: discoveries.map((release) => ({ release })) };
+    if (sql.startsWith("select release from discoveries")) {
+      const includesReview = sql.includes("decision->>'outcome'='review'");
+      const rows = discoveries.filter((entry) => {
+        const row = entry as {
+          release?: unknown;
+          decision?: { outcome?: string };
+          accepted?: boolean;
+          pack?: boolean;
+        };
+        if (!row || typeof row !== "object") return false;
+        if (!("decision" in row) && !("accepted" in row) && !("pack" in row)) return true;
+        if (row.accepted || row.pack) return true;
+        return includesReview && row.decision?.outcome === "review";
+      });
+      return {
+        rowCount: rows.length,
+        rows: rows.map((entry) => ({
+          release: (entry as { release?: unknown }).release ?? entry,
+        })),
+      };
+    }
     if (sql.startsWith("select payload from search_cache"))
       return cache.has(String(params[0]))
         ? { rowCount: 1, rows: [{ payload: cache.get(String(params[0])) }] }
@@ -1398,6 +1417,76 @@ test("comic unit queries rotate missing issues with dedicated bounded slots", as
       .map((href) => new URL(href).searchParams.get("s"));
     assert.ok(rotatedQueries.includes("Absolute Batman 13"));
     assert.ok(rotated.hits.some((hit) => hit.name === "Absolute Batman #13 (2024)"));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("review anthology pack survives cache expiry and stays preferred for missing units", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title = series("Kagurabachi", 2023, "manga");
+    const packs = [0, 1, 2, 3].map((index) => ({
+      id: 9700 + index,
+      hash: String(index + 1).repeat(40),
+      name: `Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week ${48 + index} 2026`,
+      unit: 141,
+    }));
+    const detailRequests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack) {
+        detailRequests.push(url.pathname);
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit}.cbz (7.1 MiB)</li></ul></div>`,
+        );
+      }
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [141], mangaCollection: true };
+    const first = await d.collect("review-pack-a", { ...target, attempt: 0 }, async () => true);
+    const firstPacks = first.hits.filter(
+      (hit) => hit.provider === "nyaa" && hit.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)),
+    );
+    assert.equal(firstPacks.length, 2);
+    assert.equal(detailRequests.length, 2);
+    const persisted = firstPacks[0];
+    assert.ok(persisted);
+    mock.discoveries.push({
+      release: { ...persisted, files: persisted.files },
+      decision: { outcome: "review" },
+      accepted: false,
+      pack: false,
+    });
+    mock.cache.clear();
+    const second = await d.collect("review-pack-a", { ...target, attempt: 1 }, async () => true);
+    const kept = second.hits.find(
+      (hit) => hit.provider === "nyaa" && hit.ref === persisted.ref,
+    );
+    assert.ok(kept?.files?.some((file) => /Kagurabachi 141\.cbz/.test(file)));
+    assert.equal(
+      detailRequests.filter((path) => path === persisted.ref).length,
+      1,
+      "review pack detail was re-fetched instead of rehydrated",
+    );
+    assert.equal(detailRequests.length, 4);
+    const verdict = decide(target, second.hits).find((entry) => entry.hit.ref === persisted.ref);
+    assert.ok(verdict);
+    assert.deepEqual(verdict.units, [141]);
+    const decision = bookDecision(target, verdict);
+    assert.equal(decision.outcome, "review");
+    assert.deepEqual(decision.units, [141]);
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;

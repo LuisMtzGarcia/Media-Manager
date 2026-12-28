@@ -2,6 +2,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
+import { packChapters } from "./book-feed-match";
 import {
   COMIC_UNIT_QUERY_LIMIT,
   MANGA_UNIT_QUERY_LIMIT,
@@ -328,12 +329,12 @@ export class Discovery {
     );
     return old.rowCount ? (old.rows[0].payload as Hit[]) : undefined;
   }
-  // Accepted or approved discoveries keep their inspected detail files across
-  // search-cache expiry. Reuse those persisted rows instead of losing the plan
-  // when the one-hour detail cache is evicted. Bounded to this request.
+  // Accepted, approved or review discoveries keep their inspected detail files
+  // across search-cache expiry. Reuse those persisted rows instead of losing
+  // the plan when the one-hour detail cache is evicted. Bounded to this request.
   private async storedDetails(request: string): Promise<Map<string, Hit>> {
     const rows = await this.state.pool.query<{ release: Hit }>(
-      "select release from discoveries where request=$1 and not rejected and (accepted or pack) and jsonb_typeof(release->'files')='array' and jsonb_array_length(release->'files')>0 order by accepted desc,pack desc,attempt desc,key limit 300",
+      "select release from discoveries where request=$1 and not rejected and (accepted or pack or decision->>'outcome'='review') and jsonb_typeof(release->'files')='array' and jsonb_array_length(release->'files')>0 order by accepted desc,pack desc,attempt desc,key limit 300",
       [request],
     );
     const details = new Map<string, Hit>();
@@ -728,6 +729,22 @@ export class Discovery {
             record(site, "control", failure(e));
           }
         }
+        const persistedDetail = await this.storedDetails(request);
+        const persistedKey = (hit: Hit) => hit.provider + "\u0000" + hit.ref;
+        // Rehydrate inspected detail files before ranking so review packs keep
+        // their file evidence after the one-hour detail cache expires.
+        for (let index = 0; index < hits.length; index++) {
+          const hit = hits[index];
+          if (Array.isArray(hit.files) && hit.files.length) continue;
+          const known = persistedDetail.get(persistedKey(hit));
+          if (!known) continue;
+          hits[index] = {
+            ...hit,
+            files: known.files,
+            issuer: hit.issuer || known.issuer,
+            mirrors: hit.mirrors ?? known.mirrors,
+          };
+        }
         const ranked = decide(target, hits);
         const accepted = ranked.filter((v) => v.outcome !== "reject");
         // Anthology titles intentionally lack the series name; keep a bounded
@@ -770,17 +787,37 @@ export class Discovery {
             a.key.localeCompare(b.key),
         );
         const packDetailLimit = 2;
-        // Rotate anthology and volume-pack candidates by discovery attempt so
+        // Packs already known from persisted state to contain a missing unit are
+        // preferred over unseen packs; the rest still rotate by attempt so
         // repeated retries reach new packs even after detail cache entries expire.
+        const available = new Set(target.availableUnits ?? []);
+        const missingUnits = new Set(
+          target.units.filter(
+            (unit) => Number.isSafeInteger(unit) && unit > 0 && !available.has(unit),
+          ),
+        );
+        const knownMissing = new Set<string>();
+        if (kind === "manga" && missingUnits.size) {
+          for (const [key, release] of persistedDetail) {
+            const chapters = packChapters(
+              target.data,
+              Array.isArray(release.files) ? release.files : [],
+            );
+            if ([...chapters.keys()].some((unit) => missingUnits.has(unit))) knownMissing.add(key);
+          }
+        }
         const attempt =
           Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
             ? (target.attempt as number)
             : 0;
-        const offset = anthologies.length ? (attempt * anthologyDetailLimit) % anthologies.length : 0;
-        const rotatedAnthologies = [...anthologies.slice(offset), ...anthologies.slice(0, offset)];
-        const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
-        const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
-        const persistedDetail = await this.storedDetails(request);
+        const rotate = (candidates: Verdict[], limit: number) => {
+          const known = candidates.filter((v) => knownMissing.has(persistedKey(v.hit)));
+          const rest = candidates.filter((v) => !knownMissing.has(persistedKey(v.hit)));
+          const offset = rest.length ? (attempt * limit) % rest.length : 0;
+          return [...known, ...rest.slice(offset), ...rest.slice(0, offset)];
+        };
+        const rotatedAnthologies = rotate(anthologies, anthologyDetailLimit);
+        const rotatedPacks = rotate(packs, packDetailLimit);
         const cachedDetail = async (candidates: Verdict[]) => {
           const cached = new Set<Verdict>();
           for (const v of candidates) {
@@ -811,6 +848,8 @@ export class Discovery {
           for (const v of candidates) {
             if (added >= limit || best.length >= 4) break;
             if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
+            if (Array.isArray(v.hit.files) && v.hit.files.length) continue;
+            if (persistedDetail.has(persistedKey(v.hit))) continue;
             picked.add(v);
             best.push(v);
             added++;
