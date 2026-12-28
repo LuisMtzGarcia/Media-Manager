@@ -207,6 +207,12 @@ export class Pipeline {
       }
     } catch (e) {
       const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";
+      if (process.env.NODE_TEST_CONTEXT)
+        console.error(
+          "PROCESS_ERROR",
+          id,
+          e instanceof Error ? (e.stack ?? e.message) : String(e),
+        );
       const hold = [
         "UNSAFE_ARCHIVE",
         "CONFLICT",
@@ -226,7 +232,7 @@ export class Pipeline {
         );
         await this.state.event(code, id, "pipeline", Date.now() - start);
       }
-      throw Error(code);
+      throw Error(code, { cause: e });
     } finally {
       // A session advisory lock must never be returned to a shared pool.
       db.release(locked);
