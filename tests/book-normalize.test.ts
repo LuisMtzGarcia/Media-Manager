@@ -700,6 +700,59 @@ test(
   },
 );
 
+test(
+  "Radiant Black #1-3 collection CBR with ComicInfo missing Year normalizes from the plan",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const title: Title = {
+      id: "comic:radiant-black-2021",
+      name: "Radiant Black",
+      year: 2021,
+      kind: "comic",
+      aliases: ["Radiant Black Image", "Radiant Black Kyle Higgins"],
+      finished: false,
+      released: 44,
+    };
+    const pages = [await jpeg("#101010"), await jpeg("#202020")];
+    const source = rar({
+      "Radiant Black 001-001.jpg": pages[0],
+      "Radiant Black 001-002.jpg": pages[1],
+      "ComicInfo.xml": strToU8(
+        "<ComicInfo><Series>Radiant Black</Series><Number>1</Number><PageCount>2</PageCount></ComicInfo>",
+      ),
+    });
+    const dir = await fsp.mkdtemp(join(tmpdir(), "mm-radiant-"));
+    try {
+      const path = join(dir, "source.cbr");
+      await fsp.writeFile(path, source);
+      const [grant] = manifest([
+        {
+          title: title.id,
+          year: title.year,
+          kind: "comic",
+          season: 1,
+          unit: 1,
+          authorized: true,
+          name: title.name,
+          bytes: source.length,
+          sha256: createHash("sha256").update(source).digest("hex"),
+          via: { type: "local", file: "source.cbr" },
+          archive: { format: "cbr" },
+        },
+      ]);
+      const prepared = await prepareArchive(path, grant, title);
+      const normalized = await normalizeBook(prepared, title, 1, true, { collection: true });
+      const inspected = await inspectBook(normalized);
+      assert.equal(inspected.info.Series, "Radiant Black");
+      assert.equal(inspected.info.Number, 1);
+      assert.equal(inspected.info.Year, 2021);
+      assert.equal(inspected.pages, 2);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test("normalizes a collection archive of nested CBZ issues in natural issue and page order", async () => {
   const marvels: Title = {
     id: "comic:marvels-1994",
