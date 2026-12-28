@@ -457,6 +457,138 @@ test("hash ownership busy checks include active staging states and ignore bound 
   }
 });
 
+test("terminal staging steps do not block search retry while active and owner-stopped steps do", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:terminal-staging",
+      name: "Terminal Staging",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    let unit = 1;
+    const seed = async (step: string, error: string | null) => {
+      const targetUnit = unit++;
+      const hash = "e".repeat(39) + targetUnit.toString(16);
+      const grant = manifest([
+        {
+          title: title.id,
+          year: 2026,
+          kind: "movie",
+          season: 1,
+          unit: targetUnit,
+          issuer: "Synthetic Studio",
+          authorized: true,
+          name: "Terminal Staging 2026 1080p",
+          bytes: 100,
+          sha256: "a".repeat(64),
+          via: { type: "torrent", hash, index: 0, path: "Terminal.Staging.2026.mkv" },
+        },
+      ])[0];
+      const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+      const key = fingerprint(hit);
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title.id, `{${targetUnit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+        [request],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title.id, targetUnit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+        [
+          request,
+          key,
+          JSON.stringify(hit),
+          JSON.stringify({ key, outcome: "accept", reasons: [], units: [targetUnit], quality: 0 }),
+        ],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision,error) values($1,$2,$3,$4,0,$5)",
+        [asset, request, key, step, error],
+      );
+      return { request, asset, grant };
+    };
+    for (const terminal of ["prestopped", "prefailed"]) {
+      const seeded = await seed(terminal, terminal === "prefailed" ? "STALLED" : null);
+      const jobs: Job[] = [];
+      const transport: Transport = {
+        transfer: async (job) => {
+          jobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      };
+      await new Searches(state, transport, undefined, async () => [seeded.grant]).run(
+        seeded.request,
+      );
+      assert.equal(jobs.length, 1, terminal);
+      assert.equal(
+        (
+          await state.pool.query("select state from acquisition_steps where asset=$1", [
+            seeded.asset,
+          ])
+        ).rows[0].state,
+        "planned",
+        terminal,
+      );
+    }
+    const active = await seed("preparing", null);
+    const activeJobs: Job[] = [];
+    await new Searches(
+      state,
+      {
+        transfer: async (job) => {
+          activeJobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      },
+      undefined,
+      async () => [active.grant],
+    ).run(active.request);
+    assert.equal(activeJobs.length, 0);
+    const stopped = await seed("prestopped", "REVOKED");
+    const stoppedJobs: Job[] = [];
+    await new Searches(
+      state,
+      {
+        transfer: async (job) => {
+          stoppedJobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      },
+      undefined,
+      async () => [stopped.grant],
+    ).run(stopped.request);
+    assert.equal(stoppedJobs.length, 0);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [stopped.request]))
+        .rows[0].phase,
+      "review",
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
 test("acquisition reconcile hash ownership includes active staging states", async () => {
   const parent = new State(),
     schema = "test_" + crypto.randomUUID().replaceAll("-", "");

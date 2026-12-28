@@ -21,7 +21,7 @@ import {
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal, telegramActorPattern, telegramVideoEligible } from "./controls";
-import { ACTIVE_TRANSFER_SQL, isStagingState } from "./staging";
+import { ACTIVE_TRANSFER_SQL, isActiveStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
 import { storedMangaQualityByHash } from "./manga-quality-store";
@@ -517,16 +517,24 @@ export class Searches {
             [asset],
           )
         ).rows[0] as
-          | { request: string; key: string; state: string; revision: number | string }
+          | {
+              request: string;
+              key: string;
+              state: string;
+              error: string | null;
+              revision: number | string;
+            }
           | undefined;
         if (existing) {
           if (
             existing.request === s.request &&
             existing.key === option.key &&
             Number(existing.revision) === Number(s.revision) &&
-            isStagingState(existing.state)
+            isActiveStagingState(existing.state)
           )
             return true;
+          if (["CANCELLED", "REVOKED", "REJECTED"].includes(String(existing.error ?? "")))
+            return "stopped";
           if (!["failed", "stopped", "prestopped", "prefailed"].includes(existing.state))
             return false;
           await db.query(
@@ -548,6 +556,14 @@ export class Searches {
         await journal(db, s.request, "STAGING_AUTHORIZED", option.key);
         return true;
       });
+      if (planned === "stopped")
+        return this.set(
+          s,
+          "review",
+          "Staging was stopped for this unit. Review the discovery or start a new authorization.",
+          86400,
+          false,
+        );
       if (!planned)
         return this.set(
           s,
@@ -582,9 +598,17 @@ export class Searches {
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
       const step = (
-        await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
-      ).rows[0];
-      if (step && isStagingState(step.state)) return;
+        await db.query("select state,error from acquisition_steps where asset=$1 for update", [
+          asset,
+        ])
+      ).rows[0] as { state: string; error: string | null } | undefined;
+      if (step && isActiveStagingState(step.state)) return;
+      if (
+        step &&
+        ["prestopped", "prefailed"].includes(step.state) &&
+        ["CANCELLED", "REVOKED", "REJECTED"].includes(String(step.error ?? ""))
+      )
+        return "stopped";
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
@@ -618,6 +642,14 @@ export class Searches {
         state: row.state,
       };
     });
+    if (job === "stopped")
+      return this.set(
+        s,
+        "review",
+        "Staging was stopped for this unit. Review the discovery or start a new authorization.",
+        86400,
+        false,
+      );
     if (!job)
       return this.set(
         s,
