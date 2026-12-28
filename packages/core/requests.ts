@@ -71,6 +71,57 @@ type QuestionTarget =
   | { kind: "catalog" }
   | { kind: "intake"; intakeId: number; titleText: string }
   | undefined;
+const requestLead =
+  /^(?:please\s+)?(?:download|get|find|fetch|add|request|pull|search(?:\s+for)?|look\s+up|descargar|descarga|bajar|buscar|encuentra|obtener|añade|agrega|pide)\b/i;
+function phraseKey(text: string) {
+  return text
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function stripPolite(text: string) {
+  return phraseKey(text)
+    .replace(/\b(?:please|pls|plz|por favor|porfa|porfavor|gracias|thanks|thank you)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+const affirmative =
+  /^(?:yes|yeah|yep|yup|confirm|confirmed|correct|ok|okay|sure|si|claro|confirmo|vale|de acuerdo|adelante|hazlo|por supuesto|of course|go ahead|please do|do it)(?:\s+(\d{1,4}))?$/;
+function parseConfirmation(text: string) {
+  const value = stripPolite(text);
+  if (/^\d{1,4}$/.test(value)) return { number: value };
+  const match = value.match(affirmative);
+  return match ? { number: match[1] } : undefined;
+}
+const cancelPhrases = new Set([
+  "cancel",
+  "cancel it",
+  "cancel that",
+  "cancelar",
+  "cancela",
+  "cancelalo",
+  "cancelala",
+  "no",
+  "nope",
+  "nah",
+  "stop",
+  "stop it",
+  "never mind",
+  "nevermind",
+  "forget it",
+  "dejalo",
+  "olvidalo",
+  "mejor no",
+  "no quiero",
+]);
+function isCancellation(text: string) {
+  return cancelPhrases.has(stripPolite(text));
+}
+const storageQuestion =
+  /^(?:(?:how much|how many|what(?:'s| is)?|check|show|do i have)\b.*\b(?:storage|disk|space)\b|\b(?:storage|disk space)\b(?:\s+(?:left|free|available))?\??)$/i;
 async function catalogDelivery(db: PoolClient, actor: string, ctx: Context) {
   if (!ctx.choices?.length) return { pending: false } as { at?: Date; pending: boolean };
   if (actor === "local")
@@ -517,7 +568,8 @@ export class Requests {
   ): Promise<Reply> {
     if (/^\/(?:un)?follow(?:\s|$)/i.test(text)) return this.monitorBook(db, actor, text);
     if (command.test(text)) return { text: await control(db, actor, text) };
-    if (/^\/(start|help)$/i.test(text))
+    const explicitRequest = requestLead.test(text.trim());
+    if (!explicitRequest && /^\/?(?:start|help|ayuda)[.!?]*$/i.test(text.trim()))
       return {
         text: [
           "Media Manager is connected.",
@@ -529,7 +581,18 @@ export class Requests {
           "Use /status for your requests or ask How much storage do I have?",
         ].join("\n"),
       };
-    if (/^\/?(status|what is downloading\??)$/i.test(text)) {
+    if (!explicitRequest && /^(?:hi|hello|hey|hola)[.!?]*$/i.test(text.trim()))
+      return {
+        text: "Hi. Send Download <title> to request something, or /help for commands.",
+      };
+    if (!explicitRequest && /^(?:thanks|thank you|gracias)[.!?]*$/i.test(text.trim()))
+      return {
+        text: "You're welcome. Send Download <title> whenever you want something else.",
+      };
+    if (
+      !explicitRequest &&
+      /^\/?(?:status|what(?:'s| is|s)? downloading\??)$/i.test(text.trim())
+    ) {
       const rows = (
         await db.query(
           "select distinct t.data->>'name' name,a.season,a.unit,a.state from assets a join titles t on a.title=t.id join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.actor=$1 order by name,a.season,a.unit limit 30",
@@ -542,7 +605,8 @@ export class Requests {
           "No requests yet.",
       };
     }
-    if (/\bstorage\b/i.test(text)) return { text: storage || "Storage unavailable." };
+    if (!explicitRequest && storageQuestion.test(text.trim()))
+      return { text: storage || "Storage unavailable." };
     if (/^stop following/i.test(text) && ctx.current) {
       await db.query("update follows set enabled=false where actor=$1 and title=$2", [
         actor,
@@ -553,7 +617,7 @@ export class Requests {
       delete ctx.choicesMid;
       return { text: "Stopped monitoring." };
     }
-    if (/^(cancel|no)$/i.test(text)) {
+    if (!explicitRequest && isCancellation(text)) {
       const current = await currentQuestion(db, actor, ctx);
       delete ctx.restart;
       if (current?.kind === "intake")
@@ -573,11 +637,11 @@ export class Requests {
         if (intake) return intake;
       }
     }
-    const yes = text.match(/^(?:yes|confirm)(?:\s+(\d+))?$|^(\d+)$/i);
-    if (yes) {
+    const confirmation = explicitRequest ? undefined : parseConfirmation(text);
+    if (confirmation) {
       const current = await currentQuestion(db, actor, ctx);
       if (current?.kind === "intake") {
-        const intake = await answerIntakeQuestion(db, actor, yes[1] || yes[2] || undefined);
+        const intake = await answerIntakeQuestion(db, actor, confirmation.number);
         if (intake) return intake;
       }
       if (ctx.restart) {
@@ -587,7 +651,7 @@ export class Requests {
       }
       if (current?.kind !== "catalog")
         return { text: "Choose a listed number or start a new search." };
-      const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
+      const pick = confirmation.number || (ctx.choices?.length === 1 ? "1" : "0");
       const offer = ctx.choices?.[Number(pick) - 1];
       if (!offer) return { text: "Choose a listed number or start a new search." };
       delete ctx.choices;
@@ -599,10 +663,7 @@ export class Requests {
       else delete ctx.preference;
       return this.accept(db, actor, offer, ctx);
     }
-    delete ctx.choices;
-    delete ctx.choicesAt;
-    delete ctx.choicesMid;
-    delete ctx.restart;
+    const hadOffer = !!ctx.choices?.length || !!ctx.restart;
     const next = /\bnext season\b/i.test(text);
     const more =
       /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|complete(?: the (?:series|season|run))?|finish(?: the (?:season|series))?)[.!]?$/i.test(
@@ -636,6 +697,15 @@ export class Requests {
           .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
           .trim();
     const contextual = next || more || ((explicit || one || qualifier) && !clean);
+    const shortReply =
+      !explicitRequest &&
+      !next &&
+      !more &&
+      !explicit &&
+      !one &&
+      !qualifier &&
+      text.trim().length <= 40 &&
+      text.trim().split(/\s+/).filter(Boolean).length <= 4;
     let items =
       selected ??
       (contextual
@@ -678,7 +748,17 @@ export class Requests {
       // but only a successful insert may claim it.
       comicStarted = await recordComicIntake(db, actor, titleText || clean, scope);
     }
-    if (!items.length)
+    if (!items.length) {
+      if (hadOffer && shortReply && !comicStarted)
+        return {
+          text: ctx.restart
+            ? "Reply yes to start it again, or cancel."
+            : "I didn't understand that. Reply yes or a number to confirm, or cancel.",
+        };
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
       return {
         text:
           (contextual
@@ -688,6 +768,11 @@ export class Requests {
               : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.") +
           (comicStarted ? " Discovery started; no download authorized yet." : ""),
       };
+    }
+    delete ctx.choices;
+    delete ctx.choicesAt;
+    delete ctx.choicesMid;
+    delete ctx.restart;
     const choices: Offer[] = [],
       lines: string[] = [];
     let unresolvedLatest: Title | undefined;

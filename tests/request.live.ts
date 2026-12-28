@@ -258,3 +258,57 @@ test("cancelled and expired requests offer a restart and keep rejected releases 
     );
   });
 });
+
+test("ordinary phrases and polite confirmations work without clearing offers", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "phrases";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("h1", "help")).text, /Media Manager|Download/);
+    assert.match((await ask("h2", "hi")).text, /Download|help/i);
+    assert.match((await ask("h3", "thanks")).text, /welcome/i);
+    assert.equal((await ask("h4", "what's downloading?")).text, "No requests yet.");
+    const storage = await ask("s1", "Download Storage Wars");
+    assert.match(storage.text, /No reliable match/);
+    assert.ok(!/GiB free|Storage unavailable/.test(storage.text));
+    for (const name of ["Help", "Hi", "Thanks", "Yes, Man"]) {
+      await state.tx((db) =>
+        state.put(db, {
+          id: "test:" + name.toLowerCase().replace(/\W+/g, "-"),
+          name,
+          year: 2020,
+          kind: "comic",
+          aliases: [],
+          released: 1,
+        }),
+      );
+    }
+    for (const name of ["Help", "Hi", "Thanks", "Yes, Man"]) {
+      const offer = await ask("d-" + name, "Download " + name);
+      assert.match(offer.text, new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), name);
+      assert.match(offer.text, /Reply yes to confirm, or cancel\./);
+      await ask("c-" + name, "cancel");
+    }
+    assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const yesPlease = await ask("y1", "yes please");
+    assert.ok(yesPlease.request);
+    assert.match(yesPlease.text, /Signal Harbor/);
+    const other = "phrases-es";
+    const askEs = (mid: string, text: string) => requests.handle(other, mid, text);
+    assert.match((await askEs("o2", "Download Signal Harbor issue 2")).text, /Signal Harbor/);
+    const si = await askEs("y2", "sí");
+    assert.ok(si.request);
+    assert.match(si.text, /Signal Harbor/);
+    assert.match((await ask("o3", "Download Signal Harbor issue 3")).text, /Signal Harbor/);
+    assert.match((await ask("c3", "no gracias")).text, /Selection cleared/);
+    assert.match((await ask("o4", "Download Signal Harbor issue 4")).text, /Signal Harbor/);
+    const vague = await ask("v4", "maybe");
+    assert.match(vague.text, /Reply yes|confirm|cancel/i);
+    assert.equal(vague.request, undefined);
+    const afterVague = await ask("y4", "yes");
+    assert.ok(afterVague.request);
+    assert.match(afterVague.text, /Signal Harbor/);
+    assert.match((await ask("o5", "Download Signal Harbor issue 5")).text, /Signal Harbor/);
+    assert.match((await ask("c5", "cancel please")).text, /Selection cleared/);
+  });
+});
