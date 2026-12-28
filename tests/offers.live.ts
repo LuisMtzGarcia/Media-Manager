@@ -35,6 +35,8 @@ test("a local release stays scoped to one request, validates identity and requir
       name: "Reef Garden",
       released: 1,
       generated: false,
+      finished: true,
+      publication: { through: 1, finished: true, source: "test" },
     };
     await s.tx((db) => s.put(db, title));
     const r = new Requests(s),
@@ -76,42 +78,78 @@ test("a local release stays scoped to one request, validates identity and requir
     await engine.run(id);
     assert.equal((await s.pool.query("select * from sources")).rowCount, 1);
   }));
-test("installed examples reach review with the normal search engine and no external indexers", () =>
+test("retired examples stay refused while owned local offers reach review with no external indexers", () =>
   isolated(async (s) => {
     const storage = new Storage(),
       r = new Requests(s);
-    const list = await installSamples(s, storage);
-    assert.equal(list.length, 6);
+    const fixtures = await installSamples(s, storage);
+    assert.equal(fixtures.length, 6);
     const d = new Discovery(s, async () => assert.fail("unexpected indexer request"));
     const engine = new Searches(s, new Acquisition(s, storage), d);
+    const ask = (msg: string, actor = "local") => r.handle(actor, crypto.randomUUID(), msg);
     for (const title of samples) {
-      const ask = (msg: string) => r.handle("local", crypto.randomUUID(), msg);
+      const refused = await ask("Download " + title.name);
+      assert.doesNotMatch(refused.text, /to confirm/);
+      assert.equal(
+        (await s.pool.query("select * from requests where title=$1", [title.id])).rowCount,
+        0,
+      );
+    }
+    const owned = [
+      {
+        ...samples[0],
+        id: "owned:manga:signal-pages",
+        finished: true,
+        publication: { through: 3, finished: true, source: "test" },
+      },
+      { ...samples[1], id: "owned:anime:meteor-transmission" },
+      { ...samples[2], id: "owned:movie:midnight-test-pattern" },
+    ].map(({ retired: _retired, ...title }) => title);
+    await s.tx(async (db) => {
+      for (const title of owned) await s.put(db, title);
+    });
+    for (const title of owned) {
       const offer = await ask("Download " + title.name);
       assert.match(offer.text, /to confirm/);
       const id = (await ask("yes")).request;
       assert.ok(id);
+      const units = (
+        await s.pool.query("select units from requests where id=$1", [id])
+      ).rows[0].units as number[];
+      const sampleId = "sample:" + title.kind;
+      for (const unit of units) {
+        const fixture = fixtures.find((g) => g.title === sampleId && g.unit === unit);
+        assert.ok(fixture && fixture.via.type === "local");
+        await offerFile(s, storage, id, unit, fixture.via.file, fixture.sidecar);
+      }
       await engine.run(id);
       const results = await ask("/results " + id);
       assert.match(results.text, /discovery only/);
-      assert.match(results.text, /generated examples/);
+      assert.match(results.text, /local/);
       assert.equal(
         (await s.pool.query("select * from discoveries where request=$1", [id])).rowCount,
-        title.kind === "manga" ? 3 : 1,
+        units.length,
       );
     }
-    const ask = async (msg: string) => (await r.handle("reader", crypto.randomUUID(), msg)).text;
-    assert.match(await ask("Download Meteor Transmission episode 2"), /S1 #2/);
-    await ask("yes");
-    const id = (await ask("/searches")).match(/^([a-f0-9]{8}) · Meteor Transmission/)?.[1];
+    assert.match((await ask("Download Meteor Transmission episode 2", "reader")).text, /S1 #2/);
+    await ask("yes", "reader");
+    const id = (await ask("/searches", "reader")).text.match(
+      /^([a-f0-9]{8}) · Meteor Transmission/,
+    )?.[1];
     assert.ok(id);
     const [pending] = (await s.pool.query("select id,units from requests where actor='reader'")).rows;
     assert.deepEqual(pending.units, [2]);
+    const episode = fixtures.find((g) => g.title === "sample:anime" && g.unit === 2);
+    assert.ok(episode && episode.via.type === "local");
+    await offerFile(s, storage, pending.id, 2, episode.via.file, episode.sidecar);
     await engine.run(pending.id);
-    const key = (await ask("/results " + id)).match(/^([a-f0-9]{12}) · eligible/m)?.[1];
+    const key = (await ask("/results " + id, "reader")).text.match(
+      /^([a-f0-9]{12}) · eligible/m,
+    )?.[1];
     assert.ok(key);
-    assert.match(await ask("/why " + id + " " + key), /units 2/);
-    assert.match(await ask("/approve " + id + " " + key), /Approved/);
-    assert.match(await ask("/acquire " + id), /enabled/);
+    assert.match((await ask("/why " + id + " " + key, "reader")).text, /units 2/);
+    assert.match((await ask("/approve " + id + " " + key, "reader")).text, /Approved/);
+    assert.match((await ask("/acquire " + id, "reader")).text, /enabled/);
     assert.equal((await s.pool.query("select * from acquisition_steps")).rowCount, 0);
   }));
 
@@ -130,7 +168,8 @@ test("owned movie offers import with missing or unverified subtitles while anime
     const own = async (kind: "movie" | "anime", suffix: string) => {
       const original = samples.find((t) => t.kind === kind);
       assert.ok(original);
-      const title = { ...original, id: "owned:" + kind + ":" + suffix, name: "Reef " + suffix };
+      const { retired: _retired, ...base } = original;
+      const title = { ...base, id: "owned:" + kind + ":" + suffix, name: "Reef " + suffix };
       const reply = await s.tx(async (db) => {
         await s.put(db, title);
         return r.accept(db, "owner", { id: title.id, season: 1, units: [1], follow: false });
