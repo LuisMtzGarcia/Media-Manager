@@ -29,9 +29,16 @@ with tempfile.TemporaryDirectory() as tmp:
     win = str(result.index(0))
     assert len(call('status'))==1
     assert 'already held' in call('start','b','agent','abc','goal','aaa','migration:0110',ok=False)
+    assert 'already held' in call('start','partial','agent','abc','goal','tests/free.ts','migration:0110',ok=False)
+    assert 'Unknown task' in call('show','partial',ok=False)
+    assert [x['id'] for x in call('status')]==[win]
+    call('start','free','agent','abc','goal','tests/free.ts')
+    call('checkpoint','free','agent','done','abc','cleanup')
     call('start','b','agent','abc','goal','aaa')
     call('start','c','agent','abc','goal','ccc')
-    assert 'Three active' in call('start','d','agent','abc','goal','ddd',ok=False)
+    d=call('start','d','agent','abc','goal','ddd')
+    assert d['state']=='active'
+    assert {x['id'] for x in call('status')}=={win,'b','c','d'}
     call('handoff',win,'agent','lead','abc','ready')
     call('checkpoint',win,'agent','done','abc','wrong owner',ok=False)
     call('checkpoint',win,'lead','blocked','abc','waiting')
@@ -47,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert item['cycles']==[] and item['reassessments']==[]
     assert item['task']['failed_cycles']==0 and not item['task']['reassessment_required']
 
-    # Free the original active slots before the failure-cycle scenario.
+    # Clean up the original active tasks before the failure-cycle scenario.
     call('checkpoint','b','agent','done','abc','cleanup')
     call('checkpoint','c','agent','done','abc','cleanup')
 
@@ -189,4 +196,4 @@ with tempfile.TemporaryDirectory() as legacy:
     old('resume','old','agent','old.ts','ghi','resumed')
     assert old('show','old')['task']['failed_cycles']==2
 
-print('PASS: concurrent exclusion, atomic rollback, cap, handoff, resume, notes, usage deduplication, failure cycles, reassessment gate, legacy schema')
+print('PASS: concurrent exclusion, atomic rollback, no worker cap, handoff, resume, notes, usage deduplication, failure cycles, reassessment gate, legacy schema')

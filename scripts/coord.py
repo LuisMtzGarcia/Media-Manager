@@ -145,8 +145,6 @@ def run(db, a):
             if a.state != 'active':
                 db.execute('DELETE FROM claims WHERE task=?',(a.task,))
     if a.cmd in ('start','resume'):
-        if db.execute("SELECT count(*) FROM tasks WHERE state='active'").fetchone()[0]>3:
-            raise ValueError('Three active assignments already registered')
         for key in sorted(set(map(resource,a.resources))):
             existing = db.execute('SELECT task FROM claims WHERE resource=?',(key,)).fetchone()
             if existing:
