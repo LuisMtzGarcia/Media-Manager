@@ -75,6 +75,33 @@ export function pixelDrainHeaders(extra: Record<string, string> = {}) {
   const auth = pixelDrainAuth();
   return { ...extra, ...(auth ? { Authorization: auth } : {}) };
 }
+function pixelRetryAfter(response: Response): number | undefined {
+  const value = response.headers.get("retry-after");
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? Math.min(seconds, 30 * 86400) : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(30 * 86400, Math.max(0, Math.ceil((at - Date.now()) / 1000)));
+}
+function pixelStatusError(status: number, response: Response) {
+  const code =
+    status === 408
+      ? "PROVIDER_TIMEOUT"
+      : status >= 500 && status <= 599
+        ? "PROVIDER_HTTP_5XX"
+        : status >= 400 && status <= 499
+          ? "PROVIDER_HTTP_4XX"
+          : "PROVIDER_HTTP";
+  const error = Error(code) as Error & { retryAfterSeconds?: number };
+  const retryAfter = pixelRetryAfter(response);
+  if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+  return error;
+}
 export async function pixelDrainFetch(
   http: typeof fetch,
   url: string,
@@ -88,7 +115,14 @@ export async function pixelDrainFetch(
   const response = await http(url, { ...init, headers, redirect: "error" });
   if (response.status === 429) {
     await response.body?.cancel();
-    throw Error("RATE_LIMIT");
+    const error = Error("RATE_LIMIT") as Error & { retryAfterSeconds?: number };
+    const retryAfter = pixelRetryAfter(response);
+    if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+    throw error;
+  }
+  if (response.status === 408 || response.status >= 500 || (response.status >= 400 && response.status <= 499 && response.status !== 401 && response.status !== 403)) {
+    await response.body?.cancel();
+    throw pixelStatusError(response.status, response);
   }
   if (response.status === 401 || response.status === 403) {
     let value = "";

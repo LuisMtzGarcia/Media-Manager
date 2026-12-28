@@ -293,13 +293,9 @@ export async function getComicsDetailMirrors(
     headers: { Accept: "text/html;q=0.9, */*;q=0.1" },
     signal: AbortSignal.any([signal, AbortSignal.timeout(16000)]),
   });
-  if (response.status === 429) {
-    await response.body?.cancel().catch(() => undefined);
-    throw Error("RATE_LIMIT");
-  }
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    throw httpStatusError(response.status);
+    throw httpStatusError(response.status, response);
   }
   const body = (await bounded(response, 4 * 1024 ** 2)).toString();
   const mirrors: BookMirror[] = [];
@@ -635,11 +631,6 @@ async function discard(response: Response) {
   await response.body?.cancel().catch(() => undefined);
 }
 
-function checkDownloadStatus(response: Response) {
-  if (response.status === 429) throw Error("RATE_LIMIT");
-  if (response.status === 401 || response.status === 403) throw Error("PROVIDER_AUTH");
-}
-
 function declaredLength(response: Response): number | undefined {
   const declared = response.headers.get("content-length");
   if (declared === null) return undefined;
@@ -650,9 +641,48 @@ function declaredLength(response: Response): number | undefined {
   }
   return length;
 }
-function httpStatusError(status: number) {
-  const cls = Math.floor(status / 100);
-  return Error(cls >= 1 && cls <= 5 ? `PROVIDER_HTTP_${cls}XX` : "PROVIDER_HTTP");
+export class ProviderError extends Error {
+  retryAfterSeconds?: number;
+  host?: string;
+  constructor(message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+export function providerRetryAfter(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const value = (error as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? Math.min(seconds, 30 * 86400) : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(30 * 86400, Math.max(0, Math.ceil((at - Date.now()) / 1000)));
+}
+function httpStatusError(status: number, response?: Response) {
+  const retryAfter = response ? parseRetryAfter(response.headers.get("retry-after")) : undefined;
+  const code =
+    status === 401 || status === 403
+      ? "PROVIDER_AUTH"
+      : status === 408
+        ? "PROVIDER_TIMEOUT"
+        : status === 429
+          ? "RATE_LIMIT"
+          : status >= 500 && status <= 599
+            ? "PROVIDER_HTTP_5XX"
+            : status >= 400 && status <= 499
+              ? "PROVIDER_HTTP_4XX"
+              : status >= 100 && status <= 599
+                ? `PROVIDER_HTTP_${Math.floor(status / 100)}XX`
+                : "PROVIDER_HTTP";
+  return new ProviderError(code, retryAfter);
 }
 function htmlLike(data: Buffer) {
   const head = data.subarray(0, 512).toString("utf8").trimStart().toLowerCase();
@@ -891,7 +921,6 @@ export async function downloadBookMirrorLink(
       : undefined;
     const opened = await openMirror(http, mirror, options.signal, 0, range, options.resolver);
     const { response } = opened;
-    checkDownloadStatus(response);
     if (response.status === 416 && resume) {
       await discard(response);
       await unlink(resume.path).catch(() => undefined);
@@ -953,7 +982,7 @@ export async function downloadBookMirrorLink(
     }
     if (response.status !== 200) {
       await discard(response);
-      throw httpStatusError(response.status);
+      throw httpStatusError(response.status, response);
     }
     if (resume) {
       await unlink(resume.path).catch(() => undefined);

@@ -10,6 +10,7 @@ import {
   getComicsDetailMirrors,
   isPrivateHost,
   parseBookMirrors,
+  providerRetryAfter,
 } from "../packages/core/book-providers";
 import type { Storage } from "../packages/core/storage";
 
@@ -301,6 +302,79 @@ test("HTTP failures record the status class safely", async () => {
         return true;
       },
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("HTTP status classes distinguish auth, missing, timeout, rate limit and server errors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-status-classes-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    const mirror = {
+      kind: "link" as const,
+      provider: "direct" as const,
+      url: "https://files.example.test/book.cbz",
+    };
+    const cases: [number, string, boolean][] = [
+      [401, "PROVIDER_AUTH", false],
+      [403, "PROVIDER_AUTH", false],
+      [404, "PROVIDER_HTTP_4XX", false],
+      [408, "PROVIDER_TIMEOUT", true],
+      [429, "RATE_LIMIT", true],
+      [500, "PROVIDER_HTTP_5XX", true],
+      [503, "PROVIDER_HTTP_5XX", true],
+    ];
+    for (const [status, code, retryable] of cases) {
+      await assert.rejects(
+        downloadBookMirrorLink(
+          (async () =>
+            new Response("error", {
+              status,
+              headers: {
+                "content-type": "text/plain",
+                "content-length": "5",
+                ...(retryable ? { "retry-after": "7200" } : {}),
+              },
+            })) as unknown as typeof fetch,
+          storage,
+          mirror,
+          { signal: new AbortController().signal, resolver: publicResolver },
+        ),
+        (error: Error) => {
+          assert.equal(error.message, code, String(status));
+          assert.equal(providerRetryAfter(error), retryable ? 7200 : undefined, String(status));
+          return true;
+        },
+      );
+    }
+    for (const [status, code] of [
+      [401, "PROVIDER_AUTH"],
+      [403, "PROVIDER_AUTH"],
+      [404, "PROVIDER_HTTP_4XX"],
+      [408, "PROVIDER_TIMEOUT"],
+      [429, "RATE_LIMIT"],
+      [503, "PROVIDER_HTTP_5XX"],
+    ] as const) {
+      await assert.rejects(
+        getComicsDetailMirrors(
+          (async () =>
+            new Response("error", {
+              status,
+              headers: { "content-type": "text/plain", "content-length": "5" },
+            })) as unknown as typeof fetch,
+          "/comics/signal-harbor-1/",
+          new AbortController().signal,
+        ),
+        (error: Error) => {
+          assert.equal(error.message, code, String(status));
+          return true;
+        },
+      );
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

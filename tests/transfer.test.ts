@@ -447,6 +447,37 @@ test("PixelDrain auth and redirect failures fail closed without fallback or key 
   }
 });
 
+test("PixelDrain classifies 404, 408 and 5xx responses with Retry-After", async () => {
+  for (const [status, code, retryAfter] of [
+    [404, "PROVIDER_HTTP_4XX", undefined],
+    [408, "PROVIDER_TIMEOUT", "1800"],
+    [500, "PROVIDER_HTTP_5XX", "7200"],
+    [503, "PROVIDER_HTTP_5XX", "7200"],
+  ] as const) {
+    const src = new PixelDrain(
+      "Abcd1234",
+      (async () =>
+        new Response("error", {
+          status,
+          headers: {
+            "content-type": "text/plain",
+            "content-length": "5",
+            ...(retryAfter ? { "retry-after": retryAfter } : {}),
+          },
+        })) as typeof fetch,
+    );
+    await assert.rejects(src.inspect(), (error: Error) => {
+      assert.equal(error.message, code, String(status));
+      assert.equal(
+        (error as Error & { retryAfterSeconds?: number }).retryAfterSeconds,
+        retryAfter ? Number(retryAfter) : undefined,
+        String(status),
+      );
+      return true;
+    });
+  }
+});
+
 test("authorized PixelDrain wins comparable eligible source ranking while anonymous stays neutral", () => {
   const previous = process.env.PIXELDRAIN_API_KEY;
   try {
