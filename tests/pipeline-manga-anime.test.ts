@@ -1402,7 +1402,7 @@ class MemoryDB {
       return this.ok([], 1);
     }
 
-    if (lower.startsWith("select u as unit,a.state as asset_state,a.last_error,")) {
+    if (lower.startsWith("select u as unit,a.id as asset,a.state as asset_state,a.last_error,")) {
       const request = this.requests.find((row) => row.id === String(p[0]));
       if (!request) return this.ok([], 0);
       const rows = request.units.map((unit) => {
@@ -1429,6 +1429,7 @@ class MemoryDB {
         }
         return {
           unit,
+          asset: asset?.id ?? null,
           asset_state: asset?.state ?? null,
           last_error: asset?.last_error ?? null,
           verified,
