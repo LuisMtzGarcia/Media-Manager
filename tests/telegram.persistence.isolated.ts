@@ -5,6 +5,7 @@ import { seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
   deliverReplies,
+  listen,
   type Messenger,
   type Update,
 } from "../packages/core/telegram";
@@ -174,6 +175,46 @@ test("crash after action commit but before reply persistence loses no request an
     );
     assert.match(sends[0].body, /Signal Harbor/);
     assert.match(sends[1].body, /Request /);
+  });
+});
+
+test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it can restart", async () => {
+  await withSchema(async (state) => {
+    const sends: { actor: string; body: string }[] = [];
+    let release!: () => void;
+    const blocked = new Promise<void>((r) => (release = r));
+    const bot: Messenger & { allowed: Set<string>; identify: () => Promise<string> } = {
+      allowed: new Set(["42"]),
+      async identify() {
+        return "syntheticbot";
+      },
+      async poll() {
+        await blocked;
+        return [message(1, 42, "status")];
+      },
+      async send(actor, body) {
+        sends.push({ actor, body });
+      },
+    };
+    process.env.TELEGRAM_TOKEN = "synthetic";
+    try {
+      const first = listen(state, bot as never);
+      // Wait until the poll is blocked, then stop the listener.
+      await new Promise((r) => setTimeout(r, 200));
+      process.emit("SIGINT");
+      release();
+      await first;
+      assert.equal(sends.length, 1);
+      assert.equal(sends[0].body, "No requests yet.");
+      // Advisory lock released: a second listener can start and stop.
+      const second = listen(state, bot as never);
+      await new Promise((r) => setTimeout(r, 200));
+      process.emit("SIGINT");
+      release();
+      await second;
+    } finally {
+      delete process.env.TELEGRAM_TOKEN;
+    }
   });
 });
 

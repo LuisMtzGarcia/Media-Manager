@@ -29,6 +29,7 @@ for (const [name, cls, method] of [
   ["staging", "Staging", "reconcile"],
   ["post-transfer", "PostTransfer", "reconcile"],
 ]) imp(name)[cls].prototype[method] = async () => {};
+imp("search").Searches.prototype.reconcile = async () => 0;
 imp("search").Searches.prototype.due = async () => [{ request: "controlled" }];
 const logCodes = [];
 imp("log").log = (code) => { logCodes.push(code); };
