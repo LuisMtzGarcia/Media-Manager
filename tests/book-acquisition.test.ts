@@ -369,17 +369,9 @@ function fakeBookState(
     if (sql.startsWith("insert into discovery_health(provider,last_error")) {
       return ok([{ failures: 1 }], 1);
     }
-    if (sql.startsWith("update acquisition_steps set state='failed',failures=$2")) {
-      if (
-        step.asset === params[0] &&
-        step.request === params[4] &&
-        step.key === params[5] &&
-        step.revision === Number(params[6])
-      ) {
-        step.state = "failed";
-        step.failures = Number(params[1]);
-        step.error = String(params[2]);
-        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
+    if (sql.startsWith("update discoveries set priority=priority+1000")) {
+      if (discovery.request === params[0] && discovery.key === params[1]) {
+        discovery.priority += 1000;
         return ok([], 1);
       }
       return ok([], 0);
@@ -5586,16 +5578,21 @@ test("temporary provider failures use durable growing backoff and stop after the
       assert.ok(delay > expected[attempt - 1] - 5 && delay <= expected[attempt - 1] + 1, String(delay));
       fixture.step.changed = new Date(Date.now() - 1000);
     }
-    await assert.rejects(
-      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
-      /PROVIDER_TEMPORARY/,
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
     );
+    assert.equal(fixture.step.failures, 8);
+    assert.equal(fixture.step.error, "PROVIDER_TEMPORARY");
+    assert.ok((fixture.step.changed.getTime() - Date.now()) / 1000 > 14000);
+    assert.equal(fixture.discovery.priority, 1000);
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
+    );
+    assert.equal(calls, 8);
   });
   assert.equal(calls, 8);
-  assert.equal(fixture.step.state, "failed");
-  assert.equal(fixture.step.failures, 8);
-  assert.equal(fixture.step.error, "PROVIDER_TEMPORARY");
-  assert.ok((fixture.step.changed.getTime() - Date.now()) / 1000 > 14000);
   assert.ok(!fixture.queries.some((sql) => sql.includes("pg_try_advisory_lock")));
 });
 

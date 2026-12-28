@@ -1271,17 +1271,28 @@ export class BookAcquisition {
         // Recording the safe status class must not hide the retry.
       }
     }
-    if (failures >= BOOK_RETRY_LIMIT) {
-      await this.state.pool.query(
-        "update acquisition_steps set state='failed',failures=$2,error=$3,changed=now()+$4*interval '1 second' where asset=$1 and request=$5 and key=$6 and revision=$7",
-        [job.asset, failures, "PROVIDER_TEMPORARY", delay, job.request, job.key, job.revision],
-      );
-      throw new ProviderError("PROVIDER_TEMPORARY", retryAfter);
-    }
+    const exhausted = failures >= BOOK_RETRY_LIMIT;
     await this.state.pool.query(
       "update acquisition_steps set failures=$2,error=$3,changed=now()+$4*interval '1 second' where asset=$1 and request=$5 and key=$6 and revision=$7",
-      [job.asset, failures, error.message, delay, job.request, job.key, job.revision],
+      [
+        job.asset,
+        failures,
+        exhausted ? "PROVIDER_TEMPORARY" : error.message,
+        delay,
+        job.request,
+        job.key,
+        job.revision,
+      ],
     );
+    if (exhausted) {
+      // Demote this listing so search can try another source without rejecting it.
+      await this.state.pool
+        .query("update discoveries set priority=priority+1000 where request=$1 and key=$2", [
+          job.request,
+          job.key,
+        ])
+        .catch(() => undefined);
+    }
     return "pending";
   }
 
