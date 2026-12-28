@@ -1,7 +1,7 @@
 # Deployment runbook for this PC
 
 This is the exact, owner-approved runbook for updating the live Media Manager
-installation on `DESKTOP-J9JA7C3` from `deploy-838f032` to a new snapshot
+installation on `DESKTOP-J9JA7C3` from `deploy-bd5a272` to a new snapshot
 `deploy-<shortsha>` without touching media, Plex, or the shared data services.
 
 **Nothing in this runbook was executed against the live system while it was
@@ -13,21 +13,23 @@ deployment.
 ## Current state observed read-only (2026-12-28)
 
 - Live root: `C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager` (`$Live`).
-- Running API and worker: `$Live\.data\deploy-838f032\dist\apps\manager\main.js api|worker`.
+- Running API and worker: `$Live\.data\deploy-bd5a272\dist\apps\manager\main.js api|worker`.
 - Running Komga relay: `$Live\scripts\komga-relay.mjs` (bundled Node).
 - Sign-in task `MediaManager.UnattendedStartup`: `Ready`, last run 2026-12-21
   result `0`, action runs `$Live\scripts\unattended-startup.ps1 -Run ...
   -IncludeKomgaRelay`, principal `Luis Martinez`, `Interactive`, `Limited`.
 - Periodic supervision task `MediaManager.ServiceSupervision`: **absent**.
 - Deployment manifest / supervisor pin in `$Live\.runtime`: **absent**.
-- `deploy-838f032` has regular `scripts`, `dist`, `migrations`, `node_modules`;
+- `deploy-bd5a272` has regular `scripts`, `dist`, `migrations`, `node_modules`;
   `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
   `$Live\.env`.
-- This candidate adds only additive migrations: `0118_comic_intake.sql` (three
-  new tables) and `0120_post_transfer_backoff.sql` (nullable `next_attempt_at`
-  and `subtitle_probe` columns plus the `post_transfer_due` index on
-  `post_transfers`). It does not include `0119`, `0121`, `0122`, `0123`, `0124`
-  or `0125`. Re-check the candidate diff before deploying.
+- This candidate adds only additive migrations: `0118_comic_intake.sql`,
+  `0119_comic_intake_auto.sql`, `0120_post_transfer_backoff.sql`,
+  `0121_telegram_outbox_lease.sql`, `0123_discovery_budget_progress.sql`,
+  `0125_actor_display.sql`, `0126_telegram_state.sql` and
+  `0127_restart_basis_and_item_notices.sql`. It does not include `0122` or
+  `0124`. Rollback target is `bd5a272`. Re-check the candidate diff before
+  deploying.
 
 ## Variables and safety rules
 
@@ -35,7 +37,7 @@ Run every command in PowerShell 7 (`$Pwsh`). Set these variables once per shell:
 
 ```powershell
 $Live = 'C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager'
-$OldDeploy = Join-Path $Live '.data\deploy-838f032'
+$OldDeploy = Join-Path $Live '.data\deploy-bd5a272'
 $CandidateWorktree = 'C:\path\to\candidate\worktree'   # set to the tested candidate checkout
 $CandidateSha = (git -C $CandidateWorktree rev-parse HEAD).Trim()
 $Short = $CandidateSha.Substring(0,7)
@@ -63,7 +65,7 @@ Safety rules:
 - Do not push, merge, or deploy from this document; the deployment worker runs
   the approved steps.
 - Run one heavy command at a time; other workers may be testing on this PC.
-- Keep the old snapshot `deploy-838f032` intact until the owner accepts the new
+- Keep the old snapshot `deploy-bd5a272` intact until the owner accepts the new
   deployment.
 
 ## Start paths and settings (names only)
@@ -108,15 +110,20 @@ The current live worker was started by `reload-838f032.ps1` with only
 ```powershell
 git -C $CandidateWorktree status --porcelain
 git -C $CandidateWorktree rev-parse HEAD
-git -C $CandidateWorktree merge-base --is-ancestor 838f032 HEAD; $LASTEXITCODE
-git -C $CandidateWorktree diff --name-status 838f032 $CandidateSha -- migrations/
+git -C $CandidateWorktree merge-base --is-ancestor bd5a272 HEAD; $LASTEXITCODE
+git -C $CandidateWorktree diff --name-status bd5a272 $CandidateSha -- migrations/
 ```
 
 Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
 `0`; migrations diff shows only additive files:
-`A migrations/0118_comic_intake.sql` and
-`A migrations/0120_post_transfer_backoff.sql`. If any existing migration is
-modified or deleted, stop and reassess rollback before continuing.
+`A migrations/0119_comic_intake_auto.sql`,
+`A migrations/0121_telegram_outbox_lease.sql`,
+`A migrations/0123_discovery_budget_progress.sql`,
+`A migrations/0125_actor_display.sql`,
+`A migrations/0126_telegram_state.sql` and
+`A migrations/0127_restart_basis_and_item_notices.sql` (the live snapshot
+already has `0118` and `0120`). If any existing migration is modified or
+deleted, stop and reassess rollback before continuing.
 
 ```powershell
 . (Join-Path $Live 'scripts\env.ps1')
@@ -239,7 +246,7 @@ $record | ConvertTo-Json -Depth 6
 Expected: `oldDeployExists: true`; sign-in task `Ready`, bundled `pwsh.exe`,
 arguments include `-IncludeKomgaRelay`, `Interactive`, `Limited`; supervisor
 task `null` (current state); API/worker command lines point at
-`deploy-838f032`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
+`deploy-bd5a272`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
 sign-in task resolves the live root because no snapshot is pinned; after this
 runbook it resolves the newest pinned snapshot. Record the baseline counts:
 
@@ -274,8 +281,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (27 rows, max migration `0117_retire_placeholders.sql` before cutover;
-after this candidate it is 29 rows, max `0120_post_transfer_backoff.sql`). The
+schema (29 rows, max migration `0120_post_transfer_backoff.sql` before cutover;
+after this candidate it is 35 rows, max `0127_restart_basis_and_item_notices.sql`). The
 Prowlarr baseline file records only timestamps/counts, never the key. Keep these
 files for the after-cutover comparison.
 
@@ -364,32 +371,31 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries')"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='post_transfers' and column_name in ('next_attempt_at','subtitle_probe') order by 1"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select indexname from pg_indexes where schemaname='public' and tablename='post_transfers' and indexname='post_transfer_due'"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.actor_notices'), to_regclass('public.actor_display'), to_regclass('public.telegram_state'), to_regclass('public.item_notices')"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='requests' and column_name in ('auto_approve','comic_intake','auto_approve_basis') order by 1"
 ```
 
-Expected: only the candidate's new migrations apply (`0118_comic_intake.sql`
-and `0120_post_transfer_backoff.sql`); max migration becomes
-`0120_post_transfer_backoff.sql`; the three new table names are non-null; and
-`post_transfers` has nullable `next_attempt_at` and `subtitle_probe` columns
-plus the `post_transfer_due` index. Run the migration loop a second time: every
-row must be skipped and the command must exit `0` (idempotence). **Migration
-ordering:** `State.migrate` sorts filenames and applies any missing row, so a
-lower-numbered migration added after a higher one is applied on the next run
-(tested with `0119`-`0121` after `0122`); higher numbers (`0123`, `0124`) apply
-normally. `0120` does not depend on `0119`; if `0119` is added later it sorts
-before `0120` and is applied on the next `migrate`. Migrations need not all ship
-together or be renumbered unless a migration's SQL depends on a higher-numbered
-migration having run first. **Old `838f032` compatibility:** yes for additive
-`0118` and `0120`; `0118` only creates new tables/indexes and `0120` only adds
-nullable columns and an index to `post_transfers`. Old `State.migrate()`
-iterates only its own migration files through `0117` and ignores extra rows in
-`migrations`; old queries name explicit columns and never reference the new
-tables or columns. In the rehearsal old `838f032` was also run against a
-restored copy in a disposable cluster with an isolated preload retargeting port
-`15432` (`migrate` returned `Ready`, normal reads/writes succeeded). Do not run
-old code against the live database. If the candidate changes an existing table
-or verified edition boundary (for example `0122_saviour_collection_boundary.sql`),
-old `838f032` raises `EDITION_CONFLICT`; use the rollback SQL in 7.1.1 before
-starting old code.
+Expected: only the candidate's new migrations apply
+(`0119_comic_intake_auto.sql`, `0121_telegram_outbox_lease.sql`,
+`0123_discovery_budget_progress.sql`, `0125_actor_display.sql`,
+`0126_telegram_state.sql` and `0127_restart_basis_and_item_notices.sql`); max
+migration becomes `0127_restart_basis_and_item_notices.sql`; the new table
+names are non-null; and the new columns/indexes are present. Run the migration
+loop a second time: every row must be skipped and the command must exit `0`
+(idempotence). **Migration ordering:** `State.migrate` sorts filenames and
+applies any missing row, so a lower-numbered migration added after a higher one
+is applied on the next run; higher numbers apply normally. Migrations need not
+all ship together or be renumbered unless a migration's SQL depends on a
+higher-numbered migration having run first. **Old `bd5a272` compatibility:**
+yes for all additive migrations through `0127`; old `State.migrate()` ignores
+extra rows in `migrations` and old queries name explicit columns and never
+reference the new tables or columns. In the rehearsal both old `bd5a272` and
+old `838f032` were run against a restored copy in a disposable cluster with an
+isolated preload retargeting the private port (`migrate` returned `Ready`,
+normal reads/writes succeeded). Do not run old code against the live database.
+If the candidate changes an existing table or verified edition boundary (for
+example `0122_saviour_collection_boundary.sql`), old code raises
+`EDITION_CONFLICT`; use the rollback SQL in 7.1.1 before starting old code.
 
 ```powershell
 & $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c "DROP DATABASE `"$rehearsal`""
@@ -491,9 +497,9 @@ re-pins the old snapshot so sign-in still resolves the old deployment until
 ### 5.1 Pause supervision and pin the old deployment
 
 Use `$Supervisor` (the candidate snapshot's script), not
-`$Live\scripts\service-supervisor.ps1`: the live root script is still `838f032`,
-which lacks `-StopManaged` and does not recognize tasks owned by another
-snapshot. The candidate script still accepts `-DeploymentRoot $OldDeploy`.
+`$Live\scripts\service-supervisor.ps1`: the live root script may lag the
+candidate snapshot and not recognize tasks owned by another snapshot. The
+candidate script still accepts `-DeploymentRoot $OldDeploy`.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $OldDeploy -PauseReason "deploy $Short"
@@ -563,8 +569,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
-pre-cutover count + `$NewMigrationCount` (27 + 2 = 29) and max name is
-`$ExpectedMaxMigration` (`0120_post_transfer_backoff.sql`). `State.migrate` runs
+pre-cutover count + `$NewMigrationCount` (29 + 6 = 35) and max name is
+`$ExpectedMaxMigration` (`0127_restart_basis_and_item_notices.sql`). `State.migrate` runs
 in one transaction, so a failure rolls back the migration; stop and roll back
 to old API/worker (section 7) without a database restore. `migrate` does not
 start services and does not need `PROWLARR_KEY`.
@@ -676,8 +682,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: max migration `$ExpectedMaxMigration`
-(`0120_post_transfer_backoff.sql`); count = before + `$NewMigrationCount`
-(27 + 2 = 29); three new tables non-null. Verify the `0120` columns and index
+(`0127_restart_basis_and_item_notices.sql`); count = before + `$NewMigrationCount`
+(29 + 6 = 35); new tables non-null. Verify the `0120` columns and index
 too:
 
 ```powershell
@@ -844,7 +850,7 @@ even when the new start failed before launching anything. After
 `-StopManaged`, run `-CheckStart -DeploymentRoot $OldDeploy` (read-only) and
 require `Service supervision start check: Ready` before `-Run`.
 
-### 7.1 Code rollback to `deploy-838f032` (no database restore; 0122 needs 7.1.1)
+### 7.1 Code rollback to `deploy-bd5a272` (no database restore; 0122 needs 7.1.1)
 
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
 script lacks `-StopManaged` and cannot update a task owned by another snapshot.
@@ -856,7 +862,7 @@ to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
 required rollback below does not depend on it.
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 838f032"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to bd5a272"
 ```
 Pass condition: exit `0` and output `Service supervision pause: Paused` or
 `AlreadyPaused`.
@@ -917,14 +923,15 @@ Pass condition: exit `0` with dependencies `Adopted` and old api/worker
 ```
 Pass condition: exit `0` and prints `$OldDeploy`. Then verify health with the
 bounded wait in 5.5 and section 6.1, migration max (for this candidate
-`0120_post_transfer_backoff.sql`; after 7.1.1 it is the highest remaining
-applied migration, not `0122`), counts/monitors intact, no new errors, and the
-Prowlarr check in 6.4. Old `838f032` code runs against additive migrations
-(`0118` and `0120`) because old `State.migrate()` ignores extra rows/columns
-and old queries name explicit columns; do not drop the new tables, columns or
-index. No database restore is needed for this candidate. If a later candidate
-includes `0122_saviour_collection_boundary.sql` (or any migration that changes
-an existing verified edition boundary), run 7.1.1 before starting old code;
+`0127_restart_basis_and_item_notices.sql`; after 7.1.1 it is the highest
+remaining applied migration, not `0122`), counts/monitors intact, no new
+errors, and the Prowlarr check in 6.4. Old `bd5a272` code runs against additive
+migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`)
+because old `State.migrate()` ignores extra rows/columns and old queries name
+explicit columns; do not drop the new tables, columns or index. No database
+restore is needed for this candidate. If a later candidate includes
+`0122_saviour_collection_boundary.sql` (or any migration that changes an
+existing verified edition boundary), run 7.1.1 before starting old code;
 otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
 `EDITION_CONFLICT`. The new snapshot directory stays intact for inspection;
 remove it only after owner acceptance `[OWNER]`.
@@ -964,12 +971,13 @@ Berserk succeeds before starting old services.
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when
-schema changes are additive (`0118`, `0120`, and any later additive migrations)
-or an edition boundary change is reverted with the exact rollback SQL in 7.1.1
-(`0122`). It **is** needed only if:
+schema changes are additive (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`,
+`0126`, `0127`, and any later additive migrations) or an edition boundary
+change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
+needed only if:
 
 - a candidate migration modified or deleted existing tables/columns or corrupted
-  existing data (check `git diff 838f032 <candidate> -- migrations/`);
+  existing data (check `git diff bd5a272 <candidate> -- migrations/`);
 - new code wrote bad data into existing tables, or the owner chooses to discard
   all data written since the backup;
 - a migration failed and left the schema inconsistent (verify with `psql`; the
