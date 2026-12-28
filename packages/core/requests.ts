@@ -1083,7 +1083,7 @@ export class Requests {
       | undefined;
     if (!row) return { text: "That request is no longer available to restart. Start a new search." };
     const updated = await db.query(
-      "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary='Search restarted.',expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1 and (phase in ('cancelled','expired') or expires<=now()) returning request",
+      "update searches set phase='searching',enabled=true,due=now(),changed=now(),revision=revision+1,summary='Search restarted.',expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1 and (phase in ('cancelled','expired') or expires<=now()) returning request",
       [offer.request],
     );
     if (!updated.rowCount)

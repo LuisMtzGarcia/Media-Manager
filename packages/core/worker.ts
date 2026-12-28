@@ -306,6 +306,9 @@ export class Pipeline {
   }
   async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
     await suppressStalePostAlerts(this.state);
+    await this.state.pool.query(
+      "update search_alerts set sent=now() where sent is null and body like '% · Library verified'",
+    );
     await notifyHeldItems(this.state, channel);
     await notifyRetryItems(this.state, channel);
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
@@ -362,7 +365,14 @@ export class Pipeline {
               evidence: a.evidence,
             });
         }
-        let body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
+        let body =
+          r.data.name +
+          " (" +
+          r.data.year +
+          ") available · " +
+          r.units.join(", ") +
+          " · Request " +
+          id.slice(0, 8);
         const requestedAudio = normalizeMovieAudio(r.audio_preference);
         if (requestedAudio && r.data.kind === "movie") {
           const reports = await this.state.pool.query(
@@ -393,6 +403,10 @@ export class Pipeline {
             );
           await db.query(
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
+            [id],
+          );
+          await db.query(
+            "update search_alerts set sent=now() where request=$1 and sent is null and body like '% · Library verified'",
             [id],
           );
           await db.query("update requests set notified=true where id=$1", [id]);

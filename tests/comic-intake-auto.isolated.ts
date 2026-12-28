@@ -1604,3 +1604,71 @@ test("held item search review and item-notices send one message per requester ac
     );
   });
 });
+
+test("disabled search queued for work does not call providers until re-enabled", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "disabled-harbor",
+      { id: "disabled-harbor", name: "Disabled Harbor", year: 2026, kind: "movie", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values('disabled-harbor',1,1,'needs_source')",
+    );
+    const id = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local','disabled-harbor',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires) values($1,'searching',false,now()-interval '1 minute',now()+interval '30 days')",
+      [id],
+    );
+    let calls = 0;
+    const searches = new Searches(
+      state,
+      { transfer: async () => "pending", stop: async () => {} },
+      {
+        collect: async () => {
+          calls++;
+          return { hits: [], notes: [] };
+        },
+      } as never,
+      async () => [],
+    );
+    await searches.run(id);
+    assert.equal(calls, 0);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(row.phase, "review");
+    assert.match(row.summary, /Discovery only.*\/acquire/);
+    await state.tx((db) => control(db, "local", "/acquire " + id.slice(0, 8)));
+    await searches.run(id);
+    assert.equal(calls, 1);
+  });
+});
+
+test("held notice and item_notices row roll back together when notice delivery fails", async () => {
+  await withSchema(async (state) => {
+    const { notifyHeldItems } = await import("../packages/core/item-notices.js");
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "atomic-harbor",
+      { id: "atomic-harbor", name: "Atomic Harbor", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('atomic-harbor',1,1,'held','CHECKSUM')",
+    );
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('local','atomic-harbor',1,'{1}')",
+    );
+    await state.pool.query(
+      "create or replace function fail_actor_notice() returns trigger language plpgsql as $$ begin raise exception 'FAIL_NOTICE'; end $$",
+    );
+    await state.pool.query(
+      "create trigger fail_actor_notice before insert on actor_notices for each row execute function fail_actor_notice()",
+    );
+    await assert.rejects(notifyHeldItems(state), /FAIL_NOTICE/);
+    assert.equal(await count(state, "select count(*)::int n from item_notices where kind='held'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from actor_notices where mid like 'held:%'"), 0);
+  });
+});

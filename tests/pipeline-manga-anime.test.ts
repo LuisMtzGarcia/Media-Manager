@@ -1086,6 +1086,11 @@ class MemoryDB {
     if (lower.startsWith("select now() as now")) return this.ok([{ now: this.now }]);
     if (lower.startsWith("select o.id from telegram_outbox o")) return this.ok([]);
     if (lower.startsWith("update search_alerts a set sent=now()")) return this.ok([], 0);
+    if (lower.startsWith("update search_alerts set sent=now() where sent is null and body like")) {
+      for (const alert of this.searchAlerts)
+        if (!alert.sent && alert.body.includes(" · Library verified")) alert.sent = now;
+      return this.ok([], 1);
+    }
     if (lower.startsWith("update search_alerts set sent=now() where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update search_alerts set sent=now() where request=$1")) {
       for (const alert of this.searchAlerts)
@@ -2314,6 +2319,7 @@ test("synthetic manga chapters acquire in order, publish through Komga and rejec
   }
   const acquisition = new Acquisition(state, storage as unknown as Storage);
   const searches = new Searches(state, acquisition, undefined, async () => grants);
+  await ask(`/acquire ${oldRequest}`);
   await searches.run(oldRequest);
   const discoveryKey = [...db.discoveries.values()][0].key;
   assert.equal(db.searches.get(oldRequest)?.phase, "review");
@@ -2650,6 +2656,7 @@ test("synthetic anime season publishes ordered episodes, continues a missing epi
   const grants = [1, 2, 3, 4, 5].map((unit) => animeGrant(unit, episodeFiles));
   const acquisition = new Acquisition(state, storage as unknown as Storage);
   const searches = new Searches(state, acquisition, undefined, async () => grants);
+  await ask(`/acquire ${firstRequest}`);
   await searches.run(firstRequest);
   const key = [...db.discoveries.values()][0].key;
   assert.equal(db.searches.get(firstRequest)?.phase, "review");
@@ -2922,7 +2929,10 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   });
   await pipeline.deliver();
   assert.equal(outbox().length, 3);
-  assert.equal(outbox()[2].body, "Partial Lanterns (2024) available · 1, 2, 3");
+  assert.equal(
+    outbox()[2].body,
+    "Partial Lanterns (2024) available · 1, 2, 3 · Request 00000000",
+  );
   assert.equal(db.requests[0].notified, true);
 });
 
@@ -3191,7 +3201,12 @@ test("deliver completes verified film, TV, anime, comic, manga and covered searc
   const comic = await title("comic-verified", "comic");
   const manga = await title("manga-verified", "manga");
   const collection = await title("covered-verified", "comic");
-  await add(film, 1, "video");
+  const filmAdded = await add(film, 1, "video");
+  db.searchAlerts.push({
+    id: 1,
+    request: filmAdded.requestId,
+    body: filmAdded.requestId.slice(0, 8) + " · Library verified",
+  });
   await add(tv, 1, "video");
   await add(anime, 1, "video");
   await add(comic, 1, "book");
@@ -3230,6 +3245,11 @@ test("deliver completes verified film, TV, anime, comic, manga and covered searc
   assert.equal(db.notices.size, 6);
   assert.ok(db.requests.every((row) => row.notified));
   assert.match(db.notices.get(childReq) ?? "", /available/);
+  assert.match(
+    db.notices.get(filmAdded.requestId) ?? "",
+    new RegExp("Request " + filmAdded.requestId.slice(0, 8)),
+  );
+  assert.ok(db.searchAlerts[0]?.sent, "old pending COMPLETE alert is suppressed");
   await pipeline.deliver();
   assert.equal(db.notices.size, 6);
 });

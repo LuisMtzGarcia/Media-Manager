@@ -541,6 +541,7 @@ test("natural Telegram movie request reaches review via real Searches.run withou
     return [];
   };
   const searches = new Searches(state as unknown as State, transport, discovery, load);
+  state.searches.get(requestId)!.enabled = true;
   await searches.run(requestId);
 
   assert.equal(collectCalls, 1);
@@ -548,7 +549,7 @@ test("natural Telegram movie request reaches review via real Searches.run withou
   const search = state.searches.get(requestId);
   assert.ok(search);
   assert.equal(search.phase, "review");
-  assert.equal(search.enabled, false);
+  assert.equal(search.enabled, true);
   assert.equal(search.attempt, 1);
   const topHit = hits[0];
   const topKey = fingerprint(topHit);
@@ -643,7 +644,7 @@ test("natural Telegram movie request reaches review via real Searches.run withou
   assert.equal(state.discoveryUpdates, 8);
   assert.equal(state.searches.get(requestId)?.phase, "review");
   assert.equal(state.searches.get(requestId)?.attempt, 2);
-  assert.equal(state.searches.get(requestId)?.enabled, false);
+  assert.equal(state.searches.get(requestId)?.enabled, true);
   assert.equal(state.discoveries.get(`${requestId}|${topKey}`)?.priority, 0);
   assert.equal(state.searchAlerts.length, 1);
   assert.equal(state.searchLog.filter((row) => row.code === "REVIEW").length, 1);

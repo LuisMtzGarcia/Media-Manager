@@ -2589,7 +2589,7 @@ test("isolated book monitors share one fetch per feed and stay under the durable
         name: `Budget Series ${String(i).padStart(2, "0")}`,
         year: 2026,
         kind: "manga" as const,
-        aliases: ["Alias One", "Alias Two"],
+        aliases: [`Budget Alias ${i} One`, `Budget Alias ${i} Two`],
         released: 1,
       };
       await state.tx((db) => state.put(db, title));
@@ -2656,5 +2656,59 @@ test("isolated book monitors share one fetch per feed and stay under the durable
       await new Releases(state, http).checkBooks();
     }
     assert.equal(await checkedCount(), 50, "fair rotation eventually checks every monitor");
+  });
+});
+
+test("isolated 200 distinct manga monitors complete within 12 hours at the 60 per hour budget", async () => {
+  await withSchema(async (state) => {
+    for (let i = 1; i <= 200; i++) {
+      const title = {
+        id: `manga:scale-${String(i).padStart(3, "0")}`,
+        name: `Scale Series ${String(i).padStart(3, "0")}`,
+        year: 2026,
+        kind: "manga" as const,
+        aliases: [`Scale Alias ${i} One`, `Scale Alias ${i} Two`],
+        released: 1,
+      };
+      await state.tx((db) => state.put(db, title));
+      await state.pool.query(
+        "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{}','{}',null)",
+        [title.id],
+      );
+      await state.pool.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,pack_state) values('local',$1,1,'active','{}',false,true,'{}'::jsonb)",
+        [title.id],
+      );
+    }
+    let hourCalls = 0;
+    const http = (async (input: string | URL | Request) => {
+      hourCalls++;
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const q = url.searchParams.get("q") ?? "Scale";
+      return new Response(nyaaFeed([`${q} #1`]), { status: 200 });
+    }) as typeof fetch;
+    const checkedCount = async () =>
+      (
+        await state.pool.query(
+          "select count(*)::int n from follows where title like 'manga:scale-%' and checked is not null",
+        )
+      ).rows[0].n as number;
+    let hours = 0;
+    while ((await checkedCount()) < 200 && hours < 12) {
+      hours++;
+      if (hours > 1) {
+        await state.pool.query(
+          "update book_feed_budget set window_start=window_start-interval '1 hour' where host='nyaa.si'",
+        );
+        await state.pool.query(
+          "update follows set checked=now()-interval '2 hours' where title like 'manga:scale-%' and checked is not null",
+        );
+      }
+      hourCalls = 0;
+      await new Releases(state, http).checkBooks();
+      assert.ok(hourCalls <= 60, `hour ${hours} made ${hourCalls} requests`);
+    }
+    assert.equal(await checkedCount(), 200);
+    assert.ok(hours <= 12, `200 monitors took ${hours} hours`);
   });
 });

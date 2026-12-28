@@ -1152,17 +1152,19 @@ export class Searches {
       const detail = held
         .map((row) => "#" + row.unit + (row.last_error ? " " + row.last_error : ""))
         .join(", ");
-      for (const row of held) {
-        if (!row.asset) continue;
-        await queueHeldNotice(this.state.pool, {
-          asset: row.asset,
-          unit: row.unit,
-          reason: row.last_error,
-          data: s.data,
-          request: s.request,
-          actor: s.actor,
-        });
-      }
+      await this.state.tx(async (db) => {
+        for (const row of held) {
+          if (!row.asset) continue;
+          await queueHeldNotice(db, {
+            asset: row.asset,
+            unit: row.unit,
+            reason: row.last_error,
+            data: s.data,
+            request: s.request,
+            actor: s.actor,
+          });
+        }
+      });
       return this.set(
         s,
         "review",
@@ -1240,6 +1242,15 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
+      if (!s.enabled && s.phase !== "processing") {
+        return await this.set(
+          s,
+          "review",
+          "Discovery only. Enable verified transfers with /acquire " + s.request.slice(0, 8) + ".",
+          86400,
+          false,
+        );
+      }
       if (!s.units.length) return await this.verifyProcessing(s);
       if (s.phase === "searching")
         await this.state.pool.query(

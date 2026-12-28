@@ -1703,6 +1703,7 @@ class SearchMemory {
 function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[]; failure?: string } = {}) {
   const state = new SearchMemory();
   const request = state.seed(title, "local", options.units);
+  state.searches.get(request)!.enabled = true;
   if (options.trusted) {
     const identity = hit.issuer ? hit.provider + "/" + hit.issuer : "";
     if (identity) state.trusted.add(["local", title.kind, identity].join("|"));
@@ -1806,6 +1807,7 @@ test("Searches runs synthetic Kagurabachi collection-first plan with scoped appr
   };
   const units = Array.from({ length: 143 }, (_, index) => index + 1);
   const request = state.seed(title, "local", units);
+  state.searches.get(request)!.enabled = true;
   state.mangaIntents.set(`local|${title.id}|1`, "series");
   for (const unit of units) {
     if (unit === 120) {
@@ -1957,6 +1959,7 @@ function kaguraGapSearch(hits: Hit[]) {
   };
   const units = Array.from({ length: 23 }, (_, index) => index + 121);
   const request = state.seed(title, "local", units);
+  state.searches.get(request)!.enabled = true;
   state.mangaIntents.set(`local|${title.id}|1`, "series");
   const discovery = new Discovery(state as unknown as State);
   discovery.collect = async () => ({

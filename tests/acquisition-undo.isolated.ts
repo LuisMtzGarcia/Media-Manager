@@ -310,3 +310,26 @@ test("disabled searches are not dispatched by follow repair or due until re-enab
     );
   });
 });
+
+test("retry resumes a disabled search and due dispatches it again", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into titles(id,data) values('demo',$1) on conflict(id) do nothing",
+      [{ id: "demo", name: "Demo", year: 2026, kind: "movie", aliases: [] }],
+    );
+    const id = "88888888-8888-4888-8888-888888888888";
+    await seedRequest(state, { id, actor: "local", enabled: false, revision: 1, phase: "review" });
+    await state.pool.query("update searches set due=now()-interval '1 minute' where request=$1", [id]);
+    const searches = new Searches(state, {
+      transfer: async () => "pending",
+      stop: async () => {},
+    });
+    assert.deepEqual(await searches.due(), []);
+    assert.match(await run(state, "local", "/retry " + id.slice(0, 8)), /Search queued again/);
+    assert.equal((await searchRow(state, id)).enabled, true);
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
+    );
+  });
+});

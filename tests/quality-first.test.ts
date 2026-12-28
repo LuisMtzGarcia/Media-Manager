@@ -268,6 +268,12 @@ class MemoryState {
         .map((row) => ({ detail: row.detail }));
       return this.ok(rows);
     }
+    if (lower.startsWith("update searches set enabled=true where request=$1")) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.enabled = true;
+      return this.ok([], 1);
+    }
     if (lower.startsWith("update searches set phase=$2,summary=$3,due=now()+$4")) {
       const search = this.searches.get(String(p[0]));
       if (!search) return this.ok([], 0);

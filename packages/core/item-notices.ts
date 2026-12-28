@@ -106,5 +106,8 @@ export async function notifyHeldItems(state: State, channel: Channel = "all") {
     request: string;
     actor: string;
   }>;
-  for (const row of rows) await queueHeldNotice(state.pool, row);
+  for (const row of rows)
+    await state.tx(async (db) => {
+      await queueHeldNotice(db, row);
+    });
 }
