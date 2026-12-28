@@ -948,6 +948,8 @@ class MemoryDB {
         .map((row) => ({ detail: row.detail }));
       return this.ok(rows);
     }
+    if (lower.startsWith("select now() as now")) return this.ok([{ now: this.now }]);
+    if (lower.startsWith("select o.id from telegram_outbox o")) return this.ok([]);
     if (lower.startsWith("update search_alerts a set sent=now()")) return this.ok([], 0);
     if (lower.startsWith("update search_alerts set sent=now() where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update search_alerts set sent=now() where request=$1")) {
