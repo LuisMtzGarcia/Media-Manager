@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
@@ -417,4 +419,47 @@ ${inMemoryPidOverride()}
     stopCalls: 1,
     pidExistsAfter: false,
   });
+});
+
+test("telegram launcher rejects conflicting paired-after configuration from two sources", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "telegram-script-"));
+  try {
+    mkdirSync(join(scratch, "scripts"), { recursive: true });
+    mkdirSync(join(scratch, ".runtime"), { recursive: true });
+    mkdirSync(join(scratch, "dist", "apps", "manager"), { recursive: true });
+    mkdirSync(join(scratch, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+    copyFileSync(join(scriptsRoot, "telegram.ps1"), join(scratch, "scripts", "telegram.ps1"));
+    copyFileSync(join(scriptsRoot, "env.ps1"), join(scratch, "scripts", "env.ps1"));
+    const node = join(scratch, ".tools", "node-v24.24.0-win-x64", "node.exe");
+    try {
+      linkSync(process.execPath, node);
+    } catch {
+      copyFileSync(process.execPath, node);
+    }
+    writeFileSync(join(scratch, ".env"), "TELEGRAM_PAIRED_AFTER=1\n");
+    writeFileSync(
+      join(scratch, ".runtime", "telegram.env"),
+      "TELEGRAM_TOKEN=123456:" +
+        "a".repeat(35) +
+        "\nTELEGRAM_USERS=42\nTELEGRAM_PAIRED_AFTER=2\n",
+    );
+    writeFileSync(join(scratch, "dist", "apps", "manager", "pair.js"), "");
+    writeFileSync(join(scratch, "dist", "apps", "manager", "main.js"), "process.exit(0);\n");
+    const result = spawnSync(
+      shell,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        join(scratch, "scripts", "telegram.ps1"),
+      ],
+      { encoding: "utf8", timeout: 30000 },
+    );
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr + result.stdout, /Conflicting Telegram configuration/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

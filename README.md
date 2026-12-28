@@ -26,7 +26,7 @@ Try **After Hours Motion.cmd** separately for an offline movement test. Click in
 
 Double-click **Media Manager.cmd** in this folder or run `./mm.ps1` in PowerShell 7. If the PC has restarted, connect ExtHDD and run `./scripts/start.ps1` first. Nothing starts automatically at Windows sign-in.
 
-The [guide for manga, anime and movies](docs/ACQUISITION.md#try-the-running-libraries) walks through a fresh episode request, approving a release and supplying your own files. To find a title, enter `/lookup manga One Piece`, `/lookup anime Frieren` or `/lookup movie Big Buck Bunny`. Confirm only the intended title, year and units.
+The [guide for manga, anime and movies](docs/ACQUISITION.md#try-the-running-libraries) walks through a fresh issue request, approving a release and supplying your own files. To find a title, enter `/lookup manga One Piece`, `/lookup anime Frieren` or `/lookup movie Big Buck Bunny`. Confirm only the intended title, year and units.
 
 For a quick chat demo, enter these messages one at a time.
 
@@ -34,31 +34,31 @@ For a quick chat demo, enter these messages one at a time.
 What is downloading?
 Download Superior Spidermna
 cancel
-Download Harbor Lights episode 2
+Download Superior Spider-Man 2013 issue 1
 yes
 ```
 
-The misspelling should produce three runs. The episode request creates a six-second original audio/video test pattern with English and Spanish captions. The worker will notify the open chat when Jellyfin discovers the file. Use `/exit` to leave chat. To try a series continuation, select Signal Harbor again, confirm, then ask for the rest. Reconfirm the proposed units. Confirmation of the sample is idempotent.
+The misspelling should produce three runs. The issue request offers issue 1 from the built-in catalog. The worker will notify the open chat when the file is available. Use `/exit` to leave chat. To try a continuation, confirm a title with multiple units and ask for the rest. Reconfirm the proposed units. Confirmation is idempotent.
 
 | Open on this PC | What to expect |
 | --- | --- |
 | [After Hours](http://127.0.0.1:4173) | Eight mock studies under the Studies menu. Swipe the reel or try [the 3D store](http://127.0.0.1:4173/#walk). |
-| [Komga](http://127.0.0.1:25601) | Sign in as `manager@localhost.invalid` with KOMGA_PASSWORD from the local ignored .env. Comics and Manga libraries contain generated examples. |
-| [Jellyfin](http://127.0.0.1:18096) | Sign in as `manager` with JELLY_PASSWORD from .env. Look under TV Shows for Harbor Lights. |
+| [Komga](http://127.0.0.1:25601) | Sign in as `manager@localhost.invalid` with KOMGA_PASSWORD from the local ignored .env. Comics and Manga libraries contain imported comics and manga. |
+| [Jellyfin](http://127.0.0.1:18096) | Sign in as `manager` with JELLY_PASSWORD from .env. Look under Movies and TV Shows for imported media. |
 | Local diagnostics | Run `./mm.ps1 diag summary` or `./mm.ps1 diag failures`. HTTP requires a bearer token. |
 
 Keep .env private. Never paste the file into chat. These are development services. Access from another device requires separate private networking and non-admin accounts.
 
 ## Search for a release
 
-Open **Media Manager.cmd** and enter `Download Superior Spider-Man 2013 issue 1` or `/lookup anilist Frieren`. Confirm the intended choice, then use `/searches`, `/results ID` and `/why ID KEY`. Ordinary requests start in discovery mode. Use `/cancel ID` to stop a test. Read the [acquisition guide](docs/ACQUISITION.md) for the five workflows, permission checks and how to enable an approved transfer. The xkcd example below works without a source manifest.
+Open **Media Manager.cmd** and enter `Download Superior Spider-Man 2013 issue 1` or `/lookup anilist Frieren`. Confirm the intended choice, then use `/searches`, `/results ID` and `/why ID KEY`. Ordinary requests start in discovery mode. Use `/cancel ID` to stop a test. Read the [acquisition guide](docs/ACQUISITION.md) for the five workflows, permission checks and how to enable an approved transfer. The Superior Spider-Man example works without a source manifest.
 
 ## Connect Telegram and try a real download
 
 1. In [@BotFather](https://t.me/BotFather) send `/newbot`. Choose a display name and a unique username ending in `bot`. Use a new dedicated bot. See [Telegram's guide](https://core.telegram.org/bots/features#creating-a-new-bot).
 2. Double-click **Telegram.cmd** on the PC. Enter the token only at the masked prompt. Open the bot username shown by the launcher and tap Start. In that private chat send the exact `/pair ...` line from the PC within five minutes. Keep the token out of messages and screenshots.
-3. Wait for the PC to display Connected. Keep the window open. Send `/help` and then `Download xkcd` to your bot. Check that it offers issues 1–3 and reply `yes`. Use `/status` or wait for the availability notice, then open Comics in [Komga](http://127.0.0.1:25601) on this PC. The bot downloads onto the PC. It does not stream or send files to your phone.
-4. For a video test send `Download Harbor Lights episode 2` and confirm the generated sample. Telegram's request list is separate from local chat. Both see the same installed files.
+3. Wait for the PC to display Connected. Keep the window open. Send `/help` and then `Download Superior Spider-Man 2013 issue 1` to your bot. Check that it offers issue 1 and reply `yes`. Use `/status` or wait for the availability notice, then open Comics in [Komga](http://127.0.0.1:25601) on this PC. The bot downloads onto the PC. It does not stream or send files to your phone.
+4. For a movie test send `Download Transformers 2007 movie` and confirm the offer. Telegram's request list is separate from local chat. Both see the same installed files.
 
 After a reboot run scripts/start.ps1 then reopen Telegram.cmd. Only one listener can run. No inbound ports are required. The launcher saves the token and the authorized account in plaintext in the private, Git-ignored .runtime/telegram.env. Keep this file private. See [operations](docs/OPERATIONS.md#telegram) for recovery.
 
@@ -68,14 +68,14 @@ After a reboot run scripts/start.ps1 then reopen Telegram.cmd. Only one listener
 ./mm.ps1 help
 ./mm.ps1 library
 ./mm.ps1 pending
-./mm.ps1 say 'Download Signal Harbor'
+./mm.ps1 say 'Download Superior Spider-Man 2013 issue 1'
 ./mm.ps1 say yes
 ./mm.ps1 diag trace 0cbf038c-3246-4e32-84c6-aff43f22cce3
 ./mm.ps1 suggest 'Superior Spidermna'
 ./mm.ps1 lookup mangabaka 'One Piece'
 ```
 
-The trace UUID is from this host's verified manga run. Use the UUID returned by a new request for another trace. Metadata lookup enables a title search. Generated fixtures and the four-issue noncommercial [xkcd sampler](https://xkcd.com/license.html) have built-in sources. Other requests wait for a permitted file or an explicitly approved transfer. The [operations guide](docs/OPERATIONS.md) explains importing an owned CBZ or MKV, adding verified subtitles, polling Telegram and configuring providers.
+The trace UUID is from this host's verified manga run. Use the UUID returned by a new request for another trace. Metadata lookup enables a title search. Built-in catalog titles resolve without a source manifest. Other requests wait for a permitted file or an explicitly approved transfer. The [operations guide](docs/OPERATIONS.md) explains importing an owned CBZ or MKV, adding verified subtitles, polling Telegram and configuring providers.
 
 ## Project guide
 

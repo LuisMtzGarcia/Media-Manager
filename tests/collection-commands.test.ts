@@ -213,6 +213,8 @@ class MemoryState {
       this.messages.set(`${String(p[0])}|${String(p[1])}`, structuredClone(p[2] as Reply));
       return this.ok([], 1);
     }
+    if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
     if (lower.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(p[0]));
       return title && !title.retired ? this.ok([{ data: title }]) : this.ok([], 0);

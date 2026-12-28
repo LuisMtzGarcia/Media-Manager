@@ -13,6 +13,7 @@ import type { State } from "./state";
 import { movieSubtitleRule } from "./intake";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 import { APP_STOPPED, OWNER_PAUSED } from "./transfer";
+import { deliverReplies } from "./telegram";
 
 export const instructions =
   "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
@@ -87,15 +88,18 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
   if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
     return "Only a stored torrent discovery with an exact info hash can be staged.";
   const episodic = s.kind === "tv" || s.kind === "anime";
-  if (
-    episodic &&
-    (!telegramActor.test(s.actor) ||
+  if (telegramActor.test(s.actor)) {
+    if (
+      !row.release?.grant &&
       !telegramVideoEligible(
         { kind: s.kind, season: Number(s.season), units: s.units, title_data: s.title_data },
         row,
-      ))
-  )
-    return telegramAuthorizationNotice;
+      )
+    )
+      return telegramAuthorizationNotice;
+  } else if (episodic) {
+    return localStagingNotice;
+  }
   let asset: { id: string; state: string } | undefined;
   for (const unit of [...s.units].map(Number)) {
     if (!Number.isSafeInteger(unit) || unit < 1) continue;
@@ -290,6 +294,8 @@ const torrentProviders = new Set(["nyaa", "prowlarr"]);
 const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
 const telegramAuthorizationNotice =
   "Discovery only. One-time Telegram authorization requires a matching, supported Nyaa or Prowlarr torrent discovery with an exact lowercase 40-character info hash, at least one seeder, no unapproved extras and an exact title, year, season and unit match. No manifest draft or standing trust is created.";
+const localStagingNotice =
+  "Local pre-verification staging allows only movie and animeMovie torrent discoveries with a confirmed seeder and exact info hash. TV and anime staging requires Telegram authorization.";
 export type TelegramSearch = {
   kind: string;
   season: number;
@@ -503,7 +509,12 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       [request],
     );
     return [
-      s.name + " · " + s.phase + (s.enabled ? " · acquisition enabled" : " · discovery only"),
+      s.name +
+        " · " +
+        s.phase +
+        (s.enabled ? " · acquisition enabled" : " · discovery only") +
+        " · revision " +
+        s.revision,
       s.summary,
       ...steps.rows.map((a) =>
         [a.state, a.progress + " bytes", stepError(a.error)].filter(Boolean).join(" · "),
@@ -523,6 +534,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       [request],
     );
     await db.query("update discoveries set accepted=false where request=$1", [request]);
+    await db.query("update requests set auto_approve=false where id=$1", [request]);
     await db.query("update search_alerts set sent=now() where request=$1 and sent is null", [request]);
     await journal(db, request, "CANCELLED", "Search cancelled. Existing files remain intact.");
     return "Search cancelled. Active managed transfers will stop. Already imported files remain.";
@@ -535,7 +547,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await journal(db, request, "REVIEW", message);
     return message;
   };
-  if (op === "/retry" && s.phase !== "complete") {
+  if (op === "/retry") {
+    if (s.phase === "complete")
+      return "Search is already complete. Use /results " + id + " for progress.";
     await db.query(
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
@@ -547,7 +561,11 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     );
     return refresh("Search queued again.", true);
   }
-  if (op === "/acquire" && !terminal) {
+  if (op === "/acquire") {
+    if (terminal)
+      return s.phase === "complete"
+        ? "Search is already complete. Use /results " + id + " for progress."
+        : "Search is closed. Use /retry " + id + " before changing acquisition.";
     await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh(
       "Acquisition enabled for this request only. Source and pack approvals still apply.",
@@ -654,6 +672,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       request,
       row.key,
     ]);
+    await db.query("update requests set auto_approve=false where id=$1", [request]);
     if (source) {
       const removed = await db.query(
         "delete from trusted_sources where actor=$1 and kind=$2 and identity=$3",
@@ -677,6 +696,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update acquisition_steps set state='prestop',error='REJECTED',changed=now() where request=$1 and key=$2 and state in ('preparing','predownloading','prestaged')",
       [request, row.key],
     );
+    await db.query("update requests set auto_approve=false where id=$1", [request]);
     return refresh("Rejected " + key + ".");
   }
   if (row.rejected || row.decision.outcome === "reject") {
@@ -761,21 +781,21 @@ export async function deliverAlerts(
     "select a.id from search_alerts a join requests r on r.id=a.request where r.actor like 'telegram:%' and sent is null and due<=now() order by a.id limit 10",
   );
   for (const { id } of rows.rows)
-    await state
-      .tx(async (db) => {
-        const row = (
-          await db.query(
-            "select a.*,r.actor from search_alerts a join requests r on r.id=a.request where a.id=$1 and sent is null and due<=now() for update of a skip locked",
-            [id],
-          )
-        ).rows[0];
-        if (!row) return;
-        await send(row.actor, row.body, row.request);
-        await db.query("update search_alerts set sent=now() where id=$1", [id]);
-      })
-      .catch(async () => {
-        await state.pool.query("update search_alerts set due=now()+interval '1 minute' where id=$1", [
-          id,
-        ]);
-      });
+    await state.tx(async (db) => {
+      const row = (
+        await db.query(
+          "select a.id,a.request,a.body,r.actor from search_alerts a join requests r on r.id=a.request where a.id=$1 and sent is null and due<=now() for update of a skip locked",
+          [id],
+        )
+      ).rows[0];
+      if (!row) return;
+      await db.query(
+        "insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt) values($1,$2,0,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+        [row.actor, "alert:" + row.id, row.body, row.request],
+      );
+      await db.query("update search_alerts set sent=now() where id=$1", [row.id]);
+    });
+  await deliverReplies(state, {
+    send: (actor, body, request) => send(actor, body, request ?? ""),
+  });
 }

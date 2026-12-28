@@ -203,6 +203,8 @@ class MemoryDB {
       this.messages.set(String(params[0]) + "|" + String(params[1]), structuredClone(params[2]));
       return this.ok([], 1);
     }
+    if (low.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (low.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
     if (low.startsWith("insert into events")) return this.ok([], 1);
     if (low.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(params[0]));
@@ -330,6 +332,7 @@ class MemoryDB {
       row.accepted = false;
       return this.ok([], 1);
     }
+    if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (low.startsWith("update discoveries set accepted=false where request=$1")) {
       let changed = 0;
       for (const row of this.discoveries.values())
@@ -1377,6 +1380,51 @@ test("stage command requires explicit owner-scoped current nonrejected movie dis
   const replay = await ask(`/stage ${short} ${keyShort} CONFIRM`, "telegram:42", "stage-mid");
   assert.match(replay.text, /Pre-verification staging authorized once/);
   assert.equal(stepCount(), 1);
+});
+
+test("Telegram staging applies video eligibility to movies and anime movies while local staging keeps its scope", async () => {
+  const cases: { kind: Title["kind"]; name: string; release: string; extra?: boolean }[] = [
+    { kind: "movie", name: "Synthetic Feature", release: "Synthetic Feature 2021 1080p", extra: true },
+    { kind: "animeMovie", name: "Synthetic Voyage", release: "Synthetic Voyage 2020 1080p" },
+  ];
+  for (const item of cases) {
+    const db = new MemoryDB(item.kind);
+    const title = db.titles.get(TITLE)!;
+    title.name = item.name;
+    const discovery = db.discoveries.get(REQ + "|" + KEY)!;
+    discovery.release = {
+      ...discovery.release,
+      name: item.release,
+      ...(item.extra ? { extra: true } : {}),
+    };
+    if (item.kind === "animeMovie") discovery.release.provider = "nyaa";
+    const requests = new Requests(db.asState());
+    const reply = await requests.handle(
+      "telegram:42",
+      crypto.randomUUID(),
+      `/stage ${short} ${keyShort} CONFIRM`,
+    );
+    assert.match(reply.text, /One-time Telegram authorization requires/, item.kind);
+    assert.equal(db.steps.size, 0, item.kind);
+  }
+  const localDb = new MemoryDB("tv");
+  localDb.requests.get(REQ)!.actor = "local";
+  const localTitle = localDb.titles.get(TITLE)!;
+  localTitle.name = "Harbor Ledger";
+  localTitle.year = 2030;
+  const localDiscovery = localDb.discoveries.get(REQ + "|" + KEY)!;
+  localDiscovery.release = {
+    ...localDiscovery.release,
+    name: "Harbor Ledger S01E01 1080p",
+  };
+  const localRequests = new Requests(localDb.asState());
+  const localReply = await localRequests.handle(
+    "local",
+    crypto.randomUUID(),
+    `/stage ${short} ${keyShort} CONFIRM`,
+  );
+  assert.match(localReply.text, /Local pre-verification staging allows only movie and animeMovie/);
+  assert.equal(localDb.steps.size, 0);
 });
 
 test("metadata-only staging selects one feature, confirms priorities and downloads to Incomplete without publication", async () => {

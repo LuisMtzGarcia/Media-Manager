@@ -271,6 +271,12 @@ export class Pipeline {
       }
     } catch (e) {
       const code = failureCode(e);
+      if (process.env.NODE_TEST_CONTEXT)
+        console.error(
+          "PROCESS_ERROR",
+          id,
+          e instanceof Error ? (e.stack ?? e.message) : String(e),
+        );
       const hold = [
         "UNSAFE_ARCHIVE",
         "CONFLICT",
@@ -285,12 +291,12 @@ export class Pipeline {
       ].includes(code);
       if (locked) {
         await db.query(
-          "update assets set last_error=$3,state=case when $2 or (attempts>=4 and $3 not in ('LOW_SPACE','VOLUME_OFFLINE')) then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
+          "update assets set last_error=$3,state=case when $2 or (attempts>=4 and $3 not in ('LOW_SPACE','VOLUME_OFFLINE','SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')) then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
           [id, hold, code],
         );
         await this.state.event(code, id, "pipeline", Date.now() - start);
       }
-      throw Error(code);
+      throw Error(code, { cause: e });
     } finally {
       // A session advisory lock must never be returned to a shared pool.
       db.release(locked);
@@ -554,9 +560,14 @@ export class Pipeline {
           await acquisition.reconcile();
           await staging.reconcile();
           await postTransfer.reconcile();
+          // Snapshot due searches before starting intake so a search created
+          // by this intake pass is dispatched on the next pass, not raced into
+          // this one. Intake still starts before dispatch and is never awaited
+          // here, so a slow or hanging pass cannot block searches or transfers.
+          const due = await searches.due();
           const pass = startIntake();
           await this.dispatch();
-          for (const { request } of await searches.due())
+          for (const { request } of due)
             await searchQueue.add(
               "discover",
               { request },

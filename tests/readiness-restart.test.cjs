@@ -31,7 +31,7 @@ async function exercise(phase) {
     },
     async send(actor, text) {
       assert.equal(actor, "telegram:42");
-      assert.match(text, /Discovery started/i);
+      assert.match(text, /Discovery started|Starting download/i);
       replies++;
     },
   };
@@ -41,7 +41,7 @@ async function exercise(phase) {
     if (
       url.origin === "https://getcomics.org" &&
       url.searchParams.get("feed") === "rss2" &&
-      url.searchParams.get("s") === "Harbor Signal"
+      (url.searchParams.get("s") ?? "").startsWith("Harbor Signal")
     ) {
       hits++;
       return new Response(
@@ -49,12 +49,18 @@ async function exercise(phase) {
         { headers: { "content-type": "application/rss+xml" } },
       );
     }
-    unexpected.push("denied");
+    if (url.origin === "https://getcomics.org" && url.pathname === "/other-comics/harbor-signal-1/") {
+      return new Response(
+        '<html><body><a href="https://getcomics.org/dls/abcd1234">Download</a></body></html>',
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    unexpected.push(url.href);
     throw Error("READINESS_NETWORK_BLOCKED");
   };
   try {
     await consume(state, bot, new Set(["42"]));
-    assert.equal(replies, phase === "intake" ? 1 : 0);
+    assert.equal(replies, phase === "recover" ? 0 : 1);
     if (phase !== "intake") {
       const worker = new Pipeline(state);
       try {
@@ -78,13 +84,14 @@ async function exercise(phase) {
     assert.deepEqual(result, {
       intakes: 1,
       discoveries: done,
-      requests: 0,
-      assets: 0,
+      requests: done,
+      assets: done,
       budget: done,
       offset_value: 702,
     });
     assert.ok(seen.has(pg));
-    assert.equal(hits, phase === "recover" ? 1 : 0);
+    if (phase === "replay") assert.ok(hits >= 1);
+    else assert.equal(hits, phase === "recover" ? 1 : 0);
     assert.equal(unexpected.length, 0);
     console.log("QUEUE_PHASE", JSON.stringify({ phase, replies, hits, ...result, scheduler: done }));
   } finally {

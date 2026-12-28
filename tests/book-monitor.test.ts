@@ -235,6 +235,9 @@ class MemoryDB {
       this.messages.set(`${String(p[0])}|${String(p[1])}`, this.clone(p[2] as Reply));
       return this.ok([], 1);
     }
+    if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("select state,sent_at from telegram_outbox")) return this.ok([], 0);
 
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
       const [actor, title, season] = key();
@@ -364,6 +367,25 @@ class MemoryDB {
       });
       return this.ok([{ id }], 1);
     }
+    if (
+      lower.startsWith(
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s",
+      )
+    ) {
+      const [actor, title, season] = [String(p[0]), String(p[1]), Number(p[2])];
+      const rows = this.requests
+        .filter((row) => row.actor === actor && row.title === title && row.season === season)
+        .slice(-1)
+        .map((row) => {
+          const search = this.searches.get(row.id);
+          return {
+            id: row.id,
+            phase: search?.phase ?? null,
+            expired: search ? search.expires.getTime() <= now.getTime() : false,
+          };
+        });
+      return this.ok(rows);
+    }
     if (lower.startsWith("select r.id,r.title,r.season,r.units,t.data from requests r join titles t")) {
       const actor = String(p[0]);
       const prefix = String(p[1]).replace(/%$/, "");
@@ -396,7 +418,10 @@ class MemoryDB {
       }
       return this.ok([], count);
     }
-    if (lower.startsWith("select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])")) {
+    if (
+      lower.startsWith("select unit,state") &&
+      lower.includes("from assets where title=$1 and season=$2 and unit=any($3::int[])")
+    ) {
       const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
       return this.ok(
         this.assets
@@ -405,7 +430,7 @@ class MemoryDB {
               asset.title === title && asset.season === season && units.includes(asset.unit),
           )
           .sort((a, b) => a.unit - b.unit)
-          .map((asset) => ({ unit: asset.unit, state: asset.state })),
+          .map((asset) => ({ unit: asset.unit, state: asset.state, last_error: null })),
       );
     }
     if (lower.startsWith("insert into searches(request) values($1)")) {
@@ -817,6 +842,7 @@ class MemoryDB {
         });
       return this.ok(rows);
     }
+    if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (
       lower.startsWith(
         "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now()",
@@ -2374,4 +2400,255 @@ test("unresolved latest manga intent queues nothing and legacy offers are not re
   assert.equal(db.mangaIntents.has(`legacy|${legacy.id}|1`), false);
   assert.equal(db.follow("legacy", legacy.id)?.enabled, false);
   assert.equal(db.monitor("legacy", legacy.id), undefined);
+});
+
+test("ongoing comic continuation creates the same monitor as explicit /follow", async () => {
+  const db = new MemoryDB();
+  const continued: Title = {
+    id: "comic:continue-a",
+    name: "Harbor Alpha",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 5,
+    finished: false,
+  };
+  const followed: Title = { ...continued, id: "comic:continue-b", name: "Harbor Beta" };
+  addTitle(db, continued);
+  addTitle(db, followed);
+  const requests = new Requests(db.asState());
+  const first = await confirm(requests, "Harbor Alpha comic");
+  assert.deepEqual(db.requests.find((row) => row.id === first)?.units, [1, 2, 3]);
+  assert.equal(db.monitor("local", continued.id), undefined);
+  const offer = await ask(requests, "continue");
+  assert.match(offer.text, /#1–5 \+ monitor/);
+  const second = (await ask(requests, "yes")).request;
+  assert.ok(second);
+  assert.deepEqual(db.requests.find((row) => row.id === second)?.units, [4, 5]);
+  const continuedMonitor = db.monitor("local", continued.id);
+  assert.ok(continuedMonitor);
+  assert.equal(continuedMonitor.state, "active");
+  assert.equal(continuedMonitor.status, "ongoing");
+  assert.deepEqual(continuedMonitor.seen, [1, 2, 3, 4, 5]);
+  assert.equal(continuedMonitor.autoAcquire, true);
+  assert.equal(continuedMonitor.complete, false);
+  assert.deepEqual(continuedMonitor.packState, { mode: "follow" });
+  assert.equal(db.follow("local", continued.id)?.enabled, true);
+  assert.equal(db.follow("local", continued.id)?.checked, null);
+
+  const other = await confirm(requests, "Harbor Beta comic");
+  assert.ok(other);
+  assert.match((await ask(requests, `/follow ${other}`)).text, /Monitoring enabled/);
+  const followedMonitor = db.monitor("local", followed.id);
+  assert.ok(followedMonitor);
+  const shape = (monitor: MonitorRow) => ({
+    state: monitor.state,
+    status: monitor.status,
+    seen: monitor.seen,
+    complete: monitor.complete,
+    autoAcquire: monitor.autoAcquire,
+    packState: monitor.packState,
+    publicationFloor: monitor.publicationFloor,
+    futureOnly: monitor.futureOnly,
+  });
+  assert.deepEqual(shape(continuedMonitor), shape(followedMonitor));
+  assert.equal(db.follow("local", followed.id)?.checked, null);
+});
+
+test("comic continuation monitor keeps approval and exact-match rules", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:continue-permissions",
+    name: "Harbor Permissions",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 2,
+    finished: false,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const first = await confirm(requests, "Harbor Permissions comic");
+  assert.ok(first);
+  assert.match((await ask(requests, "continue")).text, /#1–2 \+ monitor/);
+  assert.match((await ask(requests, "yes")).text, /Monitoring enabled/);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+
+  let feed = [1, 2];
+  const releases = new Releases(db.asState(), fetch, async () => feed);
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  feed = [1, 2, 4];
+  db.advance(2 * 3600000);
+  assert.equal(await releases.checkBooks(), 1);
+  const releaseRequest = db.requests.find((row) => row.units.includes(4));
+  assert.ok(releaseRequest);
+  assert.deepEqual(releaseRequest.units, [4], "only exact feed units, never inferred gap 3");
+  assert.equal(db.asset(title.id, 1, 3), undefined);
+  assert.equal(db.searches.get(releaseRequest.id)?.enabled, true);
+  assert.equal(db.trustedSources.size, 0, "continuation never grants trust");
+  assert.equal(db.discoveries.size, 0, "continuation never accepts a release");
+  assert.equal(
+    db.statements.some((entry) => /insert into (?:trusted_sources|sources|acquisition_steps)/i.test(entry.sql)),
+    false,
+  );
+  const run = bookTransport();
+  const searches = new Searches(
+    db.asState(),
+    run.transport,
+    undefined,
+    async () => [bookGrant(title, 4)],
+  );
+  await searches.run(releaseRequest.id);
+  assert.equal(run.transfers.length, 0, "untrusted continuation release still requires approval");
+  assert.equal(db.searches.get(releaseRequest.id)?.phase, "review");
+  assert.equal(db.steps.size, 0);
+});
+
+test("finished, one-shot, sample, single-issue and complete editions never gain a monitor", async () => {
+  const db = new MemoryDB();
+  const titles: Title[] = [
+    {
+      id: "comic:finished",
+      name: "Finished Pages",
+      year: 2024,
+      kind: "comic",
+      aliases: [],
+      released: 3,
+      finished: true,
+    },
+    {
+      id: "comic:oneshot",
+      name: "Single Pages",
+      year: 2024,
+      kind: "comic",
+      aliases: [],
+      released: 1,
+      finished: true,
+    },
+    {
+      id: "comic:ongoing",
+      name: "Ongoing Pages",
+      year: 2026,
+      kind: "comic",
+      aliases: [],
+      released: 5,
+      finished: false,
+    },
+    {
+      id: "manga:finished-edition",
+      name: "Finished Edition",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+      publication: { through: 3, finished: true, source: "test" },
+    },
+    {
+      id: "manga:ongoing-ledger",
+      name: "Ongoing Ledger",
+      year: 2026,
+      kind: "manga",
+      aliases: [],
+      finished: false,
+      publication: { through: 5, finished: false, source: "test" },
+    },
+  ];
+  for (const title of titles) addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const cases: Array<[string, string]> = [
+    ["Download Finished Pages comic", "comic:finished"],
+    ["Download Single Pages comic", "comic:oneshot"],
+    ["Download Ongoing Pages sample", "comic:ongoing"],
+    ["Download Ongoing Pages issue 2", "comic:ongoing"],
+    ["Download Finished Edition", "manga:finished-edition"],
+    ["Download Ongoing Ledger sample", "manga:ongoing-ledger"],
+  ];
+  for (const [prompt, id] of cases) {
+    const offer = await ask(requests, prompt);
+    assert.match(offer.text, /Reply .* to confirm/, prompt);
+    assert.ok(!/\+ monitor/.test(offer.text), prompt + " must not offer a monitor");
+    const accepted = await ask(requests, "yes");
+    assert.ok(accepted.request, prompt);
+    assert.equal(db.monitor("local", id), undefined, prompt + " must not create a monitor");
+  }
+  await ask(requests, "Download Finished Pages comic");
+  await ask(requests, "yes");
+  for (const prompt of ["continue", "complete the series"]) {
+    const offer = await ask(requests, prompt);
+    assert.match(offer.text, /Finished Pages/);
+    assert.ok(!/\+ monitor/.test(offer.text), prompt + " must not offer a monitor");
+    await ask(requests, "yes");
+    assert.equal(db.monitor("local", "comic:finished"), undefined);
+  }
+  assert.equal(db.monitors.size, 0);
+});
+
+test("comic continuation monitor is idempotent, owner-scoped and respects unfollow", async () => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "comic:continue-idempotent",
+    name: "Harbor Idempotent",
+    year: 2026,
+    kind: "comic",
+    aliases: [],
+    released: 5,
+    finished: false,
+  };
+  addTitle(db, title);
+  const requests = new Requests(db.asState());
+  const first = await confirm(requests, "Harbor Idempotent comic");
+  assert.ok(first);
+  assert.match((await ask(requests, "continue")).text, /#1–5 \+ monitor/);
+  const confirmed = await requests.handle("local", "continue-confirm", "1");
+  const second = confirmed.request;
+  assert.ok(second);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitors.size, 1);
+  assert.deepEqual(await requests.handle("local", "continue-confirm", "1"), confirmed);
+  assert.equal(db.monitors.size, 1);
+
+  assert.match((await ask(requests, "continue")).text, /#1–5 \+ monitor/);
+  const repeated = await ask(requests, "yes");
+  assert.match(repeated.text, /Already requested/);
+  assert.match(repeated.text, /Monitoring enabled/);
+  assert.equal(db.monitors.size, 1);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+
+  const other = "telegram:42";
+  assert.ok(await confirm(requests, "Harbor Idempotent comic", other));
+  assert.match((await ask(requests, "continue", other)).text, /#1–5 \+ monitor/);
+  assert.ok((await ask(requests, "yes", other)).request);
+  assert.equal(db.monitors.size, 2);
+  assert.equal(db.monitor(other, title.id)?.state, "active");
+  assert.deepEqual(db.monitor(other, title.id)?.seen, [1, 2, 3, 4, 5]);
+
+  assert.match((await ask(requests, `/unfollow ${second}`)).text, /Stopped monitoring/);
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, false);
+  assert.equal(db.monitor(other, title.id)?.state, "active");
+  assert.deepEqual(await requests.handle("local", "continue-confirm", "1"), confirmed);
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+
+  const repeatDownload = await ask(requests, "Download Harbor Idempotent comic");
+  assert.ok(!/\+ monitor/.test(repeatDownload.text));
+  await ask(requests, "yes");
+  assert.equal(db.follow("local", title.id)?.enabled, false);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+
+  assert.match((await ask(requests, `/follow ${second}`)).text, /Monitoring enabled/);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+  await ask(requests, `/unfollow ${second}`);
+  assert.equal(db.monitor("local", title.id)?.state, "stopped");
+  assert.match((await ask(requests, "continue")).text, /#1–5 \+ monitor/);
+  assert.match((await ask(requests, "yes")).text, /Monitoring enabled/);
+  assert.equal(db.follow("local", title.id)?.enabled, true);
+  assert.equal(db.monitor("local", title.id)?.state, "active");
+  assert.equal(db.monitor("local", title.id)?.autoAcquire, true);
+  assert.equal(db.monitors.size, 2);
 });

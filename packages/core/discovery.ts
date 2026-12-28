@@ -1,11 +1,16 @@
 import { setTimeout as wait } from "node:timers/promises";
+import type { PoolClient } from "pg";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
+import { packChapters } from "./book-feed-match";
 import {
+  COMIC_UNIT_QUERY_LIMIT,
   MANGA_UNIT_QUERY_LIMIT,
+  comicUnitQueries,
   decide,
   mangaUnitQueries,
+  missingUnitNumbers,
   queries,
   type Hit,
   type Target,
@@ -268,32 +273,51 @@ export class Discovery {
     readonly state: State,
     private http: typeof fetch = fetch,
   ) {}
-  private async reserve(request: string | { comicIntake: number }, provider: string) {
+  private async reserve(
+    request: string | { comicIntake: number },
+    provider: string,
+    db?: PoolClient,
+  ) {
     const host = provider === "nyaa-via-prowlarr" ? "nyaa" : provider.split("-")[0];
-    const slot = await this.state.tx(async (db) => {
-      const state = await db.query(
+    const run = async (client: PoolClient) => {
+      const state = await client.query(
         "select 1 from discovery_health where (provider=$1 or (split_part(provider,'-',1)=$2 and last_error in ('RATE_LIMIT','ACCESS_REQUIRED'))) and paused_until>now()",
         [provider, host],
       );
       if (state.rowCount) throw Error("COOLDOWN");
+      const daily = discoveryDailyBudget(host);
+      let limit = daily;
+      if (typeof request !== "object") {
+        const active = await client.query(
+          "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now()",
+        );
+        const titles = Math.max(1, Number(active.rows[0]?.n ?? 1));
+        limit = Math.max(1, Math.floor(daily / titles));
+      }
       const quota =
         typeof request === "object"
-          ? await db.query(
+          ? await client.query(
               "insert into comic_intake_budget(provider,intake_id,day,used) values($1,$2,current_date,1) on conflict(provider,intake_id,day) do update set used=comic_intake_budget.used+1 where comic_intake_budget.used<$3 returning used",
-              [host, request.comicIntake, discoveryDailyBudget(host)],
+              [host, request.comicIntake, daily],
             )
-          : await db.query(
+          : await client.query(
               "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
-              [host, request, discoveryDailyBudget(host)],
+              [host, request, limit],
             );
       if (!quota.rowCount) throw Error("BUDGET");
+      const shared = await client.query(
+        "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
+        [host, daily],
+      );
+      if (!shared.rowCount) throw Error("BUDGET");
       return (
-        await db.query(
+        await client.query(
           "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
           [host, host === "nyaa" ? 5500 : 1000],
         )
       ).rows[0].delay;
-    });
+    };
+    const slot = db ? await run(db) : await this.state.tx(run);
     if (slot > 0) await wait(Math.ceil(Number(slot)));
   }
   private async recordFailure(
@@ -301,17 +325,40 @@ export class Discovery {
     request: string | { comicIntake: number },
     code: string,
     retry: number,
+    db?: PoolClient,
   ) {
-    const result = await this.state.pool.query(
-      "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
-      [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
-    );
-    if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED" && typeof request === "string") {
+    const increment = Number(code === "LAYOUT_CHANGED");
+    const retrySeconds = Math.min(2147483647, Math.ceil(retry));
+    const run = async (client: PoolClient) => {
+      await client.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+        "discovery-health:" + provider,
+      ]);
+      const previous = (
+        await client.query(
+          "select failures, paused_until, (paused_until is not null and paused_until > now()) as paused from discovery_health where provider=$1 for update",
+          [provider],
+        )
+      ).rows[0] as { paused?: boolean } | undefined;
+      const updated = (
+        await client.query(
+          "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures, paused_until, (paused_until is not null and paused_until > now()) as paused",
+          [provider, code, increment, retrySeconds],
+        )
+      ).rows[0] as { failures?: number; paused?: boolean } | undefined;
+      return {
+        alert: code === "LAYOUT_CHANGED" && previous?.paused !== true && updated?.paused === true,
+      };
+    };
+    const result = db ? await run(db) : await this.state.tx(run);
+    if (result.alert && typeof request === "string") {
       log("LAYOUT_CHANGED", request, "discovery");
-      await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
+      const alert = "insert into search_alerts(request,body) values($1,$2)";
+      const params = [
         request,
         provider + " parser changed. Paused for one hour. Other providers will continue.",
-      ]);
+      ];
+      if (db) await db.query(alert, params);
+      else await this.state.pool.query(alert, params);
     }
   }
   private cacheKey(provider: string, url: string) {
@@ -319,19 +366,22 @@ export class Discovery {
     // entries that predate button resolution.
     return digest((provider.endsWith("-detail") ? "v2/" : "v1/") + provider + "/" + url);
   }
-  private async cachedPage(provider: string, url: string): Promise<Hit[] | undefined> {
-    const old = await this.state.pool.query(
-      "select payload from search_cache where cache_key=$1 and expires>now()",
-      [this.cacheKey(provider, url)],
-    );
+  private async cachedPage(
+    provider: string,
+    url: string,
+    db?: PoolClient,
+  ): Promise<Hit[] | undefined> {
+    const query = "select payload from search_cache where cache_key=$1 and expires>now()";
+    const params = [this.cacheKey(provider, url)];
+    const old = db ? await db.query(query, params) : await this.state.pool.query(query, params);
     return old.rowCount ? (old.rows[0].payload as Hit[]) : undefined;
   }
-  // Accepted or approved discoveries keep their inspected detail files across
-  // search-cache expiry. Reuse those persisted rows instead of losing the plan
-  // when the one-hour detail cache is evicted. Bounded to this request.
+  // Accepted, approved or review discoveries keep their inspected detail files
+  // across search-cache expiry. Reuse those persisted rows instead of losing
+  // the plan when the one-hour detail cache is evicted. Bounded to this request.
   private async storedDetails(request: string): Promise<Map<string, Hit>> {
-    const rows = await this.state.pool.query<{ release: Hit }>(
-      "select release from discoveries where request=$1 and not rejected and (accepted or pack) and jsonb_typeof(release->'files')='array' and jsonb_array_length(release->'files')>0 order by accepted desc,pack desc,attempt desc,key limit 300",
+    const rows = await this.state.pool.query<{ release: Hit; outcome?: string }>(
+      "select release,decision->>'outcome' as outcome from discoveries where request=$1 and not rejected and (accepted or pack or decision->>'outcome' in ('review','reject')) and jsonb_typeof(release->'files')='array' and jsonb_array_length(release->'files')>0 order by accepted desc,pack desc,attempt desc,key limit 300",
       [request],
     );
     const details = new Map<string, Hit>();
@@ -345,6 +395,10 @@ export class Discovery {
         !release.files.length
       )
         continue;
+      // Anthology packs are rejected as "different title" by decide() because
+      // their release name lacks the series name; keep their inspected files
+      // so bookDecision can still offer a requested chapter after cache expiry.
+      if (row.outcome === "reject" && !isMangaAnthology(release.name)) continue;
       const key = release.provider + "\u0000" + release.ref;
       if (!details.has(key)) details.set(key, release);
     }
@@ -356,11 +410,12 @@ export class Discovery {
     url: string,
     parse: (s: string) => Hit[] | Promise<Hit[]>,
     headers: Record<string, string> = {},
+    db?: PoolClient,
   ) {
     const key = this.cacheKey(provider, url);
-    const cached = await this.cachedPage(provider, url);
+    const cached = await this.cachedPage(provider, url, db);
     if (cached) return cached;
-    await this.reserve(request, provider);
+    await this.reserve(request, provider, db);
     let retry = 0;
     try {
       const response = await this.http(url, {
@@ -393,29 +448,37 @@ export class Discovery {
           throw e;
         throw Error("LAYOUT_CHANGED");
       }
-      await this.state.tx(async (db) => {
-        await db.query(
+      const persist = async (client: PoolClient) => {
+        await client.query(
           "insert into discovery_health(provider,last_success) values($1,now()) on conflict(provider) do update set failures=0,last_error=null,paused_until=null,last_success=now()",
           [provider],
         );
-        await db.query("delete from search_cache where expires<=now()");
-        await db.query(
+        await client.query("delete from search_cache where expires<=now()");
+        await client.query(
           "insert into search_cache values($1,$2,now()+interval '1 hour') on conflict(cache_key) do update set payload=excluded.payload,expires=excluded.expires",
           [key, JSON.stringify(hits)],
         );
-      });
+      };
+      if (db) await persist(db);
+      else await this.state.tx(persist);
       return hits;
     } catch (e) {
       if (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET")) throw e;
       const code = e instanceof TransientFailure ? e.code : failure(e);
-      await this.recordFailure(provider, request, code, e instanceof TransientFailure ? e.retry : retry);
+      await this.recordFailure(
+        provider,
+        request,
+        code,
+        e instanceof TransientFailure ? e.retry : retry,
+        db,
+      );
       throw e;
     }
   }
   async resolvePixeldrain(
     hit: Hit,
     note?: (outcome: string) => void,
-    options?: { request?: string; provider?: string },
+    options?: { request?: string; provider?: string; db?: PoolClient },
   ) {
     const pending = pixeldrainButtons(hit);
     if (!pending.length) return hit;
@@ -424,7 +487,7 @@ export class Discovery {
     const mirrors = new Set(hit.mirrors ?? []);
     const deadline = Date.now() + 16000;
     for (const url of pending) {
-      if (request) await this.reserve(request, provider);
+      if (request) await this.reserve(request, provider, options?.db);
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         note?.("PROVIDER_HTTP");
@@ -496,10 +559,28 @@ export class Discovery {
     const site =
       kind === "comic" ? "getcomics" : kind === "manga" || kind.startsWith("anime") ? "nyaa" : null;
     const cat = kind === "manga" ? "3_1" : "1_2";
+    let progress: { searched: number[]; generalDone: boolean } | undefined;
+    if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
+      const row = (
+        await this.state.pool.query(
+          "select searched, general_done from discovery_unit_progress where request=$1",
+          [request],
+        )
+      ).rows[0] as { searched?: unknown; general_done?: unknown } | undefined;
+      if (row) {
+        const searched = Array.isArray(row.searched)
+          ? row.searched.map(Number).filter((unit) => Number.isSafeInteger(unit) && unit > 0)
+          : [];
+        const missing = missingUnitNumbers(target, kind);
+        const covered = missing.length > 0 && missing.every((unit) => searched.includes(unit));
+        progress = { searched: covered ? [] : searched, generalDone: row.general_done === true };
+      }
+    }
+    const queryTarget = progress ? { ...target, searchedUnits: progress.searched } : target;
     const baseNames =
       kind === "comic"
-        ? [...new Set([...getcomicsQueries(target.data), ...queries(target)])]
-        : queries(target);
+        ? [...new Set([...getcomicsQueries(target.data), ...queries(queryTarget)])]
+        : queries(queryTarget);
     const anthologyNames: string[] = kind === "manga" ? mangaAnthologyQueries() : [];
     const names = kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
     const record = (id: string, q: string, outcome: string) =>
@@ -639,10 +720,25 @@ export class Discovery {
         const anthologyQueryListingLimit = 2;
         const anthologySet = new Set(anthologyNames);
         const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
-        const unitSet = kind === "manga" ? new Set(mangaUnitQueries(target)) : new Set<string>();
+        const unitQueries =
+          kind === "manga"
+            ? mangaUnitQueries(queryTarget)
+            : kind === "comic"
+              ? comicUnitQueries(queryTarget)
+              : [];
+        const unitSet = new Set(unitQueries);
         const unitQueryListingLimit = 1;
-        const unitListingLimit = Math.min(unitSet.size, MANGA_UNIT_QUERY_LIMIT);
-        const generalListingLimit = Math.max(0, baseListingLimit - unitListingLimit);
+        const unitListingLimit = Math.min(
+          unitSet.size,
+          kind === "comic" ? COMIC_UNIT_QUERY_LIMIT : MANGA_UNIT_QUERY_LIMIT,
+        );
+        const skipGeneral =
+          kind === "comic" && unitQueries.length > 0 && progress?.generalDone === true;
+        const generalListingLimit = skipGeneral
+          ? 0
+          : Math.max(0, baseListingLimit - unitListingLimit);
+        const searchedThisPass = new Set<number>();
+        let generalSucceeded = false;
         const listingNames =
           anthologySet.size > 0
             ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
@@ -685,6 +781,11 @@ export class Discovery {
                 const rows = await this.fetchPage(request, method, url, (s) =>
                   feed ? rss(site, s, cat) : html(site, s),
                 );
+                if (unit) {
+                  const unitNumber = Number(q.split(/\s+/).at(-1));
+                  if (Number.isSafeInteger(unitNumber) && unitNumber > 0)
+                    searchedThisPass.add(unitNumber);
+                } else if (!anthology) generalSucceeded = true;
                 record(method, q, String(rows.length));
                 if (!rows.length) break;
                 const fresh = rows.filter(
@@ -698,10 +799,28 @@ export class Discovery {
               }
             } catch (e) {
               record(method, q, failure(e));
-              if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break listing;
+              if (
+                ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
+                  failure(e),
+                )
+              )
+                break listing;
             }
             if (first?.length) break;
           }
+        }
+        if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
+          const merged = new Set(progress?.searched ?? []);
+          for (const unit of searchedThisPass) merged.add(unit);
+          const missing = missingUnitNumbers(target, kind);
+          const allCovered =
+            missing.length > 0 && missing.every((unit) => merged.has(unit));
+          const searched = allCovered ? [] : [...merged].sort((a, b) => a - b);
+          const generalDone = progress?.generalDone === true || generalSucceeded;
+          await this.state.pool.query(
+            "insert into discovery_unit_progress(request,searched,general_done,updated) values($1,$2,$3,now()) on conflict(request) do update set searched=excluded.searched,general_done=excluded.general_done,updated=now()",
+            [request, searched, generalDone],
+          );
         }
         if (empty) {
           await check();
@@ -716,6 +835,22 @@ export class Discovery {
           } catch (e) {
             record(site, "control", failure(e));
           }
+        }
+        const persistedDetail = await this.storedDetails(request);
+        const persistedKey = (hit: Hit) => hit.provider + "\u0000" + hit.ref;
+        // Rehydrate inspected detail files before ranking so review packs keep
+        // their file evidence after the one-hour detail cache expires.
+        for (let index = 0; index < hits.length; index++) {
+          const hit = hits[index];
+          if (Array.isArray(hit.files) && hit.files.length) continue;
+          const known = persistedDetail.get(persistedKey(hit));
+          if (!known) continue;
+          hits[index] = {
+            ...hit,
+            files: known.files,
+            issuer: hit.issuer || known.issuer,
+            mirrors: hit.mirrors ?? known.mirrors,
+          };
         }
         const ranked = decide(target, hits);
         const accepted = ranked.filter((v) => v.outcome !== "reject");
@@ -759,17 +894,37 @@ export class Discovery {
             a.key.localeCompare(b.key),
         );
         const packDetailLimit = 2;
-        // Rotate anthology and volume-pack candidates by discovery attempt so
+        // Packs already known from persisted state to contain a missing unit are
+        // preferred over unseen packs; the rest still rotate by attempt so
         // repeated retries reach new packs even after detail cache entries expire.
+        const available = new Set(target.availableUnits ?? []);
+        const missingUnits = new Set(
+          target.units.filter(
+            (unit) => Number.isSafeInteger(unit) && unit > 0 && !available.has(unit),
+          ),
+        );
+        const knownMissing = new Set<string>();
+        if (kind === "manga" && missingUnits.size) {
+          for (const [key, release] of persistedDetail) {
+            const chapters = packChapters(
+              target.data,
+              Array.isArray(release.files) ? release.files : [],
+            );
+            if ([...chapters.keys()].some((unit) => missingUnits.has(unit))) knownMissing.add(key);
+          }
+        }
         const attempt =
           Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
             ? (target.attempt as number)
             : 0;
-        const offset = anthologies.length ? (attempt * anthologyDetailLimit) % anthologies.length : 0;
-        const rotatedAnthologies = [...anthologies.slice(offset), ...anthologies.slice(0, offset)];
-        const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
-        const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
-        const persistedDetail = await this.storedDetails(request);
+        const rotate = (candidates: Verdict[], limit: number) => {
+          const known = candidates.filter((v) => knownMissing.has(persistedKey(v.hit)));
+          const rest = candidates.filter((v) => !knownMissing.has(persistedKey(v.hit)));
+          const offset = rest.length ? (attempt * limit) % rest.length : 0;
+          return [...known, ...rest.slice(offset), ...rest.slice(0, offset)];
+        };
+        const rotatedAnthologies = rotate(anthologies, anthologyDetailLimit);
+        const rotatedPacks = rotate(packs, packDetailLimit);
         const cachedDetail = async (candidates: Verdict[]) => {
           const cached = new Set<Verdict>();
           for (const v of candidates) {
@@ -800,6 +955,8 @@ export class Discovery {
           for (const v of candidates) {
             if (added >= limit || best.length >= 4) break;
             if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
+            if (Array.isArray(v.hit.files) && v.hit.files.length) continue;
+            if (persistedDetail.has(persistedKey(v.hit))) continue;
             picked.add(v);
             best.push(v);
             added++;

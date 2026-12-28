@@ -47,6 +47,7 @@ export type Target = {
   mangaCollection?: boolean;
   availableUnits?: number[];
   attempt?: number;
+  searchedUnits?: number[];
 };
 export type Hit = {
   provider: string;
@@ -123,32 +124,54 @@ function movieTitleVariant(name: string) {
 }
 
 export const MANGA_UNIT_QUERY_LIMIT = 6;
+export const COMIC_UNIT_QUERY_LIMIT = 6;
 
-// Plain-number Nyaa chapter uploads (for example "Kagurabachi 121") are not
-// matched by the generic title/alias queries. Search a bounded, attempt-rotated
-// slice of requested units per discovery pass so later missing chapters are
-// covered over retries without exhausting the shared daily request budget.
-export function mangaUnitQueries(target: Target) {
-  if (target.data.kind !== "manga") return [];
+export function missingUnitNumbers(target: Target, kind: "manga" | "comic") {
+  if (target.data.kind !== kind) return [];
   const available = new Set(target.availableUnits ?? []);
-  const units = [
+  return [
     ...new Set(
       target.units.filter(
         (unit) => Number.isSafeInteger(unit) && unit > 0 && unit <= 100000 && !available.has(unit),
       ),
     ),
   ].sort((a, b) => a - b);
+}
+
+function missingUnitQueries(target: Target, kind: "manga" | "comic", limit: number) {
+  const units = missingUnitNumbers(target, kind);
   if (!units.length) return [];
-  const limit = Math.min(MANGA_UNIT_QUERY_LIMIT, units.length);
+  const searched = Array.isArray(target.searchedUnits)
+    ? new Set(target.searchedUnits.filter((unit) => Number.isSafeInteger(unit) && unit > 0))
+    : undefined;
+  const pending = searched ? units.filter((unit) => !searched.has(unit)) : units;
+  const pool = pending.length ? pending : units;
+  const sliceLimit = Math.min(limit, pool.length);
   const rawAttempt = target.attempt;
   const attempt =
     Number.isSafeInteger(rawAttempt) && (rawAttempt as number) > 0 ? (rawAttempt as number) : 0;
-  const offset = (attempt * limit) % units.length;
+  const offset = searched ? 0 : (attempt * sliceLimit) % pool.length;
   const name = target.data.name.replace(/\s+/g, " ").trim().slice(0, 120);
   if (!name) return [];
   const slice: number[] = [];
-  for (let index = 0; index < limit; index++) slice.push(units[(offset + index) % units.length]);
+  for (let index = 0; index < sliceLimit; index++)
+    slice.push(pool[(offset + index) % pool.length]);
   return slice.map((unit) => (name + " " + unit).replace(/\s+/g, " ").trim().slice(0, 160));
+}
+
+// Plain-number Nyaa chapter uploads (for example "Kagurabachi 121") are not
+// matched by the generic title/alias queries. Search a bounded, attempt-rotated
+// slice of requested units per discovery pass so later missing chapters are
+// covered over retries without exhausting the shared daily request budget.
+export function mangaUnitQueries(target: Target) {
+  return missingUnitQueries(target, "manga", MANGA_UNIT_QUERY_LIMIT);
+}
+
+// GetComics issue listings also need per-issue searches for later missing
+// units. Rotate a bounded slice by attempt so every missing issue is reached
+// within ceil(missing / limit) attempts without exceeding the daily budget.
+export function comicUnitQueries(target: Target) {
+  return missingUnitQueries(target, "comic", COMIC_UNIT_QUERY_LIMIT);
 }
 
 export function queries(target: Target) {
@@ -196,6 +219,7 @@ export function queries(target: Target) {
     ...suffix.slice(3).map((x) => [t.name, x]),
     ...aliases.map((a) => [a, suffix[0]]),
     ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
+    ...comicUnitQueries(target).map((query): [string, string] => [query, ""]),
   ];
   return [...new Set(list.map(([a, b]) => (a + " " + b).replace(/\s+/g, " ").trim().slice(0, 160)))];
 }
@@ -542,6 +566,33 @@ function bareComicHeading(name: string, aliases: string[]) {
   if (!issue || !/^0*[1-9]\d{0,4}$/.test(issue) || /^(?:19|20)\d{2}$/.test(issue)) return false;
   return !rest.slice(1).some((token) => /^\d{1,5}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token));
 }
+// A single trailing "Comics" word is allowed only when the rest is an exact
+// title/alias, the heading states an explicit issue range covering every
+// requested unit, and the explicit year matches the title year.
+function comicComicsHeading(
+  name: string,
+  heading: string,
+  aliases: string[],
+  t: Title,
+  units: number[],
+) {
+  const trailing = heading.match(/^(.*\S)\s+Comics$/i);
+  if (!trailing) return false;
+  const rest = normalize(trailing[1]);
+  if (!rest || !aliases.includes(rest)) return false;
+  const range = name.match(/#\s*(\d+)\s*-\s*#?(\d+)(?!\d)/i);
+  if (!range) return false;
+  const first = Number(range[1]);
+  const last = Number(range[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first)
+    return false;
+  const requested = [...new Set(units)].filter(
+    (unit) => Number.isSafeInteger(unit) && unit > 0,
+  );
+  if (!requested.length || !requested.every((unit) => unit >= first && unit <= last)) return false;
+  const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
+  return Number.isSafeInteger(year) && year === t.year;
+}
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
@@ -623,7 +674,11 @@ function inspect(target: Target, h: Hit): Verdict {
             .slice(0, cut)
             .replace(/\b(?:19|20)\d{2}\b/g, " ")
             .trim();
-          if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
+          if (
+            !aliases.includes(normalize(heading)) &&
+            !comicComicsHeading(name, heading, aliases, t, units)
+          )
+            bad("spin-off or different title");
         } else if (!bareComicHeading(name, aliases)) {
           // GetComics file names may omit "#": "Absolute Batman 025 (2026)".
           // The exact full title/alias must be followed by one standalone positive

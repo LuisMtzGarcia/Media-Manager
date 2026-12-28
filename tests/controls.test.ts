@@ -138,6 +138,25 @@ class TelegramControlsMemory {
       this.logs.push({ request: String(p[0]), code: String(p[1]), detail: String(p[2]) });
       return this.ok([], 1);
     }
+    if (
+      low.startsWith(
+        "select * from discoveries where request=$1 and attempt=$2 order by priority,key limit 6 offset $3",
+      )
+    ) {
+      const offset = Number(p[2] ?? 0) * 6;
+      return this.ok(
+        [...this.discoveries.values()]
+          .filter((row) => row.request === String(p[0]) && row.attempt === Number(p[1]))
+          .sort((a, b) => a.key.localeCompare(b.key))
+          .slice(offset, offset + 6),
+      );
+    }
+    if (
+      low.startsWith(
+        "select state,progress,error from acquisition_steps where request=$1 order by asset limit 6",
+      )
+    )
+      return this.ok([]);
     throw Error("UNEXPECTED_QUERY: " + sql);
   }
 
@@ -525,6 +544,22 @@ test("owner-scoped acquisition disable command is documented and rejects malform
   } as unknown as PoolClient;
   assert.match(await control(db, "local", "/unacquire bad 7"), /No changes made/);
   assert.match(await control(db, "local", "/unacquire 12345678"), /No changes made/);
+});
+
+test("/results shows the revision and closed search retry or acquire returns guidance not help", async () => {
+  const memory = new TelegramControlsMemory();
+  const seeded = memory.seed(unseenTitles.movie, videoRelease("movie"));
+  seeded.search().revision = 7;
+  const results = await control(memory.asPool(), "telegram:42", `/results ${seeded.short}`);
+  assert.match(results, /revision 7/);
+  assert.doesNotMatch(results, /Use \/lookup movie/);
+  seeded.search().phase = "complete";
+  const retry = await control(memory.asPool(), "telegram:42", `/retry ${seeded.short}`);
+  assert.match(retry, /already complete|closed/i);
+  assert.doesNotMatch(retry, /Use \/lookup movie/);
+  const acquire = await control(memory.asPool(), "telegram:42", `/acquire ${seeded.short}`);
+  assert.match(acquire, /already complete|closed/i);
+  assert.doesNotMatch(acquire, /Use \/lookup movie/);
 });
 
 test("MEGAcmd only accepts a specific owner account path, no keys or patterns", () => {

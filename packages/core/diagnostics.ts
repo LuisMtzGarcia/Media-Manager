@@ -18,6 +18,7 @@ export const query = z
         "providers",
         "searches",
         "transfers",
+        "telegram",
       ])
       .default("summary"),
     trace: z.uuid().optional(),
@@ -55,6 +56,31 @@ async function queueHealth(name: typeof queueName | typeof searchQueueName) {
   }
 }
 const failures = "code not in ('CONFIRMED','PROCESSING','AVAILABLE','NOTIFIED')";
+function telegramConfigured() {
+  const token = (process.env.TELEGRAM_TOKEN ?? "").trim();
+  const users = (process.env.TELEGRAM_USERS ?? "").split(",").map((x) => x.trim());
+  const after = (process.env.TELEGRAM_PAIRED_AFTER ?? "").trim();
+  return (
+    /^[1-9]\d{4,19}:[A-Za-z0-9_-]{25,100}$/.test(token) &&
+    users.length > 0 &&
+    users.every((x) => /^\d+$/.test(x)) &&
+    (after === "" || (/^\d+$/.test(after) && Number.isSafeInteger(Number(after))))
+  );
+}
+async function telegramTokenRejected(state: State) {
+  try {
+    const row = (
+      await state.pool.query("select token_rejected from telegram_state where id=1")
+    ).rows[0] as { token_rejected?: boolean } | undefined;
+    return row?.token_rejected === true;
+  } catch {
+    return false;
+  }
+}
+function telegramStatus(configured: boolean, rejected: boolean) {
+  if (rejected) return "not working: check TELEGRAM_TOKEN";
+  return configured ? "configured" : "not configured";
+}
 export class Diagnostics {
   constructor(private state: State) {}
   async report(input: unknown) {
@@ -78,6 +104,19 @@ export class Diagnostics {
         return sql(searches, [...page, q.trace ?? null]);
       case "transfers":
         return sql(transfers, [...page, q.trace ?? null]);
+      case "telegram": {
+        const rows = await sql(
+          "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
+        );
+        const configured = telegramConfigured();
+        const rejected = await telegramTokenRejected(this.state);
+        return {
+          status: telegramStatus(configured, rejected),
+          configured,
+          pending: Number(rows[0]?.pending ?? 0),
+          failed: Number(rows[0]?.failed ?? 0),
+        };
+      }
       case "trace":
         if (!q.trace) throw Error("TRACE_REQUIRED");
         return sql(
@@ -110,17 +149,31 @@ export class Diagnostics {
       case "jobs":
         return sql(jobs + "order by changed desc limit $1 offset $2", page);
       default: {
-        const [db, queue, searchQueue, disk, komga, jellyfin, ai] = await Promise.all([
-          sql("select 1")
-            .then(() => true)
-            .catch(() => false),
-          queueHealth(queueName),
-          queueHealth(searchQueueName),
-          storage.verify().catch(() => null),
-          probe("http://127.0.0.1:25601/api/v1/claim"),
-          probe("http://127.0.0.1:18096/health"),
-          probe("http://127.0.0.1:8080/v1/models"),
-        ]);
+        const [db, queue, searchQueue, disk, komga, jellyfin, ai, outbox, rejected] =
+          await Promise.all([
+            sql("select 1")
+              .then(() => true)
+              .catch(() => false),
+            queueHealth(queueName),
+            queueHealth(searchQueueName),
+            storage.verify().catch(() => null),
+            probe("http://127.0.0.1:25601/api/v1/claim"),
+            probe("http://127.0.0.1:18096/health"),
+            probe("http://127.0.0.1:8080/v1/models"),
+            sql(
+              "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
+            )
+              .then((rows) => rows[0])
+              .catch(() => ({ pending: 0, failed: 0 })),
+            telegramTokenRejected(this.state),
+          ]);
+        const configured = telegramConfigured();
+        const telegram = {
+          status: telegramStatus(configured, rejected),
+          configured,
+          pending: Number(outbox?.pending ?? 0),
+          failed: Number(outbox?.failed ?? 0),
+        };
         const health = {
           db,
           queue,
@@ -129,6 +182,7 @@ export class Diagnostics {
           komga,
           jellyfin,
           ai,
+          telegram,
           uptime: uptime(),
           freeMemory: freemem(),
           memory: totalmem(),
@@ -137,6 +191,7 @@ export class Diagnostics {
         if (!db || q.view === "health") return health;
         return {
           health,
+          telegram,
           providers: await sql(providers, page),
           searches: await sql(searches, [...page, q.trace ?? null]),
           transfers: await sql(transfers, [...page, q.trace ?? null]),

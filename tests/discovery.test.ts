@@ -297,10 +297,12 @@ class ResolverState {
   private follows = new Map<string, { requested: number[] }>();
   private assets = new Map<string, string>();
   readonly intakes: {
+    id: number;
     actor: string;
     title_text: string;
     normalized: string;
     scope: Record<string, unknown>;
+    scope_hash: string;
   }[] = [];
   private next = 0;
   readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
@@ -363,15 +365,54 @@ class ResolverState {
       this.follows.set(key, row);
       return ok([], 1);
     }
+    if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 1);
+    if (
+      sql.startsWith(
+        "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+      )
+    ) {
+      const row = this.intakes.find(
+        (r) =>
+          r.actor === String(params[0]) &&
+          r.normalized === String(params[1]) &&
+          r.scope_hash === String(params[2]),
+      );
+      return row ? ok([{ id: row.id }], 1) : ok([], 0);
+    }
+    if (
+      sql.startsWith(
+        "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 and scope=$4::jsonb",
+      )
+    ) {
+      const row = this.intakes.find(
+        (r) =>
+          r.actor === String(params[0]) &&
+          r.normalized === String(params[1]) &&
+          r.scope_hash === String(params[2]) &&
+          JSON.stringify(r.scope) === JSON.stringify(JSON.parse(String(params[3]))),
+      );
+      return row ? ok([{ id: row.id }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("update comic_intakes set normalized=$2,scope_hash=$3")) {
+      const row = this.intakes.find((r) => r.id === Number(params[0]));
+      if (!row) return ok([], 0);
+      row.normalized = String(params[1]);
+      row.scope_hash = String(params[2]);
+      return ok([], 1);
+    }
     if (sql.startsWith("insert into comic_intakes")) {
       const key = `${String(params[0])}|${String(params[2])}|${String(params[3])}`;
       if (this.intakes.some((r) => `${r.actor}|${r.normalized}|${JSON.stringify(r.scope)}` === key))
         return ok([], 0);
       this.intakes.push({
+        id: this.intakes.length + 1,
         actor: String(params[0]),
         title_text: String(params[1]),
         normalized: String(params[2]),
         scope: JSON.parse(String(params[3])),
+        scope_hash: String(params[4]),
       });
       return ok([{ id: this.intakes.length }], 1);
     }
@@ -384,10 +425,10 @@ class ResolverState {
         this.assets.set([params[0], params[1], unit].join("|"), String(params[3]));
       return ok([], 0);
     }
-    if (sql.startsWith("select unit,state from assets")) {
+    if (sql.startsWith("select unit,state") && sql.includes("from assets")) {
       const rows = (params[2] as number[]).flatMap((unit) => {
         const state = this.assets.get([params[0], params[1], unit].join("|"));
-        return state ? [{ unit, state }] : [];
+        return state ? [{ unit, state, last_error: null }] : [];
       });
       return ok(rows);
     }

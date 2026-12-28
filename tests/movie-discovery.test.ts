@@ -111,6 +111,9 @@ class MemoryState {
       this.messages.set(`${String(p[0])}|${String(p[1])}`, structuredClone(p[2] as Reply));
       return this.ok([], 1);
     }
+    if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("select state,sent_at from telegram_outbox")) return this.ok([], 0);
     if (lower.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(p[0]));
       return title ? this.ok([{ data: title }]) : this.ok([], 0);
@@ -160,14 +163,14 @@ class MemoryState {
       }
       return this.ok([], 1);
     }
-    if (lower.startsWith("select unit,state from assets")) {
+    if (lower.startsWith("select unit,state") && lower.includes("from assets")) {
       const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
       const rows = [...this.assets.values()]
         .filter(
           (row) =>
             row.title === title && row.season === season && units.includes(row.unit),
         )
-        .map(({ unit, state }) => ({ unit, state }));
+        .map(({ unit, state }) => ({ unit, state, last_error: null }));
       return this.ok(rows);
     }
     if (lower.startsWith("update follows set downloaded")) {
@@ -351,6 +354,7 @@ class MemoryState {
         });
       return this.ok(rows);
     }
+    if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update searches set phase=$2,summary=$3")) {
       const search = this.searches.get(String(p[0]));
       if (search) {

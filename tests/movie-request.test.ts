@@ -113,6 +113,9 @@ class MemoryState {
       this.messages.set(`${String(params[0])}|${String(params[1])}`, params[2] as Reply);
       return ok([], 1);
     }
+    if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("select state,sent_at from telegram_outbox")) return ok([], 0);
     if (sql.startsWith("select data from titles where id="))
       return ok([{ data: this.titles.get(String(params[0])) }]);
     if (sql.startsWith("insert into follows")) {
@@ -147,10 +150,10 @@ class MemoryState {
         this.assets.set([params[0], params[1], unit].join("|"), String(params[3]));
       return ok([], 0);
     }
-    if (sql.startsWith("select unit,state from assets")) {
+    if (sql.startsWith("select unit,state") && sql.includes("from assets")) {
       const rows = (params[2] as number[]).flatMap((unit) => {
         const state = this.assets.get([params[0], params[1], unit].join("|"));
-        return state ? [{ unit, state }] : [];
+        return state ? [{ unit, state, last_error: null }] : [];
       });
       return ok(rows);
     }

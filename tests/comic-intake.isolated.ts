@@ -284,7 +284,9 @@ test("production runDue: real Discovery fetchPage/RSS, HTTP stub only, budget, r
           await count(fresh, "select count(*)::int n from comic_intakes where state='ready'"),
           1,
         );
-        assert.equal(await count(fresh, "select count(*)::int n from requests"), 0);
+        assert.equal(await count(fresh, "select count(*)::int n from requests"), 1);
+        assert.equal(await count(fresh, "select count(*)::int n from assets where state='needs_source'"), 1);
+        assert.equal(await count(fresh, "select count(*)::int n from searches where enabled"), 1);
         const budget = await fresh.pool.query("select used from comic_intake_budget");
         assert.equal(budget.rows[0].used, 1);
         await new ComicIntakeWorker(fresh).runDue();
@@ -351,13 +353,13 @@ test("reversed stale: A held, expired, B held, A returns first, B wins", async (
     });
     await withTimeout(insideB.promise);
     try {
-      a.resolve([hit("Harbor Signal #1", "/expired")]);
+      a.resolve([hit("Harbor Signal #1", "/expired", 2026)]);
       await withTimeout(one);
     } finally {
-      a.resolve([hit("Harbor Signal #1", "/expired")]);
+      a.resolve([hit("Harbor Signal #1", "/expired", 2026)]);
     }
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 0);
-    b.resolve([hit("Harbor Signal #1", "/winner")]);
+    b.resolve([hit("Harbor Signal #1", "/winner", 2026)]);
     await two;
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 1);
     assert.equal(
@@ -396,13 +398,13 @@ test("opposite ordering: B completes first, stale A cannot overwrite", async () 
     });
     await withTimeout(insideB.promise);
     try {
-      b.resolve([hit("Harbor Signal #1", "/winner")]);
+      b.resolve([hit("Harbor Signal #1", "/winner", 2026)]);
       await withTimeout(two);
-      a.resolve([hit("Harbor Signal #1", "/stale")]);
+      a.resolve([hit("Harbor Signal #1", "/stale", 2026)]);
       await withTimeout(one);
     } finally {
-      b.resolve([hit("Harbor Signal #1", "/winner")]);
-      a.resolve([hit("Harbor Signal #1", "/stale")]);
+      b.resolve([hit("Harbor Signal #1", "/winner", 2026)]);
+      a.resolve([hit("Harbor Signal #1", "/stale", 2026)]);
     }
     assert.equal(
       (await state.pool.query("select ref from comic_intake_discoveries")).rows[0].ref,
@@ -465,14 +467,21 @@ test("consume: polite comicbook with # records intake; missing/wrong year held; 
     await consume(state, bot, new Set(["42"]));
     await new ComicIntakeWorker(state).runDue(async () => [hit("Harbor Signal #1", "/no-year")]);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 0);
-    await state.pool.query("update comic_intakes set next_attempt=now()");
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+  });
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic issue 1 (2026)")]);
+    await consume(state, bot, new Set(["42"]));
     await new ComicIntakeWorker(state).runDue(async () => [
       hit("Harbor Signal #1", "/wrong-year", 2025),
     ]);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 0);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
     await state.pool.query("update comic_intakes set next_attempt=now()");
     await new ComicIntakeWorker(state).runDue(async () => [hit("Harbor Signal #1", "/ok", 2026)]);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 1);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
   });
 });
 test("range scope via provider HTTP: lone #2 is incomplete, exact #2-4 is gated evidence only", async () => {
@@ -501,7 +510,10 @@ test("range scope via provider HTTP: lone #2 is incomplete, exact #2-4 is gated 
           await count(state, "select count(*)::int n from comic_intakes where state='ready'"),
           expectReady ? 1 : 0,
         );
-        assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+        assert.equal(
+          await count(state, "select count(*)::int n from requests"),
+          expectReady ? 1 : 0,
+        );
       } finally {
         globalThis.fetch = orig;
       }

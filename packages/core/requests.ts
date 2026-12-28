@@ -1,5 +1,11 @@
 import { command, control, instructions } from "./controls";
-import { Releases, knownBookBaseline, scheduleUnits } from "./releases";
+import {
+  Releases,
+  assetSummary,
+  knownBookBaseline,
+  nextStep,
+  scheduleUnits,
+} from "./releases";
 import { FilmMetadata } from "./films";
 import { interpretMovieRequest, type MovieIntent } from "./movie-requests";
 import type { MoviePreferences } from "./movie-preferences";
@@ -24,7 +30,15 @@ import {
   type MangaIntent,
 } from "./manga";
 import type { State } from "./state";
-import { parseComicRequest, recordComicIntake } from "./comic-intake";
+import {
+  answerIntakeQuestion,
+  cancelIntakeQuestion,
+  holdIntakeQuestions,
+  lastDeliveredIntakeQuestion,
+  parseComicRequest,
+  promoteIntakeQuestion,
+  recordComicIntake,
+} from "./comic-intake";
 type MoviePreference = {
   subtitles?: string;
   subtitleLanguage?: "Spanish" | "English";
@@ -39,12 +53,111 @@ type Offer = {
   preference?: MoviePreference;
   manga?: MangaIntent;
 };
+type RestartOffer = {
+  request: string;
+  title: string;
+  season: number;
+  units: number[];
+};
 type Context = {
   current?: string;
   season?: number;
   choices?: Offer[];
+  choicesAt?: string;
+  choicesMid?: string;
   preference?: MoviePreference;
+  restart?: RestartOffer;
 };
+type QuestionTarget =
+  | { kind: "catalog" }
+  | { kind: "intake"; intakeId: number; titleText: string }
+  | undefined;
+const requestLead =
+  /^(?:please\s+)?(?:download|get|find|fetch|add|request|pull|search(?:\s+for)?|look\s+up|descargar|descarga|bajar|buscar|encuentra|obtener|añade|agrega|pide)\b/i;
+function phraseKey(text: string) {
+  return text
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function stripPolite(text: string) {
+  return phraseKey(text)
+    .replace(/\b(?:please|pls|plz|por favor|porfa|porfavor|gracias|thanks|thank you)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+const affirmative =
+  /^(?:yes|yeah|yep|yup|confirm|confirmed|correct|ok|okay|sure|si|claro|confirmo|vale|de acuerdo|adelante|hazlo|por supuesto|of course|go ahead|please do|do it)(?:\s+(\d{1,4}))?$/;
+function parseConfirmation(text: string) {
+  // A question mark makes a short reply a question, not an explicit
+  // confirmation. Keep it ambiguous so it can never start a request.
+  if (/[?¿]/.test(text)) return undefined;
+  const value = stripPolite(text);
+  if (/^\d{1,4}$/.test(value)) return { number: value };
+  const match = value.match(affirmative);
+  return match ? { number: match[1] } : undefined;
+}
+const cancelPhrases = new Set([
+  "cancel",
+  "cancel it",
+  "cancel that",
+  "cancelar",
+  "cancela",
+  "cancelalo",
+  "cancelala",
+  "no",
+  "nope",
+  "nah",
+  "stop",
+  "stop it",
+  "never mind",
+  "nevermind",
+  "forget it",
+  "dejalo",
+  "olvidalo",
+  "mejor no",
+  "no quiero",
+]);
+function isCancellation(text: string) {
+  return cancelPhrases.has(stripPolite(text));
+}
+const storageQuestion =
+  /^(?:(?:how much|how many|what(?:'s| is)?|check|show|do i have)\b.*\b(?:storage|disk|space)\b|\b(?:storage|disk space)\b(?:\s+(?:left|free|available))?\??)$/i;
+async function catalogDelivery(db: PoolClient, actor: string, ctx: Context) {
+  if (!ctx.choices?.length) return { pending: false } as { at?: Date; pending: boolean };
+  if (actor === "local")
+    return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
+  if (/^telegram:\d+$/.test(actor) && ctx.choicesMid) {
+    const row = (
+      await db.query("select state,sent_at from telegram_outbox where actor=$1 and mid=$2", [
+        actor,
+        ctx.choicesMid,
+      ])
+    ).rows[0] as { state: string; sent_at: Date | string | null } | undefined;
+    if (row) {
+      if (row.state === "sent" && row.sent_at) return { at: new Date(row.sent_at), pending: false };
+      return { pending: true };
+    }
+  }
+  return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
+}
+async function currentQuestion(
+  db: PoolClient,
+  actor: string,
+  ctx: Context,
+): Promise<QuestionTarget> {
+  const catalog = await catalogDelivery(db, actor, ctx);
+  const intake = await lastDeliveredIntakeQuestion(db, actor);
+  const catalogAt = catalog.at?.getTime();
+  const intakeAt = intake?.deliveredAt.getTime();
+  if (intake && (catalogAt === undefined || (intakeAt as number) > catalogAt))
+    return { kind: "intake", intakeId: intake.intakeId, titleText: intake.titleText };
+  if (catalog.at) return { kind: "catalog" };
+  return undefined;
+}
 
 function mangaTextWithoutTitle(text: string, title: Title) {
   let rest = text;
@@ -217,6 +330,15 @@ export function movieRequest(raw: string): MovieRequest | undefined {
     ...(intent.audioNote ? { audio: intent.audioNote } : {}),
   };
 }
+export const startHelp = [
+  "Media Manager is connected.",
+  instructions,
+  "Try Download Superior Spider-Man 2013 issue 1.",
+  "Try Download Transformers 2007 movie.",
+  "Use /collection Superior Spider-Man 2013 season 1 for read-only missing-unit and upgrade advice.",
+  "Review the offer, then reply yes or cancel.",
+  "Use /status for your requests or ask How much storage do I have?",
+].join("\n");
 export class Requests {
   constructor(
     private state: State,
@@ -343,6 +465,9 @@ export class Requests {
       let result: Reply;
       if (/^\/lookup\b/i.test(raw.trim())) {
         delete ctx.choices;
+        delete ctx.choicesAt;
+        delete ctx.choicesMid;
+        delete ctx.restart;
         if (!found?.length)
           result = {
             text:
@@ -366,10 +491,12 @@ export class Requests {
                 [found],
               )
             ).rows.map((r) => r.data),
+            mid,
           );
-      } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
+      } else result = await this.interpret(db, actor, ctx, raw.trim(), storage, undefined, mid);
       if (lookupError && found?.length) result.text += `\n${lookupError}`;
       if (movieError) result.text += `\n${movieError}`;
+      await promoteIntakeQuestion(db, actor, !!ctx.choices?.length);
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
@@ -382,22 +509,25 @@ export class Requests {
     text: string,
     storage?: string,
     selected?: Title[],
+    mid?: string,
   ): Promise<Reply> {
     if (/^\/(?:un)?follow(?:\s|$)/i.test(text)) return this.monitorBook(db, actor, text);
     if (command.test(text)) return { text: await control(db, actor, text) };
-    if (/^\/(start|help)$/i.test(text))
+    const explicitRequest = requestLead.test(text.trim());
+    if (!explicitRequest && /^\/?(?:start|help|ayuda)[.!?]*$/i.test(text.trim()))
+      return { text: startHelp };
+    if (!explicitRequest && /^(?:hi|hello|hey|hola)[.!?]*$/i.test(text.trim()))
       return {
-        text: [
-          "Media Manager is connected.",
-          instructions,
-          "Try Download xkcd to fetch three real comics from xkcd.com for personal reading.",
-          "Try Download Harbor Lights episode 2 for a generated video.",
-          "Use /collection Harbor Lights season 2 for read-only missing-unit and upgrade advice.",
-          "Review the offer, then reply yes or cancel.",
-          "Use /status for your requests or ask How much storage do I have?",
-        ].join("\n"),
+        text: "Hi. Send Download <title> to request something, or /help for commands.",
       };
-    if (/^\/?(status|what is downloading\??)$/i.test(text)) {
+    if (!explicitRequest && /^(?:thanks|thank you|gracias)[.!?]*$/i.test(text.trim()))
+      return {
+        text: "You're welcome. Send Download <title> whenever you want something else.",
+      };
+    if (
+      !explicitRequest &&
+      /^\/?(?:status|what(?:'s| is|s)? downloading\??)$/i.test(text.trim())
+    ) {
       const rows = (
         await db.query(
           "select distinct t.data->>'name' name,a.season,a.unit,a.state from assets a join titles t on a.title=t.id join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.actor=$1 order by name,a.season,a.unit limit 30",
@@ -410,34 +540,67 @@ export class Requests {
           "No requests yet.",
       };
     }
-    if (/\bstorage\b/i.test(text)) return { text: storage || "Storage unavailable." };
+    if (!explicitRequest && storageQuestion.test(text.trim()))
+      return { text: storage || "Storage unavailable." };
     if (/^stop following/i.test(text) && ctx.current) {
       await db.query("update follows set enabled=false where actor=$1 and title=$2", [
         actor,
         ctx.current,
       ]);
       delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       return { text: "Stopped monitoring." };
     }
-    if (/^(cancel|no)$/i.test(text)) {
+    if (!explicitRequest && isCancellation(text)) {
+      const current = await currentQuestion(db, actor, ctx);
+      delete ctx.restart;
+      if (current?.kind === "intake")
+        return { text: await cancelIntakeQuestion(db, actor, current.intakeId) };
       const offers = ctx.choices ?? [];
       delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       await cancelMangaIntent(db, actor, offers);
       return { text: "Selection cleared." };
     }
-    const yes = text.match(/^(?:yes|confirm)(?:\s+(\d+))?$|^(\d+)$/i);
-    if (yes) {
-      const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
+    const yearChoice = text.match(/^(?:yes|confirm)?\s*(\d+)?\s*((?:18|19|20)\d{2})$/i);
+    if (yearChoice) {
+      const current = await currentQuestion(db, actor, ctx);
+      if (current?.kind === "intake") {
+        const intake = await answerIntakeQuestion(db, actor, yearChoice[1], Number(yearChoice[2]));
+        if (intake) return intake;
+      }
+    }
+    const confirmation = explicitRequest ? undefined : parseConfirmation(text);
+    if (confirmation) {
+      const current = await currentQuestion(db, actor, ctx);
+      if (current?.kind === "intake") {
+        const intake = await answerIntakeQuestion(db, actor, confirmation.number);
+        if (intake) return intake;
+      }
+      if (ctx.restart) {
+        if (confirmation.number !== undefined)
+          return { text: "Reply yes to start it again, or cancel." };
+        const offer = ctx.restart;
+        delete ctx.restart;
+        return this.restart(db, actor, offer);
+      }
+      if (current?.kind !== "catalog")
+        return { text: "Choose a listed number or start a new search." };
+      const pick = confirmation.number || (ctx.choices?.length === 1 ? "1" : "0");
       const offer = ctx.choices?.[Number(pick) - 1];
       if (!offer) return { text: "Choose a listed number or start a new search." };
       delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       ctx.current = offer.id;
       ctx.season = offer.season;
       if (offer.preference) ctx.preference = { ...ctx.preference, ...offer.preference };
       else delete ctx.preference;
-      return this.accept(db, actor, offer);
+      return this.accept(db, actor, offer, ctx);
     }
-    delete ctx.choices;
+    const hadOffer = !!ctx.choices?.length || !!ctx.restart;
     const next = /\bnext season\b/i.test(text);
     const more =
       /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|complete(?: the (?:series|season|run))?|finish(?: the (?:season|series))?)[.!]?$/i.test(
@@ -471,6 +634,15 @@ export class Requests {
           .replace(/^(?:download|get)\s+(?:the\s*)?/i, "")
           .trim();
     const contextual = next || more || ((explicit || one || qualifier) && !clean);
+    const shortReply =
+      !explicitRequest &&
+      !next &&
+      !more &&
+      !explicit &&
+      !one &&
+      !qualifier &&
+      text.trim().length <= 40 &&
+      text.trim().split(/\s+/).filter(Boolean).length <= 4;
     let items =
       selected ??
       (contextual
@@ -513,7 +685,17 @@ export class Requests {
       // but only a successful insert may claim it.
       comicStarted = await recordComicIntake(db, actor, titleText || clean, scope);
     }
-    if (!items.length)
+    if (!items.length) {
+      if (hadOffer && shortReply && !comicStarted)
+        return {
+          text: ctx.restart
+            ? "Reply yes to start it again, or cancel."
+            : "I didn't understand that. Reply yes or a number to confirm, or cancel.",
+        };
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
       return {
         text:
           (contextual
@@ -523,6 +705,11 @@ export class Requests {
               : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.") +
           (comicStarted ? " Discovery started; no download authorized yet." : ""),
       };
+    }
+    delete ctx.choices;
+    delete ctx.choicesAt;
+    delete ctx.choicesMid;
+    delete ctx.restart;
     const choices: Offer[] = [],
       lines: string[] = [];
     let unresolvedLatest: Title | undefined;
@@ -599,7 +786,9 @@ export class Requests {
         } else if (publication) {
           const last = Math.min(publication.through, MANGA_COLLECTION_LIMIT);
           units = Array.from({ length: last }, (_, index) => index + 1);
-          follow = publication.finished === false;
+          follow =
+            publication.finished === false &&
+            !["finished", "cancelled"].includes(titleBookStatus(t));
           if (publication.through > last) truncatedTotal = publication.through;
         } else if (t.finished) {
           units = sample(t, season, true);
@@ -669,7 +858,11 @@ export class Requests {
                 " publication endpoint is unresolved; series intent preserved and no sample was queued."
               : "No matching released units. Check the season or issue.",
       };
+    await holdIntakeQuestions(db, actor);
     ctx.choices = choices;
+    ctx.choicesAt = new Date().toISOString();
+    if (mid) ctx.choicesMid = mid;
+    else delete ctx.choicesMid;
     return {
       text:
         lines.join("\n") +
@@ -774,6 +967,18 @@ export class Requests {
         : status === "unknown"
           ? " Status: unknown; completion is not assumed."
           : "";
+    return this.followBookMonitor(db, actor, t, season, statusNote, complete);
+  }
+  private async followBookMonitor(
+    db: PoolClient,
+    actor: string,
+    t: Title,
+    season: number,
+    statusNote: string,
+    complete = false,
+  ): Promise<Reply> {
+    const key = [actor, t.id, season];
+    const status = titleBookStatus(t);
     await db.query(
       "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
       key,
@@ -857,7 +1062,30 @@ export class Requests {
     ]);
     return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
   }
-  async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
+  private async restart(db: PoolClient, actor: string, offer: RestartOffer): Promise<Reply> {
+    const found = await db.query(
+      "select r.id,t.data from requests r join titles t on t.id=r.title join searches s on s.request=r.id where r.id=$1 and r.actor=$2 and (s.phase in ('cancelled','expired') or s.expires<=now()) for update of s",
+      [offer.request, actor],
+    );
+    const row = found.rows[0] as { id: string; data: Title } | undefined;
+    if (!row) return { text: "That request is no longer available to restart. Start a new search." };
+    const updated = await db.query(
+      "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary='Search restarted.',expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1 and (phase in ('cancelled','expired') or expires<=now()) returning request",
+      [offer.request],
+    );
+    if (!updated.rowCount)
+      return { text: "That request is no longer available to restart. Start a new search." };
+    await db.query("update requests set auto_approve=false where id=$1", [offer.request]);
+    await db.query(
+      "insert into search_log(request,code,detail) values($1,'RESTART','Search restarted from chat.')",
+      [offer.request],
+    );
+    return {
+      request: offer.request,
+      text: label(row.data) + " · searching again · use /searches for progress.",
+    };
+  }
+  async accept(db: PoolClient, actor: string, o: Offer, ctx?: Context): Promise<Reply> {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
     if (o.manga?.scope === "future") {
@@ -891,28 +1119,78 @@ export class Requests {
       : preferenceNotes(o.preference);
     let confirmedRequest: string | undefined;
     if (o.manga) {
-      if (o.manga.scope === "series" && o.follow && o.units.length)
+      if (
+        o.manga.scope === "series" &&
+        o.follow &&
+        o.units.length &&
+        !["finished", "cancelled"].includes(titleBookStatus(t))
+      )
         await startMangaMonitor(db, actor, t, o.season, "existing");
       confirmedRequest = await confirmMangaIntent(db, actor, t.id, o.season, o.manga, scheduled.request);
+    } else if (
+      o.follow &&
+      t.kind === "comic" &&
+      !["finished", "cancelled"].includes(titleBookStatus(t))
+    ) {
+      await this.followBookMonitor(db, actor, t, o.season, "");
     }
+    const summary = assetSummary(scheduled.assets);
     if (!scheduled.units.length) {
       if (scheduled.installed)
         return {
           text:
+            "Already requested. " +
             label(t) +
             " · already in library" +
+            (o.follow ? " Monitoring enabled." : "") +
             notes +
             (scheduled.preferenceUpdated ? " · Preference saved." : ""),
         };
+      const prior = await db.query(
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s on s.request=r.id where r.actor=$1 and r.title=$2 and r.season=$3 and r.units && $4::int[] order by r.created desc,r.id desc limit 1",
+        [actor, t.id, o.season, o.units],
+      );
+      const row = prior.rows[0] as
+        | { id: string; phase?: string | null; expired?: boolean }
+        | undefined;
+      const needsSource =
+        scheduled.assets?.some((asset) => asset.state === "needs_source") ?? false;
+      if (
+        row &&
+        needsSource &&
+        (row.phase === "cancelled" || row.phase === "expired" || row.expired === true)
+      ) {
+        if (ctx) {
+          ctx.restart = { request: row.id, title: t.id, season: o.season, units: o.units };
+          delete ctx.choices;
+          delete ctx.choicesAt;
+          delete ctx.choicesMid;
+        }
+        return {
+          request: row.id,
+          text:
+            label(t) +
+            " · this request was " +
+            (row.phase === "cancelled" ? "cancelled" : "expired") +
+            ". Reply yes to start it again, or cancel.",
+        };
+      }
       return {
-        ...(confirmedRequest ? { request: confirmedRequest } : {}),
+        ...(confirmedRequest ? { request: confirmedRequest } : row?.id ? { request: row.id } : {}),
         text:
           "Already requested." +
+          (summary ? " " + summary.charAt(0).toUpperCase() + summary.slice(1) + "." : "") +
+          (summary ? " " + nextStep(summary) : "") +
           (o.follow ? " Monitoring enabled." : "") +
           notes +
           (scheduled.preferenceUpdated ? " · Preference updated for retry." : ""),
       };
     }
+    const generated = t.generated || isXkcd(t);
+    const state = generated
+      ? "queued"
+      : summary ?? (scheduled.discover ? "searching" : "being processed");
+    const step = generated ? "Use /status for progress." : nextStep(state);
     return {
       request: scheduled.request,
       text:
@@ -920,13 +1198,9 @@ export class Requests {
         " · " +
         scheduled.units.join(", ") +
         " · " +
-        (scheduled.available.length === scheduled.units.length
-          ? "already in library"
-          : t.generated || isXkcd(t)
-            ? "queued"
-            : scheduled.discover
-              ? "searching · use /searches for progress"
-              : "already processing") +
+        (scheduled.available.length === scheduled.units.length ? "already in library" : state) +
+        " · " +
+        step +
         notes,
     };
   }
@@ -937,13 +1211,17 @@ export class Requests {
           "select f.*,t.data from follows f join titles t on t.id=f.title where f.enabled and f.checked<now()-interval '1 hour' and not exists(select 1 from book_monitors m where m.actor=f.actor and m.title=f.title and m.season=f.season) order by checked limit 50 for update of f skip locked",
         )
       ).rows;
-      for (const r of rows)
-        await this.accept(db, r.actor, {
-          id: r.title,
-          season: r.season,
-          units: sample(r.data, r.season, true),
-          follow: true,
-        });
+      for (const r of rows) {
+        const t = r.data as Title;
+        if (t.kind === "comic") await this.followBookMonitor(db, r.actor, t, r.season, "");
+        else
+          await this.accept(db, r.actor, {
+            id: r.title,
+            season: r.season,
+            units: sample(t, r.season, true),
+            follow: true,
+          });
+      }
       return rows.length;
     });
   }

@@ -12,6 +12,7 @@ const standard = [
   "telegram.persistence.isolated",
   "request.live",
   "comic-intake.isolated",
+  "comic-intake-auto.isolated",
   "readiness-video.isolated",
   "readiness-film-transfer.isolated",
 ];

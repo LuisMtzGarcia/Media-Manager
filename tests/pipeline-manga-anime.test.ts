@@ -381,6 +381,8 @@ class MemoryDB {
       this.messages.set(`${String(p[0])}|${String(p[1])}`, this.clone(p[2] as Reply));
       return this.ok([], 1);
     }
+    if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
 
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
       const [actor, title, season] = [String(p[0]), String(p[1]), Number(p[2])];
@@ -501,6 +503,26 @@ class MemoryDB {
       });
       return this.ok([{ id }], 1);
     }
+    if (
+      lower.startsWith(
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s",
+      )
+    ) {
+      const [actor, title, season] = [String(p[0]), String(p[1]), Number(p[2])];
+      const rows = this.requests
+        .filter((row) => row.actor === actor && row.title === title && row.season === season)
+        .slice(-1)
+        .map((row) => {
+          const search = this.searches.get(row.id);
+          return {
+            id: row.id,
+            phase: search?.phase ?? null,
+            expired: search ? search.expires.getTime() <= now.getTime() : false,
+          };
+        });
+      return this.ok(rows);
+    }
+    if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update requests set notified=true where id=$1")) {
       const request = this.requests.find((row) => row.id === String(p[0]));
       if (!request) return this.ok([], 0);
@@ -1059,6 +1081,8 @@ class MemoryDB {
         .map((row) => ({ detail: row.detail }));
       return this.ok(rows);
     }
+    if (lower.startsWith("select now() as now")) return this.ok([{ now: this.now }]);
+    if (lower.startsWith("select o.id from telegram_outbox o")) return this.ok([]);
     if (lower.startsWith("update search_alerts a set sent=now()")) return this.ok([], 0);
     if (lower.startsWith("update search_alerts set sent=now() where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update search_alerts set sent=now() where request=$1")) {
@@ -1114,9 +1138,8 @@ class MemoryDB {
       return this.ok([], count);
     }
     if (
-      lower.startsWith(
-        "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
-      )
+      lower.startsWith("select unit,state") &&
+      lower.includes("from assets where title=$1 and season=$2 and unit=any($3::int[])")
     ) {
       const [title, season, units] = [String(p[0]), Number(p[1]), p[2] as number[]];
       const rows = this.assets
@@ -1124,7 +1147,7 @@ class MemoryDB {
           (asset) => asset.title === title && asset.season === season && units.includes(asset.unit),
         )
         .sort((a, b) => a.unit - b.unit)
-        .map((asset) => ({ unit: asset.unit, state: asset.state }));
+        .map((asset) => ({ unit: asset.unit, state: asset.state, last_error: asset.last_error }));
       return this.ok(rows);
     }
     if (
@@ -1281,7 +1304,11 @@ class MemoryDB {
       asset.last_error = code;
       asset.attempts++;
       asset.state =
-        hold || (asset.attempts >= 4 && !["LOW_SPACE", "VOLUME_OFFLINE"].includes(code))
+        hold ||
+        (asset.attempts >= 4 &&
+          !["LOW_SPACE", "VOLUME_OFFLINE", "SCAN_PENDING", "KOMGA_HTTP", "JELLY_HTTP"].includes(
+            code,
+          ))
           ? "held"
           : "retry";
       asset.retry_at = new Date(now.getTime() + 10000 * 2 ** Math.min(asset.attempts - 1, 6));
@@ -3177,4 +3204,63 @@ test("deliver completes verified film, TV, anime, comic, manga and covered searc
   assert.match(db.notices.get(childReq) ?? "", /available/);
   await pipeline.deliver();
   assert.equal(db.notices.size, 6);
+});
+
+test("temporary library scan failures keep retrying instead of holding", { timeout: 30000 }, async (t) => {
+  const files = new Map<string, Buffer>();
+  const { db, state, storage, pipeline } = runtime(t, files);
+  const title: Title = {
+    id: "manga-temporary-scan",
+    name: "Temporary Scan",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+  };
+  await state.tx((client) => state.put(client, title));
+  const book = await generateBook(
+    { ...catalog[1], id: "demo-manga", name: title.name, year: title.year, generated: true },
+    1,
+  );
+  const name = "temporary-scan-c001.cbz";
+  files.set(join(storage.root, "Downloads", "Complete", name), book);
+  const id = "00000000-0000-4000-8000-000000000099";
+  db.assets.push({
+    id,
+    title: title.id,
+    season: 1,
+    unit: 1,
+    state: "queued",
+    attempts: 0,
+    retry_at: db.now,
+    bytes: 0,
+    hash: null,
+    filename: null,
+    report: null,
+    changed: db.now,
+    last_error: null,
+    covered_by: null,
+  });
+  db.sources.push({
+    asset: id,
+    hash: digest(book),
+    source_name: name,
+    size_bytes: String(book.length),
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
+  pipeline.library.verify = async () => {
+    throw Error("SCAN_PENDING");
+  };
+  for (let i = 0; i < 4; i++) {
+    const asset = db.assetById(id);
+    assert.ok(asset);
+    asset.state = "queued";
+    asset.retry_at = db.now;
+    await assert.rejects(pipeline.process(id), /SCAN_PENDING/);
+  }
+  const asset = db.assetById(id);
+  assert.ok(asset);
+  assert.equal(asset.last_error, "SCAN_PENDING");
+  assert.equal(asset.state, "retry");
 });

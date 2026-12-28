@@ -14,6 +14,7 @@ class ScheduleDb {
   assets = new Map<string, { unit: number; state: string }>();
   searches = new Map<string, { request: string; enabled: boolean }>();
   events: { trace: string; code: string }[] = [];
+  queries: string[] = [];
   private nextRequest = 0;
 
   private ok(rows: unknown[] = [], rowCount = rows.length) {
@@ -26,6 +27,7 @@ class ScheduleDb {
 
   async query(sqlText: string, params: unknown[] = []) {
     const sql = sqlText.replace(/\s+/g, " ").trim();
+    this.queries.push(sql);
     const lower = sql.toLowerCase();
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing")) {
       if (!this.follows.has(this.key(params)))
@@ -84,9 +86,8 @@ class ScheduleDb {
       return this.ok([], count);
     }
     if (
-      lower.startsWith(
-        "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
-      )
+      lower.startsWith("select unit,state") &&
+      lower.includes("from assets where title=$1 and season=$2 and unit=any($3::int[])")
     ) {
       const [id, season, units] = [
         String(params[0]),
@@ -96,7 +97,7 @@ class ScheduleDb {
       const rows = units
         .map((unit) => this.assets.get([id, season, unit].join("|")))
         .filter((row): row is { unit: number; state: string } => !!row)
-        .map((row) => ({ unit: row.unit, state: row.state }))
+        .map((row) => ({ unit: row.unit, state: row.state, last_error: null }))
         .sort((a, b) => a.unit - b.unit);
       return this.ok(rows);
     }
@@ -123,7 +124,7 @@ class ScheduleDb {
 }
 
 for (const state of ["held", "prestaged"]) {
-  test(`scheduleUnits creates a discovery-only search when an existing ${state} asset blocks the insert`, async () => {
+  test(`scheduleUnits reports an existing ${state} asset without creating a search`, async () => {
     const db = new ScheduleDb();
     db.assets.set("absolute|1|1", { unit: 1, state });
     const result = await scheduleUnits(
@@ -135,16 +136,84 @@ for (const state of ["held", "prestaged"]) {
       true,
       false,
     );
-    assert.equal(result.discover, true);
+    assert.equal(result.discover, false);
     assert.equal(result.status, "needs_source");
     assert.deepEqual(result.units, [1]);
-    assert.equal(db.searches.size, 1);
-    const search = db.searches.get(result.request as string);
-    assert.ok(search);
-    assert.equal(search.enabled, false);
+    assert.deepEqual(result.assets, [{ unit: 1, state, last_error: null }]);
+    assert.equal(db.searches.size, 0);
     assert.deepEqual(db.events, [{ trace: result.request, code: "CONFIRMED" }]);
   });
 }
+
+for (const state of ["queued", "running", "retry", "published", "covered"]) {
+  test(`scheduleUnits reports an existing ${state} asset without creating a search`, async () => {
+    const db = new ScheduleDb();
+    db.assets.set("absolute|1|1", { unit: 1, state });
+    const result = await scheduleUnits(
+      db as unknown as PoolClient,
+      title,
+      "local",
+      1,
+      [1],
+      true,
+      false,
+    );
+    assert.equal(result.discover, false);
+    assert.deepEqual(result.assets, [{ unit: 1, state, last_error: null }]);
+    assert.equal(db.searches.size, 0);
+  });
+}
+
+test("scheduleUnits creates a search for needs_source and mixed available/needs_source units", async () => {
+  const db = new ScheduleDb();
+  db.assets.set("absolute|1|1", { unit: 1, state: "available" });
+  db.assets.set("absolute|1|2", { unit: 2, state: "needs_source" });
+  const result = await scheduleUnits(
+    db as unknown as PoolClient,
+    title,
+    "local",
+    1,
+    [1, 2],
+    true,
+    false,
+  );
+  assert.equal(result.discover, true);
+  assert.deepEqual(result.available, [1]);
+  assert.deepEqual(result.assets, [
+    { unit: 1, state: "available", last_error: null },
+    { unit: 2, state: "needs_source", last_error: null },
+  ]);
+  assert.equal(db.searches.size, 1);
+  assert.equal(db.searches.get(result.request as string)?.enabled, false);
+});
+
+test("scheduleUnits creates a search for a newly inserted needs_source asset", async () => {
+  const db = new ScheduleDb();
+  const result = await scheduleUnits(
+    db as unknown as PoolClient,
+    title,
+    "local",
+    1,
+    [1],
+    true,
+    true,
+  );
+  assert.equal(result.discover, true);
+  assert.equal(db.searches.size, 1);
+  assert.equal(db.searches.get(result.request as string)?.enabled, true);
+});
+
+test("scheduleUnits asset queries order units explicitly", async () => {
+  const db = new ScheduleDb();
+  await scheduleUnits(db as unknown as PoolClient, title, "local", 1, [1], true, false);
+  db.follows.set("absolute|1|1", { requested: [1], enabled: false });
+  await scheduleUnits(db as unknown as PoolClient, title, "local", 1, [1], true, false);
+  const assetQueries = db.queries.filter((sql) =>
+    sql.toLowerCase().startsWith("select unit,state"),
+  );
+  assert.equal(assetQueries.length, 2);
+  for (const sql of assetQueries) assert.match(sql, /order by unit\b/i);
+});
 
 test("scheduleUnits keeps available assets out of discovery and never enables acquisition", async () => {
   const db = new ScheduleDb();
