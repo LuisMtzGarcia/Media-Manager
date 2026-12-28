@@ -43,6 +43,7 @@ type Search = Target & {
   attempt: number;
   phase: string;
   enabled: boolean;
+  disabled?: boolean;
   revision: number;
   summary: string;
   expired: boolean;
@@ -207,6 +208,11 @@ export const VERIFIED_UNIT_SQL = `exists(
           ))
     )
 )`;
+// Only searches the user explicitly disabled with /unacquire are skipped.
+// Never-enabled searches (the default for ordinary confirmed requests) still
+// run discovery without acquiring anything.
+const userDisabledSql = (alias: string) =>
+  `exists(select 1 from search_log l where l.request=${alias}.request and l.code='ACQUISITION_DISABLED')`;
 export class Searches {
   constructor(
     readonly state: State,
@@ -220,7 +226,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        "select request from searches where phase in ('waiting','searching','transferring','review','processing') and enabled and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
+        `select request from searches where phase in ('waiting','searching','transferring','review','processing') and (searches.enabled or not ${userDisabledSql("searches")}) and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20`,
       )
     ).rows as { request: string }[];
   }
@@ -274,7 +280,7 @@ export class Searches {
   private async current(id: string): Promise<Search | undefined> {
     const row = (
       await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(
-        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference,r.auto_approve from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())",
+        `select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference,r.auto_approve,${userDisabledSql("s")} as disabled from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())`,
         [id],
       )
     ).rows[0];
@@ -1242,7 +1248,7 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
-      if (!s.enabled && s.phase !== "processing") {
+      if (!s.enabled && s.phase !== "processing" && s.disabled) {
         return await this.set(
           s,
           "review",
