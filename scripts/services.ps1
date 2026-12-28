@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 $url='https://get.enterprisedb.com/postgresql/postgresql-17.12-4-windows-x64-binaries.zip'

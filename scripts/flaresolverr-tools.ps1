@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 $zip='.tools/flaresolverr_3.5.2.zip'

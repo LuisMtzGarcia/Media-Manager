@@ -1,6 +1,7 @@
 # Thin front end: scripts/readiness.cjs owns all PG lifecycle. Prefers an
 # explicitly supplied -ToolsRoot, then this checkout's local .tools; no master
 # env script, no cwd dependence, no shared state.
+[CmdletBinding()]
 param([string]$ToolsRoot, [switch]$Keep, [string[]]$Tests)
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot/..").Path

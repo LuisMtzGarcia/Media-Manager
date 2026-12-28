@@ -1,6 +1,7 @@
 # Optional, explicit managed Komga LAN relay.
 # Dot-sourcing defines functions only. Default invocation starts or adopts the fixed relay;
 # -Stop stops only the verified managed relay. No firewall or router settings are changed.
+[CmdletBinding()]
 param([switch]$Stop)
 $ErrorActionPreference='Stop'
 if(-not (Get-Command Get-RecoveryField -ErrorAction SilentlyContinue)){

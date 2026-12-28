@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 if(!(Test-Path '.tools/FlareSolverr/flaresolverr/flaresolverr.exe')){& "$PSScriptRoot\flaresolverr-tools.ps1"}

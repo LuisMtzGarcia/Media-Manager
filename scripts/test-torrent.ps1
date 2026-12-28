@@ -1,4 +1,6 @@
 # Only for an isolated test with generated data. No public swarm or trackers.
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"

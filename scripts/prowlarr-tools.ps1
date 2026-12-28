@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 $zip='.tools/Prowlarr.3.1.0.5799.zip'

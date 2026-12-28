@@ -2,6 +2,8 @@
 # Running this script directly shows read-only bounded status and explicit actions.
 # Dot-sourcing defines functions only; it does not probe, open or change anything.
 
+[CmdletBinding()]
+param()
 if(-not (Get-Command Test-RecoveryHttpStatus -ErrorAction SilentlyContinue)){
     . "$PSScriptRoot\service-recovery.ps1"
 }

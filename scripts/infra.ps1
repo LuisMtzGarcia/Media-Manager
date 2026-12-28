@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param([switch]$Stop)
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."

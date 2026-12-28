@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 $msi=Join-Path $PWD '.tools\7z2606-x64.msi'

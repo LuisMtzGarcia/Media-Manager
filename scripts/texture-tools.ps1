@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 $tools=(Resolve-Path "$PSScriptRoot\..\.tools").Path
 $installer=Join-Path $tools 'KTX-Software-4.4.2-Windows-x64.exe'

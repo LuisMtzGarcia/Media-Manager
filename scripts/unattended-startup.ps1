@@ -5,6 +5,7 @@
 # -Run is the non-interactive launcher: bounded volume verification, then idempotent
 # service startup with bounded retries. The Komga LAN relay stays off unless
 # -IncludeKomgaRelay is explicitly passed (and stored in the task arguments).
+[CmdletBinding()]
 param(
     [switch]$Install,
     [switch]$Uninstall,

@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param([switch]$Motion, [switch]$Store)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot\volume.ps1" | Out-Null

@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param([switch]$Enroll)
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."

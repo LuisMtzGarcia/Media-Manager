@@ -4,6 +4,7 @@
 # caller's console, shell or job object. A short-lived WMI-launched broker sets
 # up working directory, explicit environment and log redirection, writes the
 # child PID handshake and exits; the service child keeps running detached.
+[CmdletBinding()]
 param([string]$Broker=$null)
 $ErrorActionPreference='Stop'
 $script:DetachedLaunchBrokerPath=Join-Path $PSScriptRoot 'detached-launch.ps1'

@@ -1,3 +1,5 @@
+[CmdletBinding()]
+param()
 $ErrorActionPreference='Stop'
 $tools=(Resolve-Path "$PSScriptRoot\..\.tools").Path
 $name='blender-5.2.5-windows-x64'

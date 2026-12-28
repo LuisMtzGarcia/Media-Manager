@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$BundleRoot,
   [switch]$BooksOnly
