@@ -156,6 +156,18 @@ class MemoryDB {
     sent?: Date;
   }[] = [];
   readonly notices = new Map<string, string>();
+  readonly outbox = new Map<
+    string,
+    {
+      actor: string;
+      mid: string;
+      update_id: number;
+      body: string;
+      state: string;
+      attempts: number;
+      next_attempt: Date;
+    }
+  >();
   readonly events: { trace?: string; code: string; provider?: string }[] = [];
   readonly statements: { sql: string; params: unknown[] }[] = [];
   private nextLog = 0;
@@ -452,10 +464,47 @@ class MemoryDB {
       request.notified = true;
       return this.ok([], 1);
     }
+    if (lower.startsWith("update requests set next_notice=now()+interval '60 seconds' where id=$1")) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      if (!request) return this.ok([], 0);
+      request.next_notice = new Date(now.getTime() + 60_000);
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update requests set next_notice=now() where id=$1 and not notified")) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      if (!request || request.notified) return this.ok([], 0);
+      request.next_notice = now;
+      return this.ok([], 1);
+    }
+    if (
+      lower.startsWith(
+        "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
+      )
+    ) {
+      const key = String(p[0]) + "|" + String(p[1]);
+      if (!this.outbox.has(key))
+        this.outbox.set(key, {
+          actor: String(p[0]),
+          mid: String(p[1]),
+          update_id: 0,
+          body: String(p[2]),
+          state: "pending",
+          attempts: 0,
+          next_attempt: now,
+        });
+      return this.ok([], 1);
+    }
     if (
       lower.startsWith("update requests set notice_attempts=notice_attempts+1,next_notice=now()+") &&
       lower.includes("where id=$1")
     ) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      if (request && !request.notified) {
+        request.notice_attempts++;
+        request.next_notice = new Date(
+          now.getTime() + 15_000 * 2 ** Math.min(request.notice_attempts - 1, 7),
+        );
+      }
       return this.ok([], 1);
     }
     if (
@@ -2604,10 +2653,12 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   (pipeline as unknown as { notify?: Notify }).notify = notify;
 
   await pipeline.deliver();
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].actor, "telegram:reader");
+  assert.equal(sent.length, 0, "Telegram notices are queued in the durable outbox");
+  const outbox = () => [...db.outbox.values()];
+  assert.equal(outbox().length, 1);
+  assert.equal(outbox()[0].actor, "telegram:reader");
   assert.equal(
-    sent[0].text,
+    outbox()[0].body,
     "Partial Lanterns (2024) partially available · new 1 · readable 1 · gaps 2, 3",
   );
   assert.equal(db.requests[0].notified, false);
@@ -2616,7 +2667,7 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
 
   await pipeline.deliver();
   await pipeline.deliver();
-  assert.equal(sent.length, 1);
+  assert.equal(outbox().length, 1);
 
   const restarted = Object.assign(Object.create(Pipeline.prototype) as Pipeline, {
     state,
@@ -2626,26 +2677,99 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
     queue: pipeline.queue,
   });
   await restarted.deliver();
-  assert.equal(sent.length, 1);
+  assert.equal(outbox().length, 1);
 
   const second = db.asset(manga.id, 1, 2);
   assert.ok(second);
   second.state = "available";
   await restarted.deliver();
-  assert.equal(sent.length, 2);
+  assert.equal(outbox().length, 2);
   assert.equal(
-    sent[1].text,
+    outbox()[1].body,
     "Partial Lanterns (2024) partially available · new 2 · readable 1, 2 · gaps 3",
   );
   assert.equal(db.requests[0].notified, false);
   await restarted.deliver();
-  assert.equal(sent.length, 2);
+  assert.equal(outbox().length, 2);
 
   const third = db.asset(manga.id, 1, 3);
   assert.ok(third);
   third.state = "available";
   await pipeline.deliver();
-  assert.equal(sent.length, 3);
-  assert.equal(sent[2].text, "Partial Lanterns (2024) available · 1, 2, 3");
+  assert.equal(outbox().length, 3);
+  assert.equal(outbox()[2].body, "Partial Lanterns (2024) available · 1, 2, 3");
   assert.equal(db.requests[0].notified, true);
+});
+
+test("deliver skips unconfigured Telegram without losing notices and verifies outside transactions", async (t) => {
+  const { db, storage, state, pipeline } = runtime(t, new Map<string, Buffer>());
+  const manga: Title = {
+    id: "manga-notify",
+    name: "Notify Lanterns",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+  };
+  await state.tx((client) => state.put(client, manga));
+  const requestId = "00000000-0000-4000-8000-000000000102";
+  db.requests.push({
+    id: requestId,
+    actor: "telegram:reader",
+    title: manga.id,
+    season: 1,
+    units: [1],
+    created: db.now,
+    notified: false,
+    next_notice: db.now,
+    notice_attempts: 0,
+  });
+  db.assets.push({
+    id: crypto.randomUUID(),
+    title: manga.id,
+    season: 1,
+    unit: 1,
+    state: "available",
+    attempts: 0,
+    retry_at: db.now,
+    bytes: 0,
+    hash: null,
+    filename: null,
+    report: null,
+    changed: db.now,
+    last_error: null,
+    covered_by: null,
+  });
+  let verifyCalls = 0;
+  let inTx = 0;
+  const originalTx = state.tx.bind(state);
+  state.tx = async <T>(fn: (db: PoolClient) => Promise<T>): Promise<T> => {
+    inTx++;
+    try {
+      return await originalTx(fn);
+    } finally {
+      inTx--;
+    }
+  };
+  const originalVerify = storage.verify.bind(storage);
+  storage.verify = async () => {
+    assert.equal(inTx, 0, "verification must run outside a transaction");
+    verifyCalls++;
+    return originalVerify();
+  };
+
+  await pipeline.deliver("all");
+  assert.equal(verifyCalls, 0, "no token skips Telegram verification");
+  assert.equal(db.outbox.size, 0);
+  assert.equal(db.requests[0].notified, false);
+
+  (pipeline as unknown as { notify?: Notify }).notify = async () => {
+    throw Error("DIRECT_SEND");
+  };
+  await pipeline.deliver("all");
+  assert.equal(verifyCalls, 1);
+  assert.equal(db.outbox.size, 1);
+  assert.equal(db.requests[0].notified, true);
+  await pipeline.deliver("all");
+  assert.equal(verifyCalls, 1, "queued notice is not re-verified");
+  assert.equal(db.outbox.size, 1);
 });

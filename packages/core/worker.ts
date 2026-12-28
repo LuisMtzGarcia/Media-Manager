@@ -299,136 +299,158 @@ export class Pipeline {
   async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
     await suppressStalePostAlerts(this.state);
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
+    if (!this.notify && channel !== "local") channel = "local";
     const pending = (
       await this.state.pool.query(
         "select id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%')) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
         [channel],
       )
     ).rows;
-    for (const { id } of pending)
-      await this.state
-        .tx(async (db) => {
-          const r = (
+    for (const { id } of pending) {
+      try {
+        const r = await this.state.tx(async (db) => {
+          const row = (
             await db.query(
               "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
               [id],
             )
           ).rows[0];
-          if (!r) return;
-          await this.storage.verify();
-          if (!r.data.generated && !["comic", "manga"].includes(r.data.kind)) {
-            const approved = await db.query(
-              "select a.id,a.season,a.unit,a.filename,a.hash,s.hash approved_hash,s.evidence from assets a join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3)",
-              [r.title, r.season, r.units],
-            );
-            if (approved.rowCount !== r.units.length) throw Error("NEEDS_SOURCE");
-            for (const a of approved.rows)
-              await verifyPublishedTracks(this.storage, { ...a, data: r.data }, a.filename, a.hash, {
-                hash: a.approved_hash,
-                evidence: a.evidence,
-              });
-          }
-          let body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
-          const requestedAudio = normalizeMovieAudio(r.audio_preference);
-          if (requestedAudio && r.data.kind === "movie") {
-            const reports = await db.query(
-              "select report from assets where title=$1 and season=$2 and unit=any($3)",
-              [r.title, r.season, r.units],
-            );
-            const probed = reports.rows.flatMap((row) =>
-              probedAudioLanguages(
-                row.report as { audio?: Array<{ language?: string }> } | null | undefined,
-              ),
-            );
-            const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
-            if (audio.state !== "none") body += " · Audio preference: " + audio.label;
-          }
-          if (r.actor !== "local") {
-            if (!this.notify) return;
-            await this.notify(r.actor, body, id);
-          }
+          if (!row) return undefined;
+          await db.query("update requests set next_notice=now()+interval '60 seconds' where id=$1", [
+            id,
+          ]);
+          return row;
+        });
+        if (!r) continue;
+        await this.storage.verify();
+        if (!r.data.generated && !["comic", "manga"].includes(r.data.kind)) {
+          const approved = await this.state.pool.query(
+            "select a.id,a.season,a.unit,a.filename,a.hash,s.hash approved_hash,s.evidence from assets a join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3)",
+            [r.title, r.season, r.units],
+          );
+          if (approved.rowCount !== r.units.length) throw Error("NEEDS_SOURCE");
+          for (const a of approved.rows)
+            await verifyPublishedTracks(this.storage, { ...a, data: r.data }, a.filename, a.hash, {
+              hash: a.approved_hash,
+              evidence: a.evidence,
+            });
+        }
+        let body = r.data.name + " (" + r.data.year + ") available · " + r.units.join(", ");
+        const requestedAudio = normalizeMovieAudio(r.audio_preference);
+        if (requestedAudio && r.data.kind === "movie") {
+          const reports = await this.state.pool.query(
+            "select report from assets where title=$1 and season=$2 and unit=any($3)",
+            [r.title, r.season, r.units],
+          );
+          const probed = reports.rows.flatMap((row) =>
+            probedAudioLanguages(
+              row.report as { audio?: Array<{ language?: string }> } | null | undefined,
+            ),
+          );
+          const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
+          if (audio.state !== "none") body += " · Audio preference: " + audio.label;
+        }
+        await this.state.tx(async (db) => {
           await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
             id,
             body,
           ]);
+          if (r.actor !== "local")
+            await db.query(
+              "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
+              [r.actor, "notice:" + id, body],
+            );
           await db.query(
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
             [id],
           );
           await db.query("update requests set notified=true where id=$1", [id]);
           await db.query("insert into events(trace,code) values($1,'NOTIFIED')", [id]);
-        })
-        .catch(async () => {
-          await this.state.pool.query(
-            "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
-            [id],
-          );
-          await this.state.event("NOTIFICATION_FAILED", id, "messaging");
         });
+      } catch {
+        await this.state.pool.query(
+          "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
+          [id],
+        );
+        await this.state.event("NOTIFICATION_FAILED", id, "messaging");
+      }
+    }
     const partial = (
       await this.state.pool.query(
         "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
         [channel],
       )
     ).rows;
-    for (const { id } of partial)
-      await this.state
-        .tx(async (db) => {
-          const r = (
+    for (const { id } of partial) {
+      try {
+        const r = await this.state.tx(async (db) => {
+          const row = (
             await db.query(
               "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) for update of r skip locked",
               [id],
             )
           ).rows[0];
-          if (!r) return;
-          const rows = (
-            await db.query(
-              "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
-              [r.title, r.season, r.units],
-            )
-          ).rows as { unit: number; state: string }[];
-          const available = rows
-            .filter((row) => row.state === "available")
-            .map((row) => Number(row.unit))
-            .sort((a, b) => a - b);
-          const gaps = (r.units as number[])
-            .filter((unit) => !available.includes(unit))
-            .sort((a, b) => a - b);
-          if (available.length === 0 || gaps.length === 0) return;
-          const prior = (
-            await db.query(
-              "select code from events where trace=$1 and code like 'PARTIAL_NOTIFIED:%' order by id desc limit 1",
-              [id],
-            )
-          ).rows[0];
-          const announced = prior
-            ? new Set(
-                String(prior.code)
-                  .slice("PARTIAL_NOTIFIED:".length)
-                  .split(",")
-                  .filter(Boolean)
-                  .map(Number),
-              )
-            : new Set<number>();
-          const fresh = available.filter((unit) => !announced.has(unit));
-          if (fresh.length === 0) return;
-          const body =
-            `${r.data.name} (${r.data.year}) partially available · new ${fresh.join(", ")}` +
-            ` · readable ${available.join(", ")} · gaps ${gaps.join(", ")}`;
-          if (r.actor !== "local") {
-            if (!this.notify) return;
-            await this.notify(r.actor, body, id);
-          }
-          const coverage = `PARTIAL_NOTIFIED:${available.join(",")}`;
-          await db.query("insert into events(trace,code) values($1,$2)", [id, coverage]);
-        })
-        .catch(async () => {
-          await this.state.pool.query(
-            "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
-            [id],
-          );
-          await this.state.event("NOTIFICATION_FAILED", id, "messaging");
+          if (!row) return undefined;
+          await db.query("update requests set next_notice=now()+interval '60 seconds' where id=$1", [
+            id,
+          ]);
+          return row;
         });
+        if (!r) continue;
+        const rows = (
+          await this.state.pool.query(
+            "select unit,state from assets where title=$1 and season=$2 and unit=any($3::int[])",
+            [r.title, r.season, r.units],
+          )
+        ).rows as { unit: number; state: string }[];
+        const available = rows
+          .filter((row) => row.state === "available")
+          .map((row) => Number(row.unit))
+          .sort((a, b) => a - b);
+        const gaps = (r.units as number[])
+          .filter((unit) => !available.includes(unit))
+          .sort((a, b) => a - b);
+        if (available.length === 0 || gaps.length === 0) continue;
+        const prior = (
+          await this.state.pool.query(
+            "select code from events where trace=$1 and code like 'PARTIAL_NOTIFIED:%' order by id desc limit 1",
+            [id],
+          )
+        ).rows[0];
+        const announced = prior
+          ? new Set(
+              String(prior.code)
+                .slice("PARTIAL_NOTIFIED:".length)
+                .split(",")
+                .filter(Boolean)
+                .map(Number),
+            )
+          : new Set<number>();
+        const fresh = available.filter((unit) => !announced.has(unit));
+        if (fresh.length === 0) continue;
+        const body =
+          `${r.data.name} (${r.data.year}) partially available · new ${fresh.join(", ")}` +
+          ` · readable ${available.join(", ")} · gaps ${gaps.join(", ")}`;
+        const coverage = `PARTIAL_NOTIFIED:${available.join(",")}`;
+        await this.state.tx(async (db) => {
+          if (r.actor !== "local")
+            await db.query(
+              "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
+              [r.actor, "partial:" + id + ":" + available.join(","), body],
+            );
+          await db.query("insert into events(trace,code) values($1,$2)", [id, coverage]);
+          await db.query("update requests set next_notice=now() where id=$1 and not notified", [
+            id,
+          ]);
+        });
+      } catch {
+        await this.state.pool.query(
+          "update requests set notice_attempts=notice_attempts+1,next_notice=now()+interval '15 seconds'*power(2,least(notice_attempts,7)) where id=$1 and not notified",
+          [id],
+        );
+        await this.state.event("NOTIFICATION_FAILED", id, "messaging");
+      }
+    }
   }
   async run(once: boolean) {
     const acquisition = new Acquisition(this.state, this.storage);
