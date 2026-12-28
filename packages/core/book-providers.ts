@@ -640,11 +640,11 @@ function checkDownloadStatus(response: Response) {
   if (response.status === 401 || response.status === 403) throw Error("PROVIDER_AUTH");
 }
 
-function declaredLength(response: Response): number {
+function declaredLength(response: Response): number | undefined {
   const declared = response.headers.get("content-length");
-  const invalid = declared === null || !/^\d+$/.test(declared);
-  const length = invalid ? Number.NaN : Number(declared);
-  if (invalid || !Number.isSafeInteger(length) || length < 1) {
+  if (declared === null) return undefined;
+  const length = /^\d+$/.test(declared) ? Number(declared) : Number.NaN;
+  if (!Number.isSafeInteger(length) || length < 1) {
     void response.body?.cancel().catch(() => undefined);
     throw Error("BAD_MAGIC_NO_LENGTH");
   }
@@ -960,16 +960,26 @@ export async function downloadBookMirrorLink(
       resume = undefined;
     }
     const total = declaredLength(response);
-    capacity((await storage.verify()).free, total * 3);
-    const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
-    if (legacy) {
-      await discard(response);
-      onProgress(total);
-      return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
+    let limit: number | undefined;
+    if (total !== undefined) {
+      capacity((await storage.verify()).free, total * 3);
+      const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
+      if (legacy) {
+        await discard(response);
+        onProgress(total);
+        return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
+      }
+    } else {
+      const free = (await storage.verify()).free;
+      capacity(free, 0);
+      const minFree = Number(process.env.MIN_FREE_GIB ?? 20) * 2 ** 30;
+      const safe = free - minFree;
+      if (!Number.isSafeInteger(safe) || safe < 1) throw Error("LOW_SPACE");
+      limit = Math.min(128 * 2 ** 30, safe);
     }
     const validator = responseValidator(response);
-    const token = partialToken(validator, options.expectedSha256);
-    const resumable = token !== undefined;
+    const token = total === undefined ? undefined : partialToken(validator, options.expectedSha256);
+    const resumable = total !== undefined && token !== undefined;
     const part =
       resumable && token
         ? join(dir, baseKey + "." + total + "." + token + ".part")
@@ -982,14 +992,14 @@ export async function downloadBookMirrorLink(
       response,
       options.signal,
       onProgress,
-      total,
+      total ?? limit,
       resumable,
     );
     if (count < 1) {
       await unlink(part).catch(() => undefined);
       throw Error("BAD_MAGIC_WRONG_TYPE");
     }
-    if (count !== total) {
+    if (total !== undefined && count !== total) {
       if (!resumable) await unlink(part).catch(() => undefined);
       throw Error("INTERRUPTED");
     }

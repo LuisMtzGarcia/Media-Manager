@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -140,11 +140,11 @@ test("mirror failures record safe reason codes without URLs", async () => {
         /BAD_MAGIC_HTML/,
       ],
       [
-        "no length",
+        "invalid length",
         () =>
           new Response(Buffer.from("PK\x03\x04synthetic"), {
             status: 200,
-            headers: { "content-type": "application/zip" },
+            headers: { "content-type": "application/zip", "content-length": "abc" },
           }),
         /BAD_MAGIC_NO_LENGTH/,
       ],
@@ -174,6 +174,84 @@ test("mirror failures record safe reason codes without URLs", async () => {
         },
       );
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("chunked archives without Content-Length are accepted with a size limit and full validation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-chunked-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    const mirror = {
+      kind: "link" as const,
+      provider: "direct" as const,
+      url: "https://files.example.test/book.cbz",
+    };
+    const chunked = (data: Buffer, headers: Record<string, string> = {}) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(Uint8Array.from(data));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/zip", ...headers } },
+      );
+    const zip = Buffer.from("PK\x03\x04synthetic");
+    const downloaded = await downloadBookMirrorLink(
+      (async () => chunked(zip)) as unknown as typeof fetch,
+      storage,
+      mirror,
+      { signal: new AbortController().signal, resolver: publicResolver },
+    );
+    assert.equal(downloaded.data.equals(zip), true);
+    assert.equal(downloaded.cbr, undefined);
+    const rar = Buffer.concat([Buffer.from("526172211a0700", "hex"), Buffer.from("synthetic")]);
+    const cbr = await downloadBookMirrorLink(
+      (async () => chunked(rar, { "content-type": "application/octet-stream" })) as unknown as typeof fetch,
+      storage,
+      mirror,
+      { signal: new AbortController().signal, resolver: publicResolver },
+    );
+    assert.equal(cbr.cbr, true);
+    assert.ok(cbr.path);
+    await rm(cbr.path, { force: true });
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () => chunked(Buffer.from("<html>wait</html>"), { "content-type": "text/html" })) as unknown as typeof fetch,
+        storage,
+        mirror,
+        { signal: new AbortController().signal, resolver: publicResolver },
+      ),
+      /BAD_MAGIC_HTML/,
+    );
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () => chunked(Buffer.from("not an archive"))) as unknown as typeof fetch,
+        storage,
+        mirror,
+        { signal: new AbortController().signal, resolver: publicResolver },
+      ),
+      /BAD_MAGIC_WRONG_TYPE/,
+    );
+    const tight = {
+      verify: async () => ({ free: 20 * 2 ** 30 + 100, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () => chunked(Buffer.alloc(200, 0x50))) as unknown as typeof fetch,
+        tight,
+        mirror,
+        { signal: new AbortController().signal, resolver: publicResolver },
+      ),
+      /SIZE_LIMIT/,
+    );
+    assert.deepEqual(await readdir(root), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
