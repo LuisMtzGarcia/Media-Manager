@@ -20,7 +20,8 @@ import {
 } from "./manga";
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
-import { journal, telegramActorPattern, telegramVideoEligible } from "./controls";
+import { journal, telegramVideoEligible } from "./controls";
+import { hasApprovalRights } from "./owner-channels";
 import { ACTIVE_TRANSFER_SQL, isActiveStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import {
@@ -496,7 +497,7 @@ export class Searches {
       )
     ).rows.filter((row) => storedSeedsConfirmed(row.release));
     const oneTime = new Map<string, { unit: number }>();
-    if (telegramActorPattern.test(s.actor)) {
+    if (await hasApprovalRights(this.state.pool, s.actor)) {
       for (const row of choices) {
         if (!row.accepted || row.release?.grant) continue;
         const target = {

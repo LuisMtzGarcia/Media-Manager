@@ -89,6 +89,11 @@ class MemoryState {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const lower = sql.toLowerCase();
     const p = params;
+    if (lower.startsWith("select 1 from owner_channels")) {
+      const actor = String(p[0]);
+      const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
+      return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
+    }
     if (lower.startsWith("insert into conversations")) {
       const actor = String(p[0]);
       if (!this.conversations.has(actor)) this.conversations.set(actor, {});

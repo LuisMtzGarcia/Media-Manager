@@ -114,6 +114,11 @@ class MemoryState {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const lower = sql.toLowerCase();
     const p = params;
+    if (lower.startsWith("select 1 from owner_channels")) {
+      const actor = String(p[0]);
+      const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
+      return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
+    }
     if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
     if (lower.startsWith("select request from searches where phase in")) {
@@ -333,6 +338,8 @@ class MemoryState {
       return this.ok(rows);
     }
     if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (lower.startsWith("update requests set auto_approve=false,auto_approve_basis=null where id=$1"))
+      return this.ok([], 1);
     if (lower.startsWith("update discoveries set rejected=true,reject_source='auto'")) {
       const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
       if (!row) return this.ok([], 0);

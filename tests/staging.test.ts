@@ -164,6 +164,11 @@ class MemoryDB {
     const low = sql.toLowerCase();
     this.queries.push(sql);
     if (/s\.(?:units|actor)\b/i.test(sql)) throw Error("WRONG_OWNER_SOURCE");
+    if (low.startsWith("select 1 from owner_channels")) {
+      const actor = String(params[0]);
+      const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
+      return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
+    }
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(this.selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
       return this.ok(
@@ -333,6 +338,8 @@ class MemoryDB {
       return this.ok([], 1);
     }
     if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (low.startsWith("update requests set auto_approve=false,auto_approve_basis=null where id=$1"))
+      return this.ok([], 1);
     if (low.startsWith("update discoveries set accepted=false where request=$1")) {
       let changed = 0;
       for (const row of this.discoveries.values())
@@ -572,7 +579,9 @@ class MemoryDB {
         !discovery.accepted ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
-        (title.kind !== "movie" && !/^telegram:[0-9]+$/.test(request.actor)) ||
+        (title.kind !== "movie" &&
+          !/^telegram:[0-9]+$/.test(request.actor) &&
+          request.actor !== "web:owner") ||
         title.retired ||
         title.generated ||
         request.actor !== params[5] ||

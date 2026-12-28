@@ -417,7 +417,7 @@ export class Staging {
          and coalesce(d.decision->>'outcome','')<>'reject'
          and d.release->>'infoHash'=$5
          and t.data->>'kind' in ('movie','tv','anime','animeMovie')
-         and (t.data->>'kind'='movie' or r.actor ~ '^telegram:[0-9]+$')
+         and (t.data->>'kind'='movie' or exists(select 1 from owner_channels oc where oc.actor=r.actor and oc.verified and oc.approval_rights and oc.revoked_at is null))
          and coalesce(t.data->>'retired','')<>'true'
          and coalesce(t.data->>'generated','')<>'true'
          and r.actor=$6
