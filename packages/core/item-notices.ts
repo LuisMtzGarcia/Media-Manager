@@ -1,27 +1,52 @@
+import type { PoolClient } from "pg";
 import type { Title } from "./catalog";
 import { holdReason } from "./releases";
 import type { State } from "./state";
 
 type Channel = "telegram" | "local" | "all";
+type Queryable = Pick<PoolClient, "query">;
 
 async function queueItemNotice(
-  state: State,
+  db: Queryable,
   actor: string,
   mid: string,
   body: string,
   request: string,
 ) {
   if (actor === "local") {
-    await state.pool.query(
+    await db.query(
       "insert into actor_notices(actor,mid,body) values($1,$2,$3) on conflict(actor,mid) do nothing",
       [actor, mid, body],
     );
   } else if (actor.startsWith("telegram:")) {
-    await state.pool.query(
+    await db.query(
       "insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt) values($1,$2,0,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
       [actor, mid, body, request],
     );
   }
+}
+
+export async function queueHeldNotice(
+  db: Queryable,
+  row: {
+    asset: string;
+    unit: number;
+    reason: string | null;
+    data: Title;
+    request: string;
+    actor: string;
+  },
+) {
+  if (!row.actor || (row.actor !== "local" && !row.actor.startsWith("telegram:"))) return false;
+  const reason = row.reason ?? "UNKNOWN";
+  const inserted = await db.query(
+    "insert into item_notices(asset,kind,reason,actor) values($1,'held',$2,$3) on conflict do nothing returning asset",
+    [row.asset, reason, row.actor],
+  );
+  if (!inserted.rowCount) return false;
+  const body = `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}. Use /retry or /results ${row.request.slice(0, 8)}.`;
+  await queueItemNotice(db, row.actor, `held:${row.asset}:${reason}`, body, row.request);
+  return true;
 }
 
 export async function notifyRetryItems(state: State, channel: Channel = "all") {
@@ -55,7 +80,7 @@ export async function notifyRetryItems(state: State, channel: Channel = "all") {
     );
     if (!inserted.rowCount) continue;
     const body = `${row.data.name} (${row.data.year}) #${row.unit} is still waiting: ${holdReason(row.reason)}. It will keep retrying automatically.`;
-    await queueItemNotice(state, row.actor, `retry:${row.asset}:${row.reason}`, body, row.request);
+    await queueItemNotice(state.pool, row.actor, `retry:${row.asset}:${row.reason}`, body, row.request);
   }
 }
 
@@ -81,14 +106,5 @@ export async function notifyHeldItems(state: State, channel: Channel = "all") {
     request: string;
     actor: string;
   }>;
-  for (const row of rows) {
-    const reason = row.reason ?? "UNKNOWN";
-    const inserted = await state.pool.query(
-      "insert into item_notices(asset,kind,reason,actor) values($1,'held',$2,$3) on conflict do nothing returning asset",
-      [row.asset, reason, row.actor],
-    );
-    if (!inserted.rowCount) continue;
-    const body = `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}.`;
-    await queueItemNotice(state, row.actor, `held:${row.asset}:${reason}`, body, row.request);
-  }
+  for (const row of rows) await queueHeldNotice(state.pool, row);
 }

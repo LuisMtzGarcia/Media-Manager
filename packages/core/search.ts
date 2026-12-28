@@ -35,6 +35,7 @@ import {
 import { storedMangaQualityByHash } from "./manga-quality-store";
 import { normalize } from "./catalog";
 import { listingUnits, parseListingName } from "./comic-intake";
+import { queueHeldNotice } from "./item-notices";
 
 type Search = Target & {
   request: string;
@@ -264,7 +265,7 @@ export class Searches {
         );
         if (done.rowCount) {
           count++;
-          await journal(db, request, "COMPLETE", "Library verified", true);
+          await journal(db, request, "COMPLETE", "Library verified", false);
         }
       }
       return count;
@@ -1123,7 +1124,7 @@ export class Searches {
   private async verifyProcessing(s: Search) {
     const rows = (
       await this.state.pool.query(
-        `select u as unit,a.state as asset_state,a.last_error,(${VERIFIED_UNIT_SQL}) as verified
+        `select u as unit,a.id as asset,a.state as asset_state,a.last_error,(${VERIFIED_UNIT_SQL}) as verified
          from requests r cross join lateral unnest(r.units) u
          left join assets a on a.title=r.title and a.season=r.season and a.unit=u
          where r.id=$1 order by u`,
@@ -1131,6 +1132,7 @@ export class Searches {
       )
     ).rows as {
       unit: number;
+      asset: string | null;
       asset_state: string | null;
       last_error: string | null;
       verified: boolean;
@@ -1150,12 +1152,23 @@ export class Searches {
       const detail = held
         .map((row) => "#" + row.unit + (row.last_error ? " " + row.last_error : ""))
         .join(", ");
+      for (const row of held) {
+        if (!row.asset) continue;
+        await queueHeldNotice(this.state.pool, {
+          asset: row.asset,
+          unit: row.unit,
+          reason: row.last_error,
+          data: s.data,
+          request: s.request,
+          actor: s.actor,
+        });
+      }
       return this.set(
         s,
         "review",
         "Unit " + detail + " held. Use /retry or /results " + s.request.slice(0, 8) + ".",
         86400,
-        true,
+        false,
       );
     }
     const missing = rows.filter((row) => !row.asset_state);

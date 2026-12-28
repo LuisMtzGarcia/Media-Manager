@@ -1522,3 +1522,85 @@ test("temporary library retries become visible to requesters once after repeated
     assert.equal(await count(fresh, "select count(*)::int n from actor_notices where mid like 'retry:%'"), 2);
   });
 });
+
+test("held item search review and item-notices send one message per requester across both paths, crash and new reason", async () => {
+  await withSchema(async (state, reopen) => {
+    const { notifyHeldItems } = await import("../packages/core/item-notices.js");
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "held-dedupe",
+      { id: "held-dedupe", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    const asset = (
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error) values('held-dedupe',1,1,'held','CHECKSUM') returning id",
+      )
+    ).rows[0].id as string;
+    const telegram = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('telegram:42','held-dedupe',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    const local = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local','held-dedupe',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    for (const id of [telegram, local])
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,'searching',true,now()-interval '1 minute',now()+interval '30 days')",
+        [id],
+      );
+    const searches = new Searches(
+      state,
+      { transfer: async () => "pending", stop: async () => {} },
+      { collect: async () => ({ hits: [], notes: [] }) } as never,
+      async () => [],
+    );
+    await searches.run(telegram);
+    await searches.run(local);
+    await notifyHeldItems(state);
+    assert.equal(await count(state, "select count(*)::int n from search_alerts"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where actor='telegram:42' and mid like 'held:%'"),
+      1,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from actor_notices where actor='local' and mid like 'held:%'"),
+      1,
+    );
+    const body = (
+      await state.pool.query("select body from telegram_outbox where actor='telegram:42' and mid like 'held:%'")
+    ).rows[0].body as string;
+    assert.match(body, /Harbor Signal \(2026\) #1 is on hold: the file checksum did not match/i);
+    assert.match(body, /\/retry or \/results/);
+    const fresh = await reopen();
+    await fresh.pool.query("update searches set due=now()-interval '1 minute'");
+    const restarted = new Searches(
+      fresh,
+      { transfer: async () => "pending", stop: async () => {} },
+      { collect: async () => ({ hits: [], notes: [] }) } as never,
+      async () => [],
+    );
+    await restarted.run(telegram);
+    await restarted.run(local);
+    await notifyHeldItems(fresh);
+    assert.equal(
+      await count(fresh, "select count(*)::int n from telegram_outbox where actor='telegram:42' and mid like 'held:%'"),
+      1,
+    );
+    assert.equal(
+      await count(fresh, "select count(*)::int n from actor_notices where actor='local' and mid like 'held:%'"),
+      1,
+    );
+    await fresh.pool.query("update assets set last_error='SUBTITLE_REVIEW' where id=$1", [asset]);
+    await notifyHeldItems(fresh);
+    assert.equal(
+      await count(fresh, "select count(*)::int n from telegram_outbox where actor='telegram:42' and mid like 'held:%'"),
+      2,
+    );
+    assert.equal(
+      await count(fresh, "select count(*)::int n from actor_notices where actor='local' and mid like 'held:%'"),
+      2,
+    );
+  });
+});

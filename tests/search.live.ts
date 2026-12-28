@@ -553,6 +553,19 @@ test("processing searches expire first, recheck bounded, and report held or unve
     assert.equal(
       (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
         .rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from item_notices where kind='held'")).rows[0]
+        .n,
+      1,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and mid like 'held:%'",
+        )
+      ).rows[0].n,
       1,
     );
     await state.pool.query("update searches set due=now()-interval '1 hour' where request=$1", [
@@ -562,6 +575,19 @@ test("processing searches expire first, recheck bounded, and report held or unve
     assert.equal(
       (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
         .rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from item_notices where kind='held'")).rows[0]
+        .n,
+      1,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and mid like 'held:%'",
+        )
+      ).rows[0].n,
       1,
     );
     const unverified = await mk({ asset: { state: "available", source: false } });
