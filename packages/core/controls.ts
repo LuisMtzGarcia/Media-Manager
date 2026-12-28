@@ -79,15 +79,17 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
   if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
     return "Only a stored torrent discovery with an exact info hash can be staged.";
   const episodic = s.kind === "tv" || s.kind === "anime";
-  if (
-    episodic &&
-    (!telegramActor.test(s.actor) ||
+  if (telegramActor.test(s.actor)) {
+    if (
       !telegramVideoEligible(
         { kind: s.kind, season: Number(s.season), units: s.units, title_data: s.title_data },
         row,
-      ))
-  )
-    return telegramAuthorizationNotice;
+      )
+    )
+      return telegramAuthorizationNotice;
+  } else if (episodic) {
+    return localStagingNotice;
+  }
   let asset: { id: string; state: string } | undefined;
   for (const unit of [...s.units].map(Number)) {
     if (!Number.isSafeInteger(unit) || unit < 1) continue;
@@ -282,6 +284,8 @@ const torrentProviders = new Set(["nyaa", "prowlarr"]);
 const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
 const telegramAuthorizationNotice =
   "Discovery only. One-time Telegram authorization requires a matching, supported Nyaa or Prowlarr torrent discovery with an exact lowercase 40-character info hash, at least one seeder, no unapproved extras and an exact title, year, season and unit match. No manifest draft or standing trust is created.";
+const localStagingNotice =
+  "Local pre-verification staging allows only movie and animeMovie torrent discoveries with a confirmed seeder and exact info hash. TV and anime staging requires Telegram authorization.";
 export type TelegramSearch = {
   kind: string;
   season: number;
