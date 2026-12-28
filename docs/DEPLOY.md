@@ -476,7 +476,7 @@ Record the old API/worker PIDs first, then stop them with the paused supervisor:
 
 ```powershell
 $oldPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' } |
+  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' } |
   Select-Object -ExpandProperty ProcessId)
 if($oldPids.Count -ne 2){ throw "Expected 2 old API/worker processes, found $($oldPids.Count)" }
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $OldDeploy
@@ -498,7 +498,7 @@ Prove the old PIDs are gone and the API port is free before migration starts:
 $aliveOld = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 if($aliveOld.Count -ne 0){ throw "Old PIDs still alive: $($aliveOld -join ', ')" }
 $oldRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' })
+  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' })
 if($oldRemaining.Count -ne 0){ throw 'Old deployment API/worker still running' }
 $apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
 if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
@@ -807,7 +807,7 @@ Pass condition: exit `0` and output `Service supervision pause: Paused` or
 
 ```powershell
 $newPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' } |
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' } |
   Select-Object -ExpandProperty ProcessId)
 if($newPids.Count -ne 2){ throw "Expected 2 new API/worker processes, found $($newPids.Count)" }
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $NewDeploy
@@ -819,7 +819,7 @@ Pass condition: exit `0` and output `Service supervision stop: Stopped
 $aliveNew = @($newPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 if($aliveNew.Count -ne 0){ throw "New PIDs still alive: $($aliveNew -join ', ')" }
 $newRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' })
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' })
 if($newRemaining.Count -ne 0){ throw 'New deployment API/worker still running' }
 $apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
 if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
