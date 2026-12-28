@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
-const libraryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
+const scriptsRoot = resolve(projectRoot, "scripts");
+const libraryPath = resolve(scriptsRoot, "service-recovery.ps1");
 const syntheticPidFile =
   process.platform === "win32"
     ? "C:\\__mm_service_recovery_memory__\\service.pid"
@@ -67,6 +79,15 @@ function driverPrefix(): string {
     "$ProgressPreference='SilentlyContinue'",
     `. ${psQuote(libraryPath)}`,
   ].join("\n");
+}
+
+function createRehearsalRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "mm-rehearsal-"));
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  copyFileSync(join(scriptsRoot, "service-recovery.ps1"), join(root, "scripts", "service-recovery.ps1"));
+  copyFileSync(join(scriptsRoot, "detached-launch.ps1"), join(root, "scripts", "detached-launch.ps1"));
+  mkdirSync(join(root, ".runtime"), { recursive: true });
+  return root;
 }
 
 function inMemoryPidPrefix(): string {
@@ -347,6 +368,7 @@ interface Scenario {
   startListenerAddress?: string;
   rehearsal?: boolean;
   rehearsalRoot?: string;
+  pidFile?: string;
 }
 
 interface ScenarioOutput {
@@ -372,13 +394,14 @@ interface ScenarioOutput {
 }
 
 function defaultScenario(): Required<
-  Omit<Scenario, "initialPidText" | "probeFatal" | "allowedListenerAddresses" | "matcher" | "rehearsalRoot">
+  Omit<Scenario, "initialPidText" | "probeFatal" | "allowedListenerAddresses" | "matcher" | "rehearsalRoot" | "pidFile">
 > & {
   initialPidText: string | null;
   probeFatal: string | null;
   allowedListenerAddresses: string[] | null;
   matcher: "rejectExtra" | null;
   rehearsalRoot: string | null;
+  pidFile: string | null;
 } {
   const isWindows = process.platform === "win32";
   const exe = isWindows ? "C:\\svc\\svc.exe" : "/svc/svc.exe";
@@ -409,6 +432,7 @@ function defaultScenario(): Required<
     startListenerAddress: "127.0.0.1",
     rehearsal: false,
     rehearsalRoot: null,
+    pidFile: null,
   };
 }
 
@@ -441,7 +465,7 @@ function scenarioFixture(overrides: Partial<Scenario>) {
     startListenerAddress: scenario.startListenerAddress,
     rehearsal: scenario.rehearsal,
     rehearsalRoot: scenario.rehearsalRoot,
-    pidFile: syntheticPidFile,
+    pidFile: scenario.pidFile ?? syntheticPidFile,
   };
 }
 
@@ -450,12 +474,14 @@ function scenarioBody(): string {
 if([bool]$fixture.rehearsal){
   $env:MM_REHEARSAL_MODE='1'
   $rehearsalRoot=[string]$fixture.rehearsalRoot
-  if([string]::IsNullOrWhiteSpace($rehearsalRoot)){ $rehearsalRoot=Split-Path -Parent ([string]$fixture.pidFile) }
+  if([string]::IsNullOrWhiteSpace($rehearsalRoot)){ throw 'Rehearsal fixture root missing' }
   $env:MM_REHEARSAL_ROOT=$rehearsalRoot
+  . (Join-Path $rehearsalRoot 'scripts\\service-recovery.ps1')
 }else{
   Remove-Item Env:MM_REHEARSAL_MODE -ErrorAction SilentlyContinue
   Remove-Item Env:MM_REHEARSAL_ROOT -ErrorAction SilentlyContinue
 }
+${inMemoryPidPrefix()}
 if($null -ne $fixture.initialPidText){ $global:__mmPidStore[[string]$fixture.pidFile]=[string]$fixture.initialPidText }
 $state = @{
   processes = @()
@@ -656,20 +682,42 @@ Write-Output ('RESULT:' + (ConvertTo-Json $output -Compress -Depth 10))
 `;
 }
 
+function prepareScenario(
+  overrides: Partial<Scenario>,
+  createdRoots: string[],
+): Partial<Scenario> {
+  if (!overrides.rehearsal) return overrides;
+  let rehearsalRoot = overrides.rehearsalRoot;
+  if (!rehearsalRoot) {
+    rehearsalRoot = createRehearsalRoot();
+    createdRoots.push(rehearsalRoot);
+  }
+  const pidFile = overrides.pidFile ?? join(rehearsalRoot, ".runtime", "service.pid");
+  return { ...overrides, rehearsalRoot, pidFile };
+}
+
 function runScenario(overrides: Partial<Scenario>): ScenarioOutput {
-  const fixture = scenarioFixture(overrides);
-  const script = `${driverPrefix()}
-${inMemoryPidPrefix()}
+  const createdRoots: string[] = [];
+  try {
+    const fixture = scenarioFixture(prepareScenario(overrides, createdRoots));
+    const script = `${driverPrefix()}
 $fixture = ConvertFrom-Json @'
 ${JSON.stringify(fixture)}
 '@
 ${scenarioBody()}`;
-  return JSON.parse(runPowerShell(script)) as ScenarioOutput;
+    return JSON.parse(runPowerShell(script)) as ScenarioOutput;
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
 }
 
 function runScenarios(overridesList: Partial<Scenario>[]): ScenarioOutput[] {
-  const fixtures = overridesList.map(scenarioFixture);
-  const script = `${driverPrefix()}
+  const createdRoots: string[] = [];
+  try {
+    const fixtures = overridesList.map((overrides) =>
+      scenarioFixture(prepareScenario(overrides, createdRoots)),
+    );
+    const script = `${driverPrefix()}
 $batchFixtures = ConvertFrom-Json @'
 ${JSON.stringify(fixtures)}
 '@
@@ -677,7 +725,6 @@ $batchResults = @()
 foreach($fixture in @($batchFixtures)){
   try{
     $caseOutput = & { param($fixture)
-${inMemoryPidPrefix()}
 ${scenarioBody()}
     } $fixture
     $marker=@($caseOutput | ForEach-Object { [string]$_ } | Where-Object { $_ -like 'RESULT:*' } | Select-Object -Last 1)
@@ -688,18 +735,21 @@ ${scenarioBody()}
   }
 }
 Write-Output ('RESULT:' + (ConvertTo-Json $batchResults -Compress -Depth 12))`;
-  const results = JSON.parse(runPowerShell(script)) as {
-    ok: boolean;
-    result?: string;
-    error?: string;
-  }[];
-  return results.map((entry, index) => {
-    if (!entry.ok || !entry.result)
-      throw new Error(`Scenario ${index} failed in PowerShell: ${entry.error ?? "missing result"}`);
-    const marker = entry.result.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
-    if (!marker) throw new Error(`Scenario ${index} missing RESULT marker: ${entry.result}`);
-    return JSON.parse(marker.slice("RESULT:".length)) as ScenarioOutput;
-  });
+    const results = JSON.parse(runPowerShell(script)) as {
+      ok: boolean;
+      result?: string;
+      error?: string;
+    }[];
+    return results.map((entry, index) => {
+      if (!entry.ok || !entry.result)
+        throw new Error(`Scenario ${index} failed in PowerShell: ${entry.error ?? "missing result"}`);
+      const marker = entry.result.split(/\r?\n/).find((line) => line.startsWith("RESULT:"));
+      if (!marker) throw new Error(`Scenario ${index} missing RESULT marker: ${entry.result}`);
+      return JSON.parse(marker.slice("RESULT:".length)) as ScenarioOutput;
+    });
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
 }
 
 const executable = defaultScenario().expectedPath;
@@ -1529,6 +1579,287 @@ test("infra shutdown requires recorded PID, start time and port ownership and fa
   assert.doesNotMatch(infra, /if\(\$null -eq \$redisProcessId\)/);
 });
 
+test("rehearsal guard fails closed for partial or invalid environment and unsafe runtime links", () => {
+  const createdRoots: string[] = [];
+  try {
+    const validRoot = createRehearsalRoot();
+    createdRoots.push(validRoot);
+    writeFileSync(join(validRoot, "sentinel.txt"), "unchanged");
+    const validScript = `$ErrorActionPreference='Stop'
+$env:MM_REHEARSAL_MODE='1'
+$env:MM_REHEARSAL_ROOT=${psQuote(validRoot)}
+. ${psQuote(join(validRoot, "scripts", "service-recovery.ps1"))}
+$out=[ordered]@{ mode=[bool](Test-RecoveryRehearsalMode); sentinel=[IO.File]::ReadAllText(${psQuote(join(validRoot, "sentinel.txt"))}) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+    const valid = JSON.parse(runPowerShell(validScript)) as { mode: boolean; sentinel: string };
+    assert.deepEqual(valid, { mode: true, sentinel: "unchanged" });
+
+    const outside = mkdtempSync(join(tmpdir(), "mm-rehearsal-outside-"));
+    createdRoots.push(outside);
+    mkdirSync(join(outside, "queue"), { recursive: true });
+
+    const cases: { name: string; root: string; mode: string | null; rehearsalRoot: string | null }[] = [
+      { name: "mode true", root: createRehearsalRoot(), mode: "true", rehearsalRoot: null },
+      { name: "mode space 1", root: createRehearsalRoot(), mode: " 1", rehearsalRoot: null },
+      { name: "missing root", root: createRehearsalRoot(), mode: "1", rehearsalRoot: null },
+      { name: "missing mode", root: createRehearsalRoot(), mode: null, rehearsalRoot: null },
+      { name: "root mismatch", root: createRehearsalRoot(), mode: "1", rehearsalRoot: createRehearsalRoot() },
+      { name: "junction at runtime", root: createRehearsalRoot(), mode: "1", rehearsalRoot: null },
+      { name: "junction at runtime queue", root: createRehearsalRoot(), mode: "1", rehearsalRoot: null },
+    ];
+    for (const item of cases) {
+      createdRoots.push(item.root);
+      if (item.rehearsalRoot) createdRoots.push(item.rehearsalRoot);
+      writeFileSync(join(item.root, "sentinel.txt"), "unchanged");
+      if (item.name === "junction at runtime") {
+        rmSync(join(item.root, ".runtime"), { recursive: true, force: true });
+        symlinkSync(outside, join(item.root, ".runtime"), "junction");
+      }
+      if (item.name === "junction at runtime queue") {
+        symlinkSync(join(outside, "queue"), join(item.root, ".runtime", "queue"), "junction");
+      }
+      const rehearsalRoot = item.rehearsalRoot ?? item.root;
+      const script = `$ErrorActionPreference='Stop'
+$root=${psQuote(item.root)}
+$sentinel=Join-Path $root 'sentinel.txt'
+$before=[IO.File]::ReadAllText($sentinel)
+Remove-Item Env:MM_REHEARSAL_MODE -ErrorAction SilentlyContinue
+Remove-Item Env:MM_REHEARSAL_ROOT -ErrorAction SilentlyContinue
+. (Join-Path $root 'scripts\\service-recovery.ps1')
+${item.mode === null ? "Remove-Item Env:MM_REHEARSAL_MODE -ErrorAction SilentlyContinue" : `$env:MM_REHEARSAL_MODE=${psQuote(item.mode)}`}
+${item.name === "missing root" ? "Remove-Item Env:MM_REHEARSAL_ROOT -ErrorAction SilentlyContinue" : `$env:MM_REHEARSAL_ROOT=${psQuote(rehearsalRoot)}`}
+$out=[ordered]@{ dotSourceError=$null; startError=$null; actions=@(); pidExists=$false; sentinelSame=$false }
+try { . (Join-Path $root 'scripts\\service-recovery.ps1') } catch { $out.dotSourceError=$_.Exception.Message }
+$state=@{ actions=(New-Object System.Collections.ArrayList) }
+$adapters=@{
+  GetListeners={ param($port) return @() }.GetNewClosure()
+  GetProcess={ param($id) return $null }.GetNewClosure()
+  FindProcesses={ param($p) return @() }.GetNewClosure()
+  StopProcess={ param($id) [void]$state.actions.Add('stop:'+[int]$id) }.GetNewClosure()
+  Sleep={ param($ms) [void]$state.actions.Add('sleep:'+[int]$ms) }.GetNewClosure()
+}
+$start={ [void]$state.actions.Add('start'); return [pscustomobject]@{Id=9001} }.GetNewClosure()
+try { $null=Start-RecoveryService -Name 'unit' -Port 28080 -ExpectedPath 'C:\\svc\\svc.exe' -RequiredTokens @('service') -PidFile (Join-Path $root '.runtime\\unit.pid') -Start $start -StartupAttempts 1 -StartupDelayMilliseconds 0 -Adapters $adapters } catch { $out.startError=$_.Exception.Message }
+$out.actions=@($state.actions)
+$out.pidExists=Test-Path -LiteralPath (Join-Path $root '.runtime\\unit.pid')
+$out.sentinelSame=([IO.File]::ReadAllText($sentinel) -eq $before)
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
+`;
+      const output = JSON.parse(runPowerShell(script)) as {
+        dotSourceError: string | null;
+        startError: string | null;
+        actions: string[];
+        pidExists: boolean;
+        sentinelSame: boolean;
+      };
+      assert.match(output.dotSourceError ?? "", /Invalid rehearsal configuration/i, item.name);
+      assert.match(output.startError ?? "", /Invalid rehearsal configuration/i, item.name);
+      assert.deepEqual(output.actions, [], item.name);
+      assert.equal(output.pidExists, false, item.name);
+      assert.equal(output.sentinelSame, true, item.name);
+    }
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rehearsal mode requires explicit ports and refuses scripts with hardcoded live ports", () => {
+  const createdRoots: string[] = [];
+  try {
+    const root = createRehearsalRoot();
+    createdRoots.push(root);
+    writeFileSync(join(root, "sentinel.txt"), "unchanged");
+    const portScript = `$ErrorActionPreference='Stop'
+$env:MM_REHEARSAL_MODE='1'
+$env:MM_REHEARSAL_ROOT=${psQuote(root)}
+. ${psQuote(join(root, "scripts", "service-recovery.ps1"))}
+$out=[ordered]@{ error=$null; sentinel=[IO.File]::ReadAllText(${psQuote(join(root, "sentinel.txt"))}) }
+try { $null=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432 } catch { $out.error=$_.Exception.Message }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+    const portOutput = JSON.parse(runPowerShell(portScript)) as { error: string | null; sentinel: string };
+    assert.match(portOutput.error ?? "", /MM_REHEARSAL_PG_PORT is required/i);
+    assert.equal(portOutput.sentinel, "unchanged");
+
+    const scriptRoot = createRehearsalRoot();
+    createdRoots.push(scriptRoot);
+    for (const name of ["env.ps1", "device-setup.ps1"]) {
+      copyFileSync(join(scriptsRoot, name), join(scriptRoot, "scripts", name));
+    }
+    mkdirSync(join(scriptRoot, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+    writeFileSync(join(scriptRoot, ".tools", "node-v24.24.0-win-x64", "node.exe"), "");
+    writeFileSync(join(scriptRoot, "sentinel.txt"), "unchanged");
+    const scriptNames = [
+      "infra.ps1",
+      "komga.ps1",
+      "jellyfin.ps1",
+      "komga-relay.ps1",
+      "start.ps1",
+      "qbittorrent.ps1",
+      "prowlarr.ps1",
+      "flaresolverr.ps1",
+      "setup-komga.ps1",
+      "setup-jellyfin.ps1",
+    ];
+    for (const name of scriptNames) {
+      copyFileSync(join(scriptsRoot, name), join(scriptRoot, "scripts", name));
+    }
+    const before = readdirSync(scriptRoot, { recursive: true }).map(String).sort();
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (!key.toUpperCase().startsWith("MM_REHEARSAL_")) env[key] = value;
+    }
+    env.MM_REHEARSAL_MODE = "1";
+    env.MM_REHEARSAL_ROOT = scriptRoot;
+    for (const name of scriptNames) {
+      const result = spawnSync(
+        shell,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          join(scriptRoot, "scripts", name),
+        ],
+        { encoding: "utf8", timeout: 30000, env },
+      );
+      assert.notEqual(result.status, 0, `${name} should refuse rehearsal mode`);
+      assert.match(
+        `${result.stdout}\n${result.stderr}`,
+        /does not support rehearsal mode/i,
+        `${name} refusal message`,
+      );
+    }
+    const after = readdirSync(scriptRoot, { recursive: true }).map(String).sort();
+    assert.deepEqual(after, before);
+    assert.equal(readFileSync(join(scriptRoot, "sentinel.txt"), "utf8"), "unchanged");
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rehearsal infra stop refuses PostgreSQL unless postmaster.pid names this root's data directory", () => {
+  const createdRoots: string[] = [];
+  try {
+    const outside = mkdtempSync(join(tmpdir(), "mm-infra-outside-"));
+    createdRoots.push(outside);
+    mkdirSync(join(outside, "pg"), { recursive: true });
+
+    function createInfraRoot(): { root: string; marker: string } {
+      const root = createRehearsalRoot();
+      createdRoots.push(root);
+      copyFileSync(join(scriptsRoot, "env.ps1"), join(root, "scripts", "env.ps1"));
+      copyFileSync(join(scriptsRoot, "infra.ps1"), join(root, "scripts", "infra.ps1"));
+      mkdirSync(join(root, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+      writeFileSync(join(root, ".tools", "node-v24.24.0-win-x64", "node.exe"), "");
+      mkdirSync(join(root, ".tools", "pgsql", "bin"), { recursive: true });
+      const marker = join(root, "pg_ctl.calls");
+      writeFileSync(
+        join(root, ".tools", "pgsql", "bin", "pg_ctl.cmd"),
+        `@echo off\r\necho %*>>"${marker}"\r\nexit /b 0\r\n`,
+      );
+      mkdirSync(join(root, ".runtime", "pg"), { recursive: true });
+      writeFileSync(join(root, ".runtime", "pg", "PG_VERSION"), "17\n");
+      writeFileSync(
+        join(root, ".env"),
+        `PGPASSWORD=${"a".repeat(64)}\nREDIS_PASSWORD=${"b".repeat(64)}\n`,
+      );
+      return { root, marker };
+    }
+
+    function runInfraStop(root: string, rehearsal: boolean): { status: number | null; output: string } {
+      const env: NodeJS.ProcessEnv = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (!key.toUpperCase().startsWith("MM_REHEARSAL_")) env[key] = value;
+      }
+      if (rehearsal) {
+        env.MM_REHEARSAL_MODE = "1";
+        env.MM_REHEARSAL_ROOT = root;
+      }
+      const result = spawnSync(
+        shell,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          join(root, "scripts", "infra.ps1"),
+          "-Stop",
+        ],
+        { encoding: "utf8", timeout: 30000, env },
+      );
+      return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+    }
+
+    const mismatch = createInfraRoot();
+    writeFileSync(
+      join(mismatch.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(outside, "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const mismatchBefore = readdirSync(mismatch.root, { recursive: true }).map(String).sort();
+    const mismatchResult = runInfraStop(mismatch.root, true);
+    assert.notEqual(mismatchResult.status, 0);
+    assert.match(mismatchResult.output, /postmaster\.pid does not name this root's data directory/i);
+    assert.equal(existsSync(mismatch.marker), false);
+    assert.deepEqual(readdirSync(mismatch.root, { recursive: true }).map(String).sort(), mismatchBefore);
+
+    const missing = createInfraRoot();
+    const missingBefore = readdirSync(missing.root, { recursive: true }).map(String).sort();
+    const missingResult = runInfraStop(missing.root, true);
+    assert.notEqual(missingResult.status, 0);
+    assert.match(missingResult.output, /postmaster\.pid does not name this root's data directory/i);
+    assert.equal(existsSync(missing.marker), false);
+    assert.deepEqual(readdirSync(missing.root, { recursive: true }).map(String).sort(), missingBefore);
+
+    const matching = createInfraRoot();
+    writeFileSync(
+      join(matching.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(matching.root, ".runtime", "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const matchingResult = runInfraStop(matching.root, true);
+    assert.equal(matchingResult.status, 0, matchingResult.output);
+    assert.equal(existsSync(matching.marker), true);
+    assert.match(readFileSync(matching.marker, "utf8"), /-m fast -w stop/);
+
+    const liveMismatch = createInfraRoot();
+    writeFileSync(
+      join(liveMismatch.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(outside, "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const liveResult = runInfraStop(liveMismatch.root, false);
+    assert.equal(liveResult.status, 0, liveResult.output);
+    assert.equal(existsSync(liveMismatch.marker), true);
+    assert.match(readFileSync(liveMismatch.marker, "utf8"), /-m fast -w stop/);
+
+    const memurai = createInfraRoot();
+    mkdirSync(join(memurai.root, ".tools", "redis", "Memurai"), { recursive: true });
+    writeFileSync(join(memurai.root, ".tools", "redis", "Memurai", "memurai.exe"), "");
+    const memuraiMarker = join(memurai.root, "memurai.calls");
+    writeFileSync(
+      join(memurai.root, ".tools", "redis", "Memurai", "memurai-cli.cmd"),
+      `@echo off\r\necho %*>>"${memuraiMarker}"\r\nexit /b 0\r\n`,
+    );
+    writeFileSync(
+      join(memurai.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(memurai.root, ".runtime", "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const memuraiBefore = readdirSync(memurai.root, { recursive: true }).map(String).sort();
+    const memuraiResult = runInfraStop(memurai.root, true);
+    assert.notEqual(memuraiResult.status, 0);
+    assert.match(memuraiResult.output, /Memurai/i);
+    assert.equal(existsSync(memurai.marker), false);
+    assert.equal(existsSync(memuraiMarker), false);
+    assert.deepEqual(readdirSync(memurai.root, { recursive: true }).map(String).sort(), memuraiBefore);
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("production PowerShell scripts parse cleanly with the test shell", () => {
   const scripts = [
     "service-recovery.ps1",
@@ -1589,7 +1920,7 @@ test("rehearsal never stops or adopts a pre-existing not-yet-listening process a
       name: "redis",
       port: 26379,
       rehearsal: true,
-      rehearsalRoot: "C:\\__mm_other_rehearsal_root__",
+      pidFile: "C:\\__mm_other_rehearsal_root__\\service.pid",
       expectedPath: memurai,
       requiredTokens: ["local.conf"],
       commandLine: `${memurai} local.conf`,

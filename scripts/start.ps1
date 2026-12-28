@@ -9,6 +9,7 @@ $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"
 . "$PSScriptRoot\service-recovery.ps1"
+Assert-RecoveryRehearsalUnsupported -Script 'start.ps1' -Reason 'it uses live ports 3210, 4173, 18096, 25601 and 8081; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 if($WaitForVolumeSeconds -lt 0 -or $WaitForVolumeSeconds -gt 86400){throw 'WaitForVolumeSeconds must be between 0 and 86400'}
 if($StartupLockTimeoutSeconds -lt 0 -or $StartupLockTimeoutSeconds -gt 3600){throw 'StartupLockTimeoutSeconds must be between 0 and 3600'}
 $currentDeploymentRoot=Get-RecoveryCanonicalPath -Path (Join-Path $PSScriptRoot '..')

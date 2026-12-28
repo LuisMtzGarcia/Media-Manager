@@ -3,6 +3,7 @@ param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
+Assert-RecoveryRehearsalUnsupported -Script 'prowlarr.ps1' -Reason 'it uses live port 9696; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 if(!(Test-Path '.tools/FlareSolverr/flaresolverr/flaresolverr.exe')){& "$PSScriptRoot\flaresolverr-tools.ps1"}
 & "$PSScriptRoot\flaresolverr.ps1"
 $exePath='.tools/Prowlarr/Prowlarr.Console.exe'

@@ -3,6 +3,7 @@ param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
+Assert-RecoveryRehearsalUnsupported -Script 'setup-komga.ps1' -Reason 'it uses live port 25601; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 . "$PSScriptRoot\device-setup.ps1"
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $javaPath=Join-Path $PWD '.tools\java\bin\java.exe'

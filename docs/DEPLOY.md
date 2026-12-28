@@ -633,6 +633,25 @@ Pass condition: exit `0`; API returns `401` without a token on
 6 checks. The sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
 
+**PID record compatibility on the first deploy from `bd5a272`.** Old
+`bd5a272` PID files contain only the PID number. New verified stop paths that
+require a recorded start time (`infra.ps1 -Stop` for Memurai,
+`komga-relay.ps1 -Stop`, `-Transition`, and `Stop-RecoveryService` callers)
+refuse a bare-number PID file with `recorded start time is missing or
+unparseable; preserved process` until a start/adopt pass rewrites it. Run the
+`-Run` start/adopt pass in 5.5 before any new stop command; it adopts healthy
+services and rewrites each verified PID file as two lines (PID plus process
+start identity). `-CheckStart` is read-only and does not rewrite PID files.
+`-StopManaged` identifies API/worker by exact deployment path and start time
+and does not require the PID file. A healthy service whose PID file is missing
+or corrupt is now refused on purpose (`... is not owned by this root's PID
+record; preserving existing ...`) instead of adopted: verify the listener
+owner plus exact executable path, command line and start time, then either
+write the two-line record with `Write-RecoveryPidFile -Path <pidfile>
+-ProcessId <pid> -StartIdentity <start>` (from the new `service-recovery.ps1`)
+or stop only that verified managed process and rerun the owning script/startup.
+Never write a PID file from an unverified PID.
+
 ### 5.6 Optional: install periodic supervision task (only after owner agrees)
 
 The cutover above does not require the scheduled task. Without it, API/worker
@@ -939,6 +958,16 @@ Pass condition: exit `0` with dependencies `Adopted` and old api/worker
 `Probation` (PID values printed). `-Run` uses the new supervisor script with
 `-DeploymentRoot $OldDeploy`, so it loads `PROWLARR_KEY` from the shared
 `.runtime\indexer\config.xml` before starting the old worker.
+
+**PID record format after rollback.** Old `bd5a272` scripts read the new
+two-line PID files as invalid. After the rollback `-Run` above (which uses the
+new supervisor and writes two-line PID files), run the old snapshot's
+`scripts\start.ps1` once. Alternatively run old
+`scripts\service-supervisor.ps1 -Run -DeploymentRoot $OldDeploy` (add
+`-IncludeKomgaRelay` if the relay is opted in). For each running service whose
+listener/process identity is verified, old
+`Start-RecoveryService` treats the new-format PID file as invalid and rewrites
+it as a bare number (`PidRepaired: true`). Do not hand-edit PID files.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
