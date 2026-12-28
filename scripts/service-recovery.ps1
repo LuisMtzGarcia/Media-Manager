@@ -456,6 +456,127 @@ function Get-RecoveryCommandLineTokens {
     return $tokens
 }
 
+function Get-RecoveryResourceRootOrFull {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $canonical=Get-RecoveryCanonicalPathOrFull $Path
+    $parent=[IO.Path]::GetDirectoryName($canonical)
+    if(-not [string]::IsNullOrEmpty($parent)){
+        $parentLeaf=[IO.Path]::GetFileName($parent)
+        $grandparent=[IO.Path]::GetDirectoryName($parent)
+        if($parentLeaf -ieq '.data' -and -not [string]::IsNullOrEmpty($grandparent)){return $grandparent}
+    }
+    return $canonical
+}
+
+function Get-RecoveryDeploymentRootFromEntryPath {
+    param([AllowNull()][AllowEmptyString()][string]$EntryPath)
+    if([string]::IsNullOrWhiteSpace($EntryPath)){return $null}
+    if(-not [IO.Path]::IsPathRooted($EntryPath)){return $null}
+    try{
+        $full=[IO.Path]::GetFullPath($EntryPath)
+        for($index=0;$index -lt 4;$index++){
+            $parent=[IO.Path]::GetDirectoryName($full)
+            if([string]::IsNullOrEmpty($parent)){return $null}
+            $full=$parent
+        }
+        return (Get-RecoveryCanonicalPathOrFull $full)
+    }catch{return $null}
+}
+
+function Get-RecoveryCommandLineDeploymentInfo {
+    param([AllowNull()][AllowEmptyString()][string]$CommandLine,[Parameter(Mandatory=$true)][string]$Role,[Parameter(Mandatory=$true)][string]$EntryPath)
+    $info=[pscustomobject]@{ HasRole=$false; HasAnyEntry=$false; HasOwnEntry=$false; EntryPath=$null; EnvFile=$null; Root=$null }
+    if([string]::IsNullOrWhiteSpace($CommandLine)){return $info}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $CommandLine)
+    for($index=0;$index -lt $tokens.Count;$index++){
+        $value=[string]$tokens[$index]
+        if($value -ieq $Role){$info.HasRole=$true}
+        if($value -ieq '--env-file' -or $value -ieq '--env-file-if-exists'){
+            if(($index+1) -lt $tokens.Count){$info.EnvFile=[string]$tokens[$index+1]; $index++}
+            continue
+        }
+        if($value -match '^--env-file(?:-if-exists)?=(.+)$'){$info.EnvFile=$Matches[1]; continue}
+        if(Test-RecoveryPathEqual $value $EntryPath){$info.HasOwnEntry=$true;$info.HasAnyEntry=$true;$info.EntryPath=$value;continue}
+        $normalized=$value.Replace('\','/')
+        if($normalized -match '(^|/)dist/apps/manager/main\.js$'){$info.HasAnyEntry=$true; if($null -eq $info.EntryPath){$info.EntryPath=$value}}
+    }
+    if($null -ne $info.EntryPath){$info.Root=Get-RecoveryDeploymentRootFromEntryPath -EntryPath $info.EntryPath}
+    if([string]::IsNullOrWhiteSpace([string]$info.Root) -and -not [string]::IsNullOrWhiteSpace([string]$info.EnvFile) -and [IO.Path]::IsPathRooted([string]$info.EnvFile)){
+        $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$info.EnvFile))
+        if(-not [string]::IsNullOrWhiteSpace($parent)){$info.Root=Get-RecoveryCanonicalPathOrFull $parent}
+    }
+    return $info
+}
+
+function Test-RecoveryForeignWorkerDataIsolation {
+    param(
+        [Parameter(Mandatory=$true)][string]$CandidateRoot,
+        [AllowNull()][AllowEmptyString()][string]$CandidateEnvFile=$null,
+        [Parameter(Mandatory=$true)][string]$ExpectedRoot,
+        [Parameter(Mandatory=$true)][int]$ProcessId,
+        [hashtable]$ExpectedEnvironment=$null,
+        [hashtable]$ProcessEnvironment=$null,
+        [int[]]$DataConnections=$null
+    )
+    $expectedEnvFile=Join-Path $ExpectedRoot '.env'
+    if($null -eq $ExpectedEnvironment){
+        $ExpectedEnvironment=@{
+            PGPASSWORD=(Get-RecoveryDotEnvValue -Path $expectedEnvFile -Name 'PGPASSWORD')
+            REDIS_PASSWORD=(Get-RecoveryDotEnvValue -Path $expectedEnvFile -Name 'REDIS_PASSWORD')
+        }
+    }
+    if(-not [string]::IsNullOrWhiteSpace($CandidateEnvFile) -and (Test-Path -LiteralPath $CandidateEnvFile -PathType Leaf) -and (Test-Path -LiteralPath $expectedEnvFile -PathType Leaf)){
+        try{
+            if((Get-RecoveryFileIdentity -Path $CandidateEnvFile) -eq (Get-RecoveryFileIdentity -Path $expectedEnvFile)){
+                return [pscustomobject]@{ Shares=$true; Reason='same .env file identity' }
+            }
+        }catch{}
+    }
+    if($null -eq $ProcessEnvironment){$ProcessEnvironment=Get-RecoveryProcessEnvironment -ProcessId $ProcessId}
+    if($null -eq $ProcessEnvironment -or $ProcessEnvironment.Count -eq 0){
+        return [pscustomobject]@{ Shares=$null; Reason='process environment unavailable' }
+    }
+    if($null -eq $DataConnections){$DataConnections=@(Get-RecoveryProcessDataConnections -ProcessId $ProcessId -Ports @(15432,16379))}
+    if(@($DataConnections) -contains 15432 -or @($DataConnections) -contains 16379){
+        return [pscustomobject]@{ Shares=$true; Reason='live connection to the database or queue port' }
+    }
+    $rehearsalMode=([string]$ProcessEnvironment['MM_REHEARSAL_MODE'] -eq '1' -and -not [string]::IsNullOrWhiteSpace([string]$ProcessEnvironment['MM_REHEARSAL_ROOT']))
+    $pgPort=15432
+    $redisPort=16379
+    if($rehearsalMode){
+        $parsed=0
+        if([int]::TryParse([string]$ProcessEnvironment['MM_REHEARSAL_PG_PORT'],[ref]$parsed) -and $parsed -ge 1 -and $parsed -le 65535){$pgPort=$parsed}
+        $parsed=0
+        if([int]::TryParse([string]$ProcessEnvironment['MM_REHEARSAL_REDIS_PORT'],[ref]$parsed) -and $parsed -ge 1 -and $parsed -le 65535){$redisPort=$parsed}
+    }
+    if($pgPort -ne 15432 -and $redisPort -ne 16379){
+        return [pscustomobject]@{ Shares=$false; Reason="rehearsal ports isolate database ($pgPort) and queue ($redisPort)" }
+    }
+    $expectedPg=[string]$ExpectedEnvironment['PGPASSWORD']
+    $candidatePg=[string]$ProcessEnvironment['PGPASSWORD']
+    $expectedRedis=[string]$ExpectedEnvironment['REDIS_PASSWORD']
+    $candidateRedis=[string]$ProcessEnvironment['REDIS_PASSWORD']
+    $dbShared=$false; $dbUncertain=$false; $queueShared=$false; $queueUncertain=$false
+    if($pgPort -eq 15432){
+        if([string]::IsNullOrEmpty($expectedPg)){$dbUncertain=$true}
+        elseif($candidatePg -ceq $expectedPg){$dbShared=$true}
+    }
+    if($redisPort -eq 16379){
+        if([string]::IsNullOrEmpty($expectedRedis)){$queueUncertain=$true}
+        elseif($candidateRedis -ceq $expectedRedis){$queueShared=$true}
+    }
+    if($dbShared -or $queueShared){
+        $reason=@()
+        if($dbShared){$reason+='same PostgreSQL credentials'}
+        if($queueShared){$reason+='same Redis credentials'}
+        return [pscustomobject]@{ Shares=$true; Reason=($reason -join ' and ') }
+    }
+    if($dbUncertain -or $queueUncertain){
+        return [pscustomobject]@{ Shares=$null; Reason='expected database or queue credentials unavailable' }
+    }
+    return [pscustomobject]@{ Shares=$false; Reason='different database and queue credentials' }
+}
+
 function Get-RecoveryDeploymentRoleConflict {
     param(
         $Candidates,
@@ -463,72 +584,77 @@ function Get-RecoveryDeploymentRoleConflict {
         [Parameter(Mandatory=$true)][string]$EntryPath,
         [Parameter(Mandatory=$true)][string]$Role,
         [Parameter(Mandatory=$true)][string]$LaunchArguments,
-        [Parameter(Mandatory=$true)][string]$LegacyArguments
+        [Parameter(Mandatory=$true)][string]$LegacyArguments,
+        [string]$DeploymentRoot='',
+        [string]$EnvFile='',
+        [string]$StoppingDeploymentRoot='',
+        [System.Collections.ArrayList]$Ignored=$null,
+        [hashtable]$ExpectedEnvironment=$null
     )
+    $expectedRoot=$null
+    if(-not [string]::IsNullOrWhiteSpace($DeploymentRoot)){$expectedRoot=Get-RecoveryCanonicalPathOrFull $DeploymentRoot}
+    if([string]::IsNullOrWhiteSpace($expectedRoot)){$expectedRoot=Get-RecoveryDeploymentRootFromEntryPath -EntryPath $EntryPath}
+    if([string]::IsNullOrWhiteSpace($expectedRoot)){$expectedRoot=Get-RecoveryCanonicalPathOrFull (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $EntryPath))))}
+    $expectedResourceRoot=Get-RecoveryResourceRootOrFull $expectedRoot
+    $expectedEnvFile=$EnvFile
+    if([string]::IsNullOrWhiteSpace($expectedEnvFile)){$expectedEnvFile=Join-Path $expectedRoot '.env'}
+    if($null -eq $ExpectedEnvironment){
+        $ExpectedEnvironment=@{
+            PGPASSWORD=(Get-RecoveryDotEnvValue -Path $expectedEnvFile -Name 'PGPASSWORD')
+            REDIS_PASSWORD=(Get-RecoveryDotEnvValue -Path $expectedEnvFile -Name 'REDIS_PASSWORD')
+        }
+    }
+    $stoppingRoot=''
+    if(-not [string]::IsNullOrWhiteSpace($StoppingDeploymentRoot)){$stoppingRoot=Get-RecoveryCanonicalPathOrFull $StoppingDeploymentRoot}
     foreach($candidate in @($Candidates | Where-Object { $null -ne $_ })){
         $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
         if([string]::IsNullOrWhiteSpace($commandLine)){continue}
-        if(Test-RecoveryRehearsalMode){
-            $rehearsalRoot=[string]$env:MM_REHEARSAL_ROOT
-            if(-not [string]::IsNullOrWhiteSpace($rehearsalRoot) -and $commandLine.IndexOf($rehearsalRoot,[StringComparison]::OrdinalIgnoreCase) -lt 0){continue}
-        }
         $candidateId=[int](Get-RecoveryField $candidate 'Id')
         $candidatePath=[string](Get-RecoveryField $candidate 'Path')
         if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
         $sameExecutable=(Test-RecoveryPathEqual $candidatePath $ExpectedPath)
         if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LegacyArguments){
             if(-not $sameExecutable){
-                return [pscustomobject]@{
-                    Code='DifferentExecutable'
-                    ProcessId=$candidateId
-                    Role=$Role
-                    Message=("process $candidateId runs the deployment entry with a different executable; preserving it")
-                }
+                return [pscustomobject]@{ Code='DifferentExecutable'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs the deployment entry with a different executable; preserving it") }
             }
-            return [pscustomobject]@{
-                Code='Legacy'
-                ProcessId=$candidateId
-                Role=$Role
-                Message=("legacy relative-entry process $candidateId cannot be proven for this deployment root; run -Transition during maintenance before resuming supervision")
-            }
+            return [pscustomobject]@{ Code='Legacy'; ProcessId=$candidateId; Role=$Role; Message=("legacy relative-entry process $candidateId cannot be proven for this deployment root; run -Transition during maintenance before resuming supervision") }
         }
-        $tokens=@(Get-RecoveryCommandLineTokens -Text $commandLine)
-        $hasRole=$false
-        $hasAnyEntry=$false
-        $hasOwnEntry=$false
-        foreach($token in $tokens){
-            $value=[string]$token
-            if($value -ieq $Role){$hasRole=$true}
-            if(Test-RecoveryPathEqual $value $EntryPath){$hasOwnEntry=$true;$hasAnyEntry=$true;continue}
-            $normalized=$value.Replace('\','/')
-            if($normalized -match '(^|/)dist/apps/manager/main\.js$'){$hasAnyEntry=$true}
-        }
-        if(-not ($hasRole -and $hasAnyEntry)){continue}
-        if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments){
-            if(-not $sameExecutable){
-                return [pscustomobject]@{
-                    Code='DifferentExecutable'
-                    ProcessId=$candidateId
-                    Role=$Role
-                    Message=("process $candidateId runs the deployment entry with a different executable; preserving it")
-                }
-            }
+        $info=Get-RecoveryCommandLineDeploymentInfo -CommandLine $commandLine -Role $Role -EntryPath $EntryPath
+        if(-not ($info.HasRole -and $info.HasAnyEntry)){continue}
+        $candidateRoot=[string]$info.Root
+        if(-not [string]::IsNullOrWhiteSpace($stoppingRoot) -and -not [string]::IsNullOrWhiteSpace($candidateRoot) -and (Test-RecoveryPathEqual $candidateRoot $stoppingRoot)){
+            if($null -ne $Ignored){[void]$Ignored.Add("process $candidateId belongs to stopping deployment root $stoppingRoot; cutover will stop it")}
             continue
         }
-        if($hasOwnEntry){
-            return [pscustomobject]@{
-                Code='Ambiguous'
-                ProcessId=$candidateId
-                Role=$Role
-                Message=("process $candidateId has ambiguous deployment arguments; preserving it")
+        if([string]::IsNullOrWhiteSpace($candidateRoot)){
+            return [pscustomobject]@{ Code='ConflictingRoot'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs $Role with an unidentifiable deployment root; preserving it") }
+        }
+        $candidateResourceRoot=Get-RecoveryResourceRootOrFull $candidateRoot
+        if(Test-RecoveryPathEqual $candidateResourceRoot $expectedResourceRoot){
+            if(Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments){
+                if(-not $sameExecutable){
+                    return [pscustomobject]@{ Code='DifferentExecutable'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs the deployment entry with a different executable; preserving it") }
+                }
+                continue
             }
+            if($info.HasOwnEntry){
+                return [pscustomobject]@{ Code='Ambiguous'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId has ambiguous deployment arguments; preserving it") }
+            }
+            return [pscustomobject]@{ Code='ConflictingRoot'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs $Role for a conflicting deployment root or arguments; preserving it") }
         }
-        return [pscustomobject]@{
-            Code='ConflictingRoot'
-            ProcessId=$candidateId
-            Role=$Role
-            Message=("process $candidateId runs $Role for a conflicting deployment root or arguments; preserving it")
+        if($Role -ne 'worker'){
+            if($null -ne $Ignored){[void]$Ignored.Add("process $candidateId runs $Role from unrelated root $candidateRoot; preserving and ignoring it")}
+            continue
         }
+        $isolation=Test-RecoveryForeignWorkerDataIsolation -CandidateRoot $candidateRoot -CandidateEnvFile ([string]$info.EnvFile) -ExpectedRoot $expectedRoot -ProcessId $candidateId -ExpectedEnvironment $ExpectedEnvironment
+        if($isolation.Shares -eq $false){
+            if($null -ne $Ignored){[void]$Ignored.Add("process $candidateId runs worker from unrelated root $candidateRoot; proven isolated ($($isolation.Reason)); preserving and ignoring it")}
+            continue
+        }
+        if($isolation.Shares -eq $true){
+            return [pscustomobject]@{ Code='ConflictingRoot'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs worker for a conflicting deployment root or arguments: unrelated root $candidateRoot shares the live database or queue ($($isolation.Reason)); preserving it and refusing to start a duplicate worker") }
+        }
+        return [pscustomobject]@{ Code='ConflictingRoot'; ProcessId=$candidateId; Role=$Role; Message=("process $candidateId runs worker for a conflicting deployment root or arguments: unrelated root $candidateRoot database/queue use cannot be verified ($($isolation.Reason)); preserving it and refusing to start a duplicate worker") }
     }
     return $null
 }
@@ -541,9 +667,13 @@ function Assert-RecoveryDeploymentRoleAvailable {
         [Parameter(Mandatory=$true)][string]$Role,
         [Parameter(Mandatory=$true)][string]$LaunchArguments,
         [Parameter(Mandatory=$true)][string]$LegacyArguments,
-        [Parameter(Mandatory=$true)][string]$DeploymentRoot
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [System.Collections.ArrayList]$Ignored=$null
     )
-    $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $Candidates -ExpectedPath $ExpectedPath -EntryPath $EntryPath -Role $Role -LaunchArguments $LaunchArguments -LegacyArguments $LegacyArguments
+    $localIgnored=$Ignored
+    if($null -eq $localIgnored){$localIgnored=New-Object System.Collections.ArrayList}
+    $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $Candidates -ExpectedPath $ExpectedPath -EntryPath $EntryPath -Role $Role -LaunchArguments $LaunchArguments -LegacyArguments $LegacyArguments -DeploymentRoot $DeploymentRoot -Ignored $localIgnored
+    foreach($message in @($localIgnored)){Write-Warning ([string]$message)}
     if($null -eq $conflict){return}
     if($conflict.Code -eq 'Legacy'){
         throw ("Legacy relative-entry {0} process found ({1}); pause supervision and run scripts\service-supervisor.ps1 -DeploymentRoot `"{2}`" -Transition during maintenance before starting." -f $Role,$conflict.ProcessId,$DeploymentRoot)
@@ -679,6 +809,104 @@ function Get-RecoveryNativeCandidateProcesses {
 function Stop-RecoveryNativeProcess {
     param([int]$ProcessId)
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+}
+
+function Get-RecoveryProcessEnvironment {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    if($env:OS -ne 'Windows_NT'){return $null}
+    if(-not ('MediaManagerRecoveryProcessEnvironment' -as [type])){
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MediaManagerRecoveryProcessEnvironment {
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_BASIC_INFORMATION {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process, int infoClass, out PROCESS_BASIC_INFORMATION info, int length, out int returnLength);
+    static byte[] ReadBytes(IntPtr process, IntPtr address, int size) {
+        byte[] buffer = new byte[size];
+        IntPtr read;
+        if(!ReadProcessMemory(process, address, buffer, (IntPtr)size, out read) || read.ToInt64() != size) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return buffer;
+    }
+    static IntPtr ReadPointer(IntPtr process, IntPtr address) {
+        byte[] buffer = ReadBytes(process, address, IntPtr.Size);
+        if(IntPtr.Size == 8) return (IntPtr)BitConverter.ToInt64(buffer, 0);
+        return (IntPtr)BitConverter.ToInt32(buffer, 0);
+    }
+    static long ReadSize(IntPtr process, IntPtr address) {
+        byte[] buffer = ReadBytes(process, address, IntPtr.Size);
+        if(IntPtr.Size == 8) return BitConverter.ToInt64(buffer, 0);
+        return (long)BitConverter.ToUInt32(buffer, 0);
+    }
+    public static string[] Read(int pid) {
+        IntPtr handle = OpenProcess(0x0410, false, pid);
+        if(handle == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            PROCESS_BASIC_INFORMATION pbi;
+            int returnLength;
+            int status = NtQueryInformationProcess(handle, 0, out pbi, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out returnLength);
+            if(status != 0) throw new System.ComponentModel.Win32Exception(status);
+            if(pbi.PebBaseAddress == IntPtr.Zero) throw new InvalidOperationException("PEB unavailable");
+            int processParametersOffset = IntPtr.Size == 8 ? 0x20 : 0x10;
+            IntPtr processParameters = ReadPointer(handle, IntPtr.Add(pbi.PebBaseAddress, processParametersOffset));
+            if(processParameters == IntPtr.Zero) throw new InvalidOperationException("Process parameters unavailable");
+            int environmentOffset = IntPtr.Size == 8 ? 0x80 : 0x48;
+            int environmentSizeOffset = IntPtr.Size == 8 ? 0x3F0 : 0x290;
+            IntPtr environment = ReadPointer(handle, IntPtr.Add(processParameters, environmentOffset));
+            if(environment == IntPtr.Zero) throw new InvalidOperationException("Environment unavailable");
+            long size = ReadSize(handle, IntPtr.Add(processParameters, environmentSizeOffset));
+            if(size < 2 || size > 1048576) size = 32768;
+            byte[] buffer = ReadBytes(handle, environment, (int)size);
+            string text = Encoding.Unicode.GetString(buffer);
+            return text.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+        } finally { CloseHandle(handle); }
+    }
+}
+'@
+    }
+    try{
+        $entries=[MediaManagerRecoveryProcessEnvironment]::Read($ProcessId)
+        $map=@{}
+        foreach($entry in @($entries)){
+            $text=[string]$entry
+            $index=$text.IndexOf('=')
+            if($index -le 0){continue}
+            $name=$text.Substring(0,$index)
+            if($name.StartsWith('=')){continue}
+            $map[$name]=$text.Substring($index+1)
+        }
+        return $map
+    }catch{return $null}
+}
+
+function Get-RecoveryProcessDataConnections {
+    param([Parameter(Mandatory=$true)][int]$ProcessId,[int[]]$Ports=@(15432,16379))
+    if($env:OS -ne 'Windows_NT'){return @()}
+    try{
+        $connections=@(Get-NetTCPConnection -OwningProcess $ProcessId -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Established' -or $_.State -eq 'Listen' })
+        $result=@()
+        foreach($connection in $connections){
+            foreach($port in $Ports){
+                if([int]$connection.RemotePort -eq [int]$port -or [int]$connection.LocalPort -eq [int]$port){$result+=[int]$port}
+            }
+        }
+        return @($result | Sort-Object -Unique)
+    }catch{return @()}
 }
 
 function Invoke-RecoverySleep {
@@ -1100,7 +1328,8 @@ function Start-RecoveryService {
         [int]$StopDelayMilliseconds=200,
         [hashtable]$Adapters=@{},
         [string[]]$AllowedListenerAddresses=@('127.0.0.1','::1'),
-        [scriptblock]$ProcessMatcher=$null
+        [scriptblock]$ProcessMatcher=$null,
+        [switch]$CheckOnly
     )
     if($StartupAttempts -lt 1 -or $StartupDelayMilliseconds -lt 0 -or $StopAttempts -lt 1 -or $StopDelayMilliseconds -lt 0){
         throw 'Invalid bounded retry settings'
@@ -1109,8 +1338,11 @@ function Start-RecoveryService {
         throw 'Invalid consecutive success settings'
     }
     $allowedAddresses=@(Resolve-RecoveryAllowedListenerAddresses -AllowedListenerAddresses $AllowedListenerAddresses)
-    $lock=Enter-RecoveryLock -Name $Name
-    if($null -eq $lock){throw "$Name startup is already in progress"}
+    $lock=$null
+    if(-not $CheckOnly){
+        $lock=Enter-RecoveryLock -Name $Name
+        if($null -eq $lock){throw "$Name startup is already in progress"}
+    }
     try{
         $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
         $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
@@ -1151,7 +1383,7 @@ function Start-RecoveryService {
                 }
                 $pidInfo=Read-RecoveryPidFile -Path $PidFile
                 $repaired=$false
-                if(!$pidInfo.Valid -or $pidInfo.Value -ne $ownerId){
+                if(-not $CheckOnly -and (!$pidInfo.Valid -or $pidInfo.Value -ne $ownerId)){
                     Write-RecoveryPidFile -Path $PidFile -ProcessId $ownerId
                     $repaired=$true
                 }
@@ -1176,11 +1408,15 @@ function Start-RecoveryService {
             if($wait.Ready){
                 $pidInfo=Read-RecoveryPidFile -Path $PidFile
                 $repaired=$false
-                if(!$pidInfo.Valid -or $pidInfo.Value -ne $existingId){
+                if(-not $CheckOnly -and (!$pidInfo.Valid -or $pidInfo.Value -ne $existingId)){
                     Write-RecoveryPidFile -Path $PidFile -ProcessId $existingId
                     $repaired=$true
                 }
                 return [pscustomobject]@{ Name=$Name; Status='Adopted'; ProcessId=$existingId; Started=$false; Healthy=$true; PidRepaired=$repaired; Recovered=$false; Attempts=$wait.Attempts }
+            }
+            if($CheckOnly){
+                $detail=if([string]::IsNullOrEmpty([string]$wait.Detail)){'not ready'}else{[string]$wait.Detail}
+                throw "$Name existing process $existingId failed health check ($detail); preserving existing process"
             }
             if($wait.Fatal -and $wait.Code -eq 'ProcessGone'){
                 # The previous managed process exited; replace any stale PID record by starting normally.
@@ -1204,6 +1440,7 @@ function Start-RecoveryService {
             }
         }
 
+        if($CheckOnly){throw "$Name is not running; start would be required"}
         $pidBefore=Read-RecoveryPidFile -Path $PidFile
         $startedProcess=$null
         try{$startedProcess=& $Start}catch{throw "$Name failed to start: $($_.Exception.Message)"}
@@ -1238,7 +1475,7 @@ function Start-RecoveryService {
         }
         throw "$Name failed health check after $($wait.Attempts) attempt(s): $detail"
     }finally{
-        Exit-RecoveryLock -Mutex $lock
+        if($null -ne $lock){Exit-RecoveryLock -Mutex $lock}
     }
 }
 
@@ -1705,7 +1942,7 @@ function Test-RecoveryPostgresReady {
 }
 
 function Invoke-RecoveryPostgresDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $dataDirectory=Join-Path (Join-Path $root '.runtime') 'pg'
     $logPath=Join-Path (Join-Path $root '.runtime') 'postgres.log'
@@ -1728,6 +1965,7 @@ function Invoke-RecoveryPostgresDependency {
     }
     $testReady=Get-RecoveryAdapter $Adapters 'TestPostgresReady' { param($ctx) return (Test-RecoveryPostgresReady -PgCtl $ctx.PgCtl -Psql $ctx.Psql -DataDirectory $ctx.DataDirectory) }
     if(& $testReady $context){return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Adopted' -ProcessId $listenerCheck.OwnerId -Started $false -Healthy $true)}
+    if($CheckOnly){throw 'PostgreSQL unavailable; start would be required'}
     if($listeners.Count -gt 0){throw "PostgreSQL listener on port $pgPort is present but not verified healthy; preserving existing process"}
     $startPostgres=Get-RecoveryAdapter $Adapters 'StartPostgres' {
         param($ctx)
@@ -1749,7 +1987,7 @@ function Invoke-RecoveryPostgresDependency {
 }
 
 function Invoke-RecoveryRedisDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $runtime=Join-Path $root '.runtime'
     $queueDirectory=Join-Path $runtime 'queue'
@@ -1773,17 +2011,17 @@ function Invoke-RecoveryRedisDependency {
             return (($output -join ' ').Trim() -eq 'PONG')
         }catch{return $false}
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'redis' -Port $redisPort -ExpectedPath $memurai -RequiredTokens @('local.conf') -PidFile $pidFile -Start $startRedis -Probe $probe -StartupAttempts 15 -StartupDelayMilliseconds 500 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'redis' -Port $redisPort -ExpectedPath $memurai -RequiredTokens @('local.conf') -PidFile $pidFile -Start $startRedis -Probe $probe -StartupAttempts 15 -StartupDelayMilliseconds 500 -Adapters $Adapters -CheckOnly:$CheckOnly
     return $result
 }
 
 function Invoke-RecoveryFlareSolverrDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path (Join-Path $root '.tools') 'FlareSolverr') 'flaresolverr\flaresolverr.exe')
     if(-not (Test-Path -LiteralPath $exe -PathType Leaf)){throw 'Bundled FlareSolverr missing; use normal startup'}
     $folder=Join-Path $root '.runtime\flaresolverr'
-    if(-not (Test-Path -LiteralPath $folder -PathType Container)){New-Item -ItemType Directory -Path $folder -Force | Out-Null}
+    if(-not $CheckOnly -and -not (Test-Path -LiteralPath $folder -PathType Container)){New-Item -ItemType Directory -Path $folder -Force | Out-Null}
     $pidFile=Join-Path $folder 'flaresolverr.pid'
     $outputLog=Join-Path $folder 'flaresolverr.log'
     $errorLog=Join-Path $folder 'flaresolverr-error.log'
@@ -1800,12 +2038,12 @@ function Invoke-RecoveryFlareSolverrDependency {
             return @{Status='Retry';Detail='FlareSolverr unavailable'}
         }catch{return $false}
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'flaresolverr' -Port $flarePort -ExpectedPath $exe -RequiredTokens @() -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'flaresolverr' -Port $flarePort -ExpectedPath $exe -RequiredTokens @() -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 800 -Adapters $Adapters -CheckOnly:$CheckOnly
     return $result
 }
 
 function Invoke-RecoveryProwlarrDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
     $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
@@ -1834,18 +2072,18 @@ function Invoke-RecoveryProwlarrDependency {
         }catch{return $false}
     }.GetNewClosure()
     $probe=Get-RecoveryAdapter $Adapters 'TestProwlarrProbe' $defaultProbe
-    $result=Start-RecoveryService -Name 'prowlarr' -Port $prowlarrPort -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'prowlarr' -Port $prowlarrPort -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters -CheckOnly:$CheckOnly
     return $result
 }
 
 function Invoke-RecoveryKomgaDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $java=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'java\bin\java.exe')
     $jar=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'komga.jar')
     if(-not (Test-Path -LiteralPath $java -PathType Leaf) -or -not (Test-Path -LiteralPath $jar -PathType Leaf)){throw 'Bundled Komga tools missing; use normal startup'}
     $runtime=Join-Path $root '.runtime\komga'
-    if(-not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
+    if(-not $CheckOnly -and -not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
     $pidFile=Join-Path $root '.runtime\komga.pid'
     $outputLog=Join-Path $root '.runtime\komga.log'
     $errorLog=Join-Path $root '.runtime\komga-error.log'
@@ -1865,12 +2103,12 @@ function Invoke-RecoveryKomgaDependency {
     $komgaAdapters=@{}
     foreach($key in $Adapters.Keys){$komgaAdapters[$key]=$Adapters[$key]}
     $komgaAdapters['GetListeners']=$listenerAdapter
-    $result=Start-RecoveryService -Name 'komga' -Port $komgaPort -ExpectedPath $java -RequiredTokens @('komga.jar',"--server.port=$komgaPort",'--server.address=127.0.0.1') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 1000 -Adapters $komgaAdapters
+    $result=Start-RecoveryService -Name 'komga' -Port $komgaPort -ExpectedPath $java -RequiredTokens @('komga.jar',"--server.port=$komgaPort",'--server.address=127.0.0.1') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 1000 -Adapters $komgaAdapters -CheckOnly:$CheckOnly
     return $result
 }
 
 function Invoke-RecoveryQbittorrentDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
     $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
@@ -1911,12 +2149,12 @@ function Invoke-RecoveryQbittorrentDependency {
     $start={
         Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WorkingDirectory $root
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'qbittorrent' -Port $qbitPort -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'qbittorrent' -Port $qbitPort -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600 -Adapters $Adapters -CheckOnly:$CheckOnly
     return $result
 }
 
 function Invoke-RecoveryKomgaRelayDependency {
-    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{})
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot,[hashtable]$Adapters=@{},[switch]$CheckOnly)
     $root=Get-RecoveryCanonicalPath -Path $RepositoryRoot
     $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
     $scriptPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs')
@@ -1930,7 +2168,7 @@ function Invoke-RecoveryKomgaRelayDependency {
     try{$targetReady=& $targetProbe}catch{$targetReady=$false}
     if(-not $targetReady){throw 'Komga loopback target is not ready; preserving relay until Komga is healthy'}
     $runtime=Join-Path $root '.runtime'
-    if(-not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
+    if(-not $CheckOnly -and -not (Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
     $pidFile=Join-Path $runtime 'komga-relay.pid'
     $outputLog=Join-Path $runtime 'komga-relay.log'
     $errorLog=Join-Path $runtime 'komga-relay-error.log'
@@ -1953,7 +2191,7 @@ function Invoke-RecoveryKomgaRelayDependency {
     foreach($key in $Adapters.Keys){$relayAdapters[$key]=$Adapters[$key]}
     $relayAdapters['GetListeners']=$relayListeners
     $matcher=({ param($Process) Test-RecoveryKomgaRelayProcess -Process $Process -ExpectedNodePath $nodePath }).GetNewClosure()
-    $result=Start-RecoveryService -Name 'komga-relay' -Port 25601 -ExpectedPath $nodePath -RequiredTokens @('komga-relay.mjs') -PidFile $pidFile -Start $start -StartupAttempts 15 -StartupDelayMilliseconds 400 -Adapters $relayAdapters -AllowedListenerAddresses @('192.168.1.108') -ProcessMatcher $matcher
+    $result=Start-RecoveryService -Name 'komga-relay' -Port 25601 -ExpectedPath $nodePath -RequiredTokens @('komga-relay.mjs') -PidFile $pidFile -Start $start -StartupAttempts 15 -StartupDelayMilliseconds 400 -Adapters $relayAdapters -AllowedListenerAddresses @('192.168.1.108') -ProcessMatcher $matcher -CheckOnly:$CheckOnly
     return $result
 }
 
@@ -1961,17 +2199,18 @@ function Invoke-RecoveryManagedDependency {
     param(
         [Parameter(Mandatory=$true)]$Definition,
         [Parameter(Mandatory=$true)][string]$RepositoryRoot,
-        [hashtable]$Adapters=@{}
+        [hashtable]$Adapters=@{},
+        [switch]$CheckOnly
     )
     $name=[string](Get-RecoveryField $Definition 'Name')
     switch($name){
-        'postgres' { return (Invoke-RecoveryPostgresDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'redis' { return (Invoke-RecoveryRedisDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'flaresolverr' { return (Invoke-RecoveryFlareSolverrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'prowlarr' { return (Invoke-RecoveryProwlarrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'komga' { return (Invoke-RecoveryKomgaDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'qbittorrent' { return (Invoke-RecoveryQbittorrentDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
-        'komga-relay' { return (Invoke-RecoveryKomgaRelayDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters) }
+        'postgres' { return (Invoke-RecoveryPostgresDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'redis' { return (Invoke-RecoveryRedisDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'flaresolverr' { return (Invoke-RecoveryFlareSolverrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'prowlarr' { return (Invoke-RecoveryProwlarrDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'komga' { return (Invoke-RecoveryKomgaDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'qbittorrent' { return (Invoke-RecoveryQbittorrentDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
+        'komga-relay' { return (Invoke-RecoveryKomgaRelayDependency -RepositoryRoot $RepositoryRoot -Adapters $Adapters -CheckOnly:$CheckOnly) }
         default { throw "Unknown managed dependency: $name" }
     }
 }
