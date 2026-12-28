@@ -882,6 +882,117 @@ test("exact intake reports existing asset states without approval or false start
   });
 });
 
+test("exact intake only reuses an enabled active search for the exact units", async () => {
+  const cases: Array<{ name: string; units: number[]; enabled: boolean; phase: string; reuse: boolean }> = [
+    { name: "exact enabled searching", units: [1], enabled: true, phase: "searching", reuse: true },
+    { name: "superset request", units: [1, 2], enabled: true, phase: "searching", reuse: false },
+    { name: "disabled search", units: [1], enabled: false, phase: "searching", reuse: false },
+    { name: "review search", units: [1], enabled: true, phase: "review", reuse: false },
+  ];
+  for (const c of cases) {
+    await withSchema(async (state) => {
+      await state.pool.query("insert into titles(id,data) values($1,$2)", [
+        "existing-harbor",
+        { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+      ]);
+      await state.pool.query(
+        "insert into assets(title,season,unit,state) select 'existing-harbor',1,n,'needs_source' from unnest($1::int[]) n",
+        [c.units],
+      );
+      await state.pool.query(
+        "insert into follows(actor,title,season,enabled,requested) values('telegram:42','existing-harbor',1,false,$1::int[])",
+        [c.units],
+      );
+      const request = (
+        await state.pool.query(
+          "insert into requests(actor,title,season,units) values('telegram:42','existing-harbor',1,$1::int[]) returning id",
+          [c.units],
+        )
+      ).rows[0].id as string;
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,expires) values($1,$2,$3,now()+interval '30 days')",
+        [request, c.phase, c.enabled],
+      );
+      const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+      await consume(state, bot, new Set(["42"]));
+      await withHttp(rssBody("Harbor Signal #1 (2026)"), () => new ComicIntakeWorker(state).runDue());
+      await deliverReplies(state, bot);
+      const body = sends.map((s) => s.body).join("\n");
+      const row = (
+        await state.pool.query("select auto_approve from requests where id=$1", [request])
+      ).rows[0];
+      assert.equal(row.auto_approve, c.reuse, c.name);
+      assert.equal(await count(state, "select count(*)::int n from requests"), 1, c.name);
+      if (c.reuse) assert.match(body, /Starting download: Harbor Signal \(2026\) #1/, c.name);
+      else assert.doesNotMatch(body, /Starting download/i, c.name);
+    });
+  }
+});
+
+test("mixed exact intake auto-approves the exact missing issue", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "existing-harbor",
+      { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values('existing-harbor',1,1,'available'),('existing-harbor',1,2,'needs_source')",
+    );
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1-2")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1-2 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    const id = await requestId(state);
+    assert.ok(id);
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [id]),
+      1,
+    );
+    const { searches, jobs } = searchFixture(state, [
+      hit("Harbor Signal #1-2 (2026)", "/other-comics/harbor-signal-1-2/"),
+    ]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    const row = (
+      await state.pool.query("select phase,enabled from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.equal(row.enabled, true);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      1,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]),
+      1,
+    );
+  });
+});
+
+test("two actors asking for the same exact comic keep separate requests and searches", async () => {
+  await withSchema(async (state) => {
+    const first = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    const second = botFor([msg(2, 43, "Download Harbor Signal comic #1")]);
+    await consume(state, first.bot, new Set(["42"]));
+    await consume(state, second.bot, new Set(["43"]));
+    await withHttp(rssBody("Harbor Signal #1 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from requests"), 2);
+    assert.equal(await count(state, "select count(*)::int n from requests where auto_approve"), 2);
+    assert.equal(await count(state, "select count(*)::int n from searches where enabled"), 2);
+    const actors = (await state.pool.query("select actor from requests order by actor")).rows.map(
+      (row: { actor: string }) => row.actor,
+    );
+    assert.deepEqual(actors, ["telegram:42", "telegram:43"]);
+    const delivered: { actor: string; body: string }[] = [];
+    await deliverReplies(state, {
+      send: async (actor, body) => {
+        delivered.push({ actor, body });
+      },
+    });
+    const starts = delivered.filter((s) => /Starting download: Harbor Signal \(2026\) #1/.test(s.body));
+    assert.deepEqual(starts.map((s) => s.actor).sort(), ["telegram:42", "telegram:43"]);
+  });
+});
+
 test("legacy comic intake keys dedupe and move to the new key without losing state", async () => {
   const legacyHash = (title: string, scope: Record<string, unknown>) => {
     const keys = Object.keys(scope).sort();
@@ -946,6 +1057,52 @@ test("legacy comic intake keys dedupe and move to the new key without losing sta
     assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), true);
     assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
     assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
+  });
+});
+
+test("legacy comic intake keys stay actor-scoped and handle ampersand with multiplication sign", async () => {
+  const legacyHash = (title: string, scope: Record<string, unknown>) => {
+    const keys = Object.keys(scope).sort();
+    return digest(
+      legacyNormalize(title) + "|" + keys.map((k) => k + "=" + JSON.stringify(scope[k])).join("|"),
+    ).slice(0, 32);
+  };
+  await withSchema(async (state) => {
+    const title = "A & B \u00d7 C";
+    const scope = { kind: "comic", issue: 1 };
+    const inserted = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state) values('local',$1,$2,$3::jsonb,$4,'ambiguous') returning id",
+        [title, legacyNormalize(title), JSON.stringify(scope), legacyHash(title, scope)],
+      )
+    ).rows[0];
+    assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
+    assert.equal(await state.tx((db) => recordComicIntake(db, "telegram:42", title, scope)), true);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 2);
+    const row = (
+      await state.pool.query("select normalized,scope_hash from comic_intakes where id=$1", [inserted.id])
+    ).rows[0];
+    assert.equal(row.normalized, normalize(title));
+    assert.equal(row.scope_hash, intakeKey(title, scope));
+  });
+  await withSchema(async (state) => {
+    const title = "SPY\u00d7FAMILY";
+    const scope = { kind: "comic", issue: 1 };
+    await state.pool.query(
+      "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state) values('local',$1,$2,$3::jsonb,$4,'ambiguous')",
+      [title, legacyNormalize(title), JSON.stringify(scope), legacyHash(title, scope)],
+    );
+    const results = await Promise.all([
+      state.tx((db) => recordComicIntake(db, "local", title, scope)),
+      state.tx((db) => recordComicIntake(db, "local", title, scope)),
+    ]);
+    assert.deepEqual(results, [false, false]);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
+    const row = (
+      await state.pool.query("select normalized,scope_hash from comic_intakes")
+    ).rows[0];
+    assert.equal(row.normalized, normalize(title));
+    assert.equal(row.scope_hash, intakeKey(title, scope));
   });
 });
 

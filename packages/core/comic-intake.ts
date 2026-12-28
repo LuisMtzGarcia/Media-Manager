@@ -547,8 +547,10 @@ async function activeSearchRequest(
   const row = (
     await db.query(
       `select r.id from requests r join searches s on s.request=r.id
-       where r.actor=$1 and r.title=$2 and r.season=$3 and r.units && $4::int[]
-         and s.phase in ('searching','transferring','review','waiting') and s.expires>now()
+       where r.actor=$1 and r.title=$2 and r.season=$3
+         and array(select distinct unnest(r.units) order by 1)
+           = array(select distinct unnest($4::int[]) order by 1)
+         and s.enabled and s.phase='searching' and s.expires>now()
        order by r.created desc,r.id desc limit 1`,
       [actor, titleId, season, units],
     )
