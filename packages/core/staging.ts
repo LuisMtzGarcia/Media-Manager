@@ -35,7 +35,7 @@ const BENIGN_SIDE =
   /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp|avif|tiff?|ttf|otf|woff2?|mka|flac|mp3|m4a|aac|ogg|opus|wav)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
-const SIDE_PATH = /(?:^|\/)(?:extras?|bonus|specials?|featurettes?)(?:\/|$)/i;
+const SIDE_FOLDER = /^(?:extras?|bonus|specials?|featurettes?)$/i;
 const EPISODE_TOKEN =
   /(?<![A-Za-z0-9])(?:S(\d{1,3})E(\d{1,4})|(?:episode|ep|e)[\s._-]*(\d{1,4}))(?![0-9])/gi;
 const EPISODE_RANGE =
@@ -129,7 +129,7 @@ export function selectFeature(files: readonly StageFile[]) {
   for (const item of inspected) {
     if (item.kind !== "video") continue;
     if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
-    if (SIDE_MARKER.test(item.path)) throw Error("STAGING_NOT_FEATURE");
+    if (SIDE_MARKER.test(item.path) || sidePath(item.path)) throw Error("STAGING_NOT_FEATURE");
     video = { index: item.index, name: item.name, path: item.path, size: item.size };
   }
   if (!video) throw Error("STAGING_NO_VIDEO");
@@ -172,8 +172,13 @@ function parseEpisode(path: string) {
   return { season, episode };
 }
 
+function sidePath(path: string) {
+  const parts = path.split("/");
+  return parts.slice(1, -1).some((part) => SIDE_FOLDER.test(part));
+}
+
 function sideVideo(path: string) {
-  return SIDE_MARKER.test(path) || SIDE_PATH.test(path);
+  return SIDE_MARKER.test(path) || sidePath(path);
 }
 
 function packEpisodes(files: readonly StageFile[]) {

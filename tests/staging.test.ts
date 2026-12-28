@@ -958,6 +958,14 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     [[video(0, { progress: 1.2 })], /STAGING_UNSAFE_METADATA/],
     [[video(0), video(2, { name: "other.mp4" })], /STAGING_AMBIGUOUS_VIDEO/],
     [[video(0, { name: "sample.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Synthetic Feature (2021)/Extras/feature.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Synthetic Feature (2021)/Bonus/bonus.mkv" })], /STAGING_NOT_FEATURE/],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Featurettes/featurette.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [[video(0, { name: "Synthetic Feature (2021)/Specials/special.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Bonus/Extras/feature.mkv" })], /STAGING_NOT_FEATURE/],
     [[video(), subtitle(1, { name: "payload.bin" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "run.exe" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "archive.zip" })], /STAGING_UNEXPECTED_FILES/],
@@ -965,6 +973,16 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     [[video(), subtitle(1), subtitle(2, { index: 1 })], /STAGING_UNSAFE_METADATA/],
   ];
   for (const [files, error] of bad) assert.throws(() => selectFeature(files), error);
+  for (const name of [
+    "Extras (2005)/Extras.2005.1080p.mkv",
+    "Bonus (2022)/Bonus.2022.1080p.mkv",
+    "Featurettes (2020)/Featurettes.2020.mkv",
+    "Extras/Extras.mkv",
+    "Bonus/Bonus.mkv",
+    "The Extras (2005)/The.Extras.2005.mkv",
+    "Bonus Track (2023)/Bonus.Track.2023.mkv",
+  ])
+    assert.equal(selectFeature([video(0, { name })]).path, name);
   assert.match(stagingUsage, /\/stage ID KEY CONFIRM/);
   assert.match(stagingUsage, /Downloads\/Incomplete/);
   assert.equal(stagingError(Error("STAGING_UNSAFE_METADATA")), "STAGING_UNSAFE_METADATA");
