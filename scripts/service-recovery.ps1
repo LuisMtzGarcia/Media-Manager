@@ -632,7 +632,11 @@ function Get-RecoveryNativeProcessInfo {
     param([int]$ProcessId)
     try{$item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$ProcessId) -ErrorAction Stop}catch{return $null}
     if($null -eq $item){return $null}
-    return [pscustomobject]@{ Id=[int]$item.ProcessId; Path=$item.ExecutablePath; CommandLine=$item.CommandLine }
+    $path=$item.ExecutablePath
+    if([string]::IsNullOrWhiteSpace([string]$path)){
+        try{$path=(Get-Process -Id ([int]$ProcessId) -ErrorAction Stop).Path}catch{$path=$null}
+    }
+    return [pscustomobject]@{ Id=[int]$item.ProcessId; Path=$path; CommandLine=$item.CommandLine }
 }
 
 function Get-RecoveryNativeCandidateProcesses {
@@ -788,8 +792,11 @@ function Test-RecoveryServiceReadiness {
         [scriptblock]$Matcher=$null
     )
     $current=& $GetProcess $ExpectedProcessId
-    if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
-        return @{Status='Fatal';Code='ProcessGone';Detail="process $ExpectedProcessId exited or changed identity"}
+    if($null -eq $current){
+        return @{Status='Fatal';Code='ProcessGone';Detail="process $ExpectedProcessId exited"}
+    }
+    if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
+        return @{Status='Retry';Detail="process $ExpectedProcessId identity not ready"}
     }
     if($RequireListener){
         $listeners=@(& $GetListeners $Port | Where-Object { $null -ne $_ })

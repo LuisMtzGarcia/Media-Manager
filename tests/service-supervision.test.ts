@@ -3411,6 +3411,38 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ error=$errorText } -Compress))
   }
 });
 
+test("startup retries a transient empty process path instead of declaring the new process gone", () => {
+  const script = `${driverPrefix()}
+${inMemoryPidPrefix()}
+$expected='C:\\tools\\node.exe'
+$state=@{ calls=0 }
+$adapters=@{
+  EnterLock={ param($name,$timeout) return [pscustomobject]@{ Name=$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
+  GetListeners={ param($port) return @() }.GetNewClosure()
+  FindProcesses={ param($expectedPath) return @() }.GetNewClosure()
+  GetProcess={ param($processId)
+    $state.calls++
+    if($state.calls -eq 1){ return [pscustomobject]@{ Id=123; Path=''; CommandLine=('"'+$expected+'" main.js api') } }
+    return [pscustomobject]@{ Id=123; Path=$expected; CommandLine=('"'+$expected+'" main.js api') }
+  }.GetNewClosure()
+  StopProcess={ param($id) }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+}
+$result=Start-RecoveryService -Name 'api' -ExpectedPath $expected -PidFile 'C:\\runtime\\api.pid' -Start { return [pscustomobject]@{ Id=123 } } -StartupAttempts 3 -StartupDelayMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; attempts=[int]$result.Attempts; calls=[int]$state.calls }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+  const result = JSON.parse(runPowerShell(script)) as {
+    status: string;
+    attempts: number;
+    calls: number;
+  };
+  assert.equal(result.status, "Started");
+  assert.equal(result.attempts, 2);
+  assert.equal(result.calls, 2);
+});
+
 test("real disposable worker survives supervisor launcher with exact pwsh from minimal PATH and pinned cwd", { skip: !isWindows }, async () => {
   const toolsRoot = findRealToolsRoot();
   assert.ok(toolsRoot, "Real bundled tools (.tools node and pwsh) are required for this focused test");
