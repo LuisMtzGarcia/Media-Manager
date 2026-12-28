@@ -346,7 +346,6 @@ function assetSummary(assets: ScheduledAsset[] | undefined) {
 }
 function nextStep(summary: string) {
   if (summary.includes("on hold")) return "Fix that and retry.";
-  if (summary.includes("already in library")) return "It's ready to open.";
   if (summary.includes("searching")) return "Use /searches for progress.";
   if (
     summary.includes("downloading") ||
@@ -354,6 +353,7 @@ function nextStep(summary: string) {
     summary.includes("being processed")
   )
     return "I'll tell you when it's ready.";
+  if (summary.includes("already in library")) return "It's ready to open.";
   return "Use /status for progress.";
 }
 const kindQuery: Record<Kind, string> = {
@@ -1188,13 +1188,19 @@ export class Requests {
             (scheduled.preferenceUpdated ? " · Preference saved." : ""),
         };
       const prior = await db.query(
-        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s on s.request=r.id where r.actor=$1 and r.title=$2 and r.season=$3 order by r.created desc,r.id desc limit 1",
-        [actor, t.id, o.season],
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s on s.request=r.id where r.actor=$1 and r.title=$2 and r.season=$3 and r.units && $4::int[] order by r.created desc,r.id desc limit 1",
+        [actor, t.id, o.season, o.units],
       );
       const row = prior.rows[0] as
         | { id: string; phase?: string | null; expired?: boolean }
         | undefined;
-      if (row && (row.phase === "cancelled" || row.phase === "expired" || row.expired === true)) {
+      const needsSource =
+        scheduled.assets?.some((asset) => asset.state === "needs_source") ?? false;
+      if (
+        row &&
+        needsSource &&
+        (row.phase === "cancelled" || row.phase === "expired" || row.expired === true)
+      ) {
         if (ctx) {
           ctx.restart = { request: row.id, title: t.id, season: o.season, units: o.units };
           delete ctx.choices;

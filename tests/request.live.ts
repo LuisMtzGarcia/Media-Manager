@@ -412,6 +412,131 @@ test("out-of-range numbers never restart a cancelled request", async () => {
   });
 });
 
+test("restart offer does not revive a cancelled request whose asset is held", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-held-restart";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const first = await ask("y1", "yes");
+    const id = first.request;
+    await state.pool.query("update searches set phase='cancelled' where request=$1", [id]);
+    await state.pool.query(
+      "update assets set state='held',last_error='CHECKSUM' where title=$1 and season=1 and unit=1",
+      [FIXTURE_IDS.signalHarbor],
+    );
+    assert.match((await ask("o2", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const reply = await ask("y2", "yes");
+    assert.match(reply.text, /on hold|checksum/i);
+    assert.ok(!/Reply yes to start it again/i.test(reply.text));
+  });
+});
+
+test("re-requesting a cancelled unit is not hidden by a newer request for another unit", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-multi-request";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const first = await ask("y1", "yes");
+    const id1 = first.request;
+    await state.pool.query("update searches set phase='cancelled' where request=$1", [id1]);
+    assert.match((await ask("o2", "Download Signal Harbor issue 2")).text, /Signal Harbor/);
+    const second = await ask("y2", "yes");
+    const id2 = second.request;
+    assert.notEqual(id2, id1);
+    assert.match((await ask("o3", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const reply = await ask("y3", "yes");
+    assert.equal(reply.request, id1, "should offer restart of the cancelled unit 1 request");
+    assert.match(reply.text, /cancelled/i);
+  });
+});
+
+test("mixed state replies choose the next step for unfinished units", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-mixed-next";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values($1,1,1,'available',null)",
+      [FIXTURE_IDS.signalHarbor],
+    );
+    assert.match((await ask("o1", "Download Signal Harbor")).text, /Signal Harbor/);
+    const reply = await ask("y1", "yes");
+    assert.match(reply.text, /already in library/i);
+    assert.match(reply.text, /searching/i);
+    assert.ok(!/ready to open/i.test(reply.text), "unfinished units are not ready to open");
+    assert.match(reply.text, /use \/searches/i);
+  });
+});
+
+test("restart confirmations are serialized and redelivery is idempotent", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-restart-concurrent";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const first = await ask("y1", "yes");
+    const id = first.request;
+    await state.pool.query("update searches set phase='cancelled' where request=$1", [id]);
+    assert.match((await ask("o2", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const offer = await ask("y2", "yes");
+    assert.match(offer.text, /cancelled/i);
+    const before = (
+      await state.pool.query("select revision from searches where request=$1", [id])
+    ).rows[0].revision;
+    const [a, b] = await Promise.all([ask("c1", "yes"), ask("c2", "yes")]);
+    const restarted = [a, b].filter((r) => r.request === id && /searching/i.test(r.text));
+    assert.equal(restarted.length, 1, "only one confirmation restarts");
+    const after = (
+      await state.pool.query("select phase,revision from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(after.phase, "searching");
+    assert.equal(Number(after.revision), Number(before) + 1);
+    const replay = await ask("c1", "yes");
+    assert.deepEqual(replay, a);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='RESTART'",
+          [id],
+        )
+      ).rows[0].n,
+      1,
+    );
+  });
+});
+
+test("state replies cover mixed units and unknown hold codes without raw codes", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-mixed";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    const titleId = FIXTURE_IDS.signalHarbor;
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values($1,1,3,'queued',null),($1,1,2,'held','NEW_UNKNOWN_CODE')",
+      [titleId],
+    );
+    assert.match((await ask("o1", "Download Signal Harbor")).text, /Signal Harbor/);
+    const reply = await ask("y1", "yes");
+    assert.match(reply.text, /on hold: processing stopped and needs attention/i);
+    assert.match(reply.text, /downloading/i);
+    assert.match(reply.text, /searching/i);
+    assert.ok(!/NEW_UNKNOWN_CODE/.test(reply.text), "no raw error code");
+    assert.ok(reply.request);
+    assert.ok(
+      reply.text.indexOf("unit 1") < reply.text.indexOf("unit 2") &&
+        reply.text.indexOf("unit 2") < reply.text.indexOf("unit 3"),
+      "units are reported in ascending order: " + reply.text,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from searches where request=$1", [reply.request]))
+        .rows[0].n,
+      1,
+    );
+  });
+});
+
 test("local chat unseen alerts are oldest first, limited and marked only after display", async () => {
   await withSchema(async (state) => {
     const requestId = (
