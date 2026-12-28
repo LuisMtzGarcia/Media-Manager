@@ -58,10 +58,7 @@ async function queueHealth(name: typeof queueName | typeof searchQueueName) {
 const failures = "code not in ('CONFIRMED','PROCESSING','AVAILABLE','NOTIFIED')";
 function telegramConfigured() {
   const token = (process.env.TELEGRAM_TOKEN ?? "").trim();
-  const users = (process.env.TELEGRAM_USERS ?? "")
-    .split(",")
-    .map((x) => x.trim())
-    .filter(Boolean);
+  const users = (process.env.TELEGRAM_USERS ?? "").split(",").map((x) => x.trim());
   const after = (process.env.TELEGRAM_PAIRED_AFTER ?? "").trim();
   return (
     /^[1-9]\d{4,19}:[A-Za-z0-9_-]{25,100}$/.test(token) &&

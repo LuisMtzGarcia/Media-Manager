@@ -572,6 +572,13 @@ test("diagnostics reports Telegram configured or not configured without values",
       assert.equal(report.status, "configured");
       assert.equal(report.configured, true);
       assert.doesNotMatch(JSON.stringify(report), /123456|telegram:42|"42"/);
+      process.env.TELEGRAM_USERS = "42,,43";
+      report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+        status?: string;
+        configured?: boolean;
+      };
+      assert.equal(report.status, "not configured");
+      assert.equal(report.configured, false);
     } finally {
       if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
       else process.env.TELEGRAM_TOKEN = previous.token;
