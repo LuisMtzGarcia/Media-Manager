@@ -10,6 +10,14 @@ export type Update = {
     text?: string;
     from?: { id: number; is_bot?: boolean };
     chat: { type: string; id: number };
+    forward_origin?: unknown;
+    forward_from?: unknown;
+    forward_from_chat?: unknown;
+    forward_from_message_id?: number;
+    forward_signature?: string;
+    forward_sender_name?: string;
+    forward_date?: number;
+    is_automatic_forward?: boolean;
   };
 };
 export interface Sender {
@@ -113,7 +121,22 @@ export function authorizedUpdate(update: Update, ids: Set<string>) {
     !ids.has(String(m.from.id))
   )
     return null;
-  return { actor: "telegram:" + m.from.id, mid: String(update.update_id), text: m.text };
+  const forwarded = Boolean(
+    m.forward_origin ||
+      m.forward_from ||
+      m.forward_from_chat ||
+      m.forward_from_message_id !== undefined ||
+      m.forward_signature ||
+      m.forward_sender_name ||
+      m.forward_date !== undefined ||
+      m.is_automatic_forward,
+  );
+  return {
+    actor: "telegram:" + m.from.id,
+    mid: String(update.update_id),
+    text: m.text,
+    forwarded,
+  };
 }
 export type DeliveryOptions = {
   limit?: number;
@@ -274,6 +297,15 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
     if (!Number.isSafeInteger(update.update_id) || update.update_id < last) continue;
     const msg = authorizedUpdate(update, ids);
     if (msg) {
+      if (msg.forwarded) {
+        await persistReply(
+          state,
+          msg,
+          update.update_id,
+          "Forwarded messages are ignored. Send commands directly to this bot.",
+        );
+        continue;
+      }
       let reply: Reply | undefined;
       for (let attempt = 1; attempt <= HANDLER_ATTEMPTS; attempt++) {
         try {

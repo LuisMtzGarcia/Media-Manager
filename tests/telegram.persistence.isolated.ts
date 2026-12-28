@@ -422,6 +422,27 @@ test("a database outage during an update handler is not treated as a bad message
   });
 });
 
+test("forwarded messages from the owner are ignored with a short explanation", async () => {
+  await withSchema(async (state) => {
+    const base = message(1, 42, "status");
+    const forwarded = {
+      ...base,
+      message: { ...base.message!, forward_origin: { type: "user" } },
+    } as unknown as Update;
+    const { bot, sends } = fakeBot([forwarded]);
+    await consume(state, bot, new Set(["42"]));
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].actor, "telegram:42");
+    assert.match(sends[0].body, /Forwarded messages are ignored/);
+    assert.doesNotMatch(sends[0].body, /No requests yet/);
+    assert.equal(
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
+        .pointer,
+      "2",
+    );
+  });
+});
+
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
