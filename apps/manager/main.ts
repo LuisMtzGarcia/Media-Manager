@@ -17,7 +17,7 @@ import { LocalAI } from "../../packages/core/ai";
 import { log } from "../../packages/core/log";
 import { State } from "../../packages/core/state";
 
-import { Pipeline } from "../../packages/core/worker";
+import { Pipeline, retryAsset } from "../../packages/core/worker";
 import { Storage } from "../../packages/core/storage";
 import { dvCommand, DvJobs } from "../../packages/core/dv-jobs";
 import "reflect-metadata";
@@ -59,13 +59,7 @@ class Command {
             "select a.id,t.data->>'name' title,t.data->>'year' as year,a.season,a.unit,a.state,a.last_error from assets a join titles t on t.id=a.title where a.state<>'available' order by changed desc limit 50",
           )
         ).rows;
-      if (verb === "retry") {
-        const result = await state.pool.query(
-          "update assets set state='queued',attempts=0,retry_at=now() where id=$1 and state in ('retry','held') and last_error in ('SCAN_PENDING','VOLUME_OFFLINE','KOMGA_HTTP','JELLY_HTTP','LOW_SPACE','PROCESS_FAILED')",
-          [args[0]],
-        );
-        return { queued: result.rowCount };
-      }
+      if (verb === "retry") return await retryAsset(state, args[0]);
       if (verb === "indexers") return await new Prowlarr().search(args.join(" "));
       if (verb === "authorized-cbz") {
         const [id, hash, length] = args;

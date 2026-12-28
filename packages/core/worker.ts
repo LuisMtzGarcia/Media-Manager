@@ -30,6 +30,70 @@ import {
   probedAudioLanguages,
 } from "./movie-preferences";
 export type Notify = (actor: string, text: string, id: string) => Promise<void>;
+export const RETRYABLE_ASSET_ERRORS = [
+  "SCAN_PENDING",
+  "VOLUME_OFFLINE",
+  "KOMGA_HTTP",
+  "JELLY_HTTP",
+  "LOW_SPACE",
+  "PROCESS_FAILED",
+  "ENOSPC",
+  "EACCES",
+  "EPERM",
+  "EBUSY",
+  "ENOENT",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "EROFS",
+  "ENOTEMPTY",
+  "EEXIST",
+  "EAGAIN",
+  "ETIMEDOUT",
+  "ENODEV",
+  "ENXIO",
+  "ENOMEM",
+  "ENOBUFS",
+  "ESTALE",
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "EISDIR",
+  "ENOTDIR",
+  "ELOOP",
+  "ENAMETOOLONG",
+] as const;
+export async function retryAsset(state: State, id: string) {
+  const result = await state.pool.query(
+    "update assets set state='queued',attempts=0,retry_at=now() where id=$1 and state in ('retry','held') and last_error = any($2::text[])",
+    [id, [...RETRYABLE_ASSET_ERRORS]],
+  );
+  if (result.rowCount) return { queued: result.rowCount };
+  const current = (
+    await state.pool.query("select state,last_error from assets where id=$1", [id])
+  ).rows[0] as { state: string; last_error: string | null } | undefined;
+  if (!current) return { queued: 0, message: "Asset not found." };
+  if (!["retry", "held"].includes(current.state))
+    return { queued: 0, message: "Asset is not waiting for retry." };
+  return {
+    queued: 0,
+    message:
+      "Asset is held for " +
+      (current.last_error ?? "an unknown reason") +
+      " and cannot be retried without resolving it.",
+  };
+}
+function failureCode(error: unknown) {
+  if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)) return error.message;
+  const raw = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof raw === "string" && /^[A-Z_]{3,40}$/.test(raw)) return raw;
+  return "PROCESS_FAILED";
+}
 const reserve = 16 * 1024 ** 2;
 export class Pipeline {
   readonly storage = new Storage();
@@ -206,7 +270,7 @@ export class Pipeline {
           .catch(() => log("SERIES_ART_FAILED", id, "worker"));
       }
     } catch (e) {
-      const code = e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROCESS_FAILED";
+      const code = failureCode(e);
       const hold = [
         "UNSAFE_ARCHIVE",
         "CONFLICT",
