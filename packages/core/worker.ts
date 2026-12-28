@@ -6,7 +6,7 @@ import { fileHash } from "./storage";
 import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
 import { Worker, Queue } from "bullmq";
-import { Searches } from "./search";
+import { Searches, VERIFIED_UNIT_SQL } from "./search";
 import { Acquisition } from "./acquire";
 import { Staging } from "./staging";
 import { PostTransfer } from "./post-transfer";
@@ -302,7 +302,16 @@ export class Pipeline {
     if (!this.notify && channel !== "local") channel = "local";
     const pending = (
       await this.state.pool.query(
-        "select id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%')) and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') order by created limit 200",
+        `select id from requests r
+         where not exists(select 1 from searches where request=r.id and phase='cancelled')
+           and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%'))
+           and not notified and next_notice<=now() and cardinality(r.units)>0
+           and not exists(select 1 from unnest(r.units) u where not (${VERIFIED_UNIT_SQL}))
+           and not exists(select 1 from acquisition_steps a where a.request=r.id
+             and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
+           and not exists(select 1 from post_transfers pt where pt.request=r.id
+             and pt.state in ('pending','working','held'))
+         order by created limit 200`,
         [channel],
       )
     ).rows;
@@ -311,7 +320,15 @@ export class Pipeline {
         const r = await this.state.tx(async (db) => {
           const row = (
             await db.query(
-              "select r.*,t.data from requests r join titles t on t.id=r.title where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled') and not notified and next_notice<=now() and cardinality(units)=(select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and state='available') for update of r skip locked",
+              `select r.*,t.data from requests r join titles t on t.id=r.title
+               where r.id=$1 and not exists(select 1 from searches where request=r.id and phase='cancelled')
+                 and not notified and next_notice<=now() and cardinality(r.units)>0
+                 and not exists(select 1 from unnest(r.units) u where not (${VERIFIED_UNIT_SQL}))
+                 and not exists(select 1 from acquisition_steps a where a.request=r.id
+                   and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
+                 and not exists(select 1 from post_transfers pt where pt.request=r.id
+                   and pt.state in ('pending','working','held'))
+               for update of r skip locked`,
               [id],
             )
           ).rows[0];

@@ -143,6 +143,7 @@ class MemoryDB {
   readonly assets: AssetRow[] = [];
   readonly sources: SourceRow[] = [];
   readonly steps = new Map<string, StepRow>();
+  readonly postTransfers: { request: string; state: string }[] = [];
   readonly editions: EditionRow[] = [];
   readonly readingOrder = new Map<string, string>();
   readonly releaseChecks = new Map<string, { checked: Date; state: string }>();
@@ -195,6 +196,48 @@ class MemoryDB {
 
   assetById(id: string) {
     return this.assets.find((row) => row.id === id);
+  }
+
+  verifiedUnit(request: RequestRow, unit: number) {
+    const asset = this.asset(request.title, request.season, unit);
+    if (!asset || asset.state !== "available") return false;
+    if (
+      asset.hash &&
+      this.sources.some((source) => source.asset === asset.id && source.hash === asset.hash)
+    )
+      return true;
+    if (!asset.covered_by) return false;
+    const parent = this.assetById(asset.covered_by);
+    return !!(
+      parent &&
+      parent.title === asset.title &&
+      parent.season === asset.season &&
+      parent.state === "available" &&
+      parent.hash &&
+      this.sources.some((source) => source.asset === parent.id && source.hash === parent.hash)
+    );
+  }
+
+  activeWork(request: string) {
+    const activeSteps = [
+      "preparing",
+      "predownloading",
+      "prestaged",
+      "prestop",
+      "planned",
+      "downloading",
+      "checking",
+      "staging",
+    ];
+    return (
+      [...this.steps.values()].some(
+        (step) => step.request === request && activeSteps.includes(step.state),
+      ) ||
+      this.postTransfers.some(
+        (row) =>
+          row.request === request && ["pending", "working", "held"].includes(row.state),
+      )
+    );
   }
 
   follow(actor: string, title: string, season: number) {
@@ -530,14 +573,8 @@ class MemoryDB {
           )
             return false;
           if (request.notified || request.next_notice.getTime() > now.getTime()) return false;
-          const available = this.assets.filter(
-            (asset) =>
-              asset.title === request.title &&
-              asset.season === request.season &&
-              request.units.includes(asset.unit) &&
-              asset.state === "available",
-          ).length;
-          return available === request.units.length;
+          if (!request.units.length || this.activeWork(request.id)) return false;
+          return request.units.every((unit) => this.verifiedUnit(request, unit));
         })
         .sort((a, b) => a.created.getTime() - b.created.getTime())
         .slice(0, 200)
@@ -617,6 +654,9 @@ class MemoryDB {
         const code = `PARTIAL_NOTIFIED:${units.join(",")}`;
         if (this.events.some((event) => event.trace === request.id && event.code === code))
           return this.ok([], 0);
+      } else {
+        if (!request.units.length || this.activeWork(request.id)) return this.ok([], 0);
+        if (!request.units.every((unit) => this.verifiedUnit(request, unit))) return this.ok([], 0);
       }
       return this.ok([{ ...this.clone(request), data: this.clone(title) }], 1);
     }
@@ -1345,8 +1385,14 @@ class MemoryDB {
       });
       return this.ok(rows);
     }
-    if (lower.startsWith("select 1 from post_transfers where request=$1 and state in"))
-      return this.ok([], 0);
+    if (lower.startsWith("select 1 from post_transfers where request=$1 and state in")) {
+      const states = [...lower.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+      const rows = this.postTransfers
+        .filter((row) => row.request === String(p[0]) && states.includes(row.state))
+        .slice(0, 1)
+        .map(() => ({ "?column?": 1 }));
+      return this.ok(rows);
+    }
     if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
       const states = [...lower.matchAll(/'([^']+)'/g)].map((match) => match[1]);
       const rows = [...this.steps.values()]
@@ -2695,9 +2741,11 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
     next_notice: db.now,
     notice_attempts: 0,
   });
-  const addAsset = (unit: number, assetState: string) =>
+  const addAsset = (unit: number, assetState: string) => {
+    const id = crypto.randomUUID();
+    const hash = digest(Buffer.from(`partial:${unit}`));
     db.assets.push({
-      id: crypto.randomUUID(),
+      id,
       title: manga.id,
       season: 1,
       unit,
@@ -2705,13 +2753,24 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
       attempts: 0,
       retry_at: db.now,
       bytes: 0,
-      hash: null,
+      hash: assetState === "available" ? hash : null,
       filename: null,
       report: null,
       changed: db.now,
       last_error: null,
       covered_by: null,
     });
+    if (assetState === "available")
+      db.sources.push({
+        asset: id,
+        hash,
+        source_name: "t",
+        size_bytes: "1",
+        evidence: {},
+        volume_number: null,
+        edition_id: null,
+      });
+  };
   addAsset(1, "available");
   addAsset(2, "needs_source");
   addAsset(3, "needs_source");
@@ -2751,6 +2810,16 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   const second = db.asset(manga.id, 1, 2);
   assert.ok(second);
   second.state = "available";
+  second.hash = digest(Buffer.from("partial:2"));
+  db.sources.push({
+    asset: second.id,
+    hash: second.hash,
+    source_name: "t",
+    size_bytes: "1",
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
   await restarted.deliver();
   assert.equal(outbox().length, 2);
   assert.equal(
@@ -2764,6 +2833,16 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   const third = db.asset(manga.id, 1, 3);
   assert.ok(third);
   third.state = "available";
+  third.hash = digest(Buffer.from("partial:3"));
+  db.sources.push({
+    asset: third.id,
+    hash: third.hash,
+    source_name: "t",
+    size_bytes: "1",
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
   await pipeline.deliver();
   assert.equal(outbox().length, 3);
   assert.equal(outbox()[2].body, "Partial Lanterns (2024) available · 1, 2, 3");
@@ -2792,8 +2871,10 @@ test("deliver skips unconfigured Telegram without losing notices and verifies ou
     next_notice: db.now,
     notice_attempts: 0,
   });
+  const notifyAsset = crypto.randomUUID();
+  const notifyHash = digest(Buffer.from("notify:1"));
   db.assets.push({
-    id: crypto.randomUUID(),
+    id: notifyAsset,
     title: manga.id,
     season: 1,
     unit: 1,
@@ -2801,12 +2882,21 @@ test("deliver skips unconfigured Telegram without losing notices and verifies ou
     attempts: 0,
     retry_at: db.now,
     bytes: 0,
-    hash: null,
+    hash: notifyHash,
     filename: null,
     report: null,
     changed: db.now,
     last_error: null,
     covered_by: null,
+  });
+  db.sources.push({
+    asset: notifyAsset,
+    hash: notifyHash,
+    source_name: "t",
+    size_bytes: "1",
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
   });
   let verifyCalls = 0;
   let inTx = 0;
@@ -2841,4 +2931,228 @@ test("deliver skips unconfigured Telegram without losing notices and verifies ou
   await pipeline.deliver("all");
   assert.equal(verifyCalls, 1, "queued notice is not re-verified");
   assert.equal(db.outbox.size, 1);
+});
+
+test("deliver requires verified evidence and no active work before completing", async (t) => {
+  const { db, state, pipeline } = runtime(t, new Map<string, Buffer>());
+  const title = async (id: string, kind: Title["kind"]) => {
+    const value: Title = { id, name: id, year: 2024, kind, aliases: [] };
+    await state.tx((client) => state.put(client, value));
+    return value;
+  };
+  const request = (id: string, value: Title, units: number[]) =>
+    db.requests.push({
+      id,
+      actor: "local",
+      title: value.id,
+      season: 1,
+      units,
+      created: db.now,
+      notified: false,
+      next_notice: db.now,
+      notice_attempts: 0,
+    });
+  const asset = (id: string, value: Title, unit: number, hash: string | null, covered = null as string | null) =>
+    db.assets.push({
+      id,
+      title: value.id,
+      season: 1,
+      unit,
+      state: "available",
+      attempts: 0,
+      retry_at: db.now,
+      bytes: 0,
+      hash,
+      filename: null,
+      report: null,
+      changed: db.now,
+      last_error: null,
+      covered_by: covered,
+    });
+  const source = (id: string, hash: string) =>
+    db.sources.push({
+      asset: id,
+      hash,
+      source_name: "t",
+      size_bytes: "1",
+      evidence: {},
+      volume_number: null,
+      edition_id: null,
+    });
+  const comic = await title("comic-unverified", "comic");
+  const manga = await title("manga-unverified", "manga");
+  const stepTitle = await title("manga-step-unverified", "manga");
+  const postTitle = await title("manga-post-unverified", "manga");
+  const coveredTitle = await title("comic-covered-unverified", "comic");
+  const comicReq = crypto.randomUUID();
+  const noHashReq = crypto.randomUUID();
+  const coveredReq = crypto.randomUUID();
+  const stepReq = crypto.randomUUID();
+  const postReq = crypto.randomUUID();
+  request(comicReq, comic, [1]);
+  asset(crypto.randomUUID(), comic, 1, "a".repeat(64));
+  request(noHashReq, manga, [1]);
+  asset(crypto.randomUUID(), manga, 1, null);
+  request(coveredReq, coveredTitle, [2]);
+  const parent = crypto.randomUUID();
+  asset(parent, coveredTitle, 1, "b".repeat(64));
+  asset(crypto.randomUUID(), coveredTitle, 2, null, parent);
+  request(stepReq, stepTitle, [1]);
+  const stepAsset = crypto.randomUUID();
+  asset(stepAsset, stepTitle, 1, "c".repeat(64));
+  source(stepAsset, "c".repeat(64));
+  db.steps.set(stepAsset, {
+    asset: stepAsset,
+    request: stepReq,
+    key: "k",
+    state: "downloading",
+    progress: 0,
+    changed: db.now,
+    error: null,
+    revision: 0,
+    failures: 0,
+    progress_at: db.now,
+  });
+  request(postReq, postTitle, [1]);
+  const postAsset = crypto.randomUUID();
+  asset(postAsset, postTitle, 1, "d".repeat(64));
+  source(postAsset, "d".repeat(64));
+  db.postTransfers.push({ request: postReq, state: "working" });
+  await pipeline.deliver();
+  assert.equal(db.notices.size, 0);
+  assert.ok(db.requests.every((row) => !row.notified));
+  db.steps.get(stepAsset)!.state = "bound";
+  db.postTransfers[0].state = "handed";
+  source(db.assets.find((row) => row.title === comic.id)!.id, "a".repeat(64));
+  source(parent, "b".repeat(64));
+  await pipeline.deliver();
+  assert.equal(db.notices.size, 4);
+  assert.equal(db.requests.find((row) => row.id === noHashReq)?.notified, false);
+  await pipeline.deliver();
+  assert.equal(db.notices.size, 4);
+});
+
+test("deliver completes verified film, TV, anime, comic, manga and covered searches once", async (t) => {
+  const files = new Map<string, Buffer>();
+  const { db, storage, state, pipeline } = runtime(t, files);
+  const title = async (id: string, kind: Title["kind"]) => {
+    const value: Title = { id, name: id, year: 2024, kind, aliases: [] };
+    await state.tx((client) => state.put(client, value));
+    return value;
+  };
+  const add = async (value: Title, unit: number, kind: "video" | "book", requested = true) => {
+    const id = crypto.randomUUID();
+    const requestId = crypto.randomUUID();
+    let hash: string;
+    let filename: string | null = null;
+    let evidence: Record<string, unknown> = {};
+    if (kind === "video") {
+      const path = videoPath(value, 1, unit);
+      const dir = await storage.dir(path.parts);
+      filename = join(dir, `${path.stem}.mkv`);
+      hash = digest(Buffer.from(`video:${value.id}:${unit}`));
+      const srt = Buffer.from("1\n00:00:00,000 --> 00:00:01,000\nVerified\n");
+      files.set(join(dir, `${path.stem}.en.srt`), srt);
+      evidence = {
+        verifiedFor: hash,
+        tracks: [
+          {
+            name: "en.srt",
+            hash: digest(srt),
+            language: "en",
+            full: true,
+            forced: false,
+            verifiedDriftMs: 0,
+          },
+        ],
+      };
+    } else {
+      hash = digest(Buffer.from(`book:${value.id}:${unit}`));
+    }
+    db.assets.push({
+      id,
+      title: value.id,
+      season: 1,
+      unit,
+      state: "available",
+      attempts: 0,
+      retry_at: db.now,
+      bytes: 0,
+      hash,
+      filename,
+      report: null,
+      changed: new Date("2020-01-01T00:00:00.000Z"),
+      last_error: null,
+      covered_by: null,
+    });
+    db.sources.push({
+      asset: id,
+      hash,
+      source_name: "verified",
+      size_bytes: "1",
+      evidence,
+      volume_number: null,
+      edition_id: null,
+    });
+    if (requested)
+      db.requests.push({
+        id: requestId,
+        actor: "local",
+        title: value.id,
+        season: 1,
+        units: [unit],
+        created: db.now,
+        notified: false,
+        next_notice: db.now,
+        notice_attempts: 0,
+      });
+    return { id, requestId, hash };
+  };
+  const film = await title("film-verified", "movie");
+  const tv = await title("tv-verified", "tv");
+  const anime = await title("anime-verified", "anime");
+  const comic = await title("comic-verified", "comic");
+  const manga = await title("manga-verified", "manga");
+  const collection = await title("covered-verified", "comic");
+  await add(film, 1, "video");
+  await add(tv, 1, "video");
+  await add(anime, 1, "video");
+  await add(comic, 1, "book");
+  await add(manga, 1, "book");
+  const parent = await add(collection, 1, "book", false);
+  const childId = crypto.randomUUID();
+  const childReq = crypto.randomUUID();
+  db.assets.push({
+    id: childId,
+    title: collection.id,
+    season: 1,
+    unit: 2,
+    state: "available",
+    attempts: 0,
+    retry_at: db.now,
+    bytes: 0,
+    hash: null,
+    filename: null,
+    report: null,
+    changed: db.now,
+    last_error: null,
+    covered_by: parent.id,
+  });
+  db.requests.push({
+    id: childReq,
+    actor: "local",
+    title: collection.id,
+    season: 1,
+    units: [2],
+    created: db.now,
+    notified: false,
+    next_notice: db.now,
+    notice_attempts: 0,
+  });
+  await pipeline.deliver();
+  assert.equal(db.notices.size, 6);
+  assert.ok(db.requests.every((row) => row.notified));
+  assert.match(db.notices.get(childReq) ?? "", /available/);
+  await pipeline.deliver();
+  assert.equal(db.notices.size, 6);
 });

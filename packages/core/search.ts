@@ -131,7 +131,7 @@ function temporaryRetryDelay(retries: number) {
 // A requested unit is verified only by its own available hash and matching
 // source row, or (for collection-covered children) by an available parent with
 // a non-null hash and matching source row. Never copy the parent hash.
-const VERIFIED_UNIT_SQL = `exists(
+export const VERIFIED_UNIT_SQL = `exists(
   select 1 from assets a
   where a.title=r.title and a.season=r.season and a.unit=u
     and a.state='available'
