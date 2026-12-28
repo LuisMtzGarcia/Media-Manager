@@ -414,3 +414,99 @@ test("local chat unseen alerts are oldest first, limited and marked only after d
     assert.equal((await unseenAlerts(state)).length, 0);
   });
 });
+
+test("comic continuation creates a monitor, survives redelivery and respects unfollow", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "test:comic-continuation-monitor",
+      name: "Harbor Continuation",
+      year: 2026,
+      kind: "comic" as const,
+      aliases: [],
+      released: 5,
+      finished: false,
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "continuation-actor";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("offer", "Download Harbor Continuation comic")).text, /#1–3/);
+    assert.ok((await ask("first", "yes")).request);
+    assert.match((await ask("continue-offer", "continue")).text, /#1–5 \+ monitor/);
+    const confirmed = await ask("continue-yes", "yes");
+    assert.ok(confirmed.request);
+    const monitor = (
+      await state.pool.query(
+        "select state,status,seen,auto_acquire,pack_state from book_monitors where actor=$1 and title=$2 and season=1",
+        [actor, title.id],
+      )
+    ).rows[0];
+    assert.equal(monitor.state, "active");
+    assert.equal(monitor.status, "ongoing");
+    assert.deepEqual(monitor.seen, [1, 2, 3, 4, 5]);
+    assert.equal(monitor.auto_acquire, true);
+    assert.deepEqual(monitor.pack_state, { mode: "follow" });
+    assert.equal(
+      (
+        await state.pool.query(
+          "select enabled,checked from follows where actor=$1 and title=$2 and season=1",
+          [actor, title.id],
+        )
+      ).rows[0].checked,
+      null,
+    );
+    assert.deepEqual(await ask("continue-yes", "yes"), confirmed);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from book_monitors where actor=$1 and title=$2",
+          [actor, title.id],
+        )
+      ).rows[0].n,
+      1,
+    );
+    assert.match((await ask("unfollow", `/unfollow ${confirmed.request}`)).text, /Stopped monitoring/);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select enabled from follows where actor=$1 and title=$2 and season=1",
+          [actor, title.id],
+        )
+      ).rows[0].enabled,
+      false,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select state from book_monitors where actor=$1 and title=$2 and season=1",
+          [actor, title.id],
+        )
+      ).rows[0].state,
+      "stopped",
+    );
+    await state.pool.query(
+      "update follows set checked=now()-interval '2 hours' where actor=$1 and title=$2",
+      [actor, title.id],
+    );
+    assert.equal(await requests.reconcile(), 0);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select state from book_monitors where actor=$1 and title=$2 and season=1",
+          [actor, title.id],
+        )
+      ).rows[0].state,
+      "stopped",
+    );
+    assert.match((await ask("follow-again", `/follow ${confirmed.request}`)).text, /Monitoring enabled/);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select state from book_monitors where actor=$1 and title=$2 and season=1",
+          [actor, title.id],
+        )
+      ).rows[0].state,
+      "active",
+    );
+  });
+});
