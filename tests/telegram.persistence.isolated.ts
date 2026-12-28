@@ -3,6 +3,7 @@ import test from "node:test";
 import { State } from "../packages/core/state";
 import { Diagnostics } from "../packages/core/diagnostics";
 import { deliverAlerts } from "../packages/core/controls";
+import { Requests } from "../packages/core/requests";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
@@ -351,6 +352,73 @@ test("malformed TELEGRAM_PAIRED_AFTER refuses to poll and cannot replay old comm
       if (previous === undefined) delete process.env.TELEGRAM_PAIRED_AFTER;
       else process.env.TELEGRAM_PAIRED_AFTER = previous;
     }
+  });
+});
+
+test("a failing update handler is retried a bounded number of times, recorded, reported and skipped", async () => {
+  await withSchema(async (state) => {
+    const updates = [message(1, 42, "boom"), message(2, 43, "status")];
+    const { bot, sends } = fakeBot(updates);
+    const original = Requests.prototype.handle;
+    let attempts = 0;
+    Requests.prototype.handle = async function (actor, mid, raw, storage) {
+      if (actor === "telegram:42" && raw === "boom") {
+        attempts++;
+        throw Error("HANDLER_BAD");
+      }
+      return original.call(this, actor, mid, raw, storage);
+    };
+    try {
+      await consume(state, bot, new Set(["42", "43"]));
+    } finally {
+      Requests.prototype.handle = original;
+    }
+    assert.equal(attempts, 3);
+    assert.equal(
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
+        .pointer,
+      "3",
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from events where code='MESSAGE_FAILED'"))
+        .rows[0].n,
+      1,
+    );
+    assert.ok(sends.some((entry) => entry.actor === "telegram:43"));
+    const failure = sends.find((entry) => entry.actor === "telegram:42");
+    assert.ok(failure);
+    assert.match(failure.body, /failed|went wrong/i);
+  });
+});
+
+test("a database outage during an update handler is not treated as a bad message", async () => {
+  await withSchema(async (state) => {
+    const updates = [message(1, 42, "status")];
+    const { bot, sends } = fakeBot(updates);
+    const original = Requests.prototype.handle;
+    let attempts = 0;
+    Requests.prototype.handle = async function () {
+      attempts++;
+      const error = Error("connection failure") as Error & { code?: string };
+      error.code = "08006";
+      throw error;
+    };
+    try {
+      await assert.rejects(consume(state, bot, new Set(["42"])), /connection failure/);
+    } finally {
+      Requests.prototype.handle = original;
+    }
+    assert.equal(attempts, 1);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from offsets where channel='telegram'"))
+        .rows[0].n,
+      0,
+    );
+    assert.equal(sends.length, 0);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from telegram_outbox")).rows[0].n,
+      0,
+    );
   });
 });
 

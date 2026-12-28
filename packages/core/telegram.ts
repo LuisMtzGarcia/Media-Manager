@@ -1,6 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { State } from "./state";
-import { Requests } from "./requests";
+import { Requests, type Reply } from "./requests";
 import { storage } from "./diagnostics";
 import { Pipeline } from "./worker";
 import { log } from "./log";
@@ -224,6 +224,43 @@ export function pairedAfter(env: NodeJS.ProcessEnv = process.env): number {
     throw Error("TELEGRAM_CONFIG");
   return Number(value);
 }
+const HANDLER_ATTEMPTS = 3;
+function isDatabaseOutage(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") {
+    if (/^(08|40|53|57|58)/.test(code)) return true;
+    if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "EAI_AGAIN"].includes(code))
+      return true;
+  }
+  return /connection terminated|connection refused|timeout expired|terminating connection|database system is|server closed the connection/i.test(
+    error.message,
+  );
+}
+async function persistReply(
+  state: State,
+  msg: { actor: string; mid: string },
+  updateId: number,
+  body: string,
+  mid = msg.mid,
+  failed = false,
+) {
+  // Persist the pending reply and acknowledge the offset in one transaction.
+  // The action and its cached reply already committed in Requests.handle, so a
+  // crash before this commit leaves the offset unchanged and replay is idempotent.
+  await state.tx(async (db) => {
+    if (failed) await db.query("insert into events(code,provider) values('MESSAGE_FAILED','messaging')");
+    await db.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+      [msg.actor, mid, updateId, body],
+    );
+    await db.query(
+      "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
+      [updateId + 1],
+    );
+  });
+  if (failed) log("MESSAGE_FAILED", undefined, "messaging");
+}
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {
   const last = Math.max(
     pairedAfter(),
@@ -237,30 +274,39 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
     if (!Number.isSafeInteger(update.update_id) || update.update_id < last) continue;
     const msg = authorizedUpdate(update, ids);
     if (msg) {
-      const disk = /storage/i.test(msg.text)
-        ? await storage
-            .verify()
-            .then((d) => Math.floor(d.free / 2 ** 30) + " GiB free")
-            .catch(() => undefined)
-        : undefined;
-      const reply =
-        msg.text.length <= 500
-          ? await requests.handle(msg.actor, msg.mid, msg.text, disk)
-          : { text: "Please use 500 characters or fewer." };
+      let reply: Reply | undefined;
+      for (let attempt = 1; attempt <= HANDLER_ATTEMPTS; attempt++) {
+        try {
+          const disk = /storage/i.test(msg.text)
+            ? await storage
+                .verify()
+                .then((d) => Math.floor(d.free / 2 ** 30) + " GiB free")
+                .catch(() => undefined)
+            : undefined;
+          reply =
+            msg.text.length <= 500
+              ? await requests.handle(msg.actor, msg.mid, msg.text, disk)
+              : { text: "Please use 500 characters or fewer." };
+          break;
+        } catch (error) {
+          if (isDatabaseOutage(error)) throw error;
+          if (attempt === HANDLER_ATTEMPTS) {
+            await persistReply(
+              state,
+              msg,
+              update.update_id,
+              "Something went wrong handling that message. Please try again.",
+              msg.mid + ":error",
+              true,
+            );
+            reply = undefined;
+            break;
+          }
+        }
+      }
+      if (!reply) continue;
       const body = reply.text + (reply.request ? "\nRequest " + reply.request : "");
-      // Persist the pending reply and acknowledge the offset in one transaction.
-      // The action and its cached reply already committed in Requests.handle, so a
-      // crash before this commit leaves the offset unchanged and replay is idempotent.
-      await state.tx(async (db) => {
-        await db.query(
-          "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
-          [msg.actor, msg.mid, update.update_id, body],
-        );
-        await db.query(
-          "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
-          [update.update_id + 1],
-        );
-      });
+      await persistReply(state, msg, update.update_id, body);
     } else
       await state.pool.query(
         "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
