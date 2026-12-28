@@ -11,6 +11,7 @@ import {
   deliverReplies,
   listen,
   Telegram,
+  TelegramConfigError,
   type Messenger,
   type Update,
 } from "../packages/core/telegram";
@@ -228,6 +229,84 @@ test("rejected Telegram token keeps messages pending, reports diagnostics and lo
     await deliverReplies(state, bot, { now: () => new Date(after.getTime() + 3600000) });
     assert.equal(await events("TELEGRAM_TOKEN_REJECTED"), 2);
   });
+  } finally {
+    if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
+    else process.env.TELEGRAM_TOKEN = previous.token;
+    if (previous.users === undefined) delete process.env.TELEGRAM_USERS;
+    else process.env.TELEGRAM_USERS = previous.users;
+  }
+});
+
+test("a 401 during a multi-part reply keeps the whole message pending and ordered", async () => {
+  await withSchema(async (state) => {
+    const token = "123456:" + "b".repeat(35);
+    const body = Array.from({ length: 5 }, (_, i) => "part-" + i + " " + "x".repeat(1200)).join("\n");
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','multi',1,$1,date_trunc('milliseconds',now()))",
+      [body],
+    );
+    let calls = 0;
+    const sent: string[] = [];
+    const http: typeof fetch = async (_url, init) => {
+      calls++;
+      if (calls === 2) return Response.json({ ok: false, description: "Unauthorized" }, { status: 401 });
+      sent.push(JSON.parse(String(init?.body)).text);
+      return Response.json({ ok: true, result: {} });
+    };
+    const bot = new Telegram(token, http);
+    bot.allowed.clear();
+    bot.allowed.add("42");
+    const t0 = new Date();
+    await deliverReplies(state, bot, { now: () => t0 });
+    let row = (
+      await state.pool.query("select state,attempts,last_error,next_attempt from telegram_outbox where mid='multi'")
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.last_error, "TELEGRAM_CONFIG");
+    assert.ok(!String(row.last_error).includes(token));
+    const report = await new Diagnostics(state).report({ view: "telegram" });
+    assert.equal((report as { status?: string }).status, "not working: check TELEGRAM_TOKEN");
+    assert.doesNotMatch(JSON.stringify(report), new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    const after = new Date(row.next_attempt);
+    await deliverReplies(state, bot, { now: () => after });
+    row = (await state.pool.query("select state from telegram_outbox where mid='multi'")).rows[0];
+    assert.equal(row.state, "sent");
+    assert.ok(sent.length >= 2);
+    assert.equal(sent[0], sent[sent.length - 2]);
+  });
+});
+
+test("a revoked bot token during identify is reported by diagnostics", async () => {
+  const previous = { token: process.env.TELEGRAM_TOKEN, users: process.env.TELEGRAM_USERS };
+  process.env.TELEGRAM_TOKEN = "123456:" + "c".repeat(35);
+  process.env.TELEGRAM_USERS = "42";
+  try {
+    await withSchema(async (state) => {
+      const bot = {
+        allowed: new Set(["42"]),
+        async identify(): Promise<string> {
+          throw new TelegramConfigError("TELEGRAM_TOKEN", "was rejected by Telegram");
+        },
+        async poll(): Promise<Update[]> {
+          return [];
+        },
+        async send(): Promise<void> {},
+      } as unknown as Telegram;
+      await assert.rejects(listen(state, bot), /TELEGRAM_CONFIG/);
+      const report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+        status?: string;
+      };
+      assert.equal(report.status, "not working: check TELEGRAM_TOKEN");
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int n from events where code='TELEGRAM_TOKEN_REJECTED'",
+          )
+        ).rows[0].n,
+        1,
+      );
+    });
   } finally {
     if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
     else process.env.TELEGRAM_TOKEN = previous.token;

@@ -430,9 +430,11 @@ export async function listen(state: State, bot = new Telegram()) {
     try {
       username = await bot.identify();
     } catch (error) {
+      if (tokenRejected(error)) await setTokenRejected(state, true);
       if (error instanceof TelegramConfigError) console.error(error.plain);
       throw error;
     }
+    await setTokenRejected(state, false);
     console.log(
       "Connected to @" + username + ". Send /help in your private chat. Keep this window open.",
     );
@@ -465,7 +467,8 @@ export async function listen(state: State, bot = new Telegram()) {
       while (!done) {
         try {
           await consume(state, bot, bot.allowed);
-        } catch {
+        } catch (error) {
+          if (tokenRejected(error)) await setTokenRejected(state, true);
           log("POLL_FAILED", undefined, "messaging");
           await wait(5000);
         }
