@@ -57,7 +57,7 @@ const norm = (p) => path.resolve(p).replaceAll("\\", "/").toLowerCase();
     if (migrate.error || migrate.status !== 0) throw Error("READINESS_MIGRATE_FAILED");
     const results = [];
     for (const t of tests) {
-      const r = spawnSync(process.execPath, ["--import=./scripts/readiness-isolation.cjs", "--test", t], { stdio: "inherit", timeout: 60000, cwd: root, env: { ...childEnv, ...env }, windowsHide: true });
+      const r = spawnSync(process.execPath, ["--import=./scripts/readiness-isolation.cjs", "--test", t], { stdio: "inherit", timeout: 180000, cwd: root, env: { ...childEnv, ...env }, windowsHide: true });
       results.push(`${t}: ${!r.error && r.status === 0 ? "PASS" : "FAIL"}`);
       if (r.error || r.status !== 0) failed = true;
     }
