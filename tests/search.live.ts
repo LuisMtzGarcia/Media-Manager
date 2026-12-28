@@ -1119,6 +1119,22 @@ test("acquisition reconcile hash ownership includes active staging states", asyn
         .rows[0].state,
       "stopped",
     );
+    const unmanaged = await seed(1, "checking", "cancelled", "f".repeat(40));
+    const unmanagedAcquisition = new Acquisition(
+      state,
+      {} as Storage,
+      {
+        stop: async () => {
+          throw Error("UNMANAGED_TORRENT");
+        },
+      } as unknown as QBittorrent,
+    );
+    await unmanagedAcquisition.reconcile();
+    assert.equal(
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [unmanaged.asset]))
+        .rows[0].state,
+      "stopped",
+    );
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");

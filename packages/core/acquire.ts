@@ -78,7 +78,13 @@ export class Acquisition implements Transport {
     try {
       await this.qb.stop(this.storage, hash);
     } catch (e) {
-      if (!(e instanceof Error && e.message === "TORRENT_MISSING")) throw e;
+      if (
+        !(
+          e instanceof Error &&
+          (e.message === "TORRENT_MISSING" || e.message === "UNMANAGED_TORRENT")
+        )
+      )
+        throw e;
     }
   }
   async reconcile() {
