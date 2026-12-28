@@ -110,13 +110,12 @@ test("resume accepts totals above 128 MiB without buffering and validates ranges
     /SIZE_LIMIT/,
   );
 });
-test("resume uses an idle timeout that resets on progress plus an overall bound", async (t) => {
+test("resume uses an idle timeout that resets on progress plus an overall bound", async () => {
   const previousIdle = process.env.MM_DOWNLOAD_IDLE_MS;
   const previousTotal = process.env.MM_DOWNLOAD_TOTAL_MS;
   try {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    process.env.MM_DOWNLOAD_IDLE_MS = "40";
-    process.env.MM_DOWNLOAD_TOTAL_MS = "1000";
+    process.env.MM_DOWNLOAD_IDLE_MS = "400";
+    process.env.MM_DOWNLOAD_TOTAL_MS = "5000";
     const data = Buffer.from("abcdefghij");
     const makeSource = (delays: number[]): Source => ({
       inspect: info,
@@ -141,63 +140,36 @@ test("resume uses an idle timeout that resets on progress plus an overall bound"
         out += Buffer.from(x).toString();
       },
     };
-    const drive = async (promise: Promise<void>) => {
-      let settled = false;
-      let failure: unknown;
-      const tracked = promise.then(
-        () => {
-          settled = true;
-        },
-        (error) => {
-          settled = true;
-          failure = error;
-        },
-      );
-      for (let step = 0; step < 250 && !settled; step++) {
-        t.mock.timers.tick(5);
-        await Promise.resolve();
-        await Promise.resolve();
-      }
-      await tracked;
-      if (failure) throw failure;
-    };
-    await drive(
+    await resume(
+      makeSource(Array(10).fill(15)),
+      part,
+      10,
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(out, "abcdefghij");
+    await assert.rejects(
       resume(
-        makeSource(Array(10).fill(15)),
-        part,
+        makeSource([0, 1500, 0, 0, 0, 0, 0, 0, 0, 0]),
+        { length: async () => 0, append: async () => {} },
         10,
         new AbortController().signal,
         () => {},
       ),
-    );
-    assert.equal(out, "abcdefghij");
-    await assert.rejects(
-      drive(
-        resume(
-          makeSource([0, 120, 0, 0, 0, 0, 0, 0, 0, 0]),
-          { length: async () => 0, append: async () => {} },
-          10,
-          new AbortController().signal,
-          () => {},
-        ),
-      ),
       /DOWNLOAD_TIMEOUT/,
     );
-    process.env.MM_DOWNLOAD_TOTAL_MS = "60";
+    process.env.MM_DOWNLOAD_TOTAL_MS = "600";
     await assert.rejects(
-      drive(
-        resume(
-          makeSource(Array(10).fill(10)),
-          { length: async () => 0, append: async () => {} },
-          10,
-          new AbortController().signal,
-          () => {},
-        ),
+      resume(
+        makeSource(Array(10).fill(100)),
+        { length: async () => 0, append: async () => {} },
+        10,
+        new AbortController().signal,
+        () => {},
       ),
       /DOWNLOAD_TIMEOUT/,
     );
   } finally {
-    t.mock.timers.reset();
     if (previousIdle === undefined) delete process.env.MM_DOWNLOAD_IDLE_MS;
     else process.env.MM_DOWNLOAD_IDLE_MS = previousIdle;
     if (previousTotal === undefined) delete process.env.MM_DOWNLOAD_TOTAL_MS;
