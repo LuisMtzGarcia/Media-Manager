@@ -536,8 +536,10 @@ function Test-RecoveryForeignWorkerDataIsolation {
     if($null -eq $ProcessEnvironment -or $ProcessEnvironment.Count -eq 0){
         return [pscustomobject]@{ Shares=$null; Reason='process environment unavailable' }
     }
-    if($null -eq $DataConnections){$DataConnections=@(Get-RecoveryProcessDataConnections -ProcessId $ProcessId -Ports @(15432,16379))}
-    if(@($DataConnections) -contains 15432 -or @($DataConnections) -contains 16379){
+    $expectedPgPort=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
+    $expectedRedisPort=Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379
+    if($null -eq $DataConnections){$DataConnections=@(Get-RecoveryProcessDataConnections -ProcessId $ProcessId -Ports @($expectedPgPort,$expectedRedisPort))}
+    if(@($DataConnections) -contains $expectedPgPort -or @($DataConnections) -contains $expectedRedisPort){
         return [pscustomobject]@{ Shares=$true; Reason='live connection to the database or queue port' }
     }
     $rehearsalMode=([string]$ProcessEnvironment['MM_REHEARSAL_MODE'] -eq '1' -and -not [string]::IsNullOrWhiteSpace([string]$ProcessEnvironment['MM_REHEARSAL_ROOT']))
@@ -549,19 +551,19 @@ function Test-RecoveryForeignWorkerDataIsolation {
         $parsed=0
         if([int]::TryParse([string]$ProcessEnvironment['MM_REHEARSAL_REDIS_PORT'],[ref]$parsed) -and $parsed -ge 1 -and $parsed -le 65535){$redisPort=$parsed}
     }
-    if($pgPort -ne 15432 -and $redisPort -ne 16379){
-        return [pscustomobject]@{ Shares=$false; Reason="rehearsal ports isolate database ($pgPort) and queue ($redisPort)" }
+    if($pgPort -ne $expectedPgPort -and $redisPort -ne $expectedRedisPort){
+        return [pscustomobject]@{ Shares=$false; Reason="ports isolate database ($pgPort vs $expectedPgPort) and queue ($redisPort vs $expectedRedisPort)" }
     }
     $expectedPg=[string]$ExpectedEnvironment['PGPASSWORD']
     $candidatePg=[string]$ProcessEnvironment['PGPASSWORD']
     $expectedRedis=[string]$ExpectedEnvironment['REDIS_PASSWORD']
     $candidateRedis=[string]$ProcessEnvironment['REDIS_PASSWORD']
     $dbShared=$false; $dbUncertain=$false; $queueShared=$false; $queueUncertain=$false
-    if($pgPort -eq 15432){
+    if($pgPort -eq $expectedPgPort){
         if([string]::IsNullOrEmpty($expectedPg)){$dbUncertain=$true}
         elseif($candidatePg -ceq $expectedPg){$dbShared=$true}
     }
-    if($redisPort -eq 16379){
+    if($redisPort -eq $expectedRedisPort){
         if([string]::IsNullOrEmpty($expectedRedis)){$queueUncertain=$true}
         elseif($candidateRedis -ceq $expectedRedis){$queueShared=$true}
     }
