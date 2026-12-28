@@ -24,7 +24,7 @@ import {
 } from "../packages/core/book-acquisition";
 import { Discovery } from "../packages/core/discovery";
 import { Searches, type Job, type Transport } from "../packages/core/search";
-import type { Storage } from "../packages/core/storage";
+import { lowSpace, type Storage } from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
 
 const mangaTitle = (() => {
@@ -1718,7 +1718,7 @@ class SearchMemory {
   async event() {}
 }
 
-function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[]; failure?: string } = {}) {
+function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; units?: number[]; failure?: string | Error } = {}) {
   const state = new SearchMemory();
   const request = state.seed(title, "local", options.units);
   if (options.trusted) {
@@ -1730,7 +1730,7 @@ function searchFixture(title: Title, hit: Hit, options: { trusted?: boolean; uni
   const transfers: Job[] = [];
   const transport: Transport = {
     transfer: async (job) => {
-      if (options.failure) throw Error(options.failure);
+      if (options.failure) throw options.failure instanceof Error ? options.failure : Error(options.failure);
       transfers.push(job);
       return "bound";
     },
@@ -2120,6 +2120,29 @@ test("Searches holds PixelDrain budget and quota depletion as visible retry with
     assert.equal([...comic.state.discoveries.values()][0].rejected, false);
     assert.equal(comic.transfers.length, 0);
   }
+});
+
+test("Searches shows the missing space detail for LOW_SPACE retry", async () => {
+  const issue: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const comic = searchFixture(comicTitle, issue, {
+    failure: lowSpace(3 * 2 ** 30, 1 * 2 ** 30),
+  });
+  await comic.searches.run(comic.request);
+  comic.state.searches.get(comic.request)!.enabled = true;
+  [...comic.state.discoveries.values()][0].accepted = true;
+  await comic.searches.run(comic.request);
+  const search = comic.state.searches.get(comic.request);
+  assert.equal(search?.phase, "transferring");
+  assert.equal(search?.summary, "Not enough free space: need 3.0 GB, 1.0 GB free. · retry pending");
+  assert.equal([...comic.state.discoveries.values()][0].rejected, false);
+  assert.equal(comic.transfers.length, 0);
 });
 
 test("book approvals reject packs, extras and unsafe sources while other media keep manifest permission", async () => {

@@ -1073,15 +1073,17 @@ export class Searches {
           true,
         );
       }
-      if (failureClass === "retry")
+      if (failureClass === "retry") {
+        const retryDetail = code === "LOW_SPACE" && e instanceof Error ? e.message : code;
         return this.set(
           s,
           "transferring",
-          code + " · retry pending",
+          retryDetail + " · retry pending",
           code === "RATE_LIMIT" || code === "PIXELDRAIN_BUDGET" || code === "PIXELDRAIN_QUOTA"
             ? 3600
             : 300,
         );
+      }
       if (failureClass === "temporary") {
         if (code === "PROVIDER_TEMPORARY")
           return await this.exhaustedTemporary(s, job, option.key);
