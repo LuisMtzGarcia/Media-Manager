@@ -82,6 +82,7 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
   const episodic = s.kind === "tv" || s.kind === "anime";
   if (telegramActor.test(s.actor)) {
     if (
+      !row.release?.grant &&
       !telegramVideoEligible(
         { kind: s.kind, season: Number(s.season), units: s.units, title_data: s.title_data },
         row,
