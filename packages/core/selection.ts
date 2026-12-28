@@ -123,13 +123,10 @@ function movieTitleVariant(name: string) {
 }
 
 export const MANGA_UNIT_QUERY_LIMIT = 6;
+export const COMIC_UNIT_QUERY_LIMIT = 6;
 
-// Plain-number Nyaa chapter uploads (for example "Kagurabachi 121") are not
-// matched by the generic title/alias queries. Search a bounded, attempt-rotated
-// slice of requested units per discovery pass so later missing chapters are
-// covered over retries without exhausting the shared daily request budget.
-export function mangaUnitQueries(target: Target) {
-  if (target.data.kind !== "manga") return [];
+function missingUnitQueries(target: Target, kind: "manga" | "comic", limit: number) {
+  if (target.data.kind !== kind) return [];
   const available = new Set(target.availableUnits ?? []);
   const units = [
     ...new Set(
@@ -139,16 +136,32 @@ export function mangaUnitQueries(target: Target) {
     ),
   ].sort((a, b) => a - b);
   if (!units.length) return [];
-  const limit = Math.min(MANGA_UNIT_QUERY_LIMIT, units.length);
+  const sliceLimit = Math.min(limit, units.length);
   const rawAttempt = target.attempt;
   const attempt =
     Number.isSafeInteger(rawAttempt) && (rawAttempt as number) > 0 ? (rawAttempt as number) : 0;
-  const offset = (attempt * limit) % units.length;
+  const offset = (attempt * sliceLimit) % units.length;
   const name = target.data.name.replace(/\s+/g, " ").trim().slice(0, 120);
   if (!name) return [];
   const slice: number[] = [];
-  for (let index = 0; index < limit; index++) slice.push(units[(offset + index) % units.length]);
+  for (let index = 0; index < sliceLimit; index++)
+    slice.push(units[(offset + index) % units.length]);
   return slice.map((unit) => (name + " " + unit).replace(/\s+/g, " ").trim().slice(0, 160));
+}
+
+// Plain-number Nyaa chapter uploads (for example "Kagurabachi 121") are not
+// matched by the generic title/alias queries. Search a bounded, attempt-rotated
+// slice of requested units per discovery pass so later missing chapters are
+// covered over retries without exhausting the shared daily request budget.
+export function mangaUnitQueries(target: Target) {
+  return missingUnitQueries(target, "manga", MANGA_UNIT_QUERY_LIMIT);
+}
+
+// GetComics issue listings also need per-issue searches for later missing
+// units. Rotate a bounded slice by attempt so every missing issue is reached
+// within ceil(missing / limit) attempts without exceeding the daily budget.
+export function comicUnitQueries(target: Target) {
+  return missingUnitQueries(target, "comic", COMIC_UNIT_QUERY_LIMIT);
 }
 
 export function queries(target: Target) {
@@ -196,6 +209,7 @@ export function queries(target: Target) {
     ...suffix.slice(3).map((x) => [t.name, x]),
     ...aliases.map((a) => [a, suffix[0]]),
     ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
+    ...comicUnitQueries(target).map((query): [string, string] => [query, ""]),
   ];
   return [...new Set(list.map(([a, b]) => (a + " " + b).replace(/\s+/g, " ").trim().slice(0, 160)))];
 }

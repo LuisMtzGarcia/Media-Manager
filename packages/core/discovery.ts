@@ -3,7 +3,9 @@ import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
 import {
+  COMIC_UNIT_QUERY_LIMIT,
   MANGA_UNIT_QUERY_LIMIT,
+  comicUnitQueries,
   decide,
   mangaUnitQueries,
   queries,
@@ -639,9 +641,18 @@ export class Discovery {
         const anthologyQueryListingLimit = 2;
         const anthologySet = new Set(anthologyNames);
         const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
-        const unitSet = kind === "manga" ? new Set(mangaUnitQueries(target)) : new Set<string>();
+        const unitQueries =
+          kind === "manga"
+            ? mangaUnitQueries(target)
+            : kind === "comic"
+              ? comicUnitQueries(target)
+              : [];
+        const unitSet = new Set(unitQueries);
         const unitQueryListingLimit = 1;
-        const unitListingLimit = Math.min(unitSet.size, MANGA_UNIT_QUERY_LIMIT);
+        const unitListingLimit = Math.min(
+          unitSet.size,
+          kind === "comic" ? COMIC_UNIT_QUERY_LIMIT : MANGA_UNIT_QUERY_LIMIT,
+        );
         const generalListingLimit = Math.max(0, baseListingLimit - unitListingLimit);
         const listingNames =
           anthologySet.size > 0

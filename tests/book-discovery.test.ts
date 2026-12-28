@@ -4,7 +4,14 @@ import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
 import { details, rss } from "../packages/core/listings";
-import { decide, mangaUnitQueries, queries, type Hit } from "../packages/core/selection";
+import {
+  COMIC_UNIT_QUERY_LIMIT,
+  comicUnitQueries,
+  decide,
+  mangaUnitQueries,
+  queries,
+  type Hit,
+} from "../packages/core/selection";
 import { digest } from "../packages/core/state";
 import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
 
@@ -1295,6 +1302,102 @@ test("chapter-number Nyaa queries find a bare-number chapter and map requested u
     ])[0];
     assert.ok(outside);
     assert.deepEqual(outside.units, []);
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("comic unit queries rotate missing issues with dedicated bounded slots", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const absolute = catalog.find((t) => t.id === "absolute");
+    assert.ok(absolute);
+    const units = Array.from({ length: 13 }, (_, index) => index + 1);
+    const target = { data: absolute, season: 1, units, attempt: 0 };
+    const first = comicUnitQueries(target);
+    assert.equal(first.length, COMIC_UNIT_QUERY_LIMIT);
+    assert.deepEqual(
+      first,
+      [1, 2, 3, 4, 5, 6].map((unit) => `Absolute Batman ${unit}`),
+    );
+    assert.deepEqual(
+      comicUnitQueries({ ...target, attempt: 1 }),
+      [7, 8, 9, 10, 11, 12].map((unit) => `Absolute Batman ${unit}`),
+    );
+    const covered = new Set<number>();
+    for (let attempt = 0; attempt < Math.ceil(units.length / COMIC_UNIT_QUERY_LIMIT); attempt++)
+      for (const query of comicUnitQueries({ ...target, attempt }))
+        covered.add(Number(query.split(" ").at(-1)));
+    assert.deepEqual([...covered].sort((a, b) => a - b), units);
+    const gap = { data: absolute, season: 1, units: [1, 2, 3, 4, 5, 6, 1000], attempt: 0 };
+    const gapCovered = new Set<number>();
+    for (let attempt = 0; attempt < 2; attempt++)
+      for (const query of comicUnitQueries({ ...gap, attempt }))
+        gapCovered.add(Number(query.split(" ").at(-1)));
+    assert.ok(gapCovered.has(1000));
+    assert.ok(
+      !comicUnitQueries({ ...target, units: [1, 2, 3], availableUnits: [1] }).some((query) =>
+        query.endsWith(" 1"),
+      ),
+    );
+    assert.ok(queries(target).includes("Absolute Batman 6"));
+    assert.ok(!queries(target).includes("Absolute Batman 13"));
+
+    const requests: string[] = [];
+    const rss = (items: string[]) =>
+      `<rss><channel><title>GetComics</title>${items.join("")}</channel></rss>`;
+    const item = (title: string, slug: string) =>
+      `<item><title>${title}</title><link>https://getcomics.org/dc/${slug}/</link>` +
+      `<description>Size : 45 MB</description></item>`;
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("feed") === "rss2") {
+        const q = url.searchParams.get("s") ?? "";
+        if (q === "Absolute Batman 13")
+          return new Response(rss([item("Absolute Batman #13 (2024)", "absolute-batman-13")]), {
+            status: 200,
+          });
+        if (q === "Absolute Batman 25")
+          return new Response(rss([item("Absolute Batman #25 (2026)", "absolute-batman-25")]), {
+            status: 200,
+          });
+        return new Response(
+          rss(Array.from({ length: 12 }, (_, index) => item(`Unrelated ${q} ${index}`, `u-${index}`))),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      if (url.pathname === "/dc/absolute-batman-25")
+        return new Response('<a href="https://pixeldrain.com/u/AbCd1234">mirror</a>', { status: 200 });
+      if (url.pathname === "/dc/absolute-batman-13")
+        return new Response('<a href="https://pixeldrain.com/u/AbCd1234">mirror</a>', { status: 200 });
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const later = await d.collect(
+      "comic-unit-later",
+      { data: absolute, season: 1, units: [1, 25], attempt: 0 },
+      async () => true,
+    );
+    const listing = requests.filter((href) => new URL(href).pathname === "/");
+    const queried = listing.map((href) => new URL(href).searchParams.get("s"));
+    assert.ok(queried.includes("Absolute Batman 25"));
+    assert.ok(listing.length <= 24, "listing cap exceeded");
+    assert.ok(later.hits.some((hit) => hit.name === "Absolute Batman #25 (2026)"));
+    requests.length = 0;
+    const rotated = await d.collect(
+      "comic-unit-rotated",
+      { data: absolute, season: 1, units, attempt: 2 },
+      async () => true,
+    );
+    const rotatedQueries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("s"));
+    assert.ok(rotatedQueries.includes("Absolute Batman 13"));
+    assert.ok(rotated.hits.some((hit) => hit.name === "Absolute Batman #13 (2024)"));
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
