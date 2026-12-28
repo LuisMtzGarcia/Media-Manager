@@ -221,6 +221,8 @@ async function readArchive(
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
                 throw Error("UNSAFE_ARCHIVE");
+              total += e.uncompressedSize;
+              if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
               const bytes = await extractBookEntry(zip, e);
               if (lower.endsWith(".cbz")) {
                 const inner = await readArchive(bytes, limits, depth + 1);
@@ -238,6 +240,7 @@ async function readArchive(
                 const inner = await readRarPages(bytes, {
                   maxEntries: limits.maxEntries,
                   maxEntryBytes: limits.maxEntryBytes,
+                  maxExpandedBytes: limits.maxExpandedBytes,
                   maxRatio: limits.maxRatio,
                   maxXmlBytes: limits.maxXmlBytes,
                 });

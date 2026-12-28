@@ -455,12 +455,16 @@ test("books have no total-size ceiling while archive structure stays bounded", a
   assert.equal(bookArchiveLimit(true), Number.MAX_SAFE_INTEGER);
   assert.equal(BOOK_LIMIT.maxEntryBytes, 16 * mib);
   assert.equal(BOOK_LIMIT.maxRatio, 150);
-  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(BOOK_LIMIT.totalRatio, 50);
+  assert.equal(BOOK_LIMIT.minExpandedBytes, 64 * mib);
+  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, 128 * mib * 50);
+  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, 220 * mib * 50);
+  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, 320 * mib * 50);
+  assert.equal(bookLimits(1 * mib, false).maxExpandedBytes, 64 * mib);
+  assert.equal(bookLimits(5 * 1024 * mib, false).maxExpandedBytes, 5 * 1024 * mib * 50);
   assert.throws(() => bookLimits(0, true), /ARCHIVE_LIMIT/);
-  assert.equal(bookLimits(128 * mib + 1, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(320 * mib + 1, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(bookLimits(128 * mib + 1, false).maxExpandedBytes, (128 * mib + 1) * 50);
+  assert.equal(bookLimits(320 * mib + 1, true).maxExpandedBytes, (320 * mib + 1) * 50);
 
   const oversized = Buffer.alloc(128 * mib + 1);
   try {
@@ -471,6 +475,23 @@ test("books have no total-size ceiling while archive structure stays bounded", a
   } finally {
     oversized.fill(0);
   }
+});
+
+test("rejects a high-ratio archive whose total expanded size exceeds the budget", async () => {
+  const block = Buffer.alloc(4 * 1024);
+  for (let i = 0; i < block.length; i++) block[i] = (i * 37 + 11) & 0xff;
+  const page = Buffer.alloc(mib);
+  for (let i = 0; i < page.length; i += block.length) block.copy(page, i);
+  const files: Record<string, Uint8Array> = {};
+  for (let i = 1; i <= 70; i++) files[String(i).padStart(4, "0") + ".jpg"] = page;
+  files["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2024</Year><PageCount>70</PageCount></ComicInfo>",
+  );
+  const bomb = cbz(files, 6);
+  assert.ok(bomb.length < 2 * mib);
+  assert.ok(70 * mib > bookLimits(bomb.length, false).maxExpandedBytes);
+  await assert.rejects(inspectBook(bomb), /UNSAFE_ARCHIVE/);
+  await assert.rejects(normalizeBook(bomb, absolute, 25, true), /UNSAFE_ARCHIVE/);
 });
 
 test("grants have no book size ceiling and keep chapter coverage explicit", () => {

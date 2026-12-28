@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
@@ -12,6 +12,7 @@ import type { Title } from "./catalog";
 import {
   BOOK_LIMIT,
   bookArchiveLimit,
+  bookLimits,
   inspectBook,
   imageFormat,
   packBook,
@@ -32,12 +33,16 @@ export function archiveExecutable(exists: (path: string) => boolean = existsSync
 }
 const executable = archiveExecutable();
 const mib = 1024 ** 2;
-export function listing(text: string, options?: { mangaVolume?: boolean }) {
+export function listing(
+  text: string,
+  options?: { mangaVolume?: boolean; dataLength?: number },
+) {
   const seen = new Set<string>();
   const maxEntry = options?.mangaVolume ? bookArchiveLimit(true) : BOOK_LIMIT.ordinaryBytes;
-  const maxTotal = options?.mangaVolume
-    ? BOOK_LIMIT.mangaVolumeExpandedBytes
-    : BOOK_LIMIT.ordinaryExpandedBytes;
+  const maxTotal =
+    options?.dataLength !== undefined
+      ? bookLimits(options.dataLength, options.mangaVolume === true).maxExpandedBytes
+      : BOOK_LIMIT.minExpandedBytes;
   let total = 0;
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
   // Bound raw entries while allowing benign release metadata alongside the pages.
@@ -102,6 +107,7 @@ export type RarPage = { path: string; base: string; bytes: Buffer };
 export type RarLimits = {
   maxEntries: number;
   maxEntryBytes: number;
+  maxExpandedBytes: number;
   maxRatio: number;
   maxXmlBytes: number;
 };
@@ -195,7 +201,8 @@ function parseRarListing(text: string, limits: RarLimits) {
       throw Error("UNSAFE_ARCHIVE");
     if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
     total += size;
-    if (!Number.isSafeInteger(total)) throw Error("UNSAFE_ARCHIVE");
+    if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+      throw Error("UNSAFE_ARCHIVE");
     const packed = Number(fields.get("Packed Size"));
     if (
       !Number.isSafeInteger(packed) ||
@@ -231,6 +238,7 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
     }
     const entries = parseRarListing(listed, limits);
     const pages: RarPage[] = [];
+    let extracted = 0;
     for (const entry of entries) {
       let bytes: Buffer;
       try {
@@ -245,6 +253,8 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
         throw Error("UNSAFE_ARCHIVE");
       }
       if (bytes.length !== entry.size) throw Error("UNSAFE_ARCHIVE");
+      extracted += bytes.length;
+      if (extracted > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
       pages.push({ path: entry.path, base: entry.base, bytes });
     }
     return pages;
@@ -256,15 +266,21 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
 export async function prepareArchive(path: string, g: Grant, title: Title) {
   const a = g.archive;
   if (!a || (await fileHash(path)) !== g.sha256) throw Error("CHECKSUM");
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink()) throw Error("UNSAFE_PATH");
   const mangaVolume = g.kind === "manga" && !!g.sidecar?.startsWith("volume-");
+  const limits = bookLimits(info.size, mangaVolume);
   const common = ["-sccUTF-8", "-p-", "-bd", "-spd", "-mmt=1", "--", path];
   const result = await run(executable, ["l", "-ba", "-slt", ...common], {
     timeout: 20000,
     maxBuffer: 1024 * 1024,
     windowsHide: true,
   });
-  const entries = listing(result.stdout, { mangaVolume });
+  const entries = listing(result.stdout, { mangaVolume, dataLength: info.size });
+  let extracted = 0;
   const extract = async (file: { name: string; size: number }) => {
+    extracted += file.size;
+    if (extracted > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
     const { stdout } = await run(executable, ["e", "-so", ...common, file.name], {
       timeout: 20000,
       maxBuffer: file.size + 1,
