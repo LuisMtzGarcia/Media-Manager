@@ -7,9 +7,12 @@ import { consume, deliverReplies, type Messenger, type Update } from "../package
 import {
   classifyIntake,
   ComicIntakeWorker,
+  intakeKey,
   parseListingName,
+  recordComicIntake,
   type IntakeHit,
 } from "../packages/core/comic-intake";
+import { legacyNormalize, normalize } from "../packages/core/catalog";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { control } from "../packages/core/controls";
 import { Requests } from "../packages/core/requests";
@@ -876,6 +879,73 @@ test("exact intake reports existing asset states without approval or false start
     assert.match(body, /already in library/i);
     assert.match(body, /searching/i);
     assert.doesNotMatch(body, /Starting download/i);
+  });
+});
+
+test("legacy comic intake keys dedupe and move to the new key without losing state", async () => {
+  const legacyHash = (title: string, scope: Record<string, unknown>) => {
+    const keys = Object.keys(scope).sort();
+    return digest(
+      legacyNormalize(title) + "|" + keys.map((k) => k + "=" + JSON.stringify(scope[k])).join("|"),
+    ).slice(0, 32);
+  };
+  await withSchema(async (state) => {
+    const title = "SPY\u00d7FAMILY";
+    const scope = { kind: "comic", issue: 1 };
+    const inserted = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,last_error,attempts) values('local',$1,$2,$3::jsonb,$4,'ambiguous','unsure','years',2) returning id",
+        [title, legacyNormalize(title), JSON.stringify(scope), legacyHash(title, scope)],
+      )
+    ).rows[0];
+    const moved = await state.tx((db) => recordComicIntake(db, "local", title, scope));
+    assert.equal(moved, false);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
+    const row = (
+      await state.pool.query(
+        "select id,normalized,scope_hash,state,classification,last_error,attempts from comic_intakes",
+      )
+    ).rows[0];
+    assert.equal(row.id, inserted.id);
+    assert.equal(row.normalized, normalize(title));
+    assert.equal(row.scope_hash, intakeKey(title, scope));
+    assert.equal(row.state, "ambiguous");
+    assert.equal(row.classification, "unsure");
+    assert.equal(row.last_error, "years");
+    assert.equal(row.attempts, 2);
+    assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
+  });
+  await withSchema(async (state) => {
+    const title = "SPY\u00d7FAMILY";
+    const scope = { kind: "comic", issue: 1 };
+    await state.pool.query(
+      "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,last_error) values('local',$1,$2,$3::jsonb,$4,'ambiguous','legacy'),('local',$1,$5,$3::jsonb,$6,'pending',null)",
+      [
+        title,
+        legacyNormalize(title),
+        JSON.stringify(scope),
+        legacyHash(title, scope),
+        normalize(title),
+        intakeKey(title, scope),
+      ],
+    );
+    assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 2);
+    const states = (
+      await state.pool.query("select state,last_error from comic_intakes order by state")
+    ).rows;
+    assert.deepEqual(states, [
+      { state: "ambiguous", last_error: "legacy" },
+      { state: "pending", last_error: null },
+    ]);
+  });
+  await withSchema(async (state) => {
+    const title = "Harbor Signal";
+    const scope = { kind: "comic", issue: 1 };
+    assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), true);
+    assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
   });
 });
 

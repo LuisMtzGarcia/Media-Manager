@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
-import { normalize, parse, type Title } from "./catalog";
+import { legacyNormalize, normalize, parse, type Title } from "./catalog";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
 import { assetSummary, nextStep, scheduleUnits } from "./releases";
@@ -95,6 +95,12 @@ export function intakeKey(titleText: string, scope: Record<string, unknown>): st
     normalize(titleText) + "|" + keys.map((k) => k + "=" + JSON.stringify(scope[k])).join("|"),
   ).slice(0, 32);
 }
+function legacyIntakeKey(titleText: string, scope: Record<string, unknown>): string {
+  const keys = Object.keys(scope).sort();
+  return digest(
+    legacyNormalize(titleText) + "|" + keys.map((k) => k + "=" + JSON.stringify(scope[k])).join("|"),
+  ).slice(0, 32);
+}
 
 export async function recordComicIntake(
   db: PoolClient,
@@ -104,10 +110,32 @@ export async function recordComicIntake(
 ): Promise<boolean> {
   const title = cleanText(titleText);
   if (!title || !normalize(title)) return false;
+  const normalized = normalize(title);
+  const scopeHash = intakeKey(title, scope);
+  const scopeJson = JSON.stringify(scope);
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,58))", [
+    `comic-intake:${actor}:${normalized}:${scopeHash}`,
+  ]);
+  const current = await db.query(
+    "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+    [actor, normalized, scopeHash],
+  );
+  if (current.rowCount) return false;
+  const legacy = await db.query(
+    "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 and scope=$4::jsonb for update",
+    [actor, legacyNormalize(title), legacyIntakeKey(title, scope), scopeJson],
+  );
+  if (legacy.rowCount) {
+    await db.query(
+      "update comic_intakes set normalized=$2,scope_hash=$3,updated=now() where id=$1",
+      [legacy.rows[0].id, normalized, scopeHash],
+    );
+    return false;
+  }
   const r = await db.query(
     `insert into comic_intakes(actor,title_text,normalized,scope,scope_hash) values($1,$2,$3,$4::jsonb,$5)
      on conflict(actor,normalized,scope_hash) do nothing returning id`,
-    [actor, title, normalize(title), JSON.stringify(scope), intakeKey(title, scope)],
+    [actor, title, normalized, scopeJson, scopeHash],
   );
   return r.rowCount === 1;
 }
