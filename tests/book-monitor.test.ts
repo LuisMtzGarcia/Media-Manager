@@ -234,6 +234,8 @@ class MemoryDB {
       this.messages.set(`${String(p[0])}|${String(p[1])}`, this.clone(p[2] as Reply));
       return this.ok([], 1);
     }
+    if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
 
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
       const [actor, title, season] = key();
@@ -816,6 +818,7 @@ class MemoryDB {
         });
       return this.ok(rows);
     }
+    if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (
       lower.startsWith(
         "update searches set phase=$2,summary=$3,due=now()+$4*interval '1 second',changed=now()",

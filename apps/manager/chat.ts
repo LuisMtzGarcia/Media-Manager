@@ -30,7 +30,22 @@ export async function say(state: State, raw: string) {
         .then((x) => Math.floor(x.free / 2 ** 30) + " GiB free")
         .catch(() => undefined)
     : undefined;
-  return new Requests(state).handle("local", crypto.randomUUID(), raw, disk);
+  const result = await new Requests(state).handle("local", crypto.randomUUID(), raw, disk);
+  const pending = await state.tx(async (db) => {
+    const rows = (
+      await db.query(
+        "select id,body from actor_notices where actor='local' and delivered is null order by id limit 20 for update skip locked",
+      )
+    ).rows as Array<{ id: string; body: string }>;
+    if (rows.length)
+      await db.query("update actor_notices set delivered=now() where id=any($1::bigint[])", [
+        rows.map((row) => row.id),
+      ]);
+    return rows;
+  });
+  if (pending.length)
+    result.text = pending.map((row) => row.body).join("\n") + "\n" + result.text;
+  return result;
 }
 export async function chat(state: State) {
   let since = (await state.pool.query("select clock_timestamp()::text as started")).rows[0].started;
@@ -45,14 +60,20 @@ export async function chat(state: State) {
     try {
       const events = (
         await state.pool.query(
-          "select body,event_time::text as cursor from (select body,sent as event_time from notices join requests on request=requests.id where actor='local' union all select body,due as event_time from search_alerts join requests on request=requests.id where actor='local' and sent is null) alerts where event_time>$1 order by event_time limit 100",
+          "select body,event_time::text as cursor,notice_id from (select body,sent as event_time,null::bigint as notice_id from notices join requests on request=requests.id where actor='local' union all select body,due as event_time,null::bigint as notice_id from search_alerts join requests on request=requests.id where actor='local' and sent is null union all select body,created as event_time,id as notice_id from actor_notices where actor='local' and delivered is null) alerts where event_time>$1 order by event_time limit 100",
           [since],
         )
-      ).rows;
+      ).rows as Array<{ body: string; cursor: string; notice_id: string | null }>;
       for (const e of events) {
         console.log("\n" + e.body);
         since = e.cursor;
       }
+      const noticeIds = events.flatMap((e) => (e.notice_id ? [e.notice_id] : []));
+      if (noticeIds.length)
+        await state.pool.query(
+          "update actor_notices set delivered=now() where id=any($1::bigint[])",
+          [noticeIds],
+        );
       if (events.length) rl.prompt(true);
     } catch {
       clearInterval(tick);

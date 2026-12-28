@@ -31,7 +31,7 @@ async function exercise(phase) {
     },
     async send(actor, text) {
       assert.equal(actor, "telegram:42");
-      assert.match(text, /Discovery started/i);
+      assert.match(text, /Discovery started|Starting download/i);
       replies++;
     },
   };
@@ -54,7 +54,7 @@ async function exercise(phase) {
   };
   try {
     await consume(state, bot, new Set(["42"]));
-    assert.equal(replies, phase === "intake" ? 1 : 0);
+    assert.equal(replies, phase === "recover" ? 0 : 1);
     if (phase !== "intake") {
       const worker = new Pipeline(state);
       try {
@@ -78,8 +78,8 @@ async function exercise(phase) {
     assert.deepEqual(result, {
       intakes: 1,
       discoveries: done,
-      requests: 0,
-      assets: 0,
+      requests: done,
+      assets: done,
       budget: done,
       offset_value: 702,
     });

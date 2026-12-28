@@ -113,6 +113,8 @@ class MemoryState {
       this.messages.set(`${String(params[0])}|${String(params[1])}`, params[2] as Reply);
       return ok([], 1);
     }
+    if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
     if (sql.startsWith("select data from titles where id="))
       return ok([{ data: this.titles.get(String(params[0])) }]);
     if (sql.startsWith("insert into follows")) {

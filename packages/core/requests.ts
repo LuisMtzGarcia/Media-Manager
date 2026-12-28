@@ -24,7 +24,7 @@ import {
   type MangaIntent,
 } from "./manga";
 import type { State } from "./state";
-import { parseComicRequest, recordComicIntake } from "./comic-intake";
+import { answerIntakeQuestion, parseComicRequest, recordComicIntake } from "./comic-intake";
 type MoviePreference = {
   subtitles?: string;
   subtitleLanguage?: "Spanish" | "English";
@@ -422,15 +422,21 @@ export class Requests {
     if (/^(cancel|no)$/i.test(text)) {
       const offers = ctx.choices ?? [];
       delete ctx.choices;
+      await db.query("delete from comic_intake_questions where actor=$1", [actor]);
       await cancelMangaIntent(db, actor, offers);
       return { text: "Selection cleared." };
     }
     const yes = text.match(/^(?:yes|confirm)(?:\s+(\d+))?$|^(\d+)$/i);
     if (yes) {
+      if (!ctx.choices?.length) {
+        const intake = await answerIntakeQuestion(db, actor, yes[1] || yes[2] || undefined);
+        if (intake) return intake;
+      }
       const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
       const offer = ctx.choices?.[Number(pick) - 1];
       if (!offer) return { text: "Choose a listed number or start a new search." };
       delete ctx.choices;
+      await db.query("delete from comic_intake_questions where actor=$1", [actor]);
       ctx.current = offer.id;
       ctx.season = offer.season;
       if (offer.preference) ctx.preference = { ...ctx.preference, ...offer.preference };
@@ -669,6 +675,7 @@ export class Requests {
                 " publication endpoint is unresolved; series intent preserved and no sample was queued."
               : "No matching released units. Check the season or issue.",
       };
+    await db.query("delete from comic_intake_questions where actor=$1", [actor]);
     ctx.choices = choices;
     return {
       text:

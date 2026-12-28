@@ -686,6 +686,8 @@ class LookupState {
       this.messages.set(`${String(params[0])}|${String(params[1])}`, structuredClone(params[2]));
       return { rows: [], rowCount: 1 };
     }
+    if (sql.startsWith("select intake_id from comic_intake_questions")) return { rows: [], rowCount: 0 };
+    if (sql.startsWith("delete from comic_intake_questions")) return { rows: [], rowCount: 0 };
     if (sql.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(params[0]));
       return title

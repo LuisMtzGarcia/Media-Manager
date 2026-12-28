@@ -363,6 +363,8 @@ class ResolverState {
       this.follows.set(key, row);
       return ok([], 1);
     }
+    if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
     if (sql.startsWith("insert into comic_intakes")) {
       const key = `${String(params[0])}|${String(params[2])}|${String(params[3])}`;
       if (this.intakes.some((r) => `${r.actor}|${r.normalized}|${JSON.stringify(r.scope)}` === key))

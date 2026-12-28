@@ -203,6 +203,8 @@ class MemoryDB {
       this.messages.set(String(params[0]) + "|" + String(params[1]), structuredClone(params[2]));
       return this.ok([], 1);
     }
+    if (low.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
+    if (low.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
     if (low.startsWith("insert into events")) return this.ok([], 1);
     if (low.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(params[0]));
@@ -330,6 +332,7 @@ class MemoryDB {
       row.accepted = false;
       return this.ok([], 1);
     }
+    if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (low.startsWith("update discoveries set accepted=false where request=$1")) {
       let changed = 0;
       for (const row of this.discoveries.values())
