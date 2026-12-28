@@ -61,6 +61,44 @@ export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
 }
+export type TransferFailureClass = "retry" | "temporary" | "final";
+const RETRY_TRANSFER_CODES = new Set([
+  "LOW_SPACE",
+  "VOLUME_OFFLINE",
+  "RATE_LIMIT",
+  "PIXELDRAIN_BUDGET",
+  "PIXELDRAIN_QUOTA",
+  "TRANSFER_BUSY",
+  "QBIT_CONFIG",
+  "MEGA_CONFIG",
+]);
+const TEMPORARY_TRANSFER_CODES = new Set([
+  "TRANSFER_INTERRUPTED",
+  "INTERRUPTED",
+  "PROVIDER_HTTP",
+  "PROVIDER_HTTP_5XX",
+  "TIMEOUT",
+  "ETIMEDOUT",
+  "PROVIDER_TIMEOUT",
+  "TRANSFER_TIMEOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+]);
+export function classifyTransferFailure(code: string): TransferFailureClass {
+  if (RETRY_TRANSFER_CODES.has(code)) return "retry";
+  if (TEMPORARY_TRANSFER_CODES.has(code)) return "temporary";
+  return "final";
+}
+function transferFailureCode(error: unknown) {
+  if (error instanceof Error && /^[A-Z0-9_]{3,40}$/.test(error.message)) return error.message;
+  return failure(error);
+}
+function temporaryRetryDelay(retries: number) {
+  if (retries <= 1) return 300;
+  if (retries === 2) return 1800;
+  return 7200;
+}
 // A requested unit is verified only by its own available hash and matching
 // source row, or (for collection-covered children) by an available parent with
 // a non-null hash and matching source row. Never copy the parent hash.
@@ -705,19 +743,9 @@ export class Searches {
         false,
       );
     } catch (e) {
-      const code = failure(e);
-      if (
-        [
-          "LOW_SPACE",
-          "VOLUME_OFFLINE",
-          "RATE_LIMIT",
-          "PIXELDRAIN_BUDGET",
-          "PIXELDRAIN_QUOTA",
-          "TRANSFER_BUSY",
-          "QBIT_CONFIG",
-          "MEGA_CONFIG",
-        ].includes(code)
-      )
+      const code = transferFailureCode(e);
+      const failureClass = classifyTransferFailure(code);
+      if (failureClass === "retry")
         return this.set(
           s,
           "transferring",
@@ -726,14 +754,19 @@ export class Searches {
             ? 3600
             : 300,
         );
-      if (["TRANSFER_INTERRUPTED", "PROVIDER_HTTP", "INTERRUPTED"].includes(code)) {
+      if (failureClass === "temporary") {
         const updated = await this.state.pool.query(
           "update acquisition_steps set failures=failures+1,error=$2 where asset=$1 returning failures",
           [job.asset, code],
         );
         const retries = updated.rows[0]?.failures;
         if (retries <= 3)
-          return this.set(s, "transferring", code + " · retry " + retries, 10 * 2 ** retries);
+          return this.set(
+            s,
+            "transferring",
+            code + " · retry " + retries,
+            temporaryRetryDelay(retries),
+          );
       }
       await this.transport.stop(job);
       await this.state.pool.query(

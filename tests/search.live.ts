@@ -862,6 +862,169 @@ test("terminal staging steps do not block search retry while active and owner-st
   }
 });
 
+test("temporary transfer errors retry with growing minute delays and final errors reject", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:transfer-classifier",
+      name: "Transfer Classifier",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    let unit = 1;
+    const seed = async () => {
+      const targetUnit = unit++;
+      const hash = "f".repeat(39) + targetUnit.toString(16);
+      const grant = manifest([
+        {
+          title: title.id,
+          year: 2026,
+          kind: "movie",
+          season: 1,
+          unit: targetUnit,
+          issuer: "Synthetic Studio",
+          authorized: true,
+          name: "Transfer Classifier 2026 1080p",
+          bytes: 100,
+          sha256: "a".repeat(64),
+          via: { type: "torrent", hash, index: 0, path: "Transfer.Classifier.2026.mkv" },
+        },
+      ])[0];
+      const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+      const key = fingerprint(hit);
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title.id, `{${targetUnit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+        [request],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title.id, targetUnit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+        [
+          request,
+          key,
+          JSON.stringify(hit),
+          JSON.stringify({ key, outcome: "accept", reasons: [], units: [targetUnit], quality: 0 }),
+        ],
+      );
+      return { request, asset, grant, key };
+    };
+    const runWith = async (seeded: Awaited<ReturnType<typeof seed>>, code: string) => {
+      const transport: Transport = {
+        transfer: async () => {
+          throw Error(code);
+        },
+        stop: async () => undefined,
+      };
+      await new Searches(state, transport, undefined, async () => [seeded.grant]).run(
+        seeded.request,
+      );
+    };
+    const temporary = await seed();
+    await runWith(temporary, "PROVIDER_HTTP_5XX");
+    const first = (
+      await state.pool.query(
+        "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [temporary.request, temporary.key],
+      )
+    ).rows[0];
+    assert.equal(first.phase, "transferring");
+    assert.match(first.summary, /retry 1/);
+    assert.ok(first.delay >= 240, "delay should be minutes: " + first.delay);
+    assert.equal(first.rejected, false);
+    assert.equal(first.failures, 1);
+    assert.notEqual(first.step_state, "failed");
+    for (const [attempt, minDelay] of [
+      [2, 1500],
+      [3, 6000],
+    ] as const) {
+      await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+        temporary.request,
+      ]);
+      await runWith(temporary, "PROVIDER_HTTP_5XX");
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [temporary.request, temporary.key],
+        )
+      ).rows[0];
+      assert.match(row.summary, new RegExp("retry " + attempt));
+      assert.ok(row.delay >= minDelay, "delay should grow: " + row.delay);
+      assert.equal(row.rejected, false);
+      assert.equal(row.failures, attempt);
+    }
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      temporary.request,
+    ]);
+    await runWith(temporary, "PROVIDER_HTTP_5XX");
+    const exhausted = (
+      await state.pool.query(
+        "select s.summary,d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [temporary.request, temporary.key],
+      )
+    ).rows[0];
+    assert.equal(exhausted.rejected, true);
+    assert.equal(exhausted.reject_source, "auto");
+    assert.equal(exhausted.step_state, "failed");
+    assert.match(exhausted.summary, /Evaluating alternatives/);
+    for (const code of [
+      "PROVIDER_HTTP_4XX",
+      "BAD_MAGIC_HTML",
+      "BAD_MAGIC_NO_LENGTH",
+      "BAD_MAGIC_WRONG_TYPE",
+      "BAD_MAGIC",
+      "CHECKSUM",
+      "BAD_MANIFEST",
+      "UNSAFE_FILE",
+    ]) {
+      const seeded = await seed();
+      await runWith(seeded, code);
+      const row = (
+        await state.pool.query(
+          "select d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [seeded.request, seeded.key],
+        )
+      ).rows[0];
+      assert.equal(row.rejected, true, code);
+      assert.equal(row.reject_source, "auto", code);
+      assert.equal(row.step_state, "failed", code);
+    }
+    for (const code of ["PROVIDER_HTTP", "INTERRUPTED", "TRANSFER_INTERRUPTED"]) {
+      const seeded = await seed();
+      await runWith(seeded, code);
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [seeded.request, seeded.key],
+        )
+      ).rows[0];
+      assert.match(row.summary, /retry 1/, code);
+      assert.ok(row.delay >= 240, code + " delay " + row.delay);
+      assert.equal(row.rejected, false, code);
+      assert.equal(row.failures, 1, code);
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
 test("acquisition reconcile hash ownership includes active staging states", async () => {
   const parent = new State(),
     schema = "test_" + crypto.randomUUID().replaceAll("-", "");
