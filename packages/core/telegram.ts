@@ -216,9 +216,17 @@ export async function deliverReplies(
     if (!progress) break;
   }
 }
+export function pairedAfter(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TELEGRAM_PAIRED_AFTER;
+  if (raw === undefined || raw.trim() === "") return 0;
+  const value = raw.trim();
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw Error("TELEGRAM_CONFIG");
+  return Number(value);
+}
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {
   const last = Math.max(
-    Number(process.env.TELEGRAM_PAIRED_AFTER ?? 0),
+    pairedAfter(),
     Number(
       (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
         ?.pointer ?? 0,
@@ -264,6 +272,7 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
 }
 export async function listen(state: State, bot = new Telegram()) {
   if (!process.env.TELEGRAM_TOKEN || !bot.allowed.size) throw Error("TELEGRAM_CONFIG");
+  pairedAfter();
   const client = await state.pool.connect();
   try {
     if (!(await client.query("select pg_try_advisory_lock(772087) ok")).rows[0].ok)

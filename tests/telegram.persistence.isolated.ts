@@ -328,6 +328,32 @@ test("replies for one user stay in order while an earlier one waits without bloc
   });
 });
 
+test("malformed TELEGRAM_PAIRED_AFTER refuses to poll and cannot replay old commands", async () => {
+  await withSchema(async (state) => {
+    const previous = process.env.TELEGRAM_PAIRED_AFTER;
+    process.env.TELEGRAM_PAIRED_AFTER = "12abc";
+    const polls: number[] = [];
+    const bot: Messenger = {
+      async poll(offset) {
+        polls.push(offset);
+        return [message(1, 42, "status")];
+      },
+      async send() {},
+    };
+    try {
+      await assert.rejects(consume(state, bot, new Set(["42"])), /TELEGRAM_CONFIG/);
+      assert.deepEqual(polls, []);
+      assert.equal(
+        (await state.pool.query("select count(*)::int n from telegram_outbox")).rows[0].n,
+        0,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.TELEGRAM_PAIRED_AFTER;
+      else process.env.TELEGRAM_PAIRED_AFTER = previous;
+    }
+  });
+});
+
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
