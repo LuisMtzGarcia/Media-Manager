@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
+import { markAlertsSeen, unseenAlerts } from "../apps/manager/chat";
 import { seedReadinessFixtures, FIXTURE_IDS } from "./readiness-fixtures";
 test("serialized duplicate messages, continuation, contextual season and actor isolation", async () => {
   const real = new State();
@@ -322,5 +323,56 @@ test("start and help examples use active catalog titles", async () => {
       assert.match(reply.text, /Transformers 2007 movie/);
       assert.ok(!/xkcd|Harbor Lights/i.test(reply.text));
     }
+  });
+});
+
+test("local chat unseen alerts are oldest first, limited and marked only after display", async () => {
+  await withSchema(async (state) => {
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,'{1}') returning id",
+        [FIXTURE_IDS.signalHarbor],
+      )
+    ).rows[0].id;
+    await state.pool.query("insert into searches(request) values($1)", [requestId]);
+    for (let i = 0; i < 25; i++)
+      await state.pool.query(
+        "insert into search_alerts(request,body,due) values($1,$2,now()-interval '1 hour' + ($3 || ' seconds')::interval)",
+        [requestId, "alert-" + i, String(i)],
+      );
+    await state.pool.query(
+      "insert into actor_notices(actor,mid,body,created) values('local','notice-old','notice-body',now()-interval '2 hours')",
+    );
+    const first = await unseenAlerts(state);
+    assert.equal(first.length, 20);
+    assert.equal(first[0].body, "notice-body");
+    assert.equal(first[1].body, "alert-0");
+    assert.equal(first[19].body, "alert-18");
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where sent is null")).rows[0]
+        .n,
+      25,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from actor_notices where delivered is null"))
+        .rows[0].n,
+      1,
+    );
+    await markAlertsSeen(state, first);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where sent is null")).rows[0]
+        .n,
+      6,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from actor_notices where delivered is null"))
+        .rows[0].n,
+      0,
+    );
+    const second = await unseenAlerts(state);
+    assert.equal(second.length, 6);
+    assert.equal(second[0].body, "alert-19");
+    await markAlertsSeen(state, second);
+    assert.equal((await unseenAlerts(state)).length, 0);
   });
 });
