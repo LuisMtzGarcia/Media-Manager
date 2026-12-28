@@ -21,7 +21,14 @@ test("English volume covers multiple requested chapters, single publication, pro
   const p = new Pipeline(state);
   try {
     await state.migrate();
-    const title = { ...catalog[1], id: "proof", name: "Proof Pages", generated: false };
+    const title = {
+      ...catalog[1],
+      id: "proof",
+      name: "Proof Pages",
+      generated: false,
+      finished: true,
+      publication: { through: 8, finished: true, source: "test" },
+    };
     await state.tx((db) => state.put(db, title));
     const feed = new Releases(state);
     const volume = {
@@ -38,7 +45,7 @@ test("English volume covers multiple requested chapters, single publication, pro
       { title: title.id, editions: [volume, { ...volume, volume: 2, id: "en2", start: 5, end: 8 }] },
     ]);
     const r = new Requests(state);
-    assert.match((await r.handle("local", "a", "Download Proof Pages")).text, /1–4/);
+    assert.match((await r.handle("local", "a", "Download Proof Pages sample")).text, /1–4/);
     await r.handle("local", "b", "yes");
     const { id } = (await state.pool.query("select id from assets where unit=1")).rows[0];
     const book = await generateBook({ ...catalog[1], name: title.name }, 1);
