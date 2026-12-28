@@ -2443,6 +2443,51 @@ test("book torrents keep owner pause and app-stopped restart behavior", async ()
   });
 });
 
+test("legacy qBittorrent paused state names keep book torrents owner-paused", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  for (const torrentState of ["pausedDL", "pausedUP"]) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    fixture.step.state = "downloading";
+    fixture.step.progress = Math.floor(book.length * 0.5);
+    fixture.step.error = null;
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    qbit.set({ state: torrentState, files: [file] });
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(job, async () => true),
+        "pending",
+        torrentState,
+      );
+    });
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]], torrentState);
+    assert.equal(fixture.step.error, "OWNER_PAUSED", torrentState);
+  }
+});
+
 test("old book running and waiting steps tolerate app downtime after upgrade", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);

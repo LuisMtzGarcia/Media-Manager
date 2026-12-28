@@ -38,7 +38,7 @@ export function qbitStoppedByClient(t: unknown) {
   const state = String(row.state ?? "");
   if (/^(?:error|missingFiles)$/i.test(state)) return true;
   if (Number(row.error ?? 0) !== 0) return true;
-  if (state === "stoppedUP") {
+  if (state === "stoppedUP" || state === "pausedUP") {
     const ratio = Number(row.ratio ?? 0);
     const maxRatio = Number(row.max_ratio ?? 0);
     const seeding = Number(row.seeding_time ?? 0);
@@ -791,7 +791,7 @@ export class QBittorrent {
       lastState = String(t.state ?? "");
       lastFiles = files;
       if (
-        (t.state === "stoppedDL" || t.state === "stoppedUP") &&
+        ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(t.state) &&
         wanted.every((n) => files.some((f) => f.index === n)) &&
         files.every((f) => wanted.includes(f.index) === f.priority > 0)
       ) {
@@ -800,7 +800,15 @@ export class QBittorrent {
         return "started";
       }
       if (
-        !["stoppedUP", "stoppedDL", "checkingResumeData", "checkingDL", "checkingUP"].includes(t.state)
+        ![
+          "stoppedUP",
+          "stoppedDL",
+          "pausedUP",
+          "pausedDL",
+          "checkingResumeData",
+          "checkingDL",
+          "checkingUP",
+        ].includes(t.state)
       )
         break;
       await wait(250);
@@ -819,7 +827,8 @@ export class QBittorrent {
     active?: () => Promise<boolean>,
   ) {
     const { t, files } = await this.managed(storage, hash);
-    if (!["stoppedDL", "stoppedUP"].includes(t.state)) throw Error("STOP_REQUIRED");
+    if (!["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(t.state))
+      throw Error("STOP_REQUIRED");
     const pick = selectPack(files, wanted);
     capacity((await storage.verify()).free, pick.bytes * 2);
     if (pick.unwanted)

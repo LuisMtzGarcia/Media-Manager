@@ -407,6 +407,51 @@ test("owner-paused torrents stay paused without start, stop or retry strikes", a
   );
   assert.deepEqual(calls, ["managed", "start"]);
 });
+test("legacy qBittorrent paused state names are treated as owner pause", async () => {
+  for (const torrentState of ["pausedDL", "pausedUP"]) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const updates: { sql: string; params: unknown[] }[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string, params: unknown[] = []) => {
+          updates.push({ sql, params });
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: torrentState }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    assert.equal(
+      await acquisition.transfer(
+        { ...torrentJob(), started: new Date(0), changed: new Date(), progress: 5, state: "downloading" },
+        async () => true,
+      ),
+      "pending",
+      torrentState,
+    );
+    assert.deepEqual(calls, ["managed"], torrentState);
+    assert.ok(
+      updates.some((entry) => entry.params[1] === "OWNER_PAUSED"),
+      torrentState + " must mark owner pause",
+    );
+  }
+});
 test("old running and waiting torrent steps tolerate app downtime after upgrade", async () => {
   const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
   const old = new Date(Date.now() - 2 * 86400000);

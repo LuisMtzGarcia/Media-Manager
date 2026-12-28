@@ -324,7 +324,7 @@ type StagingRow = {
 
 const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
 const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
-const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
+const STOPPED = new Set(["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"]);
 const STALL_MS = 30 * 60 * 1000;
 // Managed staging lives on the verified USB ExtHDD; checking and moving large
 // files there can legitimately run for hours without byte progress.
@@ -574,7 +574,7 @@ export class Staging {
       );
     const complete = selected.every((file) => file.progress === 1);
     if (row.state === STAGING.preparing) {
-      if (tstate === "stoppedUP") {
+      if (tstate === "stoppedUP" || tstate === "pausedUP") {
         if (String(existing.t?.hash ?? "") !== hash) throw Error("UNMANAGED_TORRENT");
         if (chosen.some((file) => !file.path.toLowerCase().endsWith(".mkv")))
           throw Error("STAGING_UNSUPPORTED");

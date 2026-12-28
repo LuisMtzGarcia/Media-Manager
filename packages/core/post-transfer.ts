@@ -190,7 +190,7 @@ type Selection = {
   releaseName: string;
 };
 
-const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP)$/;
+const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP|pausedDL|pausedUP)$/;
 const VIDEO_KINDS = new Set(["movie", "tv", "anime", "animeMovie"]);
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
