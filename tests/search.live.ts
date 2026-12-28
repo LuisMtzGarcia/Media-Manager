@@ -1256,3 +1256,103 @@ test("a day-long network outage retries without auto-rejecting a good release", 
     await parent.close();
   }
 });
+
+test("additive search revisions keep the same active transfer without swapping releases", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:additive-revision",
+      name: "Additive Revision",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Additive Revision 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "a".repeat(40), index: 0, path: "Additive.Revision.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [1] }, [grant])[0];
+    const key = fingerprint(hit);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,1)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    await state.pool.query(
+      "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'downloading',0)",
+      [asset, request, key],
+    );
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      transfer: async (job) => {
+        jobs.push(job);
+        return "pending";
+      },
+      stop: async () => undefined,
+    };
+    await new Searches(state, transport, undefined, async () => [grant]).run(request);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].revision, 1);
+    assert.equal(jobs[0].key, key);
+    const step = (
+      await state.pool.query(
+        "select state,revision from acquisition_steps where asset=$1",
+        [asset],
+      )
+    ).rows[0];
+    assert.equal(step.state, "downloading");
+    assert.equal(Number(step.revision), 1);
+    const stops: string[] = [];
+    const acquisition = new Acquisition(
+      state,
+      {} as Storage,
+      { stop: async (_storage: unknown, value: string) => stops.push(value) } as unknown as QBittorrent,
+    );
+    await acquisition.reconcile();
+    assert.deepEqual(stops, []);
+    assert.equal(
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [asset]))
+        .rows[0].state,
+      "downloading",
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});

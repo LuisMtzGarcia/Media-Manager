@@ -606,10 +606,16 @@ export class Searches {
           if (
             existing.request === s.request &&
             existing.key === option.key &&
-            Number(existing.revision) === Number(s.revision) &&
+            Number(existing.revision) <= Number(s.revision) &&
             isActiveStagingState(existing.state)
-          )
+          ) {
+            if (Number(existing.revision) < Number(s.revision))
+              await db.query(
+                "update acquisition_steps set revision=$2,changed=now() where asset=$1 and state=$3",
+                [asset, s.revision, existing.state],
+              );
             return true;
+          }
           if (["CANCELLED", "REVOKED", "REJECTED"].includes(String(existing.error ?? "")))
             return "stopped";
           if (!["failed", "stopped", "prestopped", "prefailed"].includes(existing.state))
@@ -675,10 +681,13 @@ export class Searches {
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
       const step = (
-        await db.query("select state,error from acquisition_steps where asset=$1 for update", [
-          asset,
-        ])
-      ).rows[0] as { state: string; error: string | null } | undefined;
+        await db.query(
+          "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+          [asset],
+        )
+      ).rows[0] as
+        | { state: string; error: string | null; request: string; key: string; revision: number | string }
+        | undefined;
       if (step && isActiveStagingState(step.state)) return;
       if (
         step &&
@@ -686,6 +695,19 @@ export class Searches {
         ["CANCELLED", "REVOKED", "REJECTED"].includes(String(step.error ?? ""))
       )
         return "stopped";
+      if (
+        step &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state) &&
+        step.request === s.request &&
+        step.key === option.key &&
+        Number(step.revision) <= Number(s.revision)
+      ) {
+        if (Number(step.revision) < Number(s.revision))
+          await db.query(
+            "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+            [asset, s.request, option.key, s.revision],
+          );
+      }
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
@@ -737,7 +759,7 @@ export class Searches {
       );
     const active = async () => {
       const row = await this.state.pool.query(
-        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
         [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
       );
       return (

@@ -91,7 +91,7 @@ export class Acquisition implements Transport {
          and a.state in ('planned','downloading','checking','staging')`,
     );
     const rows = await this.state.pool.query(
-      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<>a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
+      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
     );
     for (const row of rows.rows) {
       try {
