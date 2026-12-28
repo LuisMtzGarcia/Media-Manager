@@ -448,6 +448,25 @@ class MemoryDB {
       });
       return this.ok([{ id }], 1);
     }
+    if (
+      lower.startsWith(
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s",
+      )
+    ) {
+      const [actor, title, season] = [String(p[0]), String(p[1]), Number(p[2])];
+      const rows = this.requests
+        .filter((row) => row.actor === actor && row.title === title && row.season === season)
+        .slice(-1)
+        .map((row) => {
+          const search = this.searches.get(row.id);
+          return {
+            id: row.id,
+            phase: search?.phase ?? null,
+            expired: search ? search.expires.getTime() <= now.getTime() : false,
+          };
+        });
+      return this.ok(rows);
+    }
     if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
     if (lower.startsWith("update requests set notified=true where id=$1")) {
       const request = this.requests.find((row) => row.id === String(p[0]));

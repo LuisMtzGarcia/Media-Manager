@@ -52,6 +52,12 @@ type Offer = {
   preference?: MoviePreference;
   manga?: MangaIntent;
 };
+type RestartOffer = {
+  request: string;
+  title: string;
+  season: number;
+  units: number[];
+};
 type Context = {
   current?: string;
   season?: number;
@@ -59,6 +65,7 @@ type Context = {
   choicesAt?: string;
   choicesMid?: string;
   preference?: MoviePreference;
+  restart?: RestartOffer;
 };
 type QuestionTarget =
   | { kind: "catalog" }
@@ -464,6 +471,7 @@ export class Requests {
         delete ctx.choices;
         delete ctx.choicesAt;
         delete ctx.choicesMid;
+        delete ctx.restart;
         if (!found?.length)
           result = {
             text:
@@ -547,6 +555,7 @@ export class Requests {
     }
     if (/^(cancel|no)$/i.test(text)) {
       const current = await currentQuestion(db, actor, ctx);
+      delete ctx.restart;
       if (current?.kind === "intake")
         return { text: await cancelIntakeQuestion(db, actor, current.intakeId) };
       const offers = ctx.choices ?? [];
@@ -571,6 +580,11 @@ export class Requests {
         const intake = await answerIntakeQuestion(db, actor, yes[1] || yes[2] || undefined);
         if (intake) return intake;
       }
+      if (ctx.restart) {
+        const offer = ctx.restart;
+        delete ctx.restart;
+        return this.restart(db, actor, offer);
+      }
       if (current?.kind !== "catalog")
         return { text: "Choose a listed number or start a new search." };
       const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
@@ -583,11 +597,12 @@ export class Requests {
       ctx.season = offer.season;
       if (offer.preference) ctx.preference = { ...ctx.preference, ...offer.preference };
       else delete ctx.preference;
-      return this.accept(db, actor, offer);
+      return this.accept(db, actor, offer, ctx);
     }
     delete ctx.choices;
     delete ctx.choicesAt;
     delete ctx.choicesMid;
+    delete ctx.restart;
     const next = /\bnext season\b/i.test(text);
     const more =
       /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|complete(?: the (?:series|season|run))?|finish(?: the (?:season|series))?)[.!]?$/i.test(
@@ -1011,7 +1026,29 @@ export class Requests {
     ]);
     return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
   }
-  async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
+  private async restart(db: PoolClient, actor: string, offer: RestartOffer): Promise<Reply> {
+    const found = await db.query(
+      "select r.id,t.data from requests r join titles t on t.id=r.title join searches s on s.request=r.id where r.id=$1 and r.actor=$2 and (s.phase in ('cancelled','expired') or s.expires<=now()) for update of s",
+      [offer.request, actor],
+    );
+    const row = found.rows[0] as { id: string; data: Title } | undefined;
+    if (!row) return { text: "That request is no longer available to restart. Start a new search." };
+    const updated = await db.query(
+      "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary='Search restarted.',expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1 and (phase in ('cancelled','expired') or expires<=now()) returning request",
+      [offer.request],
+    );
+    if (!updated.rowCount)
+      return { text: "That request is no longer available to restart. Start a new search." };
+    await db.query(
+      "insert into search_log(request,code,detail) values($1,'RESTART','Search restarted from chat.')",
+      [offer.request],
+    );
+    return {
+      request: offer.request,
+      text: label(row.data) + " · searching again · use /searches for progress.",
+    };
+  }
+  async accept(db: PoolClient, actor: string, o: Offer, ctx?: Context): Promise<Reply> {
     const t = await title(db, o.id);
     if (t.retired) return { text: "Catalog updated. Please search again." };
     if (o.manga?.scope === "future") {
@@ -1061,8 +1098,31 @@ export class Requests {
             notes +
             (scheduled.preferenceUpdated ? " · Preference saved." : ""),
         };
+      const prior = await db.query(
+        "select r.id,s.phase,s.expires<=now() expired from requests r left join searches s on s.request=r.id where r.actor=$1 and r.title=$2 and r.season=$3 order by r.created desc,r.id desc limit 1",
+        [actor, t.id, o.season],
+      );
+      const row = prior.rows[0] as
+        | { id: string; phase?: string | null; expired?: boolean }
+        | undefined;
+      if (row && (row.phase === "cancelled" || row.phase === "expired" || row.expired === true)) {
+        if (ctx) {
+          ctx.restart = { request: row.id, title: t.id, season: o.season, units: o.units };
+          delete ctx.choices;
+          delete ctx.choicesAt;
+          delete ctx.choicesMid;
+        }
+        return {
+          request: row.id,
+          text:
+            label(t) +
+            " · this request was " +
+            (row.phase === "cancelled" ? "cancelled" : "expired") +
+            ". Reply yes to start it again, or cancel.",
+        };
+      }
       return {
-        ...(confirmedRequest ? { request: confirmedRequest } : {}),
+        ...(confirmedRequest ? { request: confirmedRequest } : row?.id ? { request: row.id } : {}),
         text:
           "Already requested." +
           (summary ? " " + summary.charAt(0).toUpperCase() + summary.slice(1) + "." : "") +

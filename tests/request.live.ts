@@ -182,3 +182,79 @@ test("requests report every asset state and never create a second download", asy
     );
   });
 });
+
+test("cancelled and expired requests offer a restart and keep rejected releases rejected", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "restart-actor";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("offer", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const first = await ask("yes", "yes");
+    assert.ok(first.request);
+    const requestId = first.request;
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,rejected,reject_source) values($1,'user-reject','{}','{}',1,true,'user'),($1,'auto-reject','{}','{}',1,true,'auto')",
+      [requestId],
+    );
+    await state.pool.query(
+      "update searches set phase='cancelled',summary='Search cancelled' where request=$1",
+      [requestId],
+    );
+    assert.match((await ask("again-offer", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const restartOffer = await ask("again-yes", "yes");
+    assert.match(restartOffer.text, /cancelled/i);
+    assert.match(restartOffer.text, /yes/i);
+    assert.equal(restartOffer.request, requestId);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [requestId])).rows[0]
+        .phase,
+      "cancelled",
+    );
+    const restarted = await ask("again-confirm", "yes");
+    assert.equal(restarted.request, requestId);
+    assert.match(restarted.text, /searching/i);
+    const search = (
+      await state.pool.query(
+        "select phase,revision,expires>now() live from searches where request=$1",
+        [requestId],
+      )
+    ).rows[0];
+    assert.equal(search.phase, "searching");
+    assert.equal(search.live, true);
+    assert.deepEqual(
+      (
+        await state.pool.query(
+          "select key,rejected from discoveries where request=$1 order by key",
+          [requestId],
+        )
+      ).rows,
+      [
+        { key: "auto-reject", rejected: true },
+        { key: "user-reject", rejected: true },
+      ],
+    );
+    await state.pool.query(
+      "update searches set phase='expired',expires=now()-interval '1 day' where request=$1",
+      [requestId],
+    );
+    assert.match((await ask("exp-offer", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const expiredOffer = await ask("exp-yes", "yes");
+    assert.match(expiredOffer.text, /expired/i);
+    assert.equal(expiredOffer.request, requestId);
+    const expiredRestart = await ask("exp-confirm", "yes");
+    assert.equal(expiredRestart.request, requestId);
+    assert.match(expiredRestart.text, /searching/i);
+    const expiredSearch = (
+      await state.pool.query("select phase,expires>now() live from searches where request=$1", [
+        requestId,
+      ])
+    ).rows[0];
+    assert.equal(expiredSearch.phase, "searching");
+    assert.equal(expiredSearch.live, true);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from requests where actor=$1", [actor]))
+        .rows[0].n,
+      1,
+    );
+  });
+});
