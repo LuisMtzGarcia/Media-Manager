@@ -143,6 +143,64 @@ for (const state of ["held", "prestaged"]) {
   });
 }
 
+for (const state of ["queued", "running", "retry", "published", "covered"]) {
+  test(`scheduleUnits reports an existing ${state} asset without creating a search`, async () => {
+    const db = new ScheduleDb();
+    db.assets.set("absolute|1|1", { unit: 1, state });
+    const result = await scheduleUnits(
+      db as unknown as PoolClient,
+      title,
+      "local",
+      1,
+      [1],
+      true,
+      false,
+    );
+    assert.equal(result.discover, false);
+    assert.deepEqual(result.assets, [{ unit: 1, state, last_error: null }]);
+    assert.equal(db.searches.size, 0);
+  });
+}
+
+test("scheduleUnits creates a search for needs_source and mixed available/needs_source units", async () => {
+  const db = new ScheduleDb();
+  db.assets.set("absolute|1|1", { unit: 1, state: "available" });
+  db.assets.set("absolute|1|2", { unit: 2, state: "needs_source" });
+  const result = await scheduleUnits(
+    db as unknown as PoolClient,
+    title,
+    "local",
+    1,
+    [1, 2],
+    true,
+    false,
+  );
+  assert.equal(result.discover, true);
+  assert.deepEqual(result.available, [1]);
+  assert.deepEqual(result.assets, [
+    { unit: 1, state: "available", last_error: null },
+    { unit: 2, state: "needs_source", last_error: null },
+  ]);
+  assert.equal(db.searches.size, 1);
+  assert.equal(db.searches.get(result.request as string)?.enabled, false);
+});
+
+test("scheduleUnits creates a search for a newly inserted needs_source asset", async () => {
+  const db = new ScheduleDb();
+  const result = await scheduleUnits(
+    db as unknown as PoolClient,
+    title,
+    "local",
+    1,
+    [1],
+    true,
+    true,
+  );
+  assert.equal(result.discover, true);
+  assert.equal(db.searches.size, 1);
+  assert.equal(db.searches.get(result.request as string)?.enabled, true);
+});
+
 test("scheduleUnits keeps available assets out of discovery and never enables acquisition", async () => {
   const db = new ScheduleDb();
   db.assets.set("absolute|1|1", { unit: 1, state: "available" });
