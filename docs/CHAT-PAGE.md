@@ -90,7 +90,8 @@ expiry also remove push subscriptions. The phone must pair again with a new
 code. `status` shows active sessions, push subscriptions and pending delivery
 counts without printing secrets or codes. No web rows are created until a device
 has been paired; nothing is owed before the first pairing, so pre-pairing web
-alerts are discarded rather than marked sent. Retention keeps the newest 200
+alerts are discarded rather than marked sent. Completion messages are not saved
+up while no device is paired. Retention keeps the newest 200
 delivered messages, never drops pending rows, open choices or open requests, and
 bounds the rest by age (30 days). Revoked or expired sessions are pruned after
 one day. If the database is unreachable, live streams fail closed and the

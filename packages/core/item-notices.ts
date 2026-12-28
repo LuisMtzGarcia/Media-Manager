@@ -2,6 +2,7 @@ import type { PoolClient } from "pg";
 import type { Title } from "./catalog";
 import { holdReason } from "./releases";
 import type { State } from "./state";
+import { queueWebOutbound } from "./web-outbox";
 
 type Channel = "telegram" | "local" | "all";
 type Queryable = Pick<PoolClient, "query">;
@@ -37,15 +38,33 @@ export async function queueHeldNotice(
     actor: string;
   },
 ) {
-  if (!row.actor || (row.actor !== "local" && !row.actor.startsWith("telegram:"))) return false;
+  const web = row.actor.startsWith("web:");
+  if (!row.actor || (row.actor !== "local" && !row.actor.startsWith("telegram:") && !web))
+    return false;
   const reason = row.reason ?? "UNKNOWN";
+  const mid = `held:${row.asset}:${reason}`;
+  const body = `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}. Use /retry or /results ${row.request.slice(0, 8)}.`;
+  if (web) {
+    const queued = await queueWebOutbound(db, row.actor, mid, body, row.request);
+    if (!queued) {
+      const existing = await db.query(
+        "select 1 from web_outbox where actor=$1 and mid=$2 and direction='out'",
+        [row.actor, mid],
+      );
+      if (!existing.rowCount) return false;
+    }
+    const inserted = await db.query(
+      "insert into item_notices(asset,kind,reason,actor) values($1,'held',$2,$3) on conflict do nothing returning asset",
+      [row.asset, reason, row.actor],
+    );
+    return !!inserted.rowCount;
+  }
   const inserted = await db.query(
     "insert into item_notices(asset,kind,reason,actor) values($1,'held',$2,$3) on conflict do nothing returning asset",
     [row.asset, reason, row.actor],
   );
   if (!inserted.rowCount) return false;
-  const body = `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}. Use /retry or /results ${row.request.slice(0, 8)}.`;
-  await queueItemNotice(db, row.actor, `held:${row.asset}:${reason}`, body, row.request);
+  await queueItemNotice(db, row.actor, mid, body, row.request);
   return true;
 }
 

@@ -177,16 +177,25 @@ export async function notifyWebItems(state: State) {
   }>;
   for (const row of rows) {
     const reason = row.reason ?? "UNKNOWN";
-    const inserted = await state.pool.query(
-      "insert into item_notices(asset,kind,reason,actor) values($1,$2,$3,$4) on conflict do nothing returning asset",
-      [row.asset, row.state, reason, row.actor],
-    );
-    if (!inserted.rowCount) continue;
+    const mid = `${row.state}:${row.asset}:${reason}`;
     const body =
       row.state === "held"
-        ? `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}.`
+        ? `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}. Use /retry or /results ${row.request.slice(0, 8)}.`
         : `${row.data.name} (${row.data.year}) #${row.unit} is still waiting: ${holdReason(row.reason)}. It will keep retrying automatically.`;
-    await queueWebOutbound(state.pool, row.actor, `${row.state}:${row.asset}:${reason}`, body, row.request);
+    await state.tx(async (db) => {
+      const queued = await queueWebOutbound(db, row.actor, mid, body, row.request);
+      if (!queued) {
+        const existing = await db.query(
+          "select 1 from web_outbox where actor=$1 and mid=$2 and direction='out'",
+          [row.actor, mid],
+        );
+        if (!existing.rowCount) return;
+      }
+      await db.query(
+        "insert into item_notices(asset,kind,reason,actor) values($1,$2,$3,$4) on conflict do nothing",
+        [row.asset, row.state, reason, row.actor],
+      );
+    });
   }
 }
 

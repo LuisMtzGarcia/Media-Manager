@@ -18,7 +18,8 @@ import {
   SESSION_COOKIE,
 } from "../packages/core/web-auth";
 import { ensureTelegramOwner, ensureWebOwner, hasApprovalRights, WEB_OWNER_ACTOR } from "../packages/core/owner-channels";
-import { deliverWebAlerts, deliverWebLive, deliverWebPush, queueWebOutbound, type LiveConnection } from "../packages/core/web-outbox";
+import { deliverWebAlerts, deliverWebLive, deliverWebPush, notifyWebItems, queueWebOutbound, type LiveConnection } from "../packages/core/web-outbox";
+import { notifyHeldItems, queueHeldNotice } from "../packages/core/item-notices";
 import { loadOrCreateVapidKeys } from "../packages/core/web-push";
 import { control } from "../packages/core/controls";
 import { decide, type Hit } from "../packages/core/selection";
@@ -1298,5 +1299,138 @@ test("pre-pairing alerts are not falsely marked sent and paired alerts are queue
       await state.pool.query("select sent from search_alerts where request=$1 and body='paired alert'", [requestId])
     ).rows[0];
     assert.ok(sent.sent);
+  });
+});
+
+test("web item notices wait for pairing and deliver once for held and retry items", async () => {
+  await withSchema(async (state) => {
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values($1,$2,1,'{1,2}') returning id",
+        [WEB_OWNER_ACTOR, "readiness-signal-harbor"],
+      )
+    ).rows[0].id as string;
+    await state.pool.query("insert into searches(request,phase) values($1,'review')", [requestId]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('readiness-signal-harbor',1,1,'held','CHECKSUM'),('readiness-signal-harbor',1,2,'retry','KOMGA_HTTP')",
+    );
+    await state.pool.query(
+      "update assets set attempts=4 where title='readiness-signal-harbor' and unit=2",
+    );
+    await notifyWebItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 0);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 0);
+    const session = await activeSession(state, "Phone");
+    await notifyWebItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 2);
+    const queued = await state.pool.query(
+      "select mid,body from web_outbox where actor=$1 and direction='out' order by mid",
+      [WEB_OWNER_ACTOR],
+    );
+    assert.equal(queued.rowCount, 2);
+    assert.ok(queued.rows.some((row: { body: string }) => /on hold: the file checksum did not match/i.test(row.body) && /\/retry or \/results/.test(row.body)));
+    assert.ok(queued.rows.some((row: { body: string }) => /still waiting: the comic library did not respond/i.test(row.body)));
+    await notifyWebItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 2);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 2);
+    const writes: string[] = [];
+    const connection: LiveConnection = {
+      sessionId: session.sessionId,
+      actor: WEB_OWNER_ACTOR,
+      write: (chunk: string) => {
+        writes.push(chunk);
+        return true;
+      },
+    };
+    const connections = new Map([[session.sessionId, new Set([connection])]]);
+    await deliverWebLive(state, connections);
+    assert.equal(writes.length, 2);
+    await deliverWebLive(state, connections);
+    assert.equal(writes.length, 2);
+  });
+});
+
+test("web item notice rolls back with its outbox row when the second insert fails", async () => {
+  await withSchema(async (state) => {
+    await activeSession(state, "Phone");
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values($1,$2,1,'{1}') returning id",
+        [WEB_OWNER_ACTOR, "readiness-signal-harbor"],
+      )
+    ).rows[0].id as string;
+    await state.pool.query("insert into searches(request,phase) values($1,'review')", [requestId]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('readiness-signal-harbor',1,1,'held','CHECKSUM')",
+    );
+    await state.pool.query(
+      "create or replace function fail_item_notice() returns trigger language plpgsql as $$ begin raise exception 'FAIL_ITEM_NOTICE'; end $$",
+    );
+    await state.pool.query(
+      "create trigger fail_item_notice before insert on item_notices for each row execute function fail_item_notice()",
+    );
+    await assert.rejects(notifyWebItems(state), /FAIL_ITEM_NOTICE/);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 0);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 0);
+    await state.pool.query("drop trigger fail_item_notice on item_notices");
+    await state.pool.query("drop function fail_item_notice()");
+    await notifyWebItems(state);
+    await notifyWebItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 1);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 1);
+  });
+});
+
+test("search-review held notice for web waits for pairing and dedupes like worker notices", async () => {
+  await withSchema(async (state) => {
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values($1,$2,1,'{1}') returning id",
+        [WEB_OWNER_ACTOR, "readiness-signal-harbor"],
+      )
+    ).rows[0].id as string;
+    await state.pool.query("insert into searches(request,phase) values($1,'review')", [requestId]);
+    const asset = (
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error) values('readiness-signal-harbor',1,1,'held','CHECKSUM') returning id",
+      )
+    ).rows[0].id as string;
+    const data = (
+      await state.pool.query("select data from titles where id='readiness-signal-harbor'")
+    ).rows[0].data;
+    const row = { asset, unit: 1, reason: "CHECKSUM", data, request: requestId, actor: WEB_OWNER_ACTOR };
+    assert.equal(await state.tx((db) => queueHeldNotice(db, row)), false);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 0);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 0);
+    await activeSession(state, "Phone");
+    assert.equal(await state.tx((db) => queueHeldNotice(db, row)), true);
+    assert.equal(await state.tx((db) => queueHeldNotice(db, row)), false);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 1);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 1);
+    const body = (await state.pool.query("select body from web_outbox where actor=$1", [WEB_OWNER_ACTOR])).rows[0].body as string;
+    assert.match(body, /on hold: the file checksum did not match/i);
+    assert.match(body, /\/retry or \/results/);
+  });
+});
+
+test("Telegram item notices are unaffected by web notice handling", async () => {
+  await withSchema(async (state) => {
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('telegram:42',$1,1,'{1}') returning id",
+        ["readiness-signal-harbor"],
+      )
+    ).rows[0].id as string;
+    await state.pool.query("insert into searches(request,phase) values($1,'review')", [requestId]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('readiness-signal-harbor',1,1,'held','CHECKSUM')",
+    );
+    await notifyWebItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 0);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 0);
+    await notifyHeldItems(state);
+    assert.equal((await state.pool.query("select count(*)::int n from telegram_outbox where actor='telegram:42' and mid like 'held:%'")).rows[0].n, 1);
+    assert.equal((await state.pool.query("select count(*)::int n from item_notices")).rows[0].n, 1);
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 0);
   });
 });
