@@ -3639,6 +3639,18 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.equal(state.services.postgres.probation, null);
 });
 
+test("state parsing preserves ISO probation start identity exactly", () => {
+  const script = `${driverPrefix()}
+$json='{"schema":"media-manager-service-supervision-v3","updatedAtEpochSeconds":100,"services":{"api":{"failures":0,"nextAttemptEpochSeconds":0,"probation":{"processId":101,"startIdentity":"2026-12-28T15:09:43.6641250Z","startedAtEpochSeconds":90},"outage":null,"lastRecovery":null}},"events":[]}'
+$state=ConvertFrom-ServiceSupervisionState -Json $json
+$out=[ordered]@{ startIdentity=[string]$state.services.api.probation.startIdentity; pid=[int]$state.services.api.probation.processId }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+  const raw = JSON.parse(runPowerShell(script)) as { startIdentity: string; pid: number };
+  assert.equal(raw.startIdentity, "2026-12-28T15:09:43.6641250Z");
+  assert.equal(raw.pid, 101);
+});
+
 test("start check is read-only and reports ports, cooldown, missing files and dependencies", () => {
   const readyFixture = defaultFixture();
   const readyBody = `
