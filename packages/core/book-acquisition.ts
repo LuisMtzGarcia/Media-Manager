@@ -1739,6 +1739,7 @@ export class BookAcquisition {
       plan.volume !== undefined &&
       plan.volume.first === plan.volume.last &&
       plan.volume.number === 1;
+    const processingDir = await this.storage.dir(["Processing"]);
     let normalized: Buffer;
     try {
       let input = data;
@@ -1773,15 +1774,15 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      const processingDir = await this.storage.dir(["Processing"]);
       normalized = await normalizeBook(input, title, number, english, {
         oneShot,
         collection,
         processingDir,
       });
     } catch (e) {
-      await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
+      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw e;
+      await this.quarantine(originalHash, data);
       throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
     }
     if (normalized.length < 1) {

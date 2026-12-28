@@ -9,7 +9,7 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
-import { archiveExecutable, prepareArchive } from "../packages/core/archives";
+import { archiveExecutable, prepareArchive, readRarPages } from "../packages/core/archives";
 import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
@@ -815,18 +815,22 @@ test(
     const outer = cbz({ "Marvels 001-002 (1994)/Marvels 001.cbr": issue });
     const processing = join(root, "Processing");
     const before = new Set(await fsp.readdir(processing));
+    const sentinel = join(processing, "mm-sentinel-" + crypto.randomUUID());
+    await fsp.writeFile(sentinel, "keep");
     const previousTemp = process.env.TEMP;
     const previousTmp = process.env.TMP;
     process.env.TEMP = join(tmpdir(), "mm-missing-temp-" + crypto.randomUUID());
     process.env.TMP = process.env.TEMP;
     try {
-      const normalized = await normalizeBook(outer, marvels, 1, true);
+      const normalized = await normalizeBook(outer, marvels, 1, true, { processingDir: processing });
       assert.equal((await inspectBook(normalized)).pages, 2);
+      assert.equal(await fsp.readFile(sentinel, "utf8"), "keep");
     } finally {
       if (previousTemp === undefined) delete process.env.TEMP;
       else process.env.TEMP = previousTemp;
       if (previousTmp === undefined) delete process.env.TMP;
       else process.env.TMP = previousTmp;
+      await fsp.rm(sentinel, { force: true });
     }
     const after = await fsp.readdir(processing);
     assert.deepEqual(
@@ -835,6 +839,39 @@ test(
     );
   },
 );
+
+test("nested CBR extraction requires a verified processing directory and fails safely", async () => {
+  const marvels: Title = {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: [],
+  };
+  const issue = rar({ "001.jpg": await jpeg("#111111") });
+  const outer = cbz({ "Marvels 001-002 (1994)/Marvels 001.cbr": issue });
+  await assert.rejects(normalizeBook(outer, marvels, 1, true), /UNSAFE_PATH/);
+  const limits = {
+    maxEntries: 10,
+    maxEntryBytes: 1024,
+    maxExpandedBytes: 1024,
+    maxRatio: 150,
+    maxXmlBytes: 1024,
+  };
+  const magic = Buffer.from("526172211a0700", "hex");
+  await assert.rejects(readRarPages(magic, limits), /UNSAFE_PATH/);
+  const missing = join(tmpdir(), "mm-missing-volume-" + crypto.randomUUID());
+  await assert.rejects(readRarPages(magic, { ...limits, workDir: missing }), /VOLUME_OFFLINE/);
+  const target = await fsp.mkdtemp(join(tmpdir(), "mm-rar-target-"));
+  const link = join(tmpdir(), "mm-rar-link-" + crypto.randomUUID());
+  try {
+    await fsp.symlink(target, link, "junction");
+    await assert.rejects(readRarPages(magic, { ...limits, workDir: link }), /UNSAFE_PATH/);
+  } finally {
+    await fsp.rm(link, { recursive: true, force: true }).catch(() => undefined);
+    await fsp.rm(target, { recursive: true, force: true });
+  }
+});
 
 test("rejects traversal and unsafe entries inside nested collection issues", async () => {
   const page = await jpeg("#abcdef");
@@ -903,7 +940,9 @@ test(
       [`${folder}/Marvels 001.cbr`]: issue1,
       [`${folder}/Marvels 002.cbr`]: issue2,
     });
-    const normalized = await normalizeBook(outer, marvels, 1, true);
+    const normalized = await normalizeBook(outer, marvels, 1, true, {
+      processingDir: join(root, "Processing"),
+    });
     const files = unzipSync(normalized);
     for (let index = 0; index < pages.length; index++)
       assert.deepEqual(

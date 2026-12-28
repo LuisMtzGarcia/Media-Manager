@@ -238,13 +238,14 @@ async function readArchive(
                 }
                 total += inner.pages.reduce((sum, page) => sum + page.bytes.length, 0);
               } else {
+                if (!processingDir) throw Error("UNSAFE_PATH");
                 const inner = await readRarPages(bytes, {
                   maxEntries: limits.maxEntries,
                   maxEntryBytes: limits.maxEntryBytes,
                   maxExpandedBytes: limits.maxExpandedBytes,
                   maxRatio: limits.maxRatio,
                   maxXmlBytes: limits.maxXmlBytes,
-                  ...(processingDir ? { workDir: processingDir } : {}),
+                  workDir: processingDir,
                 });
                 for (const page of inner) {
                   pages.push({

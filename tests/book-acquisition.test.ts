@@ -4552,6 +4552,50 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
   assert.equal(fixture.asset.state, "queued");
 });
 
+test("offline storage during normalization is retryable and never quarantines the download", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor-1.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, quarantine } = virtualStorage(files);
+  const offline = {
+    ...storage,
+    dir: async (parts: string[]) => {
+      if (parts[0] === "Processing") throw Error("VOLUME_OFFLINE");
+      return storage.dir(parts);
+    },
+  } as unknown as Storage;
+  const http = async () =>
+    new Response(book as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(book.length) },
+    });
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    offline,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /VOLUME_OFFLINE/,
+    );
+  });
+  assert.equal(quarantine.length, 0);
+});
+
 test("GetComics article page fallback resolves other providers and rejects unsafe redirects", async () => {
   const generated = catalog.find((entry) => entry.id === "demo")!;
   const book = await generateBook(generated, 1);

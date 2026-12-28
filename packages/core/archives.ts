@@ -4,7 +4,7 @@ import { lstat, mkdtemp, realpath, rm, statfs, writeFile } from "node:fs/promise
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { strToU8 } from "fflate";
-import { capacity, component, fileHash, root } from "./storage";
+import { capacity, component, fileHash } from "./storage";
 import { digest } from "./state";
 import type { Grant } from "./grants";
 import type { Title } from "./catalog";
@@ -220,17 +220,35 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
   const rar5 = Buffer.from("526172211a070100", "hex");
   if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
     throw Error("UNSAFE_ARCHIVE");
-  const base = limits.workDir ?? join(root, "Processing");
-  const baseStat = await lstat(base);
-  if (
-    !baseStat.isDirectory() ||
-    baseStat.isSymbolicLink() ||
-    (await realpath(base)).toLowerCase() !== base.toLowerCase()
-  )
-    throw Error("UNSAFE_PATH");
-  const space = await statfs(base);
+  if (!limits.workDir) throw Error("UNSAFE_PATH");
+  const base = limits.workDir;
+  let baseStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    baseStat = await lstat(base);
+  } catch {
+    throw Error("VOLUME_OFFLINE");
+  }
+  if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) throw Error("UNSAFE_PATH");
+  let real: string;
+  try {
+    real = await realpath(base);
+  } catch {
+    throw Error("VOLUME_OFFLINE");
+  }
+  if (real.toLowerCase() !== base.toLowerCase()) throw Error("UNSAFE_PATH");
+  let space: Awaited<ReturnType<typeof statfs>>;
+  try {
+    space = await statfs(base);
+  } catch {
+    throw Error("VOLUME_OFFLINE");
+  }
   capacity(space.bavail * space.bsize, data.length * 2);
-  const dir = await mkdtemp(join(base, "mm-book-rar-"));
+  let dir: string;
+  try {
+    dir = await mkdtemp(join(base, "mm-book-rar-"));
+  } catch {
+    throw Error("VOLUME_OFFLINE");
+  }
   const path = join(dir, "book.cbr");
   try {
     await writeFile(path, data, { flag: "wx" });
