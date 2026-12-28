@@ -305,11 +305,29 @@ export class Discovery {
     code: string,
     retry: number,
   ) {
-    const result = await this.state.pool.query(
-      "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
-      [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
-    );
-    if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED" && typeof request === "string") {
+    const increment = Number(code === "LAYOUT_CHANGED");
+    const retrySeconds = Math.min(2147483647, Math.ceil(retry));
+    const result = await this.state.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+        "discovery-health:" + provider,
+      ]);
+      const previous = (
+        await db.query(
+          "select failures, paused_until, (paused_until is not null and paused_until > now()) as paused from discovery_health where provider=$1 for update",
+          [provider],
+        )
+      ).rows[0] as { paused?: boolean } | undefined;
+      const updated = (
+        await db.query(
+          "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures, paused_until, (paused_until is not null and paused_until > now()) as paused",
+          [provider, code, increment, retrySeconds],
+        )
+      ).rows[0] as { failures?: number; paused?: boolean } | undefined;
+      return {
+        alert: code === "LAYOUT_CHANGED" && previous?.paused !== true && updated?.paused === true,
+      };
+    });
+    if (result.alert && typeof request === "string") {
       log("LAYOUT_CHANGED", request, "discovery");
       await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
         request,

@@ -514,9 +514,25 @@ function fakeDiscoveryState(
   const discoveries: unknown[] = [];
   const successes: unknown[][] = [];
   const failures: unknown[][] = [];
+  const health = new Map<string, { failures: number; pausedUntil: number | null }>();
   let alerts = 0;
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
+    if (sql.startsWith("select pg_advisory_xact_lock")) return { rowCount: 1, rows: [{}] };
+    if (sql.startsWith("select failures, paused_until")) {
+      const row = health.get(String(params[0]));
+      if (!row) return { rowCount: 0, rows: [] };
+      return {
+        rowCount: 1,
+        rows: [
+          {
+            failures: row.failures,
+            paused_until: row.pausedUntil ? new Date(row.pausedUntil) : null,
+            paused: row.pausedUntil !== null && row.pausedUntil > Date.now(),
+          },
+        ],
+      };
+    }
     if (sql.startsWith("select release from discoveries")) {
       const includesReview = sql.includes("decision->>'outcome'='review'");
       const rows = discoveries.filter((entry) => {
@@ -557,7 +573,25 @@ function fakeDiscoveryState(
     }
     if (sql.startsWith("insert into discovery_health(provider,last_error")) {
       failures.push(params);
-      return { rowCount: 1, rows: [{ failures: params[2] }] };
+      const provider = String(params[0]);
+      const increment = Number(params[2]);
+      const retry = Number(params[3]);
+      const previous = health.get(provider);
+      const count = (previous?.failures ?? 0) + increment;
+      let pausedUntil: number | null = null;
+      if (retry > 0) pausedUntil = Date.now() + retry * 1000;
+      else if (count >= 3) pausedUntil = Date.now() + 3600 * 1000;
+      health.set(provider, { failures: count, pausedUntil });
+      return {
+        rowCount: 1,
+        rows: [
+          {
+            failures: count,
+            paused_until: pausedUntil ? new Date(pausedUntil) : null,
+            paused: pausedUntil !== null && pausedUntil > Date.now(),
+          },
+        ],
+      };
     }
     if (sql.startsWith("insert into search_cache")) {
       cache.set(String(params[0]), JSON.parse(String(params[1])));
