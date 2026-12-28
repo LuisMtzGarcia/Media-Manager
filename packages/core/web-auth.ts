@@ -197,6 +197,38 @@ export async function sessionActive(state: State, sessionId: string): Promise<bo
   return Boolean(result.rowCount);
 }
 
+const protectedWebRow = `not (
+  (o.mid = (select c.context->>'choicesMid' from conversations c where c.actor=o.actor)
+    and exists (
+      select 1 from conversations c where c.actor=o.actor
+        and jsonb_typeof(c.context->'choices')='array'
+        and jsonb_array_length(c.context->'choices')>0
+    ))
+  or exists (
+    select 1 from comic_intake_questions q
+    where q.actor=o.actor and q.mid=o.mid and q.asked_at is not null
+  )
+  or (o.request is not null and exists (
+    select 1 from requests r left join searches s on s.request=r.id
+    where r.id=o.request and (not r.notified or s.phase in ('searching','waiting','review','transferring'))
+  ))
+)`;
+
+const fullyDeliveredOutbound = `o.direction='out' and (
+  o.state='sent' or (
+    exists (select 1 from web_sessions s where s.actor=o.actor and s.revoked_at is null and s.expires_at>now())
+    and not exists (
+      select 1 from web_sessions s
+      where s.actor=o.actor and s.revoked_at is null and s.expires_at>now()
+        and not exists (
+          select 1 from web_deliveries d
+          where d.outbox_id=o.id and d.session_id=s.id
+            and (d.live_delivered_at is not null or d.push_state in ('sent','skipped'))
+        )
+    )
+  )
+)`;
+
 export async function pruneWebState(state: State): Promise<void> {
   await state.pool.query(
     "delete from web_push_subscriptions where session_id in (select id from web_sessions where revoked_at is not null or expires_at<=now())",
@@ -205,11 +237,23 @@ export async function pruneWebState(state: State): Promise<void> {
     "delete from web_deliveries where session_id in (select id from web_sessions where revoked_at is not null or expires_at<=now())",
   );
   await state.pool.query(
-    `delete from web_outbox where id in (
+    `delete from web_outbox o
+     where o.id in (
        select id from (
          select id, row_number() over (partition by actor order by id desc) rn from web_outbox
        ) ranked where rn > 200
-     )`,
+     )
+     and ${fullyDeliveredOutbound}
+     and ${protectedWebRow}`,
+  );
+  await state.pool.query(
+    `delete from web_outbox o
+     where o.created < now() - interval '30 days' and ${protectedWebRow}`,
+  );
+  await state.pool.query(
+    `delete from web_sessions
+     where (revoked_at is not null and revoked_at < now() - interval '1 day')
+        or expires_at < now() - interval '1 day'`,
   );
   await state.pool.query(
     "delete from web_pairing_codes where expires_at < now() - interval '1 day'",

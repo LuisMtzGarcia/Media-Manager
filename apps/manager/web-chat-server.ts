@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import type { PoolClient } from "pg";
 import type { State } from "../../packages/core/state";
 import { log } from "../../packages/core/log";
 import {
@@ -102,15 +103,21 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     );
   }
   const vapid = options.vapid ?? (await loadOrCreateVapidKeys(runtimeDir));
-  const connections = new Map<string, LiveConnection>();
-  const streams = new Map<string, { res: ServerResponse; actor: string }>();
+  const connections = new Map<string, Set<LiveConnection>>();
+  const streams = new Map<string, Set<{ res: ServerResponse; connection: LiveConnection }>>();
   const openResponses = new Set<ServerResponse>();
+  const MAX_STREAMS_PER_SESSION = 4;
   const pairLimiter = new RateLimiter(10, 5 * 60_000);
   const messageLimiter = new RateLimiter(60, 60_000);
   const pushLimiter = new RateLimiter(30, 60_000);
   let running = true;
   let actualPort = port;
   let tickCount = 0;
+  let listener: PoolClient | undefined;
+  let listenerStopped = false;
+  let listenerTimer: NodeJS.Timeout | undefined;
+  let listenerBackoff = 250;
+  state.pool.on("error", () => log("DB_ERROR", undefined, "web-chat"));
 
   const now = () => (options.now ? options.now() : new Date());
   const csrf = (req: IncomingMessage, res: ServerResponse) => {
@@ -138,63 +145,133 @@ export async function createWebChatServer(options: WebChatServerOptions) {
   };
 
   const closeStream = (sessionId: string) => {
-    const stream = streams.get(sessionId);
-    const connection = connections.get(sessionId);
+    const entries = streams.get(sessionId);
+    const set = connections.get(sessionId);
     streams.delete(sessionId);
     connections.delete(sessionId);
-    try {
-      connection?.close?.();
-    } catch {
-      // already closed
-    }
-    if (stream) {
+    for (const connection of set ?? []) {
       try {
-        stream.res.end();
+        connection.close?.();
+      } catch {
+        // already closed
+      }
+    }
+    for (const entry of entries ?? []) {
+      try {
+        entry.res.end();
       } catch {
         // already closed
       }
     }
   };
   const closeActorStreams = (actor: string) => {
-    for (const [sessionId, stream] of [...streams])
-      if (stream.actor === actor) closeStream(sessionId);
+    for (const [sessionId, entries] of [...streams]) {
+      if ([...entries].some((entry) => entry.connection.actor === actor)) closeStream(sessionId);
+    }
   };
-  const listener = await state.pool.connect();
-  listener.on("notification", (message) => {
-    if (message.channel === "web_session_revoked" && message.payload) closeStream(message.payload);
-    if (message.channel === "web_sessions_revoked" && message.payload) closeActorStreams(message.payload);
-  });
-  await listener.query("listen web_session_revoked");
-  await listener.query("listen web_sessions_revoked");
-
-  const tick = async () => {
-    if (!running) return;
+  const closeAllStreams = () => {
+    for (const sessionId of [...streams.keys()]) closeStream(sessionId);
+    for (const sessionId of [...connections.keys()]) closeStream(sessionId);
+  };
+  const resync = async () => {
     try {
-      tickCount++;
-      if (tickCount % 10 === 1) await pruneWebState(state);
-      for (const [sessionId, connection] of [...connections]) {
-        if (!(await sessionActive(state, sessionId))) {
-          connections.delete(sessionId);
-          const stream = streams.get(sessionId);
-          if (stream) {
-            streams.delete(sessionId);
-            try {
-              stream.res.end();
-            } catch {
-              // already closed
-            }
-          }
-          try {
-            connection.close?.();
-          } catch {
-            // already closed
-          }
+      await pruneWebState(state);
+      for (const sessionId of [...connections.keys()]) {
+        let active = false;
+        try {
+          active = await sessionActive(state, sessionId);
+        } catch {
+          active = false;
         }
+        if (!active) closeStream(sessionId);
       }
       await deliverWebLive(state, connections, { now: options.now });
       await deliverWebPush(state, { vapid, http: options.http, now: options.now });
     } catch {
       log("DELIVERY_FAILED", undefined, "web-chat");
+    }
+  };
+  const scheduleListener = () => {
+    if (listenerStopped || listenerTimer) return;
+    listenerTimer = setTimeout(() => {
+      listenerTimer = undefined;
+      void connectListener();
+    }, listenerBackoff);
+    listenerTimer.unref?.();
+    listenerBackoff = Math.min(5000, listenerBackoff * 2);
+  };
+  const connectListener = async () => {
+    if (listenerStopped) return;
+    let client: PoolClient | undefined;
+    try {
+      client = await state.pool.connect();
+      client.on("error", (error) => {
+        log("WEB_CHAT_LISTENER_ERROR", undefined, "web-chat");
+        if (listener === client) listener = undefined;
+        try {
+          client?.release(error);
+        } catch {
+          // already released
+        }
+        scheduleListener();
+      });
+      client.on("notification", (message) => {
+        if (message.channel === "web_session_revoked" && message.payload)
+          closeStream(message.payload);
+        if (message.channel === "web_sessions_revoked" && message.payload)
+          closeActorStreams(message.payload);
+      });
+      await client.query("listen web_session_revoked");
+      await client.query("listen web_sessions_revoked");
+      if (listenerStopped) {
+        client.release();
+        return;
+      }
+      listener = client;
+      listenerBackoff = 250;
+      await resync();
+    } catch {
+      if (client) {
+        try {
+          client.release();
+        } catch {
+          // already released
+        }
+      }
+      scheduleListener();
+    }
+  };
+  await connectListener();
+
+  const tick = async () => {
+    if (!running) return;
+    try {
+      tickCount++;
+      let dbOk = true;
+      try {
+        if (tickCount % 10 === 1) await pruneWebState(state);
+      } catch {
+        dbOk = false;
+      }
+      for (const sessionId of [...connections.keys()]) {
+        let active = false;
+        try {
+          active = await sessionActive(state, sessionId);
+        } catch {
+          dbOk = false;
+          active = false;
+        }
+        if (!active) closeStream(sessionId);
+      }
+      if (!dbOk) {
+        closeAllStreams();
+        return;
+      }
+      await deliverWebLive(state, connections, { now: options.now });
+      await deliverWebPush(state, { vapid, http: options.http, now: options.now });
+    } catch {
+      log("DELIVERY_FAILED", undefined, "web-chat");
+      closeAllStreams();
     }
   };
   const timer = setInterval(() => void tick(), options.pollMs ?? 1000);
@@ -327,6 +404,11 @@ export async function createWebChatServer(options: WebChatServerOptions) {
         sendError(res, 403, "forbidden");
         return;
       }
+      const existingStreams = streams.get(session.id);
+      if (existingStreams && existingStreams.size >= MAX_STREAMS_PER_SESSION) {
+        sendError(res, 429, "too many streams");
+        return;
+      }
       applySecurityHeaders(res);
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -340,8 +422,19 @@ export async function createWebChatServer(options: WebChatServerOptions) {
         write: (chunk) => res.write(chunk),
         close: () => res.end(),
       };
-      connections.set(session.id, connection);
-      streams.set(session.id, { res, actor: session.actor });
+      let connectionSet = connections.get(session.id);
+      if (!connectionSet) {
+        connectionSet = new Set();
+        connections.set(session.id, connectionSet);
+      }
+      connectionSet.add(connection);
+      let streamSet = streams.get(session.id);
+      if (!streamSet) {
+        streamSet = new Set();
+        streams.set(session.id, streamSet);
+      }
+      const entry = { res, connection };
+      streamSet.add(entry);
       openResponses.add(res);
       const heartbeat = setInterval(() => {
         try {
@@ -354,8 +447,16 @@ export async function createWebChatServer(options: WebChatServerOptions) {
       const cleanup = () => {
         clearInterval(heartbeat);
         openResponses.delete(res);
-        if (connections.get(session.id) === connection) connections.delete(session.id);
-        if (streams.get(session.id)?.res === res) streams.delete(session.id);
+        const currentConnections = connections.get(session.id);
+        if (currentConnections) {
+          currentConnections.delete(connection);
+          if (!currentConnections.size) connections.delete(session.id);
+        }
+        const currentStreams = streams.get(session.id);
+        if (currentStreams) {
+          currentStreams.delete(entry);
+          if (!currentStreams.size) streams.delete(session.id);
+        }
       };
       req.on("close", cleanup);
       res.on("error", cleanup);
@@ -462,7 +563,9 @@ export async function createWebChatServer(options: WebChatServerOptions) {
   });
   const address = server.address();
   if (!address || typeof address === "string" || !["127.0.0.1", "::1"].includes(address.address)) {
-    listener.release();
+    listenerStopped = true;
+    if (listenerTimer) clearTimeout(listenerTimer);
+    listener?.release();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw Error("WEB_CHAT_LOOPBACK_ONLY");
   }
@@ -474,21 +577,27 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     vapid,
     close: async () => {
       running = false;
+      listenerStopped = true;
       clearInterval(timer);
-      listener.removeAllListeners("notification");
-      await listener.query("unlisten web_session_revoked").catch(() => {});
-      await listener.query("unlisten web_sessions_revoked").catch(() => {});
-      listener.release();
-      for (const connection of connections.values()) {
-        try {
-          connection.write("event: close\ndata: {}\n\n");
-          connection.close?.();
-        } catch {
-          // ignore closed streams
+      if (listenerTimer) clearTimeout(listenerTimer);
+      if (listener) {
+        listener.removeAllListeners("notification");
+        listener.removeAllListeners("error");
+        await listener.query("unlisten web_session_revoked").catch(() => {});
+        await listener.query("unlisten web_sessions_revoked").catch(() => {});
+        listener.release();
+        listener = undefined;
+      }
+      for (const set of connections.values()) {
+        for (const connection of set) {
+          try {
+            connection.write("event: close\ndata: {}\n\n");
+          } catch {
+            // ignore closed streams
+          }
         }
       }
-      connections.clear();
-      streams.clear();
+      closeAllStreams();
       for (const response of openResponses) {
         try {
           response.end();

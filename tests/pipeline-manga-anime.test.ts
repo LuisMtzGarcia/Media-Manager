@@ -1093,6 +1093,7 @@ class MemoryDB {
         if (alert.request === String(p[0]) && !alert.sent) alert.sent = now;
       return this.ok([], 1);
     }
+    if (lower.startsWith("delete from search_alerts a using requests r")) return this.ok([], 0);
     if (lower.startsWith("select a.id from search_alerts a join requests r on r.id=a.request")) {
       const rows = this.searchAlerts
         .filter((alert) => {

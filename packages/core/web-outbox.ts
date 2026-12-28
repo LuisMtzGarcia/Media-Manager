@@ -20,6 +20,8 @@ export type WebMessage = {
 };
 
 export const WEB_MID = /^[A-Za-z0-9_-]{8,64}$/;
+export const MAX_DELIVERY_ATTEMPTS = 8;
+export const MAX_PUSH_ATTEMPTS = 8;
 const MESSAGE_COLUMNS = "id,actor,mid,direction,body,request,state,created,sent_at";
 
 export async function queueWebOutbound(
@@ -104,6 +106,17 @@ export async function listWebHistory(state: State, actor: string, after = 0, lim
 }
 
 export async function deliverWebAlerts(state: State) {
+  // Nothing is owed before the first pairing or while no device is active:
+  // discard pending web alerts for actors without an active session.
+  await state.pool.query(
+    `delete from search_alerts a using requests r
+     where a.request=r.id and r.actor like 'web:%' and a.sent is null
+       and not exists (
+         select 1 from web_sessions s join owner_channels oc on oc.actor=s.actor
+         where s.actor=r.actor and s.revoked_at is null and s.expires_at>now()
+           and oc.verified and oc.revoked_at is null
+       )`,
+  );
   const rows = await state.pool.query(
     `select a.id from search_alerts a join requests r on r.id=a.request
      where r.actor like 'web:%' and a.sent is null and a.due<=now() order by a.id limit 10`,
@@ -118,13 +131,13 @@ export async function deliverWebAlerts(state: State) {
         )
       ).rows[0] as { id: string; request: string; body: string; actor: string } | undefined;
       if (!row) return;
-      await db.query(
+      const inserted = await db.query(
         `insert into web_outbox(actor,mid,direction,body,request,state,next_attempt)
          values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now()))
-         on conflict(actor,mid,direction) do nothing`,
+         on conflict(actor,mid,direction) do nothing returning id`,
         [row.actor, `alert:${row.id}`, row.body, row.request],
       );
-      await db.query("update search_alerts set sent=now() where id=$1", [row.id]);
+      if (inserted.rowCount) await db.query("update search_alerts set sent=now() where id=$1", [row.id]);
     });
   }
 }
@@ -183,10 +196,11 @@ export type LiveConnection = {
   write: (chunk: string) => boolean;
   close?: () => void;
 };
+export type LiveConnections = Map<string, Set<LiveConnection>>;
 
 export async function deliverWebLive(
   state: State,
-  connections: Map<string, LiveConnection>,
+  connections: LiveConnections,
   options: { now?: () => Date; limit?: number } = {},
 ) {
   const clock = options.now;
@@ -196,36 +210,52 @@ export async function deliverWebLive(
     return new Date(row.now);
   };
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
-  const actors = [...new Set([...connections.values()].map((connection) => connection.actor))];
+  const actors = [
+    ...new Set([...connections.values()].flatMap((set) => [...set].map((connection) => connection.actor))),
+  ];
   if (!actors.length) return;
+  await state.pool.query(
+    `update web_outbox set state='failed',last_error='DELIVERY_FAILED',lease_until=null
+     where direction='out' and state='pending' and attempts>=$1
+       and (lease_until is null or lease_until<=now())`,
+    [MAX_DELIVERY_ATTEMPTS],
+  );
   let processed = 0;
   while (processed < limit) {
     const at = await now();
     const due = await state.pool.query(
       `select o.id from web_outbox o
        where o.direction='out' and o.state='pending' and o.next_attempt<=$1
-         and o.actor = any($3::text[])
+         and o.actor = any($3::text[]) and o.attempts<$4
          and (o.lease_until is null or o.lease_until<=$1)
          and not exists (select 1 from web_outbox p where p.actor=o.actor and p.direction='out' and p.state='pending' and (p.created,p.id)<(o.created,o.id))
        order by o.created,o.id limit $2`,
-      [at, limit - processed, actors],
+      [at, limit - processed, actors, MAX_DELIVERY_ATTEMPTS],
     );
     if (!due.rowCount) break;
     let progress = false;
     for (const { id } of due.rows as Array<{ id: string }>) {
       let claimed:
-        | { id: string; actor: string; mid: string; body: string; request: string | null; lease: string }
+        | {
+            id: string;
+            actor: string;
+            mid: string;
+            body: string;
+            request: string | null;
+            attempts: number;
+            lease: string;
+          }
         | undefined;
       try {
         claimed = await state.tx(async (db) => {
           const row = (
             await db.query(
-              `update web_outbox o set lease_until=$2::timestamptz+interval '2 minutes'
+              `update web_outbox o set lease_until=$2::timestamptz+interval '2 minutes',attempts=attempts+1
                where o.id=$1 and o.direction='out' and o.state='pending' and o.next_attempt<=$2
-                 and (o.lease_until is null or o.lease_until<=$2)
+                 and o.attempts<$3 and (o.lease_until is null or o.lease_until<=$2)
                  and not exists (select 1 from web_outbox p where p.actor=o.actor and p.direction='out' and p.state='pending' and (p.created,p.id)<(o.created,o.id))
-               returning o.id,o.actor,o.mid,o.body,o.request,o.lease_until::text as lease`,
-              [id, at],
+               returning o.id,o.actor,o.mid,o.body,o.request,o.attempts,o.lease_until::text as lease`,
+              [id, at, MAX_DELIVERY_ATTEMPTS],
             )
           ).rows[0];
           return row;
@@ -237,9 +267,6 @@ export async function deliverWebLive(
       if (!claimed) continue;
       processed++;
       progress = true;
-      const targets = [...connections.values()].filter(
-        (connection) => connection.actor === claimed.actor,
-      );
       const payload = JSON.stringify({
         id: String(claimed.id),
         mid: claimed.mid,
@@ -249,47 +276,82 @@ export async function deliverWebLive(
         created: at.toISOString(),
       });
       let delivered = false;
-      for (const connection of targets) {
-        if (!(await sessionActive(state, connection.sessionId))) {
-          connections.delete(connection.sessionId);
-          try {
-            connection.close?.();
-          } catch {
-            // already closed
-          }
+      const sessionIds = [...connections.keys()].filter((sessionId) => {
+        const set = connections.get(sessionId);
+        return set && [...set].some((connection) => connection.actor === claimed.actor);
+      });
+      for (const sessionId of sessionIds) {
+        const set = connections.get(sessionId);
+        if (!set || !set.size) {
+          connections.delete(sessionId);
           continue;
         }
+        let active = false;
         try {
-          connection.write(`event: message\ndata: ${payload}\n\n`);
-          delivered = true;
-          await state.pool.query(
-            `insert into web_deliveries(outbox_id,session_id,live_delivered_at,push_state)
-             values($1,$2,$3,'skipped')
-             on conflict(outbox_id,session_id) do update set
-               live_delivered_at=coalesce(web_deliveries.live_delivered_at,excluded.live_delivered_at),
-               push_state=case when web_deliveries.push_state='sent' then 'sent' else 'skipped' end`,
-            [claimed.id, connection.sessionId, at],
-          );
+          active = await sessionActive(state, sessionId);
         } catch {
-          connections.delete(connection.sessionId);
+          active = false;
+        }
+        if (!active) {
+          for (const connection of [...set]) {
+            try {
+              connection.close?.();
+            } catch {
+              // already closed
+            }
+          }
+          connections.delete(sessionId);
+          continue;
+        }
+        let sessionDelivered = false;
+        for (const connection of [...set]) {
           try {
-            connection.close?.();
+            connection.write(`event: message\ndata: ${payload}\n\n`);
+            sessionDelivered = true;
+            delivered = true;
           } catch {
-            // already closed
+            set.delete(connection);
+            try {
+              connection.close?.();
+            } catch {
+              // already closed
+            }
+          }
+        }
+        if (!set.size) connections.delete(sessionId);
+        if (sessionDelivered) {
+          try {
+            await state.pool.query(
+              `insert into web_deliveries(outbox_id,session_id,live_delivered_at,push_state)
+               values($1,$2,$3,'skipped')
+               on conflict(outbox_id,session_id) do update set
+                 live_delivered_at=coalesce(web_deliveries.live_delivered_at,excluded.live_delivered_at),
+                 push_state=case when web_deliveries.push_state='sent' then 'sent' else 'skipped' end`,
+              [claimed.id, sessionId, at],
+            );
+          } catch {
+            log("DELIVERY_FAILED", undefined, "web-chat");
           }
         }
       }
       try {
         if (delivered)
           await state.pool.query(
-            `update web_outbox set state='sent',attempts=attempts+1,last_error=null,sent_at=$2,lease_until=null
+            `update web_outbox set state='sent',last_error=null,sent_at=$2,lease_until=null
              where id=$1 and state='pending' and lease_until=$3::timestamptz`,
             [id, at, claimed.lease],
           );
+        else if (Number(claimed.attempts) >= MAX_DELIVERY_ATTEMPTS)
+          await state.pool.query(
+            `update web_outbox set state='failed',last_error='DELIVERY_FAILED',lease_until=null
+             where id=$1 and state='pending' and lease_until=$2::timestamptz`,
+            [id, claimed.lease],
+          );
         else
           await state.pool.query(
-            `update web_outbox set lease_until=null where id=$1 and state='pending' and lease_until=$2::timestamptz`,
-            [id, claimed.lease],
+            `update web_outbox set last_error='DELIVERY_FAILED',next_attempt=$2,lease_until=null
+             where id=$1 and state='pending' and lease_until=$3::timestamptz`,
+            [id, new Date(at.getTime() + 5000), claimed.lease],
           );
       } catch {
         log("DELIVERY_FAILED", undefined, "web-chat");
@@ -298,6 +360,27 @@ export async function deliverWebLive(
     }
     if (!progress) break;
   }
+}
+
+async function pushFailure(
+  state: State,
+  outboxId: string,
+  sessionId: string,
+  attempts: number,
+  at: Date,
+) {
+  if (attempts >= MAX_PUSH_ATTEMPTS)
+    await state.pool.query(
+      `update web_deliveries set push_state='failed',push_lease_until=null
+       where outbox_id=$1 and session_id=$2`,
+      [outboxId, sessionId],
+    );
+  else
+    await state.pool.query(
+      `update web_deliveries set push_state='pending',push_next_attempt=$3,push_lease_until=null
+       where outbox_id=$1 and session_id=$2`,
+      [outboxId, sessionId, new Date(at.getTime() + 60_000)],
+    );
 }
 
 export async function deliverWebPush(
@@ -312,6 +395,12 @@ export async function deliverWebPush(
   };
   const limit = Math.min(100, Math.max(1, options.limit ?? 20));
   const at = await now();
+  await state.pool.query(
+    `update web_deliveries set push_state='failed',push_lease_until=null
+     where push_state in ('pending','sending') and push_attempts>=$1
+       and (push_lease_until is null or push_lease_until<=$2)`,
+    [MAX_PUSH_ATTEMPTS, at],
+  );
   const rows = (
     await state.pool.query(
       `select o.id,o.actor,o.body from web_outbox o
@@ -323,7 +412,7 @@ export async function deliverWebPush(
              and oc.verified and oc.revoked_at is null
              and not exists (
                select 1 from web_deliveries d where d.outbox_id=o.id and d.session_id=s.id
-                 and (d.live_delivered_at is not null or d.push_state in ('sent','skipped'))
+                 and (d.live_delivered_at is not null or d.push_state in ('sent','skipped','failed'))
              )
          )
        order by o.id limit $2`,
@@ -365,15 +454,17 @@ export async function deliverWebPush(
              push_state='sending',push_lease_until=excluded.push_lease_until,
              push_attempts=web_deliveries.push_attempts+1
            where web_deliveries.live_delivered_at is null
-             and web_deliveries.push_state in ('pending','failed')
+             and (web_deliveries.push_state='pending'
+               or (web_deliveries.push_state='sending' and web_deliveries.push_lease_until<=$3))
              and web_deliveries.push_next_attempt<=$3
-             and (web_deliveries.push_lease_until is null or web_deliveries.push_lease_until<=$3)
-           returning session_id`,
-          [row.id, subscription.session_id, at],
+             and web_deliveries.push_attempts<$4
+           returning session_id,push_attempts`,
+          [row.id, subscription.session_id, at, MAX_PUSH_ATTEMPTS],
         )
-      ).rows[0] as { session_id: string } | undefined;
+      ).rows[0] as { session_id: string; push_attempts: number } | undefined;
       if (!claimed) continue;
-      const stillActive = await sessionActive(state, subscription.session_id);
+      const attempts = Number(claimed.push_attempts);
+      const stillActive = await sessionActive(state, subscription.session_id).catch(() => false);
       const stillSubscribed = (
         await state.pool.query(
           "select 1 from web_push_subscriptions where id=$1 and session_id=$2",
@@ -414,11 +505,7 @@ export async function deliverWebPush(
             "update web_push_subscriptions set failure_count=failure_count+1,updated_at=$2 where id=$1",
             [subscription.id, at],
           );
-          await state.pool.query(
-            `update web_deliveries set push_state='pending',push_next_attempt=$3,push_lease_until=null
-             where outbox_id=$1 and session_id=$2`,
-            [row.id, subscription.session_id, new Date(at.getTime() + 60_000)],
-          );
+          await pushFailure(state, row.id, subscription.session_id, attempts, at);
         }
       } catch (error) {
         const permanent = error instanceof Error && error.message === "BAD_SUBSCRIPTION";
@@ -433,11 +520,7 @@ export async function deliverWebPush(
             "update web_push_subscriptions set failure_count=failure_count+1,updated_at=$2 where id=$1",
             [subscription.id, at],
           );
-          await state.pool.query(
-            `update web_deliveries set push_state='pending',push_next_attempt=$3,push_lease_until=null
-             where outbox_id=$1 and session_id=$2`,
-            [row.id, subscription.session_id, new Date(at.getTime() + 60_000)],
-          );
+          await pushFailure(state, row.id, subscription.session_id, attempts, at);
         }
       }
     }

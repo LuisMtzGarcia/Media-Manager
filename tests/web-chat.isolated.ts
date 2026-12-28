@@ -18,7 +18,7 @@ import {
   SESSION_COOKIE,
 } from "../packages/core/web-auth";
 import { ensureTelegramOwner, ensureWebOwner, hasApprovalRights, WEB_OWNER_ACTOR } from "../packages/core/owner-channels";
-import { deliverWebLive, deliverWebPush, queueWebOutbound, type LiveConnection } from "../packages/core/web-outbox";
+import { deliverWebAlerts, deliverWebLive, deliverWebPush, queueWebOutbound, type LiveConnection } from "../packages/core/web-outbox";
 import { loadOrCreateVapidKeys } from "../packages/core/web-push";
 import { control } from "../packages/core/controls";
 import { decide, type Hit } from "../packages/core/selection";
@@ -465,7 +465,7 @@ test("server restart mid-reply keeps the pending reply and delivers it once", as
           return true;
         },
       };
-      const connections = new Map([[sessionId, connection]]);
+      const connections = new Map([[sessionId, new Set([connection])]]);
       await deliverWebLive(state, connections);
       assert.equal(writes.length, 1);
       assert.match(writes[0]!, /event: message/);
@@ -643,7 +643,7 @@ test("web outbox is ordered, at-least-once, deduplicated and removes expired pus
         return true;
       },
     };
-    const connections = new Map([[session.sessionId, connection]]);
+    const connections = new Map([[session.sessionId, new Set([connection])]]);
     await deliverWebLive(state, connections);
     assert.equal(writes.length, 2);
     assert.ok(writes[0]!.indexOf("first") >= 0 && writes[1]!.indexOf("second") >= 0);
@@ -731,7 +731,7 @@ test("revoking a device closes its live stream, removes push subscriptions and b
           return true;
         },
       };
-      await deliverWebLive(state, new Map([[a.sessionId, stale]]));
+      await deliverWebLive(state, new Map([[a.sessionId, new Set([stale])]]));
       assert.equal(writes.length, 0, "revoked session must not receive live delivery");
       assert.doesNotMatch(stream.events.join(""), /secret after revoke/);
       const vapid = await loadOrCreateVapidKeys(runtimeDir);
@@ -821,7 +821,7 @@ test("live delivery to one device does not suppress push for another offline dev
           return true;
         },
       };
-      await deliverWebLive(state, new Map([[a.sessionId, connection]]));
+      await deliverWebLive(state, new Map([[a.sessionId, new Set([connection])]]));
       assert.equal(writes.length, 1);
       const calls: string[] = [];
       const fakeHttp: typeof fetch = async (url) => {
@@ -865,25 +865,394 @@ test("web outbox creates no rows before pairing and retention bounds old rows", 
     const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-chat-"));
     const server = await startServer(state, runtimeDir, 50);
     try {
-      await waitFor(
-        async () =>
-          (
-            await state.pool.query("select count(*)::int n from web_outbox where actor=$1", [
-              WEB_OWNER_ACTOR,
-            ])
-          ).rows[0].n <= 200,
-        3000,
-      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
       const rows = await state.pool.query(
         "select mid from web_outbox where actor=$1 order by id",
         [WEB_OWNER_ACTOR],
       );
-      assert.ok((rows.rowCount ?? 0) <= 200);
+      assert.equal(rows.rowCount, 230, "recent pending rows are kept until delivered or aged out");
       assert.ok(rows.rows.some((row: { mid: string }) => row.mid === "retain-229"));
-      assert.ok(!rows.rows.some((row: { mid: string }) => row.mid === "retain-0"));
+      assert.ok(rows.rows.some((row: { mid: string }) => row.mid === "retain-0"));
     } finally {
       await server.close();
       rmSync(runtimeDir, { recursive: true, force: true });
     }
+  });
+});
+
+test("dropped database listener does not crash the server and revocation still closes streams", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-chat-"));
+    const server = await startServer(state, runtimeDir, 50);
+    try {
+      const port = server.port;
+      const paired = await pair(port, state, "Phone");
+      const stream = openStream(port, paired.cookie);
+      await waitFor(() => stream.events.join("").includes("event: ready"));
+      const killed = await state.pool.query(
+        `select pg_terminate_backend(pid) from pg_stat_activity
+         where datname=current_database() and pid<>pg_backend_pid()
+           and query ilike '%listen web_sessions_revoked%'`,
+      );
+      assert.ok((killed.rowCount ?? 0) >= 1, "listener backend should be found");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal((await request(port, "GET", "/healthz")).status, 200);
+      await revokeSession(state, paired.sessionId);
+      await Promise.race([
+        stream.closed,
+        new Promise((_, reject) => setTimeout(() => reject(Error("stream did not close")), 3000)),
+      ]);
+    } finally {
+      await server.close();
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("two live streams for one session are both closed on revoke and a fifth is capped", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-chat-"));
+    const server = await startServer(state, runtimeDir, 60000);
+    try {
+      const port = server.port;
+      const paired = await pair(port, state, "Phone");
+      const first = openStream(port, paired.cookie);
+      const second = openStream(port, paired.cookie);
+      await waitFor(
+        () =>
+          first.events.join("").includes("event: ready") &&
+          second.events.join("").includes("event: ready"),
+      );
+      await revokeSession(state, paired.sessionId);
+      await Promise.race([
+        Promise.all([first.closed, second.closed]),
+        new Promise((_, reject) => setTimeout(() => reject(Error("streams did not close")), 3000)),
+      ]);
+      const other = await pair(port, state, "Phone 2");
+      const streams = [0, 1, 2, 3, 4].map(() => openStream(port, other.cookie));
+      await waitFor(() => streams.slice(0, 4).every((s) => s.events.join("").includes("event: ready")));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const fifth = streams[4]!;
+      assert.ok(fifth.events.join("").includes("event: ready") === false);
+      for (const stream of streams) stream.close();
+    } finally {
+      await server.close();
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("database restart while a page is open fails closed and revoke during outage is enforced", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-chat-"));
+    let outage = false;
+    const flakyPool = new Proxy(state.pool, {
+      get(target, property) {
+        if (property === "query")
+          return (...args: unknown[]) => {
+            if (outage) return Promise.reject(Error("DB_DOWN"));
+            return (target.query as (...a: unknown[]) => Promise<unknown>)(...args);
+          };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const flakyState = { ...state, pool: flakyPool, tx: state.tx.bind(state) } as State;
+    const server = await createWebChatServer({
+      state: flakyState,
+      port: 0,
+      runtimeDir,
+      staticDir,
+      pollMs: 50,
+      configuredOrigin,
+    });
+    try {
+      const port = server.port;
+      const paired = await pair(port, state, "Phone");
+      const stream = openStream(port, paired.cookie);
+      await waitFor(() => stream.events.join("").includes("event: ready"));
+      const killer = new State((await state.pool.query("select current_schema() as s")).rows[0].s);
+      try {
+        await killer.pool.query(
+          `select pg_terminate_backend(pid) from pg_stat_activity
+           where datname=current_database() and pid<>pg_backend_pid()`,
+        );
+      } finally {
+        await killer.close();
+      }
+      await waitFor(async () => {
+        try {
+          return (await request(port, "GET", "/healthz")).status === 200;
+        } catch {
+          return false;
+        }
+      }, 4000);
+      outage = true;
+      await Promise.race([
+        stream.closed,
+        new Promise((_, reject) => setTimeout(() => reject(Error("stream stayed open during outage")), 4000)),
+      ]);
+      await revokeSession(state, paired.sessionId);
+      outage = false;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const reconnect = openStream(port, paired.cookie);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.ok(!reconnect.events.join("").includes("event: ready"));
+      reconnect.close();
+    } finally {
+      await server.close();
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("push crash mid-lease is retried and attempts end in a visible failed state", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-push-"));
+    try {
+      const vapid = await loadOrCreateVapidKeys(runtimeDir);
+      const session = await activeSession(state, "Phone");
+      await subscribePush(state, session.sessionId, "https://web.push.apple.com/crash");
+      const outbox = await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, "crash-push-1", "hello");
+      assert.ok(outbox);
+      await state.pool.query(
+        `insert into web_deliveries(outbox_id,session_id,push_state,push_attempts,push_lease_until)
+         values($1,$2,'sending',1,now()-interval '1 minute')`,
+        [outbox.id, session.sessionId],
+      );
+      const calls: string[] = [];
+      const fakeHttp: typeof fetch = async (url) => {
+        calls.push(String(url));
+        return new Response(null, { status: 201 });
+      };
+      await deliverWebPush(state, { vapid, http: fakeHttp });
+      assert.equal(calls.length, 1, "expired sending lease must be claimable");
+      const row = (
+        await state.pool.query(
+          "select push_state from web_deliveries where outbox_id=$1 and session_id=$2",
+          [outbox.id, session.sessionId],
+        )
+      ).rows[0];
+      assert.equal(row.push_state, "sent");
+      const second = await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, "crash-push-2", "hello");
+      assert.ok(second);
+      await state.pool.query(
+        `insert into web_deliveries(outbox_id,session_id,push_state,push_attempts,push_lease_until)
+         values($1,$2,'sending',8,now()-interval '1 minute')`,
+        [second.id, session.sessionId],
+      );
+      const before = calls.length;
+      await deliverWebPush(state, { vapid, http: fakeHttp });
+      assert.equal(calls.length, before, "exhausted attempts must not send");
+      const failed = (
+        await state.pool.query(
+          "select push_state from web_deliveries where outbox_id=$1 and session_id=$2",
+          [second.id, session.sessionId],
+        )
+      ).rows[0];
+      assert.equal(failed.push_state, "failed");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("live delivery claims pending or expired leases and bounds attempts to failed", async () => {
+  await withSchema(async (state) => {
+    const session = await activeSession(state, "Phone");
+    const outbox = await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, "live-lease-1", "hello");
+    assert.ok(outbox);
+    await state.pool.query(
+      "update web_outbox set lease_until=now()+interval '1 minute',attempts=1 where id=$1",
+      [outbox.id],
+    );
+    const writes: string[] = [];
+    const connection: LiveConnection = {
+      sessionId: session.sessionId,
+      actor: WEB_OWNER_ACTOR,
+      write: (chunk: string) => {
+        writes.push(chunk);
+        return true;
+      },
+    };
+    const connections = new Map([[session.sessionId, new Set([connection])]]);
+    await deliverWebLive(state, connections);
+    assert.equal(writes.length, 0, "active lease must not be claimed");
+    await state.pool.query(
+      "update web_outbox set lease_until=now()-interval '1 minute' where id=$1",
+      [outbox.id],
+    );
+    await deliverWebLive(state, connections);
+    assert.equal(writes.length, 1, "expired lease must be claimable");
+    const second = await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, "live-lease-2", "hello");
+    assert.ok(second);
+    await state.pool.query(
+      "update web_outbox set lease_until=now()-interval '1 minute',attempts=8 where id=$1",
+      [second.id],
+    );
+    const before = writes.length;
+    await deliverWebLive(state, connections);
+    assert.equal(writes.length, before, "exhausted live attempts must not send");
+    const failed = (
+      await state.pool.query("select state from web_outbox where id=$1", [second.id])
+    ).rows[0];
+    assert.equal(failed.state, "failed");
+  });
+});
+
+test("push crash after send before acknowledge is retried once and then acknowledged", async () => {
+  await withSchema(async (state) => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "mm-web-push-"));
+    try {
+      const vapid = await loadOrCreateVapidKeys(runtimeDir);
+      const session = await activeSession(state, "Phone");
+      await subscribePush(state, session.sessionId, "https://web.push.apple.com/ack");
+      const outbox = await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, "ack-push-1", "hello");
+      assert.ok(outbox);
+      const calls: string[] = [];
+      const fakeHttp: typeof fetch = async (url) => {
+        calls.push(String(url));
+        return new Response(null, { status: 201 });
+      };
+      await deliverWebPush(state, { vapid, http: fakeHttp });
+      assert.equal(calls.length, 1);
+      await state.pool.query(
+        `update web_deliveries set push_state='sending',push_sent_at=null,
+           push_lease_until=now()-interval '1 minute',push_attempts=2
+         where outbox_id=$1 and session_id=$2`,
+        [outbox.id, session.sessionId],
+      );
+      await deliverWebPush(state, { vapid, http: fakeHttp });
+      assert.equal(calls.length, 2, "crash before acknowledge resends at least once");
+      const row = (
+        await state.pool.query(
+          "select push_state,push_sent_at from web_deliveries where outbox_id=$1 and session_id=$2",
+          [outbox.id, session.sessionId],
+        )
+      ).rows[0];
+      assert.equal(row.push_state, "sent");
+      assert.ok(row.push_sent_at);
+      await deliverWebPush(state, { vapid, http: fakeHttp });
+      assert.equal(calls.length, 2, "acknowledged push is not sent again");
+    } finally {
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("retention keeps pending rows, pending choices and recent inbound while bounding delivered and old rows", async () => {
+  await withSchema(async (state) => {
+    const session = await activeSession(state, "Phone");
+    for (let i = 0; i < 230; i++)
+      await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, `pending-${i}`, `pending ${i}`);
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1", [WEB_OWNER_ACTOR]))
+        .rows[0].n,
+      230,
+      "recent pending rows must not be dropped",
+    );
+    await state.pool.query("delete from web_outbox where actor=$1", [WEB_OWNER_ACTOR]);
+    for (let i = 0; i < 205; i++)
+      await state.pool.query(
+        "insert into web_outbox(actor,mid,direction,body,state,sent_at) values($1,$2,'in',$3,'sent',now())",
+        [WEB_OWNER_ACTOR, `inbound-${i}`, `inbound ${i}`],
+      );
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1", [WEB_OWNER_ACTOR]))
+        .rows[0].n,
+      205,
+      "recent inbound rows are bounded by age, not count",
+    );
+    await state.pool.query("delete from web_outbox where actor=$1", [WEB_OWNER_ACTOR]);
+    for (let i = 0; i < 205; i++)
+      await queueWebOutbound(state.pool, WEB_OWNER_ACTOR, `choice-${i}`, `choice ${i}`);
+    await state.pool.query(
+      "insert into conversations(actor,context) values($1,$2::jsonb) on conflict(actor) do update set context=excluded.context",
+      [WEB_OWNER_ACTOR, JSON.stringify({ choices: [{ id: "x", season: 1, units: [1], follow: false }], choicesMid: "choice-0" })],
+    );
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1 and mid='choice-0'", [
+        WEB_OWNER_ACTOR,
+      ])).rows[0].n,
+      1,
+      "pending choice row must survive beyond the newest 200",
+    );
+    await state.pool.query(
+      "insert into web_outbox(actor,mid,direction,body,state,created) values($1,'old-inbound','in','old','sent',now()-interval '31 days')",
+      [WEB_OWNER_ACTOR],
+    );
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1 and mid='old-inbound'", [
+        WEB_OWNER_ACTOR,
+      ])).rows[0].n,
+      0,
+      "expired inbound rows are bounded by age",
+    );
+    await state.pool.query(
+      "insert into web_outbox(actor,mid,direction,body,state,created) values($1,'old-choice','out','old choice','pending',now()-interval '31 days')",
+      [WEB_OWNER_ACTOR],
+    );
+    await state.pool.query(
+      "update conversations set context=$2::jsonb where actor=$1",
+      [WEB_OWNER_ACTOR, JSON.stringify({ choices: [{ id: "x", season: 1, units: [1], follow: false }], choicesMid: "old-choice" })],
+    );
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1 and mid='old-choice'", [
+        WEB_OWNER_ACTOR,
+      ])).rows[0].n,
+      1,
+      "open choice must never be dropped",
+    );
+    await state.pool.query("update web_sessions set revoked_at=now()-interval '2 days' where id=$1", [
+      session.sessionId,
+    ]);
+    await pruneWebState(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_sessions where id=$1", [session.sessionId]))
+        .rows[0].n,
+      0,
+      "old revoked sessions are pruned",
+    );
+  });
+});
+
+test("pre-pairing alerts are not falsely marked sent and paired alerts are queued truthfully", async () => {
+  await withSchema(async (state) => {
+    const requestId = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values($1,$2,1,'{1}') returning id",
+        [WEB_OWNER_ACTOR, "readiness-signal-harbor"],
+      )
+    ).rows[0].id as string;
+    await state.pool.query("insert into searches(request,phase) values($1,'review')", [requestId]);
+    await state.pool.query("insert into search_alerts(request,body) values($1,'pre-pair alert')", [requestId]);
+    await deliverWebAlerts(state);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from web_outbox where actor=$1", [WEB_OWNER_ACTOR]))
+        .rows[0].n,
+      0,
+    );
+    const alert = (
+      await state.pool.query("select sent from search_alerts where request=$1", [requestId])
+    ).rows[0];
+    assert.equal(alert, undefined, "pre-pairing alert is discarded, not falsely marked sent");
+    await activeSession(state, "Phone");
+    await state.pool.query("insert into search_alerts(request,body) values($1,'paired alert')", [requestId]);
+    await deliverWebAlerts(state);
+    const queued = await state.pool.query(
+      "select body from web_outbox where actor=$1 and direction='out'",
+      [WEB_OWNER_ACTOR],
+    );
+    assert.equal(queued.rowCount, 1);
+    assert.equal(queued.rows[0].body, "paired alert");
+    const sent = (
+      await state.pool.query("select sent from search_alerts where request=$1 and body='paired alert'", [requestId])
+    ).rows[0];
+    assert.ok(sent.sent);
   });
 });

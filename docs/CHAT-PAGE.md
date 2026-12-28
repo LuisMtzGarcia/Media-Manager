@@ -84,12 +84,17 @@ as sign-in and cannot bypass pairing.
 ```
 
 Revoking a device takes effect immediately, including from the CLI in a
-separate process: its open live streams are closed, its push subscription is
-removed, and further live or push delivery is blocked. Revoke-all and session
+separate process: all of its open live streams are closed, its push subscription
+is removed, and further live or push delivery is blocked. Revoke-all and session
 expiry also remove push subscriptions. The phone must pair again with a new
 code. `status` shows active sessions, push subscriptions and pending delivery
-counts without printing secrets or codes. Web history is bounded to the newest
-200 messages per owner; no web rows are created until a device has been paired.
+counts without printing secrets or codes. No web rows are created until a device
+has been paired; nothing is owed before the first pairing, so pre-pairing web
+alerts are discarded rather than marked sent. Retention keeps the newest 200
+delivered messages, never drops pending rows, open choices or open requests, and
+bounds the rest by age (30 days). Revoked or expired sessions are pruned after
+one day. If the database is unreachable, live streams fail closed and the
+server reconnects its listener with bounded backoff.
 
 ## 6. Turn it off
 
