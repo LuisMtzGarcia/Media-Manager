@@ -3,7 +3,13 @@ import type { PoolClient } from "pg";
 import { catalog, type Title } from "./catalog";
 import { generateBook } from "./books";
 import { type Grant, manifest } from "./grants";
-import { pendingSubtitleWorkOf, prepare, readSubtitleProof, subtitleSkippable } from "./intake";
+import {
+  movieSubtitleRule,
+  pendingSubtitleWorkOf,
+  prepare,
+  readSubtitleProof,
+  subtitleSkippable,
+} from "./intake";
 import { requiredSubtitleLanguages } from "./movie-preferences";
 import { sampleClip } from "./video";
 import { type State, digest } from "./state";
@@ -110,13 +116,14 @@ export async function offerFile(
   if (t.volumesOnly && !volume) throw Error("VOLUME_MANIFEST_REQUIRED");
   const src = await storage.intake(file);
   const sha256 = await fileHash(src.path);
-  if (!["movie", "comic", "manga"].includes(t.kind) && !sidecar) throw Error("BAD_MANIFEST");
+  if (!movieSubtitleRule(t.kind) && !["comic", "manga"].includes(t.kind) && !sidecar)
+    throw Error("BAD_MANIFEST");
   let proof: Awaited<ReturnType<typeof readSubtitleProof>> = null;
   if (sidecar) {
     try {
       proof = await readSubtitleProof(storage, sidecar);
     } catch (error) {
-      if (t.kind !== "movie" || !subtitleSkippable(error)) throw error;
+      if (!movieSubtitleRule(t.kind) || !subtitleSkippable(error)) throw error;
       proof = null;
     }
   }
@@ -134,7 +141,7 @@ export async function offerFile(
     { requiredLanguages: requiredSubtitleLanguages(target.subtitle_preference) },
   );
   const keepSidecar =
-    !!sidecar && !(t.kind === "movie" && pendingSubtitleWorkOf(prepared.subtitleEvidence));
+    !!sidecar && !(movieSubtitleRule(t.kind) && pendingSubtitleWorkOf(prepared.subtitleEvidence));
   const [entry] = manifest([
     {
       title: t.id,

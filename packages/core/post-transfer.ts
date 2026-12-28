@@ -2,7 +2,13 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
-import { bind, evidence, type RequiredLanguage, verifiedTracks } from "./intake";
+import {
+  bind,
+  evidence,
+  movieSubtitleRule,
+  type RequiredLanguage,
+  verifiedTracks,
+} from "./intake";
 import {
   evaluateMovieAudioPreference,
   normalizeMovieAudio,
@@ -1200,7 +1206,7 @@ export class PostTransfer {
       ]);
       post.subtitleProbe = probe;
     }
-    if (subtitle.status === "pending" && row.title_data.kind !== "movie")
+    if (subtitle.status === "pending" && !movieSubtitleRule(row.title_data.kind))
       throw new HoldError("SUBTITLE_REVIEW", subtitle.evidence.detail ?? "subtitle evidence required");
     const pendingSubtitles = subtitle.status === "pending";
     const subtitleSidecar = subtitle.status === "verified" ? subtitle.sidecar : undefined;

@@ -2861,7 +2861,9 @@ test("additive approval during post-transfer is tolerated while cancel, revoke a
 
 test("held subtitle review does not rehash and another queued item progresses in the same loop", async (t) => {
   const env = fixture(t, { subtitles: false });
-  env.db.titles.get(TITLE)!.kind = "animeMovie";
+  env.db.titles.get(TITLE)!.kind = "tv";
+  (env.db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name =
+    "Synthetic Feature S01E01 1080p";
   const REQ2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const ASSET2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   const TITLE2 = "wikidata:Q900002";
@@ -2892,10 +2894,12 @@ test("held subtitle review does not rehash and another queued item progresses in
     state: "needs_source",
     hash: null,
   });
+  const secondRelease = structuredClone(env.db.discoveries.get(REQ + "|" + KEY)!.release);
+  secondRelease.name = "Synthetic Feature 2021 1080p";
   env.db.discoveries.set(REQ2 + "|" + KEY2, {
     request: REQ2,
     key: KEY2,
-    release: structuredClone(env.db.discoveries.get(REQ + "|" + KEY)!.release),
+    release: secondRelease,
     decision: { key: KEY2, outcome: "review", reasons: ["needs authorized file manifest"] },
     attempt: 1,
     rejected: false,
@@ -2932,8 +2936,10 @@ test("held subtitle review does not rehash and another queued item progresses in
 });
 
 test("held rows use durable growing backoff, owner retry and new subtitle evidence recheck promptly", async (t) => {
-  const env = fixture(t, { subtitles: false, audioLanguage: "jpn" });
-  env.db.titles.get(TITLE)!.kind = "animeMovie";
+  const env = fixture(t, { subtitles: false });
+  env.db.titles.get(TITLE)!.kind = "tv";
+  (env.db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name =
+    "Synthetic Feature S01E01 1080p";
   await env.post.reconcile();
   let row = env.db.post.get(ASSET)!;
   assert.equal(row.state, "held");
@@ -2972,6 +2978,44 @@ test("held rows use durable growing backoff, owner retry and new subtitle eviden
   row = env.db.post.get(ASSET)!;
   assert.equal(row.state, "handed", row.error ?? "no error");
   assert.equal(env.db.sources.length, 1);
+});
+
+test("an animeMovie row already held for SUBTITLE_REVIEW is picked up after the upgrade without a new download", async (t) => {
+  const env = fixture(t, { subtitles: false, audioLanguage: "jpn" });
+  env.db.titles.get(TITLE)!.kind = "animeMovie";
+  env.db.post.set(ASSET, {
+    asset: ASSET,
+    request: REQ,
+    key: KEY,
+    revision: SEARCH_REVISION,
+    state: "held",
+    path: STAGED,
+    file_index: 0,
+    bytes: MOVIE.length,
+    hash: MOVIE_HASH,
+    evidence: null,
+    error: "SUBTITLE_REVIEW",
+    attempts: 3,
+    changed: 1,
+    measured_at: 1,
+    handed_at: null,
+    next_attempt_at: null,
+    subtitle_probe: null,
+  });
+  await env.post.reconcile();
+  const row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, 1);
+  assert.equal(env.qb.calls.some((call) => call === "stage" || call === "start"), false);
+  assert.deepEqual(env.db.sources[0].evidence, {
+    pendingSubtitles: {
+      status: "pending",
+      verifiedFor: MOVIE_HASH,
+      languages: ["en"],
+    },
+  });
 });
 
 test("concurrent reconciliation is serialized and crashed handoff replay is idempotent", async (t) => {
