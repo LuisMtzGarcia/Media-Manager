@@ -2,6 +2,8 @@
 # Dot-source this file; it defines functions only and does not touch services or files.
 # Production adapters use Windows process/listener cmdlets. Tests inject synthetic adapters.
 
+$script:RecoveryLibraryScriptsRoot=$PSScriptRoot
+
 if(-not (Get-Command Start-RecoveryDetachedProcess -ErrorAction SilentlyContinue)){
     $detachedLaunchPath=Join-Path $PSScriptRoot 'detached-launch.ps1'
     if(Test-Path -LiteralPath $detachedLaunchPath -PathType Leaf){. $detachedLaunchPath}
@@ -19,9 +21,68 @@ function Get-RecoveryField {
     return $null
 }
 
+function Get-RecoveryRehearsalEnvironmentVariables {
+    $variables=@()
+    $all=[Environment]::GetEnvironmentVariables()
+    foreach($key in @($all.Keys)){
+        $name=[string]$key
+        if(-not $name.StartsWith('MM_REHEARSAL_',[StringComparison]::OrdinalIgnoreCase)){continue}
+        $value=[string]$all[$key]
+        if([string]::IsNullOrEmpty($value)){continue}
+        $variables+=[pscustomobject]@{ Name=$name; Value=$value }
+    }
+    return $variables
+}
+
 function Test-RecoveryRehearsalMode {
-    if($env:MM_REHEARSAL_MODE -ne '1'){return $false}
-    if([string]::IsNullOrWhiteSpace([string]$env:MM_REHEARSAL_ROOT)){return $false}
+    $variables=@(Get-RecoveryRehearsalEnvironmentVariables)
+    if($variables.Count -eq 0){return $false}
+    $mode=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_MODE')
+    if($mode -cne '1'){
+        throw "Invalid rehearsal configuration: MM_REHEARSAL_MODE must be exactly '1' when any MM_REHEARSAL_* variable is set"
+    }
+    $rootRaw=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_ROOT')
+    if([string]::IsNullOrWhiteSpace($rootRaw)){
+        throw 'Invalid rehearsal configuration: MM_REHEARSAL_ROOT is required when any MM_REHEARSAL_* variable is set'
+    }
+    if(-not [IO.Path]::IsPathRooted($rootRaw)){
+        throw "Invalid rehearsal configuration: MM_REHEARSAL_ROOT must be a full path: $rootRaw"
+    }
+    try{$rootFull=[IO.Path]::GetFullPath($rootRaw)}catch{
+        throw "Invalid rehearsal configuration: MM_REHEARSAL_ROOT is not a valid path: $rootRaw"
+    }
+    if(-not (Test-Path -LiteralPath $rootFull -PathType Container)){
+        throw "Invalid rehearsal configuration: MM_REHEARSAL_ROOT does not exist: $rootFull"
+    }
+    $root=Get-RecoveryCanonicalPath -Path $rootFull
+    $scriptsRoot=Get-RecoveryCanonicalPath -Path $script:RecoveryLibraryScriptsRoot
+    $expectedRoot=Split-Path -Parent $scriptsRoot
+    if(-not (Test-RecoveryPathEqual $expectedRoot $root)){
+        throw "Invalid rehearsal configuration: scripts root $expectedRoot does not equal MM_REHEARSAL_ROOT $root"
+    }
+    $runtime=Join-Path $root '.runtime'
+    if(Test-Path -LiteralPath $runtime){
+        $runtimeItem=Get-Item -LiteralPath $runtime -Force -ErrorAction Stop
+        if($null -eq $runtimeItem -or -not $runtimeItem.PSIsContainer){
+            throw "Invalid rehearsal configuration: .runtime is not a directory: $runtime"
+        }
+        $resolvedRuntime=Get-RecoveryCanonicalPath -Path $runtime
+        if(-not (Test-RecoveryPathUnderRoot -Path $resolvedRuntime -Root $root)){
+            throw "Invalid rehearsal configuration: .runtime resolves outside rehearsal root: $resolvedRuntime"
+        }
+        foreach($child in @(Get-ChildItem -LiteralPath $runtime -Force -ErrorAction Stop)){
+            $linkType=Get-RecoveryItemLinkType $child
+            $reparse=Test-RecoveryReparseItem $child
+            if(-not ($reparse -or -not [string]::IsNullOrEmpty($linkType))){continue}
+            $resolvedChild=$null
+            try{$resolvedChild=Get-RecoveryCanonicalPath -Path $child.FullName}catch{
+                throw "Invalid rehearsal configuration: .runtime child $($child.Name) is an unresolvable link"
+            }
+            if(-not (Test-RecoveryPathUnderRoot -Path $resolvedChild -Root $root)){
+                throw "Invalid rehearsal configuration: .runtime child $($child.Name) links outside rehearsal root: $resolvedChild"
+            }
+        }
+    }
     return $true
 }
 
@@ -2607,3 +2668,6 @@ function Invoke-RecoveryManagedDependency {
         default { throw "Unknown managed dependency: $name" }
     }
 }
+
+# Fail closed before any script that loads this library starts, stops or writes anything.
+$null=Test-RecoveryRehearsalMode
