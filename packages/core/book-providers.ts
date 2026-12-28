@@ -280,7 +280,7 @@ export async function getComicsDetailMirrors(
   }
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    throw Error("PROVIDER_HTTP");
+    throw httpStatusError(response.status);
   }
   const body = (await bounded(response, 4 * 1024 ** 2)).toString();
   const mirrors: BookMirror[] = [];
@@ -616,10 +616,17 @@ function checkDownloadStatus(response: Response) {
 
 function declaredLength(response: Response): number {
   const declared = response.headers.get("content-length");
-  if (declared === null || !/^\d+$/.test(declared)) throw Error("BAD_MAGIC_NO_LENGTH");
-  const length = Number(declared);
-  if (!Number.isSafeInteger(length) || length < 1) throw Error("BAD_MAGIC_NO_LENGTH");
+  const invalid = declared === null || !/^\d+$/.test(declared);
+  const length = invalid ? Number.NaN : Number(declared);
+  if (invalid || !Number.isSafeInteger(length) || length < 1) {
+    void response.body?.cancel().catch(() => undefined);
+    throw Error("BAD_MAGIC_NO_LENGTH");
+  }
   return length;
+}
+function httpStatusError(status: number) {
+  const cls = Math.floor(status / 100);
+  return Error(cls >= 1 && cls <= 5 ? `PROVIDER_HTTP_${cls}XX` : "PROVIDER_HTTP");
 }
 function htmlLike(data: Buffer) {
   const head = data.subarray(0, 512).toString("utf8").trimStart().toLowerCase();
@@ -919,7 +926,7 @@ export async function downloadBookMirrorLink(
     }
     if (response.status !== 200) {
       await discard(response);
-      throw Error("PROVIDER_HTTP");
+      throw httpStatusError(response.status);
     }
     if (resume) {
       await unlink(resume.path).catch(() => undefined);

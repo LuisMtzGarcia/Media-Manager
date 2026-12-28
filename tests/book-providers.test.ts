@@ -176,6 +176,55 @@ test("mirror failures record safe reason codes without URLs", async () => {
   }
 });
 
+test("HTTP failures record the status class safely", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-http-status-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    await assert.rejects(
+      getComicsDetailMirrors(
+        (async () =>
+          new Response("down", {
+            status: 503,
+            headers: { "content-type": "text/plain", "content-length": "4" },
+          })) as unknown as typeof fetch,
+        "/comics/signal-harbor-1/",
+        new AbortController().signal,
+      ),
+      (error: Error) => {
+        assert.match(error.message, /PROVIDER_HTTP_5XX/);
+        assert.ok(!error.message.includes("https://"));
+        return true;
+      },
+    );
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () =>
+          new Response("missing", {
+            status: 404,
+            headers: { "content-type": "text/plain", "content-length": "7" },
+          })) as unknown as typeof fetch,
+        storage,
+        {
+          kind: "link",
+          provider: "direct",
+          url: "https://files.example.test/book.cbz",
+        },
+        { signal: new AbortController().signal },
+      ),
+      (error: Error) => {
+        assert.match(error.message, /PROVIDER_HTTP_4XX/);
+        assert.ok(!error.message.includes("https://"));
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("hostname resolution rejects names that resolve to private addresses", async () => {
   await assert.rejects(
     assertPublicHost(new URL("https://internal.example/book.cbz"), async () => ["10.0.0.5"]),

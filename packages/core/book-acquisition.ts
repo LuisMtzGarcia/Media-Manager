@@ -138,6 +138,10 @@ function stalled(progress: number, previous: number, since: Date, now = Date.now
   return progress <= previous && now - since.getTime() >= 1800000;
 }
 
+function temporaryProviderError(error: unknown): error is Error {
+  return error instanceof Error && error.message === "PROVIDER_HTTP_5XX";
+}
+
 function releaseName(name: string) {
   return name
     .replace(/\u00e2\u20ac\u201c/g, "–")
@@ -1631,6 +1635,7 @@ export class BookAcquisition {
     ];
     if (!ordered.length) throw Error(skippedMega ? "MEGA_CONFIG" : "PROVIDER_REFUSED");
     let last: unknown;
+    let temporary: Error | undefined;
     for (const raw of ordered) {
       signal.throwIfAborted();
       let mirror: BookMirror | undefined;
@@ -1639,6 +1644,7 @@ export class BookAcquisition {
       } catch (error) {
         if (signal.aborted) throw error;
         if (error instanceof Error && error.message === "RATE_LIMIT") throw error;
+        if (temporaryProviderError(error)) temporary = error as Error;
         last = error;
         continue;
       }
@@ -1678,11 +1684,12 @@ export class BookAcquisition {
             ].includes(error.message)
           )
             throw error;
+          if (temporaryProviderError(error)) temporary = error;
         }
         last = error;
       }
     }
-    throw last instanceof Error ? last : Error("TRANSFER_INTERRUPTED");
+    throw temporary ?? (last instanceof Error ? last : Error("TRANSFER_INTERRUPTED"));
   }
 
   private async quarantine(hash: string, data: Buffer) {
@@ -1856,6 +1863,24 @@ export class BookAcquisition {
         }
       } catch (e) {
         if (cancel.signal.aborted && cancel.signal.reason instanceof Error) throw cancel.signal.reason;
+        if (temporaryProviderError(e)) {
+          try {
+            await this.state.pool.query(
+              "update acquisition_steps set error=$2 where asset=$1 and request=$3 and key=$4 and revision=$5",
+              [job.asset, e.message, job.request, job.key, job.revision],
+            );
+          } catch {
+            // Best-effort diagnostic; the retry must still proceed.
+          }
+          if (typeof this.state.event === "function") {
+            try {
+              await this.state.event(e.message, job.asset, "book");
+            } catch {
+              // Recording the safe status class must not hide the retry.
+            }
+          }
+          return "pending";
+        }
         throw e;
       } finally {
         clearInterval(timer);

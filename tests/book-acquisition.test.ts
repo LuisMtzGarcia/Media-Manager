@@ -5151,6 +5151,89 @@ test("GetComics mirror fallback skips HTML, missing length and non-archive mirro
   assert.equal(published.length, 1);
 });
 
+test("temporary GetComics server errors stay pending and permanent errors carry status class", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/book.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const url = "https://files.example.test/book.cbz";
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage, published } = virtualStorage(files);
+    let calls = 0;
+    const http = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      calls++;
+      if (calls === 1)
+        return new Response("down", {
+          status: 503,
+          headers: { "content-type": "text/plain", "content-length": "4" },
+        });
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
+      });
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+      assert.equal(published.length, 0);
+      assert.equal(fixture.asset.state, "needs_source");
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "bound",
+      );
+    });
+    assert.equal(calls, 2);
+    assert.equal(published.length, 1);
+  }
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const http = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      return new Response("missing", {
+        status: 404,
+        headers: { "content-type": "text/plain", "content-length": "7" },
+      });
+    };
+    const acquisition = new BookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /PROVIDER_HTTP_4XX/,
+      );
+    });
+  }
+});
+
 test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async () => {
   const previous = process.env.LOCALAPPDATA;
   process.env.LOCALAPPDATA = join(tmpdir(), "mm-no-mega-" + Date.now());
