@@ -9,7 +9,7 @@ if (-not $ToolsRoot) {
   if (Test-Path -LiteralPath "$local/pgsql/bin/initdb.exe" -PathType Leaf) { $ToolsRoot = $local }
 }
 if (-not $ToolsRoot -or -not (Test-Path -LiteralPath "$ToolsRoot/pgsql/bin/initdb.exe" -PathType Leaf)) { throw "Pass -ToolsRoot with bundled .tools (pgsql/bin/initdb.exe)" }
-$allowed = @("dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js")
+$allowed = @("dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js", "dist/tests/comic-intake.isolated.js")
 if ($Tests -and ($Tests | Where-Object { $_ -notin $allowed }).Count) { throw "Only allowlisted isolated tests may run" }
 $ToolsRoot = (Resolve-Path -LiteralPath $ToolsRoot).Path
 $nodeExe = Join-Path $ToolsRoot "node-v24.24.0-win-x64/node.exe"
