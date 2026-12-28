@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import type { State } from "../../packages/core/state";
 import { instructions } from "../../packages/core/controls";
-import { Requests } from "../../packages/core/requests";
+import { Requests, type Reply } from "../../packages/core/requests";
 import { storage } from "../../packages/core/diagnostics";
 import { downloadBunny } from "../../packages/core/bunny";
 export const help = `Media Manager
@@ -54,7 +54,12 @@ export async function markAlertsSeen(state: State, alerts: LocalAlert[]) {
       [noticeIds],
     );
 }
-export async function say(state: State, raw: string) {
+export type SayResult = Reply & { pending?: LocalAlert[] };
+export async function say(
+  state: State,
+  raw: string,
+  options?: { deferMark?: boolean },
+): Promise<SayResult> {
   const disk = /storage/i.test(raw)
     ? await storage
         .verify()
@@ -65,10 +70,10 @@ export async function say(state: State, raw: string) {
   const pending = await state.tx(async (db) => {
     const rows = (
       await db.query(
-        "select id,body from actor_notices where actor='local' and delivered is null order by id limit 20 for update skip locked",
+        "select id,body,created::text as at from actor_notices where actor='local' and delivered is null order by id limit 20 for update skip locked",
       )
-    ).rows as Array<{ id: string; body: string }>;
-    if (rows.length)
+    ).rows as Array<{ id: string; body: string; at: string }>;
+    if (rows.length && !options?.deferMark)
       await db.query("update actor_notices set delivered=now() where id=any($1::bigint[])", [
         rows.map((row) => row.id),
       ]);
@@ -76,7 +81,17 @@ export async function say(state: State, raw: string) {
   });
   if (pending.length)
     result.text = result.text + "\n" + pending.map((row) => row.body).join("\n");
-  return result;
+  return options?.deferMark
+    ? {
+        ...result,
+        pending: pending.map((row) => ({
+          kind: "notice" as const,
+          id: row.id,
+          body: row.body,
+          at: row.at,
+        })),
+      }
+    : result;
 }
 export async function chat(state: State) {
   let since = (await state.pool.query("select clock_timestamp()::text as started")).rows[0].started;
@@ -141,8 +156,9 @@ export async function chat(state: State) {
       else if (line.trim()) {
         if (line.length > 500) console.log("Use 500 characters or fewer.");
         else {
-          const result = await say(state, line);
+          const result = await say(state, line, { deferMark: true });
           console.log(result.text);
+          if (result.pending?.length) await markAlertsSeen(state, result.pending);
           if (result.request) console.log("Request", result.request);
         }
       }

@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
-import { markAlertsSeen, unseenAlerts } from "../apps/manager/chat";
+import { markAlertsSeen, say, unseenAlerts } from "../apps/manager/chat";
 import { seedReadinessFixtures, FIXTURE_IDS } from "./readiness-fixtures";
 test("serialized duplicate messages, continuation, contextual season and actor isolation", async () => {
   const real = new State();
@@ -533,6 +533,35 @@ test("state replies cover mixed units and unknown hold codes without raw codes",
       (await state.pool.query("select count(*)::int n from searches where request=$1", [reply.request]))
         .rows[0].n,
       1,
+    );
+  });
+});
+
+test("local chat marks actor notices only after display", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into actor_notices(actor,mid,body,created) values('local','notice-display','notice-body',now())",
+    );
+    const result = await say(state, "status", { deferMark: true });
+    assert.match(result.text, /notice-body/);
+    assert.equal(result.pending?.length, 1);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and delivered is null",
+        )
+      ).rows[0].n,
+      1,
+      "notice stays unseen until the caller displays it",
+    );
+    await markAlertsSeen(state, result.pending ?? []);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and delivered is null",
+        )
+      ).rows[0].n,
+      0,
     );
   });
 });
