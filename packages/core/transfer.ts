@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { open, lstat, readFile } from "node:fs/promises";
+import { open, lstat, readFile, unlink } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
@@ -27,6 +27,51 @@ export function qbitStoppedByClient(t: unknown) {
   }
   return false;
 }
+function downloadTimeout(name: string, fallback: number) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+function idleGuard(signal: AbortSignal, idleMs: number, totalMs: number) {
+  const controller = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
+  let rejectAbort: ((error: Error) => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  aborted.catch(() => undefined);
+  const abort = (reason: Error) => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectAbort?.(reason);
+  };
+  const reset = () => {
+    if (controller.signal.aborted) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), idleMs);
+    idleTimer.unref?.();
+  };
+  const onAbort = () => abort(signal.reason instanceof Error ? signal.reason : Error("ABORTED"));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  totalTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), totalMs);
+  totalTimer.unref?.();
+  reset();
+  return {
+    signal: controller.signal,
+    reset,
+    race<T>(promise: Promise<T>): Promise<T> {
+      return Promise.race([promise, aborted]);
+    },
+    cleanup() {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
 export interface Candidate {
   name: string;
   bytes: number;
@@ -49,6 +94,33 @@ export function pixelDrainHeaders(extra: Record<string, string> = {}) {
   const auth = pixelDrainAuth();
   return { ...extra, ...(auth ? { Authorization: auth } : {}) };
 }
+function pixelRetryAfter(response: Response): number | undefined {
+  const value = response.headers.get("retry-after");
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? Math.min(seconds, 30 * 86400) : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(30 * 86400, Math.max(0, Math.ceil((at - Date.now()) / 1000)));
+}
+function pixelStatusError(status: number, response: Response) {
+  const code =
+    status === 408
+      ? "PROVIDER_TIMEOUT"
+      : status >= 500 && status <= 599
+        ? "PROVIDER_HTTP_5XX"
+        : status >= 400 && status <= 499
+          ? "PROVIDER_HTTP_4XX"
+          : "PROVIDER_HTTP";
+  const error = Error(code) as Error & { retryAfterSeconds?: number };
+  const retryAfter = pixelRetryAfter(response);
+  if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+  return error;
+}
 export async function pixelDrainFetch(
   http: typeof fetch,
   url: string,
@@ -62,7 +134,14 @@ export async function pixelDrainFetch(
   const response = await http(url, { ...init, headers, redirect: "error" });
   if (response.status === 429) {
     await response.body?.cancel();
-    throw Error("RATE_LIMIT");
+    const error = Error("RATE_LIMIT") as Error & { retryAfterSeconds?: number };
+    const retryAfter = pixelRetryAfter(response);
+    if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+    throw error;
+  }
+  if (response.status === 408 || response.status >= 500 || (response.status >= 400 && response.status <= 499 && response.status !== 401 && response.status !== 403)) {
+    await response.body?.cancel();
+    throw pixelStatusError(response.status, response);
   }
   if (response.status === 401 || response.status === 403) {
     let value = "";
@@ -178,7 +257,7 @@ export class PixelDrain implements Source {
   range(start: number, signal: AbortSignal) {
     return pixelDrainFetch(this.http, this.url, {
       headers: start ? { Range: "bytes=" + start + "-" } : {},
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      signal,
     });
   }
 }
@@ -197,46 +276,54 @@ export async function resume(
   let n = await part.length();
   if (!Number.isSafeInteger(total) || total < 1 || n < 0 || n > total) throw Error("SIZE_LIMIT");
   if (n === total) return;
-  const res = await source.range(n, signal);
-  if (res.status === 429) {
-    await res.body?.cancel();
-    throw Error("RATE_LIMIT");
-  }
-  if (res.status === 401 || res.status === 403) {
-    await res.body?.cancel();
-    throw Error("PIXELDRAIN_AUTH");
-  }
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel();
-    throw Error("PIXELDRAIN_REDIRECT");
-  }
-  if (res.status === 408 || res.status === 425 || res.status >= 500) {
-    await res.body?.cancel();
-    throw Error("PROVIDER_HTTP");
-  }
-  if (
-    !res.body ||
-    (n === 0
-      ? res.status !== 200
-      : res.status !== 206 ||
-        res.headers.get("content-range") !== "bytes " + n + "-" + (total - 1) + "/" + total)
-  ) {
-    await res.body?.cancel();
-    throw Error("RANGE_MISMATCH");
-  }
-  const reader = res.body.getReader();
+  const guard = idleGuard(
+    signal,
+    downloadTimeout("MM_DOWNLOAD_IDLE_MS", 60000),
+    downloadTimeout("MM_DOWNLOAD_TOTAL_MS", 6 * 60 * 60 * 1000),
+  );
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    const res = await guard.race(source.range(n, guard.signal));
+    if (res.status === 429) {
+      await res.body?.cancel();
+      throw Error("RATE_LIMIT");
+    }
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel();
+      throw Error("PIXELDRAIN_AUTH");
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel();
+      throw Error("PIXELDRAIN_REDIRECT");
+    }
+    if (res.status === 408 || res.status === 425 || res.status >= 500) {
+      await res.body?.cancel();
+      throw Error("PROVIDER_HTTP");
+    }
+    if (
+      !res.body ||
+      (n === 0
+        ? res.status !== 200
+        : res.status !== 206 ||
+          res.headers.get("content-range") !== "bytes " + n + "-" + (total - 1) + "/" + total)
+    ) {
+      await res.body?.cancel();
+      throw Error("RANGE_MISMATCH");
+    }
+    reader = res.body.getReader();
     for (;;) {
       signal.throwIfAborted();
-      const { done, value } = await reader.read();
+      const { done, value } = await guard.race(reader.read());
       if (done) break;
+      guard.reset();
       if (value.length + n > total) throw Error("SIZE_LIMIT");
       await part.append(value);
       n += value.length;
       onProgress(n);
     }
   } finally {
-    await reader.cancel();
+    guard.cleanup();
+    await reader?.cancel().catch(() => undefined);
   }
   if (n !== total) throw Error("INTERRUPTED");
 }
@@ -346,6 +433,9 @@ export async function authorizedBook(
       if (!archive) await inspectBook(data);
     } catch {
       await storage.publish(["Quarantine"], digest(data) + ".blocked", data);
+      const current = await lstat(part).catch(() => null);
+      if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+        await unlink(part).catch(() => undefined);
       throw Error("QUARANTINED");
     }
     return storage.publish(["Downloads", "Complete"], hash + "." + (archive ?? "cbz"), data);

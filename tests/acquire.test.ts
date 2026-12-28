@@ -65,6 +65,14 @@ test("archive listing allows large collected editions and skips benign watermark
     () => listing(block("zWater.jpg").replace("Encrypted = -", "Encrypted = +")),
     /UNSAFE_ARCHIVE/,
   );
+  const overBudget = Array.from({ length: 70 }, (_, index) =>
+    block(`page-${index}.jpg`, 1024 * 1024),
+  ).join("\n\n");
+  assert.throws(
+    () => listing(overBudget, { dataLength: 1024 * 1024 }),
+    /UNSAFE_ARCHIVE/,
+  );
+  assert.equal(listing(overBudget, { dataLength: 2 * 1024 * 1024 }).length, 70);
 });
 test("torrent identity uses original bytes, rejects duplicates and stalls only without progress", () => {
   const info = "d4:name4:test6:lengthi23ee";

@@ -1,5 +1,6 @@
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
 import {
@@ -7,6 +8,8 @@ import {
   downloadBookMirrorLink,
   getComicsDetailMirrors,
   parseBookMirrors,
+  ProviderError,
+  providerRetryAfter,
   type BookMirror,
 } from "./book-providers";
 import {
@@ -22,7 +25,7 @@ import {
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
-import { isMangaAnthology } from "./discovery";
+import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
 import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
@@ -105,6 +108,7 @@ export function isBookPlan(value: unknown): value is BookPlan {
 
 const MAX_PACK_BYTES = 64 * 1024 ** 3;
 const MAX_PACK_DEPTH = 3;
+const MAX_MIRROR_ATTEMPTS = 20;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
@@ -139,6 +143,58 @@ const REJECT_REASONS = new Set([
 
 function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
   return progress <= previous && now - since.getTime() >= 1800000;
+}
+
+export const BOOK_RETRY_BASE_SECONDS = 300;
+export const BOOK_RETRY_MAX_SECONDS = 4 * 3600;
+export const BOOK_RETRY_LIMIT = 8;
+const TEMPORARY_CODES = new Set([
+  "PROVIDER_HTTP_5XX",
+  "PROVIDER_TIMEOUT",
+  "RATE_LIMIT",
+  "PROVIDER_DNS",
+  "COOLDOWN",
+  "BUDGET",
+]);
+function temporaryProviderError(error: unknown): error is Error {
+  return error instanceof Error && TEMPORARY_CODES.has(error.message);
+}
+export function providerRetryDelaySeconds(failures: number, retryAfterSeconds?: number) {
+  const exponent = Math.max(0, Math.min(10, failures - 1));
+  const backoff = Math.min(BOOK_RETRY_MAX_SECONDS, BOOK_RETRY_BASE_SECONDS * 2 ** exponent);
+  const retryAfter =
+    typeof retryAfterSeconds === "number" &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds > 0
+      ? Math.ceil(retryAfterSeconds)
+      : 0;
+  return Math.max(backoff, retryAfter);
+}
+function hostKeyForUrl(raw: string): string | undefined {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    if (
+      host === "getcomics.org" ||
+      host === "www.getcomics.org" ||
+      host === "light.getcomics.info" ||
+      host === "shadow.getcomics.info"
+    )
+      return "getcomics";
+    if (host === "nyaa.si" || host === "www.nyaa.si") return "nyaa";
+    if (host === "pixeldrain.com" || host === "www.pixeldrain.com") return "pixeldrain";
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+function hostKeyForMirror(mirror: BookMirror): string | undefined {
+  if (mirror.kind === "pixeldrain") return "pixeldrain";
+  return hostKeyForUrl(mirror.url);
+}
+function secondsUntilNextDay(now = Date.now()) {
+  const date = new Date(now);
+  const next = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - now) / 1000));
 }
 
 function releaseName(name: string) {
@@ -1155,7 +1211,94 @@ export class BookAcquisition {
     readonly storage = new Storage(),
     readonly qb = new QBittorrent(),
     private http: typeof fetch = fetch,
+    private resolver?: (host: string) => Promise<string[]>,
   ) {}
+
+  private async retryGate(job: Job) {
+    const row = (
+      await this.state.pool.query(
+        "select failures,changed from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+        [job.asset, job.request, job.key, job.revision],
+      )
+    ).rows[0] as { failures?: unknown; changed?: Date | string } | undefined;
+    if (!row) return false;
+    const failures = Number(row.failures ?? 0);
+    if (failures <= 0) return false;
+    const changed =
+      row.changed instanceof Date ? row.changed.getTime() : Date.parse(String(row.changed ?? ""));
+    return Number.isFinite(changed) && changed > Date.now();
+  }
+
+  private async reserveHost(request: string, host: string) {
+    const slot = await this.state.tx(async (db) => {
+      const state = await db.query(
+        "select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))::int seconds from discovery_health where (provider=$1 or (split_part(provider,'-',1)=$2 and last_error in ('RATE_LIMIT','ACCESS_REQUIRED'))) and paused_until>now()",
+        [host, host],
+      );
+      const paused = Number((state.rows[0] as { seconds?: unknown } | undefined)?.seconds ?? 0);
+      if (paused > 0) throw new ProviderError("COOLDOWN", paused);
+      const quota = await db.query(
+        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
+        [host, request, discoveryDailyBudget(host)],
+      );
+      if (!quota.rowCount) throw new ProviderError("BUDGET", secondsUntilNextDay());
+      return (
+        await db.query(
+          "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
+          [host, host === "nyaa" ? 5500 : 1000],
+        )
+      ).rows[0].delay;
+    });
+    if (slot > 0) await wait(Math.ceil(Number(slot)));
+  }
+
+  private async handleTemporary(job: Job, error: Error): Promise<"pending"> {
+    const host = (error as ProviderError).host;
+    const retryAfter = providerRetryAfter(error);
+    const current = await this.state.pool.query(
+      "select failures from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+      [job.asset, job.request, job.key, job.revision],
+    );
+    const failures =
+      Number((current.rows[0] as { failures?: unknown } | undefined)?.failures ?? 0) + 1;
+    const delay = providerRetryDelaySeconds(failures, retryAfter);
+    if (host && !["COOLDOWN", "BUDGET"].includes(error.message)) {
+      await this.state.pool.query(
+        "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,1,now()+$3*interval '1 second') on conflict(provider) do update set failures=discovery_health.failures+1,last_error=$2,paused_until=greatest(coalesce(discovery_health.paused_until,now()),now()+$3*interval '1 second') returning failures",
+        [host, error.message, delay],
+      );
+    }
+    if (typeof this.state.event === "function") {
+      try {
+        await this.state.event(error.message, job.asset, "book");
+      } catch {
+        // Recording the safe status class must not hide the retry.
+      }
+    }
+    const exhausted = failures >= BOOK_RETRY_LIMIT;
+    await this.state.pool.query(
+      "update acquisition_steps set failures=$2,error=$3,changed=now()+$4*interval '1 second' where asset=$1 and request=$5 and key=$6 and revision=$7",
+      [
+        job.asset,
+        failures,
+        exhausted ? "PROVIDER_TEMPORARY" : error.message,
+        delay,
+        job.request,
+        job.key,
+        job.revision,
+      ],
+    );
+    if (exhausted) {
+      // Demote this listing so search can try another source without rejecting it.
+      await this.state.pool
+        .query("update discoveries set priority=priority+1000 where request=$1 and key=$2", [
+          job.request,
+          job.key,
+        ])
+        .catch(() => undefined);
+    }
+    return "pending";
+  }
 
   private async stopHash(hash: string) {
     try {
@@ -1446,6 +1589,9 @@ export class BookAcquisition {
           const sha256 = digest(data);
           if (sha256 !== info.sha256) {
             await this.quarantine(sha256, data);
+            const current = await lstat(part).catch(() => null);
+            if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+              await unlink(part).catch(() => undefined);
             throw Error("CHECKSUM");
           }
           await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes: total }).catch(
@@ -1500,6 +1646,10 @@ export class BookAcquisition {
           "PIXELDRAIN_QUOTA",
           "RATE_LIMIT",
           "PIXELDRAIN_BUDGET",
+          "PROVIDER_HTTP_4XX",
+          "PROVIDER_HTTP_5XX",
+          "PROVIDER_TIMEOUT",
+          "PROVIDER_DNS",
         ].includes(last.message)
       )
         throw last;
@@ -1553,6 +1703,7 @@ export class BookAcquisition {
     plan: BookPlan,
     signal: AbortSignal,
     onProgress: (n: number) => void,
+    request: string,
   ): Promise<Download> {
     if (
       typeof plan.ref !== "string" ||
@@ -1601,8 +1752,8 @@ export class BookAcquisition {
         if (
           !megaOnlyUnconfigured ||
           signal.aborted ||
-          (error instanceof Error &&
-            (error.message === "RATE_LIMIT" || error.message === "SEARCH_CHANGED"))
+          temporaryProviderError(error) ||
+          (error instanceof Error && error.message === "SEARCH_CHANGED")
         )
           throw error;
       }
@@ -1610,7 +1761,7 @@ export class BookAcquisition {
     if (!mirrors.length) throw Error("PROVIDER_REFUSED");
     const available: BookMirror[] = [];
     let skippedMega = false;
-    for (const mirror of mirrors.slice(0, 20)) {
+    for (const mirror of mirrors.slice(0, MAX_MIRROR_ATTEMPTS)) {
       if (
         mirror.kind === "link" &&
         mirror.provider === "mega" &&
@@ -1631,22 +1782,51 @@ export class BookAcquisition {
     ];
     if (!ordered.length) throw Error(skippedMega ? "MEGA_CONFIG" : "PROVIDER_REFUSED");
     let last: unknown;
+    let temporary: Error | undefined;
+    const skippedHosts = new Set<string>();
+    const rememberTemporary = (error: Error) => {
+      if (
+        !temporary ||
+        (providerRetryAfter(error) ?? 0) > (providerRetryAfter(temporary) ?? 0)
+      )
+        temporary = error;
+    };
+    const failHost = (host: string | undefined, error: Error) => {
+      if (host) (error as ProviderError).host = host;
+      if (temporaryProviderError(error)) {
+        if (host) skippedHosts.add(host);
+        rememberTemporary(error);
+      }
+      last = error;
+    };
     for (const raw of ordered) {
       signal.throwIfAborted();
+      const rawHost = hostKeyForMirror(raw);
+      if (rawHost && skippedHosts.has(rawHost)) {
+        last = temporary ?? last;
+        continue;
+      }
       let mirror: BookMirror | undefined;
       try {
+        if (rawHost) await this.reserveHost(request, rawHost);
         mirror = await this.resolveGetComicsMirror(raw, signal);
       } catch (error) {
         if (signal.aborted) throw error;
-        if (error instanceof Error && error.message === "RATE_LIMIT") throw error;
-        last = error;
+        if (error instanceof Error) failHost(rawHost, error);
+        else last = error;
         continue;
       }
       if (!mirror) {
         last = Error("PROVIDER_REFUSED");
         continue;
       }
+      const mirrorHost = hostKeyForMirror(mirror);
+      if (mirrorHost && skippedHosts.has(mirrorHost)) {
+        last = temporary ?? last;
+        continue;
+      }
       try {
+        if (mirrorHost && mirrorHost !== rawHost) await this.reserveHost(request, mirrorHost);
         if (mirror.kind === "pixeldrain") {
           return await this.downloadPixelDrain(
             { ...plan, source: "pixeldrain", ids: [mirror.id] },
@@ -1658,6 +1838,7 @@ export class BookAcquisition {
           signal,
           onProgress,
           ...(plan.sha256 ? { expectedSha256: plan.sha256 } : {}),
+          ...(this.resolver ? { resolver: this.resolver } : {}),
         });
         return downloaded;
       } catch (error) {
@@ -1669,7 +1850,6 @@ export class BookAcquisition {
               "CHECKSUM",
               "UNSAFE_PATH",
               "QUARANTINED",
-              "RATE_LIMIT",
               "PIXELDRAIN_AUTH",
               "PIXELDRAIN_QUOTA",
               "PIXELDRAIN_BUDGET",
@@ -1678,11 +1858,11 @@ export class BookAcquisition {
             ].includes(error.message)
           )
             throw error;
-        }
-        last = error;
+          failHost(mirrorHost ?? rawHost, error);
+        } else last = error;
       }
     }
-    throw last instanceof Error ? last : Error("TRANSFER_INTERRUPTED");
+    throw temporary ?? (last instanceof Error ? last : Error("TRANSFER_INTERRUPTED"));
   }
 
   private async quarantine(hash: string, data: Buffer) {
@@ -1727,10 +1907,12 @@ export class BookAcquisition {
       english = true;
     }
     const number = plan.volume?.number ?? plan.unit;
+    const collection = plan.volume !== undefined;
     const oneShot =
       plan.volume !== undefined &&
       plan.volume.first === plan.volume.last &&
       plan.volume.number === 1;
+    const processingDir = await this.storage.dir(["Processing"]);
     let normalized: Buffer;
     try {
       let input = data;
@@ -1765,10 +1947,15 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      normalized = await normalizeBook(input, title, number, english, { oneShot });
+      normalized = await normalizeBook(input, title, number, english, {
+        oneShot,
+        collection,
+        processingDir,
+      });
     } catch (e) {
-      await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
+      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw e;
+      await this.quarantine(originalHash, data);
       throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
     }
     if (normalized.length < 1) {
@@ -1804,6 +1991,7 @@ export class BookAcquisition {
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);
     } else if (plan.source === "pixeldrain" || plan.source === "getcomics") {
+      if (await this.retryGate(job)) return "pending";
       const cancel = new AbortController();
       let running = false;
       let received = 0;
@@ -1821,11 +2009,17 @@ export class BookAcquisition {
       }, 1500);
       try {
         if (plan.source === "getcomics") {
-          downloaded = await this.downloadGetComics(plan, cancel.signal, (n) => {
-            received = n;
-          });
+          downloaded = await this.downloadGetComics(
+            plan,
+            cancel.signal,
+            (n) => {
+              received = n;
+            },
+            job.request,
+          );
         } else {
           try {
+            await this.reserveHost(job.request, "pixeldrain");
             downloaded = await this.downloadPixelDrain(plan, cancel.signal, (n) => {
               received = n;
             });
@@ -1845,11 +2039,18 @@ export class BookAcquisition {
               (n) => {
                 received = n;
               },
+              job.request,
             );
           }
         }
       } catch (e) {
+        clearInterval(timer);
         if (cancel.signal.aborted && cancel.signal.reason instanceof Error) throw cancel.signal.reason;
+        if (temporaryProviderError(e)) {
+          if (!(e as ProviderError).host)
+            (e as ProviderError).host = plan.source === "pixeldrain" ? "pixeldrain" : "getcomics";
+          return await this.handleTemporary(job, e);
+        }
         throw e;
       } finally {
         clearInterval(timer);
