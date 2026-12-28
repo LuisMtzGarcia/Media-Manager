@@ -201,7 +201,7 @@ export class Acquisition implements Transport {
     if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
     if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.qb.start(this.storage, v.hash, wanted, active);
+      if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
     } else if (!confirmed) {
       if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
       if (!(await active())) throw Error("SEARCH_CHANGED");

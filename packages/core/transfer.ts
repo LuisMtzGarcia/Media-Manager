@@ -598,11 +598,20 @@ export class QBittorrent {
     await this.managed(storage, hash);
     await this.call("stop", new URLSearchParams({ hashes: hash }));
   }
-  async start(storage: Storage, hash: string, wanted: number[], active?: () => Promise<boolean>) {
+  async start(
+    storage: Storage,
+    hash: string,
+    wanted: number[],
+    active?: () => Promise<boolean>,
+  ): Promise<"started" | "pending"> {
     await this.selection(storage, hash, wanted, active);
     // qBittorrent may still report the completed previous selection while it updates priorities.
+    let lastState = "";
+    let lastFiles: { index: number; priority: number }[] = [];
     for (let i = 0; i < 20; i++) {
       const { t, files } = await this.managed(storage, hash);
+      lastState = String(t.state ?? "");
+      lastFiles = files;
       if (
         (t.state === "stoppedDL" || t.state === "stoppedUP") &&
         wanted.every((n) => files.some((f) => f.index === n)) &&
@@ -610,7 +619,7 @@ export class QBittorrent {
       ) {
         if (active && !(await active())) throw Error("SEARCH_CHANGED");
         await this.call("start", new URLSearchParams({ hashes: hash }), active);
-        return;
+        return "started";
       }
       if (
         !["stoppedUP", "stoppedDL", "checkingResumeData", "checkingDL", "checkingUP"].includes(t.state)
@@ -618,6 +627,11 @@ export class QBittorrent {
         break;
       await wait(250);
     }
+    if (
+      /^checking(?:ResumeData|DL|UP)$/.test(lastState) &&
+      wanted.every((n) => lastFiles.some((f) => f.index === n))
+    )
+      return "pending";
     throw Error("SELECTION_NOT_CONFIRMED");
   }
   async selection(

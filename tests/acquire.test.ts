@@ -664,6 +664,28 @@ test("bind never revives stopped or failed acquisition steps", async () => {
   }
 });
 
+test("slow resume-data checking stays pending without marking downloading", async () => {
+  const fixture = syntheticMovieFixture();
+  const { title, movie, virtualFiles } = fixture;
+  const files: TorrentFile[] = [
+    { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 0.5 },
+  ];
+  const job: Job = { ...fixture.job, state: "planned", progress: 0, started: new Date(0) };
+  const { state, durable } = syntheticDurableState(job, title);
+  durable.steps[0].state = "planned";
+  const { storage } = syntheticStorage(fixture);
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL" }, files }),
+    start: async () => "pending",
+    stop: async () => undefined,
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  await withSyntheticRuntime(virtualFiles, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.equal(durable.steps[0].state, "planned");
+  });
+});
+
 test("completed torrent checksum mismatch never binds or mutates the durable asset", async () => {
   for (const corrupt of ["hash", "bytes"] as const) {
     const fixture = syntheticMovieFixture();
