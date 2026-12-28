@@ -1632,6 +1632,30 @@ test("live mode preserves a not-yet-listening process during its startup grace p
   assert.ok(scenario.processes.some((p) => p.id === 100));
 });
 
+test("live mode preserves a young unhealthy listener process during its startup grace period", () => {
+  const recent = new Date().toISOString();
+  const scenario = runScenario({
+    initialProcesses: [
+      {
+        id: 100,
+        path: executable,
+        commandLine: defaultScenario().commandLine,
+        startIdentity: recent,
+      },
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+    initialPidText: `100\n${recent}`,
+    probeFailures: 3,
+    attempts: 3,
+    delay: 10,
+  });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /startup grace period/i);
+  assert.equal(scenario.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(scenario.pidFile.value, 100);
+  assert.ok(scenario.processes.some((p) => p.id === 100));
+});
+
 test("missing or unparseable start time is not owned and a refused stop keeps the PID file", () => {
   const unparseable = runScenario({
     initialProcesses: [

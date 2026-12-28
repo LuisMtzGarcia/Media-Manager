@@ -1570,6 +1570,27 @@ function Exit-RecoveryLock {
     try{$Mutex.Dispose()}catch{}
 }
 
+function Assert-RecoveryStartupGrace {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][int]$ProcessId,
+        [AllowNull()][AllowEmptyString()][string]$StartIdentity,
+        [int]$StartupAttempts,
+        [int]$StartupDelayMilliseconds,
+        [switch]$Rehearsal
+    )
+    if($Rehearsal){return}
+    $startTime=ConvertTo-RecoveryStartTime $StartIdentity
+    if($null -eq $startTime){
+        throw "$Name existing process $ProcessId has a missing or unparseable start time; preserving existing process"
+    }
+    $graceSeconds=[Math]::Max(60,[Math]::Ceiling(($StartupAttempts*$StartupDelayMilliseconds)/1000))
+    $ageSeconds=([DateTimeOffset]::UtcNow-$startTime.ToUniversalTime()).TotalSeconds
+    if($ageSeconds -lt $graceSeconds){
+        throw "$Name existing process $ProcessId is within its startup grace period ($([Math]::Floor($ageSeconds))s of ${graceSeconds}s); preserving existing process"
+    }
+}
+
 function Start-RecoveryService {
     [CmdletBinding()]
     param(
@@ -1701,6 +1722,7 @@ function Start-RecoveryService {
                     if(-not $ownership.Owned){
                         throw "$Name existing process $ownerId failed health check ($detail) and ownership is unproven ($($ownership.Reason)); preserving existing process"
                     }
+                    Assert-RecoveryStartupGrace -Name $Name -ProcessId $ownerId -StartIdentity $ownerStart -StartupAttempts $StartupAttempts -StartupDelayMilliseconds $StartupDelayMilliseconds -Rehearsal:$rehearsal
                     $stopResult=Stop-RecoveryService -ProcessId $ownerId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $ownerStart -Port $Port
                     if(!$stopResult.Gone -or $stopResult.Preserved){
                         throw "$Name unhealthy managed process $ownerId could not be stopped safely; preserving existing process"
@@ -1790,14 +1812,7 @@ function Start-RecoveryService {
                             throw "$Name existing process $existingId ownership is unproven ($($ownership.Reason)); preserving existing process"
                         }
                     }else{
-                        if(-not $rehearsal){
-                            $startTime=ConvertTo-RecoveryStartTime $ownership.StartIdentity
-                            $graceSeconds=[Math]::Max(60,[Math]::Ceiling(($StartupAttempts*$StartupDelayMilliseconds)/1000))
-                            $ageSeconds=([DateTimeOffset]::UtcNow-$startTime.ToUniversalTime()).TotalSeconds
-                            if($ageSeconds -lt $graceSeconds){
-                                throw "$Name existing process $existingId is within its startup grace period ($([Math]::Floor($ageSeconds))s of ${graceSeconds}s); preserving existing process"
-                            }
-                        }
+                        Assert-RecoveryStartupGrace -Name $Name -ProcessId $existingId -StartIdentity $ownership.StartIdentity -StartupAttempts $StartupAttempts -StartupDelayMilliseconds $StartupDelayMilliseconds -Rehearsal:$rehearsal
                         $stopResult=Stop-RecoveryService -ProcessId $existingId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $ownership.StartIdentity -Port $Port
                         if(!$stopResult.Gone -or $stopResult.Preserved){
                             throw "$Name unhealthy managed process $existingId could not be stopped safely; preserving existing process"
