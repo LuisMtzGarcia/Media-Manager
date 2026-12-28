@@ -8,8 +8,9 @@ import { parse } from "parse5";
 import { attr, walk } from "./html";
 import { megaClient } from "./mega";
 import { bounded } from "./providers";
-import { capacity, component, type Storage } from "./storage";
-import { digest } from "./state";
+import { component, type Storage } from "./storage";
+import { digest, type State } from "./state";
+import { ensureDownloadSpace, unknownDownloadLimit } from "./space";
 
 // GetComics lists several download hosts. PixelDrain keeps its dedicated
 // budgeted path; these descriptors cover every other host or direct link the
@@ -615,7 +616,7 @@ async function megaPublicLink(storage: Storage, url: string, signal: AbortSignal
   const path = join(dir, name);
   const stat = await lstat(path);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw Error("BAD_MANIFEST");
-  return readFile(path);
+  return { data: await readFile(path), path };
 }
 
 function bookMagic(data: Buffer) {
@@ -864,11 +865,18 @@ export async function downloadBookMirrorLink(
     onProgress?: (n: number) => void;
     expectedSha256?: string;
     resolver?: (host: string) => Promise<string[]>;
+    state?: State;
+    asset?: string;
   },
 ): Promise<BookMirrorDownload> {
   const onProgress = options.onProgress ?? (() => undefined);
   if (mirror.provider === "mega") {
-    const data = await megaPublicLink(storage, mirror.url, options.signal);
+    const limit = await unknownDownloadLimit(storage, options.state, {
+      ...(options.asset ? { excludeAsset: options.asset } : {}),
+    });
+    const downloaded = await megaPublicLink(storage, mirror.url, options.signal);
+    const data = downloaded.data;
+    if (data.length > limit) throw Error("LOW_SPACE");
     const magic = bookMagic(data);
     if (!magic) throw magicError(data);
     if (options.expectedSha256 !== undefined) {
@@ -876,18 +884,12 @@ export async function downloadBookMirrorLink(
         throw Error("CHECKSUM");
     }
     onProgress(data.length);
-    return magic === "rar"
-      ? {
-          data,
-          bytes: data.length,
-          path: await storage.publish(
-            ["Downloads", "Incomplete"],
-            digest(data) + ".cbr",
-            data,
-          ),
-          cbr: true,
-        }
-      : { data, bytes: data.length };
+    return {
+      data,
+      bytes: data.length,
+      path: downloaded.path,
+      ...(magic === "rar" ? { cbr: true } : {}),
+    };
   }
   const dir = await storage.dir(["Downloads", "Incomplete"]);
   const baseKey = partialBaseKey(mirror, options.expectedSha256);
@@ -957,8 +959,13 @@ export async function downloadBookMirrorLink(
           throw Error("RANGE_MISMATCH");
         }
       }
-      capacity((await storage.verify()).free, total * 3);
       const partial = resume;
+      await ensureDownloadSpace(
+        storage,
+        options.state,
+        Math.max(0, total - partial.size),
+        { ...(options.asset ? { excludeAsset: options.asset } : {}) },
+      );
       const count = await writeStream(
         partial.path,
         "a+",
@@ -991,7 +998,9 @@ export async function downloadBookMirrorLink(
     const total = declaredLength(response);
     let limit: number | undefined;
     if (total !== undefined) {
-      capacity((await storage.verify()).free, total * 3);
+      await ensureDownloadSpace(storage, options.state, total, {
+        ...(options.asset ? { excludeAsset: options.asset } : {}),
+      });
       const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
       if (legacy) {
         await discard(response);
@@ -999,12 +1008,9 @@ export async function downloadBookMirrorLink(
         return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
       }
     } else {
-      const free = (await storage.verify()).free;
-      capacity(free, 0);
-      const minFree = Number(process.env.MIN_FREE_GIB ?? 20) * 2 ** 30;
-      const safe = free - minFree;
-      if (!Number.isSafeInteger(safe) || safe < 1) throw Error("LOW_SPACE");
-      limit = Math.min(128 * 2 ** 30, safe);
+      limit = await unknownDownloadLimit(storage, options.state, {
+        ...(options.asset ? { excludeAsset: options.asset } : {}),
+      });
     }
     const validator = responseValidator(response);
     const token = total === undefined ? undefined : partialToken(validator, options.expectedSha256);

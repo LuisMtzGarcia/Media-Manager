@@ -1,4 +1,5 @@
-import { capacity, component, Storage } from "./storage";
+import { component, Storage } from "./storage";
+import { ensureDownloadSpace } from "./space";
 import {
   APP_STOPPED,
   explicitPackSelection,
@@ -367,9 +368,9 @@ function waitingProgress(files: readonly StageFile[]) {
 }
 
 export function stagingError(error: unknown) {
-  return error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
-    ? error.message
-    : "STAGING_FAILED";
+  if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)) return error.message;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Z_]{3,40}$/.test(code) ? code : "STAGING_FAILED";
 }
 
 export class Staging {
@@ -606,8 +607,9 @@ export class Staging {
           return;
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        const disk = await this.storage.verify();
-        capacity(disk.free, totalSize * 2);
+        await ensureDownloadSpace(this.storage, this.state, Math.max(0, totalSize - bytesOf()), {
+          excludeAsset: row.asset,
+        });
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
         if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         await this.transitionToDownload(row, bytesOf());
@@ -653,8 +655,9 @@ export class Staging {
           return;
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        const disk = await this.storage.verify();
-        capacity(disk.free, totalSize * 2);
+        await ensureDownloadSpace(this.storage, this.state, Math.max(0, totalSize - bytes), {
+          excludeAsset: row.asset,
+        });
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
         if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         await this.updateProgress(row, bytes);
@@ -713,6 +716,8 @@ export class Staging {
       } catch (e) {
         const code = stagingError(e);
         if (code === "SEARCH_CHANGED") await this.stopManaged(row, code);
+        else if (code === "LOW_SPACE")
+          await this.setActiveError(row, e instanceof Error ? e.message : code);
         else await this.fail(row, code);
       }
     }

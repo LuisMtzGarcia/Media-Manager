@@ -1361,7 +1361,7 @@ class MemoryDB {
 
     if (
       lower.startsWith(
-        "select hash,source_name,size_bytes,evidence,volume_number from sources where asset=$1",
+        "select hash,source_name,size_bytes,evidence,volume_number,moved_to from sources where asset=$1",
       )
     ) {
       const source = this.sources.find((row) => row.asset === String(p[0]));
@@ -1374,6 +1374,7 @@ class MemoryDB {
                 size_bytes: source.size_bytes,
                 evidence: this.clone(source.evidence),
                 volume_number: source.volume_number,
+                moved_to: null,
               },
             ],
             1,
@@ -1948,7 +1949,33 @@ class MemoryStorage {
     const data = this.files.get(src);
     if (!data || data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
     this.files.set(path, Buffer.from(data));
+    this.files.delete(src);
     this.large.push({ parts: [...parts], name, path, hash });
+    return path;
+  }
+  async moveFileTo(
+    parts: string[],
+    name: string,
+    sourcePath: string,
+    bytes: number,
+    hash: string,
+  ) {
+    if (this.offline) throw Error("VOLUME_OFFLINE");
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw Error("CHECKSUM");
+    this.assertPart(name);
+    const path = join(await this.dir(parts, true), name);
+    const existing = this.files.get(path);
+    if (existing) {
+      if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+      return path;
+    }
+    const data = this.files.get(sourcePath);
+    if (!data || data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
+    this.files.set(path, Buffer.from(data));
+    this.files.delete(sourcePath);
+    if (name.endsWith(".cbz"))
+      this.published.push({ parts: [...parts], name, path, bytes: Buffer.from(data) });
+    else this.large.push({ parts: [...parts], name, path, hash });
     return path;
   }
 }

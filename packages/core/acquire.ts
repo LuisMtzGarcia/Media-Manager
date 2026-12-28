@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFile, unlink } from "node:fs/promises";
 import {
   APP_STOPPED,
   authorizedBook,
@@ -16,7 +16,9 @@ import {
 import { ACTIVE_TRANSFER_SQL, LONG_STALL_MS, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
-import { capacity, fileHash, Storage } from "./storage";
+import { fileHash, Storage } from "./storage";
+import { ensureDownloadSpace } from "./space";
+import { DbMoveJournal } from "./import-move";
 import { bind } from "./intake";
 import { prepareArchive } from "./archives";
 import { BookAcquisition, isBookPlan } from "./book-acquisition";
@@ -159,6 +161,15 @@ export class Acquisition implements Transport {
       [job.asset, code, job.request, job.key, job.revision],
     );
   }
+  private async space(job: Job, needed: number) {
+    try {
+      await ensureDownloadSpace(this.storage, this.state, needed, { excludeAsset: job.asset });
+    } catch (error) {
+      if (error instanceof Error && (error as { code?: string }).code === "LOW_SPACE")
+        await this.markError(job, error.message);
+      throw error;
+    }
+  }
   private async resume(job: Job, bytes: number) {
     await this.state.pool.query(
       "update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
@@ -285,17 +296,66 @@ export class Acquisition implements Transport {
     const bytes = Math.floor((target.progress ?? 0) * target.size);
     if (target.progress === 1) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
+      const otherSelectedIncomplete = files.some(
+        (file) =>
+          file.index !== target.index && file.priority > 0 && (file.progress ?? 0) < 1,
+      );
+      if (otherSelectedIncomplete) {
+        await this.markError(job, "TORRENT_PACK_PENDING");
+        return;
+      }
       const wantedComplete = wanted.every((index) => {
         const file = files.find((item) => item.index === index);
         return file?.progress === 1;
       });
       if (!episodes || wantedComplete) await this.stopHash(v.hash);
+      const stopped = await this.qb
+        .managed(this.storage, v.hash)
+        .catch((e) => {
+          if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
+          throw e;
+        });
+      if (stopped) {
+        const state = String(stopped.t?.state ?? "");
+        if (
+          !["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(state) ||
+          /^(?:uploading|stalledUP|queuedUP|forcedUP)$/i.test(state)
+        ) {
+          await this.markError(job, "TORRENT_SEEDING");
+          return;
+        }
+      }
       const parts = target.path.split("/"),
         source = parts.pop();
       if (!source) throw Error("BAD_MANIFEST");
       const ext = g.archive?.format ?? (["comic", "manga"].includes(g.kind) ? "cbz" : "mkv");
       const name = g.sha256 + "." + ext;
-      await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
+      await this.storage.publishLarge(
+        ["Downloads", "Complete"],
+        name,
+        source,
+        g.bytes,
+        g.sha256,
+        parts,
+        { journal: new DbMoveJournal(this.state), asset: job.asset },
+      );
+      let otherSelectedRemain = false;
+      for (const file of files) {
+        if (file.index === target.index || file.priority <= 0) continue;
+        const otherParts = file.name.replaceAll("\\", "/").split("/");
+        const otherLeaf = otherParts.pop();
+        if (!otherLeaf) continue;
+        try {
+          await this.storage.staged(["Downloads", "Incomplete", ...otherParts], otherLeaf);
+          otherSelectedRemain = true;
+          break;
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "";
+          if (code === "VOLUME_OFFLINE") throw error;
+        }
+      }
+      if (!otherSelectedRemain && typeof this.qb.forget === "function")
+        await this.qb.forget(this.storage, v.hash);
       return name;
     }
     const stopped = ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(String(t.state));
@@ -308,6 +368,14 @@ export class Acquisition implements Transport {
         (job.state === "staging" && files.length > 0);
       if (appStartable) {
         if (!(await active())) throw Error("SEARCH_CHANGED");
+        const remaining = files
+          .filter((file) => wanted.includes(file.index))
+          .reduce(
+            (sum, file) =>
+              sum + Math.max(0, file.size - Math.floor((file.progress ?? 0) * file.size)),
+            0,
+          );
+        await this.space(job, remaining);
         if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
       } else {
         if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
@@ -341,12 +409,11 @@ export class Acquisition implements Transport {
     if (isBookPlan(selected)) return this.books.transfer(job, active);
     const g = selected,
       v = g.via;
-    const { free } = await this.storage.verify();
-    capacity(free, g.bytes * 3 + (g.archive ? 192 * 1024 ** 2 : 0));
     let name: string | undefined;
     if (v.type === "local") name = v.file;
     else if (v.type === "torrent") name = await this.torrent(job, v, active);
     else {
+      await this.space(job, g.bytes + (g.archive ? 192 * 1024 ** 2 : 0));
       const cancel = new AbortController();
       let running = false,
         received = 0;
@@ -365,7 +432,15 @@ export class Acquisition implements Transport {
       try {
         const path =
           v.type === "mega"
-            ? await megaBook(this.storage, v.path, g.sha256, g.bytes, cancel.signal)
+            ? await megaBook(
+                this.storage,
+                v.path,
+                g.sha256,
+                g.bytes,
+                cancel.signal,
+                this.state,
+                job.asset,
+              )
             : await authorizedBook(
                 this.state,
                 this.storage,
@@ -377,6 +452,7 @@ export class Acquisition implements Transport {
                   received = n;
                 },
                 g.archive?.format,
+                job.asset,
               );
         name = basename(path);
       } finally {
@@ -389,6 +465,7 @@ export class Acquisition implements Transport {
     const src = await this.storage.intake(name);
     if (src.bytes !== g.bytes || (await fileHash(src.path)) !== g.sha256) throw Error("CHECKSUM");
     let hash = g.sha256;
+    let originalName: string | undefined;
     if (g.archive) {
       const title = (await this.state.pool.query("select data from titles where id=$1", [g.title]))
         .rows[0].data;
@@ -399,6 +476,7 @@ export class Acquisition implements Transport {
         throw e;
       });
       hash = digest(data);
+      originalName = name;
       name = basename(await this.storage.publish(["Downloads", "Complete"], hash + ".cbz", data));
     }
     if (!(await active())) throw Error("SEARCH_CHANGED");
@@ -411,6 +489,10 @@ export class Acquisition implements Transport {
       identity: g.issuer ? v.type + "/" + g.issuer : undefined,
       hash: v.type === "torrent" ? v.hash : undefined,
     });
+    if (originalName && originalName !== name) {
+      const original = await this.storage.intake(originalName).catch(() => null);
+      if (original) await unlink(original.path).catch(() => undefined);
+    }
     return "bound";
   }
 }

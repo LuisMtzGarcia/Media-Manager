@@ -4,6 +4,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
+import { ensureDownloadSpace } from "./space";
+import { DbMoveJournal } from "./import-move";
 import { releases } from "./listings";
 import { inspectBook } from "./books";
 import { bounded } from "./providers";
@@ -357,6 +359,7 @@ export async function authorizedBook(
   signal: AbortSignal,
   onProgress: (n: number) => void,
   archive?: "zip" | "rar" | "cbr",
+  asset?: string,
 ) {
   if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isSafeInteger(total) || total < 1)
     throw Error("BAD_MANIFEST");
@@ -371,7 +374,9 @@ export async function authorizedBook(
       return null;
     });
     if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1)) throw Error("UNSAFE_PATH");
-    capacity((await storage.verify()).free, total * 3);
+    await ensureDownloadSpace(storage, state, Math.max(0, total - (st?.size ?? 0)), {
+      ...(asset ? { excludeAsset: asset } : {}),
+    });
     const partBytes = async () =>
       lstat(part)
         .then((value) => value.size)
@@ -472,7 +477,14 @@ export async function authorizedBook(
         await unlink(part).catch(() => undefined);
       throw Error("QUARANTINED");
     }
-    return storage.publish(["Downloads", "Complete"], hash + "." + (archive ?? "cbz"), data);
+    return storage.moveFileTo(
+      ["Downloads", "Complete"],
+      hash + "." + (archive ?? "cbz"),
+      part,
+      total,
+      hash,
+      { journal: new DbMoveJournal(state), ...(asset ? { asset } : {}) },
+    );
   } finally {
     db.release(true);
   }
@@ -776,6 +788,10 @@ export class QBittorrent {
     await this.managed(storage, hash);
     await this.call("stop", new URLSearchParams({ hashes: hash }));
   }
+  async forget(storage: Storage, hash: string) {
+    await this.managed(storage, hash);
+    await this.call("delete", new URLSearchParams({ hashes: hash, deleteFiles: "false" }));
+  }
   async start(
     storage: Storage,
     hash: string,
@@ -830,7 +846,18 @@ export class QBittorrent {
     if (!["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(t.state))
       throw Error("STOP_REQUIRED");
     const pick = selectPack(files, wanted);
-    capacity((await storage.verify()).free, pick.bytes * 2);
+    const remaining = files
+      .filter((file) => wanted.includes(file.index))
+      .reduce(
+        (sum, file) =>
+          sum +
+          Math.max(
+            0,
+            file.size - Math.floor((file.progress ?? 0) * file.size),
+          ),
+        0,
+      );
+    capacity((await storage.verify()).free, remaining);
     if (pick.unwanted)
       await this.call(
         "filePrio",

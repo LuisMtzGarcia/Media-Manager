@@ -2,9 +2,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import { lstat, readFile } from "node:fs/promises";
-import { component, capacity, type Storage } from "./storage";
+import { component, type Storage } from "./storage";
 import { inspectBook } from "./books";
-import { digest } from "./state";
+import { digest, type State } from "./state";
+import { ensureDownloadSpace } from "./space";
+import { DbMoveJournal } from "./import-move";
 export async function megaClient(): Promise<string | undefined> {
   if (!process.env.LOCALAPPDATA) return;
   const exe = join(process.env.LOCALAPPDATA, "MEGAcmd", "MegaClient.exe");
@@ -33,6 +35,8 @@ export async function megaBook(
   expected: string,
   size: number,
   signal?: AbortSignal,
+  state?: State,
+  asset?: string,
 ) {
   const name = megaPath(remote);
   if (
@@ -44,7 +48,7 @@ export async function megaBook(
     throw Error("BAD_MANIFEST");
   const exe = await megaClient();
   if (!exe) throw Error("MEGA_CONFIG");
-  capacity((await storage.verify()).free, size * 3);
+  await ensureDownloadSpace(storage, state, size, { ...(asset ? { excludeAsset: asset } : {}) });
   const parts = ["Downloads", "Incomplete", crypto.randomUUID()];
   const dir = await storage.dir(parts, true);
   await promisify(execFile)(exe, ["get", remote, dir], {
@@ -65,5 +69,15 @@ export async function megaBook(
     await storage.publish(["Quarantine"], digest(bytes) + ".blocked", bytes);
     throw Error("QUARANTINED");
   }
-  return storage.publish(["Downloads", "Complete"], expected + ".cbz", bytes);
+  return storage.moveFileTo(
+    ["Downloads", "Complete"],
+    expected + ".cbz",
+    path,
+    size,
+    expected,
+    {
+      ...(state ? { journal: new DbMoveJournal(state) } : {}),
+      ...(asset ? { asset } : {}),
+    },
+  );
 }

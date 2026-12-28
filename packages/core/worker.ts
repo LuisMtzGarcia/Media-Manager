@@ -23,6 +23,7 @@ import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
+import { DbMoveJournal } from "./import-move";
 import { Komga, type Library } from "./komga";
 import { ensureSeriesPoster, FileSeriesArtLedger, type SeriesArtDeps } from "./series-art";
 import {
@@ -144,13 +145,13 @@ export class Pipeline {
 
       const source = (
         await db.query<Authorized>(
-          "select hash,source_name,size_bytes,evidence,volume_number from sources where asset=$1",
+          "select hash,source_name,size_bytes,evidence,volume_number,moved_to from sources where asset=$1",
           [id],
         )
       ).rows[0];
       if (!t.generated && !source && !isXkcd(t)) throw Error("NEEDS_SOURCE");
       const published = a.filename && a.hash && a.report;
-      const needed = published ? 0 : source ? Number(source.size_bytes) * 2 + reserve : reserve;
+      const needed = published ? 0 : reserve;
       const space = await this.storage.verify();
       if (!published)
         await this.state.tx(async (c) => {
@@ -190,7 +191,10 @@ export class Pipeline {
             bytes: Number(a.bytes),
           }
         : source
-          ? await prepare(this.storage, a, source, true)
+          ? await prepare(this.storage, a, source, true, {
+              journal: new DbMoveJournal(this.state),
+              asset: id,
+            })
           : video
             ? await generateVideo(this.storage, a.season, a.unit)
             : await (async () => {

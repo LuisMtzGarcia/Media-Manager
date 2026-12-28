@@ -33,6 +33,7 @@ import type { Hit } from "./selection";
 import { type State } from "./state";
 import { component, Storage, verifiedFileHash } from "./storage";
 import { QBittorrent } from "./transfer";
+import { DbMoveJournal, reconcileImportMoves } from "./import-move";
 
 export const POST_TRANSFER = {
   pending: "pending",
@@ -94,6 +95,7 @@ type Row = {
   post_request: string | null;
   post_key: string | null;
   post_subtitle_probe: string | null;
+  post_moved_to: string | null;
 };
 
 type SweepRow = {
@@ -126,6 +128,7 @@ type Post = {
   hash: string | null;
   evidence: Partial<EvidenceDoc> | null;
   subtitleProbe: string | null;
+  movedTo: string | null;
 };
 
 type Technical = {
@@ -213,7 +216,7 @@ const SELECT_FIELDS = `select a.asset as asset,a.request as request,a.key as key
   pt.state as post_state,pt.path as post_path,pt.file_index as post_index,
   pt.bytes as post_bytes,pt.hash as post_hash,pt.evidence as post_evidence,
   pt.error as post_error,pt.revision as post_revision,pt.request as post_request,
-  pt.key as post_key,pt.subtitle_probe as post_subtitle_probe
+  pt.key as post_key,pt.subtitle_probe as post_subtitle_probe,pt.moved_to as post_moved_to
 from acquisition_steps a
 join searches s on s.request=a.request
 join requests r on r.id=s.request
@@ -385,6 +388,7 @@ export class PostTransfer {
       hash: row.post_hash,
       evidence: row.post_evidence,
       subtitleProbe: row.post_subtitle_probe,
+      movedTo: row.post_moved_to ?? null,
     };
   }
 
@@ -675,8 +679,16 @@ export class PostTransfer {
       } catch (e) {
         const code = errorCode(e, "IDENTITY_REVIEW");
         if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
-        if (code === "ENOENT") throw error;
-        throw new HoldError("IDENTITY_REVIEW", "published copy unavailable");
+        if (code === "ENOENT" && post.movedTo) {
+          try {
+            complete = await this.storage.existing(post.movedTo);
+          } catch (movedError) {
+            const movedCode = errorCode(movedError, "IDENTITY_REVIEW");
+            if (movedCode === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
+            throw error;
+          }
+        } else if (code === "ENOENT") throw error;
+        else throw new HoldError("IDENTITY_REVIEW", "published copy unavailable");
       }
       if (complete.bytes !== selection.bytes)
         throw new HoldError("CHECKSUM", "published copy size differs from recorded evidence");
@@ -806,7 +818,7 @@ export class PostTransfer {
   private async reset(row: Row, post: Post) {
     await dismissPostAlerts(this.state, row.asset);
     await this.state.pool.query(
-      "update post_transfers set request=$2,key=$3,revision=$4,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,changed=now(),measured_at=null,handed_at=null where asset=$1",
+      "update post_transfers set request=$2,key=$3,revision=$4,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,moved_to=null,changed=now(),measured_at=null,handed_at=null where asset=$1",
       [row.asset, row.request, row.key, row.revision],
     );
     Object.assign(post, {
@@ -820,6 +832,7 @@ export class PostTransfer {
       hash: null,
       evidence: null,
       subtitleProbe: null,
+      movedTo: null,
     });
   }
 
@@ -832,7 +845,7 @@ export class PostTransfer {
       );
       if (!step.rowCount) return false;
       await db.query(
-        "update post_transfers set revision=$2,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,changed=now(),measured_at=null,handed_at=null where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
+        "update post_transfers set revision=$2,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,moved_to=null,changed=now(),measured_at=null,handed_at=null where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
         [row.asset, row.srevision, row.request, row.key],
       );
       return true;
@@ -848,6 +861,7 @@ export class PostTransfer {
       hash: null,
       evidence: null,
       subtitleProbe: null,
+      movedTo: null,
     });
   }
 
@@ -1264,10 +1278,19 @@ export class PostTransfer {
         selection.bytes,
         hash,
         parts,
+        { journal: new DbMoveJournal(this.state), asset: row.asset },
       );
     } catch (error) {
       const code = errorCode(error, "HANDOFF_FAILED");
-      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw new HoldError(code);
+      if (
+        code === "VOLUME_OFFLINE" ||
+        code === "LOW_SPACE" ||
+        code === "CROSS_VOLUME" ||
+        code === "MOVE_BOTH_EXIST" ||
+        code === "MOVE_MISSING" ||
+        code === "MOVE_TARGET_MISMATCH"
+      )
+        throw new HoldError(code);
       if (code === "CONFLICT") throw new HoldError("CONFLICT", "publication destination conflicts");
       if (code === "CHECKSUM") throw new HoldError("CHECKSUM", "staged copy checksum failed", true);
       if (code === "UNSAFE_FILE" || code === "UNSAFE_PATH" || code === "ENOENT")
@@ -1320,7 +1343,15 @@ export class PostTransfer {
         throw new HoldError("CHECKSUM", "verified ingestion checksum failed", true);
       if (code === "ENOENT" || code === "BAD_MANIFEST")
         throw new HoldError("SUBTITLE_REVIEW", "evidence or source unavailable");
-      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE" || code === "LOST")
+      if (
+        code === "VOLUME_OFFLINE" ||
+        code === "LOW_SPACE" ||
+        code === "LOST" ||
+        code === "CROSS_VOLUME" ||
+        code === "MOVE_BOTH_EXIST" ||
+        code === "MOVE_MISSING" ||
+        code === "MOVE_TARGET_MISMATCH"
+      )
         throw new HoldError(code);
       if (code === "HANDOFF_FAILED") throw new HoldError("HANDOFF_FAILED");
       if (
@@ -1401,6 +1432,7 @@ export class PostTransfer {
   }
 
   async reconcile() {
+    await reconcileImportMoves(this.state, this.storage);
     await this.releaseSubtitleEvidence();
     const rows = (await this.state.pool.query(SELECT_ROWS)).rows as Row[];
     for (const candidate of rows) {

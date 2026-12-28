@@ -4,7 +4,15 @@ import { z } from "zod";
 import type { Title } from "./catalog";
 import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
-import { boundedComponent, component, fileHash, verifiedFileHash, type Storage } from "./storage";
+import {
+  boundedComponent,
+  component,
+  fileHash,
+  rememberVerifiedHash,
+  verifiedFileHash,
+  type MoveJournal,
+  type Storage,
+} from "./storage";
 import { inspectVideo } from "./video";
 import { cues, language } from "./subtitles";
 import {
@@ -109,7 +117,19 @@ export type Authorized = {
   source_name: string;
   size_bytes: string;
   evidence: SubtitleEvidenceInput;
+  moved_to?: string | null;
 };
+async function sourceFile(storage: Storage, source: Authorized) {
+  try {
+    return await storage.intake(source.source_name);
+  } catch (error) {
+    const code =
+      (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : "");
+    if (code !== "ENOENT" && code !== "UNSAFE_FILE" && code !== "UNSAFE_PATH") throw error;
+    if (source.moved_to) return storage.existing(source.moved_to);
+    throw error;
+  }
+}
 export function videoPath(t: Title, season: number, unit: number) {
   const category = { tv: "TV Shows", movie: "Movies", anime: "Anime Shows", animeMovie: "Anime Movies" }[
     t.kind as "tv" | "movie" | "anime" | "animeMovie"
@@ -262,11 +282,15 @@ export async function prepare(
   a: Target,
   source: Authorized,
   publish: boolean,
-  options?: { requiredLanguages?: readonly RequiredLanguage[] },
+  options?: {
+    requiredLanguages?: readonly RequiredLanguage[];
+    journal?: MoveJournal;
+    asset?: string;
+  },
 ) {
   const t = a.data;
   const required = options?.requiredLanguages ?? requiredSubtitleLanguages();
-  const { path, bytes } = await storage.intake(source.source_name);
+  const { path, bytes } = await sourceFile(storage, source);
   if (bytes !== Number(source.size_bytes)) throw Error("CHECKSUM");
   if (t.kind === "comic" || t.kind === "manga") {
     const volumeBacked =
@@ -277,6 +301,7 @@ export async function prepare(
       throw Error("BAD_MANIFEST");
     const data = await readFile(path);
     if (digest(data) !== source.hash) throw Error("CHECKSUM");
+    await rememberVerifiedHash(path, source.hash);
     const { info, cover, pages } = await inspectBook(data, { mangaVolume: volumeBacked });
     const number = source.volume_number ?? a.unit;
     validateIdentity(t, number, info);
@@ -287,7 +312,12 @@ export async function prepare(
       hash: source.hash,
       bytes,
       report,
-      filename: publish ? await storage.publish(dest.parts, dest.name, data) : path,
+      filename: publish
+        ? await storage.moveFileTo(dest.parts, dest.name, path, bytes, source.hash, {
+            ...(options?.journal ? { journal: options.journal } : {}),
+            ...(options?.asset ? { asset: options.asset } : {}),
+          })
+        : path,
       subtitleEvidence: null,
     };
   }
@@ -352,13 +382,16 @@ export async function prepare(
   if (!movie && !report.ready) throw Error("SUBTITLE_REVIEW");
   if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
     throw Error("AUDIO_REVIEW");
-  const actual = publish ? await verifiedFileHash(path, true) : await verifiedFileHash(path);
+  const actual = await verifiedFileHash(path);
   if (actual !== source.hash) throw Error("CHECKSUM");
   const { parts, stem } = videoPath(t, a.season, a.unit);
   if (publish)
     for (const sub of subs) await storage.publish(parts, stem + "." + sub.tag + ".srt", sub.data);
   const filename = publish
-    ? await storage.publishLarge(parts, stem + ".mkv", source.source_name, bytes, source.hash)
+    ? await storage.moveFileTo(parts, stem + ".mkv", path, bytes, source.hash, {
+        ...(options?.journal ? { journal: options.journal } : {}),
+        ...(options?.asset ? { asset: options.asset } : {}),
+      })
     : path;
   return {
     hash: source.hash,

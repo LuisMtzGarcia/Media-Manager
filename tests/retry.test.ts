@@ -34,7 +34,11 @@ function processState(captured: unknown[][]) {
           ],
         };
       }
-      if (sql.startsWith("select hash,source_name,size_bytes,evidence,volume_number from sources")) {
+      if (
+        sql.startsWith(
+          "select hash,source_name,size_bytes,evidence,volume_number,moved_to from sources",
+        )
+      ) {
         return {
           rows: [
             {

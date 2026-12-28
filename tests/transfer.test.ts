@@ -10,7 +10,7 @@ import {
   type Source,
   QBittorrent,
 } from "../packages/core/transfer";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Storage } from "../packages/core/storage";
@@ -232,6 +232,12 @@ test("authorizedBook quarantines a complete corrupt partial and redownloads on r
         const path = join(root, ...parts, name);
         await mkdir(join(root, ...parts), { recursive: true });
         await writeFile(path, bytes);
+        return path;
+      },
+      moveFileTo: async (parts: string[], name: string, sourcePath: string) => {
+        const path = join(root, ...parts, name);
+        await mkdir(join(root, ...parts), { recursive: true });
+        await rename(sourcePath, path);
         return path;
       },
     } as unknown as Storage;

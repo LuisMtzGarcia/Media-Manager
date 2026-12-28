@@ -108,9 +108,13 @@ async function withVirtualFs(files: Map<string, Buffer>, fn: () => Promise<void>
     }
     return Readable.from([Buffer.from(data)]);
   });
+  const restoreUnlink = replacement(fspModule, "unlink", async (path: unknown) => {
+    if (!files.delete(String(path))) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+  });
   try {
     await fn();
   } finally {
+    restoreUnlink();
     restoreStream();
     restoreOpen();
     restoreLstat();
@@ -2269,7 +2273,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
 
     qbit.set({ state: "downloading", files: [{ ...file, priority: 1, progress: 1 }] });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
-    assert.deepEqual(qbit.calls.at(-1), ["stop", nyAAHash]);
+    assert.deepEqual(qbit.calls.at(-1), ["managed", nyAAHash]);
     assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
@@ -2287,8 +2291,9 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
       true,
     );
     assert.equal(
-      files.get(join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"))!.equals(book),
-      true,
+      files.has(join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz")),
+      false,
+      "the imported source is moved, not copied",
     );
     assert.equal(quarantine.length, 0);
     assert.deepEqual(fixture.approvals, [
@@ -2655,8 +2660,18 @@ test("single-file Nyaa request waits for the active owner and later continues", 
     });
     assert.equal(await first.transfer(refreshJob(firstJob, firstFixture), async () => true), "bound");
     assert.equal(firstFixture.step.state, "bound");
-    assert.equal(await second.transfer(refreshJob(secondJob, secondFixture), async () => true), "bound");
-    assert.equal(secondFixture.step.state, "bound");
+    const startsBefore = qbit.calls.filter(
+      (call) => Array.isArray(call) && call[0] === "start",
+    ).length;
+    await assert.rejects(
+      second.transfer(refreshJob(secondJob, secondFixture), async () => true),
+      /ENOENT/,
+    );
+    assert.equal(
+      qbit.calls.filter((call) => Array.isArray(call) && call[0] === "start").length,
+      startsBefore,
+      "the moved source is not re-downloaded",
+    );
   });
 });
 
@@ -3138,7 +3153,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
       ),
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
-    assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
+    assert.deepEqual(qbit.calls.at(-1), ["managed", packHash]);
     assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
@@ -3150,7 +3165,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
     );
     assert.notEqual(hash, originalHash);
     assert.equal(quarantine.length, 0);
-    assert.equal(files.get(join("virtual", "Downloads", "Incomplete", selectedName))!.equals(book), true);
+    assert.equal(files.has(join("virtual", "Downloads", "Incomplete", selectedName)), false);
     assert.equal(
       files.get(join("virtual", "Downloads", "Incomplete", priorName))!.equals(priorBytes),
       true,
@@ -3246,15 +3261,15 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
       ),
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
-    assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
+    assert.deepEqual(qbit.calls.at(-1), ["managed", packHash]);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
     assert.equal(fixture.sources[0][3], normalized.length);
     assert.deepEqual(published.map((item) => item.name), [hash + ".cbz"]);
     assert.equal(quarantine.length, 0);
     assert.equal(
-      files.get(join("virtual", "Downloads", "Incomplete", root, selectedLeaf))!.equals(book),
-      true,
+      files.has(join("virtual", "Downloads", "Incomplete", root, selectedLeaf)),
+      false,
     );
     assert.equal(
       files.get(join("virtual", "Downloads", "Incomplete", root, priorLeaf))!.equals(priorBytes),
@@ -3378,7 +3393,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
       ),
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
-    assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
+    assert.deepEqual(qbit.calls.at(-1), ["managed", packHash]);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
     assert.equal(fixture.sources[0][3], normalized.length);
@@ -3387,7 +3402,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
       [hash + ".cbz"],
     );
     assert.equal(quarantine.length, 0);
-    assert.equal(files.get(selectedPath)!.equals(book), true);
+    assert.equal(files.has(selectedPath), false);
     assert.equal(files.get(priorPath)!.equals(priorBytes), true);
     const info = await inspectBook(normalized);
     assert.equal(info.info.Number, 133);
@@ -4033,8 +4048,8 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     });
     assert.equal(await restarted.transfer(refreshJob(restartJob2, second), async () => true), "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Complete", hash2 + ".cbz"))!.equals(normalized2), true);
-    assert.equal(files.get(join("virtual", "Downloads", "Incomplete", file1))!.equals(book1), true);
-    assert.equal(files.get(join("virtual", "Downloads", "Incomplete", file2))!.equals(book2), true);
+    assert.equal(files.has(join("virtual", "Downloads", "Incomplete", file1)), false);
+    assert.equal(files.has(join("virtual", "Downloads", "Incomplete", file2)), false);
     assert.equal(files.get(join("virtual", "Downloads", "Incomplete", priorFile))!.equals(priorBytes), true);
     assert.ok(published.some((item) => item.name === hash1 + ".cbz"));
     assert.ok(published.some((item) => item.name === hash2 + ".cbz"));
@@ -4125,9 +4140,11 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(normalized),
       true,
     );
-    const part = [...files.keys()].find((path) => path.includes("Incomplete"));
-    assert.ok(part);
-    assert.equal(files.get(part)!.equals(book), true);
+    assert.equal(
+      [...files.keys()].some((path) => path.includes("Incomplete")),
+      false,
+      "the imported source is moved, not copied",
+    );
     assert.equal(quarantine.length, 0);
     assert.deepEqual(fixture.approvals, [
       [fixture.request, 1, fixture.key, "local", "comic", "getcomics/getcomics-uploader", null],
@@ -4587,9 +4604,11 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
       files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(expected),
       true,
     );
-    const part = [...files.keys()].find((path) => path.includes("Incomplete"));
-    assert.ok(part);
-    assert.equal(files.get(part)!.equals(raw), true);
+    assert.equal(
+      [...files.keys()].some((path) => path.includes("Incomplete")),
+      false,
+      "the imported source is moved, not copied",
+    );
     assert.equal(quarantine.length, 0);
     assert.deepEqual(fixture.approvals, [
       [fixture.request, 1, fixture.key, "local", "comic", "getcomics/Shan-Empire", null],
@@ -4691,7 +4710,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
       files.get(join("virtual", "Downloads", "Complete", hash + ".cbz"))!.equals(expected),
       true,
     );
-    assert.equal(files.get(path)!.equals(raw), true);
+    assert.equal(files.has(path), false, "the imported source is moved, not copied");
     assert.equal(quarantine.length, 0);
     const inspected = await inspectBook(expected);
     assert.equal(inspected.info.Series, "Paper Comet");
@@ -4913,8 +4932,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
       { url: "https://pixeldrain.com/api/file/Abcd1234/info", range: undefined },
       { url: "https://pixeldrain.com/api/file/Abcd1234", range: "bytes=20-" },
     ]);
-    assert.equal(files.get(partPath)?.equals(book), true);
-    assert.equal(digest(files.get(partPath)!), originalHash);
+    assert.equal(files.has(partPath), false, "the imported source is moved, not copied");
     assert.equal(quarantine.length, 0);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], digest(normalized));
@@ -5076,7 +5094,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
         ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbr", String(fixture.length)].join("/"),
       ).slice(0, 40);
       const part = join(root, "Downloads", "Incomplete", key + ".part");
-      assert.equal((await fspModule.readFile(part)).equals(fixture), true);
+      await assert.rejects(fspModule.readFile(part), /ENOENT/);
       assert.equal(quarantine.length, 0);
       assert.equal(fixtureState.sources.length, 1);
       assert.equal(published.length, 1);
