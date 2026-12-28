@@ -15,8 +15,27 @@ export const STAGING = {
 export const stagingUsage =
   "Use /stage ID KEY CONFIRM to authorize once managed staging, verification, binding and publication of this exact stored, non-rejected movie torrent discovery. It downloads one unambiguous feature video to Downloads/Incomplete only; normal post-transfer checks still apply. It creates no standing trust, grant, pack consent, subtitle evidence or bypass. Progress appears here and in /results ID. /cancel ID or /revoke ID KEY stops managed staging.";
 
+export const ACTIVE_STAGING_STATES = [
+  STAGING.preparing,
+  STAGING.downloading,
+  STAGING.staged,
+  STAGING.stopping,
+] as const;
+export const ACTIVE_TRANSFER_STATES = [
+  "planned",
+  "downloading",
+  "checking",
+  "staging",
+  ...ACTIVE_STAGING_STATES,
+] as const;
+export const ACTIVE_TRANSFER_SQL = ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
+
 export function isStagingState(state: unknown) {
   return typeof state === "string" && Object.values(STAGING).some((value) => value === state);
+}
+
+export function isActiveStagingState(state: unknown) {
+  return typeof state === "string" && (ACTIVE_STAGING_STATES as readonly string[]).includes(state);
 }
 
 export type StageFile = {

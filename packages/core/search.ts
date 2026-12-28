@@ -21,7 +21,7 @@ import {
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal, telegramActorPattern, telegramVideoEligible } from "./controls";
-import { isStagingState } from "./staging";
+import { ACTIVE_TRANSFER_SQL, isStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
 import { storedMangaQualityByHash } from "./manga-quality-store";
@@ -506,7 +506,7 @@ export class Searches {
         if (h.infoHash) {
           await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
           const busy = await db.query(
-            "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+            `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
             [asset, h.infoHash],
           );
           if (busy.rowCount) return false;
@@ -588,7 +588,7 @@ export class Searches {
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
-          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
           [asset, h.infoHash],
         );
         if (busy.rowCount) return;

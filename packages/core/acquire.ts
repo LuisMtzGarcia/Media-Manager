@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import { authorizedBook, accumulatePack, PixelDrain, QBittorrent, selectPack } from "./transfer";
-import { seasonEpisodes, selectEpisodes } from "./staging";
+import { ACTIVE_TRANSFER_SQL, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
@@ -98,7 +98,7 @@ export class Acquisition implements Transport {
         let owned = true;
         if (row.hash) {
           const active = await this.state.pool.query(
-            "select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in ('staging','downloading','checking') and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1",
+            `select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in (${ACTIVE_TRANSFER_SQL}) and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1`,
             [row.asset, row.hash],
           );
           if (active.rowCount) owned = false;
