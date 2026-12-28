@@ -197,7 +197,14 @@ export async function deliverReplies(
     let progress = false;
     for (const { id } of due.rows) {
       let claimed:
-        | { id: string; actor: string; body: string; attempts: number; request?: string | null }
+        | {
+            id: string;
+            actor: string;
+            body: string;
+            attempts: number;
+            request?: string | null;
+            lease: string;
+          }
         | undefined;
       try {
         claimed = await state.tx(async (db) => {
@@ -206,7 +213,7 @@ export async function deliverReplies(
               `update telegram_outbox o set lease_until=$2::timestamptz+interval '2 minutes'
                where o.id=$1 and o.state='pending' and o.next_attempt<=$2 and (o.lease_until is null or o.lease_until<=$2)
                  and not exists (select 1 from telegram_outbox p where p.actor=o.actor and p.state='pending' and (p.created,p.id)<(o.created,o.id))
-               returning o.id,o.actor,o.body,o.attempts,o.request`,
+               returning o.id,o.actor,o.body,o.attempts,o.request,o.lease_until::text as lease`,
               [id, at],
             )
           ).rows[0];
@@ -243,8 +250,8 @@ export async function deliverReplies(
         try {
           await state.tx(async (db) => {
             await db.query(
-              "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1",
-              [id, attempts, permanent ? "failed" : "pending", code, next],
+              "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1 and state='pending' and lease_until=$6::timestamptz",
+              [id, attempts, permanent ? "failed" : "pending", code, next, claimed.lease],
             );
           });
         } catch {
@@ -256,8 +263,8 @@ export async function deliverReplies(
       try {
         await state.tx(async (db) => {
           await db.query(
-            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3,lease_until=null where id=$1 and state='pending'",
-            [id, attempts, await now()],
+            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3,lease_until=null where id=$1 and state='pending' and lease_until=$4::timestamptz",
+            [id, attempts, await now(), claimed.lease],
           );
         });
       } catch {

@@ -198,6 +198,109 @@ test("delivery sends outside a transaction and honors full retry_after from the 
   });
 });
 
+test("a stale worker failure cannot clear a newer claim's lease or overwrite its attempts", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','stale',1,'hello',date_trunc('milliseconds',now()))",
+    );
+    const t0 = new Date();
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    let startedA!: () => void;
+    let startedB!: () => void;
+    const gateA = new Promise<void>((r) => (releaseA = r));
+    const gateB = new Promise<void>((r) => (releaseB = r));
+    const inA = new Promise<void>((r) => (startedA = r));
+    const inB = new Promise<void>((r) => (startedB = r));
+    const botA: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send() {
+        startedA();
+        await gateA;
+        throw Error("TELEGRAM_HTTP");
+      },
+    };
+    const botB: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send() {
+        startedB();
+        await gateB;
+      },
+    };
+    const a = deliverReplies(state, botA, { now: () => t0 });
+    await inA;
+    const t1 = new Date(t0.getTime() + 3 * 60 * 1000);
+    const b = deliverReplies(state, botB, { now: () => t1 });
+    await inB;
+    releaseA();
+    await a;
+    let row = (
+      await state.pool.query(
+        "select state,attempts,lease_until from telegram_outbox where mid='stale'",
+      )
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.equal(row.attempts, 0);
+    assert.ok(row.lease_until);
+    releaseB();
+    await b;
+    row = (
+      await state.pool.query(
+        "select state,attempts,lease_until from telegram_outbox where mid='stale'",
+      )
+    ).rows[0];
+    assert.equal(row.state, "sent");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.lease_until, null);
+  });
+});
+
+test("a stale worker failure cannot resurrect a row already marked sent by a newer claim", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','stale-sent',1,'hello',date_trunc('milliseconds',now()))",
+    );
+    const t0 = new Date();
+    let releaseA!: () => void;
+    let startedA!: () => void;
+    const gateA = new Promise<void>((r) => (releaseA = r));
+    const inA = new Promise<void>((r) => (startedA = r));
+    const botA: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send() {
+        startedA();
+        await gateA;
+        throw Error("TELEGRAM_HTTP");
+      },
+    };
+    const botB: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send() {},
+    };
+    const a = deliverReplies(state, botA, { now: () => t0 });
+    await inA;
+    await deliverReplies(state, botB, { now: () => new Date(t0.getTime() + 3 * 60 * 1000) });
+    releaseA();
+    await a;
+    const row = (
+      await state.pool.query(
+        "select state,attempts,lease_until from telegram_outbox where mid='stale-sent'",
+      )
+    ).rows[0];
+    assert.equal(row.state, "sent");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.lease_until, null);
+  });
+});
+
 test("crash between send and record resends once after the lease expires and never loses the message", async () => {
   await withSchema(async (state) => {
     await state.pool.query(
