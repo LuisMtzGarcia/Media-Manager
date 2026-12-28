@@ -13,6 +13,9 @@ const standard = [
   "request.live",
   "comic-intake.isolated",
   "comic-intake-auto.isolated",
+  "comic-intake-auto-2.isolated",
+  "web-chat.isolated",
+  "import-move.isolated",
   "readiness-video.isolated",
   "readiness-film-transfer.isolated",
 ];
