@@ -71,6 +71,23 @@ export function torrentId(b: Buffer) {
 export function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
   return progress <= previous && now - since.getTime() >= 1800000;
 }
+const packQueues = new Map<string, Promise<void>>();
+async function serialPack<T>(hash: string, run: () => Promise<T>): Promise<T> {
+  const previous = packQueues.get(hash) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  packQueues.set(hash, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+    if (packQueues.get(hash) === tail) packQueues.delete(hash);
+  }
+}
 export class Acquisition implements Transport {
   private readonly books: BookAcquisition;
   constructor(
@@ -164,12 +181,8 @@ export class Acquisition implements Transport {
     const selected = job.rule;
     if (isBookPlan(selected)) throw Error("BAD_MANIFEST");
     const g = selected;
-    if (g.kind === "tv" || g.kind === "anime") {
-      return this.state.tx(async (db) => {
-        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [v.hash]);
-        return this.torrentLocked(job, v, g, active);
-      });
-    }
+    if (g.kind === "tv" || g.kind === "anime")
+      return serialPack(v.hash, () => this.torrentLocked(job, v, g, active));
     return this.torrentLocked(job, v, g, active);
   }
   private async torrentLocked(
@@ -233,13 +246,20 @@ export class Acquisition implements Transport {
       const file = files.find((item) => item.index === pick.index);
       if (!file) throw Error("BAD_MANIFEST");
       target = { ...file, path: pick.path };
-      const recorded = await recordedPackSelections(this.state.pool, v.hash);
-      wanted = accumulatePack(
-        files,
-        episodes.map((episode) => episode.index),
-        [pick.index],
-        recorded.length ? recorded : undefined,
-      );
+      wanted = await this.state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [v.hash]);
+        const recorded = await recordedPackSelections(db, v.hash);
+        const next = accumulatePack(
+          files,
+          episodes.map((episode) => episode.index),
+          [pick.index],
+          recorded.length ? recorded : undefined,
+        );
+        const selected = new Set(next);
+        const confirmed = files.every((item) => selected.has(item.index) === item.priority > 0);
+        if (target.progress !== 1 || confirmed) await rememberPackSelections(db, v.hash, next);
+        return next;
+      });
       selectPack(files, wanted);
     } else {
       selectPack(files, [v.index]);
@@ -255,7 +275,6 @@ export class Acquisition implements Transport {
     const bytes = Math.floor((target.progress ?? 0) * target.size);
     if (target.progress === 1) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
-      if (episodes) await rememberPackSelections(this.state.pool, v.hash, wanted);
       const wantedComplete = wanted.every((index) => {
         const file = files.find((item) => item.index === index);
         return file?.progress === 1;
@@ -269,7 +288,6 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
-    if (episodes) await rememberPackSelections(this.state.pool, v.hash, wanted);
     const stopped = t.state === "stoppedDL" || t.state === "stoppedUP";
     const resumed = job.error === OWNER_PAUSED;
     if (stopped) {
