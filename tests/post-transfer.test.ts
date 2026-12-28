@@ -854,6 +854,15 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
+    if (low.startsWith("update acquisition_steps set failures=0 where request=$1")) {
+      let changed = 0;
+      for (const row of this.steps.values())
+        if (row.request === String(params[0])) {
+          row.failures = 0;
+          changed++;
+        }
+      return this.ok([], changed);
+    }
     if (
       low.startsWith(
         "insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at)",

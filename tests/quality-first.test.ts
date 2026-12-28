@@ -549,6 +549,11 @@ class MemoryState {
       step.error = String(p[1]);
       return this.ok([{ failures: step.failures }], 1);
     }
+    if (lower.startsWith("update acquisition_steps set failures=0 where request=$1")) {
+      for (const step of this.steps.values())
+        if (step.request === String(p[0])) step.failures = 0;
+      return this.ok([], 1);
+    }
     throw Error(`unexpected sql: ${sql}`);
   }
 }
