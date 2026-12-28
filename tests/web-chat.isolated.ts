@@ -628,6 +628,50 @@ test("migration 0128 is additive, idempotent, backfills Telegram and old queries
   }
 });
 
+test("migration 0128 applies after 0129 and 0130 are already recorded", async () => {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  const temp = mkdtempSync(join(tmpdir(), "mm-web-migration-order-"));
+  const previous = process.cwd();
+  let state: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    cpSync("migrations", join(temp, "migrations"), { recursive: true });
+    rmSync(join(temp, "migrations", "0128_web_chat.sql"));
+    cpSync("data", join(temp, "data"), { recursive: true });
+    process.chdir(temp);
+    state = new State(schema);
+    await state.migrate();
+    const before = (
+      await state.pool.query(
+        "select name from migrations where name in ('0128_web_chat.sql','0129_book_feed_budget.sql','0130_import_moves.sql') order by name",
+      )
+    ).rows.map((row: { name: string }) => row.name);
+    assert.deepEqual(before, ["0129_book_feed_budget.sql", "0130_import_moves.sql"]);
+    cpSync(resolve(previous, "migrations", "0128_web_chat.sql"), join(temp, "migrations", "0128_web_chat.sql"));
+    await state.migrate();
+    const after = (
+      await state.pool.query(
+        "select name from migrations where name in ('0128_web_chat.sql','0129_book_feed_budget.sql','0130_import_moves.sql') order by name",
+      )
+    ).rows.map((row: { name: string }) => row.name);
+    assert.deepEqual(after, [
+      "0128_web_chat.sql",
+      "0129_book_feed_budget.sql",
+      "0130_import_moves.sql",
+    ]);
+    await createSession(state, WEB_OWNER_ACTOR, "Phone");
+    await state.pool.query("insert into web_outbox(actor,mid,direction,body) values('web:owner','m1','out','hello')");
+    assert.equal((await state.pool.query("select count(*)::int n from web_outbox")).rows[0].n, 1);
+  } finally {
+    process.chdir(previous);
+    if (state) await state.close();
+    await parent.pool.query("drop schema if exists " + schema + " cascade");
+    await parent.close();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test("web outbox is ordered, at-least-once, deduplicated and removes expired push subscriptions", async () => {
   await withSchema(async (state) => {
     const session = await activeSession(state, "Phone A");
