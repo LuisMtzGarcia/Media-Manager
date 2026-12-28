@@ -4,7 +4,7 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { Title } from "./catalog";
-import { component } from "./storage";
+import { boundedComponent } from "./storage";
 
 export const BOOK_MIB = 1024 ** 2;
 // Books have no total-size ceiling. Per-entry, entry-count and ratio limits
@@ -43,11 +43,12 @@ export function bookLimits(dataLength: number, _mangaVolume = false) {
 }
 
 export function bookPath(t: Title, n: number) {
-  const folder = component(
-    t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")",
-  );
+  const base = t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")";
   const num = String(n).padStart(4, "0");
-  const stem = folder + (t.kind === "comic" ? " #" : t.volumesOnly ? " v" : " c") + num;
+  const suffix = (t.kind === "comic" ? " #" : t.volumesOnly ? " v" : " c") + num;
+  const maxFolder = 120 - suffix.length - ".cbz".length;
+  const folder = boundedComponent(base, maxFolder, [t.id, t.kind, t.name, t.year].join("|"));
+  const stem = folder + suffix;
   return {
     parts: ["Library", t.kind === "comic" ? "Comics" : "Manga", folder],
     name: stem + ".cbz",
