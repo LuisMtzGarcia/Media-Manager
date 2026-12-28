@@ -1321,20 +1321,18 @@ export class BookAcquisition {
     const plan = job.rule;
     if (!isBookPlan(plan)) return;
     if (plan.source === "nyaa" && plan.infoHash) {
-      if (plan.file !== undefined) {
-        const row = (
-          await this.state.pool.query(
-            `select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5`,
-            [job.asset, job.request, job.key, plan.infoHash, job.revision],
-          )
-        ).rows[0];
-        if (
-          !row ||
-          !(BOOK_ACTIVE_TRANSFER_STATES as readonly string[]).includes(String(row.state)) ||
-          row.other
+      const row = (
+        await this.state.pool.query(
+          `select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5`,
+          [job.asset, job.request, job.key, plan.infoHash, job.revision],
         )
-          return;
-      }
+      ).rows[0];
+      if (
+        !row ||
+        !(BOOK_ACTIVE_TRANSFER_STATES as readonly string[]).includes(String(row.state)) ||
+        row.other
+      )
+        return;
       await this.stopHash(plan.infoHash);
     }
   }

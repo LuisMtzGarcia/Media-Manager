@@ -2519,6 +2519,8 @@ test("single-file Nyaa request waits for the active owner and later continues", 
     assert.equal(await second.transfer(secondJob, async () => true), "pending");
     assert.equal(qbit.calls.length, calls, "waiting request must not touch qBittorrent");
     assert.equal(secondFixture.step.state, "planned");
+    await second.stop(secondJob);
+    assert.equal(qbit.calls.length, calls, "cancelling the waiting request must not stop the owner");
     qbit.set({
       state: "downloading",
       files: [
