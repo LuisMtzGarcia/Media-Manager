@@ -138,7 +138,7 @@ pnpm.cmd test
 ```
 
 Expected: every command exits `0`; the focused recovery/script suite passes
-(63/63 on this branch) and the full non-live suite passes (637/637 with
+(71/71 on this branch) and the full non-live suite passes (753/753 with
 `MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
 fails closed). Record the counts. If any test fails, stop.
 
