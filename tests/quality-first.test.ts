@@ -392,6 +392,28 @@ class MemoryState {
       row.accepted = true;
       return this.ok([], 1);
     }
+    if (lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)")) {
+      const request = String(p[0]);
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== request || row.priority < 1000) continue;
+        if (
+          [...this.steps.values()].some(
+            (step) => step.request === request && step.key === row.key && step.failures > 0,
+          )
+        )
+          continue;
+        row.priority = Math.max(0, row.priority - 1000);
+        count++;
+      }
+      return this.ok([], count);
+    }
+    if (lower.startsWith("update discoveries set priority=greatest(0,priority-1000)")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row || row.priority < 1000) return this.ok([], 0);
+      row.priority = Math.max(0, row.priority - 1000);
+      return this.ok([], 1);
+    }
     if (
       lower.startsWith("select a.id from assets a join searches s on s.request=$1 and s.revision=$2")
     ) {
