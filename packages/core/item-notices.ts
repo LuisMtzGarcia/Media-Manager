@@ -1,0 +1,59 @@
+import type { Title } from "./catalog";
+import { holdReason } from "./releases";
+import type { State } from "./state";
+
+type Channel = "telegram" | "local" | "all";
+
+async function queueItemNotice(
+  state: State,
+  actor: string,
+  mid: string,
+  body: string,
+  request: string,
+) {
+  if (actor === "local") {
+    await state.pool.query(
+      "insert into actor_notices(actor,mid,body) values($1,$2,$3) on conflict(actor,mid) do nothing",
+      [actor, mid, body],
+    );
+  } else if (actor.startsWith("telegram:")) {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt) values($1,$2,0,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+      [actor, mid, body, request],
+    );
+  }
+}
+
+export async function notifyHeldItems(state: State, channel: Channel = "all") {
+  const rows = (
+    await state.pool.query(
+      `select a.id as asset,a.unit,a.last_error as reason,t.data,r.id as request,r.actor
+       from assets a
+       join titles t on t.id=a.title
+       join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units)
+       where a.state='held'
+         and r.actor is not null and r.actor<>''
+         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%'))
+         and not exists (select 1 from searches s where s.request=r.id and s.phase in ('cancelled','expired'))
+       order by a.changed,a.id,r.id limit 200`,
+      [channel],
+    )
+  ).rows as Array<{
+    asset: string;
+    unit: number;
+    reason: string | null;
+    data: Title;
+    request: string;
+    actor: string;
+  }>;
+  for (const row of rows) {
+    const reason = row.reason ?? "UNKNOWN";
+    const inserted = await state.pool.query(
+      "insert into item_notices(asset,kind,reason,actor) values($1,'held',$2,$3) on conflict do nothing returning asset",
+      [row.asset, reason, row.actor],
+    );
+    if (!inserted.rowCount) continue;
+    const body = `${row.data.name} (${row.data.year}) #${row.unit} is on hold: ${holdReason(row.reason)}.`;
+    await queueItemNotice(state, row.actor, `held:${row.asset}:${reason}`, body, row.request);
+  }
+}

@@ -122,7 +122,7 @@ const holdReasons: Record<string, string> = {
   JELLY_HTTP: "the video library did not respond",
   PROCESS_FAILED: "processing failed",
 };
-function holdReason(code?: string | null) {
+export function holdReason(code?: string | null) {
   return (code && holdReasons[code]) || "processing stopped and needs attention";
 }
 export function assetStateLabel(asset: ScheduledAsset) {

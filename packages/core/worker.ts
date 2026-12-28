@@ -16,6 +16,7 @@ import { downloadXkcd } from "./xkcd";
 import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
+import { notifyHeldItems } from "./item-notices";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
@@ -304,6 +305,7 @@ export class Pipeline {
   }
   async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
     await suppressStalePostAlerts(this.state);
+    await notifyHeldItems(this.state, channel);
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
     if (!this.notify && channel !== "local") channel = "local";
     const pending = (

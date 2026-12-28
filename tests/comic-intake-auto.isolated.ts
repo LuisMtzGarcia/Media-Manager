@@ -1344,3 +1344,113 @@ test("restart keeps approval needed for other people, rejected releases, revoked
     });
   }
 });
+
+test("held items notify each requester once per item and reason without touching ready notices", async () => {
+  await withSchema(async (state, reopen) => {
+    const { notifyHeldItems } = await import("../packages/core/item-notices.js");
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "held-harbor",
+      { id: "held-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    const asset = (
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error) values('held-harbor',1,1,'held','CHECKSUM') returning id",
+      )
+    ).rows[0].id as string;
+    const telegram = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('telegram:42','held-harbor',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    const local = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local','held-harbor',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('telegram:42','held-harbor',1,'{1}')",
+    );
+    await notifyHeldItems(state);
+    const outbox = await state.pool.query(
+      "select actor,body,request from telegram_outbox where mid like 'held:%'",
+    );
+    assert.equal(outbox.rowCount, 1);
+    assert.equal(outbox.rows[0].actor, "telegram:42");
+    assert.equal(outbox.rows[0].request, telegram);
+    assert.match(outbox.rows[0].body, /Harbor Signal \(2026\) #1 is on hold: the file checksum did not match/i);
+    const localNotices = await state.pool.query(
+      "select actor,body from actor_notices where actor='local' and mid like 'held:%'",
+    );
+    assert.equal(localNotices.rowCount, 1);
+    assert.match(localNotices.rows[0].body, /Harbor Signal \(2026\) #1 is on hold: the file checksum did not match/i);
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=any($1::uuid[]) and notified", [[telegram, local]]),
+      0,
+    );
+    assert.equal(await count(state, "select count(*)::int n from notices"), 0);
+    await notifyHeldItems(state);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from actor_notices where mid like 'held:%'"), 1);
+    const fresh = await reopen();
+    await notifyHeldItems(fresh);
+    assert.equal(await count(fresh, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 1);
+    assert.equal(await count(fresh, "select count(*)::int n from actor_notices where mid like 'held:%'"), 1);
+    await fresh.pool.query("update assets set last_error='SUBTITLE_REVIEW' where id=$1", [asset]);
+    await notifyHeldItems(fresh);
+    assert.equal(await count(fresh, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 2);
+    assert.equal(await count(fresh, "select count(*)::int n from actor_notices where mid like 'held:%'"), 2);
+    const second = await fresh.pool.query(
+      "select body from telegram_outbox where mid like 'held:%' order by id desc limit 1",
+    );
+    assert.match(second.rows[0].body, /subtitles need review/i);
+  });
+});
+
+test("0127 records already-held items as known so first upgrade does not flood", async () => {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  let state: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    state = new State(schema);
+    await state.pool.query("create table if not exists migrations(name text primary key, hash text not null)");
+    const files = (await readdir("migrations")).filter((f) => f.endsWith(".sql") && f < "0127").sort();
+    for (const file of files) {
+      const sql = await readFile("migrations/" + file, "utf8");
+      await state.pool.query(sql);
+      await state.pool.query("insert into migrations values($1,$2)", [
+        file,
+        digest(sql.replaceAll("\r\n", "\n")),
+      ]);
+    }
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "old-held",
+      { id: "old-held", name: "Old Hold", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('old-held',1,1,'held','CHECKSUM')",
+    );
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('telegram:42','old-held',1,'{1}')",
+    );
+    const sql = await readFile("migrations/0127_restart_basis_and_item_notices.sql", "utf8");
+    await state.pool.query(sql);
+    await state.pool.query(sql);
+    const { notifyHeldItems } = await import("../packages/core/item-notices.js");
+    await notifyHeldItems(state);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from item_notices where kind='held'"), 1);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('old-held',1,2,'held','CHECKSUM')",
+    );
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('telegram:42','old-held',1,'{2}')",
+    );
+    await notifyHeldItems(state);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 1);
+  } finally {
+    if (state) await state.close();
+    await parent.pool.query("drop schema if exists " + schema + " cascade");
+    await parent.close();
+  }
+});

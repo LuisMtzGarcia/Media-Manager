@@ -9,3 +9,20 @@ WHERE r.comic_intake=i.id
   AND i.actor=r.actor
   AND r.auto_approve
   AND r.auto_approve_basis IS NULL;
+
+-- One durable notice per item, kind, reason and requester. Existing held
+-- items are recorded as already known so the first upgrade does not flood.
+CREATE TABLE IF NOT EXISTS item_notices(
+  asset uuid NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  reason text NOT NULL,
+  actor text NOT NULL,
+  created timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(asset, kind, reason, actor)
+);
+INSERT INTO item_notices(asset, kind, reason, actor)
+SELECT DISTINCT a.id, 'held', coalesce(a.last_error, 'UNKNOWN'), r.actor
+FROM assets a
+JOIN requests r ON r.title=a.title AND r.season=a.season AND a.unit=any(r.units)
+WHERE a.state='held' AND r.actor IS NOT NULL AND r.actor<>''
+ON CONFLICT DO NOTHING;
