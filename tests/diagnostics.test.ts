@@ -22,6 +22,7 @@ test("logs admit no free-form failure or provider data", () => {
     JSON.stringify(safeEvent(sample, sample, sample)),
     JSON.stringify({ code: "UNEXPECTED" }),
   );
+  assert.equal(safeEvent("PROVIDER_HTTP_5XX", undefined, "book").provider, "book");
 });
 test("inference busy or offline returns no suggestion and leaves title resolution independent", async () => {
   assert.equal(

@@ -421,7 +421,20 @@ export async function authorizedBook(
             ].includes(e.message))
         )
           throw e;
-        if (src === sources.slice(0, 3).at(-1)) throw Error("TRANSFER_INTERRUPTED");
+        if (src === sources.slice(0, 3).at(-1)) {
+          if (
+            e instanceof Error &&
+            [
+              "PROVIDER_HTTP_4XX",
+              "PROVIDER_HTTP_5XX",
+              "PROVIDER_TIMEOUT",
+              "PROVIDER_HTTP",
+              "PROVIDER_DNS",
+            ].includes(e.message)
+          )
+            throw e;
+          throw Error("TRANSFER_INTERRUPTED");
+        }
         await wait(500);
       }
     }

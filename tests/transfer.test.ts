@@ -56,9 +56,16 @@ test("cancellation, oversized response and provider backpressure stop writes", a
 });
 test("transient HTTP 408, 425 and 5xx range responses are temporary provider errors", async () => {
   const part = { length: async () => 0, append: async () => assert.fail() };
-  for (const status of [408, 425, 500, 502, 503, 504]) {
+  for (const [status, code] of [
+    [408, /PROVIDER_TIMEOUT/],
+    [425, /PROVIDER_HTTP_4XX/],
+    [500, /PROVIDER_HTTP_5XX/],
+    [502, /PROVIDER_HTTP_5XX/],
+    [503, /PROVIDER_HTTP_5XX/],
+    [504, /PROVIDER_HTTP_5XX/],
+  ] as const) {
     const src = new PixelDrain("authorized", async () => new Response("retry", { status }));
-    await assert.rejects(resume(src, part, 4, signal, progress), /PROVIDER_HTTP/);
+    await assert.rejects(resume(src, part, 4, signal, progress), code, String(status));
   }
 });
 test("resume accepts totals above 128 MiB without buffering and validates ranges", async () => {
@@ -316,6 +323,44 @@ test("authorizedBook refuses a hard-linked partial and leaves the library file u
     assert.equal(inspected, 0);
     assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
     if (hardLinked) assert.equal(await readFile(part, "utf8"), "library bytes");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("authorizedBook preserves PixelDrain HTTP and timeout codes instead of TRANSFER_INTERRUPTED", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-codes-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[]) => join(root, ...parts),
+      publish: async () => assert.fail("must not publish"),
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    for (const [status, code] of [
+      [404, "PROVIDER_HTTP_4XX"],
+      [408, "PROVIDER_TIMEOUT"],
+      [500, "PROVIDER_HTTP_5XX"],
+      [503, "PROVIDER_HTTP_5XX"],
+    ] as const) {
+      const source = new PixelDrain(
+        "Abcd1234",
+        (async () => new Response("error", { status })) as typeof fetch,
+      );
+      await assert.rejects(
+        authorizedBook(
+          state,
+          storage,
+          [source],
+          "a".repeat(64),
+          4,
+          new AbortController().signal,
+          () => {},
+        ),
+        new RegExp(code),
+        String(status),
+      );
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
