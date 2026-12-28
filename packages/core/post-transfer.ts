@@ -647,7 +647,7 @@ export class PostTransfer {
     }
   }
 
-  private async stagedOrComplete(selection: Selection, post: Post) {
+  private async stagedOrComplete(selection: Selection, post: Post, asset?: string) {
     try {
       return await this.staged(selection);
     } catch (error) {
@@ -687,8 +687,28 @@ export class PostTransfer {
             if (movedCode === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
             throw error;
           }
-        } else if (code === "ENOENT") throw error;
-        else throw new HoldError("IDENTITY_REVIEW", "published copy unavailable");
+        } else if (code === "ENOENT") {
+          let resolved: string | undefined;
+          try {
+            const row = (
+              await this.state.pool.query(
+                "select filename from assets where (id=$1 or hash=$2) and state='available' and filename is not null limit 1",
+                [asset ?? null, recorded],
+              )
+            ).rows[0] as { filename?: string } | undefined;
+            if (row?.filename) resolved = row.filename;
+          } catch {
+            resolved = undefined;
+          }
+          if (!resolved) throw error;
+          try {
+            complete = await this.storage.existing(resolved);
+          } catch (movedError) {
+            const movedCode = errorCode(movedError, "IDENTITY_REVIEW");
+            if (movedCode === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
+            throw error;
+          }
+        } else throw new HoldError("IDENTITY_REVIEW", "published copy unavailable");
       }
       if (complete.bytes !== selection.bytes)
         throw new HoldError("CHECKSUM", "published copy size differs from recorded evidence");
@@ -1006,7 +1026,11 @@ export class PostTransfer {
 
     const asset = await this.assetState(row.asset);
     if (asset.state !== "needs_source") {
-      if (post.hash && HEX64.test(post.hash) && asset.source_hash === post.hash) {
+      if (
+        post.hash &&
+        HEX64.test(post.hash) &&
+        (asset.source_hash === post.hash || asset.hash === post.hash)
+      ) {
         await this.handed(
           row.asset,
           row.request,
@@ -1061,7 +1085,7 @@ export class PostTransfer {
     }
     const identityFailure = this.identityIssue(row, selection);
     const rightsFailure = this.rightsIssue(row);
-    const file = await this.stagedOrComplete(selection, post);
+    const file = await this.stagedOrComplete(selection, post, row.asset);
     if (file.bytes !== selection.bytes)
       throw new HoldError("CHECKSUM", "staged bytes differ from selected size", true);
 

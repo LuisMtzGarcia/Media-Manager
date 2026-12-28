@@ -10,7 +10,7 @@ import {
   type MoveIntent,
   type MoveJournal,
 } from "../packages/core/storage";
-import { ensureDownloadSpace, unknownDownloadLimit } from "../packages/core/space";
+import { admitDownload, correctDownloadSize } from "../packages/core/space";
 
 class MemoryJournal implements MoveJournal {
   rows = new Map<
@@ -24,11 +24,13 @@ class MemoryJournal implements MoveJournal {
       hash: string;
       state: string;
       error?: string;
+      leftover?: string;
     }
   >();
   seq = 0;
   failBegin = false;
   failFinish = false;
+  discard = true;
   async begin(intent: MoveIntent) {
     if (this.failBegin) throw Error("JOURNAL_DOWN");
     let row = [...this.rows.values()].find(
@@ -43,12 +45,13 @@ class MemoryJournal implements MoveJournal {
     }
     return { id: row.id, state: row.state };
   }
-  async finish(id: string, target: string) {
+  async finish(id: string, target: string, leftoverSource?: string) {
     if (this.failFinish) throw Error("COMMIT_DOWN");
     const row = this.rows.get(id);
     if (row) {
       row.state = "done";
       row.target = target;
+      row.leftover = leftoverSource;
     }
   }
   async hold(id: string, code: string) {
@@ -57,6 +60,9 @@ class MemoryJournal implements MoveJournal {
       row.state = "held";
       row.error = code;
     }
+  }
+  async discardSource() {
+    return this.discard;
   }
 }
 
@@ -201,7 +207,7 @@ test("crash after rename before commit finishes from the verified target on rest
   assert.equal([...journal.rows.values()][0].state, "done");
 });
 
-test("both or neither files hold with a clear reason and delete nothing", async (t) => {
+test("both existing files finish when target matches, remove only safe staging leftovers, and hold differing content", async (t) => {
   const { root, storage } = await tempStorage(t);
   const data = Buffer.from("synthetic film bytes for both and neither");
   const hash = digest(data);
@@ -211,18 +217,86 @@ test("both or neither files hold with a clear reason and delete nothing", async 
   await mkdir(join(root, "Library", "Movies"), { recursive: true });
   await writeFile(source, data);
   await writeFile(target, data);
-  await assert.rejects(
-    storage.moveVerified(source, target, data.length, hash),
-    /MOVE_BOTH_EXIST/,
+  const journal = new MemoryJournal();
+  assert.equal(
+    await storage.moveVerified(source, target, data.length, hash, { journal }),
+    target,
+  );
+  assert.deepEqual(await readFile(target), data);
+  await assert.rejects(stat(source), /ENOENT/);
+  assert.equal([...journal.rows.values()][0].state, "done");
+  assert.equal([...journal.rows.values()][0].leftover, undefined);
+
+  // A referenced or non-staging source is left in place and recorded.
+  await writeFile(source, data);
+  const keep = new MemoryJournal();
+  keep.discard = false;
+  assert.equal(
+    await storage.moveVerified(source, target, data.length, hash, { journal: keep }),
+    target,
   );
   assert.deepEqual(await readFile(source), data);
-  assert.deepEqual(await readFile(target), data);
+  assert.equal([...keep.rows.values()][0].leftover, source);
+
+  // Differing target content holds and deletes nothing.
+  await writeFile(target, Buffer.from("different target bytes"));
+  const conflict = new MemoryJournal();
+  await assert.rejects(
+    storage.moveVerified(source, target, data.length, hash, { journal: conflict }),
+    /MOVE_TARGET_MISMATCH/,
+  );
+  assert.deepEqual(await readFile(source), data);
+  assert.deepEqual(await readFile(target), Buffer.from("different target bytes"));
+  assert.equal([...conflict.rows.values()][0].state, "held");
+
   await rm(source);
   await rm(target);
   await assert.rejects(
     storage.moveVerified(source, target, data.length, hash),
     /MOVE_MISSING/,
   );
+});
+
+test("case-only path differences on a case-insensitive drive keep one file", async (t) => {
+  const { root, storage } = await tempStorage(t);
+  const data = Buffer.from("synthetic film bytes for case-only name");
+  const hash = digest(data);
+  const dir = join(root, "Library", "Movies");
+  await mkdir(dir, { recursive: true });
+  const actual = join(dir, "movie.mkv");
+  await writeFile(actual, data);
+  const journal = new MemoryJournal();
+  const result = await storage.moveVerified(
+    join(dir, "MOVIE.MKV"),
+    join(dir, "Movie.MKV"),
+    data.length,
+    hash,
+    { journal },
+  );
+  assert.equal(result, join(dir, "Movie.MKV"));
+  assert.deepEqual(await readFile(actual), data);
+  assert.equal((await readdir(dir)).length, 1, "no duplicate or lost file");
+  assert.equal([...journal.rows.values()][0].state, "done");
+});
+
+test("offline volume refuses the move before touching files or holding the intent", async (t) => {
+  const { root, storage } = await tempStorage(t);
+  const data = Buffer.from("synthetic film bytes for offline move");
+  const hash = digest(data);
+  const source = join(root, "Downloads", "Incomplete", "movie.mkv");
+  const target = join(root, "Library", "Movies", "movie.mkv");
+  await mkdir(join(root, "Downloads", "Incomplete"), { recursive: true });
+  await writeFile(source, data);
+  storage.verify = async () => {
+    throw Error("VOLUME_OFFLINE");
+  };
+  const journal = new MemoryJournal();
+  await assert.rejects(
+    storage.moveVerified(source, target, data.length, hash, { journal }),
+    /VOLUME_OFFLINE/,
+  );
+  assert.deepEqual(await readFile(source), data);
+  assert.equal(journal.rows.size, 0);
 });
 
 test("target exists with same or different content is handled without overwrite", async (t) => {
@@ -285,18 +359,7 @@ test("cross-volume move fails closed without copying or deleting", async (t) => 
   assert.deepEqual(await readFile(source), data);
 });
 
-function fakeSpaceState(rows: { progress?: number; total?: string }[]) {
-  return {
-    pool: {
-      query: async (sql: string) => {
-        if (sql.includes("from acquisition_steps")) return { rows };
-        throw Error("UNEXPECTED_SQL");
-      },
-    },
-  } as unknown as State;
-}
-
-test("download space includes other active and queued downloads, reserve and plain message", async () => {
+test("download admission without a database checks needed bytes, reserve and plain message", async () => {
   const previous = process.env.MIN_FREE_GIB;
   try {
     process.env.MIN_FREE_GIB = "20";
@@ -304,7 +367,7 @@ test("download space includes other active and queued downloads, reserve and pla
       verify: async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 }),
     } as unknown as Storage;
     await assert.rejects(
-      ensureDownloadSpace(storage, fakeSpaceState([]), 86 * 2 ** 30),
+      admitDownload(storage, undefined, { bytes: 86 * 2 ** 30, kind: "movie" }),
       (error: Error & { code?: string }) => {
         assert.equal(error.code, "LOW_SPACE");
         assert.match(error.message, /need .* free/i);
@@ -313,14 +376,15 @@ test("download space includes other active and queued downloads, reserve and pla
         return true;
       },
     );
-    const other = fakeSpaceState([{ progress: 0, total: String(20 * 2 ** 30) }]);
-    const roomy = {
-      verify: async () => ({ free: 120 * 2 ** 30, total: 200 * 2 ** 30 }),
-    } as unknown as Storage;
-    await assert.rejects(ensureDownloadSpace(roomy, other, 86 * 2 ** 30), /Not enough free space/);
-    await ensureDownloadSpace(roomy, fakeSpaceState([]), 86 * 2 ** 30);
     process.env.MIN_FREE_GIB = "10";
-    await ensureDownloadSpace(storage, fakeSpaceState([]), 86 * 2 ** 30);
+    await admitDownload(storage, undefined, { bytes: 86 * 2 ** 30, kind: "movie" });
+    const unknown = await admitDownload(storage, undefined, { kind: "comic" });
+    assert.equal(unknown.limit, 90 * 2 ** 30);
+    assert.equal(unknown.needed, 64 * 2 ** 20);
+    const low = {
+      verify: async () => ({ free: 10 * 2 ** 30, total: 200 * 2 ** 30 }),
+    } as unknown as Storage;
+    await assert.rejects(admitDownload(low, undefined, { kind: "comic" }), /Not enough free space/);
     assert.throws(
       () => capacity(100, 86, 0, 20 * 2 ** 30),
       (error: Error & { code?: string }) => error.code === "LOW_SPACE",
@@ -331,25 +395,31 @@ test("download space includes other active and queued downloads, reserve and pla
   }
 });
 
-test("unknown download sizes use the free space above reserve and fail closed", async () => {
+test("failed space or database queries refuse instead of returning zero needed", async () => {
   const previous = process.env.MIN_FREE_GIB;
   try {
     process.env.MIN_FREE_GIB = "20";
     const storage = {
       verify: async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 }),
     } as unknown as Storage;
-    assert.equal(await unknownDownloadLimit(storage, fakeSpaceState([])), 80 * 2 ** 30);
-    const low = {
-      verify: async () => ({ free: 10 * 2 ** 30, total: 200 * 2 ** 30 }),
-    } as unknown as Storage;
-    await assert.rejects(unknownDownloadLimit(low, fakeSpaceState([])), /Not enough free space/);
-    const unknownOther = fakeSpaceState([{ progress: 0, total: "0" }]);
-    const roomy = {
-      verify: async () => ({ free: 200 * 2 ** 30, total: 300 * 2 ** 30 }),
+    const broken = {
+      pool: { query: async () => { throw Error("DB_DOWN"); } },
+      tx: async () => { throw Error("DB_DOWN"); },
+    } as unknown as State;
+    await assert.rejects(
+      admitDownload(storage, broken, { asset: "asset-1", bytes: 10, kind: "movie" }),
+      (error: Error & { code?: string }) => error.code === "LOW_SPACE",
+    );
+    await assert.rejects(
+      correctDownloadSize(storage, broken, "asset-1", 10),
+      (error: Error & { code?: string }) => error.code === "LOW_SPACE",
+    );
+    const offline = {
+      verify: async () => { throw Error("VOLUME_OFFLINE"); },
     } as unknown as Storage;
     await assert.rejects(
-      ensureDownloadSpace(roomy, unknownOther, 86 * 2 ** 30),
-      /Not enough free space/,
+      admitDownload(offline, undefined, { bytes: 10, kind: "movie" }),
+      /VOLUME_OFFLINE/,
     );
   } finally {
     if (previous === undefined) delete process.env.MIN_FREE_GIB;

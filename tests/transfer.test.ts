@@ -242,7 +242,14 @@ test("authorizedBook quarantines a complete corrupt partial and redownloads on r
       },
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     let ranges = 0;
     const source: Source = {
       inspect: async () => ({ name: "book.zip", bytes: valid.length }),
@@ -313,7 +320,14 @@ test("authorizedBook refuses a hard-linked partial and leaves the library file u
       dir: async (parts: string[]) => join(root, ...parts),
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     let inspected = 0;
     const source: Source = {
       inspect: async () => {
@@ -342,7 +356,14 @@ test("authorizedBook preserves PixelDrain HTTP and timeout codes instead of TRAN
       publish: async () => assert.fail("must not publish"),
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     for (const [status, code] of [
       [404, "PROVIDER_HTTP_4XX"],
       [408, "PROVIDER_TIMEOUT"],

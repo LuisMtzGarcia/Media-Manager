@@ -783,6 +783,15 @@ function syntheticDurableState(job: Job, title: Title) {
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      sql.includes("admitted_at") ||
+      sql.includes("reserved_bytes") ||
+      sql.includes("admission_bypasses")
+    )
+      return sql.trim().toLowerCase().startsWith("select")
+        ? { rows: [], rowCount: 0 }
+        : { rows: [], rowCount: 1 };
     if (sql.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
     if (sql.startsWith("select file_index from season_pack_selections where hash=$1"))
       return { rows: [], rowCount: 0 };
@@ -1212,6 +1221,13 @@ function seasonPackAcquisition(
   const selections = options.selections ?? new Map<string, Set<number>>();
   const query = async (sql: string, params: unknown[] = []) => {
     const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? { rows: [], rowCount: 0 } : { rows: [], rowCount: 1 };
     if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
@@ -1304,6 +1320,13 @@ function seasonPackHarness(
   const starts: number[][] = [];
   const query = async (sql: string, params: unknown[] = []) => {
     const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? { rows: [], rowCount: 0 } : { rows: [], rowCount: 1 };
     if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
@@ -1826,6 +1849,7 @@ test("finished torrent waits while still seeding, then moves and forgets the ent
     ...(qbControl.qb as unknown as Record<string, unknown>),
     forget: async (_storage: unknown, value: string) => {
       forgetCalls.push(value);
+      throw Error("TORRENT_MISSING");
     },
   } as unknown as QBittorrent;
   const acquisition = new Acquisition(state, storage, qb);
@@ -1886,7 +1910,7 @@ test("multi-file torrent waits for other selected files, moves only the wanted f
   ];
   const { state, durable } = syntheticDurableState(job, title);
   const { storage, published: publications } = movingSyntheticStorage(fixture);
-  const qbControl = syntheticQb("stoppedUP", files);
+  const qbControl = syntheticQb("downloading", files);
   const forgetCalls: string[] = [];
   const qb = {
     ...(qbControl.qb as unknown as Record<string, unknown>),
@@ -1904,6 +1928,16 @@ test("multi-file torrent waits for other selected files, moves only the wanted f
     assert.equal(publications.length, 0);
     assert.equal(virtualFiles.has(wanted), true);
     assert.equal(virtualFiles.has(other), true);
+    qbControl.set("stoppedDL", [
+      files[0],
+      { ...files[1], progress: 0 },
+    ]);
+    await assert.rejects(acquisition.transfer(job, async () => true), /STALLED/);
+    qbControl.set("stalledDL", [
+      files[0],
+      { ...files[1], progress: 0 },
+    ]);
+    await assert.rejects(acquisition.transfer(job, async () => true), /STALLED/);
     qbControl.set("stoppedUP", [
       files[0],
       { ...files[1], progress: 1 },

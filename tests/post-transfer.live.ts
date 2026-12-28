@@ -491,7 +491,9 @@ test("held rows rotate beyond 25 in PostgreSQL without starving newer eligible w
       0,
     );
 
-    assert.equal(await post.reconcile(), 25);
+    // The 25 just-held rows now carry durable backoff; only the eligible row
+    // and the one remaining unprocessed old held row are due immediately.
+    assert.equal(await post.reconcile(), 2);
     const eligiblePost = (
       await state.pool.query(
         "select state,error,hash,bytes,path,file_index,handed_at from post_transfers where asset=$1",
@@ -782,7 +784,8 @@ test("revoked trust after full measurement stops the prepared row without bindin
     assert.equal(runtimeEnv.inspectCalls.length, 0);
     assert.equal(storageEnv.copies.length, 0);
 
-    assert.equal(await post.reconcile(), 1);
+    // Held rows carry durable backoff, so an immediate repeat is not due yet.
+    assert.equal(await post.reconcile(), 0);
     assert.equal(runtimeEnv.inspectCalls.length, 0);
 
     const trusted = await state.tx((db) =>

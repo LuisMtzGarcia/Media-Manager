@@ -337,6 +337,15 @@ class MemoryDB {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const low = sql.toLowerCase();
     this.queries.push(sql);
+    if (low.includes("pg_advisory_xact_lock(887711)")) return this.ok([], 0);
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
+    if (low.startsWith("select filename from assets where (id=$1 or hash=$2)"))
+      return this.ok([], 0);
     if (
       low.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested")
     ) {

@@ -5,7 +5,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { component, type Storage } from "./storage";
 import { inspectBook } from "./books";
 import { digest, type State } from "./state";
-import { ensureDownloadSpace } from "./space";
+import { admitDownload, releaseAdmission } from "./space";
 import { DbMoveJournal } from "./import-move";
 export async function megaClient(): Promise<string | undefined> {
   if (!process.env.LOCALAPPDATA) return;
@@ -37,6 +37,7 @@ export async function megaBook(
   signal?: AbortSignal,
   state?: State,
   asset?: string,
+  kind?: string,
 ) {
   const name = megaPath(remote);
   if (
@@ -48,36 +49,45 @@ export async function megaBook(
     throw Error("BAD_MANIFEST");
   const exe = await megaClient();
   if (!exe) throw Error("MEGA_CONFIG");
-  await ensureDownloadSpace(storage, state, size, { ...(asset ? { excludeAsset: asset } : {}) });
-  const parts = ["Downloads", "Incomplete", crypto.randomUUID()];
-  const dir = await storage.dir(parts, true);
-  await promisify(execFile)(exe, ["get", remote, dir], {
-    windowsHide: true,
-    cwd: dir,
-    timeout: 600000,
-    signal,
-    maxBuffer: 1024 ** 2,
+  await admitDownload(storage, state, {
+    ...(asset ? { asset } : {}),
+    ...(kind ? { kind } : {}),
+    bytes: size,
+    progress: 0,
   });
-  const path = join(await storage.dir(parts), name);
-  const st = await lstat(path);
-  if (!st.isFile() || st.size !== size || st.isSymbolicLink()) throw Error("BAD_MANIFEST");
-  const bytes = await readFile(path);
   try {
-    if (digest(bytes) !== expected) throw Error("CHECKSUM");
-    await inspectBook(bytes);
-  } catch {
-    await storage.publish(["Quarantine"], digest(bytes) + ".blocked", bytes);
-    throw Error("QUARANTINED");
+    const parts = ["Downloads", "Incomplete", crypto.randomUUID()];
+    const dir = await storage.dir(parts, true);
+    await promisify(execFile)(exe, ["get", remote, dir], {
+      windowsHide: true,
+      cwd: dir,
+      timeout: 600000,
+      signal,
+      maxBuffer: 1024 ** 2,
+    });
+    const path = join(await storage.dir(parts), name);
+    const st = await lstat(path);
+    if (!st.isFile() || st.size !== size || st.isSymbolicLink()) throw Error("BAD_MANIFEST");
+    const bytes = await readFile(path);
+    try {
+      if (digest(bytes) !== expected) throw Error("CHECKSUM");
+      await inspectBook(bytes);
+    } catch {
+      await storage.publish(["Quarantine"], digest(bytes) + ".blocked", bytes);
+      throw Error("QUARANTINED");
+    }
+    return await storage.moveFileTo(
+      ["Downloads", "Complete"],
+      expected + ".cbz",
+      path,
+      size,
+      expected,
+      {
+        ...(state ? { journal: new DbMoveJournal(state) } : {}),
+        ...(asset ? { asset } : {}),
+      },
+    );
+  } finally {
+    await releaseAdmission(state, asset);
   }
-  return storage.moveFileTo(
-    ["Downloads", "Complete"],
-    expected + ".cbz",
-    path,
-    size,
-    expected,
-    {
-      ...(state ? { journal: new DbMoveJournal(state) } : {}),
-      ...(asset ? { asset } : {}),
-    },
-  );
 }

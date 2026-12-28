@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { lstat, statfs, readFile, mkdir, realpath, open } from "node:fs/promises";
+import { lstat, statfs, readFile, mkdir, realpath, open, unlink } from "node:fs/promises";
 import { join, dirname, win32 } from "node:path";
 import { digest } from "./state";
 export async function fileHash(path: string) {
@@ -101,8 +101,14 @@ export type MoveIntent = {
 };
 export type MoveJournal = {
   begin(intent: MoveIntent): Promise<{ id: string; state: string }>;
-  finish(id: string, target: string): Promise<void>;
+  finish(id: string, target: string, leftoverSource?: string): Promise<void>;
   hold(id: string, code: string): Promise<void>;
+  discardSource?(
+    source: string,
+    asset: string | undefined,
+    hash: string,
+    moveId: string,
+  ): Promise<boolean>;
 };
 const run = promisify(execFile);
 export const root = "D:\\MediaManager";
@@ -275,6 +281,7 @@ export class Storage {
   ) {
     if (!/^[a-f0-9]{64}$/.test(hash)) throw Error("CHECKSUM");
     if (!Number.isSafeInteger(bytes) || bytes <= 0) throw Error("CHECKSUM");
+    await this.verify();
     const sourceRoot = win32.parse(sourcePath).root.toLowerCase();
     const targetRoot = win32.parse(targetPath).root.toLowerCase();
     if (!sourceRoot || !targetRoot || sourceRoot !== targetRoot) throw Error("CROSS_VOLUME");
@@ -303,9 +310,51 @@ export class Storage {
     }
     const sourceStat = await this.statOrNull(sourcePath);
     const targetStat = await this.statOrNull(targetPath);
-    if (sourceStat && targetStat) throw Error("MOVE_BOTH_EXIST");
-    if (!sourceStat && !targetStat) throw Error("MOVE_MISSING");
+    if (
+      sourceStat &&
+      targetStat &&
+      sourceStat.dev !== undefined &&
+      targetStat.dev !== undefined &&
+      sourceStat.ino !== undefined &&
+      targetStat.ino !== undefined &&
+      String(sourceStat.dev) === String(targetStat.dev) &&
+      String(sourceStat.ino) === String(targetStat.ino)
+    ) {
+      // Case-only name difference on a case-insensitive drive: same file, no move or delete.
+      if (
+        !targetStat.isFile() ||
+        targetStat.isSymbolicLink() ||
+        targetStat.nlink !== 1 ||
+        targetStat.size !== bytes ||
+        (await verifiedFileHash(targetPath)) !== hash
+      )
+        throw Error("MOVE_TARGET_MISMATCH");
+      if (options?.journal) {
+        const intent = await options.journal.begin({
+          ...(options?.asset ? { asset: options.asset } : {}),
+          source: sourcePath,
+          target: targetPath,
+          bytes,
+          hash,
+        });
+        await options.journal.finish(intent.id, targetPath);
+      }
+      return targetPath;
+    }
     const journal = options?.journal;
+    if (sourceStat && targetStat) {
+      return this.resolveBothExist(
+        sourcePath,
+        targetPath,
+        bytes,
+        hash,
+        sourceStat,
+        targetStat,
+        journal,
+        options?.asset,
+      );
+    }
+    if (!sourceStat && !targetStat) throw Error("MOVE_MISSING");
     if (!sourceStat && targetStat) {
       if (
         !targetStat.isFile() ||
@@ -365,9 +414,9 @@ export class Storage {
     } catch (error) {
       let afterSource = await this.statOrNull(sourcePath);
       let afterTarget = await this.statOrNull(targetPath);
-      if (afterSource && !afterTarget) {
-        // A racing worker may be mid-rename on Windows; recheck once before failing.
-        await new Promise((resolve) => setTimeout(resolve, 25));
+      for (let attempt = 0; attempt < 5 && afterSource && !afterTarget; attempt++) {
+        // A racing worker may be mid-rename on Windows; recheck before failing.
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
         afterSource = await this.statOrNull(sourcePath);
         afterTarget = await this.statOrNull(targetPath);
         if (afterSource && !afterTarget) {
@@ -396,8 +445,17 @@ export class Storage {
         throw Error("MOVE_TARGET_MISMATCH");
       }
       if (afterSource && afterTarget) {
-        if (journal && intentId) await journal.hold(intentId, "MOVE_BOTH_EXIST");
-        throw Error("MOVE_BOTH_EXIST");
+        return this.resolveBothExist(
+          sourcePath,
+          targetPath,
+          bytes,
+          hash,
+          afterSource,
+          afterTarget,
+          journal,
+          options?.asset,
+          intentId,
+        );
       }
       if (!afterSource && !afterTarget) {
         if (journal && intentId) await journal.hold(intentId, "MOVE_MISSING");
@@ -440,6 +498,77 @@ export class Storage {
     if (journal && intentId) await journal.finish(intentId, targetPath);
     return targetPath;
   }
+  private async resolveBothExist(
+    sourcePath: string,
+    targetPath: string,
+    bytes: number,
+    hash: string,
+    sourceStat: Awaited<ReturnType<Storage["statOrNull"]>>,
+    targetStat: Awaited<ReturnType<Storage["statOrNull"]>>,
+    journal: MoveJournal | undefined,
+    asset: string | undefined,
+    existingIntentId?: string,
+  ) {
+    if (
+      !sourceStat ||
+      !targetStat ||
+      !targetStat.isFile() ||
+      targetStat.isSymbolicLink() ||
+      targetStat.nlink !== 1 ||
+      targetStat.size !== bytes ||
+      (await verifiedFileHash(targetPath)) !== hash
+    ) {
+      if (journal) {
+        const intent =
+          existingIntentId !== undefined
+            ? { id: existingIntentId }
+            : await journal.begin({
+                ...(asset ? { asset } : {}),
+                source: sourcePath,
+                target: targetPath,
+                bytes,
+                hash,
+              });
+        await journal.hold(intent.id, "MOVE_TARGET_MISMATCH");
+      }
+      throw Error("MOVE_TARGET_MISMATCH");
+    }
+    const intent =
+      existingIntentId !== undefined
+        ? { id: existingIntentId }
+        : journal
+          ? await journal.begin({
+              ...(asset ? { asset } : {}),
+              source: sourcePath,
+              target: targetPath,
+              bytes,
+              hash,
+            })
+          : undefined;
+    let leftover: string | undefined = sourcePath;
+    const relative = win32.relative(this.base, sourcePath).replaceAll("\\", "/").toLowerCase();
+    const staging =
+      relative.startsWith("downloads/incomplete/") || relative.startsWith("downloads/complete/");
+    if (
+      journal?.discardSource &&
+      intent &&
+      staging &&
+      sourceStat.isFile() &&
+      !sourceStat.isSymbolicLink() &&
+      sourceStat.nlink === 1 &&
+      (await verifiedFileHash(sourcePath)) === hash &&
+      (await journal.discardSource(sourcePath, asset, hash, intent.id))
+    ) {
+      try {
+        await unlink(sourcePath);
+        leftover = undefined;
+      } catch {
+        leftover = sourcePath;
+      }
+    }
+    if (journal && intent) await journal.finish(intent.id, targetPath, leftover);
+    return targetPath;
+  }
   private async statOrNull(path: string) {
     return lstat(path).catch((e) => {
       if (e.code === "ENOENT") return null;
@@ -467,22 +596,27 @@ export class Storage {
     if (await exists()) return target;
     const tmp = join(await this.dir(["Processing"]), crypto.randomUUID() + ".part");
     capacity((await this.verify()).free, bytes.length);
-    const handle = await open(tmp, "wx");
     try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
+      const handle = await open(tmp, "wx");
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      if (digest(await readFile(tmp)) !== expected) throw Error("CHECKSUM");
+      if (
+        (await this.dir(parts)) !== dirname(target) ||
+        win32.parse(target).root.toLowerCase() !== win32.parse(this.base).root.toLowerCase()
+      )
+        throw Error("UNSAFE_PATH");
+      await this.move(tmp, target);
+      if (!(await exists())) throw Error("CHECKSUM");
+      return target;
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined);
+      throw error;
     }
-    if (digest(await readFile(tmp)) !== expected) throw Error("CHECKSUM");
-    if (
-      (await this.dir(parts)) !== dirname(target) ||
-      win32.parse(target).root.toLowerCase() !== win32.parse(this.base).root.toLowerCase()
-    )
-      throw Error("UNSAFE_PATH");
-    await this.move(tmp, target);
-    if (!(await exists())) throw Error("CHECKSUM");
-    return target;
   }
   private async move(tmp: string, target: string) {
     // File.Move is same-volume, fails if destination exists. No shell interpolation.

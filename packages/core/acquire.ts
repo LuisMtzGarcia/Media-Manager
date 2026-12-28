@@ -17,7 +17,7 @@ import { ACTIVE_TRANSFER_SQL, LONG_STALL_MS, seasonEpisodes, selectEpisodes } fr
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { fileHash, Storage } from "./storage";
-import { ensureDownloadSpace } from "./space";
+import { admitDownload, releaseAdmission } from "./space";
 import { DbMoveJournal } from "./import-move";
 import { bind } from "./intake";
 import { prepareArchive } from "./archives";
@@ -161,9 +161,14 @@ export class Acquisition implements Transport {
       [job.asset, code, job.request, job.key, job.revision],
     );
   }
-  private async space(job: Job, needed: number) {
+  private async space(job: Job, needed: number, kind: string, bytes?: number, progress?: number) {
     try {
-      await ensureDownloadSpace(this.storage, this.state, needed, { excludeAsset: job.asset });
+      await admitDownload(this.storage, this.state, {
+        asset: job.asset,
+        kind,
+        bytes: bytes ?? needed,
+        progress: progress ?? 0,
+      });
     } catch (error) {
       if (error instanceof Error && (error as { code?: string }).code === "LOW_SPACE")
         await this.markError(job, error.message);
@@ -301,6 +306,12 @@ export class Acquisition implements Transport {
           file.index !== target.index && file.priority > 0 && (file.progress ?? 0) < 1,
       );
       if (otherSelectedIncomplete) {
+        const packState = String(t.state ?? "");
+        if (
+          ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP", "stalledDL"].includes(packState) ||
+          qbitStoppedByClient(t)
+        )
+          throw Error("STALLED");
         await this.markError(job, "TORRENT_PACK_PENDING");
         return;
       }
@@ -354,8 +365,13 @@ export class Acquisition implements Transport {
           if (code === "VOLUME_OFFLINE") throw error;
         }
       }
-      if (!otherSelectedRemain && typeof this.qb.forget === "function")
-        await this.qb.forget(this.storage, v.hash);
+      if (!otherSelectedRemain && typeof this.qb.forget === "function") {
+        try {
+          await this.qb.forget(this.storage, v.hash);
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
+        }
+      }
       return name;
     }
     const stopped = ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(String(t.state));
@@ -368,14 +384,13 @@ export class Acquisition implements Transport {
         (job.state === "staging" && files.length > 0);
       if (appStartable) {
         if (!(await active())) throw Error("SEARCH_CHANGED");
-        const remaining = files
-          .filter((file) => wanted.includes(file.index))
-          .reduce(
-            (sum, file) =>
-              sum + Math.max(0, file.size - Math.floor((file.progress ?? 0) * file.size)),
-            0,
-          );
-        await this.space(job, remaining);
+        const selectedFiles = files.filter((file) => wanted.includes(file.index));
+        const total = selectedFiles.reduce((sum, file) => sum + file.size, 0);
+        const downloaded = selectedFiles.reduce(
+          (sum, file) => sum + Math.floor((file.progress ?? 0) * file.size),
+          0,
+        );
+        await this.space(job, Math.max(0, total - downloaded), g.kind, total, downloaded);
         if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
       } else {
         if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
@@ -413,7 +428,8 @@ export class Acquisition implements Transport {
     if (v.type === "local") name = v.file;
     else if (v.type === "torrent") name = await this.torrent(job, v, active);
     else {
-      await this.space(job, g.bytes + (g.archive ? 192 * 1024 ** 2 : 0));
+      const total = g.bytes + (g.archive ? 192 * 1024 ** 2 : 0);
+      await this.space(job, total, g.kind, total, 0);
       const cancel = new AbortController();
       let running = false,
         received = 0;
@@ -440,6 +456,7 @@ export class Acquisition implements Transport {
                 cancel.signal,
                 this.state,
                 job.asset,
+                g.kind,
               )
             : await authorizedBook(
                 this.state,
@@ -453,6 +470,7 @@ export class Acquisition implements Transport {
                 },
                 g.archive?.format,
                 job.asset,
+                g.kind,
               );
         name = basename(path);
       } finally {
@@ -493,6 +511,7 @@ export class Acquisition implements Transport {
       const original = await this.storage.intake(originalName).catch(() => null);
       if (original) await unlink(original.path).catch(() => undefined);
     }
+    await releaseAdmission(this.state, job.asset);
     return "bound";
   }
 }

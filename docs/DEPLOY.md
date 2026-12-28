@@ -988,6 +988,53 @@ code ignores them. Do not edit `0122` or `data/verified-editions.json`. Verify
 old `main.js migrate` prints `Ready` and old `State.put` for Saviour/Saga/
 Berserk succeeds before starting old services.
 
+### 7.1.2 Rollback after import moves (0130)
+
+Old `bd5a272` ignores `import_moves` and `moved_to` and expects a
+pre-publication source in `Downloads/Complete`; a moved-but-unpublished item
+therefore fails with `ENOENT`. Before starting old code, stop the new API/worker
+(7.1) and drain or finish moves first. Check for any still-open intents:
+
+```powershell
+$openSql = @"
+SELECT id,asset,source,target,state,error,leftover_source,updated
+FROM import_moves WHERE state<>'done' ORDER BY updated;
+"@
+& $Psql -X -q -w -A -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $openSql
+```
+
+Expected: no rows. If rows remain, do not start old code yet; let the new
+worker finish them, or for each row apply the recovery below. Also list
+moved-but-unpublished assets:
+
+```powershell
+$movedSql = @"
+SELECT a.id,a.state,a.filename,s.source_name,s.moved_to,im.state AS move_state
+FROM assets a JOIN sources s ON s.asset=a.id
+LEFT JOIN import_moves im ON im.asset=a.id
+WHERE s.moved_to IS NOT NULL AND a.state NOT IN ('available','published');
+"@
+& $Psql -X -q -w -A -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $movedSql
+```
+
+For each returned row, verify the target SHA-256 equals the recorded
+`sources.hash`/`import_moves.sha256`. If the target exists and the source is
+missing, move the target back to its `import_moves.source` path (same-volume
+atomic rename), then clear the pointer:
+
+```sql
+UPDATE sources SET moved_to=NULL,moved_at=NULL WHERE asset='<asset-id>';
+UPDATE post_transfers SET moved_to=NULL WHERE asset='<asset-id>';
+UPDATE acquisition_steps SET moved_to=NULL WHERE asset='<asset-id>';
+UPDATE import_moves SET state='rolled_back',updated=now() WHERE asset='<asset-id>';
+```
+
+If both source and target exist, leave both and use the source. If neither
+exists, restore the source from backup before starting old code. Never delete
+Library files for `available`/`published` assets; old code serves them from
+`assets.filename`. Re-upgrading later ignores `rolled_back` rows and reconciles
+only open intents.
+
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when

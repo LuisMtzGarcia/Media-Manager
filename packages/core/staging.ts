@@ -1,5 +1,5 @@
 import { component, Storage } from "./storage";
-import { ensureDownloadSpace } from "./space";
+import { admitDownload, releaseAdmission } from "./space";
 import {
   APP_STOPPED,
   explicitPackSelection,
@@ -607,8 +607,11 @@ export class Staging {
           return;
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        await ensureDownloadSpace(this.storage, this.state, Math.max(0, totalSize - bytesOf()), {
-          excludeAsset: row.asset,
+        await admitDownload(this.storage, this.state, {
+          asset: row.asset,
+          kind: row.kind,
+          bytes: totalSize,
+          progress: bytesOf(),
         });
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
         if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
@@ -646,6 +649,7 @@ export class Staging {
           [row.asset, row.request, row.key, row.revision, totalSize],
         );
         if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
+        else await releaseAdmission(this.state, row.asset);
         return;
       }
       if (STOPPED.has(tstate)) {
@@ -655,8 +659,11 @@ export class Staging {
           return;
         }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
-        await ensureDownloadSpace(this.storage, this.state, Math.max(0, totalSize - bytes), {
-          excludeAsset: row.asset,
+        await admitDownload(this.storage, this.state, {
+          asset: row.asset,
+          kind: row.kind,
+          bytes: totalSize,
+          progress: bytes,
         });
         if (episodes) await rememberPackSelections(this.state.pool, hash, wanted);
         if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;

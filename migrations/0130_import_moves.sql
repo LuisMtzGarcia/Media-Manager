@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS import_moves(
   sha256 text NOT NULL CHECK(sha256 ~ '^[a-f0-9]{64}$'),
   state text NOT NULL DEFAULT 'intent',
   error text,
+  leftover_source text,
   created timestamptz NOT NULL DEFAULT now(),
   updated timestamptz NOT NULL DEFAULT now(),
   UNIQUE(source,target)
@@ -24,6 +25,22 @@ ALTER TABLE sources ADD COLUMN IF NOT EXISTS moved_to text;
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS moved_at timestamptz;
 ALTER TABLE post_transfers ADD COLUMN IF NOT EXISTS moved_to text;
 ALTER TABLE acquisition_steps ADD COLUMN IF NOT EXISTS moved_to text;
+ALTER TABLE acquisition_steps ADD COLUMN IF NOT EXISTS admitted_at timestamptz;
+ALTER TABLE acquisition_steps ADD COLUMN IF NOT EXISTS reserved_bytes bigint;
+ALTER TABLE acquisition_steps ADD COLUMN IF NOT EXISTS admission_bypasses int NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS acquisition_steps_admission ON acquisition_steps(admitted_at,changed);
+-- Active downloads from the previous release are treated as already admitted
+-- so an upgrade does not let a second download overcommit the same space.
+UPDATE acquisition_steps a SET admitted_at=a.changed,
+  reserved_bytes=coalesce(
+    (SELECT nullif((d.release->>'bytes')::bigint,0) FROM discoveries d
+      WHERE d.request=a.request AND d.key=a.key),
+    CASE WHEN (SELECT t.data->>'kind' FROM requests r JOIN titles t ON t.id=r.title
+      WHERE r.id=a.request) IN ('comic','manga') THEN 67108864 ELSE 8589934592 END
+  )
+WHERE a.admitted_at IS NULL
+  AND a.state IN ('downloading','checking','staging','preparing','predownloading')
+  AND coalesce(a.error,'') NOT IN ('OWNER_PAUSED','APP_STOPPED','CANCELLED','REVOKED','REJECTED');
 -- Already-imported rows keep their original Downloads/Complete source name for
 -- display, but point at the Library file so a later approved cleanup of extra
 -- Complete copies cannot look like a missing source.

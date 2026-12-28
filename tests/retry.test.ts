@@ -83,6 +83,23 @@ test("worker preserves operational filesystem error codes for retry", async () =
     assert.equal(captured[0][2], code);
     assert.equal(captured[0][1], false, code + " is not an immediate hold");
   }
+  for (const code of ["CROSS_VOLUME", "MOVE_BOTH_EXIST", "MOVE_MISSING", "MOVE_TARGET_MISMATCH"]) {
+    const captured: unknown[][] = [];
+    const state = processState(captured);
+    const pipeline = Object.assign(Object.create(Pipeline.prototype) as Pipeline, {
+      state,
+      storage: {
+        verify: async () => {
+          throw Error(code);
+        },
+      },
+      library: { verify: async () => "remote" },
+    });
+    await assert.rejects(pipeline.process("asset-1"), new RegExp(code));
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0][2], code);
+    assert.equal(captured[0][1], true, code + " needs the user and holds immediately");
+  }
 });
 
 test("retry command requeues operational codes and refuses identity, checksum or unsafe failures with a reason", async () => {
@@ -96,6 +113,8 @@ test("retry command requeues operational codes and refuses identity, checksum or
     "KOMGA_HTTP",
     "JELLY_HTTP",
     "LOW_SPACE",
+    "TORRENT_SEEDING",
+    "TORRENT_PACK_PENDING",
     "PROCESS_FAILED",
     "ENOSPC",
     "EACCES",

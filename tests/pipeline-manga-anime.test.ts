@@ -311,6 +311,15 @@ class MemoryDB {
     const ago = (ms: number) => new Date(now.getTime() - ms);
 
     if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
+    if (lower.includes("pg_advisory_xact_lock(887711)")) return this.ok([], 0);
+    if (
+      lower.includes("admitted_at") ||
+      lower.includes("reserved_bytes") ||
+      lower.includes("admission_bypasses")
+    )
+      return lower.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
+    if (lower.startsWith("select filename from assets where hash=$1")) return this.ok([], 0);
+    if (lower.startsWith("update sources set moved_to=$2")) return this.ok([], 1);
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,t.data")) return this.ok([]);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,a.attempts")) return this.ok([]);
@@ -1940,7 +1949,16 @@ class MemoryStorage {
     const path = join(await this.dir(parts, true), name);
     const existing = this.files.get(path);
     if (existing) {
-      if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+      if (existing.length !== bytes || digest(existing) !== hash)
+        throw Error("MOVE_TARGET_MISMATCH");
+      const sourcePath = subfolder
+        ? join(await this.dir(["Downloads", "Incomplete", ...subfolder]), source)
+        : join(await this.dir(["Downloads", "Complete"]), source);
+      const sourceData = this.files.get(sourcePath);
+      if (sourceData) {
+        if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+        this.files.delete(sourcePath);
+      }
       return path;
     }
     const src = subfolder
@@ -1966,7 +1984,13 @@ class MemoryStorage {
     const path = join(await this.dir(parts, true), name);
     const existing = this.files.get(path);
     if (existing) {
-      if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+      if (existing.length !== bytes || digest(existing) !== hash)
+        throw Error("MOVE_TARGET_MISMATCH");
+      const sourceData = this.files.get(sourcePath);
+      if (sourceData) {
+        if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+        this.files.delete(sourcePath);
+      }
       return path;
     }
     const data = this.files.get(sourcePath);

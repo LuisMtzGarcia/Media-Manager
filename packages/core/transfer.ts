@@ -4,7 +4,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
-import { ensureDownloadSpace } from "./space";
+import { admitDownload, releaseAdmission } from "./space";
 import { DbMoveJournal } from "./import-move";
 import { releases } from "./listings";
 import { inspectBook } from "./books";
@@ -360,6 +360,7 @@ export async function authorizedBook(
   onProgress: (n: number) => void,
   archive?: "zip" | "rar" | "cbr",
   asset?: string,
+  kind?: string,
 ) {
   if (!/^[a-f0-9]{64}$/.test(hash) || !Number.isSafeInteger(total) || total < 1)
     throw Error("BAD_MANIFEST");
@@ -374,8 +375,11 @@ export async function authorizedBook(
       return null;
     });
     if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1)) throw Error("UNSAFE_PATH");
-    await ensureDownloadSpace(storage, state, Math.max(0, total - (st?.size ?? 0)), {
-      ...(asset ? { excludeAsset: asset } : {}),
+    await admitDownload(storage, state, {
+      ...(asset ? { asset } : {}),
+      ...(kind ? { kind } : {}),
+      bytes: total,
+      progress: st?.size ?? 0,
     });
     const partBytes = async () =>
       lstat(part)
@@ -486,6 +490,7 @@ export async function authorizedBook(
       { journal: new DbMoveJournal(state), ...(asset ? { asset } : {}) },
     );
   } finally {
+    await releaseAdmission(state, asset);
     db.release(true);
   }
 }

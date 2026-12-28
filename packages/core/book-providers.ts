@@ -10,7 +10,7 @@ import { megaClient } from "./mega";
 import { bounded } from "./providers";
 import { component, type Storage } from "./storage";
 import { digest, type State } from "./state";
-import { ensureDownloadSpace, unknownDownloadLimit } from "./space";
+import { admitDownload, correctDownloadSize } from "./space";
 
 // GetComics lists several download hosts. PixelDrain keeps its dedicated
 // budgeted path; these descriptors cover every other host or direct link the
@@ -812,6 +812,7 @@ async function writeStream(
   onProgress: (n: number) => void,
   limit: number | undefined,
   resumable: boolean,
+  onBytes?: (n: number) => Promise<void>,
 ): Promise<number> {
   if (!response.body) throw Error("PROVIDER_HTTP");
   if (await isHtmlResponse(response)) {
@@ -842,6 +843,7 @@ async function writeStream(
         )
           throw Error("SIZE_LIMIT");
         await handle.writeFile(value);
+        if (onBytes) await onBytes(total);
         onProgress(total);
       }
       await handle.sync();
@@ -867,16 +869,21 @@ export async function downloadBookMirrorLink(
     resolver?: (host: string) => Promise<string[]>;
     state?: State;
     asset?: string;
+    kind?: string;
   },
 ): Promise<BookMirrorDownload> {
   const onProgress = options.onProgress ?? (() => undefined);
   if (mirror.provider === "mega") {
-    const limit = await unknownDownloadLimit(storage, options.state, {
-      ...(options.asset ? { excludeAsset: options.asset } : {}),
+    const admitted = await admitDownload(storage, options.state, {
+      ...(options.asset ? { asset: options.asset } : {}),
+      ...(options.kind ? { kind: options.kind } : {}),
     });
     const downloaded = await megaPublicLink(storage, mirror.url, options.signal);
     const data = downloaded.data;
-    if (data.length > limit) throw Error("LOW_SPACE");
+    if (data.length > (admitted.limit ?? data.length)) throw Error("LOW_SPACE");
+    await correctDownloadSize(storage, options.state, options.asset, data.length, {
+      ...(options.kind ? { kind: options.kind } : {}),
+    });
     const magic = bookMagic(data);
     if (!magic) throw magicError(data);
     if (options.expectedSha256 !== undefined) {
@@ -960,12 +967,12 @@ export async function downloadBookMirrorLink(
         }
       }
       const partial = resume;
-      await ensureDownloadSpace(
-        storage,
-        options.state,
-        Math.max(0, total - partial.size),
-        { ...(options.asset ? { excludeAsset: options.asset } : {}) },
-      );
+      await admitDownload(storage, options.state, {
+        ...(options.asset ? { asset: options.asset } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
+        bytes: total,
+        progress: partial.size,
+      });
       const count = await writeStream(
         partial.path,
         "a+",
@@ -998,8 +1005,11 @@ export async function downloadBookMirrorLink(
     const total = declaredLength(response);
     let limit: number | undefined;
     if (total !== undefined) {
-      await ensureDownloadSpace(storage, options.state, total, {
-        ...(options.asset ? { excludeAsset: options.asset } : {}),
+      await admitDownload(storage, options.state, {
+        ...(options.asset ? { asset: options.asset } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
+        bytes: total,
+        progress: 0,
       });
       const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
       if (legacy) {
@@ -1008,9 +1018,11 @@ export async function downloadBookMirrorLink(
         return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
       }
     } else {
-      limit = await unknownDownloadLimit(storage, options.state, {
-        ...(options.asset ? { excludeAsset: options.asset } : {}),
+      const admitted = await admitDownload(storage, options.state, {
+        ...(options.asset ? { asset: options.asset } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
       });
+      limit = admitted.limit;
     }
     const validator = responseValidator(response);
     const token = total === undefined ? undefined : partialToken(validator, options.expectedSha256);
@@ -1020,6 +1032,7 @@ export async function downloadBookMirrorLink(
         ? join(dir, baseKey + "." + total + "." + token + ".part")
         : join(dir, crypto.randomUUID() + ".part");
     if (resumable) await unlink(part).catch(() => undefined);
+    let checked = 0;
     const count = await writeStream(
       part,
       "wx",
@@ -1029,7 +1042,20 @@ export async function downloadBookMirrorLink(
       onProgress,
       total ?? limit,
       resumable,
+      total === undefined
+        ? async (n) => {
+            if (n - checked < 1024 ** 2) return;
+            checked = n;
+            await correctDownloadSize(storage, options.state, options.asset, n, {
+              ...(options.kind ? { kind: options.kind } : {}),
+            });
+          }
+        : undefined,
     );
+    if (total === undefined)
+      await correctDownloadSize(storage, options.state, options.asset, count, {
+        ...(options.kind ? { kind: options.kind } : {}),
+      });
     if (count < 1) {
       await unlink(part).catch(() => undefined);
       throw Error("BAD_MAGIC_WRONG_TYPE");

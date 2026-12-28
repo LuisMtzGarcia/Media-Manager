@@ -38,6 +38,8 @@ export const RETRYABLE_ASSET_ERRORS = [
   "KOMGA_HTTP",
   "JELLY_HTTP",
   "LOW_SPACE",
+  "TORRENT_SEEDING",
+  "TORRENT_PACK_PENDING",
   "PROCESS_FAILED",
   "ENOSPC",
   "EACCES",
@@ -183,6 +185,44 @@ export class Pipeline {
         if (expected !== a.filename || (await verifiedFileHash(expected)) !== a.hash)
           throw Error("CHECKSUM");
       }
+      if (source && !source.moved_to) {
+        const dest = video
+          ? videoPath(t, a.season, a.unit)
+          : bookPath({ ...t, volumesOnly: !!source.volume_number }, source.volume_number ?? a.unit);
+        const expected = join(
+          await this.storage.dir(dest.parts),
+          "name" in dest ? String(dest.name) : dest.stem + ".mkv",
+        );
+        let moved: string | undefined;
+        if (
+          await verifiedFileHash(expected)
+            .then((value) => value === source.hash)
+            .catch(() => false)
+        )
+          moved = expected;
+        else {
+          const row = (
+            await db.query(
+              "select filename from assets where hash=$1 and state='available' and filename is not null limit 1",
+              [source.hash],
+            )
+          ).rows[0] as { filename?: string } | undefined;
+          if (
+            row?.filename &&
+            (await verifiedFileHash(row.filename)
+              .then((value) => value === source.hash)
+              .catch(() => false))
+          )
+            moved = row.filename;
+        }
+        if (moved) {
+          await db.query("update sources set moved_to=$2,moved_at=now() where asset=$1", [
+            id,
+            moved,
+          ]);
+          source.moved_to = moved;
+        }
+      }
       const { filename, hash, report, bytes } = published
         ? {
             filename: String(a.filename),
@@ -294,6 +334,10 @@ export class Pipeline {
         "STALE_EVIDENCE",
         "NEEDS_SOURCE",
         "RETIRED",
+        "CROSS_VOLUME",
+        "MOVE_BOTH_EXIST",
+        "MOVE_MISSING",
+        "MOVE_TARGET_MISMATCH",
       ].includes(code);
       if (locked) {
         await db.query(

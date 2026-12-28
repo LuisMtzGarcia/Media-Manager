@@ -289,6 +289,13 @@ function fakeBookState(
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
     queries.push(sql);
     const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
+    if (sql.includes("pg_advisory_xact_lock(887711)")) return ok([], 0);
+    if (
+      sql.includes("admitted_at") ||
+      sql.includes("reserved_bytes") ||
+      sql.includes("admission_bypasses")
+    )
+      return sql.startsWith("select") ? ok([], 0) : ok([], 1);
     if (sql.startsWith("delete from pixeldrain_budget where expires_at <= $1")) {
       const nowValue = params[0] as Date;
       let removed = 0;
@@ -698,6 +705,13 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
   const query = async (sqlText: string, params: unknown[] = []) => {
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
     const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
+    if (sql.includes("pg_advisory_xact_lock(887711)")) return ok([], 0);
+    if (
+      sql.includes("admitted_at") ||
+      sql.includes("reserved_bytes") ||
+      sql.includes("admission_bypasses")
+    )
+      return sql.startsWith("select") ? ok([], 0) : ok([], 1);
     if (sql.startsWith("select data from titles where id=$1"))
       return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
     if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
@@ -2237,7 +2251,13 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   ]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const qb = {
+    ...(qbit.qb as unknown as Record<string, unknown>),
+    forget: async () => {
+      throw Error("TORRENT_MISSING");
+    },
+  } as unknown as QBittorrent;
+  const acquisition = newBookAcquisition(fixture.state, storage, qb);
   const job = bookJob(offer.plan, fixture);
   const file = {
     name: "Paper Comet c001.cbz",
