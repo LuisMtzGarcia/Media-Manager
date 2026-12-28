@@ -24,6 +24,41 @@ async function queueItemNotice(
   }
 }
 
+export async function notifyRetryItems(state: State, channel: Channel = "all") {
+  const rows = (
+    await state.pool.query(
+      `select a.id as asset,a.unit,a.last_error as reason,a.attempts,t.data,r.id as request,r.actor
+       from assets a
+       join titles t on t.id=a.title
+       join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units)
+       where a.state='retry' and a.attempts>=4
+         and a.last_error in ('SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')
+         and r.actor is not null and r.actor<>''
+         and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%'))
+         and not exists (select 1 from searches s where s.request=r.id and s.phase in ('cancelled','expired'))
+       order by a.changed,a.id,r.id limit 200`,
+      [channel],
+    )
+  ).rows as Array<{
+    asset: string;
+    unit: number;
+    reason: string;
+    attempts: number;
+    data: Title;
+    request: string;
+    actor: string;
+  }>;
+  for (const row of rows) {
+    const inserted = await state.pool.query(
+      "insert into item_notices(asset,kind,reason,actor) values($1,'retry',$2,$3) on conflict do nothing returning asset",
+      [row.asset, row.reason, row.actor],
+    );
+    if (!inserted.rowCount) continue;
+    const body = `${row.data.name} (${row.data.year}) #${row.unit} is still waiting: ${holdReason(row.reason)}. It will keep retrying automatically.`;
+    await queueItemNotice(state, row.actor, `retry:${row.asset}:${row.reason}`, body, row.request);
+  }
+}
+
 export async function notifyHeldItems(state: State, channel: Channel = "all") {
   const rows = (
     await state.pool.query(

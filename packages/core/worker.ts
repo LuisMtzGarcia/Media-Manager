@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { videoPath, verifyPublishedTracks } from "./intake";
 import { Releases } from "./releases";
 import { prepare, type Authorized } from "./intake";
-import { fileHash } from "./storage";
+import { verifiedFileHash } from "./storage";
 import { log } from "./log";
 import { generateVideo, Jellyfin } from "./video";
 import { Worker, Queue } from "bullmq";
@@ -16,7 +16,7 @@ import { downloadXkcd } from "./xkcd";
 import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
-import { notifyHeldItems } from "./item-notices";
+import { notifyHeldItems, notifyRetryItems } from "./item-notices";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
@@ -179,7 +179,8 @@ export class Pipeline {
           await this.storage.dir(dest.parts),
           "name" in dest ? String(dest.name) : dest.stem + ".mkv",
         );
-        if (expected !== a.filename || (await fileHash(expected)) !== a.hash) throw Error("CHECKSUM");
+        if (expected !== a.filename || (await verifiedFileHash(expected)) !== a.hash)
+          throw Error("CHECKSUM");
       }
       const { filename, hash, report, bytes } = published
         ? {
@@ -225,7 +226,7 @@ export class Pipeline {
         ? await new Jellyfin(this.storage).verify(filename, hash)
         : await this.library.verify(filename, bookPath(t, a.unit).parts[1]);
       if (video && source) await verifyPublishedTracks(this.storage, a, filename, hash, source);
-      if (!video && (await fileHash(filename)) !== hash) throw Error("CHECKSUM");
+      if (!video && (await verifiedFileHash(filename)) !== hash) throw Error("CHECKSUM");
       await this.state.tx(async (c) => {
         await c.query(
           "update assets set state='available',last_error=null,report=$2,changed=now() where id=$1",
@@ -306,6 +307,7 @@ export class Pipeline {
   async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
     await suppressStalePostAlerts(this.state);
     await notifyHeldItems(this.state, channel);
+    await notifyRetryItems(this.state, channel);
     if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
     if (!this.notify && channel !== "local") channel = "local";
     const pending = (

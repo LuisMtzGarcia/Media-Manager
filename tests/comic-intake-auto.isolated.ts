@@ -1367,9 +1367,6 @@ test("held items notify each requester once per item and reason without touching
         "insert into requests(actor,title,season,units) values('local','held-harbor',1,'{1}') returning id",
       )
     ).rows[0].id as string;
-    await state.pool.query(
-      "insert into requests(actor,title,season,units) values('telegram:42','held-harbor',1,'{1}')",
-    );
     await notifyHeldItems(state);
     const outbox = await state.pool.query(
       "select actor,body,request from telegram_outbox where mid like 'held:%'",
@@ -1388,6 +1385,9 @@ test("held items notify each requester once per item and reason without touching
       0,
     );
     assert.equal(await count(state, "select count(*)::int n from notices"), 0);
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('telegram:42','held-harbor',1,'{1}')",
+    );
     await notifyHeldItems(state);
     assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'held:%'"), 1);
     assert.equal(await count(state, "select count(*)::int n from actor_notices where mid like 'held:%'"), 1);
@@ -1453,4 +1453,60 @@ test("0127 records already-held items as known so first upgrade does not flood",
     await parent.pool.query("drop schema if exists " + schema + " cascade");
     await parent.close();
   }
+});
+
+test("temporary library retries become visible to requesters once after repeated failures", async () => {
+  await withSchema(async (state, reopen) => {
+    const { notifyRetryItems } = await import("../packages/core/item-notices.js");
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "retry-harbor",
+      { id: "retry-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    const asset = (
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error,attempts) values('retry-harbor',1,1,'retry','KOMGA_HTTP',3) returning id",
+      )
+    ).rows[0].id as string;
+    const telegram = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('telegram:42','retry-harbor',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    const local = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local','retry-harbor',1,'{1}') returning id",
+      )
+    ).rows[0].id as string;
+    await notifyRetryItems(state);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'retry:%'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from actor_notices where mid like 'retry:%'"), 0);
+    await state.pool.query("update assets set attempts=4 where id=$1", [asset]);
+    await notifyRetryItems(state);
+    const outbox = await state.pool.query(
+      "select actor,body,request from telegram_outbox where mid like 'retry:%'",
+    );
+    assert.equal(outbox.rowCount, 1);
+    assert.equal(outbox.rows[0].actor, "telegram:42");
+    assert.equal(outbox.rows[0].request, telegram);
+    assert.match(outbox.rows[0].body, /Harbor Signal \(2026\) #1 is still waiting: the comic library did not respond/i);
+    const localNotices = await state.pool.query(
+      "select body from actor_notices where actor='local' and mid like 'retry:%'",
+    );
+    assert.equal(localNotices.rowCount, 1);
+    assert.match(localNotices.rows[0].body, /the comic library did not respond/i);
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=any($1::uuid[]) and notified", [[telegram, local]]),
+      0,
+    );
+    assert.equal(await count(state, "select count(*)::int n from notices"), 0);
+    await notifyRetryItems(state);
+    const fresh = await reopen();
+    await notifyRetryItems(fresh);
+    assert.equal(await count(fresh, "select count(*)::int n from telegram_outbox where mid like 'retry:%'"), 1);
+    assert.equal(await count(fresh, "select count(*)::int n from actor_notices where mid like 'retry:%'"), 1);
+    await fresh.pool.query("update assets set last_error='JELLY_HTTP' where id=$1", [asset]);
+    await notifyRetryItems(fresh);
+    assert.equal(await count(fresh, "select count(*)::int n from telegram_outbox where mid like 'retry:%'"), 2);
+    assert.equal(await count(fresh, "select count(*)::int n from actor_notices where mid like 'retry:%'"), 2);
+  });
 });

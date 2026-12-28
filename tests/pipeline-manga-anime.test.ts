@@ -312,7 +312,8 @@ class MemoryDB {
 
     if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
-    if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason")) return this.ok([]);
+    if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,t.data")) return this.ok([]);
+    if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,a.attempts")) return this.ok([]);
 
     if (lower.startsWith("insert into titles values")) {
       this.titles.set(String(p[0]), this.clone(p[1] as Title));
@@ -1969,6 +1970,7 @@ type Runtime = {
   komgaVerified: { filename: string; collection: string }[];
   jellyfin: { refresh: number; items: number };
   inspectCalls: { file: string; tracks: unknown[] }[];
+  reads: { calls: number; bytes: number };
 };
 
 function runtime(t: test.TestContext, files: Map<string, Buffer>): Runtime {
@@ -1986,15 +1988,37 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>): Runtime {
       typeof options === "string" ? options : (options as { encoding?: BufferEncoding })?.encoding;
     return encoding ? data.toString(encoding as BufferEncoding) : Buffer.from(data);
   }) as typeof fspModule.readFile);
-  const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => {
+  const reads = { calls: 0, bytes: 0 };
+  const restoreLstat = replaceProperty(fspModule, "lstat", (async (
+    path: unknown,
+    options?: unknown,
+  ) => {
     const data = files.get(String(path));
     if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    if ((options as { bigint?: boolean } | undefined)?.bigint)
+      return {
+        isFile: () => true,
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
+        size: BigInt(data.length),
+        nlink: 1n,
+        dev: 1n,
+        ino: 1n,
+        birthtimeNs: 1n,
+        mtimeNs: 1_000_000_000n,
+        ctimeNs: 1_000_000_000n,
+      };
     return {
       isFile: () => true,
       isDirectory: () => false,
       isSymbolicLink: () => false,
       size: data.length,
       nlink: 1,
+      dev: 1,
+      ino: 1,
+      birthtimeMs: 1,
+      mtimeMs: 1,
+      ctimeMs: 1,
     };
   }) as typeof fspModule.lstat);
   const restoreStream = replaceProperty(fsModule, "createReadStream", (path: unknown) => {
@@ -2006,6 +2030,8 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>): Runtime {
         },
       });
     }
+    reads.calls++;
+    reads.bytes += data.length;
     return Readable.from([Buffer.from(data)]);
   });
   const inspectCalls: { file: string; tracks: unknown[] }[] = [];
@@ -2153,7 +2179,7 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>): Runtime {
     restoreLstat();
     restoreRead();
   });
-  return { db, storage, state, pipeline, komga, komgaVerified, jellyfin, inspectCalls };
+  return { db, storage, state, pipeline, komga, komgaVerified, jellyfin, inspectCalls, reads };
 }
 
 test("synthetic manga chapters acquire in order, publish through Komga and reject duplicate work", {
@@ -3264,4 +3290,82 @@ test("temporary library scan failures keep retrying instead of holding", { timeo
   assert.ok(asset);
   assert.equal(asset.last_error, "SCAN_PENDING");
   assert.equal(asset.state, "retry");
+});
+
+test("temporary library failures use growing capped durable delays, survive restart and do not rehash published files", { timeout: 30000 }, async (t) => {
+  const files = new Map<string, Buffer>();
+  const { db, state, storage, pipeline, reads } = runtime(t, files);
+  const title: Title = {
+    id: "manga-temporary-retry",
+    name: "Temporary Retry",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+  };
+  await state.tx((client) => state.put(client, title));
+  const book = await generateBook(
+    { ...catalog[1], id: "demo-manga", name: title.name, year: title.year, generated: true },
+    1,
+  );
+  const path = bookPath(title, 1);
+  const filename = join(storage.root, ...path.parts, path.name);
+  files.set(filename, book);
+  const id = "00000000-0000-4000-8000-000000000098";
+  const hash = digest(book);
+  db.assets.push({
+    id,
+    title: title.id,
+    season: 1,
+    unit: 1,
+    state: "published",
+    attempts: 0,
+    retry_at: db.now,
+    bytes: book.length,
+    hash,
+    filename,
+    report: { pages: 1, language: "en" },
+    changed: db.now,
+    last_error: null,
+    covered_by: null,
+  });
+  db.sources.push({
+    asset: id,
+    hash,
+    source_name: "temporary-retry-c001.cbz",
+    size_bytes: String(book.length),
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
+  pipeline.library.verify = async () => {
+    throw Error("SCAN_PENDING");
+  };
+  const delays = [10_000, 20_000, 40_000, 80_000, 160_000, 320_000, 640_000, 640_000];
+  for (let i = 0; i < delays.length; i++) {
+    await assert.rejects(pipeline.process(id), /SCAN_PENDING/);
+    const asset = db.assetById(id);
+    assert.ok(asset);
+    assert.equal(asset.state, "retry");
+    assert.equal(asset.last_error, "SCAN_PENDING");
+    assert.equal(asset.attempts, i + 1);
+    assert.equal(asset.retry_at.getTime() - db.now.getTime(), delays[i]);
+    assert.equal(reads.calls, 1, "published file is hashed once and reused");
+    if (i < delays.length - 1) db.advance(delays[i]);
+  }
+  const restarted = Object.assign(Object.create(Pipeline.prototype) as Pipeline, {
+    state,
+    storage: storage as unknown as Storage,
+    library: pipeline.library,
+    notify: undefined,
+    queue: pipeline.queue,
+  });
+  const before = { ...db.assetById(id)! };
+  await restarted.process(id);
+  assert.equal(db.assetById(id)!.attempts, before.attempts, "not due before durable retry time");
+  db.advance(640_000);
+  await assert.rejects(restarted.process(id), /SCAN_PENDING/);
+  const after = db.assetById(id)!;
+  assert.equal(after.attempts, before.attempts + 1);
+  assert.equal(after.retry_at.getTime() - db.now.getTime(), 640_000);
+  assert.equal(reads.calls, 1, "restart still reuses the verified hash");
 });
