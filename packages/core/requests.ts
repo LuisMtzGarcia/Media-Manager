@@ -24,6 +24,7 @@ import {
   type MangaIntent,
 } from "./manga";
 import type { State } from "./state";
+import { parseComicRequest, recordComicIntake } from "./comic-intake";
 type MoviePreference = {
   subtitles?: string;
   subtitleLanguage?: "Spanish" | "English";
@@ -121,10 +122,12 @@ async function startMangaMonitor(
       "update book_monitors set state='pending',complete=false,auto_acquire=true,checked=null,error=null,publication_floor=$4,future_only=true where actor=$1 and title=$2 and season=$3",
       [actor, title.id, season, publicationFloor],
     );
-    await db.query(
-      "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-      [actor, title.id, season, status],
-    );
+    await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+      actor,
+      title.id,
+      season,
+      status,
+    ]);
     return;
   }
   const packState = JSON.stringify({
@@ -135,10 +138,12 @@ async function startMangaMonitor(
     "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked,publication_floor,future_only,pack_state) values($1,$2,$3,$4,$5,false,true,null,$6,false,$7::jsonb) on conflict(actor,title,season) do update set state=$4,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null,publication_floor=excluded.publication_floor,future_only=false,pack_state=excluded.pack_state",
     [actor, title.id, season, "active", [], publicationFloor, packState],
   );
-  await db.query(
-    "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-    [actor, title.id, season, status],
-  );
+  await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+    actor,
+    title.id,
+    season,
+    status,
+  ]);
 }
 export type Reply = { text: string; request?: string };
 function moviePreference(intent: MovieIntent | undefined): MoviePreference | undefined {
@@ -447,9 +452,7 @@ export class Requests {
     const qualifierCommandOnly =
       qualifierBase.replace(/^(?:download|get)\s+(?:the\s*)?/i, "").trim() === "";
     const qualifier =
-      rawQualifier && (!qualifierCommandOnly || rawQualifier.index === 0)
-        ? rawQualifier
-        : undefined;
+      rawQualifier && (!qualifierCommandOnly || rawQualifier.index === 0) ? rawQualifier : undefined;
     const baseText = qualifier ? qualifierBase : text;
     const defaultSeason = explicit
       ? Number(explicit[1] || ["", "first", "second", "third"].indexOf(explicit[2].toLowerCase()))
@@ -491,13 +494,34 @@ export class Requests {
         items = await this.state.search(db, retry);
       }
     }
+    let comicStarted = false;
+    if (
+      !items.length &&
+      !selected &&
+      !contextual &&
+      clean &&
+      parse(text).kind === "comic" &&
+      /^(?:please\s+)?(?:download|get|find|fetch|add)\b/i.test(text.trim())
+    ) {
+      const { title: titleText, scope } = parseComicRequest(text);
+      if (scope.invalid) {
+        return {
+          text: "No reliable match. Clarify the issue range (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+        };
+      }
+      // Any valid explicit comic intake (title alone included) starts discovery,
+      // but only a successful insert may claim it.
+      comicStarted = await recordComicIntake(db, actor, titleText || clean, scope);
+    }
     if (!items.length)
       return {
-        text: contextual
-          ? "Confirm a title first."
-          : suggestion
-            ? `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.`
-            : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+        text:
+          (contextual
+            ? "Confirm a title first."
+            : suggestion
+              ? `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.`
+              : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.") +
+          (comicStarted ? " Discovery started; no download authorized yet." : ""),
       };
     const choices: Offer[] = [],
       lines: string[] = [];
@@ -587,7 +611,11 @@ export class Requests {
       } else {
         const all = sample(t, season, !!(next || explicit || more || one));
         units =
-          one && !t.seasons && t.released === undefined && Number(one[1]) >= 1 && Number(one[1]) <= 100000
+          one &&
+          !t.seasons &&
+          t.released === undefined &&
+          Number(one[1]) >= 1 &&
+          Number(one[1]) <= 100000
             ? [Number(one[1])]
             : one
               ? all.filter((n) => n === Number(one[1]))
@@ -597,8 +625,7 @@ export class Requests {
           !isXkcd(t) &&
           ["comic", "manga", "anime", "tv"].includes(t.kind) &&
           !(
-            ["comic", "manga"].includes(t.kind) &&
-            ["finished", "cancelled"].includes(titleBookStatus(t))
+            ["comic", "manga"].includes(t.kind) && ["finished", "cancelled"].includes(titleBookStatus(t))
           );
       }
       if (!units.length && manga?.scope !== "future") continue;
@@ -665,8 +692,7 @@ export class Requests {
     } else if (tokens.length !== 2) {
       return { text: "Use /follow <request-id> [complete] or /unfollow <request-id>." };
     }
-    if (!/^[a-f0-9-]{8,36}$/i.test(id))
-      return { text: "Use a confirmed request ID from /searches." };
+    if (!/^[a-f0-9-]{8,36}$/i.test(id)) return { text: "Use a confirmed request ID from /searches." };
     const found = await db.query(
       "select r.id,r.title,r.season,r.units,t.data from requests r join titles t on t.id=r.title where r.actor=$1 and r.id::text like $2 order by r.created limit 2",
       [actor, id.toLowerCase() + "%"],
@@ -706,15 +732,7 @@ export class Requests {
             " complete to request all known units.",
         };
       }
-      const scheduled = await scheduleUnits(
-        db,
-        t,
-        actor,
-        season,
-        sample(t, season, true),
-        false,
-        true,
-      );
+      const scheduled = await scheduleUnits(db, t, actor, season, sample(t, season, true), false, true);
       await db.query(
         "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
         key,
@@ -723,16 +741,14 @@ export class Requests {
         "insert into book_monitors(actor,title,season,state,seen,complete,checked) values($1,$2,$3,'finished',$4,false,now()) on conflict(actor,title,season) do update set state='finished',seen=excluded.seen,complete=false,checked=now(),error=null",
         [...key, scheduled.units],
       );
-      await db.query(
-        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-        [...key, "finished"],
-      );
+      await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+        ...key,
+        "finished",
+      ]);
       return {
         ...(scheduled.request ? { request: scheduled.request } : {}),
         text:
-          (scheduled.units.length
-            ? "Complete request queued. "
-            : "Already requested. ") +
+          (scheduled.units.length ? "Complete request queued. " : "Already requested. ") +
           label(t) +
           " is finished; monitoring is not needed.",
       };
@@ -746,10 +762,10 @@ export class Requests {
         "insert into book_monitors(actor,title,season,state,checked) values($1,$2,$3,'stopped',now()) on conflict(actor,title,season) do update set state='stopped',complete=false,auto_acquire=false,checked=now(),error=null",
         key,
       );
-      await db.query(
-        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-        [...key, "cancelled"],
-      );
+      await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+        ...key,
+        "cancelled",
+      ]);
       return { text: label(t) + " is cancelled; monitoring is not needed." };
     }
     const statusNote =
@@ -786,15 +802,7 @@ export class Requests {
       : [];
     const state = catalog ? "active" : "pending";
     if (complete) {
-      const scheduled = await scheduleUnits(
-        db,
-        t,
-        actor,
-        season,
-        sample(t, season, true),
-        true,
-        true,
-      );
+      const scheduled = await scheduleUnits(db, t, actor, season, sample(t, season, true), true, true);
       await db.query(
         "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
         key,
@@ -803,16 +811,14 @@ export class Requests {
         "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked) values($1,$2,$3,$4,$5,true,true,null) on conflict(actor,title,season) do update set state=case when book_monitors.state in ('pending','active') then book_monitors.state else excluded.state end,seen=case when book_monitors.state in ('pending','active') then book_monitors.seen else excluded.seen end,complete=true,auto_acquire=true,checked=null,error=null",
         [...key, state, baseline],
       );
-      await db.query(
-        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-        [...key, status],
-      );
+      await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+        ...key,
+        status,
+      ]);
       return {
         ...(scheduled.request ? { request: scheduled.request } : {}),
         text:
-          (scheduled.units.length
-            ? "Complete request queued. "
-            : "Already requested. ") +
+          (scheduled.units.length ? "Complete request queued. " : "Already requested. ") +
           "Monitoring enabled. Following " +
           label(t) +
           "." +
@@ -831,10 +837,10 @@ export class Requests {
         "update book_monitors set auto_acquire=true,checked=null,error=null where actor=$1 and title=$2 and season=$3",
         key,
       );
-      await db.query(
-        "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-        [...key, status],
-      );
+      await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+        ...key,
+        status,
+      ]);
       return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
     }
     await db.query(
@@ -845,10 +851,10 @@ export class Requests {
       "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,checked,pack_state) values($1,$2,$3,$4,$5,false,true,null,$6::jsonb) on conflict(actor,title,season) do update set state=excluded.state,seen=excluded.seen,complete=false,auto_acquire=true,checked=null,error=null,pack_state=case when book_monitors.pack_state='{}'::jsonb then excluded.pack_state else book_monitors.pack_state end",
       [...key, state, baseline, JSON.stringify({ mode: "follow" })],
     );
-    await db.query(
-      "update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3",
-      [...key, status],
-    );
+    await db.query("update book_monitors set status=$4 where actor=$1 and title=$2 and season=$3", [
+      ...key,
+      status,
+    ]);
     return { text: "Monitoring enabled. Following " + label(t) + "." + statusNote };
   }
   async accept(db: PoolClient, actor: string, o: Offer): Promise<Reply> {
@@ -867,9 +873,7 @@ export class Requests {
     const stored = o.preference
       ? {
           ...(o.preference.audio ? { audio: o.preference.audio } : {}),
-          ...(o.preference.subtitleLanguage
-            ? { subtitles: o.preference.subtitleLanguage }
-            : {}),
+          ...(o.preference.subtitleLanguage ? { subtitles: o.preference.subtitleLanguage } : {}),
         }
       : undefined;
     const scheduled = await scheduleUnits(
@@ -889,14 +893,7 @@ export class Requests {
     if (o.manga) {
       if (o.manga.scope === "series" && o.follow && o.units.length)
         await startMangaMonitor(db, actor, t, o.season, "existing");
-      confirmedRequest = await confirmMangaIntent(
-        db,
-        actor,
-        t.id,
-        o.season,
-        o.manga,
-        scheduled.request,
-      );
+      confirmedRequest = await confirmMangaIntent(db, actor, t.id, o.season, o.manga, scheduled.request);
     }
     if (!scheduled.units.length) {
       if (scheduled.installed)

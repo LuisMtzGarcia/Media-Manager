@@ -18,6 +18,7 @@ import { type State, openQueue, queueName, searchQueueName, connection, digest }
 import { deliverAlerts } from "./controls";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
+import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
@@ -409,6 +410,25 @@ export class Pipeline {
     };
     process.once("SIGINT", halt);
     process.once("SIGTERM", halt);
+    let intakePass: Promise<number> | undefined;
+    const startIntake = () => {
+      if (!intakePass) {
+        const pass = new ComicIntakeWorker(this.state).runDue();
+        intakePass = pass;
+        // Settle handler attached immediately: a continuous-mode pass that
+        // rejects before anything awaits it is never unhandled, frees the
+        // single slot for the next tick, and logs a sanitized failure. Once
+        // mode still awaits the raw promise below and rethrows.
+        pass.then(
+          () => { if (intakePass === pass) intakePass = undefined; },
+          () => {
+            if (intakePass === pass) intakePass = undefined;
+            if (!once) log("INTAKE_FAILED", undefined, "worker");
+          },
+        );
+      }
+      return intakePass;
+    };
     try {
       await this.queue.upsertJobScheduler(
         "monitor",
@@ -422,6 +442,7 @@ export class Pipeline {
           await acquisition.reconcile();
           await staging.reconcile();
           await postTransfer.reconcile();
+          const pass = startIntake();
           await this.dispatch();
           for (const { request } of await searches.due())
             await searchQueue.add(
@@ -429,6 +450,7 @@ export class Pipeline {
               { request },
               { jobId: request, removeOnComplete: true, removeOnFail: true },
             );
+          if (once) await pass;
         } catch (e) {
           if (once) throw e;
           log("DISPATCH_FAILED", undefined, "worker");
@@ -457,6 +479,9 @@ export class Pipeline {
         if (!once) await wait(3000);
       } while (!stop && !once);
     } finally {
+      // Always reach cleanup even if the pass failed; once mode has
+      // already rethrown above, so swallowing here loses nothing.
+      try { if (intakePass) await intakePass; } catch {}
       await Promise.all([worker.close(), finder.close()]);
       await searchQueue.close();
       log("STOPPED", undefined, "worker");

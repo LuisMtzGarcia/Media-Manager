@@ -70,10 +70,7 @@ test("independent RSS and HTML parsers distinguish empty feeds, markup drift and
   );
 });
 test("current GetComics search cards, empty-result marker and review holds", () => {
-  const rows = html(
-    "getcomics",
-    readFileSync("tests/fixtures/getcomics-search.html.txt", "utf8"),
-  );
+  const rows = html("getcomics", readFileSync("tests/fixtures/getcomics-search.html.txt", "utf8"));
   assert.deepEqual(rows, [
     {
       provider: "getcomics",
@@ -168,9 +165,7 @@ test("Prowlarr detail magnets resolve a bounded hash without persisting credenti
     const d = new Discovery({} as never);
     d.fetchPage = async (_request, provider, _url, parse) => {
       if (provider === "prowlarr-directory")
-        return parse(
-          JSON.stringify([{ id: 7, protocol: "torrent", enable: true, name: "1337x" }]),
-        );
+        return parse(JSON.stringify([{ id: 7, protocol: "torrent", enable: true, name: "1337x" }]));
       if (provider === "prowlarr")
         return parse(
           JSON.stringify([
@@ -271,16 +266,13 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
     bytes,
   });
   const gb = (n: number) => n * 1024 ** 3;
-  const ranked = decide(
-    { data: film!, season: 1, units: [1] },
-    [
-      make("Transformers 2007 1080p", gb(12)),
-      make("Transformers 2007 2160p SDR", gb(8)),
-      make("Transformers 2007 2160p HDR10", gb(20)),
-      make("Transformers 2007 Criterion 1080p", gb(10)),
-      make("Transformers 2007 Criterion 2160p DV", gb(30)),
-    ],
-  );
+  const ranked = decide({ data: film!, season: 1, units: [1] }, [
+    make("Transformers 2007 1080p", gb(12)),
+    make("Transformers 2007 2160p SDR", gb(8)),
+    make("Transformers 2007 2160p HDR10", gb(20)),
+    make("Transformers 2007 Criterion 1080p", gb(10)),
+    make("Transformers 2007 Criterion 2160p DV", gb(30)),
+  ]);
   assert.deepEqual(
     ranked.map((v) => v.hit.name),
     [
@@ -291,13 +283,10 @@ test("Criterion tiers dominate and sub-4K-HDR ranks by size", () => {
       "Transformers 2007 2160p SDR",
     ],
   );
-  const restored = decide(
-    { data: film!, season: 1, units: [1] },
-    [
-      make("Transformers 2007 Criterion 4K Restored 1080p", gb(11)),
-      make("Transformers 2007 Criterion 2160p DV", gb(30)),
-    ],
-  );
+  const restored = decide({ data: film!, season: 1, units: [1] }, [
+    make("Transformers 2007 Criterion 4K Restored 1080p", gb(11)),
+    make("Transformers 2007 Criterion 2160p DV", gb(30)),
+  ]);
   assert.equal(restored[0].hit.name, "Transformers 2007 Criterion 2160p DV");
 });
 
@@ -307,6 +296,12 @@ class ResolverState {
   readonly messages = new Map<string, Reply>();
   private follows = new Map<string, { requested: number[] }>();
   private assets = new Map<string, string>();
+  readonly intakes: {
+    actor: string;
+    title_text: string;
+    normalized: string;
+    scope: Record<string, unknown>;
+  }[] = [];
   private next = 0;
   readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
   add(title: Title) {
@@ -368,6 +363,18 @@ class ResolverState {
       this.follows.set(key, row);
       return ok([], 1);
     }
+    if (sql.startsWith("insert into comic_intakes")) {
+      const key = `${String(params[0])}|${String(params[2])}|${String(params[3])}`;
+      if (this.intakes.some((r) => `${r.actor}|${r.normalized}|${JSON.stringify(r.scope)}` === key))
+        return ok([], 0);
+      this.intakes.push({
+        actor: String(params[0]),
+        title_text: String(params[1]),
+        normalized: String(params[2]),
+        scope: JSON.parse(String(params[3])),
+      });
+      return ok([{ id: this.intakes.length }], 1);
+    }
     if (sql.startsWith("insert into requests")) {
       const id = `req-${++this.next}`;
       return ok([{ id }], 1);
@@ -419,7 +426,13 @@ const sixKinds: { kind: Title["kind"]; marker: string; name: string; typo: strin
     marker: "anime movie",
     name: "Amber Meridian",
     typo: "ambr mrdan",
-    title: { id: "test-anime-movie", name: "Amber Meridian", year: 2024, kind: "animeMovie", aliases: [] },
+    title: {
+      id: "test-anime-movie",
+      name: "Amber Meridian",
+      year: 2024,
+      kind: "animeMovie",
+      aliases: [],
+    },
   },
   {
     kind: "anime",
@@ -600,8 +613,7 @@ test("unresolved input keeps a usable clarification or retry path on every infer
       }),
       undefined,
       {
-        suggest: async (_task, input) =>
-          input.includes("qntm hrb") ? "Quantum Harbor" : null,
+        suggest: async (_task, input) => (input.includes("qntm hrb") ? "Quantum Harbor" : null),
       },
     );
     const recovered = await ask(outage, `outage-${index}-ok`, "download qntm hrb movie");
@@ -613,6 +625,50 @@ test("unresolved input keeps a usable clarification or retry path on every infer
     const fallback = await ask(outage, `outage-${index}-miss`, "download zorblax comic");
     assert.match(fallback.text, /No reliable match/);
   }
+});
+
+test("explicit comic miss persists intake, announces discovery, and replays once", async () => {
+  const state = resolverState();
+  const requests = new Requests(
+    state as unknown as State,
+    () => ({ search: async () => [] }),
+    undefined,
+    { suggest: async () => null },
+  );
+  const first = await requests.handle(
+    "telegram:42",
+    "comic-miss-1",
+    "download Harbor Signal comic #2-4",
+  );
+  assert.match(first.text, /No reliable match/);
+  assert.match(first.text, /Discovery started; no download authorized yet\./);
+  assert.equal(state.intakes.length, 1);
+  assert.equal(state.intakes[0].title_text, "Harbor Signal");
+  assert.equal(state.intakes[0].normalized, "harborsignal");
+  assert.deepEqual(state.intakes[0].scope, { kind: "comic", issueFrom: 2, issueTo: 4 });
+  const replay = await requests.handle(
+    "telegram:42",
+    "comic-miss-2",
+    "download Harbor Signal comic #2-4",
+  );
+  assert.match(replay.text, /No reliable match/);
+  assert.doesNotMatch(replay.text, /Discovery started/);
+  assert.equal(state.intakes.length, 1);
+  const invalid = await requests.handle(
+    "telegram:42",
+    "comic-invalid-1",
+    "download Harbor Signal comic #2-4.5",
+  );
+  assert.match(invalid.text, /No reliable match/);
+  assert.doesNotMatch(invalid.text, /Discovery started/);
+  assert.equal(state.intakes.length, 1);
+  const plain = await requests.handle("telegram:42", "comic-plain-1", "download zorblax comic");
+  assert.match(plain.text, /No reliable match/);
+  assert.match(plain.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
+  assert.match(plain.text, /Discovery started; no download authorized yet\./);
+  assert.equal(state.intakes.length, 2);
+  assert.equal(state.intakes[1].title_text, "zorblax");
+  assert.deepEqual(state.intakes[1].scope, { kind: "comic" });
 });
 
 function discoveryState() {
@@ -633,8 +689,7 @@ function discoveryState() {
         return { rows: [], rowCount: 1 };
       },
     },
-    tx: async (fn: (db: { query: typeof dbQuery }) => Promise<unknown>) =>
-      fn({ query: dbQuery }),
+    tx: async (fn: (db: { query: typeof dbQuery }) => Promise<unknown>) => fn({ query: dbQuery }),
   } as unknown as State;
 }
 
@@ -658,8 +713,7 @@ test("discovery never runs local title inference when Brave is enabled, includin
       const url = new URL(String(input));
       seen.push(url.href);
       if (url.hostname === "archive.org") return Response.json({ response: { docs: [] } });
-      if (url.hostname === "api.search.brave.com")
-        return Response.json({ web: { results: [] } });
+      if (url.hostname === "api.search.brave.com") return Response.json({ web: { results: [] } });
       throw Error("UNEXPECTED_PROVIDER");
     };
     const healthy = await new Discovery(discoveryState(), http).collect(

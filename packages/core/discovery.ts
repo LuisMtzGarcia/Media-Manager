@@ -1,16 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { digest, type State } from "./state";
 import { bounded } from "./providers";
-import {
-  rss,
-  html,
-  details,
-  page,
-  plain,
-  releases,
-  magnetHash,
-  pixeldrainButtons,
-} from "./listings";
+import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
 import {
   MANGA_UNIT_QUERY_LIMIT,
   decide,
@@ -72,9 +63,7 @@ function subtitleStrippedQuery(value: string) {
 function shortenedComicQuery(raw: string) {
   const subtitle = subtitleStrippedQuery(raw);
   const base =
-    subtitle.length >= 3 && /\p{L}/u.test(subtitle)
-      ? subtitle
-      : punctuationNormalizedQuery(raw);
+    subtitle.length >= 3 && /\p{L}/u.test(subtitle) ? subtitle : punctuationNormalizedQuery(raw);
   const short = cleanComicQuery(
     base
       .replace(/^(?:the|a|an)\s+/i, "")
@@ -279,7 +268,7 @@ export class Discovery {
     readonly state: State,
     private http: typeof fetch = fetch,
   ) {}
-  private async reserve(request: string, provider: string) {
+  private async reserve(request: string | { comicIntake: number }, provider: string) {
     const host = provider === "nyaa-via-prowlarr" ? "nyaa" : provider.split("-")[0];
     const slot = await this.state.tx(async (db) => {
       const state = await db.query(
@@ -287,10 +276,16 @@ export class Discovery {
         [provider, host],
       );
       if (state.rowCount) throw Error("COOLDOWN");
-      const quota = await db.query(
-        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
-        [host, request, discoveryDailyBudget(host)],
-      );
+      const quota =
+        typeof request === "object"
+          ? await db.query(
+              "insert into comic_intake_budget(provider,intake_id,day,used) values($1,$2,current_date,1) on conflict(provider,intake_id,day) do update set used=comic_intake_budget.used+1 where comic_intake_budget.used<$3 returning used",
+              [host, request.comicIntake, discoveryDailyBudget(host)],
+            )
+          : await db.query(
+              "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
+              [host, request, discoveryDailyBudget(host)],
+            );
       if (!quota.rowCount) throw Error("BUDGET");
       return (
         await db.query(
@@ -301,12 +296,17 @@ export class Discovery {
     });
     if (slot > 0) await wait(Math.ceil(Number(slot)));
   }
-  private async recordFailure(provider: string, request: string, code: string, retry: number) {
+  private async recordFailure(
+    provider: string,
+    request: string | { comicIntake: number },
+    code: string,
+    retry: number,
+  ) {
     const result = await this.state.pool.query(
       "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,$3,case when $4::int>0 then now()+$4*interval '1 second' end) on conflict(provider) do update set failures=discovery_health.failures+$3,last_error=$2,paused_until=case when $4>0 then now()+$4*interval '1 second' when discovery_health.failures+$3>=3 then now()+interval '1 hour' end returning failures",
       [provider, code, Number(code === "LAYOUT_CHANGED"), Math.min(2147483647, Math.ceil(retry))],
     );
-    if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED") {
+    if (result.rows[0].failures === 3 && code === "LAYOUT_CHANGED" && typeof request === "string") {
       log("LAYOUT_CHANGED", request, "discovery");
       await this.state.pool.query("insert into search_alerts(request,body) values($1,$2)", [
         request,
@@ -351,7 +351,7 @@ export class Discovery {
     return details;
   }
   async fetchPage(
-    request: string,
+    request: string | { comicIntake: number },
     provider: string,
     url: string,
     parse: (s: string) => Hit[] | Promise<Hit[]>,
@@ -408,12 +408,7 @@ export class Discovery {
     } catch (e) {
       if (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET")) throw e;
       const code = e instanceof TransientFailure ? e.code : failure(e);
-      await this.recordFailure(
-        provider,
-        request,
-        code,
-        e instanceof TransientFailure ? e.retry : retry,
-      );
+      await this.recordFailure(provider, request, code, e instanceof TransientFailure ? e.retry : retry);
       throw e;
     }
   }
@@ -506,326 +501,90 @@ export class Discovery {
         ? [...new Set([...getcomicsQueries(target.data), ...queries(target)])]
         : queries(target);
     const anthologyNames: string[] = kind === "manga" ? mangaAnthologyQueries() : [];
-    const names =
-      kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
+    const names = kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
       if (!(await stillActive())) throw Error("SEARCH_CHANGED");
     };
-    if (site) {
-      let empty = true;
-      // Manga anthology titles list chapters only inside weekly pack detail
-      // files and never match the series name. Give those queries dedicated,
-      // bounded listing slots first so base queries cannot consume the shared
-      // cap and starve them (Kagurabachi 121+).
-      const baseListingLimit = 24;
-      const anthologyQueryListingLimit = 2;
-      const anthologySet = new Set(anthologyNames);
-      const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
-      const unitSet = kind === "manga" ? new Set(mangaUnitQueries(target)) : new Set<string>();
-      const unitQueryListingLimit = 1;
-      const unitListingLimit = Math.min(unitSet.size, MANGA_UNIT_QUERY_LIMIT);
-      const generalListingLimit = Math.max(0, baseListingLimit - unitListingLimit);
-      const listingNames =
-        anthologySet.size > 0
-          ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
-          : baseNames;
-      let generalListingCount = 0;
-      let unitListingCount = 0;
-      let anthologyListingCount = 0;
-      const queryListingCounts = new Map<string, number>();
-      listing: for (const q of listingNames) {
-        await check();
-        const anthology = anthologySet.has(q);
-        const unit = !anthology && unitSet.has(q);
-        if (unit) {
-          if (unitListingCount >= unitListingLimit) continue;
-        } else if (anthology) {
-          if (anthologyListingCount >= anthologyListingLimit) continue;
-        } else if (generalListingCount >= generalListingLimit) continue;
-        let first: Hit[] | undefined;
-        for (const feed of unit ? [true] : [true, false]) {
-          const method = site + (feed ? "-rss" : "-html");
-          try {
-            for (let p = 1; p <= 3; p++) {
-              if (unit) {
-                if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
-                unitListingCount++;
-              } else if (anthology) {
-                const used = queryListingCounts.get(q) ?? 0;
-                if (
-                  used >= anthologyQueryListingLimit ||
-                  anthologyListingCount >= anthologyListingLimit
-                )
-                  break;
-                queryListingCounts.set(q, used + 1);
-                anthologyListingCount++;
-              } else {
-                if (generalListingCount >= generalListingLimit) break;
-                generalListingCount++;
-              }
-              const url = searchUrl(site, q, cat, feed, p);
-              const rows = await this.fetchPage(request, method, url, (s) =>
-                feed ? rss(site, s, cat) : html(site, s),
-              );
-              record(method, q, String(rows.length));
-              if (!rows.length) break;
-              const fresh = rows.filter(
-                (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
-              );
-              hits.push(...fresh);
-              first = rows;
-              empty = false;
-              if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
-              await check();
-            }
-          } catch (e) {
-            record(method, q, failure(e));
-            if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break listing;
-          }
-          if (first?.length) break;
-        }
-      }
-      if (empty) {
-        await check();
-        try {
-          const control = await this.fetchPage(
-            request,
-            site + "-rss",
-            searchUrl(site, kind === "comic" ? "Batman" : "One Piece", cat),
-            (s) => rss(site, s, cat),
-          );
-          if (!control.length) record(site, "control", "EMPTY_CONTROL");
-        } catch (e) {
-          record(site, "control", failure(e));
-        }
-      }
-      const ranked = decide(target, hits);
-      const accepted = ranked.filter((v) => v.outcome !== "reject");
-      // Anthology titles intentionally lack the series name; keep a bounded
-      // share of detail-inspection slots for them so their file lists can be
-      // read and validated before any offer is made.
-      const anthologies =
-        kind === "manga"
-          ? ranked.filter(
-              (v) =>
-                v.outcome === "reject" &&
-                v.hit.provider === "nyaa" &&
-                /^\/view\/\d+$/.test(v.hit.ref) &&
-                isMangaAnthology(v.hit.name),
-            )
-          : [];
-      const anthologyDetailLimit = 2;
-      // Accepted Nyaa releases without standalone chapter units (for example a
-      // seeded complete volume pack such as "Title (v01-v09)") need their file
-      // list before volume mappings can be offered. They otherwise rank behind
-      // every individual volume/chapter result and never get a detail slot.
-      const packs =
-        kind === "manga"
-          ? accepted.filter(
-              (v) =>
-                v.hit.provider === "nyaa" &&
-                /^\/view\/\d+$/.test(v.hit.ref) &&
-                v.units.length === 0,
-            )
-          : [];
-      // Prefer complete range/collection packs and well-seeded releases so a
-      // unitless pack cannot be crowded out by weak single-volume discoveries.
-      const packValue = (v: Verdict) =>
-        Number(
-          /\bv(?:ol(?:ume)?)?\.?\s*\d+\s*[-–]\s*v?\d+\b/i.test(v.hit.name) ||
-            /\b(?:collection|omnibus|complete)\b/i.test(v.hit.name),
-        );
-      packs.sort(
-        (a, b) =>
-          packValue(b) - packValue(a) ||
-          (b.hit.seeds ?? 0) - (a.hit.seeds ?? 0) ||
-          b.quality - a.quality ||
-          a.key.localeCompare(b.key),
-      );
-      const packDetailLimit = 2;
-      // Rotate anthology and volume-pack candidates by discovery attempt so
-      // repeated retries reach new packs even after detail cache entries expire.
-      const attempt =
-        Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
-          ? (target.attempt as number)
-          : 0;
-      const offset = anthologies.length
-        ? (attempt * anthologyDetailLimit) % anthologies.length
-        : 0;
-      const rotatedAnthologies = [
-        ...anthologies.slice(offset),
-        ...anthologies.slice(0, offset),
-      ];
-      const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
-      const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
-      const persistedDetail = await this.storedDetails(request);
-      const cachedDetail = async (candidates: Verdict[]) => {
-        const cached = new Set<Verdict>();
-        for (const v of candidates) {
-          const [fromCache] =
-            (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
-          const known =
-            fromCache ?? persistedDetail.get(v.hit.provider + "\u0000" + v.hit.ref);
-          if (!known) continue;
-          cached.add(v);
-          hits[hits.indexOf(v.hit)] = {
-            ...v.hit,
-            files: known.files,
-            issuer: known.issuer || v.hit.issuer,
-            mirrors: known.mirrors,
-          };
-        }
-        return cached;
-      };
-      // Reuse detail files already cached or saved on accepted discoveries
-      // without spending a network/budget slot, then give fresh detail slots to
-      // unseen packs first, then anthologies, then remaining accepted results.
-      const cachedAnthology = await cachedDetail(rotatedAnthologies);
-      const unseenAnthologies = rotatedAnthologies.filter((v) => !cachedAnthology.has(v));
-      const cachedPack = await cachedDetail(rotatedPacks);
-      const unseenPacks = rotatedPacks.filter((v) => !cachedPack.has(v));
-      const best: Verdict[] = [];
-      const picked = new Set<Verdict>();
-      const choose = (candidates: Verdict[], limit: number) => {
-        let added = 0;
-        for (const v of candidates) {
-          if (added >= limit || best.length >= 4) break;
-          if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
-          picked.add(v);
-          best.push(v);
-          added++;
-        }
-      };
-      choose(unseenPacks, packDetailLimit);
-      choose(unseenAnthologies, anthologyDetailLimit);
-      choose(accepted, 4);
-      for (const v of best) {
-        await check();
-        try {
-          const [enriched] = await this.fetchPage(
-            request,
-            site + "-detail",
-            page(site, v.hit.ref),
-            async (s) => [
-              await this.resolvePixeldrain(
-                details(v.hit, s),
-                (outcome) => record(site, "pixeldrain", outcome),
-                { request, provider: site + "-detail" },
-              ),
-            ],
-          );
-          hits[hits.indexOf(v.hit)] = {
-            ...v.hit,
-            files: enriched.files,
-            issuer: enriched.issuer || v.hit.issuer,
-            mirrors: enriched.mirrors,
-          };
-        } catch (e) {
-          record(site, "detail", failure(e));
-        }
-      }
-      // Reattach persisted accepted/approved detail files even when the detail
-      // cache expired or the release dropped out of the current listing.
-      for (const [key, release] of persistedDetail) {
-        const index = hits.findIndex((h) => h.provider + "\u0000" + h.ref === key);
-        if (index >= 0) {
-          const hit = hits[index];
-          if (Array.isArray(hit.files) && hit.files.length) continue;
-          hits[index] = {
-            ...hit,
-            files: release.files,
-            issuer: hit.issuer || release.issuer,
-            mirrors: hit.mirrors ?? release.mirrors,
-          };
-          continue;
-        }
-        if (release.infoHash && hits.some((h) => h.infoHash === release.infoHash)) continue;
-        hits.push(release);
-      }
-    }
-    if (process.env.PROWLARR_KEY) {
-      let indexes: Hit[] = [];
+    const attempted = new Set<string>();
+    let indexerCache: Hit[] | undefined;
+    const loadIndexers = async (): Promise<Hit[]> => {
+      if (indexerCache) return indexerCache;
       try {
-        indexes = await this.fetchPage(
+        indexerCache = await this.fetchPage(
           request,
           "prowlarr-directory",
           "http://127.0.0.1:9696/api/v1/indexer",
-          (s) => {
-            const values = JSON.parse(s);
-            if (!Array.isArray(values)) throw Error("LAYOUT_CHANGED");
-            return values
+          (s2) => {
+            const v = JSON.parse(s2);
+            if (!Array.isArray(v)) throw Error("LAYOUT_CHANGED");
+            return v
               .filter(
-                (item) =>
-                  item.enable &&
-                  item.protocol === "torrent" &&
-                  Number.isInteger(item.id) &&
-                  typeof item.name === "string",
+                (i) =>
+                  i.enable &&
+                  i.protocol === "torrent" &&
+                  Number.isInteger(i.id) &&
+                  typeof i.name === "string",
               )
-              .map((item) => ({ provider: "prowlarr", ref: String(item.id), name: plain(item.name) }));
+              .map((i) => ({ provider: "prowlarr", ref: String(i.id), name: plain(i.name) }));
           },
-          { "X-Api-Key": process.env.PROWLARR_KEY },
+          { "X-Api-Key": process.env.PROWLARR_KEY ?? "" },
         );
       } catch (e) {
         record("prowlarr", "directory", failure(e));
+        return [];
       }
-      const ids = indexes.filter(
-        (i) => !/^nyaa\.si$/i.test(i.name) || (site === "nyaa" && !hits.length),
-      );
-      const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
-      if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
-      // 1337x and a few other indexers expose a magnet only on the detail page.
-      // Resolve a bounded set of top candidates through Prowlarr's loopback download redirect.
-      const attempted = new Set<string>();
-      const resolveHashes = async (rows: Hit[], raw: unknown) => {
-        if (!Array.isArray(raw) || attempted.size >= 8) return rows;
-        const downloads = new Map<string, string>();
-        for (const item of raw) {
-          if (!item || !Number.isSafeInteger(item.indexerId) || typeof item.guid !== "string") continue;
-          const href = typeof item.downloadUrl === "string" ? item.downloadUrl : "";
-          if (!URL.canParse(href)) continue;
-          const u = new URL(href);
-          if (u.origin !== "http://127.0.0.1:9696" || !/^\/\d+\/download$/.test(u.pathname)) continue;
-          downloads.set(item.indexerId + ":" + digest(item.guid), u.href);
+      return indexerCache;
+    };
+    const resolveHashes = async (rows: Hit[], raw: unknown): Promise<Hit[]> => {
+      if (!Array.isArray(raw) || attempted.size >= 8) return rows;
+      const downloads = new Map<string, string>();
+      for (const item of raw) {
+        if (!item || !Number.isSafeInteger(item.indexerId) || typeof item.guid !== "string") continue;
+        const href = typeof item.downloadUrl === "string" ? item.downloadUrl : "";
+        if (!URL.canParse(href)) continue;
+        const u = new URL(href);
+        if (u.origin !== "http://127.0.0.1:9696" || !/^\/\d+\/download$/.test(u.pathname)) continue;
+        downloads.set(item.indexerId + ":" + digest(item.guid), u.href);
+      }
+      const picks = decide(target, rows)
+        .filter((v) => v.outcome !== "reject" && !v.hit.infoHash && downloads.has(v.hit.ref))
+        .slice(0, 8 - attempted.size);
+      const deadline = Date.now() + 75000;
+      for (const v of picks) {
+        const href = downloads.get(v.hit.ref) as string;
+        if (attempted.has(href)) continue;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        attempted.add(href);
+        try {
+          const r = await this.http(href, {
+            redirect: "manual",
+            signal: AbortSignal.timeout(Math.min(30000, remaining)),
+          });
+          const location = r.headers.get("location") ?? "";
+          const hash = r.status >= 300 && r.status < 400 ? magnetHash(location) : undefined;
+          if (hash) v.hit.infoHash = hash;
+          else if (r.status >= 300 && r.status < 400 && /^magnet:/i.test(location))
+            record("prowlarr", "hash", "MAGNET_INVALID");
+        } catch (e) {
+          record("prowlarr", "hash", failure(e));
         }
-        const picks = decide(target, rows)
-          .filter((v) => v.outcome !== "reject" && !v.hit.infoHash && downloads.has(v.hit.ref))
-          .slice(0, 8 - attempted.size);
-        const deadline = Date.now() + 75000;
-        for (const v of picks) {
-          const href = downloads.get(v.hit.ref) as string;
-          if (attempted.has(href)) continue;
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
-          attempted.add(href);
-          try {
-            const r = await this.http(href, {
-              redirect: "manual",
-              signal: AbortSignal.timeout(Math.min(30000, remaining)),
-            });
-            const location = r.headers.get("location") ?? "";
-            const hash =
-              r.status >= 300 && r.status < 400 ? magnetHash(location) : undefined;
-            if (hash) v.hit.infoHash = hash;
-            else if (r.status >= 300 && r.status < 400 && /^magnet:/i.test(location))
-              record("prowlarr", "hash", "MAGNET_INVALID");
-          } catch (e) {
-            record("prowlarr", "hash", failure(e));
-          }
-        }
-        return rows;
-      };
+      }
+      return rows;
+    };
+    const searchProwlarr = async (ids: Hit[], viaNyaa: boolean) => {
       for (const q of ids.length ? names : []) {
         await check();
         try {
-          for (let p = 0; p < 3; p++) {
+          for (let pg = 0; pg < 3; pg++) {
             const url =
               "http://127.0.0.1:9696/api/v1/search?" +
               new URLSearchParams([
                 ["query", q],
                 ["limit", "100"],
-                ["offset", String(p * 100)],
+                ["offset", String(pg * 100)],
                 ...ids.map((i) => ["indexerIds", i.ref]),
                 ...(viaNyaa ? [["categories", kind === "manga" ? "7030" : "5070"]] : []),
               ]);
@@ -833,13 +592,11 @@ export class Discovery {
               request,
               viaNyaa ? "nyaa-via-prowlarr" : "prowlarr",
               url,
-              async (s) => {
-                const raw = JSON.parse(s);
+              async (s2) => {
+                const raw = JSON.parse(s2);
                 return resolveHashes(releases(raw), raw);
               },
-              {
-                "X-Api-Key": process.env.PROWLARR_KEY,
-              },
+              { "X-Api-Key": process.env.PROWLARR_KEY ?? "" },
             );
             record("prowlarr", q, String(rows.length));
             const unique = rows.filter(
@@ -853,7 +610,258 @@ export class Discovery {
           break;
         }
       }
-    } else record("prowlarr", "setup", "PROWLARR_CONFIG");
+    };
+    const is1337x = (h: Hit) => /^1337x/i.test(h.name);
+    let first1337xUsable = false;
+    let first1337xAttempted = false;
+    if (kind === "animeMovie" && process.env.PROWLARR_KEY) {
+      await check();
+      const idx = await loadIndexers();
+      const only = idx.filter(is1337x);
+      if (only.length) {
+        first1337xAttempted = true;
+        await searchProwlarr(only, false);
+        first1337xUsable = decide(
+          target,
+          hits.filter((h) => h.provider === "prowlarr"),
+        ).some((v) => v.outcome !== "reject" && /^[a-f0-9]{40}$/i.test(v.hit.infoHash ?? ""));
+      }
+    }
+    const runSite = async () => {
+      if (site) {
+        let empty = true;
+        // Manga anthology titles list chapters only inside weekly pack detail
+        // files and never match the series name. Give those queries dedicated,
+        // bounded listing slots first so base queries cannot consume the shared
+        // cap and starve them (Kagurabachi 121+).
+        const baseListingLimit = 24;
+        const anthologyQueryListingLimit = 2;
+        const anthologySet = new Set(anthologyNames);
+        const anthologyListingLimit = anthologySet.size * anthologyQueryListingLimit;
+        const unitSet = kind === "manga" ? new Set(mangaUnitQueries(target)) : new Set<string>();
+        const unitQueryListingLimit = 1;
+        const unitListingLimit = Math.min(unitSet.size, MANGA_UNIT_QUERY_LIMIT);
+        const generalListingLimit = Math.max(0, baseListingLimit - unitListingLimit);
+        const listingNames =
+          anthologySet.size > 0
+            ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
+            : baseNames;
+        let generalListingCount = 0;
+        let unitListingCount = 0;
+        let anthologyListingCount = 0;
+        const queryListingCounts = new Map<string, number>();
+        listing: for (const q of listingNames) {
+          await check();
+          const anthology = anthologySet.has(q);
+          const unit = !anthology && unitSet.has(q);
+          if (unit) {
+            if (unitListingCount >= unitListingLimit) continue;
+          } else if (anthology) {
+            if (anthologyListingCount >= anthologyListingLimit) continue;
+          } else if (generalListingCount >= generalListingLimit) continue;
+          let first: Hit[] | undefined;
+          for (const feed of unit ? [true] : [true, false]) {
+            const method = site + (feed ? "-rss" : "-html");
+            try {
+              for (let p = 1; p <= 3; p++) {
+                if (unit) {
+                  if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
+                  unitListingCount++;
+                } else if (anthology) {
+                  const used = queryListingCounts.get(q) ?? 0;
+                  if (
+                    used >= anthologyQueryListingLimit ||
+                    anthologyListingCount >= anthologyListingLimit
+                  )
+                    break;
+                  queryListingCounts.set(q, used + 1);
+                  anthologyListingCount++;
+                } else {
+                  if (generalListingCount >= generalListingLimit) break;
+                  generalListingCount++;
+                }
+                const url = searchUrl(site, q, cat, feed, p);
+                const rows = await this.fetchPage(request, method, url, (s) =>
+                  feed ? rss(site, s, cat) : html(site, s),
+                );
+                record(method, q, String(rows.length));
+                if (!rows.length) break;
+                const fresh = rows.filter(
+                  (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+                );
+                hits.push(...fresh);
+                first = rows;
+                empty = false;
+                if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
+                await check();
+              }
+            } catch (e) {
+              record(method, q, failure(e));
+              if (["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET"].includes(failure(e))) break listing;
+            }
+            if (first?.length) break;
+          }
+        }
+        if (empty) {
+          await check();
+          try {
+            const control = await this.fetchPage(
+              request,
+              site + "-rss",
+              searchUrl(site, kind === "comic" ? "Batman" : "One Piece", cat),
+              (s) => rss(site, s, cat),
+            );
+            if (!control.length) record(site, "control", "EMPTY_CONTROL");
+          } catch (e) {
+            record(site, "control", failure(e));
+          }
+        }
+        const ranked = decide(target, hits);
+        const accepted = ranked.filter((v) => v.outcome !== "reject");
+        // Anthology titles intentionally lack the series name; keep a bounded
+        // share of detail-inspection slots for them so their file lists can be
+        // read and validated before any offer is made.
+        const anthologies =
+          kind === "manga"
+            ? ranked.filter(
+                (v) =>
+                  v.outcome === "reject" &&
+                  v.hit.provider === "nyaa" &&
+                  /^\/view\/\d+$/.test(v.hit.ref) &&
+                  isMangaAnthology(v.hit.name),
+              )
+            : [];
+        const anthologyDetailLimit = 2;
+        // Accepted Nyaa releases without standalone chapter units (for example a
+        // seeded complete volume pack such as "Title (v01-v09)") need their file
+        // list before volume mappings can be offered. They otherwise rank behind
+        // every individual volume/chapter result and never get a detail slot.
+        const packs =
+          kind === "manga"
+            ? accepted.filter(
+                (v) =>
+                  v.hit.provider === "nyaa" && /^\/view\/\d+$/.test(v.hit.ref) && v.units.length === 0,
+              )
+            : [];
+        // Prefer complete range/collection packs and well-seeded releases so a
+        // unitless pack cannot be crowded out by weak single-volume discoveries.
+        const packValue = (v: Verdict) =>
+          Number(
+            /\bv(?:ol(?:ume)?)?\.?\s*\d+\s*[-–]\s*v?\d+\b/i.test(v.hit.name) ||
+              /\b(?:collection|omnibus|complete)\b/i.test(v.hit.name),
+          );
+        packs.sort(
+          (a, b) =>
+            packValue(b) - packValue(a) ||
+            (b.hit.seeds ?? 0) - (a.hit.seeds ?? 0) ||
+            b.quality - a.quality ||
+            a.key.localeCompare(b.key),
+        );
+        const packDetailLimit = 2;
+        // Rotate anthology and volume-pack candidates by discovery attempt so
+        // repeated retries reach new packs even after detail cache entries expire.
+        const attempt =
+          Number.isSafeInteger(target.attempt) && (target.attempt as number) > 0
+            ? (target.attempt as number)
+            : 0;
+        const offset = anthologies.length ? (attempt * anthologyDetailLimit) % anthologies.length : 0;
+        const rotatedAnthologies = [...anthologies.slice(offset), ...anthologies.slice(0, offset)];
+        const packOffset = packs.length ? (attempt * packDetailLimit) % packs.length : 0;
+        const rotatedPacks = [...packs.slice(packOffset), ...packs.slice(0, packOffset)];
+        const persistedDetail = await this.storedDetails(request);
+        const cachedDetail = async (candidates: Verdict[]) => {
+          const cached = new Set<Verdict>();
+          for (const v of candidates) {
+            const [fromCache] = (await this.cachedPage(site + "-detail", page(site, v.hit.ref))) ?? [];
+            const known = fromCache ?? persistedDetail.get(v.hit.provider + "\u0000" + v.hit.ref);
+            if (!known) continue;
+            cached.add(v);
+            hits[hits.indexOf(v.hit)] = {
+              ...v.hit,
+              files: known.files,
+              issuer: known.issuer || v.hit.issuer,
+              mirrors: known.mirrors,
+            };
+          }
+          return cached;
+        };
+        // Reuse detail files already cached or saved on accepted discoveries
+        // without spending a network/budget slot, then give fresh detail slots to
+        // unseen packs first, then anthologies, then remaining accepted results.
+        const cachedAnthology = await cachedDetail(rotatedAnthologies);
+        const unseenAnthologies = rotatedAnthologies.filter((v) => !cachedAnthology.has(v));
+        const cachedPack = await cachedDetail(rotatedPacks);
+        const unseenPacks = rotatedPacks.filter((v) => !cachedPack.has(v));
+        const best: Verdict[] = [];
+        const picked = new Set<Verdict>();
+        const choose = (candidates: Verdict[], limit: number) => {
+          let added = 0;
+          for (const v of candidates) {
+            if (added >= limit || best.length >= 4) break;
+            if (picked.has(v) || cachedAnthology.has(v) || cachedPack.has(v)) continue;
+            picked.add(v);
+            best.push(v);
+            added++;
+          }
+        };
+        choose(unseenPacks, packDetailLimit);
+        choose(unseenAnthologies, anthologyDetailLimit);
+        choose(accepted, 4);
+        for (const v of best) {
+          await check();
+          try {
+            const [enriched] = await this.fetchPage(
+              request,
+              site + "-detail",
+              page(site, v.hit.ref),
+              async (s) => [
+                await this.resolvePixeldrain(
+                  details(v.hit, s),
+                  (outcome) => record(site, "pixeldrain", outcome),
+                  { request, provider: site + "-detail" },
+                ),
+              ],
+            );
+            hits[hits.indexOf(v.hit)] = {
+              ...v.hit,
+              files: enriched.files,
+              issuer: enriched.issuer || v.hit.issuer,
+              mirrors: enriched.mirrors,
+            };
+          } catch (e) {
+            record(site, "detail", failure(e));
+          }
+        }
+        // Reattach persisted accepted/approved detail files even when the detail
+        // cache expired or the release dropped out of the current listing.
+        for (const [key, release] of persistedDetail) {
+          const index = hits.findIndex((h) => h.provider + "\u0000" + h.ref === key);
+          if (index >= 0) {
+            const hit = hits[index];
+            if (Array.isArray(hit.files) && hit.files.length) continue;
+            hits[index] = {
+              ...hit,
+              files: release.files,
+              issuer: hit.issuer || release.issuer,
+              mirrors: hit.mirrors ?? release.mirrors,
+            };
+            continue;
+          }
+          if (release.infoHash && hits.some((h) => h.infoHash === release.infoHash)) continue;
+          hits.push(release);
+        }
+      }
+    }; // end runSite
+    if (!first1337xUsable) await runSite();
+    if (process.env.PROWLARR_KEY && !first1337xUsable) {
+      const indexes = await loadIndexers();
+      const ids = indexes.filter(
+        (i) => !/^nyaa\.si$/i.test(i.name) || (site === "nyaa" && !hits.length),
+      );
+      const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
+      if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
+      await searchProwlarr(first1337xAttempted ? ids.filter((i) => !is1337x(i)) : ids, viaNyaa);
+    } else if (!process.env.PROWLARR_KEY) record("prowlarr", "setup", "PROWLARR_CONFIG");
     if (kind === "movie" || kind === "tv") {
       for (const url of archiveQueries(target)) {
         await check();
