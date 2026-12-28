@@ -332,13 +332,26 @@ fails, drop the rehearsal database and stop.
 ```powershell
 $candidateMigrations = Join-Path $NewDeploy 'migrations'
 if(-not (Test-Path -LiteralPath $candidateMigrations -PathType Container)){ $candidateMigrations = Join-Path $CandidateWorktree 'migrations' }
+$alias = @{ '0108_movie_preferences.sql' = @{ name = '0107_movie_preferences.sql'; table = 'requests'; columns = @('audio_preference','subtitle_preference') } }
 foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sql' | Sort-Object Name)){
   $name = $file.Name
   $escaped = $name.Replace("'","''")
-  $existing = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select count(*) from migrations where name='$escaped'").Trim()
-  if($existing -eq '1'){ continue }
   $sql = [IO.File]::ReadAllText($file.FullName)
   $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sql.Replace("`r`n","`n")))).ToLowerInvariant()
+  $existing = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select coalesce((select hash from migrations where name='$escaped'),'')").Trim()
+  if($existing -ne ''){ if($existing -ne $hash){ throw "MIGRATION_DRIFT on rehearsal copy: $name" }; continue }
+  if($alias.ContainsKey($name)){
+    $aliasInfo = $alias[$name]
+    $aliasName = $aliasInfo.name.Replace("'","''")
+    $prior = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select coalesce((select hash from migrations where name='$aliasName'),'')").Trim()
+    if($prior -ne ''){
+      if($prior -ne $hash){ throw "MIGRATION_DRIFT on rehearsal copy: $name alias $aliasName" }
+      $columnList = ($aliasInfo.columns | ForEach-Object { "'$_'" }) -join ','
+      $present = @((& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema=current_schema() and table_name='$($aliasInfo.table)' and column_name in ($columnList) order by 1") | Where-Object { $_ })
+      if($present.Count -ne $aliasInfo.columns.Count){ throw "MIGRATION_DRIFT on rehearsal copy: $name alias columns missing" }
+      continue
+    }
+  }
   $tempSql = Join-Path $env:TEMP ("mm-rehearsal-" + $name + ".sql")
   $insert = "INSERT INTO migrations(name,hash) VALUES ('" + $escaped + "','" + $hash + "');"
   [IO.File]::WriteAllText($tempSql, "BEGIN;`n" + $sql + "`n" + $insert + "`nCOMMIT;`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -443,11 +456,37 @@ stop `[OWNER]`.
 ## 5. Cutover `[OWNER]`
 
 Preconditions: sections 1-4 passed; all in-flight work drained; backup verified;
-rehearsal passed; new snapshot built; owner approved the cutover window. This
+rehearsal passed; new snapshot built; 5.0 read-only start preflight passed for
+both snapshots; owner approved the cutover window. This
 section stops and starts only Media Manager's own API and worker. PostgreSQL,
 Redis, Komga, Jellyfin, Prowlarr, FlareSolverr, qBittorrent, the relay, and Plex
 stay running. The periodic supervision task is **not required** for cutover;
 installing it is optional in 5.6 after the owner agrees.
+
+### 5.0 Read-only start preflight for both snapshots (before stopping old)
+
+Pin the new snapshot so its manifest and files can be validated, then run the
+read-only `-CheckStart` counterpart of `-Run` for both the old (rollback) and
+new snapshots. `-CheckStart` never starts, stops, repairs, or writes state,
+logs, PID files or manifests. It reports conflicts, ports, cooldown/outage
+state, missing files and dependencies. Cutover may not begin unless both exit
+`0` and print `Service supervision start check: Ready`.
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -CheckStart -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -CheckStart -DeploymentRoot $NewDeploy -StoppingDeploymentRoot $OldDeploy
+```
+
+The old check proves the old snapshot can be adopted or rolled back to now.
+The new check names `$OldDeploy` as `-StoppingDeploymentRoot`: the old
+snapshot's own API/worker and its API-port listener are expected to be stopped
+by `-StopManaged` in 5.2, so they are reported as ignored; every other
+conflict, foreign listener, cooldown/outage, missing file or unhealthy
+dependency still blocks. If either check fails, stop and fix it before
+stopping the old version. Pinning the new snapshot here is temporary: 5.1
+re-pins the old snapshot so sign-in still resolves the old deployment until
+5.4.
 
 ### 5.1 Pause supervision and pin the old deployment
 
@@ -467,8 +506,9 @@ Pass condition: exit `0` and output `Service supervision pause: Paused` or
 ```
 Pass condition: exit `0` and output `Service supervision deployment pinned:
 <OldDeploy> (<N> files, <M> compiled; <manifest path>)`. Pinning the old
-deployment fixes the current missing pin and lets the supervisor manage it
-safely. If pinning fails, stop; do not cut over.
+deployment fixes the current missing pin, makes it newest again so sign-in
+resolves the old snapshot until 5.4, and lets the supervisor manage it safely.
+If pinning fails, stop; do not cut over.
 
 ### 5.2 Stop only the old API and worker
 
@@ -560,7 +600,8 @@ dependencies/services, so the new worker inherits `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
 dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
-roll back.
+roll back using 7.0/7.1 (including `-StopManaged` to clear cooldown state so
+the old snapshot starts immediately).
 
 Wait for healthy (bounded, no secrets printed):
 
@@ -788,6 +829,21 @@ unexpected schema; new error pattern during the 10-minute observation; new
 `PROWLARR_CONFIG` rows or Prowlarr `last_success` not moving forward; monitor or
 count loss; owner decision.
 
+### 7.0 Rollback after a failed new start (cooldown behavior)
+
+If the new `-Run` fails (for example a conflict, missing dependency or failed
+launch), it records failures, an active outage and a cooldown
+(`nextAttemptEpochSeconds`) in the shared `.runtime\service-supervision.json`.
+A plain `-Run -DeploymentRoot $OldDeploy` immediately afterwards would report
+`Cooldown` and refuse to start API/worker until the backoff expires. The
+rollback below avoids that: `-StopManaged -DeploymentRoot $NewDeploy` clears
+the managed cooldown, outage and probation state for every service (API,
+worker and dependencies) even when no new process is running, so the old
+snapshot can start immediately. Run `-StopManaged` before `-Resume`/`-Run`
+even when the new start failed before launching anything. After
+`-StopManaged`, run `-CheckStart -DeploymentRoot $OldDeploy` (read-only) and
+require `Service supervision start check: Ready` before `-Run`.
+
 ### 7.1 Code rollback to `deploy-838f032` (no database restore; 0122 needs 7.1.1)
 
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
@@ -839,6 +895,14 @@ resolves it.
 ```
 Pass condition: exit `0` and output `Service supervision resume: Resumed` (or
 `NotPaused` if already resumed).
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -CheckStart -DeploymentRoot $OldDeploy
+```
+Pass condition: exit `0` and output `Service supervision start check: Ready`.
+This read-only check runs after `-StopManaged` cleared cooldown/outage state
+and before the old snapshot starts; if it fails, stop and fix the reported
+conflict, port, dependency or missing file.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $OldDeploy
