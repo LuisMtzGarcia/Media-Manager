@@ -72,8 +72,35 @@ export class Telegram implements Messenger {
   async send(actor: string, text: string) {
     const id = actor.match(/^telegram:(\d+)$/)?.[1];
     if (!id || !this.allowed.has(id)) throw Error("DENIED");
-    await this.api("sendMessage", { chat_id: id, text: text.slice(0, 4000) });
+    for (const chunk of splitReply(text))
+      await this.api("sendMessage", { chat_id: id, text: chunk });
   }
+}
+export function splitReply(text: string, limit = 4000): string[] {
+  if (text.length <= limit) return [text];
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const newline = rest.lastIndexOf("\n", limit - 1);
+    let cut: number;
+    if (newline > 0) cut = newline + 1;
+    else {
+      const space = rest.lastIndexOf(" ", limit - 1);
+      cut = space > 0 ? space + 1 : limit;
+    }
+    if (cut > limit) cut = limit;
+    const request = rest.lastIndexOf("\nRequest ");
+    if (request > 0 && cut > request && request <= limit) cut = request;
+    if (cut > 0 && cut < rest.length) {
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) cut--;
+    }
+    if (cut <= 0) cut = 1;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest.length) chunks.push(rest);
+  return chunks;
 }
 export function authorizedUpdate(update: Update, ids: Set<string>) {
   const m = update.message;

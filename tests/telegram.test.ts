@@ -36,6 +36,31 @@ test("rate limit returns immediately with the full retry_after", async () => {
   });
   assert.ok(Date.now() - started < 1000, "send must not wait inside the API call");
 });
+test("long replies split on safe boundaries and keep the Request id", async () => {
+  const sent: string[] = [];
+  const api = new Telegram("fake", async (_url, options) => {
+    sent.push(JSON.parse(String(options?.body)).text);
+    return Response.json({ ok: true, result: {} });
+  });
+  api.allowed.clear();
+  api.allowed.add("42");
+  const lines = Array.from(
+    { length: 260 },
+    (_, index) => "Line " + index + " " + "word ".repeat(4) + "😀",
+  );
+  const body = lines.join("\n") + "\nRequest 12345678-1234-4123-8123-123456789abc";
+  await api.send("telegram:42", body);
+  assert.ok(sent.length > 1);
+  assert.equal(sent.join(""), body);
+  assert.ok(sent.every((chunk) => chunk.length <= 4000));
+  assert.match(sent.at(-1) ?? "", /Request 12345678-1234-4123-8123-123456789abc$/);
+  for (const chunk of sent) {
+    const first = chunk.charCodeAt(0);
+    const last = chunk.charCodeAt(chunk.length - 1);
+    assert.ok(!(first >= 0xdc00 && first <= 0xdfff), "chunk must not start with a low surrogate");
+    assert.ok(!(last >= 0xd800 && last <= 0xdbff), "chunk must not end with a high surrogate");
+  }
+});
 const fakeToken = "123456:" + "a".repeat(35);
 test("private pairing ignores /start, groups, mismatched users, wrong codes and bots", async () => {
   const lines: string[] = [];
