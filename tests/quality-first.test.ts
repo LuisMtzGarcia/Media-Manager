@@ -332,7 +332,7 @@ class MemoryState {
         .slice(0, 2);
       return this.ok(rows);
     }
-    if (lower.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (lower.startsWith("update requests set auto_approve=false")) return this.ok([], 1);
     if (lower.startsWith("update discoveries set rejected=true,reject_source='auto'")) {
       const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
       if (!row) return this.ok([], 0);

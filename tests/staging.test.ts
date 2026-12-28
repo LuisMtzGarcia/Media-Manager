@@ -332,7 +332,7 @@ class MemoryDB {
       row.accepted = false;
       return this.ok([], 1);
     }
-    if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (low.startsWith("update requests set auto_approve=false")) return this.ok([], 1);
     if (low.startsWith("update discoveries set accepted=false where request=$1")) {
       let changed = 0;
       for (const row of this.discoveries.values())

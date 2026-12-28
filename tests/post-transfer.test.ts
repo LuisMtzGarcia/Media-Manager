@@ -537,7 +537,7 @@ class MemoryDB {
       return this.ok([], 1);
     }
     if (low.startsWith("update search_alerts set sent=now()")) return this.ok([], 1);
-    if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (low.startsWith("update requests set auto_approve=false")) return this.ok([], 1);
     if (low.startsWith("update searches set phase='cancelled'")) {
       const row = this.searches.get(String(params[0]));
       if (!row) return this.ok([], 0);
