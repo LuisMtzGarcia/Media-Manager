@@ -442,6 +442,19 @@ export function parseComicCollectionRelease(
     if (years.length !== 1 || years[0] !== title.year) return;
     restTokens = [String(years[0])];
   }
+  // A single trailing "Comics" heading is accepted only when the listing
+  // states an explicit issue range and the series year, matching the strict
+  // rule used for individual issue headings.
+  if (/^comics$/i.test(restTokens[0] ?? "")) {
+    const remainder = restTokens.slice(1).join(" ");
+    const years = [...remainder.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) =>
+      Number(match[1]),
+    );
+    const range = /#\s*0*(\d{1,4})\s*[-~]\s*#?\s*0*(\d{1,4})(?!\d)/.test(remainder);
+    if (range && years.includes(title.year)) restTokens = restTokens.slice(1);
+  }
+  // "Deluxe #1-193" is a different series heading, not a hardcover marker.
+  if (/^deluxe$/i.test(restTokens[0] ?? "") && /^#?\d/.test(restTokens[1] ?? "")) return;
   const rest = restTokens.join(" ");
   // A one-shot graphic novel is a single collected work; "one-shot" alone
   // remains rejected so an individual one-shot issue cannot pose as a collection.
