@@ -117,6 +117,30 @@ test("real runDue: second claim failure cannot escape while first claim is held"
   }
 });
 
+test("once: a search created by the intake pass is not enqueued in the same pass", async () => {
+  calls.queued = 0;
+  const origRunDue = ComicIntakeWorker.prototype.runDue;
+  const searches = imp("search").Searches.prototype;
+  const origDue = searches.due;
+  let intakeStarted = false;
+  ComicIntakeWorker.prototype.runDue = async function () {
+    intakeStarted = true;
+    return 1;
+  };
+  searches.due = async () => (intakeStarted ? [{ request: "from-intake" }] : []);
+  const pipe = new Pipeline({}, {}, async () => {});
+  pipe.dispatch = async () => {};
+  pipe.deliver = async () => {};
+  try {
+    await pipe.run(true);
+    assert.equal(calls.queued, 0, "intake-created search must wait for the next pass");
+  } finally {
+    ComicIntakeWorker.prototype.runDue = origRunDue;
+    searches.due = origDue;
+    await pipe.close();
+  }
+});
+
 test("once: failed pass rejects run and cleanup still runs", async () => {
   calls.closures = 0; logCodes.length = 0; unhandled.length = 0;
   const state = { started: 0, delivered: 0 };

@@ -443,9 +443,14 @@ export class Pipeline {
           await acquisition.reconcile();
           await staging.reconcile();
           await postTransfer.reconcile();
+          // Snapshot due searches before starting intake so a search created
+          // by this intake pass is dispatched on the next pass, not raced into
+          // this one. Intake still starts before dispatch and is never awaited
+          // here, so a slow or hanging pass cannot block searches or transfers.
+          const due = await searches.due();
           const pass = startIntake();
           await this.dispatch();
-          for (const { request } of await searches.due())
+          for (const { request } of due)
             await searchQueue.add(
               "discover",
               { request },
