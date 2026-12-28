@@ -198,6 +198,49 @@ test("bare comic issue headings require exact title or alias and one positive is
   assert.ok(spinOff.reasons.includes("spin-off or different title"));
 });
 
+test("comic Comics heading requires exact title, covering range and matching year", () => {
+  const walkingDead: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+    finished: true,
+  };
+  const target = { data: walkingDead, season: 1, units: [1, 2, 3] };
+  const [allowed] = decide(target, [
+    comic("The Walking Dead Comics #1 \u2013 193 (2003-2019)"),
+  ]);
+  assert.equal(allowed.outcome, "review");
+  assert.deepEqual(allowed.units, [1, 2, 3]);
+  assert.ok(!allowed.reasons.includes("spin-off or different title"));
+  const [alias] = decide(target, [comic("Walking Dead Comics #1 - 193 (2003-2019)")]);
+  assert.equal(alias.outcome, "review");
+  for (const name of [
+    "The Walking Dead Deluxe #1 - 193 (2003-2019)",
+    "The Walking Dead Comics: Survivors #1 - 193 (2003-2019)",
+    "The Walking Dead Comics Comics #1 - 193 (2003-2019)",
+    "The Walking Dead Comics #1 - 193 (2004-2019)",
+    "The Walking Dead Comics #1 - 193 (2019)",
+    "The Walking Dead Comics #1 (2003)",
+    "The Walking Dead Comics #1 - 193",
+    "The Walking Dead #1 (2019)",
+  ]) {
+    const [row] = decide(target, [comic(name)]);
+    assert.equal(row.outcome, "reject", name);
+  }
+  const [wrongYear] = decide(target, [comic("The Walking Dead Comics #1 - 193 (2004-2019)")]);
+  assert.ok(wrongYear.reasons.includes("wrong year or run"));
+  const [otherRun] = decide(target, [comic("The Walking Dead Comics #1 - 193 (2019)")]);
+  assert.ok(otherRun.reasons.includes("wrong year or run"));
+  const [partial] = decide(
+    { data: walkingDead, season: 1, units: [1, 194] },
+    [comic("The Walking Dead Comics #1 - 193 (2003-2019)")],
+  );
+  assert.equal(partial.outcome, "reject");
+  assert.ok(partial.reasons.includes("spin-off or different title"));
+});
+
 test("Nyaa RSS sets English language only from validated categoryId 3_1", () => {
   const hash = "b".repeat(40);
   const feed = (categoryId?: string) =>

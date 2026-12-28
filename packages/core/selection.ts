@@ -556,6 +556,33 @@ function bareComicHeading(name: string, aliases: string[]) {
   if (!issue || !/^0*[1-9]\d{0,4}$/.test(issue) || /^(?:19|20)\d{2}$/.test(issue)) return false;
   return !rest.slice(1).some((token) => /^\d{1,5}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token));
 }
+// A single trailing "Comics" word is allowed only when the rest is an exact
+// title/alias, the heading states an explicit issue range covering every
+// requested unit, and the explicit year matches the title year.
+function comicComicsHeading(
+  name: string,
+  heading: string,
+  aliases: string[],
+  t: Title,
+  units: number[],
+) {
+  const trailing = heading.match(/^(.*\S)\s+Comics$/i);
+  if (!trailing) return false;
+  const rest = normalize(trailing[1]);
+  if (!rest || !aliases.includes(rest)) return false;
+  const range = name.match(/#\s*(\d+)\s*-\s*#?(\d+)(?!\d)/i);
+  if (!range) return false;
+  const first = Number(range[1]);
+  const last = Number(range[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first)
+    return false;
+  const requested = [...new Set(units)].filter(
+    (unit) => Number.isSafeInteger(unit) && unit > 0,
+  );
+  if (!requested.length || !requested.every((unit) => unit >= first && unit <= last)) return false;
+  const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
+  return Number.isSafeInteger(year) && year === t.year;
+}
 function inspect(target: Target, h: Hit): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
@@ -637,7 +664,11 @@ function inspect(target: Target, h: Hit): Verdict {
             .slice(0, cut)
             .replace(/\b(?:19|20)\d{2}\b/g, " ")
             .trim();
-          if (!aliases.includes(normalize(heading))) bad("spin-off or different title");
+          if (
+            !aliases.includes(normalize(heading)) &&
+            !comicComicsHeading(name, heading, aliases, t, units)
+          )
+            bad("spin-off or different title");
         } else if (!bareComicHeading(name, aliases)) {
           // GetComics file names may omit "#": "Absolute Batman 025 (2026)".
           // The exact full title/alias must be followed by one standalone positive
