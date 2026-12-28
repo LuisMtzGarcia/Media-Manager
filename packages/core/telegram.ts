@@ -26,6 +26,31 @@ export interface Sender {
 export interface Messenger extends Sender {
   poll(offset: number): Promise<Update[]>;
 }
+export class TelegramConfigError extends Error {
+  constructor(
+    readonly setting: string,
+    readonly problem: string,
+  ) {
+    super("TELEGRAM_CONFIG");
+    this.name = "TelegramConfigError";
+  }
+  get plain() {
+    return "Telegram is not configured: " + this.setting + " " + this.problem + ".";
+  }
+}
+export type TelegramSettings = { token: string; users: Set<string>; pairedAfter: number };
+export function telegramSettings(env: NodeJS.ProcessEnv = process.env): TelegramSettings {
+  const token = (env.TELEGRAM_TOKEN ?? "").trim();
+  if (!token) throw new TelegramConfigError("TELEGRAM_TOKEN", "is missing");
+  if (!/^[1-9]\d{4,19}:[A-Za-z0-9_-]{25,100}$/.test(token))
+    throw new TelegramConfigError("TELEGRAM_TOKEN", "is not a valid bot token");
+  const rawUsers = (env.TELEGRAM_USERS ?? "").trim();
+  if (!rawUsers) throw new TelegramConfigError("TELEGRAM_USERS", "is missing");
+  const users = rawUsers.split(",").map((x) => x.trim());
+  if (users.some((x) => !/^\d+$/.test(x)))
+    throw new TelegramConfigError("TELEGRAM_USERS", "must be comma-separated numeric user ids");
+  return { token, users: new Set(users), pairedAfter: pairedAfter(env) };
+}
 export class Telegram implements Messenger {
   readonly allowed = new Set(
     (process.env.TELEGRAM_USERS ?? "")
@@ -41,7 +66,7 @@ export class Telegram implements Messenger {
     method: "sendMessage" | "getUpdates" | "getMe" | "getWebhookInfo",
     data: object,
   ): Promise<T> {
-    if (!this.token) throw Error("TELEGRAM_CONFIG");
+    if (!this.token) throw new TelegramConfigError("TELEGRAM_TOKEN", "is missing");
     const res = await this.http("https://api.telegram.org/bot" + this.token + "/" + method, {
       method: "POST",
       redirect: "error",
@@ -55,6 +80,8 @@ export class Telegram implements Messenger {
       parameters?: { retry_after?: number };
     };
     if (!res.ok || !reply.ok) {
+      if (res.status === 401)
+        throw new TelegramConfigError("TELEGRAM_TOKEN", "was rejected by Telegram");
       const error = Error("TELEGRAM_HTTP") as Error & { retryAfter?: number; permanent?: boolean };
       if (res.status === 429) error.retryAfter = Math.max(0, Number(reply.parameters?.retry_after ?? 5));
       else if (res.status >= 400 && res.status < 500 && res.status !== 408) error.permanent = true;
@@ -64,7 +91,8 @@ export class Telegram implements Messenger {
   }
   async identify() {
     const me = await this.api<{ is_bot: boolean; username: string }>("getMe", {});
-    if (!me.is_bot || !/^[a-z0-9_]{5,32}$/i.test(me.username)) throw Error("TELEGRAM_CONFIG");
+    if (!me.is_bot || !/^[a-z0-9_]{5,32}$/i.test(me.username))
+      throw new TelegramConfigError("TELEGRAM_TOKEN", "is not a valid bot account");
     const hook = await this.api<{ url: string }>("getWebhookInfo", {});
     if (hook.url !== "") throw Error("WEBHOOK_ACTIVE");
     return me.username;
@@ -244,7 +272,7 @@ export function pairedAfter(env: NodeJS.ProcessEnv = process.env): number {
   if (raw === undefined || raw.trim() === "") return 0;
   const value = raw.trim();
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
-    throw Error("TELEGRAM_CONFIG");
+    throw new TelegramConfigError("TELEGRAM_PAIRED_AFTER", "must be a non-negative integer");
   return Number(value);
 }
 const HANDLER_ATTEMPTS = 3;
@@ -349,13 +377,28 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
   await deliverReplies(state, bot);
 }
 export async function listen(state: State, bot = new Telegram()) {
-  if (!process.env.TELEGRAM_TOKEN || !bot.allowed.size) throw Error("TELEGRAM_CONFIG");
-  pairedAfter();
+  try {
+    telegramSettings();
+  } catch (error) {
+    if (error instanceof TelegramConfigError) console.error(error.plain);
+    throw error;
+  }
+  if (!bot.allowed.size) {
+    const error = new TelegramConfigError("TELEGRAM_USERS", "is missing");
+    console.error(error.plain);
+    throw error;
+  }
   const client = await state.pool.connect();
   try {
     if (!(await client.query("select pg_try_advisory_lock(772087) ok")).rows[0].ok)
       throw Error("BOT_ACTIVE");
-    const username = await bot.identify();
+    let username: string;
+    try {
+      username = await bot.identify();
+    } catch (error) {
+      if (error instanceof TelegramConfigError) console.error(error.plain);
+      throw error;
+    }
     console.log(
       "Connected to @" + username + ". Send /help in your private chat. Keep this window open.",
     );

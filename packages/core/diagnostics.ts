@@ -56,6 +56,20 @@ async function queueHealth(name: typeof queueName | typeof searchQueueName) {
   }
 }
 const failures = "code not in ('CONFIRMED','PROCESSING','AVAILABLE','NOTIFIED')";
+function telegramConfigured() {
+  const token = (process.env.TELEGRAM_TOKEN ?? "").trim();
+  const users = (process.env.TELEGRAM_USERS ?? "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const after = (process.env.TELEGRAM_PAIRED_AFTER ?? "").trim();
+  return (
+    /^[1-9]\d{4,19}:[A-Za-z0-9_-]{25,100}$/.test(token) &&
+    users.length > 0 &&
+    users.every((x) => /^\d+$/.test(x)) &&
+    (after === "" || (/^\d+$/.test(after) && Number.isSafeInteger(Number(after))))
+  );
+}
 export class Diagnostics {
   constructor(private state: State) {}
   async report(input: unknown) {
@@ -83,7 +97,10 @@ export class Diagnostics {
         const rows = await sql(
           "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
         );
+        const configured = telegramConfigured();
         return {
+          status: configured ? "configured" : "not configured",
+          configured,
           pending: Number(rows[0]?.pending ?? 0),
           failed: Number(rows[0]?.failed ?? 0),
         };
@@ -136,7 +153,10 @@ export class Diagnostics {
             .then((rows) => rows[0])
             .catch(() => ({ pending: 0, failed: 0 })),
         ]);
+        const configured = telegramConfigured();
         const telegram = {
+          status: configured ? "configured" : "not configured",
+          configured,
           pending: Number(outbox?.pending ?? 0),
           failed: Number(outbox?.failed ?? 0),
         };

@@ -4,7 +4,7 @@ Set-Location "$PSScriptRoot\.."
 if(!(Test-Path .env) -or !(Test-Path dist/apps/manager/pair.js)){throw 'Start Media Manager with scripts/start.ps1 -Build first.'}
 $paired=Test-Path -LiteralPath .runtime/telegram.env
 $manual=Select-String -Path .env -Pattern '^\s*TELEGRAM_(USERS|TOKEN)\s*=' -Quiet
-if($env:TELEGRAM_TOKEN -or $env:TELEGRAM_USERS -or $env:TELEGRAM_PAIRED_AFTER -or ($manual -and $paired)){throw 'Conflicting Telegram configuration. Use only one source.'}
+if($env:TELEGRAM_TOKEN -or $env:TELEGRAM_USERS -or $env:TELEGRAM_PAIRED_AFTER -or ($manual -and $paired)){throw 'Conflicting Telegram configuration. Set TELEGRAM_TOKEN, TELEGRAM_USERS and TELEGRAM_PAIRED_AFTER in only one source.'}
 if(!$paired -and !$manual){
     Write-Host 'Use a new, dedicated bot from @BotFather. Send /newbot there to create one.'
     Write-Host 'This pairs one private account and saves the token locally in .runtime/telegram.env.'

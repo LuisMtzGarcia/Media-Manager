@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { pair } from "../packages/core/pairing";
-import { Telegram, authorizedUpdate } from "../packages/core/telegram";
+import { listen, Telegram, authorizedUpdate } from "../packages/core/telegram";
 test("private chat must match an authorized human", () => {
   const message = { chat: { id: 42, type: "private" }, from: { id: 42 }, text: "yes" };
   const ids = new Set(["42"]);
@@ -59,6 +59,43 @@ test("long replies split on safe boundaries and keep the Request id", async () =
     const last = chunk.charCodeAt(chunk.length - 1);
     assert.ok(!(first >= 0xdc00 && first <= 0xdfff), "chunk must not start with a low surrogate");
     assert.ok(!(last >= 0xd800 && last <= 0xdbff), "chunk must not end with a high surrogate");
+  }
+});
+test("missing or bad Telegram settings name the setting without printing its value", async () => {
+  const previous = {
+    token: process.env.TELEGRAM_TOKEN,
+    users: process.env.TELEGRAM_USERS,
+    after: process.env.TELEGRAM_PAIRED_AFTER,
+  };
+  const errors: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => errors.push(args.map(String).join(" "));
+  try {
+    delete process.env.TELEGRAM_TOKEN;
+    delete process.env.TELEGRAM_USERS;
+    delete process.env.TELEGRAM_PAIRED_AFTER;
+    await assert.rejects(listen({} as never), /TELEGRAM_CONFIG/);
+    assert.ok(errors.some((line) => /TELEGRAM_TOKEN/.test(line)));
+    process.env.TELEGRAM_TOKEN = "123456:" + "a".repeat(35);
+    process.env.TELEGRAM_USERS = "not-a-number-secret";
+    errors.length = 0;
+    await assert.rejects(listen({} as never), /TELEGRAM_CONFIG/);
+    assert.ok(errors.some((line) => /TELEGRAM_USERS/.test(line)));
+    assert.ok(errors.every((line) => !line.includes("not-a-number-secret")));
+    process.env.TELEGRAM_USERS = "42";
+    process.env.TELEGRAM_PAIRED_AFTER = "12secret";
+    errors.length = 0;
+    await assert.rejects(listen({} as never), /TELEGRAM_CONFIG/);
+    assert.ok(errors.some((line) => /TELEGRAM_PAIRED_AFTER/.test(line)));
+    assert.ok(errors.every((line) => !line.includes("12secret")));
+  } finally {
+    console.error = original;
+    if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
+    else process.env.TELEGRAM_TOKEN = previous.token;
+    if (previous.users === undefined) delete process.env.TELEGRAM_USERS;
+    else process.env.TELEGRAM_USERS = previous.users;
+    if (previous.after === undefined) delete process.env.TELEGRAM_PAIRED_AFTER;
+    else process.env.TELEGRAM_PAIRED_AFTER = previous.after;
   }
 });
 const fakeToken = "123456:" + "a".repeat(35);

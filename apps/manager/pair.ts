@@ -1,5 +1,6 @@
 import { writeFile } from "node:fs/promises";
 import { pair } from "../../packages/core/pairing";
+import { TelegramConfigError } from "../../packages/core/telegram";
 async function main() {
   let token = "";
   for await (const bytes of process.stdin) {
@@ -17,9 +18,12 @@ async function main() {
 }
 main().catch((e: unknown) => {
   const code = e instanceof Error ? e.message : "";
-  if (code === "WEBHOOK_ACTIVE") console.error("This bot already has a webhook. Use a new bot.");
+  if (e instanceof TelegramConfigError) console.error(e.plain);
+  else if (code === "WEBHOOK_ACTIVE") console.error("This bot already has a webhook. Use a new bot.");
   else if (code === "PAIR_EXPIRED")
     console.error("Pairing expired. Reopen the launcher for a fresh code.");
+  else if (code === "INVALID_TOKEN")
+    console.error("TELEGRAM_TOKEN is missing or invalid. Paste the token from @BotFather.");
   else
     console.error(
       "Pairing failed. Check the token, connection and whether another listener is running.",

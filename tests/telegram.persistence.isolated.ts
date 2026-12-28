@@ -443,6 +443,43 @@ test("forwarded messages from the owner are ignored with a short explanation", a
   });
 });
 
+test("diagnostics reports Telegram configured or not configured without values", async () => {
+  await withSchema(async (state) => {
+    const previous = {
+      token: process.env.TELEGRAM_TOKEN,
+      users: process.env.TELEGRAM_USERS,
+      after: process.env.TELEGRAM_PAIRED_AFTER,
+    };
+    try {
+      delete process.env.TELEGRAM_TOKEN;
+      delete process.env.TELEGRAM_USERS;
+      delete process.env.TELEGRAM_PAIRED_AFTER;
+      let report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+        status?: string;
+        configured?: boolean;
+      };
+      assert.equal(report.status, "not configured");
+      assert.equal(report.configured, false);
+      process.env.TELEGRAM_TOKEN = "123456:" + "a".repeat(35);
+      process.env.TELEGRAM_USERS = "42";
+      report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+        status?: string;
+        configured?: boolean;
+      };
+      assert.equal(report.status, "configured");
+      assert.equal(report.configured, true);
+      assert.doesNotMatch(JSON.stringify(report), /123456|telegram:42|"42"/);
+    } finally {
+      if (previous.token === undefined) delete process.env.TELEGRAM_TOKEN;
+      else process.env.TELEGRAM_TOKEN = previous.token;
+      if (previous.users === undefined) delete process.env.TELEGRAM_USERS;
+      else process.env.TELEGRAM_USERS = previous.users;
+      if (previous.after === undefined) delete process.env.TELEGRAM_PAIRED_AFTER;
+      else process.env.TELEGRAM_PAIRED_AFTER = previous.after;
+    }
+  });
+});
+
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
@@ -521,7 +558,8 @@ test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it
         sends.push({ actor, body });
       },
     };
-    process.env.TELEGRAM_TOKEN = "synthetic";
+    process.env.TELEGRAM_TOKEN = "123456:" + "a".repeat(35);
+    process.env.TELEGRAM_USERS = "42";
     try {
       const first = listen(state, bot as never);
       // Wait until the poll is blocked, then stop the listener.
@@ -539,6 +577,7 @@ test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it
       await second;
     } finally {
       delete process.env.TELEGRAM_TOKEN;
+      delete process.env.TELEGRAM_USERS;
     }
   });
 });
