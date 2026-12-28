@@ -2935,6 +2935,27 @@ test("held subtitle review does not rehash and another queued item progresses in
   assert.equal(env.db.post.get(ASSET2)!.state, "handed");
 });
 
+test("subtitle evidence fingerprint notices a late-sorting sidecar beyond 4000 characters", async (t) => {
+  const env = fixture(t, { subtitles: false });
+  env.db.titles.get(TITLE)!.kind = "tv";
+  (env.db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name =
+    "Synthetic Feature S01E01 1080p";
+  const complete = ["virtual", "Downloads", "Complete"];
+  for (let i = 0; i < 300; i++)
+    env.files.set([...complete, "a" + String(i).padStart(3, "0") + ".json"].join("/"), Buffer.from("x"));
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SUBTITLE_REVIEW");
+  const firstDue = row.next_attempt_at!;
+  env.db.advance(10_000);
+  env.files.set([...complete, "zzzz.json"].join("/"), Buffer.from("y"));
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.next_attempt_at, env.db.time + 30_000);
+  assert.ok(row.next_attempt_at! > firstDue);
+});
+
 test("held rows use durable growing backoff, owner retry and new subtitle evidence recheck promptly", async (t) => {
   const env = fixture(t, { subtitles: false });
   env.db.titles.get(TITLE)!.kind = "tv";

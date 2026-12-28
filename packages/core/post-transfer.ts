@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { PoolClient } from "pg";
@@ -867,7 +868,7 @@ export class PostTransfer {
         if (st?.isFile() && !st.isSymbolicLink())
           parts.push(entry.name + ":" + st.size + ":" + st.mtimeMs);
       }
-      return parts.sort().join("|").slice(0, 4000);
+      return createHash("sha256").update(parts.sort().join("|")).digest("hex");
     } catch (error) {
       if (errorCode(error, "") === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
       return "";
