@@ -128,6 +128,9 @@ export class Searches {
   // asset (state='available' with a hash-matching `sources` row, directly or
   // via an available `covered_by` parent), the search must still be enabled
   // and unexpired, and no acquisition/post-transfer step may be active.
+  // `bound` is terminal success (verified asset queued for publication or
+  // post-transfer handed off), so it does not block; active steps and active
+  // post_transfers still do, and asset evidence still gates completion.
   // Assets are locked (by id) before searches so concurrent runs and
   // post-transfer publication cannot interleave; SKIP LOCKED on searches
   // keeps concurrent runs from double-counting or requeueing.
@@ -151,7 +154,7 @@ export class Searches {
                                   where p.id=a.covered_by and p.state='available' and p.hash is not null))
                ))
              and not exists(select 1 from acquisition_steps a where a.request=s.request
-               and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging','bound'))
+               and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
              and not exists(select 1 from post_transfers pt where pt.request=s.request
                and pt.state in ('pending','working','held'))
            order by s.due limit 50 for update of s skip locked`,
