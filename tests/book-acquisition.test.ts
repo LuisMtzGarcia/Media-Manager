@@ -40,6 +40,15 @@ const comicTarget: Target = { data: comicTitle, season: 1, units: [1] };
 const absoluteTitle = catalog.find((entry) => entry.id === "absolute")!;
 const absoluteTarget: Target = { data: absoluteTitle, season: 1, units: [25] };
 const nyAAHash = "b".repeat(40);
+const publicResolver = async () => ["93.184.216.34"];
+function newBookAcquisition(
+  state: State,
+  storage?: Storage,
+  qb?: QBittorrent,
+  http?: typeof fetch,
+) {
+  return new BookAcquisition(state, storage, qb, http, publicResolver);
+}
 
 async function jpeg(color: string) {
   return sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
@@ -1926,7 +1935,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   ]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   const file = {
     name: "Paper Comet c001.cbz",
@@ -2018,7 +2027,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>();
     const { storage } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2049,7 +2058,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>([[path, wrong]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2081,7 +2090,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>([[path, corrupt]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2436,7 +2445,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
   ]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   const baseFiles: TorrentFile[] = [
     { name: "Paper Comet v01.cbz", index: 0, size: 900, priority: 0, progress: 0 },
@@ -2558,7 +2567,7 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
   assert.notEqual(root, release.name);
   assert.equal(offer.plan.name, listingName);
   qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -2691,7 +2700,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
     },
   ];
   qbit.set({ state: "stoppedDL", files: qbitFiles, name: torrentRoot });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -2783,7 +2792,7 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
   const { storage } = virtualStorage(new Map());
   const qbit = fakeQbit();
   qbit.set({ state: "stoppedUP", files: metadata, name: torrentName });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   assert.equal(await acquisition.transfer(job, async () => true), "pending");
   assert.deepEqual(qbit.calls, [
@@ -2883,7 +2892,7 @@ test("collection volume acquisition selects the exact managed volume file and bi
     progress: 0,
   }));
   qbit.set({ state: "stoppedUP", files: managedFiles });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -3094,7 +3103,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       files: item.files,
       ...(item.torrentName === undefined ? {} : { name: item.torrentName }),
     });
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     await withVirtualFs(map, async () => {
       await assert.rejects(
         acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
@@ -3126,7 +3135,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       },
       stop: async () => {},
     } as unknown as QBittorrent;
-    const acquisition = new BookAcquisition(fixture.state, storage, wrongHashQb);
+    const acquisition = newBookAcquisition(fixture.state, storage, wrongHashQb);
     await withVirtualFs(map, async () => {
       await assert.rejects(
         acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
@@ -3143,7 +3152,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
     const { storage, published } = virtualStorage(map);
     const qbit = fakeQbit();
     qbit.set({ state: "stoppedDL", files: base() });
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(map, async () => {
       assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -3232,8 +3241,8 @@ test("concurrent mixed pack jobs for one hash never race file priorities", async
     [join("virtual", "Downloads", "Incomplete", secondPlan.file!), book],
   ]);
   const { storage } = virtualStorage(map);
-  const first = new BookAcquisition(firstFixture.state, storage, qb);
-  const second = new BookAcquisition(secondFixture.state, storage, qb);
+  const first = newBookAcquisition(firstFixture.state, storage, qb);
+  const second = newBookAcquisition(secondFixture.state, storage, qb);
   await withVirtualFs(map, async () => {
     const results = await Promise.allSettled([
       first.transfer(bookJob(firstPlan, firstFixture), async () => true),
@@ -3302,8 +3311,8 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
   const job2 = bookJob(plan2, second);
   await withVirtualFs(files, async () => {
     qbit.set({ state: "stoppedUP", files: baseFiles });
-    const sessionA = new BookAcquisition(shared.state, storage, qbit.qb);
-    const sessionB = new BookAcquisition(shared.state, storage, qbit.qb);
+    const sessionA = newBookAcquisition(shared.state, storage, qbit.qb);
+    const sessionB = newBookAcquisition(shared.state, storage, qbit.qb);
     assert.equal(await sessionA.transfer(job1, async () => true), "pending");
     assert.deepEqual(qbit.calls, [
       ["managed", packHash],
@@ -3350,7 +3359,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
 
     // Restart the second worker/session. Once the first is bound, the waiting
     // request acquires ownership, preserves completed files and finishes.
-    const restarted = new BookAcquisition(shared.state, storage, qbit.qb);
+    const restarted = newBookAcquisition(shared.state, storage, qbit.qb);
     const restartJob2 = bookJob(plan2, second);
     assert.equal(await restarted.transfer(restartJob2, async () => true), "pending");
     assert.deepEqual(qbit.calls.at(-1), ["start", packHash, [1]]);
@@ -3384,7 +3393,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     const { storage: store } = virtualStorage(map);
     const qb = fakeQbit();
     qb.set({ state: "stoppedUP", files: [baseFiles[0], baseFiles[1]] });
-    const run = new BookAcquisition(active.state, store, qb.qb);
+    const run = newBookAcquisition(active.state, store, qb.qb);
     await withVirtualFs(map, async () => {
       assert.equal(await run.transfer(bookJob(plan1, owner), async () => true), "pending");
       const before = qb.calls.length;
@@ -3433,7 +3442,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -3501,7 +3510,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         hash_sha256: digest(book),
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3538,7 +3547,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         headers: { "content-type": "application/octet-stream" },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3573,7 +3582,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         size: book.length,
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3610,7 +3619,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         headers: { "content-type": "application/octet-stream" },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3678,7 +3687,7 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
         headers: { "content-type": "application/octet-stream" },
       });
     };
-    const firstAcquisition = new BookAcquisition(
+    const firstAcquisition = newBookAcquisition(
       first.state,
       firstStorage.storage,
       undefined,
@@ -3696,7 +3705,7 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
     );
     const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const secondStorage = virtualStorage(new Map(), root);
-    const secondAcquisition = new BookAcquisition(
+    const secondAcquisition = newBookAcquisition(
       second.state,
       secondStorage.storage,
       undefined,
@@ -3788,7 +3797,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -3856,7 +3865,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
     const files = new Map<string, Buffer>([[path, raw]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -3895,7 +3904,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
   const files = new Map<string, Buffer>([[path, raw]]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(evidencedOffer.plan, fixture);
   await withVirtualFs(files, async () => {
     await acquisition.transfer(job, async () => true);
@@ -3968,7 +3977,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
       const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published } = virtualStorage(files);
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -4003,7 +4012,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
       const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published, quarantine } = virtualStorage(files);
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -4070,7 +4079,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
           });
         throw Error("UNEXPECTED_FILE_REQUEST");
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -4122,7 +4131,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
       }
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4283,7 +4292,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixtureState.state,
         storage,
         undefined,
@@ -4397,7 +4406,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixtureState.state,
         storage,
         undefined,
@@ -4480,7 +4489,7 @@ test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before 
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4533,7 +4542,7 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4581,7 +4590,7 @@ test("offline storage during normalization is retryable and never quarantines th
       status: 200,
       headers: { "content-type": "application/zip", "content-length": String(book.length) },
     });
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     offline,
     undefined,
@@ -4637,7 +4646,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4669,7 +4678,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   const unsafeStorage = virtualStorage(unsafeFiles);
   const unsafeHttp = async () =>
     new Response(null, { status: 302, headers: { location: "https://127.0.0.1/secret" } });
-  const unsafeAcquisition = new BookAcquisition(
+  const unsafeAcquisition = newBookAcquisition(
     unsafeFixture.state,
     unsafeStorage.storage,
     undefined,
@@ -4766,7 +4775,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4846,7 +4855,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4921,7 +4930,7 @@ test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata fr
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4986,7 +4995,7 @@ test("mirrorless GetComics single-issue offer resolves its validated detail arti
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -5089,7 +5098,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -5174,7 +5183,7 @@ test("GetComics mirror fallback skips HTML, missing length and non-archive mirro
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -5231,7 +5240,7 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
         },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -5263,7 +5272,7 @@ test("temporary GetComics server errors stay pending and permanent errors carry 
         headers: { "content-type": "text/plain", "content-length": "7" },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -5320,7 +5329,7 @@ test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -5378,7 +5387,7 @@ test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", a
           );
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -5440,7 +5449,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
         },
       );
     };
-    const firstAcquisition = new BookAcquisition(
+    const firstAcquisition = newBookAcquisition(
       first.state,
       firstStorage.storage,
       undefined,
@@ -5478,7 +5487,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
         },
       });
     };
-    const secondAcquisition = new BookAcquisition(
+    const secondAcquisition = newBookAcquisition(
       second.state,
       secondStorage.storage,
       undefined,
@@ -5538,7 +5547,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       );
     };
-    const firstAcquisition = new BookAcquisition(
+    const firstAcquisition = newBookAcquisition(
       first.state,
       firstStorage.storage,
       undefined,
@@ -5567,7 +5576,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       });
     };
-    const secondAcquisition = new BookAcquisition(
+    const secondAcquisition = newBookAcquisition(
       second.state,
       secondStorage.storage,
       undefined,
@@ -5599,7 +5608,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       });
     };
-    const thirdAcquisition = new BookAcquisition(
+    const thirdAcquisition = newBookAcquisition(
       third.state,
       thirdStorage.storage,
       undefined,
@@ -5628,7 +5637,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       });
     };
-    const fourthAcquisition = new BookAcquisition(
+    const fourthAcquisition = newBookAcquisition(
       fourth.state,
       fourthStorage.storage,
       undefined,

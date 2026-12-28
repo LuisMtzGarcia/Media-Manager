@@ -78,6 +78,9 @@ function parseIpv6(text: string) {
   if (left.length + right.length >= 8) return;
   return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
 }
+function embeddedIpv4(hi: number, lo: number) {
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
 function privateIpv6(groups: number[]) {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
     number,
@@ -92,11 +95,18 @@ function privateIpv6(groups: number[]) {
   if (groups.every((g) => g === 0)) return true;
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1)
     return true;
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true;
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
-  if (g0 === 0x0064 && g1 === 0xff9b) return true;
-  if (g0 === 0x2002) return true;
-  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0x2002) return privateIpv4(embeddedIpv4(g1, g2));
+  if (g0 === 0x2001 && g1 === 0x0000)
+    return (
+      privateIpv4(embeddedIpv4(g2, g3)) ||
+      privateIpv4(embeddedIpv4(g6 ^ 0xffff, g7 ^ 0xffff))
+    );
   if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
   if ((g0 & 0xfe00) === 0xfc00) return true;
   if ((g0 & 0xff00) === 0xff00) return true;
@@ -127,7 +137,10 @@ function resolveHost(host: string) {
   if (!pending) {
     pending = lookup(host, { all: true, verbatim: true })
       .then((rows) => rows.map((row) => row.address))
-      .catch(() => []);
+      .catch((error) => {
+        hostLookups.delete(host);
+        throw error;
+      });
     hostLookups.set(host, pending);
   }
   return pending;
@@ -139,7 +152,13 @@ export async function assertPublicHost(
   if (isPrivateHost(url.hostname)) throw Error("UNSAFE_URL");
   const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   if (isIP(host)) return;
-  const addresses = await resolver(host);
+  let addresses: string[];
+  try {
+    addresses = await resolver(host);
+  } catch {
+    throw Error("PROVIDER_DNS");
+  }
+  if (!Array.isArray(addresses) || !addresses.length) throw Error("PROVIDER_DNS");
   if (addresses.some((address) => isPrivateHost(address))) throw Error("UNSAFE_URL");
 }
 
@@ -384,6 +403,7 @@ async function fetchFollowing(
   rawUrl: string,
   init: { method?: string; body?: URLSearchParams; headers?: Record<string, string> },
   signal: AbortSignal,
+  resolver?: (host: string) => Promise<string[]>,
 ): Promise<{ response: Response; url: string }> {
   let current = validLinkUrl(rawUrl);
   if (!current) throw Error("UNSAFE_URL");
@@ -393,8 +413,9 @@ async function fetchFollowing(
   for (let hop = 0; hop <= 4; hop++) {
     signal.throwIfAborted();
     try {
-      await assertPublicHost(current);
-    } catch {
+      await assertPublicHost(current, resolver);
+    } catch (error) {
+      if (error instanceof Error && error.message === "PROVIDER_DNS") throw error;
       throw Error(hop === 0 ? "UNSAFE_URL" : "UNSAFE_REDIRECT");
     }
     const guard = idleGuard(
@@ -517,6 +538,7 @@ async function openMirror(
   signal: AbortSignal,
   depth = 0,
   range?: MirrorRange,
+  resolver?: (host: string) => Promise<string[]>,
 ): Promise<{ response: Response; url: string }> {
   if (depth > 2) throw Error("PROVIDER_REFUSED");
   if (mirror.kind !== "link") throw Error("BAD_MANIFEST");
@@ -526,6 +548,7 @@ async function openMirror(
       mirror.url,
       { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
+      resolver,
     );
   }
   const parsed = validLinkUrl(mirror.url);
@@ -536,6 +559,7 @@ async function openMirror(
       mirror.url,
       { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
+      resolver,
     );
   }
   const page = await fetchFollowing(
@@ -543,13 +567,14 @@ async function openMirror(
     mirror.url,
     { method: "GET", headers: { Accept: "text/html, */*;q=0.1" } },
     signal,
+    resolver,
   );
   if (!(await isHtmlResponse(page.response))) return page;
   const html = await readHtml(page.response, signal);
   if (mirror.provider === "mediafire") {
     const direct = resolveMediaFireLink(html);
     if (!direct) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, direct, signal, depth + 1, range);
+    return openMirror(http, direct, signal, depth + 1, range, resolver);
   }
   const form = resolveOneFichierForm(html, page.url);
   if (!form) throw Error("PROVIDER_REFUSED");
@@ -565,11 +590,12 @@ async function openMirror(
       },
     },
     signal,
+    resolver,
   );
   if (await isHtmlResponse(posted.response)) {
     const nested = resolveMediaFireLink(await readHtml(posted.response, signal));
     if (!nested) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, nested, signal, depth + 1, range);
+    return openMirror(http, nested, signal, depth + 1, range, resolver);
   }
   return posted;
 }
@@ -807,6 +833,7 @@ export async function downloadBookMirrorLink(
     signal: AbortSignal;
     onProgress?: (n: number) => void;
     expectedSha256?: string;
+    resolver?: (host: string) => Promise<string[]>;
   },
 ): Promise<BookMirrorDownload> {
   const onProgress = options.onProgress ?? (() => undefined);
@@ -862,7 +889,7 @@ export async function downloadBookMirrorLink(
             : { ifRange: tokenValidator(resume.token) as string }),
         }
       : undefined;
-    const opened = await openMirror(http, mirror, options.signal, 0, range);
+    const opened = await openMirror(http, mirror, options.signal, 0, range, options.resolver);
     const { response } = opened;
     checkDownloadStatus(response);
     if (response.status === 416 && resume) {

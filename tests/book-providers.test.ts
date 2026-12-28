@@ -8,9 +8,12 @@ import {
   classifyBookUrl,
   downloadBookMirrorLink,
   getComicsDetailMirrors,
+  isPrivateHost,
   parseBookMirrors,
 } from "../packages/core/book-providers";
 import type { Storage } from "../packages/core/storage";
+
+const publicResolver = async () => ["93.184.216.34"];
 
 test("GetComics mirror extraction supports other hosts and rejects unsafe URLs", () => {
   assert.deepEqual(
@@ -104,7 +107,7 @@ test("URL validation rejects loopback, private, link-local and mapped literals o
           provider: "direct",
           url: "https://files.example.test/book.cbz",
         },
-        { signal: new AbortController().signal },
+        { signal: new AbortController().signal, resolver: publicResolver },
       ),
       /UNSAFE_REDIRECT/,
     );
@@ -161,7 +164,7 @@ test("mirror failures record safe reason codes without URLs", async () => {
           (async () => make()) as unknown as typeof fetch,
           storage,
           mirror,
-          { signal: new AbortController().signal },
+          { signal: new AbortController().signal, resolver: publicResolver },
         ),
         (error: Error) => {
           assert.match(error.message, pattern, label);
@@ -212,7 +215,7 @@ test("HTTP failures record the status class safely", async () => {
           provider: "direct",
           url: "https://files.example.test/book.cbz",
         },
-        { signal: new AbortController().signal },
+        { signal: new AbortController().signal, resolver: publicResolver },
       ),
       (error: Error) => {
         assert.match(error.message, /PROVIDER_HTTP_4XX/);
@@ -238,8 +241,82 @@ test("hostname resolution rejects names that resolve to private addresses", asyn
     assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => ["93.184.216.34"]),
   );
   await assert.doesNotReject(
-    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => []),
+    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => [
+      "2606:4700:4700::1111",
+      "104.16.132.229",
+    ]),
   );
+  await assert.doesNotReject(
+    assertPublicHost(new URL("https://www.cloudflare.com/book.cbz"), async () => [
+      "2606:4700:3030::ac43:1",
+    ]),
+  );
+  for (const host of [
+    "files.example.test",
+    "getcomics.org",
+    "www.cloudflare.com",
+    "104.16.132.229",
+    "2606:4700:4700::1111",
+    "2a06:98c1:3120::3",
+    "::ffff:8.8.8.8",
+    "64:ff9b::8.8.8.8",
+    "2002:0808:0808::",
+  ])
+    assert.equal(isPrivateHost(host), false, host);
+  for (const host of [
+    "127.0.0.1",
+    "10.0.0.1",
+    "::1",
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "64:ff9b::7f00:1",
+    "2002:7f00:1::",
+    "fc00::1",
+    "fe80::1",
+  ])
+    assert.equal(isPrivateHost(host), true, host);
+});
+
+test("DNS failures produce a retryable provider error instead of an unsafe URL", async () => {
+  await assert.rejects(
+    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => {
+      throw Error("ENOTFOUND");
+    }),
+    /PROVIDER_DNS/,
+  );
+  await assert.rejects(
+    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => []),
+    /PROVIDER_DNS/,
+  );
+  const root = await mkdtemp(join(tmpdir(), "mm-dns-failure-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () => {
+          throw Error("fetch should not run after DNS failure");
+        }) as unknown as typeof fetch,
+        storage,
+        {
+          kind: "link",
+          provider: "direct",
+          url: "https://files.example.test/book.cbz",
+        },
+        {
+          signal: new AbortController().signal,
+          resolver: async () => {
+            throw Error("ENOTFOUND");
+          },
+        },
+      ),
+      /PROVIDER_DNS/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("GetComics article pages expose mega, mediafire, 1fichier and direct mirror links", async () => {
@@ -318,7 +395,7 @@ test("mirror downloads use an idle timeout that resets on progress plus an overa
       makeHttp(Array(data.length).fill(15)) as unknown as typeof fetch,
       storage,
       mirror,
-      { signal: new AbortController().signal },
+      { signal: new AbortController().signal, resolver: publicResolver },
     );
     assert.equal(downloaded.data.equals(data), true);
     await assert.rejects(
@@ -326,7 +403,7 @@ test("mirror downloads use an idle timeout that resets on progress plus an overa
         makeHttp([0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) as unknown as typeof fetch,
         storage,
         mirror,
-        { signal: new AbortController().signal },
+        { signal: new AbortController().signal, resolver: publicResolver },
       ),
       /DOWNLOAD_TIMEOUT/,
     );
@@ -336,7 +413,7 @@ test("mirror downloads use an idle timeout that resets on progress plus an overa
         makeHttp(Array(data.length).fill(10)) as unknown as typeof fetch,
         storage,
         mirror,
-        { signal: new AbortController().signal },
+        { signal: new AbortController().signal, resolver: publicResolver },
       ),
       /DOWNLOAD_TIMEOUT/,
     );

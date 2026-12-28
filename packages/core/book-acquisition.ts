@@ -1156,6 +1156,7 @@ export class BookAcquisition {
     readonly storage = new Storage(),
     readonly qb = new QBittorrent(),
     private http: typeof fetch = fetch,
+    private resolver?: (host: string) => Promise<string[]>,
   ) {}
 
   private async stopHash(hash: string) {
@@ -1664,6 +1665,7 @@ export class BookAcquisition {
           signal,
           onProgress,
           ...(plan.sha256 ? { expectedSha256: plan.sha256 } : {}),
+          ...(this.resolver ? { resolver: this.resolver } : {}),
         });
         return downloaded;
       } catch (error) {
