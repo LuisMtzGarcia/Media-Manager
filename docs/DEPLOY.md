@@ -126,12 +126,12 @@ pnpm.cmd run build
 pnpm.cmd run check
 pnpm.cmd run lint
 $env:MM_SUPERVISION_TOOLS = Join-Path $Live '.tools'
-node --test tests/service-recovery.test.ts tests/service-supervision.test.ts tests/unattended-startup.test.ts tests/powershell-script-scope.test.ts
+node --test tests/service-recovery.test.ts tests/service-supervision.test.ts tests/unattended-startup.test.ts tests/powershell-script-scope.test.ts tests/deploy-runbook.test.ts tests/detached-launch.test.ts
 pnpm.cmd test
 ```
 
-Expected: every command exits `0`; the focused recovery suite passes (53/53 on
-this branch) and the full non-live suite passes (630/630 with
+Expected: every command exits `0`; the focused recovery/script suite passes
+(62/62 on this branch) and the full non-live suite passes (636/636 with
 `MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
 fails closed). Record the counts. If any test fails, stop.
 
@@ -446,7 +446,8 @@ Preconditions: sections 1-4 passed; all in-flight work drained; backup verified;
 rehearsal passed; new snapshot built; owner approved the cutover window. This
 section stops and starts only Media Manager's own API and worker. PostgreSQL,
 Redis, Komga, Jellyfin, Prowlarr, FlareSolverr, qBittorrent, the relay, and Plex
-stay running.
+stay running. The periodic supervision task is **not required** for cutover;
+installing it is optional in 5.6 after the owner agrees.
 
 ### 5.1 Pause supervision and pin the old deployment
 
@@ -457,29 +458,56 @@ snapshot. The candidate script still accepts `-DeploymentRoot $OldDeploy`.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $OldDeploy -PauseReason "deploy $Short"
+```
+Pass condition: exit `0` and output `Service supervision pause: Paused` or
+`AlreadyPaused`. If it fails, stop; do not cut over.
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy
 ```
-
-Expected: `Service supervision pause: Paused` or `AlreadyPaused`; then
-`Service supervision deployment pinned: <OldDeploy> (<N> files, <M> compiled;
-<manifest path>)`. Pinning the old deployment fixes the current missing pin and
-lets the supervisor manage it safely. If pinning fails, stop; do not cut over.
+Pass condition: exit `0` and output `Service supervision deployment pinned:
+<OldDeploy> (<N> files, <M> compiled; <manifest path>)`. Pinning the old
+deployment fixes the current missing pin and lets the supervisor manage it
+safely. If pinning fails, stop; do not cut over.
 
 ### 5.2 Stop only the old API and worker
 
-```powershell
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $OldDeploy
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -match 'main\.js|komga-relay\.mjs' } |
-  Select-Object ProcessId,ExecutablePath,CommandLine | Format-List
-```
+Record the old API/worker PIDs first, then stop them with the paused supervisor:
 
-Expected: `Service supervision stop: Stopped (api:<pid>, worker:<pid>)` or
-`Service supervision stop: NotRunning ()`. Only verified old API/worker
-processes are stopped; the relay and all dependency listeners remain. If old
-API/worker remain, stop and investigate; do not start the new snapshot. Never
-start API/worker with `node` directly or with `.runtime\reload-*.ps1`; those
-skip `PROWLARR_KEY`.
+```powershell
+$oldPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' } |
+  Select-Object -ExpandProperty ProcessId)
+if($oldPids.Count -ne 2){ throw "Expected 2 old API/worker processes, found $($oldPids.Count)" }
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $OldDeploy
+```
+Pass condition: exit `0` and output `Service supervision stop: Stopped
+(api:<pid>, worker:<pid>)` or `Service supervision stop: NotRunning ()`.
+`-StopManaged` requires the pause marker from 5.1, validates the pinned old
+manifest, and stops only API/worker processes proven by exact bundled Node
+executable, exact absolute command line for `$OldDeploy`, and process start
+time. If ownership PID files are missing or stale (for example after a custom
+restart), it identifies the processes safely by exact deployment path and still
+stops only those; if a conflicting or unidentifiable process remains it exits
+nonzero and preserves it. It never stops dependencies, the relay, Plex, another
+deployment, or unrelated Node processes.
+
+Prove the old PIDs are gone and the API port is free before migration starts:
+
+```powershell
+$aliveOld = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+if($aliveOld.Count -ne 0){ throw "Old PIDs still alive: $($aliveOld -join ', ')" }
+$oldRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' })
+if($oldRemaining.Count -ne 0){ throw 'Old deployment API/worker still running' }
+$apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
+if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
+```
+Pass condition: exit `0` with no output; every recorded old PID is gone, no
+`$OldDeploy` API/worker process remains, and port `3210` has no listener. If any
+check fails, stop and investigate; do not start the new snapshot or run
+migrations. Never start API/worker with `node` directly or with
+`.runtime\reload-*.ps1`; those skip `PROWLARR_KEY`.
 
 ### 5.3 Apply candidate migrations above the live version to the live database
 
@@ -494,41 +522,36 @@ $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -m
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
-Expected: `Ready` and exit `0`; migration count is the pre-cutover count +
-`$NewMigrationCount` (27 + 2 = 29) and max name is `$ExpectedMaxMigration`
-(`0120_post_transfer_backoff.sql`). `State.migrate` runs in one transaction, so
-a failure rolls back the migration; stop and roll back to old API/worker
-(section 7) without a database restore. `migrate` does not start services and
-does not need `PROWLARR_KEY`.
+Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
+pre-cutover count + `$NewMigrationCount` (27 + 2 = 29) and max name is
+`$ExpectedMaxMigration` (`0120_post_transfer_backoff.sql`). `State.migrate` runs
+in one transaction, so a failure rolls back the migration; stop and roll back
+to old API/worker (section 7) without a database restore. `migrate` does not
+start services and does not need `PROWLARR_KEY`.
 
-### 5.4 Pin the new snapshot and update supervision
+### 5.4 Pin the new snapshot
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
 ```
-
-Expected: new snapshot pinned; resolver prints `$NewDeploy`; `-Install` prints
-`Service supervision task 'MediaManager.ServiceSupervision': Installed` (first
-time) or `Updated` (existing task from another snapshot is recognized as owned
-by this repository); `-Status` shows `Ready`, `Owned: True`, bundled `pwsh.exe`,
-arguments with `-DeploymentRoot "$NewDeploy" -Run`, working directory
-`$NewDeploy`, `Paused: True`. The installed task runs `$Supervisor -Run`, which
-loads `PROWLARR_KEY` from `.runtime\indexer\config.xml` on every cycle. Task
-registration may require an elevated shell depending on host policy `[OWNER]`.
+Pass condition after each command: pin exits `0` and prints `Service
+supervision deployment pinned: <NewDeploy> (<N> files, <M> compiled; <manifest
+path>)`; `-Status` exits `0` and shows `Paused: True` (the task may be absent or
+not registered; that is expected because the periodic task is optional);
+resolver exits `0` and prints `$NewDeploy`. Do not run `-Install` here unless
+the owner approves the optional task in 5.6.
 
 ### 5.5 Resume and start the new API and worker
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Resume -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\unattended-startup.ps1') -Status
 ```
-
-Expected: `Service supervision resume: Resumed`; `-Run` exits `0` and prints
-`Service supervision Probation: postgres=Adopted, redis=Adopted,
+Pass condition after each command: resume exits `0` and prints `Service
+supervision resume: Resumed` (or `NotPaused` if already resumed); `-Run` exits
+`0` and prints `Service supervision Probation: postgres=Adopted, redis=Adopted,
 flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
 komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
@@ -537,8 +560,47 @@ dependencies/services, so the new worker inherits `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
 dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
-roll back. Sign-in task remains `Ready`, `Owned: True`, with
+roll back.
+
+Wait for healthy (bounded, no secrets printed):
+
+```powershell
+$deadline = (Get-Date).AddSeconds(60)
+$healthy = $false
+do {
+  $apiCode = & curl.exe -s -o NUL -w "%{http_code}" http://127.0.0.1:3210/v1/diagnostics
+  $apiPid = 0; $workerPid = 0
+  [void][int]::TryParse((Get-Content -LiteralPath "$Live\.runtime\api.pid" -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$apiPid)
+  [void][int]::TryParse((Get-Content -LiteralPath "$Live\.runtime\worker.pid" -ErrorAction SilentlyContinue | Select-Object -First 1), [ref]$workerPid)
+  $apiAlive = $apiPid -gt 0 -and [bool](Get-Process -Id $apiPid -ErrorAction SilentlyContinue)
+  $workerAlive = $workerPid -gt 0 -and [bool](Get-Process -Id $workerPid -ErrorAction SilentlyContinue)
+  if($apiCode -eq '401' -and $apiAlive -and $workerAlive){ $healthy = $true; break }
+  Start-Sleep -Seconds 2
+} while((Get-Date) -lt $deadline)
+if(-not $healthy){ throw 'New API/worker did not become healthy' }
+```
+Pass condition: exit `0`; API returns `401` without a token on
+`/v1/diagnostics`, and the recorded API/worker PIDs are alive. Then run section
+6 checks. The sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
+
+### 5.6 Optional: install periodic supervision task (only after owner agrees)
+
+The cutover above does not require the scheduled task. Without it, API/worker
+are not restarted automatically after a crash; the sign-in task only runs at
+logon. Install the periodic task only after the owner explicitly agrees:
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
+```
+Pass condition after each command: `-Install` exits `0` and prints `Service
+supervision task 'MediaManager.ServiceSupervision': Installed` (first time) or
+`Updated` (existing task from another snapshot is recognized as owned by this
+repository); `-Status` exits `0` and shows `Ready`, `Owned: True`, bundled
+`pwsh.exe`, arguments with `-DeploymentRoot "$NewDeploy" -Run`, working
+directory `$NewDeploy`, `Paused: False`. Task registration may require an
+elevated shell depending on host policy `[OWNER]`.
 
 ## 6. Proof it works `[LIVE-ONLY]`
 
@@ -700,7 +762,11 @@ Expected: chat prints the library list (up to 200 available assets, or an empty
 list) and exits `0`; `diag transfers` remains `[]`; no download or transfer is
 created. This writes only conversation state.
 
-### 6.7 Periodic supervision proof
+### 6.7 Optional periodic supervision proof (only if the task was installed in 5.6)
+
+If the optional periodic task was not installed, record that no periodic task
+exists and that API/worker are **not** restarted automatically after a crash;
+the sign-in task only runs at logon. If the owner approved 5.6, run:
 
 ```powershell
 Get-ScheduledTaskInfo -TaskName 'MediaManager.ServiceSupervision' |
@@ -708,7 +774,7 @@ Get-ScheduledTaskInfo -TaskName 'MediaManager.ServiceSupervision' |
 Get-Content -LiteralPath "$Live\.runtime\service-supervision.json" -Raw
 ```
 
-Expected after at least one scheduled cycle: `LastTaskResult` is `0`,
+Pass condition after at least one scheduled cycle: `LastTaskResult` is `0`,
 `LastRunTime` is recent, `NextRunTime` is within ~2 minutes; state shows
 api/worker `Stable` after probation (or `Probation` briefly), no active outage
 or cooldown. This is the live proof that periodic supervision runs after
@@ -727,36 +793,76 @@ count loss; owner decision.
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
 script lacks `-StopManaged` and cannot update a task owned by another snapshot.
 Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
-`Paused` without starting anything.
+`Paused` without starting anything. The periodic supervision task is **not
+required** for rollback. If the optional task was installed in 5.6, update it
+to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
+`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees; the
+required rollback below does not depend on it.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 838f032"
+```
+Pass condition: exit `0` and output `Service supervision pause: Paused` or
+`AlreadyPaused`.
+
+```powershell
+$newPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' } |
+  Select-Object -ExpandProperty ProcessId)
+if($newPids.Count -ne 2){ throw "Expected 2 new API/worker processes, found $($newPids.Count)" }
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $NewDeploy
+```
+Pass condition: exit `0` and output `Service supervision stop: Stopped
+(api:<pid>, worker:<pid>)` or `Service supervision stop: NotRunning ()`.
+
+```powershell
+$aliveNew = @($newPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+if($aliveNew.Count -ne 0){ throw "New PIDs still alive: $($aliveNew -join ', ')" }
+$newRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js\s+(api|worker)\s*$' })
+if($newRemaining.Count -ne 0){ throw 'New deployment API/worker still running' }
+$apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
+if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
+```
+Pass condition: exit `0` with no output; every recorded new PID is gone, no
+`$NewDeploy` API/worker process remains, and port `3210` has no listener.
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $OldDeploy
+```
+Pass condition: exit `0` and output `Service supervision deployment pinned:
+<OldDeploy> ...`; its `pinnedAtEpochSeconds` becomes newest, so sign-in
+resolves it.
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Resume -DeploymentRoot $OldDeploy
+```
+Pass condition: exit `0` and output `Service supervision resume: Resumed` (or
+`NotPaused` if already resumed).
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $OldDeploy
+```
+Pass condition: exit `0` with dependencies `Adopted` and old api/worker
+`Probation` (PID values printed). `-Run` uses the new supervisor script with
+`-DeploymentRoot $OldDeploy`, so it loads `PROWLARR_KEY` from the shared
+`.runtime\indexer\config.xml` before starting the old worker.
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
 ```
-
-Expected: pause `Paused`/`AlreadyPaused`; stop `Stopped`/`NotRunning ()`; old
-snapshot pinned (its `pinnedAtEpochSeconds` becomes newest, so sign-in resolves
-it); `-Install` prints `Updated`; resume `Resumed`; `-Run` exits `0` with
-dependencies `Adopted` and old api/worker `Probation`; resolver prints
-`$OldDeploy`. `-Run` uses the new supervisor script with `-DeploymentRoot
-$OldDeploy`, so it loads `PROWLARR_KEY` from the shared
-`.runtime\indexer\config.xml` before starting the old worker. Old `838f032` code
-runs against additive migrations (`0118` and `0120`) because old
-`State.migrate()` ignores extra rows/columns and old queries name explicit
-columns; do not drop the new tables, columns or index. No database restore is
-needed for this candidate. If a later candidate includes
-`0122_saviour_collection_boundary.sql` (or any migration that changes an
-existing verified edition boundary), run 7.1.1 before starting old code;
-otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
-`EDITION_CONFLICT`. Verify health, migration max (for this candidate
+Pass condition: exit `0` and prints `$OldDeploy`. Then verify health with the
+bounded wait in 5.5 and section 6.1, migration max (for this candidate
 `0120_post_transfer_backoff.sql`; after 7.1.1 it is the highest remaining
 applied migration, not `0122`), counts/monitors intact, no new errors, and the
-Prowlarr check in 6.4. The new snapshot directory stays intact for inspection;
+Prowlarr check in 6.4. Old `838f032` code runs against additive migrations
+(`0118` and `0120`) because old `State.migrate()` ignores extra rows/columns
+and old queries name explicit columns; do not drop the new tables, columns or
+index. No database restore is needed for this candidate. If a later candidate
+includes `0122_saviour_collection_boundary.sql` (or any migration that changes
+an existing verified edition boundary), run 7.1.1 before starting old code;
+otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
+`EDITION_CONFLICT`. The new snapshot directory stays intact for inspection;
 remove it only after owner acceptance `[OWNER]`.
 
 ### 7.1.1 Rollback SQL for verified-edition boundary migrations (e.g., 0122)
@@ -826,15 +932,20 @@ approval `[OWNER]`.
 The following were **not** verified live in this change and must be observed
 during/after the deployment:
 
-- Task Scheduler actually runs `MediaManager.ServiceSupervision` every 2
-  minutes under the `Interactive`/`Limited` principal, and registration works
-  without elevation (or needs an elevated shell).
+- If the optional task was installed in 5.6: Task Scheduler actually runs
+  `MediaManager.ServiceSupervision` every 2 minutes under the
+  `Interactive`/`Limited` principal, and registration works without elevation
+  (or needs an elevated shell).
 - WMI/CIM detached launch works under the Task Scheduler principal.
-- Killing the API, worker, PostgreSQL, Memurai, Komga, qBittorrent, Prowlarr,
-  FlareSolverr, or the relay is detected on a later cycle and recovered within
-  cooldown/probation bounds.
+- If the optional task was installed: killing the API, worker, PostgreSQL,
+  Memurai, Komga, qBittorrent, Prowlarr, FlareSolverr, or the relay is detected
+  on a later cycle and recovered within cooldown/probation bounds. **Without
+  the optional periodic task, a crashed API or worker is not restarted
+  automatically**; the sign-in task only runs at logon, so recovery requires a
+  manual `-Run` or `start.ps1`.
 - Reboot **with sign-in**: sign-in task resolves the newest pinned snapshot and
-  starts services; supervision then runs periodically.
+  starts services; periodic supervision then runs only if the optional task was
+  installed.
 - Reboot **without sign-in**: nothing starts automatically because the task
   principal is `Interactive` and no autologon/service account is configured.
 - Drive `D:` absent at sign-in/reboot: startup waits boundedly and fails without
