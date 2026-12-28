@@ -848,7 +848,9 @@ export class Requests {
         } else if (publication) {
           const last = Math.min(publication.through, MANGA_COLLECTION_LIMIT);
           units = Array.from({ length: last }, (_, index) => index + 1);
-          follow = publication.finished === false;
+          follow =
+            publication.finished === false &&
+            !["finished", "cancelled"].includes(titleBookStatus(t));
           if (publication.through > last) truncatedTotal = publication.through;
         } else if (t.finished) {
           units = sample(t, season, true);
@@ -1027,6 +1029,18 @@ export class Requests {
         : status === "unknown"
           ? " Status: unknown; completion is not assumed."
           : "";
+    return this.followBookMonitor(db, actor, t, season, statusNote, complete);
+  }
+  private async followBookMonitor(
+    db: PoolClient,
+    actor: string,
+    t: Title,
+    season: number,
+    statusNote: string,
+    complete = false,
+  ): Promise<Reply> {
+    const key = [actor, t.id, season];
+    const status = titleBookStatus(t);
     await db.query(
       "insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing",
       key,
@@ -1166,9 +1180,20 @@ export class Requests {
       : preferenceNotes(o.preference);
     let confirmedRequest: string | undefined;
     if (o.manga) {
-      if (o.manga.scope === "series" && o.follow && o.units.length)
+      if (
+        o.manga.scope === "series" &&
+        o.follow &&
+        o.units.length &&
+        !["finished", "cancelled"].includes(titleBookStatus(t))
+      )
         await startMangaMonitor(db, actor, t, o.season, "existing");
       confirmedRequest = await confirmMangaIntent(db, actor, t.id, o.season, o.manga, scheduled.request);
+    } else if (
+      o.follow &&
+      t.kind === "comic" &&
+      !["finished", "cancelled"].includes(titleBookStatus(t))
+    ) {
+      await this.followBookMonitor(db, actor, t, o.season, "");
     }
     const summary = assetSummary(scheduled.assets);
     if (!scheduled.units.length) {
