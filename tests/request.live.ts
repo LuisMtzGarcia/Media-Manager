@@ -364,6 +364,54 @@ test("exact match, numbered choice and next-step replies keep request IDs", asyn
   });
 });
 
+test("ambiguous phrases never confirm a catalog offer", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-ambiguous";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    for (const [index, phrase] of [
+      "yes but not that one",
+      "no, 2",
+      "sí pero la otra",
+      "yes please cancel",
+      "ok?",
+      "99",
+    ].entries()) {
+      assert.match((await ask("o" + index, "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+      const reply = await ask("p" + index, phrase);
+      assert.equal(reply.request, undefined, phrase + " must not start anything");
+      assert.ok(!/searching/i.test(reply.text), phrase);
+    }
+    assert.match((await ask("ofinal", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const yes = await ask("pfinal", "yes");
+    assert.ok(yes.request);
+  });
+});
+
+test("out-of-range numbers never restart a cancelled request", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "probe-restart-number";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("o1", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const yes = await ask("y1", "yes");
+    const id = yes.request;
+    await state.pool.query("update searches set phase='cancelled' where request=$1", [id]);
+    assert.match((await ask("o2", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const offer = await ask("y2", "yes");
+    assert.match(offer.text, /cancelled/i);
+    const restartNumber = await ask("p9", "99");
+    assert.equal(restartNumber.request, undefined, "out-of-range number must not restart");
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+      "cancelled",
+    );
+    const restart = await ask("p10", "yes");
+    assert.equal(restart.request, id);
+    assert.match(restart.text, /searching/i);
+  });
+});
+
 test("local chat unseen alerts are oldest first, limited and marked only after display", async () => {
   await withSchema(async (state) => {
     const requestId = (

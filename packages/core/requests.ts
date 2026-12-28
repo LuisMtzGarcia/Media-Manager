@@ -91,6 +91,9 @@ function stripPolite(text: string) {
 const affirmative =
   /^(?:yes|yeah|yep|yup|confirm|confirmed|correct|ok|okay|sure|si|claro|confirmo|vale|de acuerdo|adelante|hazlo|por supuesto|of course|go ahead|please do|do it)(?:\s+(\d{1,4}))?$/;
 function parseConfirmation(text: string) {
+  // A question mark makes a short reply a question, not an explicit
+  // confirmation. Keep it ambiguous so it can never start a request.
+  if (/[?¿]/.test(text)) return undefined;
   const value = stripPolite(text);
   if (/^\d{1,4}$/.test(value)) return { number: value };
   const match = value.match(affirmative);
@@ -644,6 +647,8 @@ export class Requests {
         if (intake) return intake;
       }
       if (ctx.restart) {
+        if (confirmation.number !== undefined)
+          return { text: "Reply yes to start it again, or cancel." };
         const offer = ctx.restart;
         delete ctx.restart;
         return this.restart(db, actor, offer);
