@@ -19,6 +19,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import {
+  cleanupProcessesByMarker,
+  findProcessesByMarker,
+  registerExitCleanup,
+  type RecordedProcess,
+} from "./process-cleanup";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const recoveryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
@@ -186,6 +192,7 @@ interface ScenarioFixture {
   apiStartMode: "listen" | "exit" | "neverListen";
   workerStartMode: "process" | "exit";
   gracefulStopSucceeds: boolean;
+  dependencyFailures: string[];
 }
 
 function hashFor(name: string): string {
@@ -310,6 +317,7 @@ function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> 
     apiStartMode: "listen",
     workerStartMode: "process",
     gracefulStopSucceeds: true,
+    dependencyFailures: [],
     ...overrides,
   };
 }
@@ -353,6 +361,7 @@ $state=@{
   apiStartMode=[string]$fixture.apiStartMode
   workerStartMode=[string]$fixture.workerStartMode
   gracefulStopSucceeds=[bool]$fixture.gracefulStopSucceeds
+  dependencyFailures=@($fixture.dependencyFailures)
   sleepCalls=0
   deploymentFiles=@{}
   compiledFiles=@($fixture.compiledFiles)
@@ -448,6 +457,11 @@ $adapters=@{
     return $result
   }).GetNewClosure()
   GetDependencies=({ param($rootPath) return @() }).GetNewClosure()
+  CheckDependency=({ param($definition,$rootPath)
+    $name=[string]$definition.Name
+    if(@($state.dependencyFailures) -contains $name){ throw ("dependency unavailable: "+$name) }
+    return [pscustomobject]@{ Name=$name; Status='Adopted'; Healthy=$true }
+  }).GetNewClosure()
   StopProcess=({ param($processId)
     [void]$state.actions.Add('stop:'+[int]$processId)
     $kept=@()
@@ -3126,7 +3140,9 @@ if (outDir) {
   };
   fs.writeFileSync(path.join(outDir, role + ".json"), JSON.stringify(record));
 }
-setInterval(() => {}, 1000);
+const lifetimeMs = Number(process.env.MM_SUPERVISION_PROBE_LIFETIME_MS || "90000");
+const deadline = Date.now() + (Number.isFinite(lifetimeMs) && lifetimeMs > 0 ? lifetimeMs : 90000);
+setInterval(() => { if (Date.now() >= deadline) process.exit(0); }, 500);
 `
     : `console.log(${JSON.stringify("harmless fixture main")});\n`;
   for (const target of [repo, deploy]) {
@@ -3320,6 +3336,78 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.equal(result.alternate?.id, 13);
   assert.equal(result.ambiguous?.code, "Ambiguous");
   assert.equal(result.ambiguous?.id, 14);
+});
+
+test("conflict rule ignores unrelated roots and blocks same-root path forms and shared-data workers", { skip: !isWindows }, () => {
+  const base = mkdtempSync(join(tmpdir(), "mm-conflict-"));
+  const repo = join(base, "Media Manager Repo");
+  const snapshot = join(repo, ".data", "deploy-old");
+  const foreign = join(base, "foreign root");
+  const junction = join(base, "repo-link");
+  try {
+    for (const root of [repo, snapshot, foreign]) {
+      mkdirSync(join(root, "dist", "apps", "manager"), { recursive: true });
+    }
+    writeFileSync(join(repo, ".env"), "PGPASSWORD=live-pg\nREDIS_PASSWORD=live-redis\n");
+    writeFileSync(join(snapshot, ".env"), "PGPASSWORD=live-pg\nREDIS_PASSWORD=live-redis\n");
+    writeFileSync(join(foreign, ".env"), "PGPASSWORD=other-pg\nREDIS_PASSWORD=other-redis\n");
+    symlinkSync(repo, junction, "junction");
+    const shortRepo = spawnSync("cmd.exe", ["/c", `for %I in ("${repo}") do @echo %~sI`], { encoding: "utf8" }).stdout.trim();
+    const node = join(repo, ".tools", "node-v24.24.0-win-x64", "node.exe");
+    const script = `${driverPrefix()}
+$repo=${psQuote(repo)}
+$snapshot=${psQuote(snapshot)}
+$foreign=${psQuote(foreign)}
+$junction=${psQuote(junction)}
+$shortRepo=${psQuote(shortRepo)}
+$upperRepo=${psQuote(repo.toUpperCase())}
+$node=${psQuote(node)}
+$api=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $repo -Role 'api'
+$worker=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $repo -Role 'worker'
+$envMap=@{ 21=@{PGPASSWORD='other-pg';REDIS_PASSWORD='other-redis'}; 22=@{PGPASSWORD='live-pg';REDIS_PASSWORD='other-redis'} }
+$connMap=@{ 24=@(15432) }
+function Get-RecoveryProcessEnvironment { param($ProcessId) if($envMap.ContainsKey([int]$ProcessId)){ return $envMap[[int]$ProcessId] }; return $null }
+function Get-RecoveryProcessDataConnections { param($ProcessId,$Ports) if($connMap.ContainsKey([int]$ProcessId)){ return @($connMap[[int]$ProcessId]) }; return @() }
+function Invoke-Case([int]$id,[string]$root,[string]$role,[string]$envFile){
+  $entry=Join-Path $root 'dist\\apps\\manager\\main.js'
+  $cmd=$node+' --env-file="'+$envFile+'" "'+$entry+'" '+$role
+  $ignored=New-Object System.Collections.ArrayList
+  $identity=if($role -eq 'api'){$api}else{$worker}
+  $conflict=Get-RecoveryDeploymentRoleConflict -Candidates @([pscustomobject]@{ Id=$id; Path=$node; CommandLine=$cmd }) -ExpectedPath $node -EntryPath $identity.EntryPath -Role $role -LaunchArguments $identity.LaunchArguments -LegacyArguments $identity.LegacyArguments -DeploymentRoot $repo -Ignored $ignored
+  return [ordered]@{ code=if($null -eq $conflict){$null}else{[string]$conflict.Code}; message=if($null -eq $conflict){$null}else{[string]$conflict.Message}; ignored=@($ignored) }
+}
+$out=[ordered]@{
+  foreignApi=(Invoke-Case 20 $foreign 'api' (Join-Path $foreign '.env'))
+  foreignWorkerIsolated=(Invoke-Case 21 $foreign 'worker' (Join-Path $foreign '.env'))
+  foreignWorkerSharedPg=(Invoke-Case 22 $foreign 'worker' (Join-Path $foreign '.env'))
+  foreignWorkerSharedFile=(Invoke-Case 23 $foreign 'worker' (Join-Path $repo '.env'))
+  foreignWorkerLiveConnection=(Invoke-Case 24 $foreign 'worker' (Join-Path $foreign '.env'))
+  foreignWorkerUncertain=(Invoke-Case 25 $foreign 'worker' (Join-Path $foreign '.env'))
+  sameRootSnapshot=(Invoke-Case 26 $snapshot 'worker' (Join-Path $snapshot '.env'))
+  sameRootJunction=(Invoke-Case 27 $junction 'worker' (Join-Path $junction '.env'))
+  sameRootShort=(Invoke-Case 28 $shortRepo 'worker' (Join-Path $shortRepo '.env'))
+  sameRootCase=(Invoke-Case 29 $upperRepo 'worker' (Join-Path $upperRepo '.env'))
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+    const result = JSON.parse(runPowerShell(script)) as Record<string, { code: string | null; message: string | null; ignored: string[] }>;
+    assert.equal(result.foreignApi.code, null);
+    assert.ok(result.foreignApi.ignored.length > 0);
+    assert.equal(result.foreignWorkerIsolated.code, null);
+    assert.ok(result.foreignWorkerIsolated.ignored.length > 0);
+    assert.equal(result.foreignWorkerSharedPg.code, "ConflictingRoot");
+    assert.match(result.foreignWorkerSharedPg.message ?? "", /shares the live database or queue/);
+    assert.equal(result.foreignWorkerSharedFile.code, "ConflictingRoot");
+    assert.equal(result.foreignWorkerLiveConnection.code, "ConflictingRoot");
+    assert.equal(result.foreignWorkerUncertain.code, "ConflictingRoot");
+    assert.match(result.foreignWorkerUncertain.message ?? "", /cannot be verified/);
+    for (const key of ["sameRootSnapshot", "sameRootJunction", "sameRootShort", "sameRootCase"]) {
+      assert.equal(result[key].code, "ConflictingRoot", key);
+    }
+  } finally {
+    try { unlinkSync(junction); } catch {}
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
 
 test("task ownership accepts short usernames and sibling snapshot scripts while rejecting foreign tasks", () => {
@@ -3551,6 +3639,124 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.equal(state.services.postgres.probation, null);
 });
 
+test("start check is read-only and reports ports, cooldown, missing files and dependencies", () => {
+  const readyFixture = defaultFixture();
+  const readyBody = `
+$result=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; failures=@($result.Failures); stateWrites=[int]$state.stateWrites; manifestWrites=[int]$state.manifestWrites; ensureRuntimeCalls=[int]$state.ensureRuntimeCalls; actions=@($state.actions) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const ready = JSON.parse(runPowerShell(scenarioScript(readyFixture, readyBody))) as {
+    status: string; failures: string[]; stateWrites: number; manifestWrites: number; ensureRuntimeCalls: number; actions: string[];
+  };
+  assert.equal(ready.status, "Ready", JSON.stringify(ready));
+  assert.deepEqual(ready.failures, []);
+  assert.equal(ready.stateWrites, 0);
+  assert.equal(ready.manifestWrites, 0);
+  assert.equal(ready.ensureRuntimeCalls, 0);
+  assert.equal(ready.actions.some((action) => action.startsWith("start:") || action.startsWith("stop:")), false);
+
+  const foreignPortFixture = defaultFixture({
+    initialProcesses: [{ id: 200, path: "C:\\other\\node.exe", commandLine: '"C:\\other\\node.exe" --env-file="C:\\other\\.env" "C:\\other\\dist\\apps\\manager\\main.js" api' }],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 200, localPort: 3210 }],
+  });
+  const foreignPort = JSON.parse(runPowerShell(scenarioScript(foreignPortFixture, readyBody))) as { status: string; failures: string[] };
+  assert.equal(foreignPort.status, "Blocked");
+  assert.ok(foreignPort.failures.some((line) => line.includes("service:api") && line.includes("owned by another process")), JSON.stringify(foreignPort.failures));
+
+  const cooldownFixture = defaultFixture({
+    initialStateRaw: JSON.stringify({
+      schema: "media-manager-service-supervision-v3",
+      updatedAtEpochSeconds: 100,
+      services: { api: { failures: 1, nextAttemptEpochSeconds: 2_000_000, probation: null, outage: null, lastRecovery: null } },
+      events: [],
+    }),
+  });
+  const cooldown = JSON.parse(runPowerShell(scenarioScript(cooldownFixture, readyBody))) as { status: string; failures: string[] };
+  assert.equal(cooldown.status, "Blocked");
+  assert.ok(cooldown.failures.some((line) => line.includes("state:") && line.includes("api cooldown")), JSON.stringify(cooldown.failures));
+
+  const missingFixture = defaultFixture({ files: { "dist/apps/manager/main.js": null } });
+  const missing = JSON.parse(runPowerShell(scenarioScript(missingFixture, readyBody))) as { status: string; failures: string[] };
+  assert.equal(missing.status, "Blocked");
+  assert.ok(missing.failures.some((line) => line.includes("deployment:")), JSON.stringify(missing.failures));
+
+  const dependencyFixture = defaultFixture({ dependencyFailures: ["postgres"] });
+  const dependencyBody = `
+$adapters['GetDependencies']={ param($rootPath) return @([pscustomobject]@{ Name='postgres'; Order=10; Required=$true }) }.GetNewClosure()
+$result=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; failures=@($result.Failures) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const dependency = JSON.parse(runPowerShell(scenarioScript(dependencyFixture, dependencyBody))) as { status: string; failures: string[] };
+  assert.equal(dependency.status, "Blocked");
+  assert.ok(dependency.failures.some((line) => line.includes("dependency:postgres")), JSON.stringify(dependency.failures));
+});
+
+test("start check ignores the stopping deployment root only when explicitly named", () => {
+  const oldRoot = `${memoryRoot}\\.data\\deploy-old`;
+  const oldApiArgs = `--env-file=${oldRoot}\\.env ${oldRoot}\\dist\\apps\\manager\\main.js api`;
+  const oldWorkerArgs = `--env-file=${oldRoot}\\.env ${oldRoot}\\dist\\apps\\manager\\main.js worker`;
+  const fixture = defaultFixture({
+    initialProcesses: [
+      { id: 301, path: memoryNode, commandLine: `"${memoryNode}" ${oldApiArgs}` },
+      { id: 302, path: memoryNode, commandLine: `"${memoryNode}" ${oldWorkerArgs}` },
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 301, localPort: 3210 }],
+  });
+  const body = `
+$without=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$with=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StoppingDeploymentRoot ${psQuote(oldRoot)} -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ without=[string]$without.Status; withoutFailures=@($without.Failures); with=[string]$with.Status; withFailures=@($with.Failures) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    without: string; withoutFailures: string[]; with: string; withFailures: string[];
+  };
+  assert.equal(raw.without, "Blocked");
+  assert.ok(raw.withoutFailures.some((line) => line.includes("service:api")), JSON.stringify(raw.withoutFailures));
+  assert.equal(raw.with, "Ready", JSON.stringify(raw.withFailures));
+});
+
+test("new start failure followed immediately by old start clears cooldown through stop-managed", () => {
+  const foreignRoot = "C:\\__mm_foreign_root__";
+  const foreignWorkerArgs = `--env-file=${foreignRoot}\\.env ${foreignRoot}\\dist\\apps\\manager\\main.js worker`;
+  const fixture = defaultFixture({
+    initialProcesses: [{ id: 300, path: memoryNode, commandLine: `"${memoryNode}" ${foreignWorkerArgs}` }],
+  });
+  const body = `
+function Get-RecoveryProcessEnvironment { param($ProcessId) if([int]$ProcessId -eq 300){ return @{ PGPASSWORD='live-pg'; REDIS_PASSWORD='live-redis' } }; return $null }
+function Get-RecoveryDotEnvValue { param($Path,$Name) if($Name -eq 'PGPASSWORD'){ return 'live-pg' }; if($Name -eq 'REDIS_PASSWORD'){ return 'live-redis' }; return $null }
+$first=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$firstApi=@($first.Services | Where-Object { $_.Name -eq 'api' })[0]
+$firstWorker=@($first.Services | Where-Object { $_.Name -eq 'worker' })[0]
+$state.paused=$true
+$stop=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$state.paused=$false
+$state.processes=@($state.processes | Where-Object { [int]$_.Id -ne 300 })
+$second=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$secondApi=@($second.Services | Where-Object { $_.Name -eq 'api' })[0]
+$secondWorker=@($second.Services | Where-Object { $_.Name -eq 'worker' })[0]
+$out=[ordered]@{
+  firstStatus=[string]$first.Status; firstApi=[string]$firstApi.Status; firstWorker=[string]$firstWorker.Status
+  stopStatus=[string]$stop.Status; stateCleared=[bool]$stop.StateCleared
+  secondStatus=[string]$second.Status; secondApi=[string]$secondApi.Status; secondWorker=[string]$secondWorker.Status
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    firstStatus: string; firstApi: string; firstWorker: string; stopStatus: string; stateCleared: boolean; secondStatus: string; secondApi: string; secondWorker: string;
+  };
+  assert.equal(raw.firstStatus, "Degraded");
+  assert.equal(raw.firstApi, "Probation");
+  assert.equal(raw.firstWorker, "Failed");
+  assert.equal(raw.stopStatus, "Stopped");
+  assert.equal(raw.stateCleared, true);
+  assert.equal(raw.secondStatus, "Probation", JSON.stringify(raw));
+  assert.equal(raw.secondApi, "Probation");
+  assert.equal(raw.secondWorker, "Probation");
+});
+
 test("stop-managed fails when start time cannot be verified and force-stops verified processes when graceful wait expires", () => {
   const missingStart = defaultFixture({
     pauseInitially: true,
@@ -3678,7 +3884,14 @@ test("real disposable worker survives supervisor launcher with exact pwsh from m
   const toolsRoot = findRealToolsRoot();
   assert.ok(toolsRoot, "Real bundled tools (.tools node and pwsh) are required for this focused test");
   const fixture = createDisposableRepo(toolsRoot, true);
-  const childPids: number[] = [];
+  const recorded = new Map<number, RecordedProcess>();
+  const recordProcesses = () => {
+    for (const item of findProcessesByMarker(fixture.base)) recorded.set(item.pid, item);
+  };
+  let failure: unknown = null;
+  const unregisterExitCleanup = registerExitCleanup(() => {
+    cleanupProcessesByMarker(fixture.base, [...recorded.values()]);
+  });
   try {
     const launcherFile = join(fixture.base, "launcher.ps1");
     const launcherResultFile = join(fixture.outDir, "launcher-result.json");
@@ -3756,6 +3969,7 @@ throw
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", launcherFile],
       { stdio: "ignore", timeout: 60000, windowsHide: true },
     );
+    recordProcesses();
     const launcherResultText = existsSync(launcherResultFile)
       ? readFileSync(launcherResultFile, "utf8")
       : "";
@@ -3827,7 +4041,7 @@ throw
       expectedPathEntries,
     );
     assert.ok(process.kill(workerRecord.pid, 0), "worker should survive after the launcher exits");
-    childPids.push(workerRecord.pid);
+    recordProcesses();
     const apiFile = join(fixture.outDir, "api.json");
     for (let attempt = 0; attempt < 20 && !existsSync(apiFile); attempt++) {
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
@@ -3835,7 +4049,7 @@ throw
     if (existsSync(apiFile)) {
       const apiRecord = JSON.parse(readFileSync(apiFile, "utf8")) as { pid: number };
       assert.ok(process.kill(apiRecord.pid, 0), "api child should survive after the launcher exits");
-      childPids.push(apiRecord.pid);
+      recordProcesses();
     }
     const runtime = join(fixture.deploy, ".runtime");
     const combined = [
@@ -3844,13 +4058,17 @@ throw
       readFileSync(output.manifestFile, "utf8"),
     ].join("\n");
     assert.equal(combined.includes("do-not-log-this-value"), false);
+  } catch (error) {
+    failure = error;
+  }
+  let survivors: RecordedProcess[] = [];
+  try {
+    recordProcesses();
+    survivors = cleanupProcessesByMarker(fixture.base, [...recorded.values()]);
   } finally {
-    for (const pid of childPids) {
-      try {
-        process.kill(pid);
-      } catch {}
-    }
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
+    unregisterExitCleanup();
     fixture.cleanup();
   }
+  assert.deepEqual(survivors, [], `test processes survived cleanup: ${JSON.stringify(survivors)}`);
+  if (failure) throw failure;
 });

@@ -13,6 +13,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import {
+  cleanupProcessesByMarker,
+  findProcessesByMarker,
+  registerExitCleanup,
+  type RecordedProcess,
+} from "./process-cleanup";
 
 const projectRoot =
   typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
@@ -70,6 +76,14 @@ test(
     const secret = "do-not-log-this-secret";
     let launcherPid: number | null = null;
     let childPid: number | null = null;
+    const recorded = new Map<number, RecordedProcess>();
+    const recordProcesses = () => {
+      for (const item of findProcessesByMarker(childScript)) recorded.set(item.pid, item);
+    };
+    let failure: unknown = null;
+    const unregisterExitCleanup = registerExitCleanup(() => {
+      cleanupProcessesByMarker(childScript, [...recorded.values()]);
+    });
     try {
       spawnSync("powershell.exe", [
         "-NoProfile",
@@ -79,7 +93,7 @@ test(
       ]);
       writeFileSync(
         childScript,
-        `const fs=require("node:fs");console.log("child-started");fs.writeFileSync(process.argv[2],JSON.stringify({pid:process.pid,cwd:process.cwd(),marker:process.env.MM_DETACH_MARK||"",secretLoaded:process.env.MM_DETACH_SECRET===${JSON.stringify(secret)}}));setInterval(()=>{},1000);\n`,
+        `const fs=require("node:fs");console.log("child-started");fs.writeFileSync(process.argv[2],JSON.stringify({pid:process.pid,cwd:process.cwd(),marker:process.env.MM_DETACH_MARK||"",secretLoaded:process.env.MM_DETACH_SECRET===${JSON.stringify(secret)}}));const deadline=Date.now()+90000;setInterval(()=>{if(Date.now()>=deadline)process.exit(0);},500);\n`,
       );
       writeFileSync(
         launcherPath,
@@ -128,6 +142,7 @@ Start-Sleep -Seconds 60
           `${String(error)} launcherLog=${existsSync(launcherLog) ? readFileSync(launcherLog, "utf8") : ""}`,
         );
       }
+      recordProcesses();
       const record = JSON.parse(readFileSync(childOutput, "utf8")) as {
         pid: number;
         cwd: string;
@@ -163,17 +178,14 @@ Start-Sleep -Seconds 60
       }
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 400));
       assert.ok(process.kill(childPid, 0), "detached child should survive launcher tree teardown");
+    } catch (error) {
+      failure = error;
+    }
+    let survivors: RecordedProcess[] = [];
+    try {
+      recordProcesses();
+      survivors = cleanupProcessesByMarker(childScript, [...recorded.values()]);
     } finally {
-      if (!childPid && existsSync(childOutput)) {
-        try {
-          childPid = (JSON.parse(readFileSync(childOutput, "utf8")) as { pid: number }).pid;
-        } catch {}
-      }
-      if (childPid) {
-        try {
-          process.kill(childPid);
-        } catch {}
-      }
       if (launcherPid) {
         try {
           spawnSync("taskkill.exe", ["/PID", String(launcherPid), "/T", "/F"], {
@@ -182,11 +194,14 @@ Start-Sleep -Seconds 60
           });
         } catch {}
       }
+      unregisterExitCleanup();
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
       try {
         rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       } catch {}
     }
+    assert.deepEqual(survivors, [], `test processes survived cleanup: ${JSON.stringify(survivors)}`);
+    if (failure) throw failure;
   },
 );
 
