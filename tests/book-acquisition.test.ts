@@ -418,6 +418,68 @@ function fakeBookState(
         if (Number(params[2]) > step.progress) step.progress_at = new Date();
         step.progress = Number(params[2]);
         step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.progress = Number(params[1]);
+        step.progress_at = new Date();
+        step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set changed=now(),error=null")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set error=$2,changed=now()")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.error = String(params[1]);
+        step.changed = new Date();
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now()")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.state = "downloading";
+        step.progress = Number(params[1]);
+        step.progress_at = new Date();
+        step.changed = new Date();
+        step.error = null;
         return ok([], 1);
       }
       return ok([], 0);
@@ -850,7 +912,7 @@ type BookFixture = {
   request: string;
   asset: { id: string };
   key: string;
-  step: { progress_at: Date; progress: number; state: string };
+  step: { progress_at: Date; progress: number; state: string; changed?: Date; error?: string | null };
 };
 
 function bookJob(plan: BookPlan, fixture: BookFixture): Job {
@@ -864,6 +926,8 @@ function bookJob(plan: BookPlan, fixture: BookFixture): Job {
     started: fixture.step.progress_at,
     progress: fixture.step.progress,
     state: fixture.step.state,
+    ...(fixture.step.changed ? { changed: fixture.step.changed } : {}),
+    error: fixture.step.error ?? null,
   };
 }
 
@@ -873,6 +937,8 @@ function refreshJob(job: Job, fixture: BookFixture): Job {
     started: fixture.step.progress_at,
     progress: fixture.step.progress,
     state: fixture.step.state,
+    ...(fixture.step.changed ? { changed: fixture.step.changed } : {}),
+    error: fixture.step.error ?? null,
   };
 }
 
@@ -2204,6 +2270,147 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
     assert.equal(info.info.Number, 1);
     assert.equal(info.info.Year, 2026);
     assert.equal(info.info.LanguageISO, "en");
+  });
+});
+
+test("book torrent checking uses the shared six-hour progress-based USB stall rule", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0,
+  };
+  await withVirtualFs(files, async () => {
+    qbit.set({ state: "checkingDL", files: [file] });
+    fixture.step.state = "downloading";
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 31 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 31 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+
+    qbit.set({ state: "checkingDL", files: [{ ...file, progress: 0.5 }] });
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 31 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 31 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+    assert.equal(fixture.step.progress, Math.floor(book.length * 0.5));
+
+    qbit.set({ state: "checkingDL", files: [file] });
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    fixture.step.changed = new Date();
+    await assert.rejects(
+      acquisition.transfer(refreshJob(job, fixture), async () => true),
+      /CHECKING_TIMEOUT/,
+    );
+  });
+});
+
+test("book torrents keep owner pause and app-stopped restart behavior", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  await withVirtualFs(files, async () => {
+    fixture.step.state = "downloading";
+    fixture.step.progress = Math.floor(book.length * 0.5);
+    fixture.step.error = null;
+    qbit.set({ state: "stoppedDL", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+    assert.equal(fixture.step.error, "OWNER_PAUSED");
+
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "OWNER_PAUSED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+
+    qbit.set({ state: "downloading", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "OWNER_PAUSED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+    assert.equal(fixture.step.error, null);
+
+    qbit.set({ state: "stoppedDL", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "APP_STOPPED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [
+      ["managed", nyAAHash],
+      ["start", nyAAHash, [0]],
+    ]);
   });
 });
 

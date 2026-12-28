@@ -34,8 +34,17 @@ import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
-import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
-import { ACTIVE_TRANSFER_STATES } from "./staging";
+import {
+  APP_STOPPED,
+  OWNER_PAUSED,
+  PixelDrain,
+  QBittorrent,
+  pixelDrainFetch,
+  qbitStoppedByClient,
+  resume,
+  selectPack,
+} from "./transfer";
+import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
 
 const BOOK_ACTIVE_TRANSFER_STATES = ACTIVE_TRANSFER_STATES.filter((state) => state !== "planned");
 const BOOK_ACTIVE_TRANSFER_SQL = BOOK_ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
@@ -1337,8 +1346,26 @@ export class BookAcquisition {
     db: { query: (sql: string, params?: unknown[]) => Promise<unknown> } = this.state.pool,
   ) {
     await db.query(
-      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,error=null,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
+    );
+  }
+
+  private async markError(job: Job, code: string) {
+    await this.state.pool.query(
+      "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, code, job.request, job.key, job.revision],
+    );
+  }
+
+  private async wait(job: Job, bytes: number, reset: boolean) {
+    await this.state.pool.query(
+      reset
+        ? "update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')"
+        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      reset
+        ? [job.asset, bytes, job.request, job.key, job.revision]
+        : [job.asset, job.request, job.key, job.revision],
     );
   }
 
@@ -1392,6 +1419,34 @@ export class BookAcquisition {
     if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
     const torrentRoot = expected === undefined ? undefined : managedTorrentRoot(t);
     const state = String((t as { state?: unknown } | undefined)?.state ?? "");
+    if (/^(?:checking|moving)/i.test(state)) {
+      let target: Record<string, unknown> | undefined;
+      if (expected !== undefined) {
+        try {
+          target = managedPackFile(files, expected, torrentRoot, maxFileBytes) as unknown as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          target = undefined;
+        }
+      } else target = files[0] as unknown as Record<string, unknown> | undefined;
+      const observed = Math.floor(Number(target?.progress ?? 0) * Number(target?.size ?? 0));
+      const started = new Date(job.started).getTime();
+      const changed = job.changed ? new Date(job.changed).getTime() : started;
+      const now = Date.now();
+      if (observed > job.progress) {
+        await this.wait(job, observed, true);
+        return;
+      }
+      if (now - changed >= LONG_STALL_MS) {
+        await this.wait(job, job.progress, true);
+        return;
+      }
+      if (now - started >= LONG_STALL_MS) throw Error("CHECKING_TIMEOUT");
+      await this.wait(job, job.progress, false);
+      return;
+    }
     if (WAITING.test(state)) {
       if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
@@ -1459,6 +1514,15 @@ export class BookAcquisition {
       return { data, bytes: data.length };
     }
     if (STOPPED.has(state)) {
+      if (qbitStoppedByClient(t)) throw Error("STALLED");
+      const appStartable =
+        job.error === APP_STOPPED ||
+        job.state === "planned" ||
+        (job.state === "staging" && files.length > 0);
+      if (!appStartable) {
+        if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
+        return;
+      }
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const disk = await this.storage.verify();
       capacity(disk.free, file.size * 3);
@@ -1471,7 +1535,8 @@ export class BookAcquisition {
     if (RUNNING.test(state)) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
       const bytes = Math.floor(progress * file.size);
-      if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+      if (job.error !== OWNER_PAUSED && stalled(bytes, job.progress, job.started))
+        throw Error("STALLED");
       await this.mark(job, "downloading", bytes, db);
       return;
     }
