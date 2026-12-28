@@ -510,6 +510,7 @@ class MemoryDB {
               progress_at: step.progress_at,
               revision: step.revision,
               error: step.error,
+              changed: step.changed,
               phase: search.phase,
               expired: search.expires <= Date.now(),
               attempt: search.attempt,
@@ -1807,6 +1808,46 @@ test("staging waiting states stall on progress_at and tolerate rising checking p
   assert.equal(step.error, null);
   assert.equal(step.progress, 3000);
   assert.ok(step.progress_at > Date.now() - minute);
+});
+
+test("staging running downloads stall on progress_at but tolerate app downtime and clock jumps", async () => {
+  const minute = 60 * 1000;
+  const start = async (name: string) => {
+    const db = new MemoryDB();
+    await stageAuthorized(db, name);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.ready([video(0, { progress: 0.5 })], "downloading");
+    await staging.reconcile();
+    assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+    return { db, qb, staging, step: db.steps.get(ASSET)! };
+  };
+  {
+    const { staging, step } = await start("running-stall");
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed);
+    assert.equal(step.error, "STALLED");
+  }
+  for (const label of ["app-off", "clock-jump"]) {
+    const { qb, staging, step } = await start("running-" + label);
+    step.progress_at = Date.now() - 7 * 60 * minute;
+    step.changed = Date.now() - 7 * 60 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.downloading, label);
+    assert.equal(step.error, null, label);
+    assert.ok(step.progress_at > Date.now() - minute, label);
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    qb.setFiles([video(0, { progress: 0.6 })]);
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.downloading, label);
+    assert.equal(step.progress, 3000, label);
+    assert.ok(step.progress_at > Date.now() - minute, label);
+  }
 });
 
 test("staging tolerates additive trust, approve, pack and acquire changes but stops on cancel", async () => {

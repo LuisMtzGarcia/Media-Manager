@@ -292,6 +292,7 @@ type StagingRow = {
   progress_at: Date | string | number;
   revision: number;
   error: string | null;
+  changed: Date | string | number;
   phase: string;
   expired: boolean;
   attempt: number;
@@ -331,6 +332,16 @@ export function stagingStalled(
       : typeof progressAt === "number"
         ? progressAt
         : Date.parse(progressAt);
+  return Number.isFinite(since) && now - since >= limitMs;
+}
+
+function stagingDowntime(changed: Date | string | number, limitMs: number, now = Date.now()) {
+  const since =
+    changed instanceof Date
+      ? changed.getTime()
+      : typeof changed === "number"
+        ? changed
+        : Date.parse(changed);
   return Number.isFinite(since) && now - since >= limitMs;
 }
 
@@ -530,6 +541,10 @@ export class Staging {
         return;
       }
       const limit = /^(?:checking|moving)/i.test(tstate) ? LONG_STALL_MS : STALL_MS;
+      if (stagingDowntime(row.changed, limit)) {
+        await this.updateWaitingProgress(row, Number(row.progress));
+        return;
+      }
       if (stagingStalled(row.progress_at, limit)) throw Error("STALLED");
       await this.setActiveError(row, null);
       return;
@@ -642,6 +657,15 @@ export class Staging {
         return;
       }
       if (RUNNING.test(tstate)) {
+        if (bytes > Number(row.progress)) {
+          await this.updateProgress(row, bytes);
+          return;
+        }
+        if (stagingDowntime(row.changed, STALL_MS)) {
+          await this.updateWaitingProgress(row, Number(row.progress));
+          return;
+        }
+        if (stagingStalled(row.progress_at, STALL_MS)) throw Error("STALLED");
         await this.updateProgress(row, bytes);
         return;
       }
@@ -653,7 +677,7 @@ export class Staging {
   async reconcile() {
     const rows = (
       await this.state.pool.query(
-        `select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,
+        `select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,a.changed,
                 s.phase,s.expires<=now() expired,s.attempt,s.revision as srevision,r.units,r.actor,
                 r.title,r.season,ast.unit,t.data->>'kind' as kind,
                 t.data->>'retired' as retired,t.data->>'generated' as generated,
