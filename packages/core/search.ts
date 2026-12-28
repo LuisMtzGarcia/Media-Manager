@@ -61,6 +61,21 @@ export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
 }
+// A requested unit is verified only by its own available hash and matching
+// source row, or (for collection-covered children) by an available parent with
+// a non-null hash and matching source row. Never copy the parent hash.
+const VERIFIED_UNIT_SQL = `exists(
+  select 1 from assets a
+  where a.title=r.title and a.season=r.season and a.unit=u
+    and a.state='available'
+    and (
+      (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
+      or (a.covered_by is not null and exists(
+            select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
+            where p.id=a.covered_by and p.state='available' and p.hash is not null
+          ))
+    )
+)`;
 export class Searches {
   constructor(
     readonly state: State,
@@ -102,13 +117,8 @@ export class Searches {
              and cardinality(array(select distinct u from unnest(r.units) u))>0
              and not exists(
                select 1 from unnest(r.units) u
-               where not exists(
-                 select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u
-                   and a.state='available' and a.hash is not null
-                   and (exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash)
-                        or exists(select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
-                                  where p.id=a.covered_by and p.state='available' and p.hash is not null))
-               ))
+               where not (${VERIFIED_UNIT_SQL})
+             )
              and not exists(select 1 from acquisition_steps a where a.request=s.request
                and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
              and not exists(select 1 from post_transfers pt where pt.request=s.request

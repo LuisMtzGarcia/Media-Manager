@@ -457,6 +457,118 @@ test("hash ownership busy checks include active staging states and ignore bound 
   }
 });
 
+test("search reconcile accepts covered units only through a verified available parent", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      units: number[];
+      parent: { state: string; hash?: string | null; source?: "match" | "wrong" | "none" };
+      child: { state: string; hash?: string | null; covered?: boolean };
+      step?: { state: string };
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [id, title, `{${opts.units.join(",")}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,'processing',true,now()-interval '1 hour',now()+interval '30 days')",
+        [id],
+      );
+      const parentId = crypto.randomUUID();
+      const parentHash = opts.parent.hash === undefined ? title + "-parent" : opts.parent.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,1,$3,$4)",
+        [parentId, title, opts.parent.state, parentHash],
+      );
+      if (opts.parent.source && opts.parent.source !== "none" && parentHash)
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [parentId, opts.parent.source === "match" ? parentHash : "wrong-" + parentHash],
+        );
+      const childId = crypto.randomUUID();
+      const childHash = opts.child.hash === undefined ? title + "-child" : opts.child.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash,covered_by) values($1,$2,1,2,$3,$4,$5)",
+        [childId, title, opts.child.state, childHash, opts.child.covered === false ? null : parentId],
+      );
+      if (opts.step) {
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+          [id],
+        );
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+          [childId, id, opts.step.state],
+        );
+      }
+      return id;
+    };
+    const readyParent = { state: "available", source: "match" as const };
+    const coveredChild = { state: "available", hash: null, covered: true };
+    const both = await mk({ units: [1, 2], parent: readyParent, child: coveredChild });
+    const childOnly = await mk({ units: [2], parent: readyParent, child: coveredChild });
+    const parentHeld = await mk({
+      units: [2],
+      parent: { state: "held", source: "match" },
+      child: coveredChild,
+    });
+    const parentNoHash = await mk({
+      units: [2],
+      parent: { state: "available", hash: null, source: "none" },
+      child: coveredChild,
+    });
+    const parentWrongSource = await mk({
+      units: [2],
+      parent: { state: "available", source: "wrong" },
+      child: coveredChild,
+    });
+    const childHeld = await mk({
+      units: [2],
+      parent: readyParent,
+      child: { state: "held", hash: null, covered: true },
+    });
+    const failedStep = await mk({
+      units: [2],
+      parent: readyParent,
+      child: coveredChild,
+      step: { state: "failed" },
+    });
+    const activeStep = await mk({
+      units: [2],
+      parent: readyParent,
+      child: coveredChild,
+      step: { state: "planned" },
+    });
+    const s = new Searches(state, undefined as never);
+    const completed = await s.reconcile();
+    assert.equal(completed, 3);
+    for (const id of [both, childOnly, failedStep])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
+          .phase,
+        "complete",
+      );
+    for (const id of [parentHeld, parentNoHash, parentWrongSource, childHeld, activeStep])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
+          .phase,
+        "processing",
+      );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
 test("terminal staging steps do not block search retry while active and owner-stopped steps do", async () => {
   const parent = new State(),
     schema = "test_" + crypto.randomUUID().replaceAll("-", "");
