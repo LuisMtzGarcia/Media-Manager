@@ -2501,14 +2501,17 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
     assert.equal(source.includes(forbidden), false, `Unexpected reference: ${forbidden}`);
   }
   const startSource = readFileSync(startPath, "utf8");
+  const recoverySource = readFileSync(recoveryPath, "utf8");
   assert.match(startSource, /Get-RecoveryDeploymentLaunchIdentity/);
-  assert.match(startSource, /Get-RecoveryDeploymentRoleConflict/);
-  assert.match(startSource, /-Transition/);
+  assert.match(startSource, /Assert-RecoveryDeploymentRoleAvailable/);
+  assert.match(startSource, /Refusing to build into a pinned snapshot/);
+  assert.match(startSource, /-ProcessMatcher \$Matcher/);
+  assert.match(recoverySource, /-Transition/);
   assert.match(startSource, /-Arguments \$apiLaunchIdentity\.LaunchArguments/);
   assert.match(startSource, /-Arguments \$workerLaunchIdentity\.LaunchArguments/);
-  assert.match(startSource, /different executable/);
+  assert.match(recoverySource, /different executable/);
   assert.match(
-    startSource,
+    recoverySource,
     /ambiguous \$\{?\w*\}? deployment arguments|ambiguous .* deployment arguments/,
   );
   const script = `${driverPrefix()}
@@ -3303,6 +3306,109 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.equal(result.alternate?.id, 13);
   assert.equal(result.ambiguous?.code, "Ambiguous");
   assert.equal(result.ambiguous?.id, 14);
+});
+
+test("task ownership accepts short usernames and sibling snapshot scripts while rejecting foreign tasks", () => {
+  const fixture = defaultFixture();
+  const body = `
+$definition=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.ServiceSupervision' -UserId 'TEST\\owner' -Adapters $adapters
+function New-Task([string]$arguments,[string]$userId,[string]$execute){
+  return [pscustomobject]@{
+    TaskName=$definition.TaskName
+    Actions=@([pscustomobject]@{ Execute=$execute; Arguments=$arguments; WorkingDirectory=$definition.WorkingDirectory })
+    Principal=[pscustomobject]@{ UserId=$userId; LogonType='Interactive'; RunLevel='Limited' }
+    Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=$definition.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=$definition.ExpectedTrigger.RepetitionDurationSeconds })
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    Enabled=$true
+    State='Ready'
+  }
+}
+$shortUser=New-Task $definition.Arguments 'owner' $definition.Executable
+$oldScript=Join-Path (Join-Path $root '.data\\deploy-old') 'scripts\\service-supervisor.ps1'
+$oldArgs=$definition.Arguments.Replace((Join-Path (Join-Path $root 'scripts') 'service-supervisor.ps1'),$oldScript)
+$oldSnapshot=New-Task $oldArgs 'owner' $definition.Executable
+$otherRoot=New-Task ($definition.Arguments.Replace((Join-Path (Join-Path $root 'scripts') 'service-supervisor.ps1'),'C:\\other\\scripts\\service-supervisor.ps1')) 'owner' $definition.Executable
+$spoofed=New-Task ('/c echo "'+(Join-Path (Join-Path $root 'scripts') 'service-supervisor.ps1')+'"') 'owner' 'C:\\Windows\\System32\\cmd.exe'
+$foreignUser=New-Task $definition.Arguments 'OTHER\\owner' $definition.Executable
+$out=[ordered]@{
+  shortOwned=(Test-ServiceSupervisionTaskOwned -Existing $shortUser -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $adapters)
+  shortMatch=(Test-ServiceSupervisionTaskMatch -Existing $shortUser -Definition $definition)
+  oldOwned=(Test-ServiceSupervisionTaskOwned -Existing $oldSnapshot -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $adapters)
+  oldMatch=(Test-ServiceSupervisionTaskMatch -Existing $oldSnapshot -Definition $definition)
+  otherOwned=(Test-ServiceSupervisionTaskOwned -Existing $otherRoot -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $adapters)
+  spoofedOwned=(Test-ServiceSupervisionTaskOwned -Existing $spoofed -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $adapters)
+  foreignOwned=(Test-ServiceSupervisionTaskOwned -Existing $foreignUser -DeploymentRoot $root -ExpectedUserId 'TEST\\owner' -Adapters $adapters)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as Record<string, boolean>;
+  assert.equal(raw.shortOwned, true);
+  assert.equal(raw.shortMatch, true);
+  assert.equal(raw.oldOwned, true);
+  assert.equal(raw.oldMatch, false);
+  assert.equal(raw.otherOwned, false);
+  assert.equal(raw.spoofedOwned, false);
+  assert.equal(raw.foreignOwned, false);
+});
+
+test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {
+  const fixture = defaultFixture({
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+      { id: 103, path: memoryNode, commandLine: `"${memoryNode}" --env-file="C:\\other\\.env" "C:\\other\\dist\\apps\\manager\\main.js" worker` },
+      { id: 104, path: memoryNode, commandLine: `"${memoryNode}" ${legacyWorkerArgs}` },
+      { id: 105, path: "C:\\other\\node.exe", commandLine: `C:\\other\\node.exe ${workerArgs}` },
+    ],
+  });
+  const body = `
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{
+  status=[string]$result.Status
+  stopped=@($result.Stopped | ForEach-Object { [ordered]@{ role=[string]$_.Role; pid=[int]$_.ProcessId } })
+  preserved=@($result.Preserved | ForEach-Object { [ordered]@{ role=[string]$_.Role; pid=[int]$_.ProcessId } })
+  actions=@($state.actions)
+  processes=@($state.processes | ForEach-Object { [int]$_.Id })
+  lockCalls=@($state.lockCalls)
+  lockExits=[int]$state.lockExits
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    status: string;
+    stopped: { role: string; pid: number }[];
+    preserved: { role: string; pid: number }[];
+    actions: string[];
+    processes: number[];
+    lockCalls: string[];
+    lockExits: number;
+  };
+  assert.equal(raw.status, "Stopped");
+  assert.deepEqual(raw.stopped, [
+    { role: "api", pid: 101 },
+    { role: "worker", pid: 102 },
+  ]);
+  assert.deepEqual(raw.preserved, []);
+  assert.deepEqual(raw.actions, ["stop:101", "stop:102"]);
+  assert.deepEqual(raw.processes, [103, 104, 105]);
+  assert.deepEqual(raw.lockCalls, ["ServiceSupervision:30000", "startup:0"]);
+  assert.equal(raw.lockExits, 2);
+});
+
+test("explicit snapshot root without a pinned manifest fails closed", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    const script = `${driverPrefix()}
+$deploy=${psQuote(fixture.deploy)}
+$errorText=$null
+try{ $null=Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot $deploy }catch{ $errorText=[string]$_.Exception.Message }
+Write-Output ('RESULT:' + (ConvertTo-Json @{ error=$errorText } -Compress))
+`;
+    const raw = JSON.parse(runPowerShell(script)) as { error: string | null };
+    assert.match(raw.error ?? "", /Deployment manifest missing for snapshot root/);
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 test("real disposable worker survives supervisor launcher with exact pwsh from minimal PATH and pinned cwd", { skip: !isWindows }, async () => {

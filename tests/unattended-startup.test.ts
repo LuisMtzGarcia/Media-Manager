@@ -708,6 +708,31 @@ Write-Output ('RESULT:' + (ConvertTo-Json $results -Compress -Depth 10))
   assert.deepEqual(output.idle, { status: "NotRunning", stopped: false });
 });
 
+test("unattended task ownership rejects spoofed actions and accepts sibling snapshot scripts", () => {
+  const script = `${driverPrefix()}
+$root='C:\\__mm_unattended_memory__\\repo'
+$scriptPath=Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'
+$good=[pscustomobject]@{ Execute='C:\\tools\\pwsh.exe'; Arguments='-NoLogo -File "'+$scriptPath+'" -Run'; WorkingDirectory=$root }
+$spoof=[pscustomobject]@{ Execute='C:\\Windows\\System32\\cmd.exe'; Arguments='/c echo "'+$scriptPath+'"'; WorkingDirectory=$root }
+$command=[pscustomobject]@{ Execute='C:\\tools\\pwsh.exe'; Arguments='-Command "'+$scriptPath+'"'; WorkingDirectory=$root }
+$snapshotRoot=Join-Path $root '.data\\deploy-old'
+$snapshotScript=Join-Path (Join-Path $snapshotRoot 'scripts') 'unattended-startup.ps1'
+$snapshot=[pscustomobject]@{ Execute='C:\\tools\\pwsh.exe'; Arguments='-NoLogo -File "'+$snapshotScript+'" -Run'; WorkingDirectory=$snapshotRoot }
+$out=[ordered]@{
+  good=(Test-UnattendedStartupTaskOwned -Existing $good -RepositoryRoot $root)
+  spoof=(Test-UnattendedStartupTaskOwned -Existing $spoof -RepositoryRoot $root)
+  command=(Test-UnattendedStartupTaskOwned -Existing $command -RepositoryRoot $root)
+  snapshot=(Test-UnattendedStartupTaskOwned -Existing $snapshot -RepositoryRoot $snapshotRoot)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+  const output = JSON.parse(runPowerShell(script)) as Record<string, boolean>;
+  assert.equal(output.good, true);
+  assert.equal(output.spoof, false);
+  assert.equal(output.command, false);
+  assert.equal(output.snapshot, true);
+});
+
 test("start.ps1 verifies the volume first, serializes startup and gates the LAN relay", () => {
   const start = readFileSync(startPath, "utf8");
   assert.match(start, /\[switch\]\$IncludeKomgaRelay/);

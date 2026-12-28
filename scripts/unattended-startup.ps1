@@ -89,11 +89,32 @@ function Get-UnattendedStartupDefinition {
 function Test-UnattendedStartupTaskOwned {
     param($Existing,[Parameter(Mandatory=$true)][string]$RepositoryRoot)
     if($null -eq $Existing){return $false}
+    $actions=Get-RecoveryField $Existing 'Actions'
+    $execute=[string](Get-RecoveryField $Existing 'Execute')
     $arguments=[string](Get-RecoveryField $Existing 'Arguments')
-    if([string]::IsNullOrWhiteSpace($arguments)){return $false}
+    if($null -ne $actions){
+        $list=@($actions | Where-Object { $null -ne $_ })
+        if($list.Count -ne 1){return $false}
+        $execute=[string](Get-RecoveryField $list[0] 'Execute')
+        $arguments=[string](Get-RecoveryField $list[0] 'Arguments')
+    }
+    if([string]::IsNullOrWhiteSpace($execute) -or [string]::IsNullOrWhiteSpace($arguments)){return $false}
+    $leaf=[IO.Path]::GetFileName($execute)
+    if($leaf -ine 'pwsh.exe' -and $leaf -ine 'powershell.exe'){return $false}
     $root=$RepositoryRoot.TrimEnd([char[]]@('\','/'))
     $scriptPath=Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'
-    return ($arguments.IndexOf($scriptPath,[StringComparison]::OrdinalIgnoreCase) -ge 0)
+    if(Test-RecoveryScriptInvocation -Arguments $arguments -ScriptPath $scriptPath){return $true}
+    $resourceRoot=$null
+    try{$resourceRoot=Get-RecoveryResourceRoot -RepositoryRoot $root}catch{
+        $canonical=Get-RecoveryCanonicalPathOrFull $root
+        $parent=[IO.Path]::GetDirectoryName($canonical)
+        if(-not [string]::IsNullOrEmpty($parent) -and [IO.Path]::GetFileName($parent) -ieq '.data'){$resourceRoot=[IO.Path]::GetDirectoryName($parent)}else{$resourceRoot=$canonical}
+    }
+    if(-not (Test-RecoveryPathEqual $resourceRoot $root)){
+        $resourceScript=Join-Path (Join-Path $resourceRoot 'scripts') 'unattended-startup.ps1'
+        if(Test-RecoveryScriptInvocation -Arguments $arguments -ScriptPath $resourceScript){return $true}
+    }
+    return $false
 }
 
 function Test-UnattendedStartupTaskMatch {

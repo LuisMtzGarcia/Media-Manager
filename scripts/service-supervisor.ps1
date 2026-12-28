@@ -920,6 +920,49 @@ function Get-ServiceSupervisionTaskDefinition {
     }
 }
 
+function Get-ServiceSupervisionInvokedScriptPath {
+    param([AllowNull()][AllowEmptyString()][string]$Arguments)
+    if([string]::IsNullOrWhiteSpace($Arguments)){return $null}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $Arguments)
+    $fileIndex=-1
+    for($index=0;$index -lt $tokens.Count;$index++){
+        $token=[string]$tokens[$index]
+        if($token -ieq '-Command' -or $token -ieq '-EncodedCommand' -or $token -ieq '-c'){return $null}
+        if($token -ieq '-File'){
+            if($fileIndex -ge 0){return $null}
+            $fileIndex=$index
+        }
+    }
+    if($fileIndex -lt 0 -or ($fileIndex+1) -ge $tokens.Count){return $null}
+    return [string]$tokens[$fileIndex+1]
+}
+
+function Test-ServiceSupervisionTaskScriptOwned {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ScriptPath,
+        [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot
+    )
+    if([string]::IsNullOrWhiteSpace($ScriptPath)){return $false}
+    $resourceRoot=$null
+    try{$resourceRoot=Get-ServiceSupervisionResourceRoot -DeploymentRoot $DeploymentRoot}catch{
+        $canonical=Get-RecoveryCanonicalPathOrFull $DeploymentRoot
+        $parent=[IO.Path]::GetDirectoryName($canonical)
+        if(-not [string]::IsNullOrEmpty($parent) -and [IO.Path]::GetFileName($parent) -ieq '.data'){$resourceRoot=[IO.Path]::GetDirectoryName($parent)}else{$resourceRoot=$canonical}
+    }
+    $expectedRootScript=Join-Path (Join-Path $resourceRoot 'scripts') 'service-supervisor.ps1'
+    if(Test-RecoveryPathEqual $ScriptPath $expectedRootScript){return $true}
+    $canonical=Get-RecoveryCanonicalPathOrFull $ScriptPath
+    $rootPrefix=$resourceRoot.TrimEnd([char[]]@('\','/'))+[IO.Path]::DirectorySeparatorChar
+    if(-not $canonical.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)){return $false}
+    $relative=$canonical.Substring($rootPrefix.Length).Replace('\','/')
+    $segments=$relative.Split('/')
+    if($segments.Length -ne 4){return $false}
+    if($segments[0] -ine '.data'){return $false}
+    if($segments[1] -notmatch '^deploy-'){return $false}
+    if($segments[2] -ine 'scripts'){return $false}
+    return ($segments[3] -ieq 'service-supervisor.ps1')
+}
+
 function Test-ServiceSupervisionTaskOwned {
     param(
         $Existing,
@@ -936,13 +979,15 @@ function Test-ServiceSupervisionTaskOwned {
     $execute=[string](Get-RecoveryField $action 'Execute')
     if(-not (Test-RecoveryPathEqual $execute $config.PowerShellPath)){return $false}
     $arguments=[string](Get-RecoveryField $action 'Arguments')
-    if(-not (Test-ServiceSupervisionScriptInvocation -Arguments $arguments -ScriptPath $config.ScriptPath)){return $false}
+    $invoked=Get-ServiceSupervisionInvokedScriptPath -Arguments $arguments
+    if($null -eq $invoked){return $false}
+    if(-not (Test-ServiceSupervisionTaskScriptOwned -ScriptPath $invoked -DeploymentRoot $DeploymentRoot)){return $false}
     $principal=Get-RecoveryField $Existing 'Principal'
     if($null -eq $principal){return $false}
     $userId=$ExpectedUserId
     if([string]::IsNullOrWhiteSpace($userId)){$userId=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters}
     if([string]::IsNullOrWhiteSpace($userId)){return $false}
-    if(-not [string]::Equals([string](Get-RecoveryField $principal 'UserId'),$userId,[StringComparison]::OrdinalIgnoreCase)){return $false}
+    if(-not (Test-RecoveryUserIdEqual ([string](Get-RecoveryField $principal 'UserId')) $userId)){return $false}
     if(-not [string]::Equals([string](Get-RecoveryField $principal 'LogonType'),'Interactive',[StringComparison]::OrdinalIgnoreCase)){return $false}
     if(-not [string]::Equals([string](Get-RecoveryField $principal 'RunLevel'),'Limited',[StringComparison]::OrdinalIgnoreCase)){return $false}
     return $true
@@ -959,7 +1004,7 @@ function Test-ServiceSupervisionTaskMatch {
     if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $action 'WorkingDirectory')) ([string]$Definition.WorkingDirectory))){return $false}
     $principal=Get-RecoveryField $Existing 'Principal'
     if($null -eq $principal){return $false}
-    if(-not [string]::Equals([string](Get-RecoveryField $principal 'UserId'),[string]$Definition.Principal.UserId,[StringComparison]::OrdinalIgnoreCase)){return $false}
+    if(-not (Test-RecoveryUserIdEqual ([string](Get-RecoveryField $principal 'UserId')) ([string]$Definition.Principal.UserId))){return $false}
     if(-not [string]::Equals([string](Get-RecoveryField $principal 'LogonType'),'Interactive',[StringComparison]::OrdinalIgnoreCase)){return $false}
     if(-not [string]::Equals([string](Get-RecoveryField $principal 'RunLevel'),'Limited',[StringComparison]::OrdinalIgnoreCase)){return $false}
     if((Get-RecoveryField $Existing 'Enabled') -ne $true){return $false}
@@ -2077,6 +2122,75 @@ function Invoke-ServiceSupervisionTransition {
     }
 }
 
+function Invoke-ServiceSupervisionStopManaged {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
+        [int]$StartupLockTimeoutMilliseconds=1000,
+        [hashtable]$Adapters=@{}
+    )
+    if($StartupLockTimeoutMilliseconds -lt 0 -or $StartupLockTimeoutMilliseconds -gt 60000){throw 'StartupLockTimeoutMilliseconds must be between 0 and 60000'}
+    $root=Resolve-ServiceSupervisionDeploymentRoot -DeploymentRoot $DeploymentRoot -Adapters $Adapters
+    $deployment=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $Adapters
+    $root=$deployment.DeploymentRoot
+    $config=$deployment.Configuration
+    $enterLock=Get-RecoveryAdapter $Adapters 'EnterLock' { param($name,$timeout) Enter-RecoveryLock -Name $name -TimeoutMilliseconds $timeout }
+    $exitLock=Get-RecoveryAdapter $Adapters 'ExitLock' { param($mutex) Exit-RecoveryLock -Mutex $mutex }
+    $supervisorLock=& $enterLock 'ServiceSupervision' 30000
+    if($null -eq $supervisorLock){throw 'Service supervision is busy; stop was not started'}
+    try{
+        $startupLock=& $enterLock 'startup' $StartupLockTimeoutMilliseconds
+        if($null -eq $startupLock){throw 'Another Media Manager startup is in progress; stop was not started'}
+        try{
+            $findProcesses=Get-RecoveryAdapter $Adapters 'FindProcesses' ${function:Get-RecoveryNativeCandidateProcesses}
+            $candidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
+            $stopped=@()
+            $preserved=@()
+            $roles=@(
+                [pscustomobject]@{ Name='api'; LaunchArguments=$config.ApiArguments; PidFile=$config.ApiPidFile },
+                [pscustomobject]@{ Name='worker'; LaunchArguments=$config.WorkerArguments; PidFile=$config.WorkerPidFile }
+            )
+            foreach($role in $roles){
+                $launchArguments=[string]$role.LaunchArguments
+                $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $launchArguments }).GetNewClosure()
+                $processIds=@()
+                foreach($candidate in $candidates){
+                    $candidatePath=[string](Get-RecoveryField $candidate 'Path')
+                    if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
+                    if(-not (Test-RecoveryPathEqual $candidatePath $config.NodePath)){continue}
+                    $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
+                    if(-not (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $launchArguments)){continue}
+                    $candidateId=[int](Get-RecoveryField $candidate 'Id')
+                    if($processIds -notcontains $candidateId){$processIds+=$candidateId}
+                }
+                foreach($processId in $processIds){
+                    $stop=Stop-RecoveryService -ProcessId $processId -PidFile $role.PidFile -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Adapters $Adapters -Matcher $matcher
+                    if(-not $stop.Gone){
+                        throw "$($role.Name) process $processId could not be stopped safely; preserving existing process"
+                    }
+                    if($stop.Stopped){
+                        $stopped+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=[int]$processId; Status='Stopped' }
+                    }else{
+                        $preserved+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=[int]$processId; Status='Preserved' }
+                    }
+                }
+            }
+            $status='NotRunning'
+            if($stopped.Count -gt 0){$status='Stopped'}
+            return [pscustomobject]@{
+                Status=$status
+                DeploymentRoot=$root
+                Stopped=@($stopped)
+                Preserved=@($preserved)
+            }
+        }finally{
+            & $exitLock $startupLock
+        }
+    }finally{
+        & $exitLock $supervisorLock
+    }
+}
+
 function Invoke-ServiceSupervisionMain {
     param(
         [switch]$Install,
@@ -2087,6 +2201,7 @@ function Invoke-ServiceSupervisionMain {
         [switch]$Resume,
         [switch]$PinDeployment,
         [switch]$Transition,
+        [switch]$StopManaged,
         [string]$DeploymentRoot=$null,
         [int]$IntervalMinutes=2,
         [int]$WaitForVolumeSeconds=0,
@@ -2099,10 +2214,10 @@ function Invoke-ServiceSupervisionMain {
     )
     if([string]::IsNullOrWhiteSpace($DeploymentRoot)){throw 'DeploymentRoot is required (for example -DeploymentRoot "C:\path\to\Media Manager").'}
     $actionCount=0
-    foreach($flag in @($Install,$Uninstall,$Status,$Run,$Pause,$Resume,$PinDeployment,$Transition)){
+    foreach($flag in @($Install,$Uninstall,$Status,$Run,$Pause,$Resume,$PinDeployment,$Transition,$StopManaged)){
         if([bool]$flag){$actionCount++}
     }
-    if($actionCount -gt 1){throw 'Choose only one of -Install, -Uninstall, -Status, -Run, -Pause, -Resume, -PinDeployment or -Transition.'}
+    if($actionCount -gt 1){throw 'Choose only one of -Install, -Uninstall, -Status, -Run, -Pause, -Resume, -PinDeployment, -Transition or -StopManaged.'}
     if($actionCount -eq 0){$Status=$true}
     if($Status){
         $info=Get-ServiceSupervisionStatus -DeploymentRoot $DeploymentRoot -TaskName $TaskName
@@ -2142,6 +2257,13 @@ function Invoke-ServiceSupervisionMain {
         Write-Output ("Service supervision transition: "+$result.Status+" ("+($ids -join ', ')+")")
         return
     }
+    if($StopManaged){
+        $result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $DeploymentRoot -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds
+        $ids=@()
+        foreach($item in @($result.Stopped)){$ids+=([string]$item.Role+':'+[int]$item.ProcessId)}
+        Write-Output ("Service supervision stop: "+$result.Status+" ("+($ids -join ', ')+")")
+        return
+    }
     if($Install){
         $result=Register-ServiceSupervisionTask -DeploymentRoot $DeploymentRoot -TaskName $TaskName -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
         Write-Output ("Service supervision task '"+$result.TaskName+"': "+$result.Status)
@@ -2169,5 +2291,5 @@ function Invoke-ServiceSupervisionMain {
 }
 
 if($MyInvocation.InvocationName -ne '.'){
-    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -DeploymentRoot $DeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
+    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -StopManaged:$StopManaged -DeploymentRoot $DeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
 }

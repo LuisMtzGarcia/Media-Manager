@@ -305,7 +305,7 @@ function Resolve-RecoveryPinnedSnapshotRoot {
             if($null -eq $validated){throw "Pinned deployment manifest is invalid for snapshot root: $requested"}
             return $validated
         }
-        return $requested
+        throw "Deployment manifest missing for snapshot root: $requested; run scripts\service-supervisor.ps1 -PinDeployment -DeploymentRoot `"$requested`" first"
     }
     $validCandidates=@()
     $rejectedSnapshots=0
@@ -367,6 +367,37 @@ function Test-RecoveryPathEqual {
         return [string]::Equals($left,$right,[StringComparison]::OrdinalIgnoreCase)
     }
     return [string]::Equals($left,$right,[StringComparison]::Ordinal)
+}
+
+function Test-RecoveryUserIdEqual {
+    param([AllowNull()][AllowEmptyString()][string]$Actual,[AllowNull()][AllowEmptyString()][string]$Expected)
+    if([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Expected)){return $false}
+    $left=$Actual.Trim()
+    $right=$Expected.Trim()
+    if([string]::Equals($left,$right,[StringComparison]::OrdinalIgnoreCase)){return $true}
+    $leftSlash=$left.LastIndexOf('\')
+    $rightSlash=$right.LastIndexOf('\')
+    if($leftSlash -ge 0 -and $rightSlash -ge 0){return $false}
+    $leftLeaf=if($leftSlash -ge 0){$left.Substring($leftSlash+1)}else{$left}
+    $rightLeaf=if($rightSlash -ge 0){$right.Substring($rightSlash+1)}else{$right}
+    return [string]::Equals($leftLeaf,$rightLeaf,[StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-RecoveryScriptInvocation {
+    param([AllowNull()][AllowEmptyString()][string]$Arguments,[Parameter(Mandatory=$true)][string]$ScriptPath)
+    if([string]::IsNullOrWhiteSpace($Arguments)){return $false}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $Arguments)
+    $fileIndex=-1
+    for($index=0;$index -lt $tokens.Count;$index++){
+        $token=[string]$tokens[$index]
+        if($token -ieq '-Command' -or $token -ieq '-EncodedCommand' -or $token -ieq '-c'){return $false}
+        if($token -ieq '-File'){
+            if($fileIndex -ge 0){return $false}
+            $fileIndex=$index
+        }
+    }
+    if($fileIndex -lt 0 -or ($fileIndex+1) -ge $tokens.Count){return $false}
+    return (Test-RecoveryPathEqual ([string]$tokens[$fileIndex+1]) $ScriptPath)
 }
 
 function Get-RecoveryCommandLineTokens {
@@ -476,6 +507,30 @@ function Get-RecoveryDeploymentRoleConflict {
         }
     }
     return $null
+}
+
+function Assert-RecoveryDeploymentRoleAvailable {
+    param(
+        $Candidates,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [Parameter(Mandatory=$true)][string]$EntryPath,
+        [Parameter(Mandatory=$true)][string]$Role,
+        [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [Parameter(Mandatory=$true)][string]$LegacyArguments,
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot
+    )
+    $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $Candidates -ExpectedPath $ExpectedPath -EntryPath $EntryPath -Role $Role -LaunchArguments $LaunchArguments -LegacyArguments $LegacyArguments
+    if($null -eq $conflict){return}
+    if($conflict.Code -eq 'Legacy'){
+        throw ("Legacy relative-entry {0} process found ({1}); pause supervision and run scripts\service-supervisor.ps1 -DeploymentRoot `"{2}`" -Transition during maintenance before starting." -f $Role,$conflict.ProcessId,$DeploymentRoot)
+    }
+    if($conflict.Code -eq 'DifferentExecutable'){
+        throw "Process $($conflict.ProcessId) runs the $Role deployment entry with a different executable; preserving it and refusing to start a duplicate."
+    }
+    if($conflict.Code -eq 'Ambiguous'){
+        throw "Process $($conflict.ProcessId) has ambiguous $Role deployment arguments; preserving it and refusing to start a duplicate."
+    }
+    throw "Process $($conflict.ProcessId) runs $Role for a conflicting deployment root; preserving it and refusing to start a duplicate."
 }
 
 function Test-RecoveryProcessIdentity {

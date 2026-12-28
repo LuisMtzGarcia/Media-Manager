@@ -1164,6 +1164,49 @@ Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
   assert.match(output.invalid[1], /IntervalSeconds must be at least 1/);
 });
 
+test("user identity, script invocation and role availability helpers reject spoofed or conflicting processes", () => {
+  const script = `${driverPrefix()}
+$node='C:\\repo\\.tools\\node-v24.24.0-win-x64\\node.exe'
+$entry='C:\\repo\\dist\\apps\\manager\\main.js'
+$launch='--env-file="C:\\repo\\.env" "C:\\repo\\dist\\apps\\manager\\main.js" worker'
+$legacy='--env-file=.env dist/apps/manager/main.js worker'
+$out=[ordered]@{}
+$out.userShort=(Test-RecoveryUserIdEqual 'Luis Martinez' 'DESKTOP-J9JA7C3\\Luis Martinez')
+$out.userOther=(Test-RecoveryUserIdEqual 'OTHER\\Luis Martinez' 'DESKTOP-J9JA7C3\\Luis Martinez')
+$out.userExact=(Test-RecoveryUserIdEqual 'TEST\\owner' 'test\\OWNER')
+$out.scriptOk=(Test-RecoveryScriptInvocation -Arguments '-NoLogo -File "C:\\repo\\scripts\\service-supervisor.ps1" -Run' -ScriptPath 'C:\\repo\\scripts\\service-supervisor.ps1')
+$out.scriptEcho=(Test-RecoveryScriptInvocation -Arguments 'cmd /c echo "C:\\repo\\scripts\\service-supervisor.ps1"' -ScriptPath 'C:\\repo\\scripts\\service-supervisor.ps1')
+$out.scriptCommand=(Test-RecoveryScriptInvocation -Arguments '-Command "C:\\repo\\scripts\\service-supervisor.ps1"' -ScriptPath 'C:\\repo\\scripts\\service-supervisor.ps1')
+$out.ownError=$null
+try{ Assert-RecoveryDeploymentRoleAvailable -Candidates @([pscustomobject]@{ Id=10; Path=$node; CommandLine=($node+' '+$launch) }) -ExpectedPath $node -EntryPath $entry -Role 'worker' -LaunchArguments $launch -LegacyArguments $legacy -DeploymentRoot 'C:\\repo' }catch{ $out.ownError=[string]$_.Exception.Message }
+$out.legacyError=$null
+try{ Assert-RecoveryDeploymentRoleAvailable -Candidates @([pscustomobject]@{ Id=11; Path=$node; CommandLine=($node+' '+$legacy) }) -ExpectedPath $node -EntryPath $entry -Role 'worker' -LaunchArguments $launch -LegacyArguments $legacy -DeploymentRoot 'C:\\repo' }catch{ $out.legacyError=[string]$_.Exception.Message }
+$out.conflictError=$null
+try{ Assert-RecoveryDeploymentRoleAvailable -Candidates @([pscustomobject]@{ Id=12; Path=$node; CommandLine=($node+' --env-file="C:\\other\\.env" "C:\\other\\dist\\apps\\manager\\main.js" worker') }) -ExpectedPath $node -EntryPath $entry -Role 'worker' -LaunchArguments $launch -LegacyArguments $legacy -DeploymentRoot 'C:\\repo' }catch{ $out.conflictError=[string]$_.Exception.Message }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    userShort: boolean;
+    userOther: boolean;
+    userExact: boolean;
+    scriptOk: boolean;
+    scriptEcho: boolean;
+    scriptCommand: boolean;
+    ownError: string | null;
+    legacyError: string | null;
+    conflictError: string | null;
+  };
+  assert.equal(output.userShort, true);
+  assert.equal(output.userOther, false);
+  assert.equal(output.userExact, true);
+  assert.equal(output.scriptOk, true);
+  assert.equal(output.scriptEcho, false);
+  assert.equal(output.scriptCommand, false);
+  assert.equal(output.ownError, null);
+  assert.match(output.legacyError ?? "", /Legacy relative-entry worker process found \(11\)/);
+  assert.match(output.conflictError ?? "", /conflicting deployment root/);
+});
+
 test("production PowerShell scripts parse cleanly with the test shell", () => {
   const scripts = [
     "service-recovery.ps1",

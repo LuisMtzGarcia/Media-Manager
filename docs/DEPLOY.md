@@ -1,0 +1,647 @@
+# Deployment runbook for this PC
+
+This is the exact, owner-approved runbook for updating the live Media Manager
+installation on `DESKTOP-J9JA7C3` from `deploy-838f032` to a new snapshot
+`deploy-<shortsha>` without touching media, Plex, or the shared data services.
+
+**Nothing in this runbook was executed against the live system while it was
+written.** The live system was inspected read-only on 2026-12-28. Steps marked
+`[OWNER]` need the owner's explicit approval or a decision. Steps marked
+`[LIVE-ONLY]` cannot be proven by offline tests and must be observed during the
+deployment.
+
+## Current state observed read-only (2026-12-28)
+
+- Live root: `C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager` (`$Live`).
+- Running API and worker: `$Live\.data\deploy-838f032\dist\apps\manager\main.js api|worker`.
+- Running Komga relay: `$Live\scripts\komga-relay.mjs` (bundled Node).
+- Sign-in task `MediaManager.UnattendedStartup`: `Ready`, last run 2026-12-21
+  result `0`, action runs `$Live\scripts\unattended-startup.ps1 -Run ...
+  -IncludeKomgaRelay`, principal `Luis Martinez`, `Interactive`, `Limited`.
+- Periodic supervision task `MediaManager.ServiceSupervision`: **absent**.
+- Deployment manifest / supervisor pin in `$Live\.runtime`: **absent**.
+- `deploy-838f032` has regular `scripts`, `dist`, `migrations`, `node_modules`;
+  `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
+  `$Live\.env`.
+- Candidate `165d378` adds only `migrations/0118_comic_intake.sql` (three new
+  tables, no changes to existing tables) plus comic-intake code and readiness
+  scripts. Re-check the candidate diff before deploying.
+
+## Variables and safety rules
+
+Run every command in PowerShell 7 (`$Pwsh`). Set these variables once per shell:
+
+```powershell
+$Live = 'C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager'
+$OldDeploy = Join-Path $Live '.data\deploy-838f032'
+$CandidateWorktree = 'C:\path\to\candidate\worktree'   # set to the tested candidate checkout
+$CandidateSha = (git -C $CandidateWorktree rev-parse HEAD).Trim()
+$Short = $CandidateSha.Substring(0,7)
+$NewDeploy = Join-Path $Live ".data\deploy-$Short"
+$Pwsh = Join-Path $Live '.tools\pwsh\pwsh.exe'
+$Node = Join-Path $Live '.tools\node-v24.24.0-win-x64\node.exe'
+$Psql = Join-Path $Live '.tools\pgsql\bin\psql.exe'
+$PgRestore = Join-Path $Live '.tools\pgsql\bin\pg_restore.exe'
+```
+
+Safety rules:
+
+- Never print `.env`, `PGPASSWORD`, `REDIS_PASSWORD`, `DASHBOARD_TOKEN`,
+  `OPERATOR_TOKEN`, `QBIT_SID`, or API keys. Read them into variables silently.
+- Never pass secrets as command-line arguments. Use `$env:PGPASSWORD` only in
+  the current shell and remove it when finished.
+- Do not edit `.runtime\volume.json` or `D:\MediaManager\.volume`.
+- Do not delete, format, or write media on drive `D:`. Only read-only checks.
+- Do not push, merge, or deploy from this document; the deployment worker runs
+  the approved steps.
+- Run one heavy command at a time; other workers may be testing on this PC.
+- Keep the old snapshot `deploy-838f032` intact until the owner accepts the new
+  deployment.
+
+## 1. Preflight
+
+### 1.1 Candidate commit clean and tested `[OWNER]`
+
+```powershell
+git -C $CandidateWorktree status --porcelain
+git -C $CandidateWorktree rev-parse HEAD
+git -C $CandidateWorktree merge-base --is-ancestor 838f032 HEAD; $LASTEXITCODE
+git -C $CandidateWorktree diff --name-status 838f032 $CandidateSha -- migrations/
+```
+
+Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
+`0`; migrations diff shows only additive files (for `165d378`:
+`A migrations/0118_comic_intake.sql`). If any existing migration is modified or
+deleted, stop and reassess rollback before continuing.
+
+```powershell
+. (Join-Path $Live 'scripts\env.ps1')
+Set-Location $CandidateWorktree
+pnpm.cmd install --frozen-lockfile --offline --ignore-scripts
+pnpm.cmd run build
+$env:MM_SUPERVISION_TOOLS = Join-Path $Live '.tools'
+node --test tests/service-recovery.test.ts tests/service-supervision.test.ts tests/unattended-startup.test.ts tests/powershell-script-scope.test.ts
+pnpm.cmd test
+```
+
+Expected: every command exits `0`; the focused recovery suite passes (53/53 on
+this branch) and the full non-live suite passes. Record the counts. If any test
+fails, stop.
+
+### 1.2 Live health (read-only)
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+.\mm.ps1 diag health
+curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:3210/v1/diagnostics
+Invoke-RestMethod http://127.0.0.1:18096/health
+Invoke-RestMethod http://127.0.0.1:25601/api/v1/claim
+Get-NetTCPConnection -State Listen -LocalPort 15432,16379,3210,25601,18096,9696,8191,8081 |
+  Select-Object LocalAddress,LocalPort,OwningProcess | Sort-Object LocalPort
+```
+
+Expected: `diag health` JSON has `"db":true`, non-null `queue` and
+`searchQueue`, a `disk` object with `free`/`total`, `"komga":"up"`,
+`"jellyfin":"up"` (`ai` may be `"offline"`; local AI is not required). The API
+returns `401` without a token. Jellyfin `/health` returns `Healthy`. Komga
+`/api/v1/claim` returns an object with `"isClaimed":true`. Listeners exist on
+all listed ports; the relay listens on `192.168.1.108:25601`. If any check
+fails, stop and repair before deploying.
+
+### 1.3 Disk space
+
+```powershell
+Get-PSDrive C,D | Select-Object Name,@{n='FreeGiB';e={[math]::Round($_.Free/1GB,1)}}
+Get-Volume -DriveLetter C | Select-Object DriveLetter,DriveType,FileSystem,HealthStatus
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select pg_database_size(current_database())"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: `C:` is fixed NTFS Healthy with at least database size + 20 GiB free
+(observed ~129.7 GiB free); `D:` has at least 20 GiB free (observed ~1501 GiB).
+The backup tool enforces the 20 GiB reserve. If free space is insufficient,
+stop and free space `[OWNER]`.
+
+### 1.4 ExtHDD volume identity
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\volume.ps1')
+Get-Volume -DriveLetter D | Select-Object DriveLetter,FileSystemLabel,FileSystem,HealthStatus,Size,SizeRemaining
+Get-Partition -DriveLetter D | Get-Disk | Select-Object FriendlyName,BusType,SerialNumber,HealthStatus
+```
+
+Expected: `volume.ps1` prints `OK`; `D:` is `ExtHDD`, `exFAT`, `Healthy`, size
+~2000125165568 bytes; disk is `TOSHIBA EXTERNAL_USB`, `USB`, `Healthy`, with
+the enrolled serial. `volume.ps1` verifies the enrollment hash and `.volume`
+marker. If it fails, reconnect the original Toshiba ExtHDD and re-run; do not
+edit enrollment files or enroll a different drive. Stop if it still fails.
+
+### 1.5 What is in flight and when to wait `[OWNER]`
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+.\mm.ps1 diag transfers - 50 0
+.\mm.ps1 diag stalled - 50 0
+.\mm.ps1 diag jobs - 50 0
+.\mm.ps1 diag summary - 50 0
+$sid = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^QBIT_SID=' } | Select-Object -First 1) -replace '^QBIT_SID=','')
+if([string]::IsNullOrWhiteSpace($sid)){ throw 'QBIT_SID missing; run scripts\qbittorrent.ps1 first' }
+$qbitHeaders = @{ Cookie = "SID=$sid"; Origin = 'http://127.0.0.1:8081'; Referer = 'http://127.0.0.1:8081/' }
+(Invoke-RestMethod 'http://127.0.0.1:8081/api/v2/torrents/info?filter=active' -Headers $qbitHeaders -NoProxy).Count
+Get-ChildItem -LiteralPath 'D:\MediaManager\Downloads\Incomplete' -Force -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-5) } | Select-Object FullName,Length,LastWriteTime
+```
+
+Expected before cutover: `transfers` is `[]`; `stalled` is `[]`; `jobs` has no
+rows in `running`, `published`, `queued`, or `retry`; `summary` `active` is
+empty; qBittorrent active torrent count is `0`; no recent files in
+`Downloads\Incomplete`. **Wait rule:** do not cut over while any transfer is in
+`planned`/`downloading`/`checking`/`staging`, any job is in
+`running`/`published`/`queued`/`retry`, any qBittorrent torrent is active, or
+`Downloads\Incomplete` has recent writes. Wait for them to finish. If a
+transfer is stalled over 30 minutes, the owner decides whether to stop it
+without deleting data `[OWNER]`.
+
+## 2. Record the current deployment and take a verified backup `[OWNER]`
+
+### 2.1 Record deployment, start path, and baseline counts
+
+```powershell
+Set-Location $Live
+$record = [ordered]@{
+  recordedAt = (Get-Date).ToString('o')
+  oldDeploy = $OldDeploy
+  oldDeployExists = (Test-Path -LiteralPath $OldDeploy -PathType Container)
+  signInTask = Get-ScheduledTask -TaskName 'MediaManager.UnattendedStartup' -ErrorAction SilentlyContinue |
+    Select-Object TaskName,State,@{n='Execute';e={$_.Actions[0].Execute}},@{n='Arguments';e={$_.Actions[0].Arguments}},
+      @{n='WorkingDirectory';e={$_.Actions[0].WorkingDirectory}},@{n='UserId';e={$_.Principal.UserId}},
+      @{n='LogonType';e={$_.Principal.LogonType}},@{n='RunLevel';e={$_.Principal.RunLevel}}
+  supervisorTask = Get-ScheduledTask -TaskName 'MediaManager.ServiceSupervision' -ErrorAction SilentlyContinue |
+    Select-Object TaskName,State,@{n='Execute';e={$_.Actions[0].Execute}},@{n='Arguments';e={$_.Actions[0].Arguments}}
+  processes = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+    Where-Object { $_.CommandLine -match 'main\.js|komga-relay\.mjs' } |
+    Select-Object ProcessId,ExecutablePath,CommandLine)
+}
+$record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-record-$Short.json") -Encoding utf8
+$record | ConvertTo-Json -Depth 6
+```
+
+Expected: `oldDeployExists: true`; sign-in task `Ready`, bundled `pwsh.exe`,
+arguments include `-IncludeKomgaRelay`, `Interactive`, `Limited`; supervisor
+task `null` (current state); API/worker command lines point at
+`deploy-838f032`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
+sign-in task resolves the live root because no snapshot is pinned; after this
+runbook it resolves the newest pinned snapshot. Record the baseline counts:
+
+```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+$countSql = @"
+select 'assets' k, count(*)::text v from assets
+union all select 'acquisition_steps', count(*)::text from acquisition_steps
+union all select 'searches', count(*)::text from searches
+union all select 'book_monitors_active', count(*)::text from book_monitors where state in ('pending','active')
+union all select 'book_monitors_total', count(*)::text from book_monitors
+union all select 'follows_enabled', count(*)::text from follows where enabled
+union all select 'migrations', count(*)::text from migrations
+order by 1;
+"@
+$beforeCounts = & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $countSql
+$beforeCounts
+$beforeCounts | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-counts-before-$Short.txt") -Encoding utf8
+.\mm.ps1 diag repeated - 50 0 | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-repeated-before-$Short.json") -Encoding utf8
+.\mm.ps1 diag failures - 50 0 | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-failures-before-$Short.json") -Encoding utf8
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: one `key|count` line per row; `migrations` count matches the live
+schema (max migration `0117_retire_placeholders.sql` before cutover). Keep these
+files for the after-cutover comparison.
+
+### 2.2 PostgreSQL dump and restore verification
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+$backupJson = .\scripts\backup.ps1 -Action Backup
+if([string]::IsNullOrWhiteSpace([string]$backupJson)){ throw 'Backup failed' }
+$backup = $backupJson | ConvertFrom-Json
+$dumpPath = [string]$backup.DumpPath
+$manifestPath = [string]$backup.ManifestPath
+$backup | ConvertTo-Json -Depth 6
+$verifyJson = .\scripts\backup.ps1 -Action VerifyRestore -ManifestPath $manifestPath
+if([string]::IsNullOrWhiteSpace([string]$verifyJson)){ throw 'Restore verification failed' }
+$verifyJson
+```
+
+Expected: backup exits `0` and prints a JSON summary with `Action: "Backup"`,
+`DumpPath`, `ManifestPath`, `DumpBytes`, `DumpSha256`, `InventoryFingerprint`,
+and `Tables`. The dump and manifest are under `$Live\.runtime\backups\` and are
+ignored by Git (`git -C $Live status --porcelain` must not list them). Restore
+verification exits `0` with `"Verified":true` and `"Cleaned":true`; it creates
+and drops a disposable `mm_restore_verify_<32hex>` database and never restores
+into `postgres`. If either command fails, stop; do not cut over. Keep the dump
+out of Git and copy it privately off-host if desired `[OWNER]`.
+
+## 3. Migration rehearsal on a disposable copy `[OWNER]`
+
+This creates a disposable database on the local cluster, restores the verified
+dump into it, applies the candidate's new migrations with the same hash
+algorithm as `State.migrate`, checks the schema, and drops the disposable
+database. It never restores into `postgres`.
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+if([string]::IsNullOrWhiteSpace($env:PGPASSWORD)){ throw 'PGPASSWORD missing' }
+$rehearsal = 'mm_deploy_rehearsal_' + [guid]::NewGuid().ToString('N')
+if($rehearsal -notmatch '^mm_deploy_rehearsal_[a-f0-9]{32}$'){ throw 'Invalid rehearsal name' }
+& $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c "CREATE DATABASE `"$rehearsal`" TEMPLATE template0"
+if($LASTEXITCODE -ne 0){ throw 'Create rehearsal database failed' }
+& $PgRestore -w --exit-on-error --single-transaction --no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d $rehearsal $dumpPath
+if($LASTEXITCODE -ne 0){ throw 'Restore rehearsal database failed' }
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select count(*), max(name) from migrations"
+```
+
+Expected: create and restore exit `0`; the migration query matches the live
+pre-cutover count and max name (`0117_retire_placeholders.sql`). If restore
+fails, drop the rehearsal database and stop.
+
+```powershell
+$candidateMigrations = Join-Path $NewDeploy 'migrations'
+if(-not (Test-Path -LiteralPath $candidateMigrations -PathType Container)){ $candidateMigrations = Join-Path $CandidateWorktree 'migrations' }
+foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sql' | Sort-Object Name)){
+  $name = $file.Name
+  $escaped = $name.Replace("'","''")
+  $existing = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select count(*) from migrations where name='$escaped'").Trim()
+  if($existing -eq '1'){ continue }
+  $sql = [IO.File]::ReadAllText($file.FullName)
+  $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sql.Replace("`r`n","`n")))).ToLowerInvariant()
+  $tempSql = Join-Path $env:TEMP ("mm-rehearsal-" + $name + ".sql")
+  $insert = "INSERT INTO migrations(name,hash) VALUES ('" + $escaped + "','" + $hash + "');"
+  [IO.File]::WriteAllText($tempSql, "BEGIN;`n" + $sql + "`n" + $insert + "`nCOMMIT;`n", (New-Object System.Text.UTF8Encoding($false)))
+  try{
+    & $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -f $tempSql
+    if($LASTEXITCODE -ne 0){ throw "Migration failed on rehearsal copy: $name" }
+  } finally { Remove-Item -LiteralPath $tempSql -Force -ErrorAction SilentlyContinue }
+}
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select count(*), max(name) from migrations"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries')"
+```
+
+Expected: only the candidate's new migrations apply (for `165d378`, only
+`0118_comic_intake.sql`); max migration becomes `0118_comic_intake.sql`; the
+three new table names are non-null. **Old `838f032` compatibility:** yes for
+`165d378`. `0118_comic_intake.sql` only creates new tables/indexes; it does not
+alter existing tables or columns. Old `State.migrate()` iterates only its own
+migration files through `0117` and ignores extra rows in `migrations`; old
+queries never reference the new tables. This is verified by migration diff and
+SQL inspection, not by running old code against the rehearsal database (the
+app hardcodes database `postgres`). If the candidate changes an existing table,
+re-evaluate rollback and plan a database restore.
+
+```powershell
+& $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c "DROP DATABASE `"$rehearsal`""
+if($LASTEXITCODE -ne 0){ throw 'Drop rehearsal database failed; inspect sessions and drop manually' }
+& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*) from pg_database where datname='$rehearsal'"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: drop exits `0`; count is `0`. If drop fails, do not force or terminate
+sessions; inspect and retry after sessions close.
+
+## 4. Build the new snapshot `deploy-<shortsha>` `[OWNER]`
+
+A snapshot such as `deploy-838f032` is a frozen copy of the tracked tree at a
+commit, with shared tools/runtime/secrets linked from the live root:
+
+- tracked files exported from Git (regular `scripts`, `dist`, `migrations`);
+- `.tools` and `.runtime` junctions to `$Live\.tools` and `$Live\.runtime`;
+- `.env` hardlink to `$Live\.env` (same file identity, never copied);
+- `node_modules` installed offline inside the snapshot and `dist` built inside
+  the snapshot.
+
+```powershell
+if(Test-Path -LiteralPath $NewDeploy){ throw "Snapshot already exists: $NewDeploy" }
+New-Item -ItemType Directory -Path $NewDeploy | Out-Null
+$archive = Join-Path $env:TEMP ("mm-deploy-" + $Short + ".tar")
+git -C $CandidateWorktree archive --format=tar --output=$archive $CandidateSha
+if($LASTEXITCODE -ne 0){ throw 'git archive failed' }
+tar.exe -xf $archive -C $NewDeploy
+if($LASTEXITCODE -ne 0){ throw 'tar extract failed' }
+Remove-Item -LiteralPath $archive -Force
+New-Item -ItemType Junction -Path (Join-Path $NewDeploy '.tools') -Target (Join-Path $Live '.tools') | Out-Null
+New-Item -ItemType Junction -Path (Join-Path $NewDeploy '.runtime') -Target (Join-Path $Live '.runtime') | Out-Null
+New-Item -ItemType HardLink -Path (Join-Path $NewDeploy '.env') -Target (Join-Path $Live '.env') | Out-Null
+Get-Item -LiteralPath (Join-Path $NewDeploy '.tools'),(Join-Path $NewDeploy '.runtime'),(Join-Path $NewDeploy '.env') -Force |
+  Select-Object Name,LinkType,Target
+```
+
+Expected: `.tools` and `.runtime` are `Junction` to `$Live\.tools` and
+`$Live\.runtime`; `.env` is `HardLink` to `$Live\.env`; `migrations` is a
+regular directory (no link). Do not copy `.env`.
+
+```powershell
+Push-Location $NewDeploy
+try{
+  . (Join-Path $Live 'scripts\env.ps1')
+  pnpm.cmd install --frozen-lockfile --offline --ignore-scripts
+  if($LASTEXITCODE -ne 0){ throw 'Snapshot install failed' }
+  pnpm.cmd run build
+  if($LASTEXITCODE -ne 0){ throw 'Snapshot build failed' }
+  pnpm.cmd run studies:build
+  if($LASTEXITCODE -ne 0){ throw 'Snapshot studies build failed' }
+} finally { Pop-Location }
+Test-Path -LiteralPath (Join-Path $NewDeploy 'dist\apps\manager\main.js')
+Test-Path -LiteralPath (Join-Path $NewDeploy 'dist\studies\index.html')
+(Get-Item -LiteralPath (Join-Path $NewDeploy 'migrations') -Force).LinkType
+```
+
+Expected: all commands exit `0`; both `Test-Path` return `True`; `migrations`
+`LinkType` is empty. Do not modify the snapshot after pinning it in step 5.5.
+If the build fails, delete only the new snapshot directory you created and
+stop `[OWNER]`.
+
+## 5. Cutover `[OWNER]`
+
+Preconditions: sections 1-4 passed; all in-flight work drained; backup verified;
+rehearsal passed; new snapshot built; owner approved the cutover window. This
+section stops and starts only Media Manager's own API and worker. PostgreSQL,
+Redis, Komga, Jellyfin, Prowlarr, FlareSolverr, qBittorrent, the relay, and Plex
+stay running.
+
+### 5.1 Pause supervision and pin the old deployment
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Pause -DeploymentRoot $OldDeploy -PauseReason "deploy $Short"
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $OldDeploy
+```
+
+Expected: `Service supervision pause: Paused` or `AlreadyPaused`; then
+`Service supervision deployment pinned: <OldDeploy> (<N> files, <M> compiled;
+<manifest path>)`. Pinning the old deployment fixes the current missing pin and
+lets the supervisor manage it safely. If pinning fails, stop; do not cut over.
+
+### 5.2 Stop only the old API and worker
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -StopManaged -DeploymentRoot $OldDeploy
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -match 'main\.js|komga-relay\.mjs' } |
+  Select-Object ProcessId,ExecutablePath,CommandLine | Format-List
+```
+
+Expected: `Service supervision stop: Stopped (api:<pid>, worker:<pid>)` or
+`NotRunning`. Only verified old API/worker processes are stopped; the relay and
+all dependency listeners remain. If old API/worker remain, stop and investigate;
+do not start the new snapshot.
+
+### 5.3 Apply migrations 0118+ to the live database
+
+```powershell
+Push-Location $NewDeploy
+try{
+  & $Node --env-file=.env dist\apps\manager\main.js migrate
+  if($LASTEXITCODE -ne 0){ throw 'Live migration failed' }
+} finally { Pop-Location }
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*), max(name) from migrations"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: `Ready` and exit `0`; migration count is the pre-cutover count + 1
+and max name is `0118_comic_intake.sql`. `State.migrate` runs in one
+transaction, so a failure rolls back the migration; stop and roll back to old
+API/worker (section 6) without a database restore.
+
+### 5.4 Pin the new snapshot and update supervision
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -Command ". '$Live\scripts\service-recovery.ps1'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Install -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Status -DeploymentRoot $NewDeploy
+```
+
+Expected: new snapshot pinned; resolver prints `$NewDeploy`; `-Install` prints
+`Service supervision task 'MediaManager.ServiceSupervision': Installed` (first
+time) or `Updated` (existing task from another snapshot is recognized as owned
+by this repository); `-Status` shows `Ready`, `Owned: True`, bundled `pwsh.exe`,
+arguments with `-DeploymentRoot "$NewDeploy" -Run`, working directory
+`$NewDeploy`, `Paused: True`. Task registration may require an elevated shell
+depending on host policy `[OWNER]`.
+
+### 5.5 Resume and start the new API and worker
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Resume -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Run -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\unattended-startup.ps1') -Status
+```
+
+Expected: `Service supervision resume: Resumed`; `-Run` exits `0` and prints
+`Service supervision Probation: postgres=Adopted, redis=Adopted,
+flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
+komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
+(relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
+If any dependency is not `Adopted` or API/worker is not `Probation`, inspect
+`.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
+roll back. Sign-in task remains `Ready`, `Owned: True`, with
+`-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
+
+## 6. Proof it works `[LIVE-ONLY]`
+
+### 6.1 Health endpoints and process identity
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+.\mm.ps1 diag health
+curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:3210/v1/diagnostics
+Invoke-RestMethod http://127.0.0.1:18096/health
+Invoke-RestMethod http://127.0.0.1:25601/api/v1/claim
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -match 'main\.js|komga-relay\.mjs' } |
+  Select-Object ProcessId,ExecutablePath,CommandLine | Format-List
+Get-Content -LiteralPath "$Live\.runtime\api.pid","$Live\.runtime\worker.pid"
+```
+
+Expected: `diag health` has `db:true`, non-null queues, `disk` object,
+`komga:"up"`, `jellyfin:"up"`; API returns `401`; Jellyfin `Healthy`; Komga
+`isClaimed:true`; API/worker command lines point at
+`$NewDeploy\dist\apps\manager\main.js api|worker`; PID files match the running
+API/worker PIDs; relay and dependencies still running.
+
+### 6.2 Migration version
+
+```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*), max(name) from migrations"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries')"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: max migration `0118_comic_intake.sql`; count = before + 1; three new
+tables non-null.
+
+### 6.3 Worker consuming jobs, monitors, and counts
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+.\mm.ps1 diag health
+.\mm.ps1 diag jobs - 50 0
+.\mm.ps1 diag stalled - 50 0
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+$countSql = @"
+select 'assets' k, count(*)::text v from assets
+union all select 'acquisition_steps', count(*)::text from acquisition_steps
+union all select 'searches', count(*)::text from searches
+union all select 'book_monitors_active', count(*)::text from book_monitors where state in ('pending','active')
+union all select 'book_monitors_total', count(*)::text from book_monitors
+union all select 'follows_enabled', count(*)::text from follows where enabled
+union all select 'migrations', count(*)::text from migrations
+order by 1;
+"@
+$afterCounts = & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $countSql
+$afterCounts
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: queue object reachable and worker PID alive; no stalled jobs; if jobs
+were waiting before cutover, their counts decrease and states advance (if the
+queue is empty, record "worker alive, no job available to observe"). Compare
+`$afterCounts` with `$beforeCounts`: `book_monitors_active`,
+`book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
+`assets`, `acquisition_steps`, and `searches` must be equal or greater;
+`migrations` must be before + 1. Any monitor loss is a rollback trigger.
+
+### 6.4 No new error pattern for at least 10 minutes
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+Start-Sleep -Seconds 600
+.\mm.ps1 diag repeated - 50 0
+.\mm.ps1 diag failures - 50 0
+.\mm.ps1 diag health
+Get-Content -LiteralPath "$Live\.runtime\service-supervision.log" -Tail 40 -ErrorAction SilentlyContinue
+```
+
+Expected: no new `code`/`provider` pair in `repeated` compared with
+`deploy-repeated-before-$Short.json`; no new failure codes or increased
+occurrences compared with `deploy-failures-before-$Short.json`; health still
+healthy; supervision log shows no repeated failures. Any new error pattern is a
+rollback trigger.
+
+### 6.5 One harmless read-only request through local chat
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+.\mm.ps1 say "library"
+.\mm.ps1 diag transfers - 50 0
+```
+
+Expected: chat prints the library list (up to 200 available assets, or an empty
+list) and exits `0`; `diag transfers` remains `[]`; no download or transfer is
+created. This writes only conversation state.
+
+### 6.6 Periodic supervision proof
+
+```powershell
+Get-ScheduledTaskInfo -TaskName 'MediaManager.ServiceSupervision' |
+  Select-Object LastRunTime,LastTaskResult,NextRunTime,NumberOfMissedRuns
+Get-Content -LiteralPath "$Live\.runtime\service-supervision.json" -Raw
+```
+
+Expected after at least one scheduled cycle: `LastTaskResult` is `0`,
+`LastRunTime` is recent, `NextRunTime` is within ~2 minutes; state shows
+api/worker `Stable` after probation (or `Probation` briefly), no active outage
+or cooldown. This is the live proof that periodic supervision runs after
+sign-in.
+
+## 7. Rollback `[OWNER]`
+
+Triggers (any one): API/worker fail to start or crash-loop; `diag health` shows
+`db:false`, missing `disk`, `komga`/`jellyfin` not `up`; migration failure or
+unexpected schema; new error pattern during the 10-minute observation; monitor
+or count loss; owner decision.
+
+### 7.1 Code rollback to `deploy-838f032` (no database restore for additive 0118)
+
+```powershell
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 838f032"
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -StopManaged -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Run -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Install -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Resume -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -Command ". '$Live\scripts\service-recovery.ps1'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+```
+
+Expected: pause `Paused`/`AlreadyPaused`; stop `Stopped`/`NotRunning`; old
+snapshot pinned (its `pinnedAtEpochSeconds` becomes newest, so sign-in resolves
+it); `-Run` exits `0` with dependencies `Adopted` and old api/worker
+`Probation`; `-Install` prints `Updated`; resume `Resumed`; resolver prints
+`$OldDeploy`. Old `838f032` code runs against the migrated schema because
+`0118` is additive only; do not drop the new tables. Verify health, migration
+max remains `0118_comic_intake.sql`, counts/monitors intact, and no new errors.
+The new snapshot directory stays intact for inspection; remove it only after
+owner acceptance `[OWNER]`.
+
+### 7.2 When a database restore is needed
+
+A database restore is **not** needed for the normal code rollback above when
+the only schema change is additive (`0118`). It **is** needed only if:
+
+- a candidate migration modified or deleted existing tables/columns or corrupted
+  existing data (check `git diff 838f032 <candidate> -- migrations/`);
+- new code wrote bad data into existing tables, or the owner chooses to discard
+  all data written since the backup;
+- a migration failed and left the schema inconsistent (verify with `psql`; the
+  normal `State.migrate` transaction should roll back).
+
+If a restore is required: stop API/worker with `-StopManaged`, then stop the
+managed development data services with `.\scripts\infra.ps1 -Stop` (only after
+API/worker are stopped; this leaves media and Plex untouched). Follow
+`docs/BACKUP-RECOVERY.md` "Manual recovery procedure" exactly: preserve the
+current `.runtime\pg` cluster privately, create a fresh cluster, restore the
+verified dump with `pg_restore -w --exit-on-error --single-transaction
+--no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d <fresh-database>
+<dump-file>`, verify the inventory against the manifest, cut over, then start
+with `.\scripts\start.ps1` and check `.\mm.ps1 diag health`. **Data written
+since the backup is lost** (assets, steps, searches, requests, progress,
+monitors, comic intakes, and any other database rows); media files on `D:` are
+not part of the database backup and are not deleted. Restore requires owner
+approval `[OWNER]`.
+
+## 8. What only a real reboot or crash test can prove
+
+The following were **not** verified live in this change and must be observed
+during/after the deployment:
+
+- Task Scheduler actually runs `MediaManager.ServiceSupervision` every 2
+  minutes under the `Interactive`/`Limited` principal, and registration works
+  without elevation (or needs an elevated shell).
+- WMI/CIM detached launch works under the Task Scheduler principal.
+- Killing the API, worker, PostgreSQL, Memurai, Komga, qBittorrent, Prowlarr,
+  FlareSolverr, or the relay is detected on a later cycle and recovered within
+  cooldown/probation bounds.
+- Reboot **with sign-in**: sign-in task resolves the newest pinned snapshot and
+  starts services; supervision then runs periodically.
+- Reboot **without sign-in**: nothing starts automatically because the task
+  principal is `Interactive` and no autologon/service account is configured.
+- Drive `D:` absent at sign-in/reboot: startup waits boundedly and fails without
+  starting services; supervision fails closed before any action; existing
+  API/worker media writes fail with `VOLUME_OFFLINE`.
+- Jellyfin is **not** in periodic supervision (documented residual; the
+  user-modified `jellyfin.ps1` is untouched). If Jellyfin dies after sign-in it
+  stays down until the next sign-in or manual `start.ps1`/`jellyfin.ps1`.
+- Plex is external and not managed by these scripts.
+- The 10-minute error observation, live backup/restore verification, migration
+  rehearsal on the live cluster, and the harmless chat request are live-only.
+
