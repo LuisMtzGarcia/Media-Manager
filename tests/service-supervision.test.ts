@@ -127,7 +127,7 @@ function Read-RecoveryPidFile {
   }
   $startIdentity=$null
   if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=[DateTime]::UtcNow }
 }
 function Write-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
@@ -386,8 +386,10 @@ foreach($property in $fixture.deploymentFiles.PSObject.Properties){
 }
 foreach($p in @($fixture.initialProcesses)){
   if($null -ne $p){
-    $startIdentity=[string]$p.startIdentity
-    if([string]::IsNullOrWhiteSpace($startIdentity)){ $startIdentity='fixture-start-'+[string]$p.id }
+    $rawStart=$p.startIdentity
+    if($rawStart -is [DateTime]){ $startIdentity=$rawStart.ToUniversalTime().ToString('o') }
+    else { $startIdentity=[string]$rawStart }
+    if([string]::IsNullOrWhiteSpace($startIdentity)){ $startIdentity='2026-01-01T00:00:00.0000000Z' }
     $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine; Start=$startIdentity }
   }
 }
@@ -426,7 +428,7 @@ $adapters=@{
   StartProcess=({ param($service)
     $state.nextPid++
     $newId=[int]$state.nextPid
-    $startIdentity='launch-'+[string]$newId
+    $startIdentity='2026-01-01T00:00:00.0000000Z'
     [void]$state.actions.Add('start:'+[string]$service.Name+':'+[string]$newId)
     if([string]$service.Name -eq 'api'){
       if($state.apiStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
@@ -848,6 +850,7 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       workerProcess(200, memoryNode, `${memoryNode} ${legacyWorkerArgs}`),
     ],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
   });
   assert.equal(legacyWorker.ok, true, legacyWorker.error ?? "");
   assert.equal(legacyWorker.status, "Degraded");
@@ -872,6 +875,7 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       workerProcess(200, "C:\\other\\node.exe", `C:\\other\\node.exe ${legacyWorkerArgs}`),
     ],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
   });
   assert.equal(alternateLegacy.status, "Degraded");
   assert.match(
@@ -894,6 +898,7 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       workerProcess(300, "C:\\other\\node.exe", `C:\\other\\node.exe ${workerArgs}`),
     ],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
   });
   assert.equal(alternateNode.status, "Degraded");
   assert.match(serviceByName(alternateNode, "worker").error ?? "", /different executable/);
@@ -909,6 +914,7 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       workerProcess(200, memoryNode, `${memoryNode} ${workerArgs} --extra`),
     ],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
   });
   assert.equal(ambiguous.status, "Degraded");
   assert.match(serviceByName(ambiguous, "worker").error ?? "", /ambiguous deployment arguments/);
@@ -928,6 +934,7 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       ),
     ],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
+    initialApiPidText: "100",
   });
   assert.equal(conflictingRoot.status, "Degraded");
   assert.match(serviceByName(conflictingRoot, "worker").error ?? "", /conflicting deployment root/);
@@ -944,8 +951,8 @@ test("absolute deployment launch identity rejects legacy or alternate-Node proce
       workerProcess(300, "C:\\other\\node.exe", `C:\\other\\node.exe ${workerArgs}`),
       { id: 55, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
     ],
-    initialApiPidText: "100",
-    initialWorkerPidText: "200",
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
   });
   const transitionBody = `
 $transitionResult=Invoke-ServiceSupervisionTransition -DeploymentRoot $root -StartupLockTimeoutMilliseconds 1000 -Adapters $adapters
@@ -1215,8 +1222,8 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   const healthy = runScenario({
     initialProcesses: [apiProcess(100), workerProcess(200)],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
-    initialApiPidText: "55",
-    initialWorkerPidText: "garbage",
+    initialApiPidText: "100",
+    initialWorkerPidText: "200",
   });
   assert.equal(healthy.ok, true, healthy.error ?? "");
   assert.equal(healthy.status, "Ready");
@@ -1244,8 +1251,8 @@ test("identity rejection and idempotence preserve healthy, foreign, exposed and 
   const steady = runScenario({
     initialProcesses: [apiProcess(100), workerProcess(200)],
     initialListeners: [{ localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 }],
-    initialApiPidText: "100",
-    initialWorkerPidText: "200",
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
   });
   assert.equal(steady.ok, true, steady.error ?? "");
   assert.equal(steady.status, "Ready");
@@ -1497,7 +1504,7 @@ $out=[ordered]@{
   assert.equal(cycles[7].apiFailures, 3);
   assert.equal(cycles[7].apiNext, 0);
   assert.equal(cycles[7].apiProbation?.processId, 9004);
-  assert.equal(cycles[7].apiProbation?.startIdentity, "launch-9004");
+  assert.equal(cycles[7].apiProbation?.startIdentity, "2026-01-01T00:00:00Z");
   assert.equal(cycles[7].apiProbation?.startedAtEpochSeconds, 1330);
   assert.equal(cycles[7].startApiCount, 4);
   assert.equal(cycles[7].startWorkerCount, 0);
@@ -1647,7 +1654,7 @@ $out=[ordered]@{
   assert.equal(cycles[0].status, "Probation");
   assert.equal(cycles[0].services.find((s) => s.name === "api")?.status, "Probation");
   assert.equal(cycles[0].apiProbation?.processId, 9001);
-  assert.equal(cycles[0].apiProbation?.startIdentity, "launch-9001");
+  assert.equal(cycles[0].apiProbation?.startIdentity, "2026-01-01T00:00:00Z");
   assert.equal(cycles[0].startApiCount, 1);
   assert.equal(cycles[0].stopCount, 0);
 
@@ -2940,21 +2947,25 @@ $prowlarrFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -
 $qbitFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
 $prowlarrExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\Prowlarr\\Prowlarr.Console.exe')
 $prowlarrProcess=[pscustomobject]@{ Id=701; Path=$prowlarrExe; CommandLine=('"'+$prowlarrExe+'" -nobrowser -data="'+$prowlarrFolder+'"') }
+[IO.File]::WriteAllText((Join-Path $prowlarrFolder 'profile.pid'),'701'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $prowlarrAdapters=@{
   GetListeners={ param($port) if([int]$port -eq 9696){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=9696; OwningProcess=701 }) }; return @() }.GetNewClosure()
   FindProcesses={ param($expectedPath) return @($prowlarrProcess) }.GetNewClosure()
   GetProcess={ param($processId) if([int]$processId -eq 701){ return $prowlarrProcess }; return $null }.GetNewClosure()
+  GetProcessStartIdentity={ param($processId) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
   TestProwlarrProbe={ return $true }.GetNewClosure()
   StopProcess={ param($id) }.GetNewClosure()
 }
 $prowlarrResult=Invoke-RecoveryProwlarrDependency -RepositoryRoot $canonicalDeploy -Adapters $prowlarrAdapters
 $qbitExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\qbittorrent.exe')
 $qbitProcess=[pscustomobject]@{ Id=702; Path=$qbitExe; CommandLine=('"'+$qbitExe+'" --profile="'+$qbitFolder+'" --no-splash --confirm-legal-notice') }
+[IO.File]::WriteAllText((Join-Path $qbitFolder 'qbittorrent.pid'),'702'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $qbitAdapters=@{
   ResolveQbittorrentExecutable={ return $qbitExe }.GetNewClosure()
   GetListeners={ param($port) if([int]$port -eq 8081){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=8081; OwningProcess=702 }) }; return @() }.GetNewClosure()
   FindProcesses={ param($expectedPath) return @($qbitProcess) }.GetNewClosure()
   GetProcess={ param($processId) if([int]$processId -eq 702){ return $qbitProcess }; return $null }.GetNewClosure()
+  GetProcessStartIdentity={ param($processId) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
   TestQbittorrentProbe={ return $true }.GetNewClosure()
   StopProcess={ param($id) }.GetNewClosure()
 }
@@ -3907,6 +3918,7 @@ $adapters=@{
   ExitLock={ param($mutex) }.GetNewClosure()
   GetListeners={ param($port) return @() }.GetNewClosure()
   FindProcesses={ param($expectedPath) return @() }.GetNewClosure()
+  GetProcessStartIdentity={ param($processId) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
   GetProcess={ param($processId)
     $state.calls++
     if($state.calls -eq 1){ return [pscustomobject]@{ Id=123; Path=''; CommandLine=('"'+$expected+'" main.js api') } }

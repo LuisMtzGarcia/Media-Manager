@@ -83,7 +83,7 @@ function Read-RecoveryPidFile {
   }
   $startIdentity=$null
   if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=[DateTime]::UtcNow }
 }
 function Write-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
@@ -346,6 +346,7 @@ interface Scenario {
   matcher?: "rejectExtra" | null;
   startListenerAddress?: string;
   rehearsal?: boolean;
+  rehearsalRoot?: string;
 }
 
 interface ScenarioOutput {
@@ -371,12 +372,13 @@ interface ScenarioOutput {
 }
 
 function defaultScenario(): Required<
-  Omit<Scenario, "initialPidText" | "probeFatal" | "allowedListenerAddresses" | "matcher">
+  Omit<Scenario, "initialPidText" | "probeFatal" | "allowedListenerAddresses" | "matcher" | "rehearsalRoot">
 > & {
   initialPidText: string | null;
   probeFatal: string | null;
   allowedListenerAddresses: string[] | null;
   matcher: "rejectExtra" | null;
+  rehearsalRoot: string | null;
 } {
   const isWindows = process.platform === "win32";
   const exe = isWindows ? "C:\\svc\\svc.exe" : "/svc/svc.exe";
@@ -406,6 +408,7 @@ function defaultScenario(): Required<
     matcher: null,
     startListenerAddress: "127.0.0.1",
     rehearsal: false,
+    rehearsalRoot: null,
   };
 }
 
@@ -437,6 +440,7 @@ function scenarioFixture(overrides: Partial<Scenario>) {
     matcher: scenario.matcher,
     startListenerAddress: scenario.startListenerAddress,
     rehearsal: scenario.rehearsal,
+    rehearsalRoot: scenario.rehearsalRoot,
     pidFile: syntheticPidFile,
   };
 }
@@ -445,7 +449,9 @@ function scenarioBody(): string {
   return `
 if([bool]$fixture.rehearsal){
   $env:MM_REHEARSAL_MODE='1'
-  $env:MM_REHEARSAL_ROOT='C:\\__mm_rehearsal_root__'
+  $rehearsalRoot=[string]$fixture.rehearsalRoot
+  if([string]::IsNullOrWhiteSpace($rehearsalRoot)){ $rehearsalRoot=Split-Path -Parent ([string]$fixture.pidFile) }
+  $env:MM_REHEARSAL_ROOT=$rehearsalRoot
 }else{
   Remove-Item Env:MM_REHEARSAL_MODE -ErrorAction SilentlyContinue
   Remove-Item Env:MM_REHEARSAL_ROOT -ErrorAction SilentlyContinue
@@ -474,8 +480,10 @@ $state = @{
 if([string]::IsNullOrWhiteSpace([string]$state.listenerAddress)){ $state.listenerAddress='127.0.0.1' }
 foreach($p in @($fixture.initialProcesses)){
   if($null -ne $p){
-    $start=[string]$p.startIdentity
-    if([string]::IsNullOrWhiteSpace($start)){ $start='start:'+[int]$p.id }
+    $rawStart=$p.startIdentity
+    if($rawStart -is [DateTime]){ $start=$rawStart.ToUniversalTime().ToString('o') }
+    else { $start=[string]$rawStart }
+    if([string]::IsNullOrWhiteSpace($start)){ $start='2026-01-01T00:00:00.0000000Z' }
     $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine; Start=$start }
   }
 }
@@ -574,12 +582,12 @@ $start=({
     $state.listenerTarget=0
     $state.listenerAfter=0
   }else{
-    $state.processes += @{ Id=$newId; Path=$state.expectedPath; CommandLine=[string]$fixture.commandLine; Start=('start:'+$newId) }
+    $state.processes += @{ Id=$newId; Path=$state.expectedPath; CommandLine=[string]$fixture.commandLine; Start=[DateTimeOffset]::UtcNow.ToString('o') }
     if($fixture.startMode -eq 'listen'){
       $state.listenerTarget=$newId
       $state.listenerAfter=$state.listenerCalls + [int]$fixture.startListenerAfterCalls
     }elseif($fixture.startMode -eq 'foreignListener'){
-      $state.processes += @{ Id=7777; Path='C:\\other\\foreign.exe'; CommandLine='foreign'; Start='start:7777' }
+      $state.processes += @{ Id=7777; Path='C:\\other\\foreign.exe'; CommandLine='foreign'; Start=[DateTimeOffset]::UtcNow.ToString('o') }
       $state.listenerTarget=7777
       $state.listenerAfter=$state.listenerCalls + 1
     }else{
@@ -696,14 +704,14 @@ Write-Output ('RESULT:' + (ConvertTo-Json $batchResults -Compress -Depth 12))`;
 
 const executable = defaultScenario().expectedPath;
 
-test("healthy managed listener is adopted without restart and stale PID files are repaired", () => {
+test("healthy managed listener upgrades a legacy PID-only record with its start time", () => {
   const scenario = runScenario({
     initialProcesses: [
       { id: 100, path: executable, commandLine: defaultScenario().commandLine },
       { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
     ],
     initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
-    initialPidText: "55",
+    initialPidText: "100",
   });
   assert.equal(scenario.ok, true, scenario.error ?? "");
   assert.equal(scenario.result?.Status, "Adopted");
@@ -712,27 +720,26 @@ test("healthy managed listener is adopted without restart and stale PID files ar
   assert.equal(scenario.result?.ProcessId, 100);
   assert.deepEqual(scenario.actions, []);
   assert.equal(scenario.pidFile.value, 100);
-  assert.equal(scenario.pidFile.raw?.trim().split(/\r?\n/)[0], "100");
+  assert.match(scenario.pidFile.raw ?? "", /^100\r?\n2026-01-01T00:00:00\.0000000Z/);
   assert.deepEqual(
     scenario.processes.map((p) => p.id).sort((a, b) => a - b),
     [55, 100],
   );
 });
 
-test("healthy managed listener with missing or corrupt PID is repaired", () => {
+test("healthy managed listener with missing, corrupt or foreign PID record fails closed", () => {
   const scenarios = runScenarios(
-    [null, "garbage"].map((initialPidText) => ({
+    [null, "garbage", "55"].map((initialPidText) => ({
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
       initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
       initialPidText,
     })),
   );
   for (const scenario of scenarios) {
-    assert.equal(scenario.ok, true, scenario.error ?? "");
-    assert.equal(scenario.result?.Status, "Adopted");
-    assert.equal(scenario.result?.PidRepaired, true);
-    assert.equal(scenario.pidFile.value, 100);
+    assert.equal(scenario.ok, false);
+    assert.match(scenario.error ?? "", /not owned by this root's PID record/i);
     assert.deepEqual(scenario.actions, []);
+    assert.equal(scenario.processes.length, 1);
   }
 });
 
@@ -816,7 +823,7 @@ test("existing managed process that becomes ready is adopted and repaired", () =
   const scenario = runScenario({
     initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
     orphanListenAfterCalls: 3,
-    initialPidText: "stale",
+    initialPidText: "100",
     attempts: 5,
   });
   assert.equal(scenario.ok, true, scenario.error ?? "");
@@ -836,7 +843,7 @@ test("existing managed process that exits lets startup continue; stuck partial p
     },
     {
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-      initialPidText: "100",
+      initialPidText: "100\n2026-01-01T00:00:00.0000000Z",
       attempts: 3,
     },
   ]);
@@ -981,6 +988,7 @@ test("process-only service supports stable checks and bounded adoption or startu
       port: 0,
       useProbe: false,
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialPidText: "100",
       attempts: 4,
       delay: 10,
       consecutive: 3,
@@ -1073,6 +1081,7 @@ test("fixed-address relay listeners require explicit private addresses and stric
     commandLine: `${relayCommandLine} --bad`,
     initialProcesses: [{ id: 300, path: relayExe, commandLine: `${relayCommandLine} --bad` }],
     initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
+    initialPidText: "300",
   };
   const [adopted, loopbackRejected, exposed, started, ...rest] = runScenarios([
     {
@@ -1082,7 +1091,7 @@ test("fixed-address relay listeners require explicit private addresses and stric
         { id: 55, path: "C:\\other\\unrelated.exe", commandLine: "unrelated" },
       ],
       initialListeners: [{ localAddress: "192.168.1.108", owningProcess: 300 }],
-      initialPidText: "55",
+      initialPidText: "300",
     },
     {
       ...relayScenario,
@@ -1300,7 +1309,7 @@ test("live mode fails closed on an unproven orphan and recovers a proven-owned h
     },
     {
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
-      initialPidText: "100\nstart:100",
+      initialPidText: "100\n2026-01-01T00:00:00.0000000Z",
       attempts: 3,
       delay: 10,
     },
@@ -1319,13 +1328,16 @@ test("live mode fails closed on an unproven orphan and recovers a proven-owned h
     [100],
   );
 
-  for (const recovered of [proven, oldPidOnly]) {
-    assert.equal(recovered.ok, true, recovered.error ?? "");
-    assert.equal(recovered.result?.Status, "Recovered");
-    assert.ok(recovered.actions.includes("stop:100"));
-    assert.ok(recovered.actions.includes("start:9001"));
-    assert.equal(recovered.pidFile.value, 9001);
-  }
+  assert.equal(proven.ok, true, proven.error ?? "");
+  assert.equal(proven.result?.Status, "Recovered");
+  assert.ok(proven.actions.includes("stop:100"));
+  assert.ok(proven.actions.includes("start:9001"));
+  assert.equal(proven.pidFile.value, 9001);
+
+  assert.equal(oldPidOnly.ok, false);
+  assert.match(oldPidOnly.error ?? "", /recorded start time is missing or unparseable/i);
+  assert.equal(oldPidOnly.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(oldPidOnly.pidFile.value, 100);
 });
 
 test("PID reuse and rehearsal live-port ownership never stop or adopt another root's process", () => {
@@ -1336,10 +1348,10 @@ test("PID reuse and rehearsal live-port ownership never stop or adopt another ro
           id: 100,
           path: executable,
           commandLine: defaultScenario().commandLine,
-          startIdentity: "start:new",
+          startIdentity: "2026-01-02T00:00:00.0000000Z",
         },
       ],
-      initialPidText: "100\nstart:old",
+      initialPidText: "100\n2026-01-01T00:00:00.0000000Z",
       attempts: 3,
       delay: 10,
     },
@@ -1351,10 +1363,10 @@ test("PID reuse and rehearsal live-port ownership never stop or adopt another ro
           id: 100,
           path: executable,
           commandLine: defaultScenario().commandLine,
-          startIdentity: "start:new",
+          startIdentity: "2026-01-02T00:00:00.0000000Z",
         },
       ],
-      initialPidText: "100\nstart:old",
+      initialPidText: "100\n2026-01-01T00:00:00.0000000Z",
       attempts: 3,
       delay: 10,
     },
@@ -1366,11 +1378,11 @@ test("PID reuse and rehearsal live-port ownership never stop or adopt another ro
           id: 500,
           path: executable,
           commandLine: defaultScenario().commandLine,
-          startIdentity: "start:500",
+          startIdentity: "2026-01-01T00:00:00.0000000Z",
         },
       ],
       initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 500, localPort: 16379 }],
-      initialPidText: "500\nstart:500",
+      initialPidText: "500\n2026-01-01T00:00:00.0000000Z",
       attempts: 3,
       delay: 10,
     },
@@ -1416,14 +1428,14 @@ test("rehearsal preserves live-port owners for every managed service and multipl
         id: 500,
         path: service.path,
         commandLine: service.commandLine,
-        startIdentity: "start:500",
+        startIdentity: "2026-01-01T00:00:00.0000000Z",
       },
     ],
     initialListeners:
       service.livePort > 0
         ? [{ localAddress: "127.0.0.1", owningProcess: 500, localPort: service.livePort }]
         : [],
-    initialPidText: service.name === "worker" ? null : "500\nstart:500",
+    initialPidText: service.name === "worker" ? null : "500\n2026-01-01T00:00:00.0000000Z",
     attempts: 3,
     delay: 10,
   }));
@@ -1445,8 +1457,8 @@ test("rehearsal preserves live-port owners for every managed service and multipl
     requiredTokens: ["local.conf"],
     commandLine: "memurai.exe local.conf",
     initialProcesses: [
-      { id: 500, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "start:500" },
-      { id: 501, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "start:501" },
+      { id: 500, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "2026-01-01T00:00:00.0000000Z" },
+      { id: 501, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "2026-01-01T00:00:01.0000000Z" },
     ],
     initialListeners: [
       { localAddress: "127.0.0.1", owningProcess: 500, localPort: 16379 },
@@ -1469,13 +1481,13 @@ test("Stop-RecoveryVerifiedProcess enforces the recorded start time and preserve
 $state=@{ current=[pscustomobject]@{ Id=707; Path='C:/synthetic/worker.exe'; CommandLine='C:/synthetic/worker.exe --unit' }; stops=0 }
 $adapters=@{
   GetProcess={ param($id) if([int]$id -eq 707){ return $state.current }; return $null }.GetNewClosure()
-  GetProcessStartIdentity={ param($id) return 'start:new' }.GetNewClosure()
+  GetProcessStartIdentity={ param($id) return '2026-01-02T00:00:00.0000000Z' }.GetNewClosure()
   StopProcess={ param($id) $state.stops++; $state.current=$null }.GetNewClosure()
   Sleep={ param($ms) }.GetNewClosure()
 }
-$mismatch=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity 'start:old'
+$mismatch=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity '2026-01-01T00:00:00.0000000Z'
 $stopsAfterMismatch=[int]$state.stops
-$match=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity 'start:new'
+$match=Stop-RecoveryVerifiedProcess -ProcessId 707 -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0 -ExpectedStartIdentity '2026-01-02T00:00:00.0000000Z'
 $out=[ordered]@{
   mismatchPreserved=[bool]$mismatch.Preserved
   mismatchGone=[bool]$mismatch.Gone
@@ -1496,7 +1508,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
   };
   assert.deepEqual(output, {
     mismatchPreserved: true,
-    mismatchGone: true,
+    mismatchGone: false,
     stopsAfterMismatch: 0,
     matchStopped: true,
     matchGone: true,
@@ -1548,4 +1560,158 @@ Write-Output ('RESULT:' + (ConvertTo-Json @{ failed=$failed } -Compress -Depth 8
     failed: { file: string; messages: string[] }[];
   };
   assert.deepEqual(output.failed, []);
+});
+
+test("rehearsal never stops or adopts a pre-existing not-yet-listening process and refuses foreign paths", () => {
+  const memurai = "C:\\__mm_live_root__\\.tools\\redis\\Memurai\\memurai.exe";
+  const [loading, foreignPath] = runScenarios([
+    {
+      name: "redis",
+      port: 26379,
+      rehearsal: true,
+      expectedPath: memurai,
+      requiredTokens: ["local.conf"],
+      commandLine: `${memurai} local.conf`,
+      initialProcesses: [
+        {
+          id: 500,
+          path: memurai,
+          commandLine: `${memurai} local.conf`,
+          startIdentity: "2026-01-01T00:00:00.0000000Z",
+        },
+      ],
+      initialListeners: [],
+      initialPidText: "500\n2026-01-01T00:00:00.0000000Z",
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      name: "redis",
+      port: 26379,
+      rehearsal: true,
+      rehearsalRoot: "C:\\__mm_other_rehearsal_root__",
+      expectedPath: memurai,
+      requiredTokens: ["local.conf"],
+      commandLine: `${memurai} local.conf`,
+      initialProcesses: [],
+      initialListeners: [],
+      attempts: 3,
+      delay: 10,
+    },
+  ]);
+  assert.equal(loading.ok, true, loading.error ?? "");
+  assert.equal(loading.result?.Status, "Started");
+  assert.equal(loading.actions.some((a) => a.startsWith("stop:")), false);
+  assert.ok(loading.processes.some((p) => p.id === 500));
+  assert.equal(loading.pidFile.value, 9001);
+
+  assert.equal(foreignPath.ok, false);
+  assert.match(foreignPath.error ?? "", /resolves outside rehearsal root/i);
+  assert.deepEqual(foreignPath.actions, []);
+});
+
+test("live mode preserves a not-yet-listening process during its startup grace period", () => {
+  const recent = new Date().toISOString();
+  const scenario = runScenario({
+    initialProcesses: [
+      {
+        id: 100,
+        path: executable,
+        commandLine: defaultScenario().commandLine,
+        startIdentity: recent,
+      },
+    ],
+    initialPidText: `100\n${recent}`,
+    attempts: 3,
+    delay: 10,
+  });
+  assert.equal(scenario.ok, false);
+  assert.match(scenario.error ?? "", /startup grace period/i);
+  assert.equal(scenario.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(scenario.pidFile.value, 100);
+  assert.ok(scenario.processes.some((p) => p.id === 100));
+});
+
+test("missing or unparseable start time is not owned and a refused stop keeps the PID file", () => {
+  const unparseable = runScenario({
+    initialProcesses: [
+      {
+        id: 100,
+        path: executable,
+        commandLine: defaultScenario().commandLine,
+        startIdentity: "not-a-time",
+      },
+    ],
+    initialPidText: "100\nnot-a-time",
+    attempts: 3,
+    delay: 10,
+  });
+  assert.equal(unparseable.ok, false);
+  assert.match(unparseable.error ?? "", /start time is missing or unparseable/i);
+  assert.equal(unparseable.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(unparseable.pidFile.value, 100);
+
+  const script = `${driverPrefix()}
+${inMemoryPidPrefix()}
+$pidPath=${psQuote(syntheticPidFile)}
+$global:__mmPidStore[$pidPath]='707'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'
+$state=@{ current=[pscustomobject]@{ Id=707; Path='C:/synthetic/worker.exe'; CommandLine='C:/synthetic/worker.exe --unit' }; stops=0 }
+$adapters=@{
+  GetProcess={ param($id) if([int]$id -eq 707){ return $state.current }; return $null }.GetNewClosure()
+  GetProcessStartIdentity={ param($id) return '2026-01-02T00:00:00.0000000Z' }.GetNewClosure()
+  StopProcess={ param($id) $state.stops++ }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+}
+$result=Stop-RecoveryService -ProcessId 707 -PidFile $pidPath -ExpectedPath 'C:/synthetic/worker.exe' -RequiredTokens @('--unit') -Adapters $adapters -WaitAttempts 1 -WaitDelayMilliseconds 0
+$out=[ordered]@{
+  gone=[bool]$result.Gone
+  preserved=[bool]$result.Preserved
+  stops=[int]$state.stops
+  pidStillRecorded=$global:__mmPidStore.ContainsKey($pidPath)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+  const output = JSON.parse(runPowerShell(script)) as {
+    gone: boolean;
+    preserved: boolean;
+    stops: number;
+    pidStillRecorded: boolean;
+  };
+  assert.deepEqual(output, {
+    gone: false,
+    preserved: true,
+    stops: 0,
+    pidStillRecorded: true,
+  });
+});
+
+test("owned hung service holding its port is recovered after repeated failed health checks", () => {
+  const [owned, unowned] = runScenarios([
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+      initialPidText: "100\n2026-01-01T00:00:00.0000000Z",
+      probeFailures: 3,
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 100 }],
+      initialPidText: "55",
+      probeFailures: 3,
+      attempts: 3,
+      delay: 10,
+    },
+  ]);
+  assert.equal(owned.ok, true, owned.error ?? "");
+  assert.equal(owned.result?.Status, "Recovered");
+  assert.ok(owned.actions.includes("stop:100"));
+  assert.ok(owned.actions.includes("start:9001"));
+  assert.equal(owned.pidFile.value, 9001);
+
+  assert.equal(unowned.ok, false);
+  assert.match(unowned.error ?? "", /not owned by this root's PID record/i);
+  assert.equal(unowned.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(unowned.pidFile.value, 55);
 });

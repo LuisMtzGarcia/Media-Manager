@@ -80,7 +80,7 @@ function Read-RecoveryPidFile {
   }
   $startIdentity=$null
   if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=[DateTime]::UtcNow }
 }
 function Write-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
@@ -562,6 +562,7 @@ $adapters=@{
   EnsureRuntime={ param($directory) $state.runtimeChecks=[int]$state.runtimeChecks+1 }.GetNewClosure()
   GetListeners={ param($port) return @($state.listeners) }.GetNewClosure()
   GetProcess={ param($id) return (Get-MockProcess $id) }.GetNewClosure()
+  GetProcessStartIdentity={ param($id) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
   FindProcesses={ param($path) return @($state.processes) }.GetNewClosure()
   StopProcess={
     param($id)
@@ -603,7 +604,7 @@ $state.listeners=@(
   [pscustomobject]@{LocalAddress='192.168.1.108';LocalPort=25601;OwningProcess=300}
 )
 $relayPidPath=Join-Path (Join-Path $root '.runtime') 'komga-relay.pid'
-$global:__mmPidStore[[string]$relayPidPath]='55'
+$global:__mmPidStore[[string]$relayPidPath]='300'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'
 $started=Start-KomgaRelay -RepositoryRoot $root -Adapters $adapters
 $pidInfo=Read-RecoveryPidFile -Path $relayPidPath
 $results.adopt=[ordered]@{
@@ -652,7 +653,7 @@ try{
 Reset-State
 $state.processes=@([pscustomobject]@{Id=300;Path=$resolvedNode;CommandLine=$relayCommand})
 $state.listeners=@([pscustomobject]@{LocalAddress='192.168.1.108';LocalPort=25601;OwningProcess=300})
-$global:__mmPidStore[[string]$relayPidPath]='300'
+$global:__mmPidStore[[string]$relayPidPath]='300'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'
 $stopped=Stop-KomgaRelay -RepositoryRoot $root -Adapters $adapters
 $results.stopVerified=[ordered]@{
   status=$stopped.Status
@@ -693,7 +694,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $results -Compress -Depth 10))
   assert.deepEqual(output.filtered, ["192.168.1.108@300", "0.0.0.0@200"]);
   assert.equal(output.adopt.status, "Adopted");
   assert.equal(output.adopt.pid, 300);
-  assert.equal(output.adopt.repaired, true);
+  assert.equal(output.adopt.repaired, false);
   assert.equal(output.adopt.pidFile, 300);
   assert.deepEqual(output.adopt.actions, []);
   assert.equal(output.exposed.ok, false);

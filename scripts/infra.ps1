@@ -66,7 +66,8 @@ if($Stop){
         }.GetNewClosure()
         $wait=Wait-RecoveryCondition -Attempts 25 -DelayMilliseconds 200 -Check $stopCheck
         if(!$wait.Ready){
-            $null=Stop-RecoveryService -ProcessId $redisProcessId -PidFile $redisPidFile -ExpectedPath $redisExeStop -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200 -ExpectedStartIdentity $currentStart -Port 16379
+            $stopResult=Stop-RecoveryService -ProcessId $redisProcessId -PidFile $redisPidFile -ExpectedPath $redisExeStop -RequiredTokens @('local.conf') -WaitAttempts 10 -WaitDelayMilliseconds 200 -ExpectedStartIdentity $currentStart -Port 16379
+            if(!$stopResult.Gone -or $stopResult.Preserved){throw 'Redis process could not be stopped safely; preserving Memurai'}
         }else{
             Remove-RecoveryPidFileIfMatch -Path $redisPidFile -ProcessId $redisProcessId
         }

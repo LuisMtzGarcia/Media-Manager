@@ -117,7 +117,7 @@ function Read-RecoveryPidFile {
   }
   $startIdentity=$null
   if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=[DateTime]::UtcNow }
 }
 function Write-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
@@ -362,6 +362,7 @@ function Get-StateProcess([int]$id){
 }
 $getListeners={ param($port) @($global:__state.Listeners | Where-Object { [int]$_.LocalPort -eq [int]$port }) }
 $getProcess={ param($id) Get-StateProcess ([int]$id) }
+$getStartIdentity={ param($id) return '2026-01-01T00:00:00.0000000Z' }
 $findProcesses={ param($expectedPath) @($global:__state.Processes) }
 $stopProcess={ param($id) [void]$global:__state.Actions.Add('stop:'+[string]$id); $global:__state.Processes=@($global:__state.Processes | Where-Object { [int]$_.Id -ne [int]$id }); $global:__state.Listeners=@($global:__state.Listeners | Where-Object { [int]$_.OwningProcess -ne [int]$id }) }
 $sleep={ param($ms) [void]$global:__state.Actions.Add('sleep:'+[string]$ms) }
@@ -373,6 +374,7 @@ function Run-Start($initialListeners,$initialProcesses,$initialPid,[bool]$probeO
   $adapters=@{
     GetListeners=$listenerAdapters.GetListeners
     GetProcess=$getProcess
+    GetProcessStartIdentity=$getStartIdentity
     FindProcesses=$findProcesses
     StopProcess=$stopProcess
     Sleep=$sleep
@@ -400,7 +402,7 @@ $javaLoopback=New-L '127.0.0.1' 100
 $relayListener=New-L '192.168.1.108' 300
 $out=[ordered]@{
   scenarios=[ordered]@{
-    adoptWithRelay=(Run-Start @($javaLoopback,$relayListener) @($javaProcess,$relayProcess) '55' $true)
+    adoptWithRelay=(Run-Start @($javaLoopback,$relayListener) @($javaProcess,$relayProcess) '100' $true)
     startWithRelay=(Run-Start @($relayListener) @($relayProcess) $null $true)
     foreignFixedRelay=(Run-Start @($javaLoopback,(New-L '192.168.1.108' 200)) @($javaProcess,$foreignProcess) '100' $true)
     wrongRelayScript=(Run-Start @((New-L '192.168.1.108' 301)) @($wrongRelayProcess) $null $true)

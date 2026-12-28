@@ -2117,7 +2117,7 @@ function Invoke-ServiceSupervisionTransition {
                 }
                 foreach($processId in $processIds){
                     $stop=Stop-RecoveryService -ProcessId $processId -PidFile $role.PidFile -ExpectedPath $config.NodePath -RequiredTokens @($legacyArguments) -Adapters $Adapters -Matcher $matcher
-                    if(-not $stop.Gone){
+                    if(-not $stop.Gone -or $stop.Preserved){
                         throw "Legacy $($role.Name) process $processId could not be stopped safely; preserving existing process"
                     }
                     $retired+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=[int]$processId; Status='Retired' }

@@ -1160,6 +1160,61 @@ function Test-RecoveryProcessOwnsOtherPort {
     return $false
 }
 
+function ConvertTo-RecoveryStartTime {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if([string]::IsNullOrWhiteSpace($Value)){return $null}
+    $parsed=[DateTimeOffset]::MinValue
+    if(-not [DateTimeOffset]::TryParse($Value.Trim(),[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$parsed)){return $null}
+    return $parsed
+}
+
+function Test-RecoveryStartIdentityEqual {
+    param([AllowNull()][AllowEmptyString()][string]$Left,[AllowNull()][AllowEmptyString()][string]$Right)
+    $a=ConvertTo-RecoveryStartTime $Left
+    $b=ConvertTo-RecoveryStartTime $Right
+    if($null -eq $a -or $null -eq $b){return $false}
+    return ($a.UtcTicks -eq $b.UtcTicks)
+}
+
+function Test-RecoveryPathUnderRoot {
+    param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][string]$Root)
+    $left=(Get-RecoveryCanonicalPathOrFull $Path).TrimEnd([char[]]@('\','/'))
+    $right=(Get-RecoveryCanonicalPathOrFull $Root).TrimEnd([char[]]@('\','/'))
+    if(Test-RecoveryPathEqual $left $right){return $true}
+    $separator=[IO.Path]::DirectorySeparatorChar
+    return $left.StartsWith(($right+[string]$separator),[StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-RecoveryRehearsalPath {
+    param([AllowNull()][AllowEmptyString()][string]$Path=$null)
+    if(-not (Test-RecoveryRehearsalMode)){return}
+    $rootRaw=[string]$env:MM_REHEARSAL_ROOT
+    if([string]::IsNullOrWhiteSpace($rootRaw)){throw 'Rehearsal root is required'}
+    $root=Get-RecoveryCanonicalPathOrFull $rootRaw
+    $runtime=Join-Path $root '.runtime'
+    if(Test-Path -LiteralPath $runtime){
+        $resolvedRuntime=Get-RecoveryCanonicalPath -Path $runtime
+        if(-not (Test-RecoveryPathUnderRoot -Path $resolvedRuntime -Root $root)){
+            throw "Rehearsal .runtime resolves outside rehearsal root: $resolvedRuntime"
+        }
+    }
+    if(-not [string]::IsNullOrWhiteSpace($Path)){
+        $full=[IO.Path]::GetFullPath($Path)
+        $existing=$full
+        while(-not (Test-Path -LiteralPath $existing)){
+            $parent=[IO.Path]::GetDirectoryName($existing)
+            if([string]::IsNullOrEmpty($parent) -or $parent -eq $existing){break}
+            $existing=$parent
+        }
+        $resolvedExisting=Get-RecoveryCanonicalPathOrFull $existing
+        $suffix=$full.Substring($existing.Length).TrimStart([char[]]@('\','/'))
+        $resolved=if([string]::IsNullOrEmpty($suffix)){$resolvedExisting}else{Join-Path $resolvedExisting $suffix}
+        if(-not (Test-RecoveryPathUnderRoot -Path $resolved -Root $root)){
+            throw "Rehearsal path $Path resolves outside rehearsal root $root"
+        }
+    }
+}
+
 function Test-RecoveryPidOwnership {
     param(
         [Parameter(Mandatory=$true)][int]$ProcessId,
@@ -1185,26 +1240,15 @@ function Test-RecoveryPidOwnership {
     $currentStart=''
     try{$currentStart=[string](& $getStartIdentity $ProcessId)}catch{$currentStart=''}
     $result.StartIdentity=$currentStart
+    if($null -eq (ConvertTo-RecoveryStartTime $currentStart)){
+        $result.Reason='current start time is missing or unparseable'; return $result
+    }
     $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
-    if(-not [string]::IsNullOrWhiteSpace($recordedStart)){
-        if([string]::IsNullOrWhiteSpace($currentStart) -or $currentStart -cne $recordedStart){
-            $result.Reason='start time mismatch'; return $result
-        }
-    }else{
-        # Safe rule for a pre-upgrade PID-only file: the process must have started
-        # no later than the PID file was written when both times are available.
-        $lastWrite=Get-RecoveryField $pidInfo 'LastWriteTimeUtc'
-        if(-not [string]::IsNullOrWhiteSpace($currentStart) -and $null -ne $lastWrite){
-            $startTime=[DateTimeOffset]::MinValue
-            if([DateTimeOffset]::TryParse($currentStart,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$startTime)){
-                $fileTime=[DateTimeOffset]::MinValue
-                if($lastWrite -is [DateTime]){$fileTime=[DateTimeOffset]$lastWrite.ToUniversalTime()}
-                elseif($lastWrite -is [DateTimeOffset]){$fileTime=$lastWrite.ToUniversalTime()}
-                if($fileTime -gt [DateTimeOffset]::MinValue -and $startTime -gt $fileTime.AddSeconds(2)){
-                    $result.Reason='process started after pid file was recorded'; return $result
-                }
-            }
-        }
+    if($null -eq (ConvertTo-RecoveryStartTime $recordedStart)){
+        $result.Reason='recorded start time is missing or unparseable'; return $result
+    }
+    if(-not (Test-RecoveryStartIdentityEqual $recordedStart $currentStart)){
+        $result.Reason='start time mismatch'; return $result
     }
     $getProcessListeners=Get-RecoveryAdapter $Adapters 'GetProcessListeners' ${function:Get-RecoveryNativeProcessListeners}
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
@@ -1226,60 +1270,56 @@ function Stop-RecoveryVerifiedProcess {
         [scriptblock]$Matcher=$null,
         [AllowNull()][AllowEmptyString()][string]$PidFile=$null,
         [AllowNull()][AllowEmptyString()][string]$ExpectedStartIdentity='',
-        [int]$Port=0
+        [int]$Port=0,
+        [switch]$RehearsalOwned
     )
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $stopProcess=Get-RecoveryAdapter $Adapters 'StopProcess' ${function:Stop-RecoveryNativeProcess}
     $sleep=Get-RecoveryAdapter $Adapters 'Sleep' ${function:Invoke-RecoverySleep}
     $getStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-RecoveryNativeProcessStartIdentity}
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    if(-not [string]::IsNullOrWhiteSpace($PidFile)){Assert-RecoveryRehearsalPath -Path $PidFile}
     $current=& $getProcess $ProcessId
     if($null -eq $current){
         return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$false; Detail='process not running' }
     }
+    if((Test-RecoveryRehearsalMode) -and -not $RehearsalOwned){
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='rehearsal mode refuses to stop a pre-existing process' }
+    }
     if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
-        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='identity mismatch; preserved process' }
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='identity mismatch; preserved process' }
     }
     $currentStart=''
     try{$currentStart=[string](& $getStartIdentity $ProcessId)}catch{$currentStart=''}
+    if($null -eq (ConvertTo-RecoveryStartTime $currentStart)){
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='current start time is missing or unparseable; preserved process' }
+    }
     if(-not [string]::IsNullOrWhiteSpace($ExpectedStartIdentity)){
-        if([string]::IsNullOrWhiteSpace($currentStart) -or $currentStart -cne $ExpectedStartIdentity){
-            return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='start time mismatch; preserved process' }
+        if(-not (Test-RecoveryStartIdentityEqual $ExpectedStartIdentity $currentStart)){
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='start time mismatch; preserved process' }
         }
     }
     if(-not [string]::IsNullOrWhiteSpace($PidFile)){
         $pidInfo=Read-RecoveryPidFile -Path $PidFile
         if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $ProcessId){
-            return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='pid file does not match process; preserved process' }
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='pid file does not match process; preserved process' }
         }
         $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
-        if(-not [string]::IsNullOrWhiteSpace($recordedStart)){
-            if([string]::IsNullOrWhiteSpace($currentStart) -or $currentStart -cne $recordedStart){
-                return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='start time mismatch; preserved process' }
-            }
-        }elseif([string]::IsNullOrWhiteSpace($ExpectedStartIdentity)){
-            $lastWrite=Get-RecoveryField $pidInfo 'LastWriteTimeUtc'
-            if(-not [string]::IsNullOrWhiteSpace($currentStart) -and $null -ne $lastWrite){
-                $startTime=[DateTimeOffset]::MinValue
-                if([DateTimeOffset]::TryParse($currentStart,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$startTime)){
-                    $fileTime=[DateTimeOffset]::MinValue
-                    if($lastWrite -is [DateTime]){$fileTime=[DateTimeOffset]$lastWrite.ToUniversalTime()}
-                    elseif($lastWrite -is [DateTimeOffset]){$fileTime=$lastWrite.ToUniversalTime()}
-                    if($fileTime -gt [DateTimeOffset]::MinValue -and $startTime -gt $fileTime.AddSeconds(2)){
-                        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='process started after pid file was recorded; preserved process' }
-                    }
-                }
-            }
+        if($null -eq (ConvertTo-RecoveryStartTime $recordedStart)){
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='recorded start time is missing or unparseable; preserved process' }
+        }
+        if(-not (Test-RecoveryStartIdentityEqual $recordedStart $currentStart)){
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='start time mismatch; preserved process' }
         }
     }
     if($Port -gt 0){
         $getProcessListeners=Get-RecoveryAdapter $Adapters 'GetProcessListeners' ${function:Get-RecoveryNativeProcessListeners}
         if(Test-RecoveryProcessOwnsOtherPort -ProcessId $ProcessId -ExpectedPort $Port -GetProcessListeners $getProcessListeners -GetListeners $getListeners){
-            return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='process owns a listener on another port; preserved process' }
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='process owns a listener on another port; preserved process' }
         }
     }
     if((Test-RecoveryRehearsalMode) -and (Test-RecoveryProcessOwnsLivePort -ProcessId $ProcessId -GetListeners $getListeners)){
-        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='rehearsal mode refuses to stop a process owning a live port' }
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='rehearsal mode refuses to stop a process owning a live port' }
     }
     & $stopProcess $ProcessId
     $testIdentity=${function:Test-RecoveryProcessIdentity}
@@ -1297,7 +1337,6 @@ function Stop-RecoveryVerifiedProcess {
     }
     return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail="process $ProcessId did not stop" }
 }
-
 function Stop-RecoveryService {
     param(
         [Parameter(Mandatory=$true)][int]$ProcessId,
@@ -1309,10 +1348,11 @@ function Stop-RecoveryService {
         [int]$WaitDelayMilliseconds=200,
         [scriptblock]$Matcher=$null,
         [AllowNull()][AllowEmptyString()][string]$ExpectedStartIdentity='',
-        [int]$Port=0
+        [int]$Port=0,
+        [switch]$RehearsalOwned
     )
-    $result=Stop-RecoveryVerifiedProcess -ProcessId $ProcessId -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Adapters $Adapters -WaitAttempts $WaitAttempts -WaitDelayMilliseconds $WaitDelayMilliseconds -Matcher $Matcher -PidFile $PidFile -ExpectedStartIdentity $ExpectedStartIdentity -Port $Port
-    if($result.Gone -and ![string]::IsNullOrEmpty($PidFile)){
+    $result=Stop-RecoveryVerifiedProcess -ProcessId $ProcessId -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Adapters $Adapters -WaitAttempts $WaitAttempts -WaitDelayMilliseconds $WaitDelayMilliseconds -Matcher $Matcher -PidFile $PidFile -ExpectedStartIdentity $ExpectedStartIdentity -Port $Port -RehearsalOwned:$RehearsalOwned
+    if($result.Gone -and -not $result.Preserved -and ![string]::IsNullOrEmpty($PidFile)){
         Remove-RecoveryPidFileIfMatch -Path $PidFile -ProcessId $ProcessId
     }
     return $result
@@ -1342,19 +1382,23 @@ function Stop-RecoveryVerifiedProcessTree {
     $stopProcess=Get-RecoveryAdapter $Adapters 'StopProcess' ${function:Stop-RecoveryNativeProcess}
     $sleep=Get-RecoveryAdapter $Adapters 'Sleep' ${function:Invoke-RecoverySleep}
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
+    if(-not [string]::IsNullOrWhiteSpace($PidFile)){Assert-RecoveryRehearsalPath -Path $PidFile}
     $current=& $getProcess $ProcessId
     if($null -eq $current){
         return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$false; Detail='process not running'; ProcessId=$ProcessId; TreeIds=@() }
     }
+    if(Test-RecoveryRehearsalMode){
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='rehearsal mode refuses to stop a pre-existing process'; ProcessId=$ProcessId; TreeIds=@() }
+    }
     if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
-        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='identity mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='identity mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
     }
     $rootStart=[string](& $getStartIdentity $ProcessId)
-    if([string]::IsNullOrWhiteSpace($rootStart)){
+    if($null -eq (ConvertTo-RecoveryStartTime $rootStart)){
         return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail="cannot verify start time for process $ProcessId"; ProcessId=$ProcessId; TreeIds=@() }
     }
-    if(-not [string]::IsNullOrWhiteSpace($ExpectedStartIdentity) -and $rootStart -cne $ExpectedStartIdentity){
-        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='start time mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
+    if(-not [string]::IsNullOrWhiteSpace($ExpectedStartIdentity) -and -not (Test-RecoveryStartIdentityEqual $ExpectedStartIdentity $rootStart)){
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail='start time mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
     }
     $tree=@(& $getTree $ProcessId | Where-Object { $null -ne $_ })
     if($tree.Count -eq 0){$tree=@([pscustomobject]@{ Id=$ProcessId; ParentId=0; Path=$null; CommandLine=$null; StartIdentity=$rootStart })}
@@ -1570,6 +1614,26 @@ function Start-RecoveryService {
         $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
         $requireListener=($Port -gt 0)
         $rehearsal=(Test-RecoveryRehearsalMode)
+        $preexistingIds=@()
+        if($rehearsal){
+            Assert-RecoveryRehearsalPath -Path $PidFile
+            $initialCandidates=@(& $findProcesses $ExpectedPath | Where-Object { $null -ne $_ })
+            foreach($candidate in $initialCandidates){
+                $candidateId=[int](Get-RecoveryField $candidate 'Id')
+                if($candidateId -gt 0){$preexistingIds+=$candidateId}
+            }
+            if($requireListener){
+                foreach($listener in @(& $getListeners $Port | Where-Object { $null -ne $_ })){
+                    $ownerRaw=Get-RecoveryField $listener 'OwningProcess'
+                    if($null -ne $ownerRaw){
+                        $ownerValue=0
+                        if([int]::TryParse([string]$ownerRaw,[ref]$ownerValue) -and $ownerValue -gt 0){$preexistingIds+=$ownerValue}
+                    }
+                }
+            }
+            $preexistingIds=@($preexistingIds | Sort-Object -Unique)
+        }
+        $recovered=$false
 
         if($requireListener){
             $listeners=@(& $getListeners $Port | Where-Object { $null -ne $_ })
@@ -1578,6 +1642,9 @@ function Start-RecoveryService {
                 if(!$listenerStatus.ValidLoopback){throw "$Name listener on port $Port is not loopback; preserving existing listener"}
                 if($listenerStatus.OwnerIds.Count -ne 1){throw "$Name has multiple listener owners on port $Port; preserving existing processes"}
                 $ownerId=[int]$listenerStatus.OwnerIds[0]
+                if($rehearsal -and ($preexistingIds -contains $ownerId)){
+                    throw "$Name listener on port $Port belongs to a pre-existing process; rehearsal mode refuses to adopt it"
+                }
                 $owner=& $getProcess $ownerId
                 if($null -eq $owner){throw "$Name listener on port $Port is owned by unavailable process $ownerId; preserving existing listener"}
                 if(-not (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)){
@@ -1589,12 +1656,36 @@ function Start-RecoveryService {
                 $candidates=@(& $findProcesses $ExpectedPath | Where-Object { $null -ne $_ })
                 $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)
                 if($rehearsal){
-                    $matched=@($matched | Where-Object { -not (Test-RecoveryProcessOwnsLivePort -ProcessId ([int](Get-RecoveryField $_ 'Id')) -GetListeners $getListeners) })
+                    $matched=@($matched | Where-Object { $preexistingIds -notcontains [int](Get-RecoveryField $_ 'Id') })
                 }
                 $duplicates=@($matched | Where-Object { [int](Get-RecoveryField $_ 'Id') -ne $ownerId })
                 if($duplicates.Count -gt 0){
                     $ids=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
                     throw "$Name has duplicate managed processes ($($ids -join ', ')); preserving existing processes"
+                }
+                $ownerStart=''
+                try{$ownerStart=[string](& $getStartIdentity $ownerId)}catch{$ownerStart=''}
+                if($null -eq (ConvertTo-RecoveryStartTime $ownerStart)){
+                    throw "$Name listener on port $Port has a missing or unparseable start time; preserving existing listener"
+                }
+                $pidInfo=Read-RecoveryPidFile -Path $PidFile
+                if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $ownerId){
+                    throw "$Name listener on port $Port is not owned by this root's PID record; preserving existing listener"
+                }
+                $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
+                if(-not [string]::IsNullOrWhiteSpace($recordedStart)){
+                    if(-not (Test-RecoveryStartIdentityEqual $recordedStart $ownerStart)){
+                        throw "$Name listener on port $Port start time does not match its PID record; preserving existing listener"
+                    }
+                }else{
+                    $lastWrite=Get-RecoveryField $pidInfo 'LastWriteTimeUtc'
+                    $startTime=ConvertTo-RecoveryStartTime $ownerStart
+                    $fileTime=[DateTimeOffset]::MinValue
+                    if($lastWrite -is [DateTime]){$fileTime=[DateTimeOffset]$lastWrite.ToUniversalTime()}
+                    elseif($lastWrite -is [DateTimeOffset]){$fileTime=$lastWrite.ToUniversalTime()}
+                    if($fileTime -le [DateTimeOffset]::MinValue -or $null -eq $startTime -or $startTime -gt $fileTime.AddSeconds(2)){
+                        throw "$Name listener on port $Port has a legacy PID record that cannot be verified; preserving existing listener"
+                    }
                 }
                 $existingCheck={
                     param($attempt)
@@ -1603,40 +1694,38 @@ function Start-RecoveryService {
                 $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $existingCheck -Sleep $sleep
                 if(!$wait.Ready){
                     $detail=if([string]::IsNullOrEmpty([string]$wait.Detail)){'not ready'}else{[string]$wait.Detail}
-                    throw "$Name existing process $ownerId failed health check ($detail); preserving existing process"
-                }
-                $pidInfo=Read-RecoveryPidFile -Path $PidFile
-                $repaired=$false
-                if(-not $CheckOnly -and (!$pidInfo.Valid -or $pidInfo.Value -ne $ownerId)){
-                    if($rehearsal -and (Test-RecoveryProcessOwnsLivePort -ProcessId $ownerId -GetListeners $getListeners)){
-                        throw "$Name listener on port $Port belongs to a process that owns a live port; refusing to record PID"
+                    if($CheckOnly -or $wait.Fatal -or $wait.Attempts -lt 2){
+                        throw "$Name existing process $ownerId failed health check ($detail); preserving existing process"
                     }
-                    $ownerStart=''
-                    try{$ownerStart=[string](& $getStartIdentity $ownerId)}catch{$ownerStart=''}
-                    Write-RecoveryPidFile -Path $PidFile -ProcessId $ownerId -StartIdentity $ownerStart
-                    $repaired=$true
+                    $ownership=Test-RecoveryPidOwnership -ProcessId $ownerId -PidFile $PidFile -Process $owner -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher -Adapters $Adapters -Port $Port
+                    if(-not $ownership.Owned){
+                        throw "$Name existing process $ownerId failed health check ($detail) and ownership is unproven ($($ownership.Reason)); preserving existing process"
+                    }
+                    $stopResult=Stop-RecoveryService -ProcessId $ownerId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $ownerStart -Port $Port
+                    if(!$stopResult.Gone -or $stopResult.Preserved){
+                        throw "$Name unhealthy managed process $ownerId could not be stopped safely; preserving existing process"
+                    }
+                    $recovered=$true
+                }else{
+                    $repaired=$false
+                    if(-not $CheckOnly -and [string]::IsNullOrWhiteSpace($recordedStart)){
+                        Write-RecoveryPidFile -Path $PidFile -ProcessId $ownerId -StartIdentity $ownerStart
+                        $repaired=$true
+                    }
+                    return [pscustomobject]@{ Name=$Name; Status='Adopted'; ProcessId=$ownerId; Started=$false; Healthy=$true; PidRepaired=$repaired; Recovered=$false; Attempts=$wait.Attempts }
                 }
-                return [pscustomobject]@{ Name=$Name; Status='Adopted'; ProcessId=$ownerId; Started=$false; Healthy=$true; PidRepaired=$repaired; Recovered=$false; Attempts=$wait.Attempts }
             }
         }
 
         $candidates=@(& $findProcesses $ExpectedPath | Where-Object { $null -ne $_ })
         $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher)
         if($rehearsal){
-            $relevant=@()
-            foreach($candidate in $matched){
-                $candidateId=[int](Get-RecoveryField $candidate 'Id')
-                if(Test-RecoveryProcessOwnsLivePort -ProcessId $candidateId -GetListeners $getListeners){continue}
-                $candidateOwnership=Test-RecoveryPidOwnership -ProcessId $candidateId -PidFile $PidFile -Process $candidate -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $ProcessMatcher -Adapters $Adapters -Port $Port
-                if($candidateOwnership.Owned){$relevant+=$candidate}
-            }
-            $matched=@($relevant)
+            $matched=@($matched | Where-Object { $preexistingIds -notcontains [int](Get-RecoveryField $_ 'Id') })
         }
         if($matched.Count -gt 1){
             $ids=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
             throw "$Name has duplicate managed processes ($($ids -join ', ')); preserving existing processes"
         }
-        $recovered=$false
         if($matched.Count -eq 1){
             $existingId=[int](Get-RecoveryField $matched[0] 'Id')
             $orphanCheck={
@@ -1646,15 +1735,33 @@ function Start-RecoveryService {
             $wait=Wait-RecoveryCondition -Attempts $StartupAttempts -DelayMilliseconds $StartupDelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -Check $orphanCheck -Sleep $sleep
             if($wait.Ready){
                 $pidInfo=Read-RecoveryPidFile -Path $PidFile
+                if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $existingId){
+                    throw "$Name existing process $existingId is not owned by this root's PID record; preserving existing process"
+                }
+                $existingStart=''
+                try{$existingStart=[string](& $getStartIdentity $existingId)}catch{$existingStart=''}
+                if($null -eq (ConvertTo-RecoveryStartTime $existingStart)){
+                    throw "$Name existing process $existingId has a missing or unparseable start time; preserving existing process"
+                }
+                $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
                 $repaired=$false
-                if(-not $CheckOnly -and (!$pidInfo.Valid -or $pidInfo.Value -ne $existingId)){
-                    if($rehearsal -and (Test-RecoveryProcessOwnsLivePort -ProcessId $existingId -GetListeners $getListeners)){
-                        throw "$Name existing process $existingId owns a live port; refusing to record PID in rehearsal mode"
+                if(-not [string]::IsNullOrWhiteSpace($recordedStart)){
+                    if(-not (Test-RecoveryStartIdentityEqual $recordedStart $existingStart)){
+                        throw "$Name existing process $existingId start time does not match its PID record; preserving existing process"
                     }
-                    $existingStart=''
-                    try{$existingStart=[string](& $getStartIdentity $existingId)}catch{$existingStart=''}
-                    Write-RecoveryPidFile -Path $PidFile -ProcessId $existingId -StartIdentity $existingStart
-                    $repaired=$true
+                }else{
+                    $lastWrite=Get-RecoveryField $pidInfo 'LastWriteTimeUtc'
+                    $startTime=ConvertTo-RecoveryStartTime $existingStart
+                    $fileTime=[DateTimeOffset]::MinValue
+                    if($lastWrite -is [DateTime]){$fileTime=[DateTimeOffset]$lastWrite.ToUniversalTime()}
+                    elseif($lastWrite -is [DateTimeOffset]){$fileTime=$lastWrite.ToUniversalTime()}
+                    if($fileTime -le [DateTimeOffset]::MinValue -or $null -eq $startTime -or $startTime -gt $fileTime.AddSeconds(2)){
+                        throw "$Name existing process $existingId has a legacy PID record that cannot be verified; preserving existing process"
+                    }
+                    if(-not $CheckOnly){
+                        Write-RecoveryPidFile -Path $PidFile -ProcessId $existingId -StartIdentity $existingStart
+                        $repaired=$true
+                    }
                 }
                 return [pscustomobject]@{ Name=$Name; Status='Adopted'; ProcessId=$existingId; Started=$false; Healthy=$true; PidRepaired=$repaired; Recovered=$false; Attempts=$wait.Attempts }
             }
@@ -1683,6 +1790,14 @@ function Start-RecoveryService {
                             throw "$Name existing process $existingId ownership is unproven ($($ownership.Reason)); preserving existing process"
                         }
                     }else{
+                        if(-not $rehearsal){
+                            $startTime=ConvertTo-RecoveryStartTime $ownership.StartIdentity
+                            $graceSeconds=[Math]::Max(60,[Math]::Ceiling(($StartupAttempts*$StartupDelayMilliseconds)/1000))
+                            $ageSeconds=([DateTimeOffset]::UtcNow-$startTime.ToUniversalTime()).TotalSeconds
+                            if($ageSeconds -lt $graceSeconds){
+                                throw "$Name existing process $existingId is within its startup grace period ($([Math]::Floor($ageSeconds))s of ${graceSeconds}s); preserving existing process"
+                            }
+                        }
                         $stopResult=Stop-RecoveryService -ProcessId $existingId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $ownership.StartIdentity -Port $Port
                         if(!$stopResult.Gone -or $stopResult.Preserved){
                             throw "$Name unhealthy managed process $existingId could not be stopped safely; preserving existing process"
@@ -1706,10 +1821,15 @@ function Start-RecoveryService {
         }
         $newStart=''
         try{$newStart=[string](& $getStartIdentity $newId)}catch{$newStart=''}
+        if($null -eq (ConvertTo-RecoveryStartTime $newStart)){
+            $newProcess=& $getProcess $newId
+            if($null -eq $newProcess){throw "$Name started process $newId exited before PID could be recorded"}
+            throw "$Name could not verify start time for new process $newId; refusing to record PID"
+        }
         try{
             Write-RecoveryPidFile -Path $PidFile -ProcessId $newId -StartIdentity $newStart
         }catch{
-            $null=Stop-RecoveryVerifiedProcess -ProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -PidFile $PidFile -ExpectedStartIdentity $newStart -Port $Port
+            $null=Stop-RecoveryVerifiedProcess -ProcessId $newId -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -PidFile $PidFile -ExpectedStartIdentity $newStart -Port $Port -RehearsalOwned
             throw "$Name could not record PID: $($_.Exception.Message)"
         }
         $replacedStalePid=($pidBefore.Exists -and (!$pidBefore.Valid -or $pidBefore.Value -ne $newId))
@@ -1723,7 +1843,7 @@ function Start-RecoveryService {
             if($recovered){$finalStatus='Recovered'}
             return [pscustomobject]@{ Name=$Name; Status=$finalStatus; ProcessId=$newId; Started=$true; Healthy=$true; PidRepaired=$replacedStalePid; Recovered=$recovered; Attempts=$wait.Attempts }
         }
-        $cleanup=Stop-RecoveryService -ProcessId $newId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $newStart -Port $Port
+        $cleanup=Stop-RecoveryService -ProcessId $newId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $newStart -Port $Port -RehearsalOwned
         $detail=if([string]::IsNullOrEmpty([string]$wait.Detail)){if($wait.Fatal){'health check failed'}else{'startup timeout'}}else{[string]$wait.Detail}
         if(!$cleanup.Gone -or $cleanup.Preserved){
             throw "$Name failed health check ($detail); partial process $newId could not be stopped safely"

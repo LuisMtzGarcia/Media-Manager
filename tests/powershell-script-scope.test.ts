@@ -75,7 +75,7 @@ function Read-RecoveryPidFile {
   }
   $startIdentity=$null
   if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=[DateTime]::UtcNow }
 }
 function Write-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
@@ -134,6 +134,7 @@ test("nested production script scopes resolve captured helpers for adapters, wai
     $processState=@{ current=[pscustomobject]@{ Id=707; Path='C:/synthetic/worker.exe'; CommandLine='C:/synthetic/worker.exe --unit' } }
     $stopAdapters=@{
       GetProcess={ param($id) if([int]$id -eq 707){ return $processState.current }; return $null }.GetNewClosure()
+      GetProcessStartIdentity={ param($id) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
       StopProcess={ param($id) $processState.current=$null }.GetNewClosure()
       Sleep={ param($ms) }.GetNewClosure()
     }
@@ -202,6 +203,7 @@ ${inMemoryPidOverride()}
       }
       return $null
     }.GetNewClosure()
+    $getStartIdentity={ param($id) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
     $findProcesses={
       param($path)
       return @($state.processes)
@@ -233,6 +235,7 @@ ${inMemoryPidOverride()}
     $adapters=@{
       GetListeners=$listenerAdapters['GetListeners']
       GetProcess=$getProcess
+      GetProcessStartIdentity=$getStartIdentity
       FindProcesses=$findProcesses
       StopProcess=$stopProcess
       Sleep=$sleep
@@ -251,7 +254,7 @@ ${inMemoryPidOverride()}
     }
     $state.processes=@([pscustomobject]@{ Id=100; Path=$expectedJava; CommandLine='C:/synthetic/java.exe -jar ../../.tools/komga.jar --server.port=25601' })
     $state.listeners=@(@{ LocalAddress='127.0.0.1'; OwningProcess=100 })
-    $pidStore[$pidFile]='55'
+    $pidStore[$pidFile]='100'
     $adopted=Start-RecoveryService @params
     $asserted=[int](Assert-RecoveryServiceListener -Name 'Komga' -Port 25601 -PidFile $pidFile -ExpectedPath $expectedJava -RequiredTokens @('komga.jar','--server.port=25601') -Adapters $adapters -RequirePidMatch)
     $result.adopted=[ordered]@{ status=[string]$adopted.Status; processId=[int]$adopted.ProcessId; started=[bool]$adopted.Started; pidRepaired=[bool]$adopted.PidRepaired; asserted=$asserted; startCalls=[int]$state.startCalls }
@@ -261,7 +264,7 @@ ${inMemoryPidOverride()}
     $state.startCalls=0
     $state.pendingOwner=200
     $state.addListenerAfter=2
-    [void]$pidStore.Remove($pidFile)
+    $pidStore[$pidFile]='200'
     $params['Name']='komga-orphan'
     $orphaned=Start-RecoveryService @params
     $result.orphaned=[ordered]@{ status=[string]$orphaned.Status; processId=[int]$orphaned.ProcessId; started=[bool]$orphaned.Started; recovered=[bool]$orphaned.Recovered; startCalls=[int]$state.startCalls }
@@ -352,6 +355,7 @@ ${inMemoryPidOverride()}
       }
       return $null
     }.GetNewClosure()
+    $getStartIdentity={ param($id) return '2026-01-01T00:00:00.0000000Z' }.GetNewClosure()
     $findProcesses={ param($path) return @($state.processes) }.GetNewClosure()
     $stopProcess={
       param($id)
@@ -375,10 +379,12 @@ ${inMemoryPidOverride()}
       EnsureRuntime={ param($directory) $state.runtimeChecks++ }.GetNewClosure()
       GetListeners=$getListeners
       GetProcess=$getProcess
+      GetProcessStartIdentity=$getStartIdentity
       FindProcesses=$findProcesses
       StopProcess=$stopProcess
       Sleep=$sleep
     }
+    $pidStore[$pidFile]='4242'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'
     $started=Start-KomgaRelay -RepositoryRoot $repositoryRoot -Adapters $adapters
     $result.started=[ordered]@{ status=[string]$started.Status; processId=[int]$started.ProcessId; started=[bool]$started.Started; volumeChecks=[int]$state.volumeChecks; runtimeChecks=[int]$state.runtimeChecks; stopCalls=[int]$state.stopCalls }
     $pidBefore=Read-RecoveryPidFile -Path $pidFile
