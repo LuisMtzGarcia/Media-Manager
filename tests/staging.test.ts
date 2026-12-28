@@ -460,6 +460,22 @@ class MemoryDB {
       const existed = this.trusted.delete(id);
       return this.ok([], existed ? 1 : 0);
     }
+    if (low.startsWith("insert into trusted_sources values($1,$2,$3)")) {
+      this.trusted.add([params[0], params[1], params[2]].join("|"));
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set pack=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.pack = true;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update searches set enabled=true where request=$1")) {
+      const row = this.searches.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.enabled = true;
+      return this.ok([], 1);
+    }
     if (low.startsWith("update discoveries set rejected=true")) {
       const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
       if (!row) return this.ok([], 0);
@@ -510,6 +526,7 @@ class MemoryDB {
               outcome: discovery.decision?.outcome ?? null,
               dattempt: discovery.attempt,
               rejected: discovery.rejected,
+              accepted: discovery.accepted,
               asset_state: asset.state,
             },
           ];
@@ -543,15 +560,15 @@ class MemoryDB {
         !title ||
         !asset ||
         !discovery ||
-        search.revision !== Number(params[3]) ||
+        search.revision < Number(params[3]) ||
         ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
         search.expires <= Date.now() ||
         discovery.attempt !== search.attempt ||
         discovery.rejected ||
+        !discovery.accepted ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
-        (title.kind !== "movie" &&
-          !(discovery.accepted && /^telegram:[0-9]+$/.test(request.actor))) ||
+        (title.kind !== "movie" && !/^telegram:[0-9]+$/.test(request.actor)) ||
         title.retired ||
         title.generated ||
         request.actor !== params[5] ||
@@ -1790,6 +1807,43 @@ test("staging waiting states stall on progress_at and tolerate rising checking p
   assert.equal(step.error, null);
   assert.equal(step.progress, 3000);
   assert.ok(step.progress_at > Date.now() - minute);
+});
+
+test("staging tolerates additive trust, approve, pack and acquire changes but stops on cancel", async () => {
+  const db = new MemoryDB();
+  const { requests } = await stageAuthorized(db, "additive-stage");
+  const discovery = db.discoveries.get(REQ + "|" + KEY)!;
+  discovery.release.grant = "synthetic-grant";
+  discovery.release.extra = true;
+  discovery.release.bytes = 5000;
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready([video(), subtitle()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  for (const [mid, text, expected] of [
+    ["additive-trust", `/trust ${short} ${keyShort}`, /Trusted/],
+    ["additive-approve", `/approve ${short} ${keyShort}`, /Approved/],
+    ["additive-pack", `/pack ${short} ${keyShort}`, /Allowed the entire/],
+    ["additive-acquire", `/acquire ${short}`, /Acquisition enabled/],
+  ] as const) {
+    const reply = await requests.handle("telegram:42", mid, text);
+    assert.match(reply.text, expected);
+  }
+  qb.setFiles([video(0, { progress: 0.5, priority: 1 }), subtitle(1, { priority: 0 })]);
+  qb.setState("downloading");
+  const stopsBefore = qb.stops;
+  await staging.reconcile();
+  assert.equal(qb.stops, stopsBefore);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  assert.equal(db.steps.get(ASSET)!.progress, 2500);
+  const cancelled = await requests.handle("telegram:42", "additive-cancel", `/cancel ${short}`);
+  assert.match(cancelled.text, /Active managed transfers will stop/);
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(db.steps.get(ASSET)!.error, "CANCELLED");
 });
 
 test("terminal prestaged rows do not starve active staging and SQL reads request ownership", async () => {

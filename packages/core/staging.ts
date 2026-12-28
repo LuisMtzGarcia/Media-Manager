@@ -308,6 +308,7 @@ type StagingRow = {
   outcome: string | null;
   dattempt: number;
   rejected: boolean;
+  accepted: boolean;
   asset_state: string;
 };
 
@@ -362,7 +363,8 @@ export class Staging {
     if (row.phase === "cancelled") return "CANCELLED";
     if (row.phase === "expired" || row.expired) return "EXPIRED";
     if (row.phase === "complete" || row.phase === "processing") return "SEARCH_CHANGED";
-    if (Number(row.revision) !== Number(row.srevision)) return "SEARCH_CHANGED";
+    if (Number(row.srevision) < Number(row.revision)) return "SEARCH_CHANGED";
+    if (!row.accepted) return "SEARCH_CHANGED";
     if (row.rejected || row.outcome === "reject") return "REJECTED";
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
     if (!["movie", "tv", "anime", "animeMovie"].includes(row.kind)) return "WRONG_KIND";
@@ -388,14 +390,14 @@ export class Staging {
        join discoveries d on d.request=a.request and d.key=a.key
        where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$4
          and a.state in ('preparing','predownloading')
-         and s.revision=$4
+         and s.revision>=$4
          and s.phase not in ('cancelled','expired','complete','processing')
          and s.expires>now()
-         and d.attempt=s.attempt and not d.rejected
+         and d.attempt=s.attempt and not d.rejected and d.accepted
          and coalesce(d.decision->>'outcome','')<>'reject'
          and d.release->>'infoHash'=$5
          and t.data->>'kind' in ('movie','tv','anime','animeMovie')
-         and (t.data->>'kind'='movie' or (d.accepted and r.actor ~ '^telegram:[0-9]+$'))
+         and (t.data->>'kind'='movie' or r.actor ~ '^telegram:[0-9]+$')
          and coalesce(t.data->>'retired','')<>'true'
          and coalesce(t.data->>'generated','')<>'true'
          and r.actor=$6
@@ -656,7 +658,7 @@ export class Staging {
                 r.title,r.season,ast.unit,t.data->>'kind' as kind,
                 t.data->>'retired' as retired,t.data->>'generated' as generated,
                 d.release->>'infoHash' as hash,d.decision->>'outcome' as outcome,
-                d.attempt as dattempt,d.rejected,ast.state as asset_state
+                d.attempt as dattempt,d.rejected,d.accepted,ast.state as asset_state
          from acquisition_steps a
          join searches s on s.request=a.request
          join requests r on r.id=s.request
