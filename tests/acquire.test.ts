@@ -186,10 +186,156 @@ test("managed torrent checking states stay pending after restart without side ef
     { torrentState: "checkingUP", files: [] },
   ]) {
     const calls: string[] = [];
-    const acquisition = torrentAcquisition(torrentState, files, calls);
-    assert.equal(await acquisition.transfer(torrentJob(), async () => true), "pending");
+    const updates: string[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string) => {
+          updates.push(sql);
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: torrentState }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    const now = Date.now();
+    assert.equal(
+      await acquisition.transfer(
+        {
+          ...torrentJob(),
+          started: new Date(now - 1000),
+          changed: new Date(now - 1000),
+        },
+        async () => true,
+      ),
+      "pending",
+    );
     assert.deepEqual(calls, ["managed"]);
+    assert.ok(updates.some((sql) => sql.includes("changed=now()")));
   }
+});
+test("acquire checking states time out to owner review after six hours without progress", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const state = {
+    pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  await assert.rejects(
+    acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 1000),
+        progress: 5,
+      },
+      async () => true,
+    ),
+    /CHECKING_TIMEOUT/,
+  );
+});
+test("acquire checking progress resets the six-hour limit", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  const state = {
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  assert.equal(
+    await acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 1000),
+        progress: 0,
+      },
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.ok(
+    updates.some(
+      (entry) =>
+        entry.sql.includes("progress=$2") &&
+        entry.sql.includes("progress_at=now()") &&
+        entry.params[1] === 5,
+    ),
+  );
+});
+test("acquire checking downtime does not count toward the six-hour limit", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  const state = {
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  assert.equal(
+    await acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 7 * 60 * 60 * 1000),
+        progress: 5,
+      },
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.ok(
+    updates.some(
+      (entry) =>
+        entry.sql.includes("progress_at=now()") &&
+        entry.params[1] === 5 &&
+        entry.sql.includes("changed=now()"),
+    ),
+  );
 });
 test("owner-paused torrents stay paused without start, stop or retry strikes", async () => {
   const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
@@ -546,6 +692,22 @@ function syntheticDurableState(job: Job, title: Title) {
       if (!step || !["planned", "downloading", "checking", "staging"].includes(step.state))
         return { rows: [], rowCount: 0 };
       step.state = "bound";
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("update acquisition_steps set progress=$2,progress_at=now()")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[2] &&
+          row.key === params[3] &&
+          row.revision === params[4],
+      );
+      if (!step || ["stopped", "failed", "bound"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      step.progress = Number(params[1]);
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("update acquisition_steps set changed=now(),error=null")) {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("update acquisition_steps set state=$2")) {

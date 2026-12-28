@@ -13,7 +13,7 @@ import {
   rememberPackSelections,
   selectPack,
 } from "./transfer";
-import { ACTIVE_TRANSFER_SQL, seasonEpisodes, selectEpisodes } from "./staging";
+import { ACTIVE_TRANSFER_SQL, LONG_STALL_MS, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
@@ -148,6 +148,14 @@ export class Acquisition implements Transport {
       [job.asset, bytes, job.request, job.key, job.revision],
     );
   }
+  private async wait(job: Job, bytes: number, reset: boolean) {
+    await this.state.pool.query(
+      reset
+        ? "update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')"
+        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, bytes, job.request, job.key, job.revision],
+    );
+  }
   private async torrent(
     job: Job,
     v: Extract<Grant["via"], { type: "torrent" }>,
@@ -191,7 +199,24 @@ export class Acquisition implements Transport {
     }
     const { files, t } = existing;
     // Verification is active work; stale byte progress must not look like a stall after restart.
-    if (/checking/i.test(t.state)) return;
+    if (/checking/i.test(t.state)) {
+      const targetFile = files.find((file) => file.index === v.index);
+      const observed = Math.floor((targetFile?.progress ?? 0) * (targetFile?.size ?? 0));
+      const started = new Date(job.started).getTime();
+      const changed = job.changed ? new Date(job.changed).getTime() : started;
+      const now = Date.now();
+      if (observed > job.progress) {
+        await this.wait(job, observed, true);
+        return;
+      }
+      if (now - changed >= LONG_STALL_MS) {
+        await this.wait(job, job.progress, true);
+        return;
+      }
+      if (now - started >= LONG_STALL_MS) throw Error("CHECKING_TIMEOUT");
+      await this.wait(job, job.progress, false);
+      return;
+    }
     if (!files.length || /metaDL/i.test(t.state)) {
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
       return;

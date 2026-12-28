@@ -63,7 +63,8 @@ export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
 }
-export type TransferFailureClass = "retry" | "temporary" | "final";
+export type TransferFailureClass = "retry" | "temporary" | "final" | "review";
+const REVIEW_TRANSFER_CODES = new Set(["CHECKING_TIMEOUT"]);
 const RETRY_TRANSFER_CODES = new Set([
   "LOW_SPACE",
   "VOLUME_OFFLINE",
@@ -110,6 +111,7 @@ const TEMPORARY_TRANSFER_CODES = new Set([
   "STALLED",
 ]);
 export function classifyTransferFailure(code: string): TransferFailureClass {
+  if (REVIEW_TRANSFER_CODES.has(code)) return "review";
   if (RETRY_TRANSFER_CODES.has(code)) return "retry";
   if (TEMPORARY_TRANSFER_CODES.has(code) || code.startsWith("UND_ERR_")) return "temporary";
   return "final";
@@ -801,6 +803,26 @@ export class Searches {
     } catch (e) {
       const code = transferFailureCode(e);
       const failureClass = classifyTransferFailure(code);
+      if (failureClass === "review") {
+        try {
+          await this.transport.stop(job);
+        } catch {
+          // The step still moves to owner review; nothing is deleted or rejected.
+        }
+        await this.state.pool.query(
+          "update acquisition_steps set state='stopped',changed=now(),error=$2 where asset=$1 and state in ('planned','downloading','checking','staging')",
+          [job.asset, code],
+        );
+        return this.set(
+          s,
+          "review",
+          "Checking exceeded 6 hours. Nothing was deleted. Use /retry " +
+            s.request.slice(0, 8) +
+            " to resume.",
+          86400,
+          true,
+        );
+      }
       if (failureClass === "retry")
         return this.set(
           s,

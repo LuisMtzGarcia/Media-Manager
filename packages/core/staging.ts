@@ -328,7 +328,7 @@ const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
 const STALL_MS = 30 * 60 * 1000;
 // Managed staging lives on the verified USB ExtHDD; checking and moving large
 // files there can legitimately run for hours without byte progress.
-const LONG_STALL_MS = 6 * 60 * 60 * 1000;
+export const LONG_STALL_MS = 6 * 60 * 60 * 1000;
 
 export function stagingStalled(
   progressAt: Date | string | number,
