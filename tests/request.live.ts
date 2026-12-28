@@ -326,6 +326,44 @@ test("start and help examples use active catalog titles", async () => {
   });
 });
 
+test("exact match, numbered choice and next-step replies keep request IDs", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const exact = await requests.handle(
+      "exact-actor",
+      "exact-offer",
+      "Download Transformers 2007 movie",
+    );
+    assert.match(exact.text, /Transformers \(2007, movie\)/);
+    assert.ok(!/1986/.test(exact.text));
+    const chosen = await requests.handle("exact-actor", "exact-yes", "yes");
+    assert.ok(chosen.request);
+    assert.match(chosen.text, /searching|use \/searches/i);
+    const duplicateOffer = await requests.handle(
+      "exact-actor",
+      "exact-again",
+      "Download Transformers 2007 movie",
+    );
+    assert.match(duplicateOffer.text, /Transformers \(2007, movie\)/);
+    const duplicate = await requests.handle("exact-actor", "exact-again-yes", "yes");
+    assert.equal(duplicate.request, chosen.request);
+    assert.match(duplicate.text, /Already requested/);
+    assert.match(duplicate.text, /Use \/searches|I'll tell you|ready/i);
+    const numbered = await requests.handle(
+      "numbered-actor",
+      "numbered-offer",
+      "Download Superior Spider-Man",
+    );
+    assert.match(numbered.text, /Superior Spider-Man \(2013, comic\)/);
+    assert.match(numbered.text, /Superior Spider-Man \(2018, comic\)/);
+    assert.match(numbered.text, /Superior Spider-Man \(2023, comic\)/);
+    const picked = await requests.handle("numbered-actor", "numbered-yes", "3");
+    assert.ok(picked.request);
+    assert.match(picked.text, /Superior Spider-Man \(2018, comic\)/);
+    assert.match(picked.text, /searching|use \/searches/i);
+  });
+});
+
 test("local chat unseen alerts are oldest first, limited and marked only after display", async () => {
   await withSchema(async (state) => {
     const requestId = (
