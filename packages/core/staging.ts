@@ -15,8 +15,27 @@ export const STAGING = {
 export const stagingUsage =
   "Use /stage ID KEY CONFIRM to authorize once managed staging, verification, binding and publication of this exact stored, non-rejected movie torrent discovery. It downloads one unambiguous feature video to Downloads/Incomplete only; normal post-transfer checks still apply. It creates no standing trust, grant, pack consent, subtitle evidence or bypass. Progress appears here and in /results ID. /cancel ID or /revoke ID KEY stops managed staging.";
 
+export const ACTIVE_STAGING_STATES = [
+  STAGING.preparing,
+  STAGING.downloading,
+  STAGING.staged,
+  STAGING.stopping,
+] as const;
+export const ACTIVE_TRANSFER_STATES = [
+  "planned",
+  "downloading",
+  "checking",
+  "staging",
+  ...ACTIVE_STAGING_STATES,
+] as const;
+export const ACTIVE_TRANSFER_SQL = ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
+
 export function isStagingState(state: unknown) {
   return typeof state === "string" && Object.values(STAGING).some((value) => value === state);
+}
+
+export function isActiveStagingState(state: unknown) {
+  return typeof state === "string" && (ACTIVE_STAGING_STATES as readonly string[]).includes(state);
 }
 
 export type StageFile = {
@@ -35,7 +54,8 @@ const BENIGN_SIDE =
   /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp|avif|tiff?|ttf|otf|woff2?|mka|flac|mp3|m4a|aac|ogg|opus|wav)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
-const SIDE_PATH = /(?:^|\/)(?:extras?|bonus|specials?|featurettes?)(?:\/|$)/i;
+const SIDE_FOLDER =
+  /^(?:extras?|bonus(?:es)?|specials?|featurettes?|special features|bonus features|extra features|bonus material|bonusmaterial|sondermaterial|extras? (?:&|and|y) bonus|contenido extra|material extra|contenidos especiales|suppléments?|supplements?|contenuti speciali|materiali extra|bônus|дополнительные материалы|бонусы|特典(?:映像)?|花絮|특별 영상|보너스|interviews?|trailers?|samples?)$/i;
 const EPISODE_TOKEN =
   /(?<![A-Za-z0-9])(?:S(\d{1,3})E(\d{1,4})|(?:episode|ep|e)[\s._-]*(\d{1,4}))(?![0-9])/gi;
 const EPISODE_RANGE =
@@ -129,7 +149,7 @@ export function selectFeature(files: readonly StageFile[]) {
   for (const item of inspected) {
     if (item.kind !== "video") continue;
     if (video) throw Error("STAGING_AMBIGUOUS_VIDEO");
-    if (SIDE_MARKER.test(item.path)) throw Error("STAGING_NOT_FEATURE");
+    if (SIDE_MARKER.test(item.path) || sidePath(item.path)) throw Error("STAGING_NOT_FEATURE");
     video = { index: item.index, name: item.name, path: item.path, size: item.size };
   }
   if (!video) throw Error("STAGING_NO_VIDEO");
@@ -172,8 +192,13 @@ function parseEpisode(path: string) {
   return { season, episode };
 }
 
+function sidePath(path: string) {
+  const parts = path.split("/");
+  return parts.slice(1, -1).some((part) => SIDE_FOLDER.test(part));
+}
+
 function sideVideo(path: string) {
-  return SIDE_MARKER.test(path) || SIDE_PATH.test(path);
+  return SIDE_MARKER.test(path) || sidePath(path);
 }
 
 function packEpisodes(files: readonly StageFile[]) {
@@ -265,8 +290,10 @@ type StagingRow = {
   key: string;
   state: string;
   progress: number | string;
+  progress_at: Date | string | number;
   revision: number;
   error: string | null;
+  changed: Date | string | number;
   phase: string;
   expired: boolean;
   attempt: number;
@@ -283,12 +310,53 @@ type StagingRow = {
   outcome: string | null;
   dattempt: number;
   rejected: boolean;
+  accepted: boolean;
   asset_state: string;
 };
 
 const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
 const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
 const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
+const STALL_MS = 30 * 60 * 1000;
+// Managed staging lives on the verified USB ExtHDD; checking and moving large
+// files there can legitimately run for hours without byte progress.
+const LONG_STALL_MS = 6 * 60 * 60 * 1000;
+
+export function stagingStalled(
+  progressAt: Date | string | number,
+  limitMs: number,
+  now = Date.now(),
+) {
+  const since =
+    progressAt instanceof Date
+      ? progressAt.getTime()
+      : typeof progressAt === "number"
+        ? progressAt
+        : Date.parse(progressAt);
+  return Number.isFinite(since) && now - since >= limitMs;
+}
+
+function stagingDowntime(changed: Date | string | number, limitMs: number, now = Date.now()) {
+  const since =
+    changed instanceof Date
+      ? changed.getTime()
+      : typeof changed === "number"
+        ? changed
+        : Date.parse(changed);
+  return Number.isFinite(since) && now - since >= limitMs;
+}
+
+function waitingProgress(files: readonly StageFile[]) {
+  let bytes = 0;
+  for (const file of files) {
+    const progress =
+      typeof file.progress === "number" && Number.isFinite(file.progress)
+        ? Math.min(1, Math.max(0, file.progress))
+        : 0;
+    bytes += Math.floor(progress * file.size);
+  }
+  return bytes;
+}
 
 export function stagingError(error: unknown) {
   return error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
@@ -307,7 +375,8 @@ export class Staging {
     if (row.phase === "cancelled") return "CANCELLED";
     if (row.phase === "expired" || row.expired) return "EXPIRED";
     if (row.phase === "complete" || row.phase === "processing") return "SEARCH_CHANGED";
-    if (Number(row.revision) !== Number(row.srevision)) return "SEARCH_CHANGED";
+    if (Number(row.srevision) < Number(row.revision)) return "SEARCH_CHANGED";
+    if (!row.accepted) return "SEARCH_CHANGED";
     if (row.rejected || row.outcome === "reject") return "REJECTED";
     if (Number(row.dattempt) !== Number(row.attempt)) return "SEARCH_CHANGED";
     if (!["movie", "tv", "anime", "animeMovie"].includes(row.kind)) return "WRONG_KIND";
@@ -333,14 +402,14 @@ export class Staging {
        join discoveries d on d.request=a.request and d.key=a.key
        where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$4
          and a.state in ('preparing','predownloading')
-         and s.revision=$4
+         and s.revision>=$4
          and s.phase not in ('cancelled','expired','complete','processing')
          and s.expires>now()
-         and d.attempt=s.attempt and not d.rejected
+         and d.attempt=s.attempt and not d.rejected and d.accepted
          and coalesce(d.decision->>'outcome','')<>'reject'
          and d.release->>'infoHash'=$5
          and t.data->>'kind' in ('movie','tv','anime','animeMovie')
-         and (t.data->>'kind'='movie' or (d.accepted and r.actor ~ '^telegram:[0-9]+$'))
+         and (t.data->>'kind'='movie' or r.actor ~ '^telegram:[0-9]+$')
          and coalesce(t.data->>'retired','')<>'true'
          and coalesce(t.data->>'generated','')<>'true'
          and r.actor=$6
@@ -427,6 +496,13 @@ export class Staging {
     if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
   }
 
+  private async updateWaitingProgress(row: StagingRow, progress: number) {
+    await this.state.pool.query(
+      "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      [row.asset, row.request, row.key, row.revision, progress, row.state],
+    );
+  }
+
   private async updateProgress(row: StagingRow, progress: number) {
     const updated = await this.state.pool.query(
       "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=case when $5>progress then now() else progress_at end where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
@@ -460,6 +536,17 @@ export class Staging {
     if (!Array.isArray(files)) throw Error("STAGING_UNSAFE_METADATA");
     if (/^(?:error|missingFiles)$/i.test(tstate)) throw Error("STAGING_TORRENT_ERROR");
     if (WAITING.test(tstate)) {
+      const observed = waitingProgress(files);
+      if (observed > Number(row.progress)) {
+        await this.updateWaitingProgress(row, observed);
+        return;
+      }
+      const limit = /^(?:checking|moving)/i.test(tstate) ? LONG_STALL_MS : STALL_MS;
+      if (stagingDowntime(row.changed, limit)) {
+        await this.updateWaitingProgress(row, Number(row.progress));
+        return;
+      }
+      if (stagingStalled(row.progress_at, limit)) throw Error("STALLED");
       await this.setActiveError(row, null);
       return;
     }
@@ -523,7 +610,7 @@ export class Staging {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
-        await this.qb.start(this.storage, hash, wanted, active);
+        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         if (episodes) await this.rememberSelections(hash, wanted);
         await this.transitionToDownload(row, bytesOf());
         return;
@@ -565,12 +652,21 @@ export class Staging {
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
-        await this.qb.start(this.storage, hash, wanted, active);
+        if ((await this.qb.start(this.storage, hash, wanted, active)) === "pending") return;
         if (episodes) await this.rememberSelections(hash, wanted);
         await this.updateProgress(row, bytes);
         return;
       }
       if (RUNNING.test(tstate)) {
+        if (bytes > Number(row.progress)) {
+          await this.updateProgress(row, bytes);
+          return;
+        }
+        if (stagingDowntime(row.changed, STALL_MS)) {
+          await this.updateWaitingProgress(row, Number(row.progress));
+          return;
+        }
+        if (stagingStalled(row.progress_at, STALL_MS)) throw Error("STALLED");
         await this.updateProgress(row, bytes);
         return;
       }
@@ -582,12 +678,12 @@ export class Staging {
   async reconcile() {
     const rows = (
       await this.state.pool.query(
-        `select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,
+        `select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,a.changed,
                 s.phase,s.expires<=now() expired,s.attempt,s.revision as srevision,r.units,r.actor,
                 r.title,r.season,ast.unit,t.data->>'kind' as kind,
                 t.data->>'retired' as retired,t.data->>'generated' as generated,
                 d.release->>'infoHash' as hash,d.decision->>'outcome' as outcome,
-                d.attempt as dattempt,d.rejected,ast.state as asset_state
+                d.attempt as dattempt,d.rejected,d.accepted,ast.state as asset_state
          from acquisition_steps a
          join searches s on s.request=a.request
          join requests r on r.id=s.request

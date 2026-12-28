@@ -32,6 +32,10 @@ import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
 import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
+import { ACTIVE_TRANSFER_STATES } from "./staging";
+
+const BOOK_ACTIVE_TRANSFER_STATES = ACTIVE_TRANSFER_STATES.filter((state) => state !== "planned");
+const BOOK_ACTIVE_TRANSFER_SQL = BOOK_ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
 import type { Job } from "./search";
 import {
@@ -1168,13 +1172,13 @@ export class BookAcquisition {
       if (plan.file !== undefined) {
         const row = (
           await this.state.pool.query(
-            "select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in ('staging','downloading','checking') and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5",
+            `select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5`,
             [job.asset, job.request, job.key, plan.infoHash, job.revision],
           )
         ).rows[0];
         if (
           !row ||
-          !["staging", "downloading", "checking"].includes(String(row.state)) ||
+          !(BOOK_ACTIVE_TRANSFER_STATES as readonly string[]).includes(String(row.state)) ||
           row.other
         )
           return;
@@ -1213,7 +1217,7 @@ export class BookAcquisition {
           "book-pack:" + hash,
         ]);
         const busy = await db.query(
-          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('staging','downloading','checking') and d.release->>'infoHash'=$2 limit 1",
+          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
           [job.asset, hash],
         );
         if (busy.rowCount) return undefined;
@@ -1317,7 +1321,7 @@ export class BookAcquisition {
       capacity(disk.free, file.size * 3);
       if (expected !== undefined && job.state === "planned")
         await this.mark(job, "staging", Math.floor(progress * file.size), db);
-      await this.qb.start(this.storage, hash, [file.index], active);
+      if ((await this.qb.start(this.storage, hash, [file.index], active)) === "pending") return;
       await this.mark(job, "downloading", Math.floor(progress * file.size), db);
       return;
     }

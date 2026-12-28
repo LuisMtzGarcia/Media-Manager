@@ -191,6 +191,32 @@ test("managed torrent checking states stay pending after restart without side ef
     assert.deepEqual(calls, ["managed"]);
   }
 });
+test("owner-paused torrents resume instead of stalling on stale progress", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const calls: string[] = [];
+  const state = {
+    pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      return { t: { state: "stoppedDL" }, files };
+    },
+    start: async () => {
+      calls.push("start");
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  assert.equal(await acquisition.transfer(torrentJob(), async () => true), "pending");
+  assert.deepEqual(calls, ["managed", "start"]);
+});
 test("metadata wait and missing files still stall with stale start", async () => {
   const file = { name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0 };
   for (const { torrentState, files } of [
@@ -378,6 +404,19 @@ function syntheticDurableState(job: Job, title: Title) {
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[1] &&
+          row.key === params[2] &&
+          row.revision === params[3],
+      );
+      if (!step || !["planned", "downloading", "checking", "staging"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      step.state = "bound";
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes("update acquisition_steps set state=$2")) {
       const step = steps.find(
         (row) =>
@@ -585,7 +624,7 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.ok(intakeNames.includes("en.srt"));
     assert.ok(intakeNames.includes("es-419.srt"));
     assert.ok(!intakeNames.some((name) => /0[13]\.mkv/.test(name)));
-    assert.deepEqual(durable.steps.map((step) => step.state), ["checking"]);
+    assert.deepEqual(durable.steps.map((step) => step.state), ["bound"]);
     assert.equal(durable.asset.state, "queued");
     assert.equal(durable.sources.length, 1);
     const proof = virtualFiles.get("virtual/proof.json");
@@ -614,9 +653,8 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.deepEqual(inspectCalls[0], ["virtual/" + published, []]);
     assert.equal((inspectCalls[1][1] as unknown[]).length, 2);
 
-    // The worker marks the bound step after transfer returns; redelivery must not
+    // bind marks the step bound in the same transaction; redelivery must not
     // duplicate the approved source or move that durable step back to checking.
-    durable.steps[0].state = "bound";
     durable.steps[0].progress = movie.length;
     const sourcesBefore = structuredClone(durable.sources);
     await assert.rejects(acquisition.transfer(job, active), /NOT_REQUESTED/);
@@ -628,6 +666,49 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.equal(publications.length, 2);
     assert.deepEqual(publications[1], publications[0]);
     assert.equal(durable.bindSelects, 2);
+  });
+});
+
+test("bind never revives stopped or failed acquisition steps", async () => {
+  for (const terminal of ["stopped", "failed"]) {
+    const fixture = syntheticMovieFixture();
+    const { job, title, movie, virtualFiles } = fixture;
+    const files: TorrentFile[] = [
+      { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 1 },
+    ];
+    const { state, durable } = syntheticDurableState(job, title);
+    durable.steps[0].state = terminal;
+    const { storage } = syntheticStorage(fixture);
+    const qbControl = syntheticQb("stoppedUP", files);
+    const acquisition = new Acquisition(state, storage, qbControl.qb);
+    await withSyntheticRuntime(virtualFiles, async () => {
+      assert.equal(await acquisition.transfer(job, async () => true), "bound");
+      assert.equal(durable.asset.state, "queued");
+      assert.equal(durable.sources.length, 1);
+      assert.equal(durable.steps[0].state, terminal);
+    });
+  }
+});
+
+test("slow resume-data checking stays pending without marking downloading", async () => {
+  const fixture = syntheticMovieFixture();
+  const { title, movie, virtualFiles } = fixture;
+  const files: TorrentFile[] = [
+    { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 0.5 },
+  ];
+  const job: Job = { ...fixture.job, state: "planned", progress: 0, started: new Date(0) };
+  const { state, durable } = syntheticDurableState(job, title);
+  durable.steps[0].state = "planned";
+  const { storage } = syntheticStorage(fixture);
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL" }, files }),
+    start: async () => "pending",
+    stop: async () => undefined,
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  await withSyntheticRuntime(virtualFiles, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.equal(durable.steps[0].state, "planned");
   });
 });
 

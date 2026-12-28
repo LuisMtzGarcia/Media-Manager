@@ -3,7 +3,18 @@ import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { seedReadinessFixtures } from "./readiness-fixtures";
-import { Searches } from "../packages/core/search";
+import {
+  Searches,
+  classifyTransferFailure,
+  type Job,
+  type Transport,
+} from "../packages/core/search";
+import { Acquisition } from "../packages/core/acquire";
+import { manifest, authorizedHits } from "../packages/core/grants";
+import { fingerprint } from "../packages/core/selection";
+import type { Title } from "../packages/core/catalog";
+import type { Storage } from "../packages/core/storage";
+import type { QBittorrent } from "../packages/core/transfer";
 
 test("search creation shares request transaction, replay and actor isolation", async () => {
   const parent = new State(),
@@ -228,6 +239,1150 @@ test("search reconcile treats bound as finished but blocks active imports and un
         id === cancelled ? "cancelled" : "processing",
       );
     assert.equal(await s.reconcile(), 0);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("acquisition reconcile repairs bound rows only with verified asset and source evidence", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      step: string;
+      asset: string;
+      source?: "match" | "wrong" | "none";
+      hash?: string;
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      const hash = opts.hash ?? title + "-hash";
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+        [id, title],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,'transferring',true,now(),now()+interval '30 days')",
+        [id],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,'k',$2,'{}',0,true)",
+        [id, JSON.stringify({ infoHash: "a".repeat(40), provider: "prowlarr", seeds: 5 })],
+      );
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,1,$3,$4)",
+        [asset, title, opts.asset, hash],
+      );
+      if (opts.source && opts.source !== "none")
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [asset, opts.source === "match" ? hash : "wrong-" + hash],
+        );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+        [asset, id, opts.step],
+      );
+      return { request: id, asset };
+    };
+    const repairedQueued = await mk({ step: "checking", asset: "queued", source: "match" });
+    const repairedAvailable = await mk({ step: "checking", asset: "available", source: "match" });
+    const missingSource = await mk({ step: "checking", asset: "queued", source: "none" });
+    const wrongSource = await mk({ step: "checking", asset: "queued", source: "wrong" });
+    const stillNeeds = await mk({ step: "checking", asset: "needs_source", source: "match" });
+    const stopped = await mk({ step: "stopped", asset: "queued", source: "match" });
+    const failed = await mk({ step: "failed", asset: "queued", source: "match" });
+    const acquisition = new Acquisition(
+      state,
+      {} as Storage,
+      { stop: async () => undefined } as unknown as QBittorrent,
+    );
+    await acquisition.reconcile();
+    const stepOf = async (asset: string) =>
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [asset]))
+        .rows[0].state as string;
+    assert.equal(await stepOf(repairedQueued.asset), "bound");
+    assert.equal(await stepOf(repairedAvailable.asset), "bound");
+    assert.equal(await stepOf(missingSource.asset), "checking");
+    assert.equal(await stepOf(wrongSource.asset), "checking");
+    assert.equal(await stepOf(stillNeeds.asset), "checking");
+    assert.equal(await stepOf(stopped.asset), "stopped");
+    assert.equal(await stepOf(failed.asset), "failed");
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("hash ownership busy checks include active staging states and ignore bound steps", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:busy-ownership",
+      name: "Busy Ownership",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const seed = async (
+      unit: number,
+      step: string,
+      opts: { phase?: string; release?: unknown; key?: string; accepted?: boolean } = {},
+    ) => {
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      const discoveryKey = opts.key ?? "k-" + unit;
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title.id, `{${unit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,$2,true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+        [request, opts.phase ?? "transferring"],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title.id, unit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,$5)",
+        [
+          request,
+          discoveryKey,
+          JSON.stringify(opts.release ?? {}),
+          JSON.stringify({ key: discoveryKey, outcome: "accept", reasons: [], units: [unit], quality: 0 }),
+          opts.accepted ?? true,
+        ],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,$4,0)",
+        [asset, request, discoveryKey, step],
+      );
+      return { request, asset };
+    };
+    let unit = 1;
+    let caseIndex = 0;
+    for (const active of ["preparing", "predownloading", "prestaged", "prestop"]) {
+      const hash = "b".repeat(39) + (caseIndex++).toString(16);
+      const targetUnit = unit++;
+      const otherUnit = unit++;
+      const grant = manifest([
+        {
+          title: title.id,
+          year: 2026,
+          kind: "movie",
+          season: 1,
+          unit: targetUnit,
+          issuer: "Synthetic Studio",
+          authorized: true,
+          name: "Busy Ownership 2026 1080p",
+          bytes: 100,
+          sha256: "a".repeat(64),
+          via: { type: "torrent", hash, index: 0, path: "Busy.Ownership.2026.mkv" },
+        },
+      ])[0];
+      const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+      const key = fingerprint(hit);
+      const target = await seed(targetUnit, "planned", { release: hit, key, accepted: true });
+      await seed(otherUnit, active, {
+        release: { infoHash: hash, provider: "prowlarr", seeds: 5 },
+        key: "other-" + active,
+        accepted: true,
+      });
+      const jobs: Job[] = [];
+      const transport: Transport = {
+        transfer: async (job) => {
+          jobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      };
+      const searches = new Searches(state, transport, undefined, async () => [grant]);
+      await searches.run(target.request);
+      assert.equal(jobs.length, 0, active);
+      const summary = (
+        await state.pool.query("select summary from searches where request=$1", [target.request])
+      ).rows[0].summary as string;
+      assert.match(summary, /Another transfer or pre-verification staging step/, active);
+    }
+    const hash = "b".repeat(39) + (caseIndex++).toString(16);
+    const targetUnit = unit++;
+    const otherUnit = unit++;
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: targetUnit,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Busy Ownership 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash, index: 0, path: "Busy.Ownership.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+    const key = fingerprint(hit);
+    const target = await seed(targetUnit, "planned", { release: hit, key, accepted: true });
+    await seed(otherUnit, "bound", {
+      release: { infoHash: hash, provider: "prowlarr", seeds: 5 },
+      key: "other-bound",
+      accepted: true,
+    });
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      transfer: async (job) => {
+        jobs.push(job);
+        return "pending";
+      },
+      stop: async () => undefined,
+    };
+    await new Searches(state, transport, undefined, async () => [grant]).run(target.request);
+    assert.equal(jobs.length, 1);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("processing searches expire first, recheck bounded, and report held or unverified units", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      phase?: string;
+      expired?: boolean;
+      asset: { state: string; hash?: string | null; source?: boolean; last_error?: string | null };
+      parentAsset?: { state: string; hash?: string | null; source?: boolean };
+      covered?: boolean;
+      step?: string;
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+        [id, title],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,$2,true,now()-interval '1 hour',case when $3 then now()-interval '1 hour' else now()+interval '30 days' end)",
+        [id, opts.phase ?? "processing", opts.expired ?? false],
+      );
+      let parentId: string | undefined;
+      if (opts.parentAsset) {
+        parentId = crypto.randomUUID();
+        const hash = opts.parentAsset.hash === undefined ? title + "-parent" : opts.parentAsset.hash;
+        await state.pool.query(
+          "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,2,$3,$4)",
+          [parentId, title, opts.parentAsset.state, hash],
+        );
+        if (opts.parentAsset.source && hash)
+          await state.pool.query(
+            "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+            [parentId, hash],
+          );
+      }
+      const assetId = crypto.randomUUID();
+      const hash = opts.asset.hash === undefined ? title + "-asset" : opts.asset.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash,last_error,covered_by) values($1,$2,1,1,$3,$4,$5,$6)",
+        [assetId, title, opts.asset.state, hash, opts.asset.last_error ?? null, opts.covered ? parentId : null],
+      );
+      if (opts.asset.source && hash)
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [assetId, hash],
+        );
+      if (opts.step) {
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+          [id],
+        );
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+          [assetId, id, opts.step],
+        );
+      }
+      return id;
+    };
+    const searches = new Searches(state, undefined as never);
+    const expired = await mk({
+      phase: "waiting",
+      expired: true,
+      asset: { state: "held", last_error: "CHECKSUM" },
+    });
+    await searches.run(expired);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [expired])).rows[0]
+        .phase,
+      "expired",
+    );
+    const held = await mk({ asset: { state: "held", last_error: "CHECKSUM" } });
+    await searches.run(held);
+    const heldRow = (
+      await state.pool.query("select phase,summary,due>now() future from searches where request=$1", [
+        held,
+      ])
+    ).rows[0];
+    assert.equal(heldRow.phase, "review");
+    assert.match(heldRow.summary, /held|CHECKSUM/i);
+    assert.equal(heldRow.future, true);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
+        .rows[0].n,
+      1,
+    );
+    await state.pool.query("update searches set due=now()-interval '1 hour' where request=$1", [
+      held,
+    ]);
+    await searches.run(held);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
+        .rows[0].n,
+      1,
+    );
+    const unverified = await mk({ asset: { state: "available", source: false } });
+    await searches.run(unverified);
+    const unverifiedRow = (
+      await state.pool.query("select phase,summary from searches where request=$1", [unverified])
+    ).rows[0];
+    assert.equal(unverifiedRow.phase, "review");
+    assert.match(unverifiedRow.summary, /verif/i);
+    const covered = await mk({
+      asset: { state: "available", hash: null },
+      parentAsset: { state: "available", source: true },
+      covered: true,
+    });
+    await searches.run(covered);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [covered])).rows[0]
+        .phase,
+      "complete",
+    );
+    const coveredHeld = await mk({
+      asset: { state: "available", hash: null },
+      parentAsset: { state: "held", source: true },
+      covered: true,
+    });
+    await searches.run(coveredHeld);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [coveredHeld]))
+        .rows[0].phase,
+      "review",
+    );
+    const active = await mk({ asset: { state: "queued" }, step: "planned" });
+    await searches.run(active);
+    const activeRow = (
+      await state.pool.query("select phase,summary,due>now() future from searches where request=$1", [
+        active,
+      ])
+    ).rows[0];
+    assert.equal(activeRow.phase, "processing");
+    assert.equal(activeRow.future, true);
+    assert.match(activeRow.summary, /Waiting for library verification/);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [
+        active,
+      ])).rows[0].n,
+      0,
+    );
+    const queued = await mk({ asset: { state: "queued" } });
+    await searches.run(queued);
+    const queuedRow = (
+      await state.pool.query("select phase,due>now() future from searches where request=$1", [
+        queued,
+      ])
+    ).rows[0];
+    assert.equal(queuedRow.phase, "processing");
+    assert.equal(queuedRow.future, true);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("search reconcile accepts covered units only through a verified available parent", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      units: number[];
+      parent: {
+        state: string;
+        hash?: string | null;
+        source?: "match" | "wrong" | "none";
+        season?: number;
+      };
+      child: { state: string; hash?: string | null; covered?: boolean };
+      step?: { state: string };
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [id, title, `{${opts.units.join(",")}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,'processing',true,now()-interval '1 hour',now()+interval '30 days')",
+        [id],
+      );
+      const parentId = crypto.randomUUID();
+      const parentHash = opts.parent.hash === undefined ? title + "-parent" : opts.parent.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash) values($1,$2,$5,1,$3,$4)",
+        [parentId, title, opts.parent.state, parentHash, opts.parent.season ?? 1],
+      );
+      if (opts.parent.source && opts.parent.source !== "none" && parentHash)
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [parentId, opts.parent.source === "match" ? parentHash : "wrong-" + parentHash],
+        );
+      const childId = crypto.randomUUID();
+      const childHash = opts.child.hash === undefined ? title + "-child" : opts.child.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash,covered_by) values($1,$2,1,2,$3,$4,$5)",
+        [childId, title, opts.child.state, childHash, opts.child.covered === false ? null : parentId],
+      );
+      if (opts.step) {
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+          [id],
+        );
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+          [childId, id, opts.step.state],
+        );
+      }
+      return id;
+    };
+    const readyParent = { state: "available", source: "match" as const };
+    const coveredChild = { state: "available", hash: null, covered: true };
+    const both = await mk({ units: [1, 2], parent: readyParent, child: coveredChild });
+    const childOnly = await mk({ units: [2], parent: readyParent, child: coveredChild });
+    const parentHeld = await mk({
+      units: [2],
+      parent: { state: "held", source: "match" },
+      child: coveredChild,
+    });
+    const parentNoHash = await mk({
+      units: [2],
+      parent: { state: "available", hash: null, source: "none" },
+      child: coveredChild,
+    });
+    const parentWrongSource = await mk({
+      units: [2],
+      parent: { state: "available", source: "wrong" },
+      child: coveredChild,
+    });
+    const parentWrongSeason = await mk({
+      units: [2],
+      parent: { state: "available", source: "match", season: 2 },
+      child: coveredChild,
+    });
+    const childHeld = await mk({
+      units: [2],
+      parent: readyParent,
+      child: { state: "held", hash: null, covered: true },
+    });
+    const failedStep = await mk({
+      units: [2],
+      parent: readyParent,
+      child: coveredChild,
+      step: { state: "failed" },
+    });
+    const activeStep = await mk({
+      units: [2],
+      parent: readyParent,
+      child: coveredChild,
+      step: { state: "planned" },
+    });
+    const s = new Searches(state, undefined as never);
+    const completed = await s.reconcile();
+    assert.equal(completed, 3);
+    for (const id of [both, childOnly, failedStep])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
+          .phase,
+        "complete",
+      );
+    for (const id of [
+      parentHeld,
+      parentNoHash,
+      parentWrongSource,
+      parentWrongSeason,
+      childHeld,
+      activeStep,
+    ])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
+          .phase,
+        "processing",
+      );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("terminal staging steps do not block search retry while active and owner-stopped steps do", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:terminal-staging",
+      name: "Terminal Staging",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    let unit = 1;
+    const seed = async (step: string, error: string | null) => {
+      const targetUnit = unit++;
+      const hash = "e".repeat(39) + targetUnit.toString(16);
+      const grant = manifest([
+        {
+          title: title.id,
+          year: 2026,
+          kind: "movie",
+          season: 1,
+          unit: targetUnit,
+          issuer: "Synthetic Studio",
+          authorized: true,
+          name: "Terminal Staging 2026 1080p",
+          bytes: 100,
+          sha256: "a".repeat(64),
+          via: { type: "torrent", hash, index: 0, path: "Terminal.Staging.2026.mkv" },
+        },
+      ])[0];
+      const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+      const key = fingerprint(hit);
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title.id, `{${targetUnit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+        [request],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title.id, targetUnit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+        [
+          request,
+          key,
+          JSON.stringify(hit),
+          JSON.stringify({ key, outcome: "accept", reasons: [], units: [targetUnit], quality: 0 }),
+        ],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision,error) values($1,$2,$3,$4,0,$5)",
+        [asset, request, key, step, error],
+      );
+      return { request, asset, grant };
+    };
+    for (const terminal of ["prestopped", "prefailed"]) {
+      const seeded = await seed(terminal, terminal === "prefailed" ? "STALLED" : null);
+      const jobs: Job[] = [];
+      const transport: Transport = {
+        transfer: async (job) => {
+          jobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      };
+      await new Searches(state, transport, undefined, async () => [seeded.grant]).run(
+        seeded.request,
+      );
+      assert.equal(jobs.length, 1, terminal);
+      assert.equal(
+        (
+          await state.pool.query("select state from acquisition_steps where asset=$1", [
+            seeded.asset,
+          ])
+        ).rows[0].state,
+        "planned",
+        terminal,
+      );
+    }
+    const active = await seed("preparing", null);
+    const activeJobs: Job[] = [];
+    await new Searches(
+      state,
+      {
+        transfer: async (job) => {
+          activeJobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      },
+      undefined,
+      async () => [active.grant],
+    ).run(active.request);
+    assert.equal(activeJobs.length, 0);
+    const stopped = await seed("prestopped", "REVOKED");
+    const stoppedJobs: Job[] = [];
+    await new Searches(
+      state,
+      {
+        transfer: async (job) => {
+          stoppedJobs.push(job);
+          return "pending";
+        },
+        stop: async () => undefined,
+      },
+      undefined,
+      async () => [stopped.grant],
+    ).run(stopped.request);
+    assert.equal(stoppedJobs.length, 0);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [stopped.request]))
+        .rows[0].phase,
+      "review",
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("temporary transfer errors retry with growing minute delays and final errors reject", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:transfer-classifier",
+      name: "Transfer Classifier",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    let unit = 1;
+    const seed = async () => {
+      const targetUnit = unit++;
+      const hash = "f".repeat(39) + targetUnit.toString(16);
+      const grant = manifest([
+        {
+          title: title.id,
+          year: 2026,
+          kind: "movie",
+          season: 1,
+          unit: targetUnit,
+          issuer: "Synthetic Studio",
+          authorized: true,
+          name: "Transfer Classifier 2026 1080p",
+          bytes: 100,
+          sha256: "a".repeat(64),
+          via: { type: "torrent", hash, index: 0, path: "Transfer.Classifier.2026.mkv" },
+        },
+      ])[0];
+      const hit = authorizedHits({ data: title, season: 1, units: [targetUnit] }, [grant])[0];
+      const key = fingerprint(hit);
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title.id, `{${targetUnit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+        [request],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title.id, targetUnit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+        [
+          request,
+          key,
+          JSON.stringify(hit),
+          JSON.stringify({ key, outcome: "accept", reasons: [], units: [targetUnit], quality: 0 }),
+        ],
+      );
+      return { request, asset, grant, key };
+    };
+    const runWith = async (seeded: Awaited<ReturnType<typeof seed>>, code: string) => {
+      const transport: Transport = {
+        transfer: async () => {
+          throw Error(code);
+        },
+        stop: async () => undefined,
+      };
+      await new Searches(state, transport, undefined, async () => [seeded.grant]).run(
+        seeded.request,
+      );
+    };
+    const temporary = await seed();
+    await runWith(temporary, "PROVIDER_HTTP_5XX");
+    const first = (
+      await state.pool.query(
+        "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [temporary.request, temporary.key],
+      )
+    ).rows[0];
+    assert.equal(first.phase, "transferring");
+    assert.match(first.summary, /retry 1/);
+    assert.ok(first.delay >= 240, "delay should be minutes: " + first.delay);
+    assert.equal(first.rejected, false);
+    assert.equal(first.failures, 1);
+    assert.notEqual(first.step_state, "failed");
+    for (const [attempt, minDelay] of [
+      [2, 1500],
+      [3, 6000],
+    ] as const) {
+      await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+        temporary.request,
+      ]);
+      await runWith(temporary, "PROVIDER_HTTP_5XX");
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [temporary.request, temporary.key],
+        )
+      ).rows[0];
+      assert.match(row.summary, new RegExp("retry " + attempt));
+      assert.ok(row.delay >= minDelay, "delay should grow: " + row.delay);
+      assert.equal(row.rejected, false);
+      assert.equal(row.failures, attempt);
+    }
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      temporary.request,
+    ]);
+    await runWith(temporary, "PROVIDER_HTTP_5XX");
+    const exhausted = (
+      await state.pool.query(
+        "select s.summary,d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [temporary.request, temporary.key],
+      )
+    ).rows[0];
+    assert.equal(exhausted.rejected, true);
+    assert.equal(exhausted.reject_source, "auto");
+    assert.equal(exhausted.step_state, "failed");
+    assert.match(exhausted.summary, /Evaluating alternatives/);
+    for (const code of [
+      "PROVIDER_HTTP_4XX",
+      "BAD_MAGIC_HTML",
+      "BAD_MAGIC_NO_LENGTH",
+      "BAD_MAGIC_WRONG_TYPE",
+      "BAD_MAGIC",
+      "CHECKSUM",
+      "BAD_MANIFEST",
+      "UNSAFE_FILE",
+    ]) {
+      const seeded = await seed();
+      await runWith(seeded, code);
+      const row = (
+        await state.pool.query(
+          "select d.rejected,d.reject_source,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [seeded.request, seeded.key],
+        )
+      ).rows[0];
+      assert.equal(row.rejected, true, code);
+      assert.equal(row.reject_source, "auto", code);
+      assert.equal(row.step_state, "failed", code);
+    }
+    for (const code of ["PROVIDER_HTTP", "INTERRUPTED", "TRANSFER_INTERRUPTED"]) {
+      const seeded = await seed();
+      await runWith(seeded, code);
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [seeded.request, seeded.key],
+        )
+      ).rows[0];
+      assert.match(row.summary, /retry 1/, code);
+      assert.ok(row.delay >= 240, code + " delay " + row.delay);
+      assert.equal(row.rejected, false, code);
+      assert.equal(row.failures, 1, code);
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("acquisition reconcile hash ownership includes active staging states", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const hash = "c".repeat(40);
+    const seed = async (unit: number, step: string, phase: string, releaseHash = hash) => {
+      const request = crypto.randomUUID();
+      const asset = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+        [request, title, `{${unit}}`],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,$2,true,now(),now()+interval '30 days')",
+        [request, phase],
+      );
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state) values($1,$2,1,$3,'needs_source')",
+        [asset, title, unit],
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,'k',$2,'{}',0,true)",
+        [request, JSON.stringify({ infoHash: releaseHash, provider: "prowlarr", seeds: 5 })],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+        [asset, request, step],
+      );
+      return { request, asset };
+    };
+    for (const active of ["preparing", "predownloading", "prestaged", "prestop"]) {
+      const invalid = await seed(1, "checking", "cancelled");
+      await seed(2, active, "transferring");
+      const stops: string[] = [];
+      const acquisition = new Acquisition(
+        state,
+        {} as Storage,
+        { stop: async (_storage: unknown, value: string) => stops.push(value) } as unknown as QBittorrent,
+      );
+      await acquisition.reconcile();
+      assert.deepEqual(stops, [], active);
+      assert.equal(
+        (
+          await state.pool.query("select state from acquisition_steps where asset=$1", [
+            invalid.asset,
+          ])
+        ).rows[0].state,
+        "stopped",
+      );
+    }
+    const boundHash = "d".repeat(40);
+    const invalid = await seed(1, "checking", "cancelled", boundHash);
+    await seed(2, "bound", "transferring", boundHash);
+    const stops: string[] = [];
+    const acquisition = new Acquisition(
+      state,
+      {} as Storage,
+      { stop: async (_storage: unknown, value: string) => stops.push(value) } as unknown as QBittorrent,
+    );
+    await acquisition.reconcile();
+    assert.deepEqual(stops, [boundHash]);
+    assert.equal(
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [invalid.asset]))
+        .rows[0].state,
+      "stopped",
+    );
+    const unmanaged = await seed(1, "checking", "cancelled", "f".repeat(40));
+    const unmanagedAcquisition = new Acquisition(
+      state,
+      {} as Storage,
+      {
+        stop: async () => {
+          throw Error("UNMANAGED_TORRENT");
+        },
+      } as unknown as QBittorrent,
+    );
+    await unmanagedAcquisition.reconcile();
+    assert.equal(
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [unmanaged.asset]))
+        .rows[0].state,
+      "stopped",
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("transfer failure classification treats network, disk and session failures as temporary", () => {
+  for (const code of [
+    "ENOTFOUND",
+    "EPIPE",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_SOCKET",
+    "ENOSPC",
+    "EBUSY",
+    "EPERM",
+    "QBIT_AUTH",
+    "PIXELDRAIN_AUTH",
+    "PROVIDER_AUTH",
+    "TORRENT_MISSING",
+    "STOP_REQUIRED",
+    "STALLED",
+    "PROVIDER_HTTP",
+    "INTERRUPTED",
+    "TRANSFER_INTERRUPTED",
+  ])
+    assert.equal(classifyTransferFailure(code), "temporary", code);
+  for (const code of [
+    "LOW_SPACE",
+    "VOLUME_OFFLINE",
+    "RATE_LIMIT",
+    "PIXELDRAIN_BUDGET",
+    "PIXELDRAIN_QUOTA",
+    "TRANSFER_BUSY",
+    "QBIT_CONFIG",
+    "MEGA_CONFIG",
+  ])
+    assert.equal(classifyTransferFailure(code), "retry", code);
+  for (const code of [
+    "CHECKSUM",
+    "BAD_MANIFEST",
+    "UNSAFE_PATH",
+    "TORRENT_INVALID",
+    "PROVIDER_REFUSED",
+    "QUARANTINED",
+  ])
+    assert.equal(classifyTransferFailure(code), "final", code);
+});
+
+test("a day-long network outage retries without auto-rejecting a good release", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:day-outage",
+      name: "Day Outage",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Day Outage 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "a".repeat(40), index: 0, path: "Day.Outage.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [1] }, [grant])[0];
+    const key = fingerprint(hit);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    const network = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND pixeldrain.com"), {
+        code: "ENOTFOUND",
+      }),
+    });
+    const outage: Transport = {
+      transfer: async () => {
+        throw network;
+      },
+      stop: async () => undefined,
+    };
+    const searches = new Searches(state, outage, undefined, async () => [grant]);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await searches.run(request);
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [request, key],
+        )
+      ).rows[0];
+      assert.match(row.summary, new RegExp("ENOTFOUND · retry " + attempt));
+      assert.equal(row.rejected, false);
+      assert.equal(row.failures, attempt);
+      assert.notEqual(row.step_state, "failed");
+      if (attempt === 3) assert.ok(row.delay >= 80000, "third delay spans a day: " + row.delay);
+      await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+        request,
+      ]);
+    }
+    const recovered: Transport = {
+      transfer: async () => "pending",
+      stop: async () => undefined,
+    };
+    await new Searches(state, recovered, undefined, async () => [grant]).run(request);
+    const after = (
+      await state.pool.query(
+        "select s.phase,s.summary,d.rejected,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [request, key],
+      )
+    ).rows[0];
+    assert.equal(after.rejected, false);
+    assert.notEqual(after.step_state, "failed");
+    assert.match(after.summary, /Transfer in progress/);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("additive search revisions keep the same active transfer without swapping releases", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:additive-revision",
+      name: "Additive Revision",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Additive Revision 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "a".repeat(40), index: 0, path: "Additive.Revision.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [1] }, [grant])[0];
+    const key = fingerprint(hit);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,1)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    await state.pool.query(
+      "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'downloading',0)",
+      [asset, request, key],
+    );
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      transfer: async (job) => {
+        jobs.push(job);
+        return "pending";
+      },
+      stop: async () => undefined,
+    };
+    await new Searches(state, transport, undefined, async () => [grant]).run(request);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].revision, 1);
+    assert.equal(jobs[0].key, key);
+    const step = (
+      await state.pool.query(
+        "select state,revision from acquisition_steps where asset=$1",
+        [asset],
+      )
+    ).rows[0];
+    assert.equal(step.state, "downloading");
+    assert.equal(Number(step.revision), 1);
+    const stops: string[] = [];
+    const acquisition = new Acquisition(
+      state,
+      {} as Storage,
+      { stop: async (_storage: unknown, value: string) => stops.push(value) } as unknown as QBittorrent,
+    );
+    await acquisition.reconcile();
+    assert.deepEqual(stops, []);
+    assert.equal(
+      (await state.pool.query("select state from acquisition_steps where asset=$1", [asset]))
+        .rows[0].state,
+      "downloading",
+    );
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");

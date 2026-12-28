@@ -330,6 +330,19 @@ function fakeBookState(
     if (sql.startsWith("select a.state,exists(select 1 from acquisition_steps o")) {
       return ok([{ state: step.state, other: false }], 1);
     }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       if (
         step.asset === params[0] &&
@@ -543,13 +556,21 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
     if (
       sql.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('staging','downloading','checking') and d.release->>'infohash'=$2",
+        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('downloading','checking','staging','preparing','predownloading','prestaged','prestop') and d.release->>'infohash'=$2",
       )
     ) {
       const busy = [...steps.values()].some(
         (step) =>
           step.asset !== params[0] &&
-          ["staging", "downloading", "checking"].includes(step.state) &&
+          [
+            "downloading",
+            "checking",
+            "staging",
+            "preparing",
+            "predownloading",
+            "prestaged",
+            "prestop",
+          ].includes(step.state) &&
           hashOf(step) === params[1],
       );
       return ok(busy ? [{ "?column?": 1 }] : [], busy ? 1 : 0);
@@ -561,10 +582,32 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
         [...steps.values()].some(
           (candidate) =>
             candidate.asset !== params[0] &&
-            ["staging", "downloading", "checking"].includes(candidate.state) &&
+            [
+              "downloading",
+              "checking",
+              "staging",
+              "preparing",
+              "predownloading",
+              "prestaged",
+              "prestop",
+            ].includes(candidate.state) &&
             hashOf(candidate) === params[3],
         );
       return step ? ok([{ state: step.state, other }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.get(String(params[0]));
+      if (
+        step &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       const step = steps.get(String(params[0]));
@@ -1308,9 +1351,42 @@ class SearchMemory {
     }
     if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in ("))
       return this.ok([], 0);
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (
+      lower.startsWith(
+        "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+      )
+    ) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step
+        ? this.ok(
+            [
+              {
+                state: step.state,
+                error: step.error ?? null,
+                request: step.request,
+                key: step.key,
+                revision: step.revision,
+              },
+            ],
+            1,
+          )
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      if (
+        !step ||
+        step.request !== String(p[1]) ||
+        step.key !== String(p[2]) ||
+        step.revision >= Number(p[3])
+      )
+        return this.ok([], 0);
+      step.revision = Number(p[3]);
+      return this.ok([], 1);
     }
     if (
       lower.startsWith(
@@ -1371,7 +1447,7 @@ class SearchMemory {
         String(p[5]),
       ];
       const search = this.searches.get(request);
-      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+      if (!search || search.revision < revision || !search.enabled || search.phase === "cancelled")
         return this.ok([], 0);
       const discovery = this.discoveries.get(`${request}|${key}`);
       const trusted = !!identity && this.trusted.has([actor, kind, identity].join("|"));
@@ -1963,7 +2039,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
     qbit.set({ state: "downloading", files: [{ ...file, priority: 1, progress: 1 }] });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", nyAAHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][0], fixture.asset.id);
@@ -2474,7 +2550,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
@@ -3344,8 +3420,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     });
     assert.equal(await sessionA.transfer(refreshJob(job1, first), async () => true), "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Complete", hash1 + ".cbz"))!.equals(normalized1), true);
-    assert.equal(shared.steps.get(first.asset.id)!.state, "checking");
-    shared.steps.get(first.asset.id)!.state = "bound";
+    assert.equal(shared.steps.get(first.asset.id)!.state, "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Incomplete", priorFile))!.equals(priorBytes), true);
 
     // Restart the second worker/session. Once the first is bound, the waiting
@@ -3446,7 +3521,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       "https://pixeldrain.com/api/file/Abcd1234/info",
       "https://pixeldrain.com/api/file/Abcd1234",
     ]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
@@ -5249,4 +5324,102 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }
+});
+
+test("pending qBittorrent start leaves a book step unmarked while checking", async () => {
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/90",
+    name: "Paper Comet c001 (2026) (Digital) (Group)",
+    infoHash: "7".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: ["Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)"],
+    bytes: 1024,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files: TorrentFile[] = [
+    {
+      name: "Paper Comet c001 (2026) (Digital) (Group).cbz",
+      index: 0,
+      size: 100,
+      priority: 0,
+      progress: 0,
+    },
+  ];
+  const calls: string[] = [];
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL", hash: release.infoHash }, files }),
+    start: async () => {
+      calls.push("start");
+      return "pending";
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const { storage } = virtualStorage(new Map());
+  const acquisition = new BookAcquisition(fixture.state, storage, qb);
+  assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "pending");
+  assert.deepEqual(calls, ["start"]);
+  assert.equal(fixture.step.state, "planned");
+});
+
+test("book hash busy checks include active staging states", async () => {
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/91",
+    name: "Paper Comet v01,001-002 (2026) (Digital) (Group)",
+    infoHash: "8".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const target2: Target = { data: mangaTitle, season: 1, units: [2] };
+  const secondPlan = bookOffer(target2, release, decide(target2, [release])[0])?.plan;
+  assert.ok(secondPlan);
+  const shared = sharedBookState(mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
+  const asset1 = shared.assets.get(1)!;
+  const asset2 = shared.assets.get(2)!;
+  shared.steps.get(asset1.id)!.state = "preparing";
+  const step2 = shared.steps.get(asset2.id)!;
+  const files: TorrentFile[] = [
+    { name: secondPlan.file!, index: 0, size: 100, priority: 0, progress: 0 },
+    { name: "Paper Comet c001 (2026) (Digital) (Group).cbz", index: 1, size: 100, priority: 0, progress: 0 },
+  ];
+  const calls: string[] = [];
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL", hash: release.infoHash }, files }),
+    start: async () => {
+      calls.push("start");
+      return "started";
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const { storage } = virtualStorage(new Map());
+  const acquisition = new BookAcquisition(shared.state, storage, qb);
+  const job: Job = {
+    request: step2.request,
+    actor: "local",
+    asset: asset2.id,
+    revision: 1,
+    key: step2.key,
+    rule: secondPlan,
+    started: step2.progress_at,
+    progress: step2.progress,
+    state: step2.state,
+  };
+  assert.equal(await acquisition.transfer(job, async () => true), "pending");
+  assert.deepEqual(calls, []);
+  assert.equal(step2.state, "planned");
 });

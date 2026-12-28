@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import timersPromises = require("node:timers/promises");
 import { QBittorrent } from "../packages/core/transfer";
 import type { Storage } from "../packages/core/storage";
+
+function replaceProperty(target: object, key: string, value: unknown) {
+  const previous = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => {
+    if (previous) Object.defineProperty(target, key, previous);
+  };
+}
 
 const ORIGIN = "http://127.0.0.1:8081";
 const PASSWORD = "synthetic-managed-password-0123456789";
@@ -667,5 +676,49 @@ test("start retries once and preserves caller authorization and selection gates"
     assert.equal(fake.state.applied.start, 0);
     assert.equal(fake.state.logins.length, 0);
     assert.equal(creds.calls, 0);
+  });
+});
+
+test("start treats slow resume-data checking as pending and still fails closed on wrong selection", async (t) => {
+  const waits: number[] = [];
+  const restoreWait = replaceProperty(timersPromises, "setTimeout", (ms: number) => {
+    waits.push(ms);
+    return Promise.resolve();
+  });
+  t.after(restoreWait);
+  const files: SyntheticFile[] = [
+    { name: "0.mkv", index: 0, size: 10, priority: 0 },
+    { name: "1.mkv", index: 1, size: 10, priority: 0 },
+  ];
+  await withSid("sid-old", async () => {
+    const creds = syntheticCredentials();
+    const fake = fakeQb({
+      sid: "sid-old",
+      state: "stoppedDL",
+      files,
+      onCall(_req, route, state) {
+        if (route === "filePrio") state.downloadState = "checkingResumeData";
+        return undefined;
+      },
+    });
+    const qb = new QBittorrent(fake.http, { readPassword: creds.readPassword });
+    assert.equal(await qb.start(storage, HASH, [1]), "pending");
+    assert.equal(fake.state.applied.start, 0);
+    assert.equal(waits.length, 20);
+  });
+  await withSid("sid-old", async () => {
+    const creds = syntheticCredentials();
+    const fake = fakeQb({
+      sid: "sid-old",
+      state: "stoppedDL",
+      files,
+      onCall(_req, route) {
+        if (route === "filePrio") return new Response("Ok.");
+        return undefined;
+      },
+    });
+    const qb = new QBittorrent(fake.http, { readPassword: creds.readPassword });
+    await assert.rejects(qb.start(storage, HASH, [1]), /SELECTION_NOT_CONFIRMED/);
+    assert.equal(fake.state.applied.start, 0);
   });
 });

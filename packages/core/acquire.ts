@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import { authorizedBook, accumulatePack, PixelDrain, QBittorrent, selectPack } from "./transfer";
-import { seasonEpisodes, selectEpisodes } from "./staging";
+import { ACTIVE_TRANSFER_SQL, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
@@ -78,19 +78,33 @@ export class Acquisition implements Transport {
     try {
       await this.qb.stop(this.storage, hash);
     } catch (e) {
-      if (!(e instanceof Error && e.message === "TORRENT_MISSING")) throw e;
+      if (
+        !(
+          e instanceof Error &&
+          (e.message === "TORRENT_MISSING" || e.message === "UNMANAGED_TORRENT")
+        )
+      )
+        throw e;
     }
   }
   async reconcile() {
+    await this.state.pool.query(
+      `update acquisition_steps a
+       set state='bound',changed=now()
+       from assets ast, sources src
+       where a.asset=ast.id and src.asset=ast.id and src.hash=ast.hash
+         and ast.hash is not null and ast.state not in ('needs_source','covered')
+         and a.state in ('planned','downloading','checking','staging')`,
+    );
     const rows = await this.state.pool.query(
-      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<>a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
+      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
     );
     for (const row of rows.rows) {
       try {
         let owned = true;
         if (row.hash) {
           const active = await this.state.pool.query(
-            "select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in ('staging','downloading','checking') and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1",
+            `select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in (${ACTIVE_TRANSFER_SQL}) and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1`,
             [row.asset, row.hash],
           );
           if (active.rowCount) owned = false;
@@ -190,15 +204,17 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
-    if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
     if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.qb.start(this.storage, v.hash, wanted, active);
-    } else if (!confirmed) {
-      if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
-      if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.stopHash(v.hash);
-      return;
+      if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
+    } else {
+      if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+      if (!confirmed) {
+        if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        await this.stopHash(v.hash);
+        return;
+      }
     }
     await this.mark(job, "downloading", bytes);
     return;

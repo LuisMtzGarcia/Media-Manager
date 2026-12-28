@@ -107,6 +107,8 @@ function fixture(options: {
       return { rows: [], rowCount: 1 };
     }
     if (sql.startsWith("update assets set state='queued'")) return { rows: [], rowCount: 1 };
+    if (sql.startsWith("update acquisition_steps set state='bound'"))
+      return { rows: [], rowCount: 1 };
     if (sql.startsWith("insert into sources(asset,hash")) {
       source = params;
       return { rows: [], rowCount: 1 };

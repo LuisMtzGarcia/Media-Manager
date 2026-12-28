@@ -50,6 +50,13 @@ test("cancellation, oversized response and provider backpressure stop writes", a
     await assert.rejects(resume(src, part, 4, AbortSignal.abort(), progress));
   }
 });
+test("transient HTTP 408, 425 and 5xx range responses are temporary provider errors", async () => {
+  const part = { length: async () => 0, append: async () => assert.fail() };
+  for (const status of [408, 425, 500, 502, 503, 504]) {
+    const src = new PixelDrain("authorized", async () => new Response("retry", { status }));
+    await assert.rejects(resume(src, part, 4, signal, progress), /PROVIDER_HTTP/);
+  }
+});
 test("resume accepts totals above 128 MiB without buffering and validates ranges", async () => {
   const total = 128 * 1024 ** 2 + 1;
   let appended = 0;

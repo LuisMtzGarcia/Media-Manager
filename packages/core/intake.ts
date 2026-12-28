@@ -471,7 +471,7 @@ export async function bind(
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(
-        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
+        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision>=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
         [
           approval.request,
           approval.revision,
@@ -600,6 +600,11 @@ export async function bind(
         edition,
       ],
     );
+    if (approval)
+      await db.query(
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state in ('planned','downloading','checking','staging')",
+        [id, approval.request, approval.key, approval.revision],
+      );
   });
   return { id, status: "queued" };
 }
