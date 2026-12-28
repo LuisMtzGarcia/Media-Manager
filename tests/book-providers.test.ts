@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  assertPublicHost,
   classifyBookUrl,
   downloadBookMirrorLink,
   getComicsDetailMirrors,
@@ -45,6 +46,89 @@ test("GetComics mirror extraction supports other hosts and rejects unsafe URLs",
     "file:///C:/book.cbz",
   ])
     assert.equal(classifyBookUrl(raw), undefined, raw);
+});
+
+test("URL validation rejects loopback, private, link-local and mapped literals on redirects", async () => {
+  for (const raw of [
+    "https://[::ffff:127.0.0.1]/book.cbz",
+    "https://[::ffff:7f00:1]/book.cbz",
+    "https://[::1]/book.cbz",
+    "https://[::]/book.cbz",
+    "https://[fe80::1]/book.cbz",
+    "https://[fc00::1]/book.cbz",
+    "https://[fd12::1]/book.cbz",
+    "https://[::ffff:10.0.0.1]/book.cbz",
+    "https://[::ffff:192.168.1.1]/book.cbz",
+    "https://[2001:db8::1]/book.cbz",
+    "https://[ff02::1]/book.cbz",
+    "https://[64:ff9b::7f00:1]/book.cbz",
+    "https://[2002:7f00:1::]/book.cbz",
+    "https://2130706433/book.cbz",
+    "https://0x7f000001/book.cbz",
+    "https://0177.0.0.1/book.cbz",
+    "https://127.1/book.cbz",
+    "https://10.0.0.1/book.cbz",
+    "https://172.16.0.1/book.cbz",
+    "https://192.168.1.1/book.cbz",
+    "https://169.254.1.1/book.cbz",
+    "https://0.0.0.0/book.cbz",
+    "https://localhost./book.cbz",
+    "https://foo.localhost/book.cbz",
+  ])
+    assert.equal(classifyBookUrl(raw), undefined, raw);
+  const root = await mkdtemp(join(tmpdir(), "mm-url-redirect-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    const calls: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      calls.push(String(input));
+      if (calls.length === 1)
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://[::ffff:127.0.0.1]/secret" },
+        });
+      return new Response(Buffer.from("PK\x03\x04synthetic"), {
+        status: 200,
+        headers: { "content-length": "13" },
+      });
+    };
+    await assert.rejects(
+      downloadBookMirrorLink(
+        http as unknown as typeof fetch,
+        storage,
+        {
+          kind: "link",
+          provider: "direct",
+          url: "https://files.example.test/book.cbz",
+        },
+        { signal: new AbortController().signal },
+      ),
+      /UNSAFE_REDIRECT/,
+    );
+    assert.deepEqual(calls, ["https://files.example.test/book.cbz"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("hostname resolution rejects names that resolve to private addresses", async () => {
+  await assert.rejects(
+    assertPublicHost(new URL("https://internal.example/book.cbz"), async () => ["10.0.0.5"]),
+    /UNSAFE_URL/,
+  );
+  await assert.rejects(
+    assertPublicHost(new URL("https://internal.example/book.cbz"), async () => ["::ffff:127.0.0.1"]),
+    /UNSAFE_URL/,
+  );
+  await assert.doesNotReject(
+    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => ["93.184.216.34"]),
+  );
+  await assert.doesNotReject(
+    assertPublicHost(new URL("https://files.example.test/book.cbz"), async () => []),
+  );
 });
 
 test("GetComics article pages expose mega, mediafire, 1fichier and direct mirror links", async () => {

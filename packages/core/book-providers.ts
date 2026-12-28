@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import { lstat, open, readFile, readdir, unlink } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parse } from "parse5";
@@ -28,8 +30,118 @@ export type BookMirrorDownload = {
 };
 
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
-const PRIVATE_HOST =
-  /^(?:localhost|127\.|0\.0\.0\.0|\[?::1\]?|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
+
+function parseIpv4(text: string) {
+  const parts = text.split(".");
+  if (parts.length !== 4) return;
+  const nums = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  if (nums.some((n) => !Number.isSafeInteger(n) || n < 0 || n > 255)) return;
+  return nums;
+}
+function privateIpv4(parts: number[]) {
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return a >= 224;
+}
+function parseIpv6(text: string) {
+  if (!text || text.includes("%")) return;
+  let input = text.toLowerCase();
+  const lastColon = input.lastIndexOf(":");
+  if (lastColon >= 0 && input.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIpv4(input.slice(lastColon + 1));
+    if (!v4) return;
+    const hi = ((v4[0] as number) << 8) | (v4[1] as number);
+    const lo = ((v4[2] as number) << 8) | (v4[3] as number);
+    input = input.slice(0, lastColon + 1) + hi.toString(16) + ":" + lo.toString(16);
+  }
+  const halves = input.split("::");
+  if (halves.length > 2) return;
+  const parseSide = (side: string) =>
+    side
+      ? side
+          .split(":")
+          .map((group) => (/^[0-9a-f]{1,4}$/.test(group) ? Number.parseInt(group, 16) : Number.NaN))
+      : [];
+  const left = parseSide(halves[0] as string);
+  const right = halves.length === 2 ? parseSide(halves[1] as string) : [];
+  if ([...left, ...right].some((n) => !Number.isSafeInteger(n) || n < 0 || n > 0xffff)) return;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  if (left.length + right.length >= 8) return;
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
+}
+function privateIpv6(groups: number[]) {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (groups.every((g) => g === 0)) return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1)
+    return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+  if (g0 === 0x0064 && g1 === 0xff9b) return true;
+  if (g0 === 0x2002) return true;
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  return false;
+}
+export function isPrivateHost(hostname: string) {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host || host.includes("%")) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  const family = isIP(host);
+  if (family === 4) {
+    const v4 = parseIpv4(host);
+    return !v4 || privateIpv4(v4);
+  }
+  if (family === 6) {
+    const v6 = parseIpv6(host);
+    return !v6 || privateIpv6(v6);
+  }
+  return false;
+}
+const hostLookups = new Map<string, Promise<string[]>>();
+function resolveHost(host: string) {
+  let pending = hostLookups.get(host);
+  if (!pending) {
+    pending = lookup(host, { all: true, verbatim: true })
+      .then((rows) => rows.map((row) => row.address))
+      .catch(() => []);
+    hostLookups.set(host, pending);
+  }
+  return pending;
+}
+export async function assertPublicHost(
+  url: URL,
+  resolver: (host: string) => Promise<string[]> = resolveHost,
+) {
+  if (isPrivateHost(url.hostname)) throw Error("UNSAFE_URL");
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (isIP(host)) return;
+  const addresses = await resolver(host);
+  if (addresses.some((address) => isPrivateHost(address))) throw Error("UNSAFE_URL");
+}
 
 function validLinkUrl(raw: unknown): URL | undefined {
   if (typeof raw !== "string") return;
@@ -43,7 +155,7 @@ function validLinkUrl(raw: unknown): URL | undefined {
     url.username ||
     url.password ||
     !url.hostname ||
-    PRIVATE_HOST.test(url.hostname)
+    isPrivateHost(url.hostname)
   )
     return;
   return url;
@@ -280,6 +392,11 @@ async function fetchFollowing(
   let headers: Record<string, string> = { ...(init.headers ?? {}) };
   for (let hop = 0; hop <= 4; hop++) {
     signal.throwIfAborted();
+    try {
+      await assertPublicHost(current);
+    } catch {
+      throw Error(hop === 0 ? "UNSAFE_URL" : "UNSAFE_REDIRECT");
+    }
     const guard = idleGuard(
       signal,
       downloadTimeout("MM_DOWNLOAD_IDLE_MS", 60000),
