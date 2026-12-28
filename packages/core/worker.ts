@@ -16,6 +16,7 @@ import { downloadXkcd } from "./xkcd";
 import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
 import { deliverAlerts } from "./controls";
+import { deliverWebAlerts } from "./web-outbox";
 import { notifyHeldItems, notifyRetryItems } from "./item-notices";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
@@ -304,17 +305,20 @@ export class Pipeline {
       db.release(locked);
     }
   }
-  async deliver(channel: "telegram" | "local" | "all" = this.notify ? "all" : "local") {
+  async deliver(channel: "telegram" | "local" | "web" | "all" = this.notify ? "all" : "local") {
+    if (channel === "local" || (channel === "all" && !this.notify)) await this.deliver("web");
     await suppressStalePostAlerts(this.state);
     await notifyHeldItems(this.state, channel);
     await notifyRetryItems(this.state, channel);
-    if (this.notify && channel !== "local") await deliverAlerts(this.state, this.notify);
-    if (!this.notify && channel !== "local") channel = "local";
+    if (this.notify && channel !== "local" && channel !== "web")
+      await deliverAlerts(this.state, this.notify);
+    if (channel === "web" || channel === "all") await deliverWebAlerts(this.state);
+    if (!this.notify && channel !== "local" && channel !== "web") channel = "local";
     const pending = (
       await this.state.pool.query(
         `select id from requests r
          where not exists(select 1 from searches where request=r.id and phase='cancelled')
-           and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%'))
+           and ($1='all' or ($1='local' and actor='local') or ($1='telegram' and actor like 'telegram:%') or ($1='web' and actor like 'web:%'))
            and not notified and next_notice<=now() and cardinality(r.units)>0
            and not exists(select 1 from unnest(r.units) u where not (${VERIFIED_UNIT_SQL}))
            and not exists(select 1 from acquisition_steps a where a.request=r.id
@@ -377,7 +381,7 @@ export class Pipeline {
           const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
           if (audio.state !== "none") body += " · Audio preference: " + audio.label;
         }
-        if (r.actor !== "local" && !r.actor.startsWith("telegram:")) {
+        if (r.actor !== "local" && !r.actor.startsWith("telegram:") && !r.actor.startsWith("web:")) {
           if (!this.notify) throw Error("NOTIFY_UNAVAILABLE");
           await this.notify(r.actor, body, id);
         }
@@ -390,6 +394,11 @@ export class Pipeline {
             await db.query(
               "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
               [r.actor, "notice:" + id, body],
+            );
+          else if (r.actor.startsWith("web:"))
+            await db.query(
+              "insert into web_outbox(actor,mid,direction,body,request,state,next_attempt) values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
+              [r.actor, "notice:" + id, body, id],
             );
           await db.query(
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
@@ -408,7 +417,7 @@ export class Pipeline {
     }
     const partial = (
       await this.state.pool.query(
-        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
+        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled') and ($1='all' or ($1='local' and r.actor='local') or ($1='telegram' and r.actor like 'telegram:%') or ($1='web' and r.actor like 'web:%')) and not r.notified and r.next_notice<=now() and (select count(*) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available') between 1 and cardinality(r.units)-1 and not exists(select 1 from events e where e.trace=r.id and e.code='PARTIAL_NOTIFIED:'||(select string_agg(a.unit::text,',' order by a.unit) from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='available')) order by r.created limit 200",
         [channel],
       )
     ).rows;
@@ -463,7 +472,7 @@ export class Pipeline {
           `${r.data.name} (${r.data.year}) partially available · new ${fresh.join(", ")}` +
           ` · readable ${available.join(", ")} · gaps ${gaps.join(", ")}`;
         const coverage = `PARTIAL_NOTIFIED:${available.join(",")}`;
-        if (r.actor !== "local" && !r.actor.startsWith("telegram:")) {
+        if (r.actor !== "local" && !r.actor.startsWith("telegram:") && !r.actor.startsWith("web:")) {
           if (!this.notify) throw Error("NOTIFY_UNAVAILABLE");
           await this.notify(r.actor, body, id);
         }
@@ -472,6 +481,11 @@ export class Pipeline {
             await db.query(
               "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
               [r.actor, "partial:" + id + ":" + available.join(","), body],
+            );
+          else if (r.actor.startsWith("web:"))
+            await db.query(
+              "insert into web_outbox(actor,mid,direction,body,request,state,next_attempt) values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
+              [r.actor, "partial:" + id + ":" + available.join(","), body, id],
             );
           await db.query("insert into events(trace,code) values($1,$2)", [id, coverage]);
           await db.query("update requests set next_notice=now() where id=$1 and not notified", [
