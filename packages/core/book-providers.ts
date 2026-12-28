@@ -186,6 +186,87 @@ export async function getComicsDetailMirrors(
   return mirrors;
 }
 
+function downloadTimeout(name: string, fallback: number) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+function idleGuard(signal: AbortSignal, idleMs: number, totalMs: number) {
+  const controller = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
+  let rejectAbort: ((error: Error) => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  aborted.catch(() => undefined);
+  const abort = (reason: Error) => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectAbort?.(reason);
+  };
+  const reset = () => {
+    if (controller.signal.aborted) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), idleMs);
+    idleTimer.unref?.();
+  };
+  const onAbort = () => abort(signal.reason instanceof Error ? signal.reason : Error("ABORTED"));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  totalTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), totalMs);
+  totalTimer.unref?.();
+  reset();
+  return {
+    signal: controller.signal,
+    reset,
+    race<T>(promise: Promise<T>): Promise<T> {
+      return Promise.race([promise, aborted]);
+    },
+    cleanup() {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+type IdleGuard = ReturnType<typeof idleGuard>;
+function guardedResponse(response: Response, guard: IdleGuard): Response {
+  const body = response.body;
+  if (!body) {
+    guard.cleanup();
+    return response;
+  }
+  const reader = body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await guard.race(reader.read());
+        if (done) {
+          guard.cleanup();
+          controller.close();
+          return;
+        }
+        guard.reset();
+        controller.enqueue(value);
+      } catch (error) {
+        guard.cleanup();
+        await reader.cancel().catch(() => undefined);
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      guard.cleanup();
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
 async function fetchFollowing(
   http: typeof fetch,
   rawUrl: string,
@@ -199,17 +280,32 @@ async function fetchFollowing(
   let headers: Record<string, string> = { ...(init.headers ?? {}) };
   for (let hop = 0; hop <= 4; hop++) {
     signal.throwIfAborted();
-    const response = await http(current.href, {
-      method,
-      body,
-      headers,
-      redirect: "manual",
-      credentials: "omit",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-    });
+    const guard = idleGuard(
+      signal,
+      downloadTimeout("MM_DOWNLOAD_IDLE_MS", 60000),
+      downloadTimeout("MM_DOWNLOAD_TOTAL_MS", 6 * 60 * 60 * 1000),
+    );
+    let response: Response;
+    try {
+      response = await guard.race(
+        http(current.href, {
+          method,
+          body,
+          headers,
+          redirect: "manual",
+          credentials: "omit",
+          signal: guard.signal,
+        }),
+      );
+      guard.reset();
+    } catch (error) {
+      guard.cleanup();
+      throw error;
+    }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => undefined);
+      guard.cleanup();
       if (!location || hop === 4) throw Error("UNSAFE_REDIRECT");
       let next: URL | undefined;
       try {
@@ -229,7 +325,7 @@ async function fetchFollowing(
       current = next;
       continue;
     }
-    return { response, url: current.href };
+    return { response: guardedResponse(response, guard), url: current.href };
   }
   throw Error("UNSAFE_REDIRECT");
 }

@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   classifyBookUrl,
+  downloadBookMirrorLink,
   getComicsDetailMirrors,
   parseBookMirrors,
 } from "../packages/core/book-providers";
+import type { Storage } from "../packages/core/storage";
 
 test("GetComics mirror extraction supports other hosts and rejects unsafe URLs", () => {
   assert.deepEqual(
@@ -79,6 +84,74 @@ test("GetComics article pages expose mega, mediafire, 1fichier and direct mirror
     ),
     /BAD_MANIFEST/,
   );
+});
+
+test("mirror downloads use an idle timeout that resets on progress plus an overall bound", async () => {
+  const previousIdle = process.env.MM_DOWNLOAD_IDLE_MS;
+  const previousTotal = process.env.MM_DOWNLOAD_TOTAL_MS;
+  const root = await mkdtemp(join(tmpdir(), "mm-mirror-timeout-"));
+  try {
+    process.env.MM_DOWNLOAD_IDLE_MS = "40";
+    process.env.MM_DOWNLOAD_TOTAL_MS = "1000";
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    const data = Buffer.from("PK\x03\x04synthetic");
+    const makeHttp = (delays: number[]) => async () =>
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            for (let i = 0; i < data.length; i++) {
+              if (delays[i]) await new Promise((ok) => setTimeout(ok, delays[i]));
+              controller.enqueue(Uint8Array.from([data[i]]));
+            }
+            controller.close();
+          },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(data.length) },
+        },
+      );
+    const mirror = {
+      kind: "link" as const,
+      provider: "direct" as const,
+      url: "https://files.example.test/book.cbz",
+    };
+    const downloaded = await downloadBookMirrorLink(
+      makeHttp(Array(data.length).fill(15)) as unknown as typeof fetch,
+      storage,
+      mirror,
+      { signal: new AbortController().signal },
+    );
+    assert.equal(downloaded.data.equals(data), true);
+    await assert.rejects(
+      downloadBookMirrorLink(
+        makeHttp([0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) as unknown as typeof fetch,
+        storage,
+        mirror,
+        { signal: new AbortController().signal },
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+    process.env.MM_DOWNLOAD_TOTAL_MS = "60";
+    await assert.rejects(
+      downloadBookMirrorLink(
+        makeHttp(Array(data.length).fill(10)) as unknown as typeof fetch,
+        storage,
+        mirror,
+        { signal: new AbortController().signal },
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+  } finally {
+    if (previousIdle === undefined) delete process.env.MM_DOWNLOAD_IDLE_MS;
+    else process.env.MM_DOWNLOAD_IDLE_MS = previousIdle;
+    if (previousTotal === undefined) delete process.env.MM_DOWNLOAD_TOTAL_MS;
+    else process.env.MM_DOWNLOAD_TOTAL_MS = previousTotal;
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("GetComics article extraction skips nav/CDN links and does not truncate real mirrors", async () => {

@@ -96,6 +96,72 @@ test("resume accepts totals above 128 MiB without buffering and validates ranges
     /SIZE_LIMIT/,
   );
 });
+test("resume uses an idle timeout that resets on progress plus an overall bound", async () => {
+  const previousIdle = process.env.MM_DOWNLOAD_IDLE_MS;
+  const previousTotal = process.env.MM_DOWNLOAD_TOTAL_MS;
+  try {
+    process.env.MM_DOWNLOAD_IDLE_MS = "40";
+    process.env.MM_DOWNLOAD_TOTAL_MS = "1000";
+    const data = Buffer.from("abcdefghij");
+    const makeSource = (delays: number[]): Source => ({
+      inspect: info,
+      range: async () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              for (let i = 0; i < data.length; i++) {
+                if (delays[i]) await new Promise((ok) => setTimeout(ok, delays[i]));
+                controller.enqueue(Uint8Array.from([data[i]]));
+              }
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    let out = "";
+    const part = {
+      length: async () => out.length,
+      append: async (x: Uint8Array) => {
+        out += Buffer.from(x).toString();
+      },
+    };
+    await resume(
+      makeSource(Array(10).fill(15)),
+      part,
+      10,
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(out, "abcdefghij");
+    await assert.rejects(
+      resume(
+        makeSource([0, 120, 0, 0, 0, 0, 0, 0, 0, 0]),
+        { length: async () => 0, append: async () => {} },
+        10,
+        new AbortController().signal,
+        () => {},
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+    process.env.MM_DOWNLOAD_TOTAL_MS = "60";
+    await assert.rejects(
+      resume(
+        makeSource(Array(10).fill(10)),
+        { length: async () => 0, append: async () => {} },
+        10,
+        new AbortController().signal,
+        () => {},
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+  } finally {
+    if (previousIdle === undefined) delete process.env.MM_DOWNLOAD_IDLE_MS;
+    else process.env.MM_DOWNLOAD_IDLE_MS = previousIdle;
+    if (previousTotal === undefined) delete process.env.MM_DOWNLOAD_TOTAL_MS;
+    else process.env.MM_DOWNLOAD_TOTAL_MS = previousTotal;
+  }
+});
 test("authorizedBook accepts manifests above 128 MiB while validating manifest fields", async () => {
   const total = 128 * 1024 ** 2 + 1;
   const hash = "a".repeat(64);
