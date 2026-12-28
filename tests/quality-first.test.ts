@@ -260,6 +260,16 @@ class MemoryState {
       this.searchAlerts.push({ request: String(p[0]), body: String(p[1]) });
       return this.ok([], 1);
     }
+    if (
+      lower.startsWith(
+        "select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1",
+      )
+    ) {
+      const found = this.searchLog.some(
+        (row) => row.request === String(p[0]) && row.code === "ACQUISITION_DISABLED",
+      );
+      return this.ok(found ? [{ "?column?": 1 }] : [], found ? 1 : 0);
+    }
     if (lower.startsWith("select detail from search_log where request=$1")) {
       const rows = this.searchLog
         .filter((row) => row.request === String(p[0]) && row.code === "QUERY")

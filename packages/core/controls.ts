@@ -550,7 +550,12 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   if (op === "/retry") {
     if (s.phase === "complete")
       return "Search is already complete. Use /results " + id + " for progress.";
-    await db.query("update searches set enabled=true where request=$1", [request]);
+    const disabledByUser = await db.query(
+      "select 1 from search_log where request=$1 and code='ACQUISITION_DISABLED' limit 1",
+      [request],
+    );
+    if (disabledByUser.rowCount)
+      await db.query("update searches set enabled=true where request=$1", [request]);
     await db.query(
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
@@ -763,12 +768,10 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       s.kind,
       source,
     ]);
-    await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh("Trusted " + source + " for " + s.kind + ".");
   }
   if (op === "/pack" && row.release.extra && row.release.bytes) {
     await db.query("update discoveries set pack=true where request=$1 and key=$2", [request, row.key]);
-    await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh("Allowed the entire " + row.release.bytes + " byte archive for this request.");
   }
   if (op === "/approve") {
@@ -776,7 +779,6 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       request,
       row.key,
     ]);
-    await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh("Approved " + key + " once.");
   }
   return instructions;

@@ -736,7 +736,7 @@ export class Releases {
       );
       for (const expiredRow of expired.rows) {
         const updated = await db.query(
-          "update searches set phase='searching',enabled=true,due=now(),changed=now(),revision=revision+1,summary=$2,expires=now()+interval '30 days' where request=$1 and phase='expired'",
+          "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary=$2,expires=now()+interval '30 days' where request=$1 and phase='expired'",
           [expiredRow.id, "New feed evidence for uncovered chapters. Search re-queued."],
         );
         if (updated.rowCount)
