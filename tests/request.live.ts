@@ -4,7 +4,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
-import { markAlertsSeen, say, sayAndDisplay, unseenAlerts } from "../apps/manager/chat";
+import {
+  markAlertsSeen,
+  say,
+  sayAndDisplay,
+  unseenAlerts,
+  unseenAlertsPage,
+} from "../apps/manager/chat";
 import { seedReadinessFixtures, FIXTURE_IDS } from "./readiness-fixtures";
 test("serialized duplicate messages, continuation, contextual season and actor isolation", async () => {
   const real = new State();
@@ -649,6 +655,51 @@ test("local chat unseen alerts are oldest first, limited and marked only after d
     assert.equal(second[0].body, "alert-19");
     await markAlertsSeen(state, second);
     assert.equal((await unseenAlerts(state)).length, 0);
+  });
+});
+
+test("missed completion notices show oldest first, count remaining and mark after display", async () => {
+  await withSchema(async (state) => {
+    const oldRequest = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,'{1}') returning id",
+        [FIXTURE_IDS.signalHarbor],
+      )
+    ).rows[0].id;
+    await state.pool.query(
+      "insert into notices(request,body,sent) values($1,'old-history',now()-interval '2 hours')",
+      [oldRequest],
+    );
+    assert.equal((await unseenAlertsPage(state)).alerts.length, 0);
+    const base = new Date(
+      (await state.pool.query("select clock_timestamp() as t")).rows[0].t,
+    ).getTime();
+    for (let i = 0; i < 25; i++) {
+      const request = (
+        await state.pool.query(
+          "insert into requests(actor,title,season,units) values('local',$1,1,'{1}') returning id",
+          [FIXTURE_IDS.signalHarbor],
+        )
+      ).rows[0].id;
+      await state.pool.query("insert into notices(request,body,sent) values($1,$2,$3)", [
+        request,
+        "completion-" + i,
+        new Date(base + i * 1000).toISOString(),
+      ]);
+    }
+    const first = await unseenAlertsPage(state);
+    assert.equal(first.alerts.length, 20);
+    assert.equal(first.remaining, 5);
+    assert.equal(first.alerts[0].body, "completion-0");
+    assert.equal(first.alerts[19].body, "completion-19");
+    assert.equal((await unseenAlertsPage(state)).alerts[0].body, "completion-0");
+    await markAlertsSeen(state, first.alerts);
+    const second = await unseenAlertsPage(state);
+    assert.equal(second.alerts.length, 5);
+    assert.equal(second.remaining, 0);
+    assert.equal(second.alerts[0].body, "completion-20");
+    await markAlertsSeen(state, second.alerts);
+    assert.equal((await unseenAlertsPage(state)).alerts.length, 0);
   });
 });
 

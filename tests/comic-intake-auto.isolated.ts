@@ -16,7 +16,7 @@ import { legacyNormalize, normalize } from "../packages/core/catalog";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { control } from "../packages/core/controls";
 import { Requests } from "../packages/core/requests";
-import { say } from "../apps/manager/chat";
+import { say, unseenAlerts } from "../apps/manager/chat";
 
 async function withSchema<T>(
   fn: (state: State, reopen: () => Promise<State>) => Promise<T>,
@@ -947,6 +947,61 @@ test("legacy comic intake keys dedupe and move to the new key without losing sta
     assert.equal(await state.tx((db) => recordComicIntake(db, "local", title, scope)), false);
     assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 1);
   });
+});
+
+test("0125 applies twice and starts the display marker at migration time", async () => {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  let state: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    state = new State(schema);
+    await state.pool.query("create table if not exists migrations(name text primary key, hash text not null)");
+    const files = (await readdir("migrations")).filter((f) => f.endsWith(".sql") && f < "0125").sort();
+    for (const file of files) {
+      const sql = await readFile("migrations/" + file, "utf8");
+      await state.pool.query(sql);
+      await state.pool.query("insert into migrations values($1,$2)", [
+        file,
+        digest(sql.replaceAll("\r\n", "\n")),
+      ]);
+    }
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,season,units) values('local',1,'{1}') returning id",
+      )
+    ).rows[0];
+    await state.pool.query(
+      "insert into notices(request,body,sent) values($1,'old-history',now()-interval '1 hour')",
+      [request.id],
+    );
+    const sql = await readFile("migrations/0125_actor_display.sql", "utf8");
+    await state.pool.query(sql);
+    await state.pool.query(sql);
+    const marker = (
+      await state.pool.query(
+        "select displayed_through>now()-interval '30 minutes' fresh from actor_display where actor='local'",
+      )
+    ).rows[0];
+    assert.equal(marker.fresh, true);
+    const next = (
+      await state.pool.query(
+        "insert into requests(actor,season,units) values('local',1,'{2}') returning id",
+      )
+    ).rows[0];
+    await state.pool.query(
+      "insert into notices(request,body,sent) values($1,'new-notice',clock_timestamp())",
+      [next.id],
+    );
+    const alerts = await unseenAlerts(state);
+    assert.deepEqual(alerts.map((alert) => alert.body), ["new-notice"]);
+    await state.migrate();
+    await state.migrate();
+  } finally {
+    if (state) await state.close();
+    await parent.pool.query("drop schema if exists " + schema + " cascade");
+    await parent.close();
+  }
 });
 
 test("0119 applies to a populated database and twice in a row", async () => {
