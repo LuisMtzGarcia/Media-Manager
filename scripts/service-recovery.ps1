@@ -19,6 +19,26 @@ function Get-RecoveryField {
     return $null
 }
 
+function Test-RecoveryRehearsalMode {
+    if($env:MM_REHEARSAL_MODE -ne '1'){return $false}
+    if([string]::IsNullOrWhiteSpace([string]$env:MM_REHEARSAL_ROOT)){return $false}
+    return $true
+}
+
+function Get-RecoveryRehearsalPort {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][int]$Default
+    )
+    if(-not (Test-RecoveryRehearsalMode)){return $Default}
+    $raw=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_'+$Name)
+    if([string]::IsNullOrWhiteSpace($raw)){return $Default}
+    $value=0
+    if(-not [int]::TryParse($raw,[ref]$value) -or $value -lt 20000 -or $value -gt 65535){throw "Invalid rehearsal port for $Name"}
+    if(@(3210,8080,8081,8191,9696,15432,16379,18096,25601) -contains $value){throw "Rehearsal port for $Name must not use a live port"}
+    return $value
+}
+
 function ConvertFrom-RecoveryPidText {
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if($null -eq $Text){return $null}
@@ -881,6 +901,165 @@ function Stop-RecoveryService {
     return $result
 }
 
+function Stop-RecoveryVerifiedProcessTree {
+    param(
+        [Parameter(Mandatory=$true)][int]$ProcessId,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [string[]]$RequiredTokens=@(),
+        [string]$ExpectedStartIdentity='',
+        [string]$PidFile=$null,
+        [hashtable]$Adapters=@{},
+        [int]$GracefulTimeoutMilliseconds=3000,
+        [int]$PollMilliseconds=200,
+        [int]$ForceWaitAttempts=10,
+        [int]$ForceWaitDelayMilliseconds=200,
+        [scriptblock]$Matcher=$null
+    )
+    if($GracefulTimeoutMilliseconds -lt 0 -or $GracefulTimeoutMilliseconds -gt 60000){throw 'GracefulTimeoutMilliseconds must be between 0 and 60000'}
+    if($PollMilliseconds -lt 1 -or $PollMilliseconds -gt 5000){throw 'PollMilliseconds must be between 1 and 5000'}
+    if($ForceWaitAttempts -lt 1 -or $ForceWaitDelayMilliseconds -lt 0){throw 'Invalid bounded retry settings'}
+    $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
+    $getStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-RecoveryNativeProcessStartIdentity}
+    $getTree=Get-RecoveryAdapter $Adapters 'GetProcessTree' ${function:Get-RecoveryNativeProcessTree}
+    $requestGraceful=Get-RecoveryAdapter $Adapters 'RequestGracefulStop' ${function:Request-RecoveryNativeGracefulStop}
+    $stopProcess=Get-RecoveryAdapter $Adapters 'StopProcess' ${function:Stop-RecoveryNativeProcess}
+    $sleep=Get-RecoveryAdapter $Adapters 'Sleep' ${function:Invoke-RecoverySleep}
+    $current=& $getProcess $ProcessId
+    if($null -eq $current){
+        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$false; Detail='process not running'; ProcessId=$ProcessId; TreeIds=@() }
+    }
+    if(-not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $ExpectedPath -RequiredTokens $RequiredTokens -Matcher $Matcher)){
+        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='identity mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
+    }
+    $rootStart=[string](& $getStartIdentity $ProcessId)
+    if([string]::IsNullOrWhiteSpace($rootStart)){
+        return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail="cannot verify start time for process $ProcessId"; ProcessId=$ProcessId; TreeIds=@() }
+    }
+    if(-not [string]::IsNullOrWhiteSpace($ExpectedStartIdentity) -and $rootStart -cne $ExpectedStartIdentity){
+        return [pscustomobject]@{ Stopped=$false; Gone=$true; Preserved=$true; Detail='start time mismatch; preserved process'; ProcessId=$ProcessId; TreeIds=@() }
+    }
+    $tree=@(& $getTree $ProcessId | Where-Object { $null -ne $_ })
+    if($tree.Count -eq 0){$tree=@([pscustomobject]@{ Id=$ProcessId; ParentId=0; Path=$null; CommandLine=$null; StartIdentity=$rootStart })}
+    $captured=@()
+    $seen=@{}
+    foreach($item in $tree){
+        $id=[int](Get-RecoveryField $item 'Id')
+        if($id -lt 1 -or $seen.ContainsKey($id)){continue}
+        $seen[$id]=$true
+        $start=[string](& $getStartIdentity $id)
+        if([string]::IsNullOrWhiteSpace($start)){$start=[string](Get-RecoveryField $item 'StartIdentity')}
+        if([string]::IsNullOrWhiteSpace($start)){
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail="cannot verify start time for process $id"; ProcessId=$ProcessId; TreeIds=@($seen.Keys) }
+        }
+        $captured+=[pscustomobject]@{ Id=$id; StartIdentity=$start; ParentId=[int](Get-RecoveryField $item 'ParentId') }
+    }
+    if(-not $seen.ContainsKey($ProcessId)){$captured+=[pscustomobject]@{ Id=$ProcessId; StartIdentity=$rootStart; ParentId=0 }}
+    $isGone={
+        param($entry)
+        $now=& $getProcess ([int]$entry.Id)
+        if($null -eq $now){return $true}
+        $nowStart=[string](& $getStartIdentity ([int]$entry.Id))
+        if([string]::IsNullOrWhiteSpace($nowStart)){return $false}
+        return ($nowStart -cne [string]$entry.StartIdentity)
+    }.GetNewClosure()
+    & $requestGraceful $ProcessId
+    $allGone=$false
+    if($GracefulTimeoutMilliseconds -gt 0){
+        $attempts=[int][Math]::Ceiling($GracefulTimeoutMilliseconds/$PollMilliseconds)
+        for($attempt=1;$attempt -le $attempts;$attempt++){
+            $allGone=$true
+            foreach($entry in $captured){ if(-not (& $isGone $entry)){ $allGone=$false; break } }
+            if($allGone){break}
+            if($attempt -lt $attempts){& $sleep $PollMilliseconds}
+        }
+    }else{
+        $allGone=$true
+        foreach($entry in $captured){ if(-not (& $isGone $entry)){ $allGone=$false; break } }
+    }
+    if(-not $allGone){
+        $ordered=@($captured | Sort-Object @{Expression={ if([int]$_.Id -eq $ProcessId){1}else{0} }})
+        foreach($entry in $ordered){
+            $now=& $getProcess ([int]$entry.Id)
+            if($null -eq $now){continue}
+            $nowStart=[string](& $getStartIdentity ([int]$entry.Id))
+            if([string]::IsNullOrWhiteSpace($nowStart) -or $nowStart -cne [string]$entry.StartIdentity){continue}
+            & $stopProcess ([int]$entry.Id)
+        }
+        $waitCheck={
+            param($attempt)
+            foreach($entry in $captured){ if(-not (& $isGone $entry)){ return $false } }
+            return $true
+        }.GetNewClosure()
+        $wait=Wait-RecoveryCondition -Attempts $ForceWaitAttempts -DelayMilliseconds $ForceWaitDelayMilliseconds -Check $waitCheck -Sleep $sleep
+        if(-not $wait.Ready){
+            $alive=@()
+            foreach($entry in $captured){ if(-not (& $isGone $entry)){ $alive+=[int]$entry.Id } }
+            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail=("process(es) did not stop: "+($alive -join ', ')); ProcessId=$ProcessId; TreeIds=@($captured | ForEach-Object { [int]$_.Id }) }
+        }
+    }
+    if(-not [string]::IsNullOrEmpty($PidFile)){ Remove-RecoveryPidFileIfMatch -Path $PidFile -ProcessId $ProcessId }
+    return [pscustomobject]@{ Stopped=$true; Gone=$true; Preserved=$false; Detail=$null; ProcessId=$ProcessId; TreeIds=@($captured | ForEach-Object { [int]$_.Id }) }
+}
+
+function Get-RecoveryNativeProcessStartIdentity {
+    param([int]$ProcessId)
+    try{$item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$ProcessId) -ErrorAction Stop}catch{return $null}
+    if($null -eq $item -or $null -eq $item.CreationDate){return $null}
+    $created=$item.CreationDate
+    if($created -is [DateTime]){return $created.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}
+    return [string]$created
+}
+
+function Get-RecoveryNativeProcessTree {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    try{$items=@(Get-CimInstance Win32_Process -ErrorAction Stop)}catch{return @()}
+    $byId=@{}
+    $byParent=@{}
+    foreach($item in $items){
+        $id=[int]$item.ProcessId
+        $parent=[int]$item.ParentProcessId
+        $byId[$id]=$item
+        if(-not $byParent.ContainsKey($parent)){$byParent[$parent]=@()}
+        $byParent[$parent]+=$id
+    }
+    if(-not $byId.ContainsKey($ProcessId)){return @()}
+    $result=@()
+    $queue=New-Object System.Collections.Queue
+    $queue.Enqueue($ProcessId)
+    $seen=@{}
+    while($queue.Count -gt 0){
+        $current=[int]$queue.Dequeue()
+        if($seen.ContainsKey($current)){continue}
+        $seen[$current]=$true
+        $item=$byId[$current]
+        if($null -eq $item){continue}
+        $path=$item.ExecutablePath
+        if([string]::IsNullOrWhiteSpace([string]$path)){
+            try{$path=(Get-Process -Id $current -ErrorAction Stop).Path}catch{$path=$null}
+        }
+        $start=''
+        $created=$item.CreationDate
+        if($created -is [DateTime]){$start=$created.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}elseif($null -ne $created){$start=[string]$created}
+        $result+=[pscustomobject]@{ Id=$current; ParentId=[int]$item.ParentProcessId; Path=$path; CommandLine=$item.CommandLine; StartIdentity=$start }
+        if($byParent.ContainsKey($current)){
+            foreach($child in @($byParent[$current])){$queue.Enqueue([int]$child)}
+        }
+    }
+    return $result
+}
+
+function Request-RecoveryNativeGracefulStop {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    try{
+        $taskkill=Join-Path $env:SystemRoot 'System32\taskkill.exe'
+        if(Test-Path -LiteralPath $taskkill -PathType Leaf){
+            & $taskkill /PID $ProcessId /T 2>$null | Out-Null
+        }else{
+            Stop-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        }
+    }catch{}
+}
+
 function Enter-RecoveryLock {
     param([Parameter(Mandatory=$true)][string]$Name,[int]$TimeoutMilliseconds=5000)
     $mutex=New-Object System.Threading.Mutex($false,('MediaManager.ServiceRecovery.'+$Name))
@@ -1306,6 +1485,7 @@ function Test-RecoveryKomgaRelayOptIn {
     $root=Get-RecoveryCanonicalPathOrFull $RepositoryRoot
     $pidFile=Join-Path (Join-Path $root '.runtime') 'komga-relay.pid'
     if(Test-Path -LiteralPath $pidFile -PathType Leaf){return $true}
+    if(Test-RecoveryRehearsalMode){return $false}
     return (Test-RecoveryUnattendedTaskRelayOptIn -RepositoryRoot $root -Adapters $Adapters)
 }
 
@@ -1451,6 +1631,7 @@ function Test-RecoveryPostgresListenerOwnership {
         [AllowNull()][AllowEmptyString()][string]$DataDirectory=$null,
         [hashtable]$Adapters=@{}
     )
+    $pgPort=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
     $status=Get-RecoveryListenerStatus -Listeners $Listeners -AllowedAddresses @('127.0.0.1','::1')
     if(-not $status.Present){return [pscustomobject]@{ Present=$false; Valid=$true; OwnerId=$null; Detail='no listener' }}
     if(-not $status.ValidLoopback){return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$null; Detail='listener is not loopback' }}
@@ -1498,8 +1679,8 @@ function Test-RecoveryPostgresListenerOwnership {
     if(-not [bool]$postmaster.PortValid -or $null -eq $postmaster.Port){
         return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid port is missing or invalid' }
     }
-    if([int]$postmaster.Port -ne 15432){
-        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail='postmaster.pid port does not match 15432' }
+    if([int]$postmaster.Port -ne $pgPort){
+        return [pscustomobject]@{ Present=$true; Valid=$false; OwnerId=$ownerId; Detail="postmaster.pid port does not match $pgPort" }
     }
     return [pscustomobject]@{ Present=$true; Valid=$true; OwnerId=$ownerId; Detail=$null }
 }
@@ -1513,7 +1694,8 @@ function Test-RecoveryPostgresReady {
     try{
         & $PgCtl -D $DataDirectory status *> $null
         if($LASTEXITCODE -ne 0){return $false}
-        & $Psql -h 127.0.0.1 -p 15432 -U manager -d postgres -w -c 'SELECT 1' *> $null
+        $pgPort=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
+        & $Psql -h 127.0.0.1 -p $pgPort -U manager -d postgres -w -c 'SELECT 1' *> $null
         return ($LASTEXITCODE -eq 0)
     }catch{return $false}
 }
@@ -1532,16 +1714,17 @@ function Invoke-RecoveryPostgresDependency {
     if([string]::IsNullOrEmpty($password)){throw 'PostgreSQL credentials unavailable'}
     $env:PGPASSWORD=$password
     $context=[pscustomobject]@{ Root=$root; PgCtl=$pgCtl; Psql=$psql; PostgresExe=$postgresExe; DataDirectory=$dataDirectory; LogPath=$logPath }
+    $pgPort=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
-    $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
+    $listeners=@(& $getListeners $pgPort | Where-Object { $null -ne $_ })
     $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe -DataDirectory $dataDirectory -Adapters $Adapters
     if($listenerCheck.Present -and -not $listenerCheck.Valid){
-        throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
+        throw "PostgreSQL port $pgPort listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
     }
     $testReady=Get-RecoveryAdapter $Adapters 'TestPostgresReady' { param($ctx) return (Test-RecoveryPostgresReady -PgCtl $ctx.PgCtl -Psql $ctx.Psql -DataDirectory $ctx.DataDirectory) }
     if(& $testReady $context){return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Adopted' -ProcessId $listenerCheck.OwnerId -Started $false -Healthy $true)}
-    if($listeners.Count -gt 0){throw 'PostgreSQL listener on port 15432 is present but not verified healthy; preserving existing process'}
+    if($listeners.Count -gt 0){throw "PostgreSQL listener on port $pgPort is present but not verified healthy; preserving existing process"}
     $startPostgres=Get-RecoveryAdapter $Adapters 'StartPostgres' {
         param($ctx)
         $pgArgs='-D '+(ConvertTo-RecoveryWindowsArgument $ctx.DataDirectory)+' -l '+(ConvertTo-RecoveryWindowsArgument $ctx.LogPath)+' -w start'
@@ -1553,10 +1736,10 @@ function Invoke-RecoveryPostgresDependency {
     $waitCheck={ param($attempt) & $testReady $context }.GetNewClosure()
     $wait=Wait-RecoveryCondition -Attempts 10 -DelayMilliseconds 500 -Check $waitCheck -Sleep $sleep
     if(-not $wait.Ready){throw 'PostgreSQL unavailable'}
-    $listeners=@(& $getListeners 15432 | Where-Object { $null -ne $_ })
+    $listeners=@(& $getListeners $pgPort | Where-Object { $null -ne $_ })
     $listenerCheck=Test-RecoveryPostgresListenerOwnership -Listeners $listeners -GetProcess $getProcess -ExpectedPath $postgresExe -DataDirectory $dataDirectory -Adapters $Adapters
     if($listenerCheck.Present -and -not $listenerCheck.Valid){
-        throw "PostgreSQL port 15432 listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
+        throw "PostgreSQL port $pgPort listener is unverified ($($listenerCheck.Detail)); preserving existing listener"
     }
     return (New-RecoveryDependencyResult -Name 'postgres' -Status 'Started' -ProcessId $listenerCheck.OwnerId -Started $true -Healthy $true -Attempts $wait.Attempts)
 }
@@ -1575,17 +1758,18 @@ function Invoke-RecoveryRedisDependency {
     $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'REDIS_PASSWORD'
     if([string]::IsNullOrEmpty($password)){throw 'Redis credentials unavailable'}
     $env:REDISCLI_AUTH=$password
+    $redisPort=Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379
     $startRedis={
         Start-RecoveryDetachedProcess -FilePath $memurai -Arguments 'local.conf' -WorkingDirectory $queueDirectory
     }.GetNewClosure()
     $probe={
         try{
-            $output=@(& $cli -p 16379 ping 2>$null)
+            $output=@(& $cli -p $redisPort ping 2>$null)
             if($LASTEXITCODE -ne 0){return $false}
             return (($output -join ' ').Trim() -eq 'PONG')
         }catch{return $false}
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'redis' -Port 16379 -ExpectedPath $memurai -RequiredTokens @('local.conf') -PidFile $pidFile -Start $startRedis -Probe $probe -StartupAttempts 15 -StartupDelayMilliseconds 500 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'redis' -Port $redisPort -ExpectedPath $memurai -RequiredTokens @('local.conf') -PidFile $pidFile -Start $startRedis -Probe $probe -StartupAttempts 15 -StartupDelayMilliseconds 500 -Adapters $Adapters
     return $result
 }
 
@@ -1600,18 +1784,19 @@ function Invoke-RecoveryFlareSolverrDependency {
     $outputLog=Join-Path $folder 'flaresolverr.log'
     $errorLog=Join-Path $folder 'flaresolverr-error.log'
     $workingDirectory=Split-Path -Parent $exe
+    $flarePort=Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191
     $start={
-        Start-RecoveryDetachedProcess -FilePath $exe -WorkingDirectory $workingDirectory -Environment @{HOST='127.0.0.1';PORT='8191';LOG_LEVEL='info'} -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+        Start-RecoveryDetachedProcess -FilePath $exe -WorkingDirectory $workingDirectory -Environment @{HOST='127.0.0.1';PORT=[string]$flarePort;LOG_LEVEL='info'} -StandardOutputPath $outputLog -StandardErrorPath $errorLog
     }.GetNewClosure()
     $probe={
         try{
             $body=@{cmd='sessions.list'} | ConvertTo-Json
-            $info=Invoke-RestMethod 'http://127.0.0.1:8191/v1' -Method Post -ContentType 'application/json' -Body $body -NoProxy -TimeoutSec 3
+            $info=Invoke-RestMethod "http://127.0.0.1:$flarePort/v1" -Method Post -ContentType 'application/json' -Body $body -NoProxy -TimeoutSec 3
             if($info.status -eq 'ok'){return $true}
             return @{Status='Retry';Detail='FlareSolverr unavailable'}
         }catch{return $false}
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'flaresolverr' -Port 8191 -ExpectedPath $exe -RequiredTokens @() -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'flaresolverr' -Port $flarePort -ExpectedPath $exe -RequiredTokens @() -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 800 -Adapters $Adapters
     return $result
 }
 
@@ -1635,16 +1820,17 @@ function Invoke-RecoveryProwlarrDependency {
     }.GetNewClosure()
     $apiKey=[string]$xml.ApiKey
     $headers=@{'X-Api-Key'=$apiKey}
+    $prowlarrPort=Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696
     $defaultProbe={
         try{
-            $info=Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/system/status' -Headers $headers -TimeoutSec 3 -NoProxy
+            $info=Invoke-RestMethod "http://127.0.0.1:$prowlarrPort/api/v1/system/status" -Headers $headers -TimeoutSec 3 -NoProxy
             if([string]$info.appData -notmatch '[\\/]\.runtime[\\/]indexer$'){return @{Status='Fatal';Detail='Prowlarr profile mismatch'}}
             if(!$info.version){return @{Status='Retry';Detail='Prowlarr status unavailable'}}
             return $true
         }catch{return $false}
     }.GetNewClosure()
     $probe=Get-RecoveryAdapter $Adapters 'TestProwlarrProbe' $defaultProbe
-    $result=Start-RecoveryService -Name 'prowlarr' -Port 9696 -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'prowlarr' -Port $prowlarrPort -ExpectedPath $exe -RequiredTokens @('-nobrowser', $folder) -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 45 -StartupDelayMilliseconds 800 -Adapters $Adapters
     return $result
 }
 
@@ -1659,10 +1845,11 @@ function Invoke-RecoveryKomgaDependency {
     $pidFile=Join-Path $root '.runtime\komga.pid'
     $outputLog=Join-Path $root '.runtime\komga.log'
     $errorLog=Join-Path $root '.runtime\komga-error.log'
+    $komgaPort=Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601
     $start={
-        Start-RecoveryDetachedProcess -FilePath $java -Arguments '-Xmx768m -jar ../../.tools/komga.jar --server.address=127.0.0.1 --server.port=25601 --komga.config-dir=. --komga.libraries-scan-cron=- --komga.check-new-version=false' -WorkingDirectory $runtime -StandardOutputPath $outputLog -StandardErrorPath $errorLog
+        Start-RecoveryDetachedProcess -FilePath $java -Arguments ("-Xmx768m -jar ../../.tools/komga.jar --server.address=127.0.0.1 --server.port=$komgaPort --komga.config-dir=. --komga.libraries-scan-cron=- --komga.check-new-version=false") -WorkingDirectory $runtime -StandardOutputPath $outputLog -StandardErrorPath $errorLog
     }.GetNewClosure()
-    $probe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:25601/api/v1/claim' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
+    $probe={ Test-RecoveryHttpStatus -Url "http://127.0.0.1:$komgaPort/api/v1/claim" -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
     $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
     $baseGetListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
     $baseGetProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
@@ -1674,7 +1861,7 @@ function Invoke-RecoveryKomgaDependency {
     $komgaAdapters=@{}
     foreach($key in $Adapters.Keys){$komgaAdapters[$key]=$Adapters[$key]}
     $komgaAdapters['GetListeners']=$listenerAdapter
-    $result=Start-RecoveryService -Name 'komga' -Port 25601 -ExpectedPath $java -RequiredTokens @('komga.jar','--server.port=25601','--server.address=127.0.0.1') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 1000 -Adapters $komgaAdapters
+    $result=Start-RecoveryService -Name 'komga' -Port $komgaPort -ExpectedPath $java -RequiredTokens @('komga.jar',"--server.port=$komgaPort",'--server.address=127.0.0.1') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 60 -StartupDelayMilliseconds 1000 -Adapters $komgaAdapters
     return $result
 }
 
@@ -1687,6 +1874,11 @@ function Invoke-RecoveryQbittorrentDependency {
     $ini=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent\qBittorrent\config\qBittorrent.ini'
     $pwFile=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent\password'
     $resolveExe=Get-RecoveryAdapter $Adapters 'ResolveQbittorrentExecutable' {
+        if((Test-RecoveryRehearsalMode) -and -not [string]::IsNullOrWhiteSpace([string]$env:MM_REHEARSAL_QBITTORRENT_EXE)){
+            $rehearsalExe=[string]$env:MM_REHEARSAL_QBITTORRENT_EXE
+            if(-not (Test-Path -LiteralPath $rehearsalExe -PathType Leaf)){throw 'Rehearsal qBittorrent stub missing'}
+            return (Get-RecoveryCanonicalPath -Path $rehearsalExe)
+        }
         $candidate='C:\Program Files\qBittorrent\qbittorrent.exe'
         if(-not (Test-Path -LiteralPath $candidate -PathType Leaf)){throw 'qBittorrent not installed'}
         if((Get-Item -LiteralPath $candidate).VersionInfo.FileVersion -ne 'v5.0.3'){throw 'Revalidate qBittorrent settings for this version'}
@@ -1698,7 +1890,8 @@ function Invoke-RecoveryQbittorrentDependency {
     $pidFile=Join-Path $folder 'qbittorrent.pid'
     $password=(Get-Content -Raw -LiteralPath $pwFile).Trim()
     if([string]::IsNullOrEmpty($password)){throw 'qBittorrent profile credentials unavailable'}
-    $origin='http://127.0.0.1:8081'
+    $qbitPort=Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081
+    $origin="http://127.0.0.1:$qbitPort"
     $headers=@{Origin=$origin;Referer="$origin/"}
     $defaultProbe={
         try{
@@ -1714,7 +1907,7 @@ function Invoke-RecoveryQbittorrentDependency {
     $start={
         Start-RecoveryDetachedProcess -FilePath $exe -Arguments ('--profile="'+$folder+'" --no-splash --confirm-legal-notice') -WorkingDirectory $root
     }.GetNewClosure()
-    $result=Start-RecoveryService -Name 'qbittorrent' -Port 8081 -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600 -Adapters $Adapters
+    $result=Start-RecoveryService -Name 'qbittorrent' -Port $qbitPort -ExpectedPath $exe -RequiredTokens @('--profile=', $folder, '--confirm-legal-notice') -PidFile $pidFile -Start $start -Probe $probe -StartupAttempts 40 -StartupDelayMilliseconds 600 -Adapters $Adapters
     return $result
 }
 

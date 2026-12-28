@@ -185,6 +185,7 @@ interface ScenarioFixture {
   apiProbeReady: boolean;
   apiStartMode: "listen" | "exit" | "neverListen";
   workerStartMode: "process" | "exit";
+  gracefulStopSucceeds: boolean;
 }
 
 function hashFor(name: string): string {
@@ -308,6 +309,7 @@ function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> 
     apiProbeReady: true,
     apiStartMode: "listen",
     workerStartMode: "process",
+    gracefulStopSucceeds: true,
     ...overrides,
   };
 }
@@ -350,6 +352,7 @@ $state=@{
   apiProbeReady=[bool]$fixture.apiProbeReady
   apiStartMode=[string]$fixture.apiStartMode
   workerStartMode=[string]$fixture.workerStartMode
+  gracefulStopSucceeds=[bool]$fixture.gracefulStopSucceeds
   sleepCalls=0
   deploymentFiles=@{}
   compiledFiles=@($fixture.compiledFiles)
@@ -453,6 +456,17 @@ $adapters=@{
     $keptListeners=@()
     foreach($l in @($state.listeners)){ if([int]$l.OwningProcess -ne [int]$processId){ $keptListeners += $l } }
     $state.listeners=$keptListeners
+  }).GetNewClosure()
+  RequestGracefulStop=({ param($processId)
+    [void]$state.actions.Add('graceful:'+[int]$processId)
+    if($state.gracefulStopSucceeds){
+      $kept=@()
+      foreach($p in @($state.processes)){ if([int]$p.Id -ne [int]$processId){ $kept += $p } }
+      $state.processes=$kept
+      $keptListeners=@()
+      foreach($l in @($state.listeners)){ if([int]$l.OwningProcess -ne [int]$processId){ $keptListeners += $l } }
+      $state.listeners=$keptListeners
+    }
   }).GetNewClosure()
   Sleep=({ param($ms) $state.sleepCalls++; [void]$state.actions.Add('sleep:'+[int]$ms) }).GetNewClosure()
 }
@@ -3353,12 +3367,13 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 
 test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {
   const fixture = defaultFixture({
+    pauseInitially: true,
     initialProcesses: [
       { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
       { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
       { id: 103, path: memoryNode, commandLine: `"${memoryNode}" --env-file="C:\\other\\.env" "C:\\other\\dist\\apps\\manager\\main.js" worker` },
       { id: 104, path: memoryNode, commandLine: `"${memoryNode}" ${legacyWorkerArgs}` },
-      { id: 105, path: "C:\\other\\node.exe", commandLine: `C:\\other\\node.exe ${workerArgs}` },
+      { id: 105, path: "C:\\other\\node.exe", commandLine: `C:\\other\\node.exe --env-file="C:\\other\\.env" "C:\\other\\dist\\apps\\manager\\main.js" worker` },
     ],
   });
   const body = `
@@ -3389,10 +3404,170 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
     { role: "worker", pid: 102 },
   ]);
   assert.deepEqual(raw.preserved, []);
-  assert.deepEqual(raw.actions, ["stop:101", "stop:102"]);
+  assert.deepEqual(raw.actions, ["graceful:101", "graceful:102"]);
   assert.deepEqual(raw.processes, [103, 104, 105]);
   assert.deepEqual(raw.lockCalls, ["ServiceSupervision:30000", "startup:0"]);
   assert.equal(raw.lockExits, 2);
+});
+
+test("stop-managed requires pause and fails closed on conflicting processes without stopping anything", () => {
+  const unpaused = defaultFixture({
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+    ],
+  });
+  const body = `
+$errorText=$null
+try{ $null=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters }catch{ $errorText=[string]$_.Exception.Message }
+$out=[ordered]@{ error=$errorText; processes=@($state.processes | ForEach-Object { [int]$_.Id }); actions=@($state.actions) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(unpaused, body))) as {
+    error: string | null;
+    processes: number[];
+    actions: string[];
+  };
+  assert.match(raw.error ?? "", /not paused/i);
+  assert.deepEqual(raw.processes, [101, 102]);
+  assert.deepEqual(raw.actions, []);
+
+  const conflict = defaultFixture({
+    pauseInitially: true,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+      { id: 105, path: "C:\\other\\node.exe", commandLine: `C:\\other\\node.exe ${workerArgs}` },
+    ],
+  });
+  const conflictRaw = JSON.parse(runPowerShell(scenarioScript(conflict, body))) as {
+    error: string | null;
+    processes: number[];
+    actions: string[];
+  };
+  assert.match(conflictRaw.error ?? "", /Cannot safely identify worker process/);
+  assert.deepEqual(conflictRaw.processes, [101, 102, 105]);
+  assert.deepEqual(conflictRaw.actions, []);
+});
+
+test("stop-managed identifies missing or stale ownership by exact deployment path and is idempotent", () => {
+  const fixture = defaultFixture({
+    pauseInitially: true,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+    ],
+    initialApiPidText: "999",
+    initialWorkerPidText: null,
+  });
+  const body = `
+$first=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$second=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{
+  firstStatus=[string]$first.Status
+  firstStopped=@($first.Stopped | ForEach-Object { [ordered]@{ role=[string]$_.Role; pid=[int]$_.ProcessId; ownership=[string]$_.Ownership } })
+  firstOwnership=@($first.Ownership | ForEach-Object { [ordered]@{ role=[string]$_.Role; status=[string]$_.Status } })
+  secondStatus=[string]$second.Status
+  secondStopped=@($second.Stopped).Count
+  processes=@($state.processes | ForEach-Object { [int]$_.Id })
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    firstStatus: string;
+    firstStopped: { role: string; pid: number; ownership: string }[];
+    firstOwnership: { role: string; status: string }[];
+    secondStatus: string;
+    secondStopped: number;
+    processes: number[];
+  };
+  assert.equal(raw.firstStatus, "Stopped");
+  assert.deepEqual(raw.firstStopped, [
+    { role: "api", pid: 101, ownership: "Stale" },
+    { role: "worker", pid: 102, ownership: "Missing" },
+  ]);
+  assert.deepEqual(raw.firstOwnership, [
+    { role: "api", status: "Stale" },
+    { role: "worker", status: "Missing" },
+  ]);
+  assert.equal(raw.secondStatus, "NotRunning");
+  assert.equal(raw.secondStopped, 0);
+  assert.deepEqual(raw.processes, []);
+});
+
+test("stop-managed fails when start time cannot be verified and force-stops verified processes when graceful wait expires", () => {
+  const missingStart = defaultFixture({
+    pauseInitially: true,
+    initialProcesses: [{ id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` }],
+  });
+  const missingBody = `
+$adapters['GetProcessStartIdentity']={ param($id) return $null }.GetNewClosure()
+$errorText=$null
+try{ $null=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters }catch{ $errorText=[string]$_.Exception.Message }
+$out=[ordered]@{ error=$errorText; processes=@($state.processes | ForEach-Object { [int]$_.Id }) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const missingRaw = JSON.parse(runPowerShell(scenarioScript(missingStart, missingBody))) as {
+    error: string | null;
+    processes: number[];
+  };
+  assert.match(missingRaw.error ?? "", /Cannot verify start time/);
+  assert.deepEqual(missingRaw.processes, [101]);
+
+  const force = defaultFixture({
+    pauseInitially: true,
+    gracefulStopSucceeds: false,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+    ],
+  });
+  const forceBody = `
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -GracefulStopTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; actions=@($state.actions); processes=@($state.processes | ForEach-Object { [int]$_.Id }) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const forceRaw = JSON.parse(runPowerShell(scenarioScript(force, forceBody))) as {
+    status: string;
+    actions: string[];
+    processes: number[];
+  };
+  assert.equal(forceRaw.status, "Stopped");
+  assert.deepEqual(forceRaw.actions, ["graceful:101", "stop:101", "graceful:102", "stop:102"]);
+  assert.deepEqual(forceRaw.processes, []);
+});
+
+test("stop-managed stops only the verified process tree and preserves unrelated processes", () => {
+  const fixture = defaultFixture({
+    pauseInitially: true,
+    gracefulStopSucceeds: false,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 201, path: memoryNode, commandLine: `"${memoryNode}" child.js` },
+      { id: 202, path: memoryNode, commandLine: `"${memoryNode}" unrelated.js` },
+    ],
+  });
+  const body = `
+$adapters['GetProcessTree']={ param($processId)
+  if([int]$processId -eq 101){ return @([pscustomobject]@{ Id=101; ParentId=0; StartIdentity='fixture-start-101' }, [pscustomobject]@{ Id=201; ParentId=101; StartIdentity='fixture-start-201' }) }
+  return @()
+}.GetNewClosure()
+$adapters['RequestGracefulStop']={ param($processId)
+  [void]$state.actions.Add('graceful:'+[int]$processId)
+  if([int]$processId -eq 101){ $state.processes=@($state.processes | Where-Object { [int]$_.Id -ne 101 }) }
+}.GetNewClosure()
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -GracefulStopTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; actions=@($state.actions); processes=@($state.processes | ForEach-Object { [int]$_.Id }) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    status: string;
+    actions: string[];
+    processes: number[];
+  };
+  assert.equal(raw.status, "Stopped");
+  assert.deepEqual(raw.actions, ["graceful:101", "stop:201"]);
+  assert.deepEqual(raw.processes, [202]);
 });
 
 test("explicit snapshot root without a pinned manifest fails closed", () => {

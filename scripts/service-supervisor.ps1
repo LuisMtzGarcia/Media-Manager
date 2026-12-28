@@ -6,9 +6,12 @@
 # -Status is read-only. -Uninstall removes only a task owned by this repository.
 # -Pause/-Resume manage a durable marker checked before every supervision action.
 # -Transition explicitly retires verified legacy relative-entry API/worker processes.
+# -StopManaged stops only verified API/worker processes for one pinned deployment
+# while supervision is paused (graceful request, bounded wait, verified tree only).
 # -Run performs one bounded supervision cycle: verified deployment and volume,
 # startup lock, identity-checked adopt/start for API and worker only, with
 # persistent cooldown and cross-run probation for launched/recovered processes.
+[CmdletBinding()]
 param(
     [switch]$Install,
     [switch]$Uninstall,
@@ -18,6 +21,7 @@ param(
     [switch]$Resume,
     [switch]$PinDeployment,
     [switch]$Transition,
+    [switch]$StopManaged,
     [string]$DeploymentRoot=$null,
     [int]$IntervalMinutes=2,
     [int]$WaitForVolumeSeconds=0,
@@ -283,6 +287,7 @@ function Get-ServiceSupervisionConfiguration {
     $workerIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'worker'
     $deploymentKey=Get-ServiceSupervisionDeploymentKey -DeploymentRoot $root
     $powerShellPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'pwsh\pwsh.exe')
+    $apiPort=Get-RecoveryRehearsalPort -Name 'API_PORT' -Default 3210
     return [pscustomobject]@{
         DeploymentRoot=$root
         DeploymentKey=$deploymentKey
@@ -309,8 +314,8 @@ function Get-ServiceSupervisionConfiguration {
         WorkerArguments=$workerIdentity.LaunchArguments
         ApiLegacyArguments=$apiIdentity.LegacyArguments
         WorkerLegacyArguments=$workerIdentity.LegacyArguments
-        ApiPort=3210
-        ApiProbeUrl='http://127.0.0.1:3210/v1/diagnostics'
+        ApiPort=$apiPort
+        ApiProbeUrl="http://127.0.0.1:$apiPort/v1/diagnostics"
     }
 }
 
@@ -1584,6 +1589,7 @@ function Invoke-ServiceSupervision {
             Set-ServiceSupervisionProviderEnvironment -DeploymentRoot $config.DeploymentRoot
             $verifyVolume=Get-RecoveryAdapter $Adapters 'VerifyVolume' {
                 param($rootPath)
+                if(Test-RecoveryRehearsalMode){return $true}
                 Push-Location -LiteralPath $rootPath
                 try{
                     & (Join-Path (Join-Path $rootPath 'scripts') 'volume.ps1') | Out-Null
@@ -2122,15 +2128,84 @@ function Invoke-ServiceSupervisionTransition {
     }
 }
 
+function Get-ServiceSupervisionStopManagedRole {
+    param(
+        [Parameter(Mandatory=$true)][string]$RoleName,
+        [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [Parameter(Mandatory=$true)][string]$LegacyArguments,
+        [Parameter(Mandatory=$true)][string]$PidFile,
+        [Parameter(Mandatory=$true)][string]$EntryPath,
+        [Parameter(Mandatory=$true)][string]$NodePath,
+        $Candidates,
+        [Parameter(Mandatory=$true)][scriptblock]$GetProcess
+    )
+    $verified=@()
+    $conflicts=@()
+    $seen=@{}
+    foreach($candidate in @($Candidates | Where-Object { $null -ne $_ })){
+        $candidatePath=[string](Get-RecoveryField $candidate 'Path')
+        if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
+        $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
+        $candidateId=[int](Get-RecoveryField $candidate 'Id')
+        $sameExecutable=(Test-RecoveryPathEqual $candidatePath $NodePath)
+        if($sameExecutable -and (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments)){
+            if(-not $seen.ContainsKey($candidateId)){$seen[$candidateId]=$true; $verified+=$candidate}
+            continue
+        }
+        if($sameExecutable -and (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LegacyArguments)){continue}
+        $tokens=@(Get-RecoveryCommandLineTokens -Text $commandLine)
+        $hasRole=$false
+        $hasOwnEntry=$false
+        foreach($token in $tokens){
+            $value=[string]$token
+            if($value -ieq $RoleName){$hasRole=$true}
+            if(Test-RecoveryPathEqual $value $EntryPath){$hasOwnEntry=$true}
+        }
+        if($hasRole -and $hasOwnEntry){
+            if(-not $sameExecutable){$conflicts+=[pscustomobject]@{ Id=$candidateId; Reason='process runs this deployment entry with a different executable' }}
+            elseif(-not (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $LaunchArguments)){$conflicts+=[pscustomobject]@{ Id=$candidateId; Reason='process has ambiguous deployment arguments' }}
+        }
+    }
+    $ownershipStatus='Missing'
+    $pidInfo=Read-RecoveryPidFile -Path $PidFile
+    if($pidInfo.Exists){
+        if(-not $pidInfo.Valid){$ownershipStatus='Invalid'}
+        else{
+            $recordedId=[int]$pidInfo.Value
+            $recordedProcess=& $GetProcess $recordedId
+            if($null -eq $recordedProcess){$ownershipStatus='Stale'}
+            else{
+                $recordedPath=[string](Get-RecoveryField $recordedProcess 'Path')
+                if([string]::IsNullOrWhiteSpace($recordedPath)){$recordedPath=[string](Get-RecoveryField $recordedProcess 'ExecutablePath')}
+                $recordedCommand=[string](Get-RecoveryField $recordedProcess 'CommandLine')
+                if((Test-RecoveryPathEqual $recordedPath $NodePath) -and (Test-RecoveryCommandLineSuffix -CommandLine $recordedCommand -Suffix $LaunchArguments)){
+                    $ownershipStatus='Recorded'
+                }else{
+                    $ownershipStatus='Stale'
+                    if((Test-RecoveryPathEqual $recordedPath $NodePath) -and (Test-RecoveryCommandLineSuffix -CommandLine $recordedCommand -Suffix $LegacyArguments)){
+                        $conflicts+=[pscustomobject]@{ Id=$recordedId; Reason='recorded PID is a legacy relative-entry process that cannot be proven for this deployment root' }
+                    }
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Verified=@($verified); Conflicts=@($conflicts); OwnershipStatus=$ownershipStatus }
+}
+
 function Invoke-ServiceSupervisionStopManaged {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
         [int]$StartupLockTimeoutMilliseconds=1000,
+        [int]$GracefulStopTimeoutMilliseconds=3000,
         [hashtable]$Adapters=@{}
     )
     if($StartupLockTimeoutMilliseconds -lt 0 -or $StartupLockTimeoutMilliseconds -gt 60000){throw 'StartupLockTimeoutMilliseconds must be between 0 and 60000'}
+    if($GracefulStopTimeoutMilliseconds -lt 0 -or $GracefulStopTimeoutMilliseconds -gt 60000){throw 'GracefulStopTimeoutMilliseconds must be between 0 and 60000'}
     $root=Resolve-ServiceSupervisionDeploymentRoot -DeploymentRoot $DeploymentRoot -Adapters $Adapters
+    $config=Get-ServiceSupervisionConfiguration -DeploymentRoot $root
+    $testPause=Get-RecoveryAdapter $Adapters 'TestPause' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
+    if(-not (& $testPause $config.PauseFile)){throw 'Service supervision is not paused; run -Pause before -StopManaged'}
     $deployment=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $Adapters
     $root=$deployment.DeploymentRoot
     $config=$deployment.Configuration
@@ -2143,35 +2218,42 @@ function Invoke-ServiceSupervisionStopManaged {
         if($null -eq $startupLock){throw 'Another Media Manager startup is in progress; stop was not started'}
         try{
             $findProcesses=Get-RecoveryAdapter $Adapters 'FindProcesses' ${function:Get-RecoveryNativeCandidateProcesses}
+            $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
+            $getStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-RecoveryNativeProcessStartIdentity}
             $candidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
             $stopped=@()
-            $preserved=@()
+            $ownership=@()
             $roles=@(
-                [pscustomobject]@{ Name='api'; LaunchArguments=$config.ApiArguments; PidFile=$config.ApiPidFile },
-                [pscustomobject]@{ Name='worker'; LaunchArguments=$config.WorkerArguments; PidFile=$config.WorkerPidFile }
+                [pscustomobject]@{ Name='api'; LaunchArguments=$config.ApiArguments; LegacyArguments=$config.ApiLegacyArguments; PidFile=$config.ApiPidFile },
+                [pscustomobject]@{ Name='worker'; LaunchArguments=$config.WorkerArguments; LegacyArguments=$config.WorkerLegacyArguments; PidFile=$config.WorkerPidFile }
             )
+            $plans=@()
             foreach($role in $roles){
+                $plan=Get-ServiceSupervisionStopManagedRole -RoleName $role.Name -LaunchArguments $role.LaunchArguments -LegacyArguments $role.LegacyArguments -PidFile $role.PidFile -EntryPath $config.EntryPath -NodePath $config.NodePath -Candidates $candidates -GetProcess $getProcess
+                $ownership+=[pscustomobject]@{ Role=[string]$role.Name; Status=[string]$plan.OwnershipStatus }
+                if($plan.Conflicts.Count -gt 0){
+                    $messages=@($plan.Conflicts | ForEach-Object { "process $($_.Id): $($_.Reason)" })
+                    throw ("Cannot safely identify $($role.Name) process for ${root}: "+($messages -join '; ')+'; preserving existing processes')
+                }
+                $plans+=[pscustomobject]@{ Role=$role; Plan=$plan }
+            }
+            foreach($entry in $plans){
+                $role=$entry.Role
+                $plan=$entry.Plan
                 $launchArguments=[string]$role.LaunchArguments
                 $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $launchArguments }).GetNewClosure()
-                $processIds=@()
-                foreach($candidate in $candidates){
-                    $candidatePath=[string](Get-RecoveryField $candidate 'Path')
-                    if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
-                    if(-not (Test-RecoveryPathEqual $candidatePath $config.NodePath)){continue}
-                    $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
-                    if(-not (Test-RecoveryCommandLineSuffix -CommandLine $commandLine -Suffix $launchArguments)){continue}
-                    $candidateId=[int](Get-RecoveryField $candidate 'Id')
-                    if($processIds -notcontains $candidateId){$processIds+=$candidateId}
-                }
-                foreach($processId in $processIds){
-                    $stop=Stop-RecoveryService -ProcessId $processId -PidFile $role.PidFile -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Adapters $Adapters -Matcher $matcher
-                    if(-not $stop.Gone){
-                        throw "$($role.Name) process $processId could not be stopped safely; preserving existing process"
+                foreach($candidate in @($plan.Verified)){
+                    $processId=[int](Get-RecoveryField $candidate 'Id')
+                    $startIdentity=[string](& $getStartIdentity $processId)
+                    if([string]::IsNullOrWhiteSpace($startIdentity)){
+                        throw "Cannot verify start time for $($role.Name) process $processId; preserving existing process"
+                    }
+                    $stop=Stop-RecoveryVerifiedProcessTree -ProcessId $processId -PidFile $role.PidFile -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -ExpectedStartIdentity $startIdentity -Adapters $Adapters -GracefulTimeoutMilliseconds $GracefulStopTimeoutMilliseconds -Matcher $matcher
+                    if($stop.Preserved -or -not $stop.Gone){
+                        throw "$($role.Name) process $processId could not be stopped safely: $($stop.Detail); preserving existing process"
                     }
                     if($stop.Stopped){
-                        $stopped+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=[int]$processId; Status='Stopped' }
-                    }else{
-                        $preserved+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=[int]$processId; Status='Preserved' }
+                        $stopped+=[pscustomobject]@{ Role=[string]$role.Name; ProcessId=$processId; StartIdentity=$startIdentity; Ownership=[string]$plan.OwnershipStatus }
                     }
                 }
             }
@@ -2181,7 +2263,8 @@ function Invoke-ServiceSupervisionStopManaged {
                 Status=$status
                 DeploymentRoot=$root
                 Stopped=@($stopped)
-                Preserved=@($preserved)
+                Preserved=@()
+                Ownership=@($ownership)
             }
         }finally{
             & $exitLock $startupLock
