@@ -145,6 +145,16 @@ export function normalize(s: string) {
     .replace(/&/g, "and")
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
+// Pre-multiplication-sign normalization retained only to recognize values
+// persisted before the × -> x change (aliases and comic intake keys).
+export function legacyNormalize(s: string) {
+  return s
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/&/g, "and")
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
 // Reusable title matching key: punctuation/spacing variants such as
 // Spider-Man, Spider Man and Spiderman share one key, while decimal run
 // markers such as 2.0 remain distinct from 20 and 2.
@@ -155,6 +165,18 @@ export function titleMatchKey(value: string) {
     .toLowerCase()
     .replace(/\p{M}/gu, "")
     .replace(/\u00d7/g, "x")
+    .replace(/&/g, "and")
+    .replace(/['\u2018\u2019`]/g, "")
+    .replace(/(?<=\d)\.(?=\d)/g, decimal)
+    .replace(/[^\p{L}\p{N}\uE000]/gu, "")
+    .replaceAll(decimal, ".");
+}
+export function legacyTitleMatchKey(value: string) {
+  const decimal = "\uE000";
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
     .replace(/&/g, "and")
     .replace(/['\u2018\u2019`]/g, "")
     .replace(/(?<=\d)\.(?=\d)/g, decimal)
@@ -174,6 +196,22 @@ export function titleLookupKey(value: string) {
     .toLowerCase()
     .replace(/\p{M}/gu, "")
     .replace(/\u00d7/g, "x")
+    .replace(/&/g, " and ")
+    .replace(/['\u2018\u2019`]/g, "")
+    .replace(/(?<=\d)\.(?=\d)/g, decimal)
+    .replace(/[^\p{L}\p{N}\uE000]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token && !["the", "a", "an"].includes(token))
+    .map((token) => token.replaceAll(decimal, "."))
+    .join("");
+}
+export function legacyTitleLookupKey(value: string) {
+  const decimal = "\uE000";
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
     .replace(/&/g, " and ")
     .replace(/['\u2018\u2019`]/g, "")
     .replace(/(?<=\d)\.(?=\d)/g, decimal)

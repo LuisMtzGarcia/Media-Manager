@@ -5,6 +5,9 @@ import {
   sample,
   resolve,
   catalog,
+  legacyNormalize,
+  legacyTitleLookupKey,
+  legacyTitleMatchKey,
   normalize,
   titleLookupKey,
   titleMatchKey,
@@ -33,6 +36,22 @@ test("sampling bounds by season, availability and format", () => {
   assert.equal(sample(catalog[2], 1, true).length, 9);
   assert.equal(sample(catalog[2], 3).length, 0);
 });
+test("legacy multiplication-sign keys remain recognizable for stored aliases", () => {
+  assert.equal(legacyNormalize("SPY\u00d7FAMILY"), "spyfamily");
+  assert.equal(legacyTitleMatchKey("SPY\u00d7FAMILY"), "spyfamily");
+  assert.equal(legacyTitleLookupKey("SPY\u00d7FAMILY"), "spyfamily");
+  assert.equal(normalize("SPY\u00d7FAMILY"), "spyxfamily");
+  const spy = {
+    id: "spy",
+    name: "SPY\u00d7FAMILY",
+    year: 2019,
+    kind: "manga" as const,
+    aliases: [],
+  };
+  for (const query of ["SPY\u00d7FAMILY", "SPY x FAMILY", "Spy x Family"])
+    assert.equal(resolve(query, [spy])[0]?.id, "spy", query);
+});
+
 test("multiplication sign matches x in title comparison without merging fixture titles", () => {
   assert.equal(normalize("SPY\u00d7FAMILY"), normalize("Spy x Family"));
   assert.equal(titleMatchKey("SPY\u00d7FAMILY"), titleMatchKey("Spy x Family"));
