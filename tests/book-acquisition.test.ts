@@ -5299,9 +5299,12 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
     const third = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const thirdStorage = virtualStorage(new Map(), root);
     await fspModule.mkdir(dir, { recursive: true });
-    await fspModule.writeFile(join(dir, "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part"), book);
+    const legacyName = "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part";
+    await fspModule.writeFile(join(dir, legacyName), book);
+    let thirdCalls = 0;
     const thirdHttp = async (input: string | URL | Request) => {
       assert.equal(String(input), url);
+      thirdCalls++;
       return new Response(book as unknown as BodyInit, {
         status: 200,
         headers: {
@@ -5321,7 +5324,40 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
       await thirdAcquisition.transfer(bookJob(offer.plan, third), async () => true),
       "bound",
     );
+    assert.equal(thirdCalls, 1);
     assert.equal(thirdStorage.published.length, 1);
+    assert.deepEqual(await fspModule.readdir(dir), [legacyName]);
+
+    const fourth = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fourthStorage = virtualStorage(new Map(), root);
+    let fourthCalls = 0;
+    const fourthHttp = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      fourthCalls++;
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+          etag: '"v4"',
+        },
+      });
+    };
+    const fourthAcquisition = new BookAcquisition(
+      fourth.state,
+      fourthStorage.storage,
+      undefined,
+      fourthHttp as unknown as typeof fetch,
+    );
+    assert.equal(
+      await fourthAcquisition.transfer(
+        bookJob({ ...offer.plan, sha256: digest(book) }, fourth),
+        async () => true,
+      ),
+      "bound",
+    );
+    assert.equal(fourthCalls, 1);
+    assert.equal(fourthStorage.published.length, 1);
     assert.deepEqual(await fspModule.readdir(dir), []);
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });

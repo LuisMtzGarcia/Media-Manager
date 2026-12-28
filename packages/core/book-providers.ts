@@ -712,6 +712,7 @@ async function legacyCompletePartial(
   total: number,
   expectedSha256: string | undefined,
 ): Promise<{ path: string; data: Buffer; magic: "zip" | "rar" } | undefined> {
+  if (expectedSha256 === undefined || !/^[a-f0-9]{64}$/.test(expectedSha256)) return;
   const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [];
     throw error;
