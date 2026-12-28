@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Title } from "./catalog";
 import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
-import { component, fileHash, type Storage } from "./storage";
+import { boundedComponent, component, fileHash, type Storage } from "./storage";
 import { inspectVideo } from "./video";
 import { cues, language } from "./subtitles";
 import {
@@ -115,12 +115,15 @@ export function videoPath(t: Title, season: number, unit: number) {
     t.kind as "tv" | "movie" | "anime" | "animeMovie"
   ];
   if (!category) throw Error("WRONG_KIND");
-  const slug = component(t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")");
+  const base = t.name.replace(/[?<>:"/\\|*]/g, " -").trim() + " (" + t.year + ")";
   const num = (n: number) => String(n).padStart(2, "0");
   const episodic = t.kind === "tv" || t.kind === "anime";
+  const suffix = episodic ? " - S" + num(season) + "E" + num(unit) : "";
+  const maxSlug = 120 - suffix.length - ".es-419.srt".length;
+  const slug = boundedComponent(base, maxSlug, [t.id, t.kind, t.name, t.year].join("|"));
   return {
     parts: ["Library", category, slug, ...(episodic ? ["Season " + num(season)] : [])],
-    stem: slug + (episodic ? " - S" + num(season) + "E" + num(unit) : ""),
+    stem: slug + suffix,
   };
 }
 export async function preview(storage: Storage, name: string, options?: { mangaVolume?: boolean }) {

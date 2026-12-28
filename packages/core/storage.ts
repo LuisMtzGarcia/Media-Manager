@@ -24,6 +24,16 @@ export function component(s: string) {
     throw Error("UNSAFE_PATH");
   return s;
 }
+export function boundedComponent(value: string, max: number, identity: string) {
+  if (value.length <= max) return component(value);
+  const hash = createHash("sha256").update(identity).digest("hex").slice(0, 8);
+  const suffix = "-" + hash;
+  if (max <= suffix.length) throw Error("UNSAFE_PATH");
+  let prefix = value.slice(0, max - suffix.length);
+  if (/[\uD800-\uDBFF]$/.test(prefix)) prefix = prefix.slice(0, -1);
+  prefix = prefix.replace(/[ .]+$/u, "");
+  return component(prefix + suffix);
+}
 export function capacity(
   free: number,
   need: number,
