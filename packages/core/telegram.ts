@@ -105,74 +105,88 @@ export async function deliverReplies(
     return new Date(row.now);
   };
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
-  const at = await now();
-  const due = await state.pool.query(
-    "select id from telegram_outbox where state='pending' and next_attempt<=$1 and (lease_until is null or lease_until<=$1) order by created,id limit $2",
-    [at, limit],
-  );
-  for (const { id } of due.rows) {
-    let claimed:
-      | { id: string; actor: string; body: string; attempts: number; request?: string | null }
-      | undefined;
-    try {
-      claimed = await state.tx(async (db) => {
-        const row = (
-          await db.query(
-            "update telegram_outbox set lease_until=$2::timestamptz+interval '2 minutes' where id=$1 and state='pending' and next_attempt<=$2 and (lease_until is null or lease_until<=$2) returning id,actor,body,attempts,request",
-            [id, at],
-          )
-        ).rows[0];
-        return row;
-      });
-    } catch {
-      log("DELIVERY_FAILED", undefined, "messaging");
-      continue;
-    }
-    if (!claimed) continue;
-    const attempts = Number(claimed.attempts) + 1;
-    try {
-      // Delivery is at-least-once: a crash after send but before the record commit can resend once.
-      await bot.send(claimed.actor, claimed.body, claimed.request ?? undefined);
-    } catch (error) {
-      const permanent =
-        error instanceof Error &&
-        ((error as { permanent?: boolean }).permanent === true ||
-          error.message === "DENIED" ||
-          error.message === "TELEGRAM_CONFIG");
-      const code =
-        error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
-          ? error.message
-          : "DELIVERY_FAILED";
-      const retryAfter = (error as { retryAfter?: unknown } | null)?.retryAfter;
-      const delay =
-        typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0
-          ? retryAfter
-          : retrySeconds(attempts);
-      const current = await now();
-      const next = permanent ? current : new Date(current.getTime() + delay * 1000);
+  let processed = 0;
+  while (processed < limit) {
+    const at = await now();
+    const due = await state.pool.query(
+      `select o.id from telegram_outbox o
+       where o.state='pending' and o.next_attempt<=$1 and (o.lease_until is null or o.lease_until<=$1)
+         and not exists (select 1 from telegram_outbox p where p.actor=o.actor and p.state='pending' and (p.created,p.id)<(o.created,o.id))
+       order by o.created,o.id limit $2`,
+      [at, limit - processed],
+    );
+    if (!due.rowCount) break;
+    let progress = false;
+    for (const { id } of due.rows) {
+      let claimed:
+        | { id: string; actor: string; body: string; attempts: number; request?: string | null }
+        | undefined;
+      try {
+        claimed = await state.tx(async (db) => {
+          const row = (
+            await db.query(
+              `update telegram_outbox o set lease_until=$2::timestamptz+interval '2 minutes'
+               where o.id=$1 and o.state='pending' and o.next_attempt<=$2 and (o.lease_until is null or o.lease_until<=$2)
+                 and not exists (select 1 from telegram_outbox p where p.actor=o.actor and p.state='pending' and (p.created,p.id)<(o.created,o.id))
+               returning o.id,o.actor,o.body,o.attempts,o.request`,
+              [id, at],
+            )
+          ).rows[0];
+          return row;
+        });
+      } catch {
+        log("DELIVERY_FAILED", undefined, "messaging");
+        continue;
+      }
+      if (!claimed) continue;
+      processed++;
+      progress = true;
+      const attempts = Number(claimed.attempts) + 1;
+      try {
+        // Delivery is at-least-once: a crash after send but before the record commit can resend once.
+        await bot.send(claimed.actor, claimed.body, claimed.request ?? undefined);
+      } catch (error) {
+        const permanent =
+          error instanceof Error &&
+          ((error as { permanent?: boolean }).permanent === true ||
+            error.message === "DENIED" ||
+            error.message === "TELEGRAM_CONFIG");
+        const code =
+          error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+            ? error.message
+            : "DELIVERY_FAILED";
+        const retryAfter = (error as { retryAfter?: unknown } | null)?.retryAfter;
+        const delay =
+          typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0
+            ? retryAfter
+            : retrySeconds(attempts);
+        const current = await now();
+        const next = permanent ? current : new Date(current.getTime() + delay * 1000);
+        try {
+          await state.tx(async (db) => {
+            await db.query(
+              "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1",
+              [id, attempts, permanent ? "failed" : "pending", code, next],
+            );
+          });
+        } catch {
+          log("DELIVERY_FAILED", undefined, "messaging");
+        }
+        log(permanent ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
+        continue;
+      }
       try {
         await state.tx(async (db) => {
           await db.query(
-            "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1",
-            [id, attempts, permanent ? "failed" : "pending", code, next],
+            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3,lease_until=null where id=$1 and state='pending'",
+            [id, attempts, await now()],
           );
         });
       } catch {
         log("DELIVERY_FAILED", undefined, "messaging");
       }
-      log(permanent ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
-      continue;
     }
-    try {
-      await state.tx(async (db) => {
-        await db.query(
-          "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3,lease_until=null where id=$1 and state='pending'",
-          [id, attempts, await now()],
-        );
-      });
-    } catch {
-      log("DELIVERY_FAILED", undefined, "messaging");
-    }
+    if (!progress) break;
   }
 }
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {

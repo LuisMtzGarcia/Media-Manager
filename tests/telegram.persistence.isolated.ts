@@ -297,6 +297,37 @@ test("alerts use the durable outbox and denied or removed users become terminal"
   });
 });
 
+test("replies for one user stay in order while an earlier one waits without blocking other users", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      `insert into telegram_outbox(actor,mid,update_id,body,created,next_attempt) values
+       ('telegram:42','a1',1,'first',now()-interval '3 minutes',now()+interval '1 hour'),
+       ('telegram:42','a2',2,'second',now()-interval '2 minutes',now()),
+       ('telegram:43','b1',3,'other',now()-interval '1 minute',now())`,
+    );
+    const sends: string[] = [];
+    const bot: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send(actor, body) {
+        sends.push(actor + ":" + body);
+      },
+    };
+    await deliverReplies(state, bot);
+    assert.deepEqual(sends, ["telegram:43:other"]);
+    await state.pool.query(
+      "update telegram_outbox set next_attempt=date_trunc('milliseconds',now()) where actor='telegram:42' and mid='a1'",
+    );
+    await deliverReplies(state, bot);
+    assert.deepEqual(sends, [
+      "telegram:43:other",
+      "telegram:42:first",
+      "telegram:42:second",
+    ]);
+  });
+});
+
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
