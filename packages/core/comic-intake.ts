@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import { normalize, parse, type Title } from "./catalog";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
-import { scheduleUnits } from "./releases";
+import { assetSummary, nextStep, scheduleUnits } from "./releases";
 import type { Hit } from "./selection";
 import type { State } from "./state";
 import { digest } from "./state";
@@ -509,6 +509,24 @@ export async function cancelIntakeQuestion(
   await promoteIntakeQuestion(db, actor);
   return `Cancelled the comic request for "${row.title_text}". Nothing was downloaded.`;
 }
+async function activeSearchRequest(
+  db: PoolClient,
+  actor: string,
+  titleId: string,
+  season: number,
+  units: number[],
+): Promise<string | undefined> {
+  const row = (
+    await db.query(
+      `select r.id from requests r join searches s on s.request=r.id
+       where r.actor=$1 and r.title=$2 and r.season=$3 and r.units && $4::int[]
+         and s.phase in ('searching','transferring','review','waiting') and s.expires>now()
+       order by r.created desc,r.id desc limit 1`,
+      [actor, titleId, season, units],
+    )
+  ).rows[0] as { id: string } | undefined;
+  return row?.id;
+}
 export async function completeExactIntake(
   db: PoolClient,
   intake: { id: number; actor: string; title_text: string },
@@ -559,16 +577,43 @@ export async function completeExactIntake(
   } else {
     const scheduled = await scheduleUnits(db, title, intake.actor, 1, units, false, true);
     request = scheduled.request;
-    if (!scheduled.units.length) {
+    const summary = assetSummary(scheduled.assets);
+    const allSearching =
+      units.length > 0 &&
+      scheduled.assets?.length === units.length &&
+      scheduled.assets.every((asset) => asset.state === "needs_source");
+    let searchActive = scheduled.discover;
+    if (!searchActive && request)
+      searchActive =
+        (
+          await db.query(
+            "select 1 from searches where request=$1 and phase in ('searching','transferring','review','waiting') and expires>now()",
+            [request],
+          )
+        ).rowCount === 1;
+    if (!searchActive && !scheduled.units.length) {
+      const existing = await activeSearchRequest(db, intake.actor, title.id, 1, units);
+      if (existing) {
+        request = existing;
+        searchActive = true;
+      }
+    }
+    if (searchActive) {
+      if (request)
+        await db.query(
+          "update requests set auto_approve=true,comic_intake=coalesce(comic_intake,$2) where id=$1",
+          [request, intake.id],
+        );
+      message =
+        allSearching || !summary
+          ? `Starting download: ${title.name} (${title.year}) #${formatIssues(units)}. Searching for sources now.`
+          : `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
+    } else if (summary) {
+      message = `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
+    } else {
       message = scheduled.installed
         ? `${title.name} (${title.year}) #${formatIssues(units)} is already in your library. Nothing to download.`
         : `${title.name} (${title.year}) #${formatIssues(units)} is already requested.`;
-    } else {
-      await db.query("update requests set auto_approve=true,comic_intake=$2 where id=$1", [
-        request,
-        intake.id,
-      ]);
-      message = `Starting download: ${title.name} (${title.year}) #${formatIssues(units)}. Searching for sources now.`;
     }
   }
   const updated = options.leaseToken

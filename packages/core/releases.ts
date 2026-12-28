@@ -104,6 +104,74 @@ export type ScheduledUnits = {
   preferenceUpdated?: boolean;
   installed?: boolean;
 };
+const holdReasons: Record<string, string> = {
+  LOW_SPACE: "not enough free disk space",
+  VOLUME_OFFLINE: "the storage drive is offline",
+  CHECKSUM: "the file checksum did not match",
+  CONFLICT: "a conflicting file already exists",
+  BAD_METADATA: "the file metadata is invalid",
+  SUBTITLE_REVIEW: "subtitles need review",
+  STALE_EVIDENCE: "subtitle evidence is out of date",
+  DV_REVIEW: "Dolby Vision needs review",
+  AUDIO_REVIEW: "audio needs review",
+  NEEDS_SOURCE: "no permitted source is available",
+  RETIRED: "the title is retired",
+  UNSAFE_ARCHIVE: "the archive is unsafe",
+  SCAN_PENDING: "the library scan is pending",
+  KOMGA_HTTP: "the comic library did not respond",
+  JELLY_HTTP: "the video library did not respond",
+  PROCESS_FAILED: "processing failed",
+};
+function holdReason(code?: string | null) {
+  return (code && holdReasons[code]) || "processing stopped and needs attention";
+}
+export function assetStateLabel(asset: ScheduledAsset) {
+  switch (asset.state) {
+    case "available":
+      return "already in library";
+    case "needs_source":
+      return "searching";
+    case "queued":
+    case "running":
+    case "retry":
+      return "downloading";
+    case "published":
+    case "prestaged":
+    case "covered":
+      return "being added to the library";
+    case "held":
+      return "on hold: " + holdReason(asset.last_error);
+    default:
+      return "being processed";
+  }
+}
+export function assetSummary(assets: ScheduledAsset[] | undefined) {
+  if (!assets?.length) return undefined;
+  const groups = new Map<string, number[]>();
+  for (const asset of assets) {
+    const label = assetStateLabel(asset);
+    groups.set(label, [...(groups.get(label) ?? []), asset.unit]);
+  }
+  return [...groups.entries()]
+    .map(([label, units]) =>
+      units.length === assets.length
+        ? label
+        : `unit${units.length === 1 ? "" : "s"} ${units.join(", ")} ${label}`,
+    )
+    .join("; ");
+}
+export function nextStep(summary: string) {
+  if (summary.includes("on hold")) return "Fix that and retry.";
+  if (summary.includes("searching")) return "Use /searches for progress.";
+  if (
+    summary.includes("downloading") ||
+    summary.includes("being added") ||
+    summary.includes("being processed")
+  )
+    return "I'll tell you when it's ready.";
+  if (summary.includes("already in library")) return "It's ready to open.";
+  return "Use /status for progress.";
+}
 // Shared by confirmed chat requests and book monitor releases. Normal acquisition
 // still decides every source permission, approval and transfer.
 export async function scheduleUnits(

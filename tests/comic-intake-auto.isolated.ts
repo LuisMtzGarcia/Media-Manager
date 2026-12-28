@@ -801,6 +801,84 @@ test("local and telegram intake questions stay isolated", async () => {
   });
 });
 
+test("exact intake reports existing asset states without approval or false start", async () => {
+  const cases: Array<[string, string | null, RegExp, number]> = [
+    ["held", "CHECKSUM", /on hold: the file checksum did not match/i, 1],
+    ["queued", null, /downloading/i, 1],
+    ["running", null, /downloading/i, 1],
+    ["retry", null, /downloading/i, 1],
+    ["prestaged", null, /being added to the library/i, 1],
+    ["published", null, /being added to the library/i, 1],
+    ["covered", null, /being added to the library/i, 1],
+    ["available", null, /already in your library\. Nothing to download\./i, 0],
+  ];
+  for (const [assetState, error, expected, requests] of cases) {
+    await withSchema(async (state) => {
+      await state.pool.query("insert into titles(id,data) values($1,$2)", [
+        "existing-harbor",
+        { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+      ]);
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,last_error) values('existing-harbor',1,1,$1,$2)",
+        [assetState, error],
+      );
+      const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+      await consume(state, bot, new Set(["42"]));
+      await withHttp(rssBody("Harbor Signal #1 (2026)"), () => new ComicIntakeWorker(state).runDue());
+      assert.equal(await count(state, "select count(*)::int n from requests"), requests, assetState);
+      assert.equal(
+        await count(state, "select count(*)::int n from requests where auto_approve"),
+        0,
+        assetState,
+      );
+      assert.equal(await count(state, "select count(*)::int n from searches"), 0, assetState);
+      await deliverReplies(state, bot);
+      const body = sends.map((s) => s.body).join("\n");
+      assert.match(body, expected, assetState);
+      assert.doesNotMatch(body, /Starting download/i, assetState);
+    });
+  }
+  await withSchema(async (state) => {
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "existing-harbor",
+      { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('existing-harbor',1,1,'available',null),('existing-harbor',1,2,'held','CHECKSUM')",
+    );
+    const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1-2")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1-2 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
+    assert.equal(await count(state, "select count(*)::int n from requests where auto_approve"), 0);
+    assert.equal(await count(state, "select count(*)::int n from searches"), 0);
+    await deliverReplies(state, bot);
+    const body = sends.map((s) => s.body).join("\n");
+    assert.match(body, /already in library/i);
+    assert.match(body, /on hold: the file checksum did not match/i);
+    assert.doesNotMatch(body, /Starting download/i);
+  });
+  await withSchema(async (state) => {
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "existing-harbor",
+      { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,last_error) values('existing-harbor',1,1,'available',null),('existing-harbor',1,2,'needs_source',null)",
+    );
+    const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1-2")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1-2 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from requests where auto_approve"), 1);
+    assert.equal(await count(state, "select count(*)::int n from searches where enabled"), 1);
+    await deliverReplies(state, bot);
+    const body = sends.map((s) => s.body).join("\n");
+    assert.match(body, /already in library/i);
+    assert.match(body, /searching/i);
+    assert.doesNotMatch(body, /Starting download/i);
+  });
+});
+
 test("0119 applies to a populated database and twice in a row", async () => {
   const parent = new State();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
