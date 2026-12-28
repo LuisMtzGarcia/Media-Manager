@@ -204,15 +204,17 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
-    if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
     if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
       if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
-    } else if (!confirmed) {
-      if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
-      if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.stopHash(v.hash);
-      return;
+    } else {
+      if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+      if (!confirmed) {
+        if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        await this.stopHash(v.hash);
+        return;
+      }
     }
     await this.mark(job, "downloading", bytes);
     return;

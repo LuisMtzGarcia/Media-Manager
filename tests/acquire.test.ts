@@ -191,6 +191,32 @@ test("managed torrent checking states stay pending after restart without side ef
     assert.deepEqual(calls, ["managed"]);
   }
 });
+test("owner-paused torrents resume instead of stalling on stale progress", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const calls: string[] = [];
+  const state = {
+    pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      return { t: { state: "stoppedDL" }, files };
+    },
+    start: async () => {
+      calls.push("start");
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  assert.equal(await acquisition.transfer(torrentJob(), async () => true), "pending");
+  assert.deepEqual(calls, ["managed", "start"]);
+});
 test("metadata wait and missing files still stall with stale start", async () => {
   const file = { name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0 };
   for (const { torrentState, files } of [
