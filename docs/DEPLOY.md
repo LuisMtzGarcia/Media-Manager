@@ -23,9 +23,11 @@ deployment.
 - `deploy-838f032` has regular `scripts`, `dist`, `migrations`, `node_modules`;
   `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
   `$Live\.env`.
-- Candidate `165d378` adds only `migrations/0118_comic_intake.sql` (three new
-  tables, no changes to existing tables) plus comic-intake code and readiness
-  scripts. Re-check the candidate diff before deploying.
+- This candidate adds only additive migrations: `0118_comic_intake.sql` (three
+  new tables) and `0120_post_transfer_backoff.sql` (nullable `next_attempt_at`
+  and `subtitle_probe` columns plus the `post_transfer_due` index on
+  `post_transfers`). It does not include `0119`, `0121`, `0122`, `0123`, `0124`
+  or `0125`. Re-check the candidate diff before deploying.
 
 ## Variables and safety rules
 
@@ -111,9 +113,10 @@ git -C $CandidateWorktree diff --name-status 838f032 $CandidateSha -- migrations
 ```
 
 Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
-`0`; migrations diff shows only additive files (for `165d378`:
-`A migrations/0118_comic_intake.sql`). If any existing migration is modified or
-deleted, stop and reassess rollback before continuing.
+`0`; migrations diff shows only additive files:
+`A migrations/0118_comic_intake.sql` and
+`A migrations/0120_post_transfer_backoff.sql`. If any existing migration is
+modified or deleted, stop and reassess rollback before continuing.
 
 ```powershell
 . (Join-Path $Live 'scripts\env.ps1')
@@ -128,8 +131,9 @@ pnpm.cmd test
 ```
 
 Expected: every command exits `0`; the focused recovery suite passes (53/53 on
-this branch) and the full non-live suite passes. Record the counts. If any test
-fails, stop.
+this branch) and the full non-live suite passes (629/629 with
+`MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
+fails closed). Record the counts. If any test fails, stop.
 
 ### 1.2 Live health (read-only)
 
@@ -270,7 +274,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (max migration `0117_retire_placeholders.sql` before cutover). The
+schema (27 rows, max migration `0117_retire_placeholders.sql` before cutover;
+after this candidate it is 29 rows, max `0120_post_transfer_backoff.sql`). The
 Prowlarr baseline file records only timestamps/counts, never the key. Keep these
 files for the after-cutover comparison.
 
@@ -344,27 +349,33 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 }
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select count(*), max(name) from migrations"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries')"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='post_transfers' and column_name in ('next_attempt_at','subtitle_probe') order by 1"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select indexname from pg_indexes where schemaname='public' and tablename='post_transfers' and indexname='post_transfer_due'"
 ```
 
-Expected: only the candidate's new migrations apply (for `165d378`, only
-`0118_comic_intake.sql`; for a later candidate, its `$NewMigrationFiles`); max
-migration becomes `$ExpectedMaxMigration`; the three new table names are
-non-null. Run the migration loop a second time: every row must be skipped and
-the command must exit `0` (idempotence). **Migration ordering:** `State.migrate`
-sorts filenames and applies any missing row, so a lower-numbered migration added
-after a higher one is applied on the next run (tested with `0119`-`0121` after
-`0122`); higher numbers (`0123`, `0124`) apply normally. Migrations need not all
-ship together or be renumbered unless a migration's SQL depends on a
-higher-numbered migration having run first. **Old `838f032` compatibility:** yes
-for additive `0118`; `0118_comic_intake.sql` only creates new tables/indexes.
-Old `State.migrate()` iterates only its own migration files through `0117` and
-ignores extra rows in `migrations`; old queries never reference the new tables.
-In the rehearsal old `838f032` was also run against a restored copy in a
-disposable cluster with an isolated preload retargeting port `15432` (`migrate`
-returned `Ready`, normal reads/writes succeeded). Do not run old code against
-the live database. If the candidate changes an existing table or verified
-edition boundary (for example `0122_saviour_collection_boundary.sql`), old
-`838f032` raises `EDITION_CONFLICT`; use the rollback SQL in 7.1.1 before
+Expected: only the candidate's new migrations apply (`0118_comic_intake.sql`
+and `0120_post_transfer_backoff.sql`); max migration becomes
+`0120_post_transfer_backoff.sql`; the three new table names are non-null; and
+`post_transfers` has nullable `next_attempt_at` and `subtitle_probe` columns
+plus the `post_transfer_due` index. Run the migration loop a second time: every
+row must be skipped and the command must exit `0` (idempotence). **Migration
+ordering:** `State.migrate` sorts filenames and applies any missing row, so a
+lower-numbered migration added after a higher one is applied on the next run
+(tested with `0119`-`0121` after `0122`); higher numbers (`0123`, `0124`) apply
+normally. `0120` does not depend on `0119`; if `0119` is added later it sorts
+before `0120` and is applied on the next `migrate`. Migrations need not all ship
+together or be renumbered unless a migration's SQL depends on a higher-numbered
+migration having run first. **Old `838f032` compatibility:** yes for additive
+`0118` and `0120`; `0118` only creates new tables/indexes and `0120` only adds
+nullable columns and an index to `post_transfers`. Old `State.migrate()`
+iterates only its own migration files through `0117` and ignores extra rows in
+`migrations`; old queries name explicit columns and never reference the new
+tables or columns. In the rehearsal old `838f032` was also run against a
+restored copy in a disposable cluster with an isolated preload retargeting port
+`15432` (`migrate` returned `Ready`, normal reads/writes succeeded). Do not run
+old code against the live database. If the candidate changes an existing table
+or verified edition boundary (for example `0122_saviour_collection_boundary.sql`),
+old `838f032` raises `EDITION_CONFLICT`; use the rollback SQL in 7.1.1 before
 starting old code.
 
 ```powershell
@@ -484,11 +495,11 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: `Ready` and exit `0`; migration count is the pre-cutover count +
-`$NewMigrationCount` and max name is `$ExpectedMaxMigration` (for `165d378`:
-`0118_comic_intake.sql`). `State.migrate` runs in one transaction, so a failure
-rolls back the migration; stop and roll back to old API/worker (section 7)
-without a database restore. `migrate` does not start services and does not need
-`PROWLARR_KEY`.
+`$NewMigrationCount` (27 + 2 = 29) and max name is `$ExpectedMaxMigration`
+(`0120_post_transfer_backoff.sql`). `State.migrate` runs in one transaction, so
+a failure rolls back the migration; stop and roll back to old API/worker
+(section 7) without a database restore. `migrate` does not start services and
+does not need `PROWLARR_KEY`.
 
 ### 5.4 Pin the new snapshot and update supervision
 
@@ -561,8 +572,19 @@ $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -m
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
-Expected: max migration `$ExpectedMaxMigration`; count = before +
-`$NewMigrationCount`; three new tables non-null (for `165d378`).
+Expected: max migration `$ExpectedMaxMigration`
+(`0120_post_transfer_backoff.sql`); count = before + `$NewMigrationCount`
+(27 + 2 = 29); three new tables non-null. Verify the `0120` columns and index
+too:
+
+```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select column_name from information_schema.columns where table_schema='public' and table_name='post_transfers' and column_name in ('next_attempt_at','subtitle_probe') order by 1"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select indexname from pg_indexes where schemaname='public' and tablename='post_transfers' and indexname='post_transfer_due'"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: `next_attempt_at` and `subtitle_probe`, then `post_transfer_due`.
 
 ### 6.3 Worker consuming jobs, monitors, and counts
 
@@ -597,8 +619,27 @@ queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
 `titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
-`telegram_outbox` must be equal or greater; `migrations` must be before + 1. Any
-monitor loss is a rollback trigger.
+`telegram_outbox` must be equal or greater; `migrations` must be before + 2
+(27 -> 29). Any monitor loss is a rollback trigger.
+
+Held post-transfer rows from before the upgrade have `next_attempt_at` null and
+are eligible on the first worker loop after cutover; later holds use growing
+backoff (30 s up to 1 h) stored in `post_transfers.next_attempt_at`, and an
+explicit `/retry` or new subtitle sidecar releases the row promptly. Verify
+counts only (never print titles or row contents):
+
+```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select state,coalesce(error,''),count(*) from post_transfers group by 1,2 order by 1,2"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*) from post_transfers where state='held' and next_attempt_at is not null and next_attempt_at > now() + interval '61 minutes'"
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: state/error counts only; the second query returns `0` (no held row is
+scheduled more than one hour out). A pre-existing `animeMovie` row held at
+`SUBTITLE_REVIEW` should hand off with durable pending subtitle work instead of
+holding again, unless it hits another gate such as `AUDIO_REVIEW` (Japanese
+audio required) or `DV_REVIEW`.
 
 ### 6.4 Worker has the Prowlarr key (no secret printed)
 
@@ -705,15 +746,18 @@ dependencies `Adopted` and old api/worker `Probation`; resolver prints
 `$OldDeploy`. `-Run` uses the new supervisor script with `-DeploymentRoot
 $OldDeploy`, so it loads `PROWLARR_KEY` from the shared
 `.runtime\indexer\config.xml` before starting the old worker. Old `838f032` code
-runs against additive migrations (`0118`, `0119`-`0121`) because old
-`State.migrate()` ignores extra rows/columns; do not drop the new tables. If the
-candidate includes `0122_saviour_collection_boundary.sql` (or any migration
-that changes an existing verified edition boundary), run 7.1.1 before starting
-old code; otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
-`EDITION_CONFLICT`. Verify health, migration max (after 7.1.1 it is the highest
-remaining applied migration, not `0122`), counts/monitors intact, no new errors,
-and the Prowlarr check in 6.4. The new snapshot directory stays intact for
-inspection; remove it only after owner acceptance `[OWNER]`.
+runs against additive migrations (`0118` and `0120`) because old
+`State.migrate()` ignores extra rows/columns and old queries name explicit
+columns; do not drop the new tables, columns or index. No database restore is
+needed for this candidate. If a later candidate includes
+`0122_saviour_collection_boundary.sql` (or any migration that changes an
+existing verified edition boundary), run 7.1.1 before starting old code;
+otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
+`EDITION_CONFLICT`. Verify health, migration max (for this candidate
+`0120_post_transfer_backoff.sql`; after 7.1.1 it is the highest remaining
+applied migration, not `0122`), counts/monitors intact, no new errors, and the
+Prowlarr check in 6.4. The new snapshot directory stays intact for inspection;
+remove it only after owner acceptance `[OWNER]`.
 
 ### 7.1.1 Rollback SQL for verified-edition boundary migrations (e.g., 0122)
 
@@ -750,9 +794,9 @@ Berserk succeeds before starting old services.
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when
-schema changes are additive (`0118`, `0119`-`0121`) or an edition boundary
-change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
-needed only if:
+schema changes are additive (`0118`, `0120`, and any later additive migrations)
+or an edition boundary change is reverted with the exact rollback SQL in 7.1.1
+(`0122`). It **is** needed only if:
 
 - a candidate migration modified or deleted existing tables/columns or corrupted
   existing data (check `git diff 838f032 <candidate> -- migrations/`);
