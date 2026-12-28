@@ -633,7 +633,12 @@ test("search reconcile accepts covered units only through a verified available p
     await state.migrate();
     const mk = async (opts: {
       units: number[];
-      parent: { state: string; hash?: string | null; source?: "match" | "wrong" | "none" };
+      parent: {
+        state: string;
+        hash?: string | null;
+        source?: "match" | "wrong" | "none";
+        season?: number;
+      };
       child: { state: string; hash?: string | null; covered?: boolean };
       step?: { state: string };
     }) => {
@@ -651,8 +656,8 @@ test("search reconcile accepts covered units only through a verified available p
       const parentId = crypto.randomUUID();
       const parentHash = opts.parent.hash === undefined ? title + "-parent" : opts.parent.hash;
       await state.pool.query(
-        "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,1,$3,$4)",
-        [parentId, title, opts.parent.state, parentHash],
+        "insert into assets(id,title,season,unit,state,hash) values($1,$2,$5,1,$3,$4)",
+        [parentId, title, opts.parent.state, parentHash, opts.parent.season ?? 1],
       );
       if (opts.parent.source && opts.parent.source !== "none" && parentHash)
         await state.pool.query(
@@ -696,6 +701,11 @@ test("search reconcile accepts covered units only through a verified available p
       parent: { state: "available", source: "wrong" },
       child: coveredChild,
     });
+    const parentWrongSeason = await mk({
+      units: [2],
+      parent: { state: "available", source: "match", season: 2 },
+      child: coveredChild,
+    });
     const childHeld = await mk({
       units: [2],
       parent: readyParent,
@@ -722,7 +732,14 @@ test("search reconcile accepts covered units only through a verified available p
           .phase,
         "complete",
       );
-    for (const id of [parentHeld, parentNoHash, parentWrongSource, childHeld, activeStep])
+    for (const id of [
+      parentHeld,
+      parentNoHash,
+      parentWrongSource,
+      parentWrongSeason,
+      childHeld,
+      activeStep,
+    ])
       assert.equal(
         (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
           .phase,

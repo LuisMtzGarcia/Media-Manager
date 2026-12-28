@@ -139,7 +139,8 @@ const VERIFIED_UNIT_SQL = `exists(
       (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
       or (a.covered_by is not null and exists(
             select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
-            where p.id=a.covered_by and p.state='available' and p.hash is not null
+            where p.id=a.covered_by and p.title=a.title and p.season=a.season
+              and p.state='available' and p.hash is not null
           ))
     )
 )`;
