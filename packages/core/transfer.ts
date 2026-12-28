@@ -26,8 +26,10 @@ import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-
 //   772088 session try-lock: single PixelDrain transfer writer.
 //   887710 xact lock: publication disk-capacity reservation.
 // Order: 55 -> 56, 55 -> 57, 55 -> 772088 -> 61. Locks 56, 57 and 61 are
-// transaction-scoped and never nested with each other; 772088 is a non-blocking
-// try-lock. No transaction or advisory lock is held across a network call.
+// transaction-scoped, never nested with each other, and never held across a
+// network call. Session locks 55, 58 and 772088 are non-blocking try-locks
+// scoped to their long-running operation (search run, post-transfer asset,
+// PixelDrain transfer writer).
 export const APP_STOPPED = "APP_STOPPED";
 export const OWNER_PAUSED = "OWNER_PAUSED";
 export function qbitStoppedByClient(t: unknown) {
