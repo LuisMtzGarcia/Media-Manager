@@ -1087,6 +1087,11 @@ class MemoryDB {
     ) {
       return this.ok([], 0);
     }
+    if (
+      lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)") ||
+      lower.startsWith("update discoveries set priority=greatest(0,priority-1000)")
+    )
+      return this.ok([], 0);
     throw Error("unexpected synthetic SQL: " + sql);
   }
 }
