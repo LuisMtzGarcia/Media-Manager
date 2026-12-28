@@ -652,6 +652,7 @@ try{
 Reset-State
 $state.processes=@([pscustomobject]@{Id=300;Path=$resolvedNode;CommandLine=$relayCommand})
 $state.listeners=@([pscustomobject]@{LocalAddress='192.168.1.108';LocalPort=25601;OwningProcess=300})
+$global:__mmPidStore[[string]$relayPidPath]='300'
 $stopped=Stop-KomgaRelay -RepositoryRoot $root -Adapters $adapters
 $results.stopVerified=[ordered]@{
   status=$stopped.Status

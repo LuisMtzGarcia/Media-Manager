@@ -155,7 +155,7 @@ function Stop-KomgaRelay {
     $stopAdapters=@{}
     foreach($key in $Adapters.Keys){$stopAdapters[$key]=$Adapters[$key]}
     $stop=Stop-RecoveryService -ProcessId $candidateId -PidFile $config.PidFile -ExpectedPath $resolvedNode -RequiredTokens @('komga-relay.mjs') -Adapters $stopAdapters -Matcher $matcher
-    if(!$stop.Gone){
+    if(!$stop.Gone -or $stop.Preserved){
         throw "Komga LAN relay process $candidateId could not be stopped safely; preserving existing process"
     }
     return [pscustomobject]@{ Status='Stopped'; Stopped=$true; ProcessId=$candidateId }

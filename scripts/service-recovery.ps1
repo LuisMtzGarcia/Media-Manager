@@ -1684,7 +1684,7 @@ function Start-RecoveryService {
                         }
                     }else{
                         $stopResult=Stop-RecoveryService -ProcessId $existingId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $ownership.StartIdentity -Port $Port
-                        if(!$stopResult.Gone){
+                        if(!$stopResult.Gone -or $stopResult.Preserved){
                             throw "$Name unhealthy managed process $existingId could not be stopped safely; preserving existing process"
                         }
                         $recovered=$true
@@ -1725,7 +1725,7 @@ function Start-RecoveryService {
         }
         $cleanup=Stop-RecoveryService -ProcessId $newId -PidFile $PidFile -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Adapters $Adapters -WaitAttempts $StopAttempts -WaitDelayMilliseconds $StopDelayMilliseconds -Matcher $ProcessMatcher -ExpectedStartIdentity $newStart -Port $Port
         $detail=if([string]::IsNullOrEmpty([string]$wait.Detail)){if($wait.Fatal){'health check failed'}else{'startup timeout'}}else{[string]$wait.Detail}
-        if(!$cleanup.Gone){
+        if(!$cleanup.Gone -or $cleanup.Preserved){
             throw "$Name failed health check ($detail); partial process $newId could not be stopped safely"
         }
         if($wait.Code -eq 'Conflict'){
