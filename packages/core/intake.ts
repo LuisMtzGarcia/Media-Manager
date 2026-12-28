@@ -120,7 +120,11 @@ export function videoPath(t: Title, season: number, unit: number) {
   const episodic = t.kind === "tv" || t.kind === "anime";
   const suffix = episodic ? " - S" + num(season) + "E" + num(unit) : "";
   const maxSlug = 120 - suffix.length - ".es-419.srt".length;
-  const slug = boundedComponent(base, maxSlug, [t.id, t.kind, t.name, t.year].join("|"));
+  const oldMax = 120 - suffix.length - ".mkv".length;
+  const slug =
+    base.length <= oldMax
+      ? component(base)
+      : boundedComponent(base, maxSlug, [t.id, t.kind, t.name, t.year].join("|"));
   return {
     parts: ["Library", category, slug, ...(episodic ? ["Season " + num(season)] : [])],
     stem: slug + suffix,

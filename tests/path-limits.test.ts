@@ -56,6 +56,52 @@ test("long video and book titles shorten deterministically with room for suffixe
   assert.ok(component(bookA.stem + ".jpg").length <= 120);
 });
 
+test("previously publishable long names keep their exact existing paths", () => {
+  const movieName = "M".repeat(105);
+  const movie: Title = {
+    id: "movie:existing-long",
+    name: movieName,
+    year: 2021,
+    kind: "movie",
+    aliases: [],
+  };
+  const movieBase = movieName + " (2021)";
+  assert.equal(movieBase.length, 112);
+  assert.deepEqual(videoPath(movie, 1, 1), {
+    parts: ["Library", "Movies", movieBase],
+    stem: movieBase,
+  });
+  const seriesName = "S".repeat(97);
+  const series: Title = {
+    id: "tv:existing-long",
+    name: seriesName,
+    year: 2026,
+    kind: "tv",
+    aliases: [],
+  };
+  const seriesBase = seriesName + " (2026)";
+  assert.equal(seriesBase.length, 104);
+  assert.deepEqual(videoPath(series, 1, 1), {
+    parts: ["Library", "TV Shows", seriesBase, "Season 01"],
+    stem: seriesBase + " - S01E01",
+  });
+  const comicName = "C".repeat(103);
+  const comic: Title = {
+    id: "comic:existing-long",
+    name: comicName,
+    year: 2024,
+    kind: "comic",
+    aliases: [],
+  };
+  const comicBase = comicName + " (2024)";
+  assert.equal(comicBase.length, 110);
+  assert.deepEqual(bookPath(comic, 1), {
+    parts: ["Library", "Comics", comicBase],
+    name: comicBase + " #0001.cbz",
+    stem: comicBase + " #0001",
+  });
+});
+
 test("already published short paths stay unchanged", () => {
   const movie: Title = {
     id: "movie:transformers",
