@@ -457,6 +457,167 @@ test("hash ownership busy checks include active staging states and ignore bound 
   }
 });
 
+test("processing searches expire first, recheck bounded, and report held or unverified units", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const mk = async (opts: {
+      phase?: string;
+      expired?: boolean;
+      asset: { state: string; hash?: string | null; source?: boolean; last_error?: string | null };
+      parentAsset?: { state: string; hash?: string | null; source?: boolean };
+      covered?: boolean;
+      step?: string;
+    }) => {
+      const id = crypto.randomUUID();
+      const title = "rec-" + crypto.randomUUID().slice(0, 8);
+      await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+        [id, title],
+      );
+      await state.pool.query(
+        "insert into searches(request,phase,enabled,due,expires) values($1,$2,true,now()-interval '1 hour',case when $3 then now()-interval '1 hour' else now()+interval '30 days' end)",
+        [id, opts.phase ?? "processing", opts.expired ?? false],
+      );
+      let parentId: string | undefined;
+      if (opts.parentAsset) {
+        parentId = crypto.randomUUID();
+        const hash = opts.parentAsset.hash === undefined ? title + "-parent" : opts.parentAsset.hash;
+        await state.pool.query(
+          "insert into assets(id,title,season,unit,state,hash) values($1,$2,1,2,$3,$4)",
+          [parentId, title, opts.parentAsset.state, hash],
+        );
+        if (opts.parentAsset.source && hash)
+          await state.pool.query(
+            "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+            [parentId, hash],
+          );
+      }
+      const assetId = crypto.randomUUID();
+      const hash = opts.asset.hash === undefined ? title + "-asset" : opts.asset.hash;
+      await state.pool.query(
+        "insert into assets(id,title,season,unit,state,hash,last_error,covered_by) values($1,$2,1,1,$3,$4,$5,$6)",
+        [assetId, title, opts.asset.state, hash, opts.asset.last_error ?? null, opts.covered ? parentId : null],
+      );
+      if (opts.asset.source && hash)
+        await state.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+          [assetId, hash],
+        );
+      if (opts.step) {
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+          [id],
+        );
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,'k',$3,0)",
+          [assetId, id, opts.step],
+        );
+      }
+      return id;
+    };
+    const searches = new Searches(state, undefined as never);
+    const expired = await mk({
+      phase: "waiting",
+      expired: true,
+      asset: { state: "held", last_error: "CHECKSUM" },
+    });
+    await searches.run(expired);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [expired])).rows[0]
+        .phase,
+      "expired",
+    );
+    const held = await mk({ asset: { state: "held", last_error: "CHECKSUM" } });
+    await searches.run(held);
+    const heldRow = (
+      await state.pool.query("select phase,summary,due>now() future from searches where request=$1", [
+        held,
+      ])
+    ).rows[0];
+    assert.equal(heldRow.phase, "review");
+    assert.match(heldRow.summary, /held|CHECKSUM/i);
+    assert.equal(heldRow.future, true);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
+        .rows[0].n,
+      1,
+    );
+    await state.pool.query("update searches set due=now()-interval '1 hour' where request=$1", [
+      held,
+    ]);
+    await searches.run(held);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [held]))
+        .rows[0].n,
+      1,
+    );
+    const unverified = await mk({ asset: { state: "available", source: false } });
+    await searches.run(unverified);
+    const unverifiedRow = (
+      await state.pool.query("select phase,summary from searches where request=$1", [unverified])
+    ).rows[0];
+    assert.equal(unverifiedRow.phase, "review");
+    assert.match(unverifiedRow.summary, /verif/i);
+    const covered = await mk({
+      asset: { state: "available", hash: null },
+      parentAsset: { state: "available", source: true },
+      covered: true,
+    });
+    await searches.run(covered);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [covered])).rows[0]
+        .phase,
+      "complete",
+    );
+    const coveredHeld = await mk({
+      asset: { state: "available", hash: null },
+      parentAsset: { state: "held", source: true },
+      covered: true,
+    });
+    await searches.run(coveredHeld);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [coveredHeld]))
+        .rows[0].phase,
+      "review",
+    );
+    const active = await mk({ asset: { state: "queued" }, step: "planned" });
+    await searches.run(active);
+    const activeRow = (
+      await state.pool.query("select phase,summary,due>now() future from searches where request=$1", [
+        active,
+      ])
+    ).rows[0];
+    assert.equal(activeRow.phase, "processing");
+    assert.equal(activeRow.future, true);
+    assert.match(activeRow.summary, /Waiting for library verification/);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts where request=$1", [
+        active,
+      ])).rows[0].n,
+      0,
+    );
+    const queued = await mk({ asset: { state: "queued" } });
+    await searches.run(queued);
+    const queuedRow = (
+      await state.pool.query("select phase,due>now() future from searches where request=$1", [
+        queued,
+      ])
+    ).rows[0];
+    assert.equal(queuedRow.phase, "processing");
+    assert.equal(queuedRow.future, true);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
 test("search reconcile accepts covered units only through a verified available parent", async () => {
   const parent = new State(),
     schema = "test_" + crypto.randomUUID().replaceAll("-", "");

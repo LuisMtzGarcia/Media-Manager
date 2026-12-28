@@ -89,7 +89,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        "select request from searches where phase in ('waiting','searching','transferring','review') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
+        "select request from searches where phase in ('waiting','searching','transferring','review','processing') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
       )
     ).rows as { request: string }[];
   }
@@ -143,7 +143,7 @@ export class Searches {
   private async current(id: string): Promise<Search | undefined> {
     const row = (
       await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(
-        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())",
         [id],
       )
     ).rows[0];
@@ -751,6 +751,89 @@ export class Searches {
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
     }
   }
+  private async verifyProcessing(s: Search) {
+    const rows = (
+      await this.state.pool.query(
+        `select u as unit,a.state as asset_state,a.last_error,(${VERIFIED_UNIT_SQL}) as verified
+         from requests r cross join lateral unnest(r.units) u
+         left join assets a on a.title=r.title and a.season=r.season and a.unit=u
+         where r.id=$1 order by u`,
+        [s.request],
+      )
+    ).rows as {
+      unit: number;
+      asset_state: string | null;
+      last_error: string | null;
+      verified: boolean;
+    }[];
+    const active = await this.state.pool.query(
+      `select 1 from acquisition_steps where request=$1 and state in (${ACTIVE_TRANSFER_SQL}) limit 1`,
+      [s.request],
+    );
+    const post = await this.state.pool.query(
+      "select 1 from post_transfers where request=$1 and state in ('pending','working','held') limit 1",
+      [s.request],
+    );
+    if (active.rowCount || post.rowCount)
+      return this.set(s, "processing", "Waiting for library verification.", 60, false);
+    const held = rows.filter((row) => row.asset_state === "held");
+    if (held.length) {
+      const detail = held
+        .map((row) => "#" + row.unit + (row.last_error ? " " + row.last_error : ""))
+        .join(", ");
+      return this.set(
+        s,
+        "review",
+        "Unit " + detail + " held. Use /retry or /results " + s.request.slice(0, 8) + ".",
+        86400,
+        true,
+      );
+    }
+    const missing = rows.filter((row) => !row.asset_state);
+    if (missing.length)
+      return this.set(
+        s,
+        "review",
+        "Unit " +
+          missing.map((row) => "#" + row.unit).join(", ") +
+          " missing from library. Use /results " +
+          s.request.slice(0, 8) +
+          ".",
+        86400,
+        true,
+      );
+    const unverified = rows.filter((row) => row.asset_state === "available" && !row.verified);
+    if (unverified.length)
+      return this.set(
+        s,
+        "review",
+        "Unit " +
+          unverified.map((row) => "#" + row.unit).join(", ") +
+          " available but verification failed. Use /results " +
+          s.request.slice(0, 8) +
+          ".",
+        86400,
+        true,
+      );
+    if (rows.length && rows.every((row) => row.verified)) {
+      await this.reconcile();
+      const phase = (
+        await this.state.pool.query("select phase from searches where request=$1", [s.request])
+      ).rows[0]?.phase;
+      if (phase === "complete") return;
+      if (!s.enabled)
+        return this.set(
+          s,
+          "review",
+          "Library verified. Enable acquisition with /acquire " +
+            s.request.slice(0, 8) +
+            " to complete.",
+          86400,
+          true,
+        );
+    }
+    return this.set(s, "processing", "Waiting for library verification.", 60, false);
+  }
   private async defer(id: string) {
     await this.state.pool.query(
       "update searches set due=greatest(due,now()+interval '15 seconds') where request=$1",
@@ -768,8 +851,6 @@ export class Searches {
       }
       const s = await this.current(id);
       if (!s) return;
-      if (!s.units.length)
-        return await this.set(s, "processing", "Waiting for library verification.", 0, false);
       if (s.expired)
         return await this.set(
           s,
@@ -777,6 +858,9 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
+      if (!s.units.length) return await this.verifyProcessing(s);
+      if (s.phase === "processing")
+        return await this.set(s, "searching", "Searching for remaining units.", 0, false);
       const staged = await client.query(
         "select 1 from acquisition_steps where request=$1 and state in ('preparing','predownloading','prestaged','prestop') limit 1",
         [id],
