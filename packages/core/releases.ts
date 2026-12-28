@@ -152,7 +152,7 @@ export async function scheduleUnits(
       }
     }
     const known = await db.query(
-      "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[])",
+      "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[]) order by unit",
       [t.id, season, candidates],
     );
     const assets = known.rows as ScheduledAsset[];
@@ -185,7 +185,7 @@ export async function scheduleUnits(
     [t.id, season, units, status],
   );
   const known = await db.query(
-    "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[])",
+    "select unit,state,last_error from assets where title=$1 and season=$2 and unit=any($3::int[]) order by unit",
     [t.id, season, units],
   );
   const assets = known.rows as ScheduledAsset[];

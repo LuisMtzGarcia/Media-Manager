@@ -14,6 +14,7 @@ class ScheduleDb {
   assets = new Map<string, { unit: number; state: string }>();
   searches = new Map<string, { request: string; enabled: boolean }>();
   events: { trace: string; code: string }[] = [];
+  queries: string[] = [];
   private nextRequest = 0;
 
   private ok(rows: unknown[] = [], rowCount = rows.length) {
@@ -26,6 +27,7 @@ class ScheduleDb {
 
   async query(sqlText: string, params: unknown[] = []) {
     const sql = sqlText.replace(/\s+/g, " ").trim();
+    this.queries.push(sql);
     const lower = sql.toLowerCase();
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3) on conflict do nothing")) {
       if (!this.follows.has(this.key(params)))
@@ -199,6 +201,18 @@ test("scheduleUnits creates a search for a newly inserted needs_source asset", a
   assert.equal(result.discover, true);
   assert.equal(db.searches.size, 1);
   assert.equal(db.searches.get(result.request as string)?.enabled, true);
+});
+
+test("scheduleUnits asset queries order units explicitly", async () => {
+  const db = new ScheduleDb();
+  await scheduleUnits(db as unknown as PoolClient, title, "local", 1, [1], true, false);
+  db.follows.set("absolute|1|1", { requested: [1], enabled: false });
+  await scheduleUnits(db as unknown as PoolClient, title, "local", 1, [1], true, false);
+  const assetQueries = db.queries.filter((sql) =>
+    sql.toLowerCase().startsWith("select unit,state"),
+  );
+  assert.equal(assetQueries.length, 2);
+  for (const sql of assetQueries) assert.match(sql, /order by unit\b/i);
 });
 
 test("scheduleUnits keeps available assets out of discovery and never enables acquisition", async () => {
