@@ -13,7 +13,7 @@ The lead uses `$agent-orchestrator`; delegate authorized execution through T3 to
 
 # Media Manager
 
-Read `docs/RESUME.md`, `docs/MILESTONES.md` and relevant `docs/REQUIREMENTS.md` sections; update recovery notes at verified steps and before lengthy operations. Use Conventional Commits locally, never push, verify staged paths, and keep credentials, runtime state, media and private logs out of git.
+Read `docs/RESUME.md`, `docs/MILESTONES.md` and relevant `docs/REQUIREMENTS.md` sections; update recovery notes at verified steps and before lengthy operations. Use Conventional Commits locally, never push, verify staged paths, and keep credentials, runtime state, media and private logs out of git. Commits and pull requests carry no AI co-author or attribution lines.
 
 Use strict TypeScript with pnpm and Nest: thin Controllers/Jobs, transactional Actions, replaceable Services, explicit Models. PostgreSQL owns state; Redis/BullMQ handles disposable delivery; design for redelivery and restart. Keep diagnostics bounded read-only and services private.
 

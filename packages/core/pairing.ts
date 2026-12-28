@@ -28,7 +28,7 @@ export async function pair(
       const id = u.message?.from?.id;
       if (!id || id <= 0 || !Number.isSafeInteger(id) || u.message?.from?.is_bot !== false) continue;
       const msg = authorizedUpdate(u, new Set([String(id)]));
-      if (msg?.text.trim() !== "/pair " + code) continue;
+      if (!msg || msg.forwarded || msg.text.trim() !== "/pair " + code) continue;
       return { id, offset };
     }
   }

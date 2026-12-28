@@ -1,6 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import type { State } from "./state";
-import { Requests } from "./requests";
+import { Requests, type Reply } from "./requests";
 import { storage } from "./diagnostics";
 import { Pipeline } from "./worker";
 import { log } from "./log";
@@ -10,11 +10,46 @@ export type Update = {
     text?: string;
     from?: { id: number; is_bot?: boolean };
     chat: { type: string; id: number };
+    forward_origin?: unknown;
+    forward_from?: unknown;
+    forward_from_chat?: unknown;
+    forward_from_message_id?: number;
+    forward_signature?: string;
+    forward_sender_name?: string;
+    forward_date?: number;
+    is_automatic_forward?: boolean;
   };
 };
-export interface Messenger {
-  send(actor: string, body: string): Promise<void>;
+export interface Sender {
+  send(actor: string, body: string, request?: string): Promise<void>;
+}
+export interface Messenger extends Sender {
   poll(offset: number): Promise<Update[]>;
+}
+export class TelegramConfigError extends Error {
+  constructor(
+    readonly setting: string,
+    readonly problem: string,
+  ) {
+    super("TELEGRAM_CONFIG");
+    this.name = "TelegramConfigError";
+  }
+  get plain() {
+    return "Telegram is not configured: " + this.setting + " " + this.problem + ".";
+  }
+}
+export type TelegramSettings = { token: string; users: Set<string>; pairedAfter: number };
+export function telegramSettings(env: NodeJS.ProcessEnv = process.env): TelegramSettings {
+  const token = (env.TELEGRAM_TOKEN ?? "").trim();
+  if (!token) throw new TelegramConfigError("TELEGRAM_TOKEN", "is missing");
+  if (!/^[1-9]\d{4,19}:[A-Za-z0-9_-]{25,100}$/.test(token))
+    throw new TelegramConfigError("TELEGRAM_TOKEN", "is not a valid bot token");
+  const rawUsers = (env.TELEGRAM_USERS ?? "").trim();
+  if (!rawUsers) throw new TelegramConfigError("TELEGRAM_USERS", "is missing");
+  const users = rawUsers.split(",").map((x) => x.trim());
+  if (users.some((x) => !/^\d+$/.test(x)))
+    throw new TelegramConfigError("TELEGRAM_USERS", "must be comma-separated numeric user ids");
+  return { token, users: new Set(users), pairedAfter: pairedAfter(env) };
 }
 export class Telegram implements Messenger {
   readonly allowed = new Set(
@@ -31,7 +66,7 @@ export class Telegram implements Messenger {
     method: "sendMessage" | "getUpdates" | "getMe" | "getWebhookInfo",
     data: object,
   ): Promise<T> {
-    if (!this.token) throw Error("TELEGRAM_CONFIG");
+    if (!this.token) throw new TelegramConfigError("TELEGRAM_TOKEN", "is missing");
     const res = await this.http("https://api.telegram.org/bot" + this.token + "/" + method, {
       method: "POST",
       redirect: "error",
@@ -45,14 +80,19 @@ export class Telegram implements Messenger {
       parameters?: { retry_after?: number };
     };
     if (!res.ok || !reply.ok) {
-      if (res.status === 429) await wait(Math.min(60, reply.parameters?.retry_after ?? 5) * 1000);
-      throw Error("TELEGRAM_HTTP");
+      if (res.status === 401)
+        throw new TelegramConfigError("TELEGRAM_TOKEN", "was rejected by Telegram");
+      const error = Error("TELEGRAM_HTTP") as Error & { retryAfter?: number; permanent?: boolean };
+      if (res.status === 429) error.retryAfter = Math.max(0, Number(reply.parameters?.retry_after ?? 5));
+      else if (res.status >= 400 && res.status < 500 && res.status !== 408) error.permanent = true;
+      throw error;
     }
     return reply.result;
   }
   async identify() {
     const me = await this.api<{ is_bot: boolean; username: string }>("getMe", {});
-    if (!me.is_bot || !/^[a-z0-9_]{5,32}$/i.test(me.username)) throw Error("TELEGRAM_CONFIG");
+    if (!me.is_bot || !/^[a-z0-9_]{5,32}$/i.test(me.username))
+      throw new TelegramConfigError("TELEGRAM_TOKEN", "is not a valid bot account");
     const hook = await this.api<{ url: string }>("getWebhookInfo", {});
     if (hook.url !== "") throw Error("WEBHOOK_ACTIVE");
     return me.username;
@@ -68,8 +108,35 @@ export class Telegram implements Messenger {
   async send(actor: string, text: string) {
     const id = actor.match(/^telegram:(\d+)$/)?.[1];
     if (!id || !this.allowed.has(id)) throw Error("DENIED");
-    await this.api("sendMessage", { chat_id: id, text: text.slice(0, 4000) });
+    for (const chunk of splitReply(text))
+      await this.api("sendMessage", { chat_id: id, text: chunk });
   }
+}
+export function splitReply(text: string, limit = 4000): string[] {
+  if (text.length <= limit) return [text];
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const newline = rest.lastIndexOf("\n", limit - 1);
+    let cut: number;
+    if (newline > 0) cut = newline + 1;
+    else {
+      const space = rest.lastIndexOf(" ", limit - 1);
+      cut = space > 0 ? space + 1 : limit;
+    }
+    if (cut > limit) cut = limit;
+    const request = rest.lastIndexOf("\nRequest ");
+    if (request > 0 && cut > request && request <= limit) cut = request;
+    if (cut > 0 && cut < rest.length) {
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) cut--;
+    }
+    if (cut <= 0) cut = 1;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest.length) chunks.push(rest);
+  return chunks;
 }
 export function authorizedUpdate(update: Update, ids: Set<string>) {
   const m = update.message;
@@ -82,73 +149,179 @@ export function authorizedUpdate(update: Update, ids: Set<string>) {
     !ids.has(String(m.from.id))
   )
     return null;
-  return { actor: "telegram:" + m.from.id, mid: String(update.update_id), text: m.text };
+  const forwarded = Boolean(
+    m.forward_origin ||
+      m.forward_from ||
+      m.forward_from_chat ||
+      m.forward_from_message_id !== undefined ||
+      m.forward_signature ||
+      m.forward_sender_name ||
+      m.forward_date !== undefined ||
+      m.is_automatic_forward,
+  );
+  return {
+    actor: "telegram:" + m.from.id,
+    mid: String(update.update_id),
+    text: m.text,
+    forwarded,
+  };
 }
-const MAX_REPLY_ATTEMPTS = 5;
 export type DeliveryOptions = {
   limit?: number;
-  maxAttempts?: number;
   now?: () => Date;
 };
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
 export async function deliverReplies(
   state: State,
-  bot: Messenger,
+  bot: Sender,
   options: DeliveryOptions = {},
 ) {
-  let clock = options.now;
-  if (!clock) {
+  const clock = options.now;
+  const now = async () => {
+    if (clock) return clock();
     const row = (await state.pool.query("select now() as now")).rows[0];
-    const at = new Date(row.now);
-    clock = () => at;
-  }
-  const now = clock;
-  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_REPLY_ATTEMPTS);
+    return new Date(row.now);
+  };
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
-  const due = await state.pool.query(
-    "select id from telegram_outbox where state='pending' and next_attempt<=$1 order by created,id limit $2",
-    [now(), limit],
-  );
-  for (const { id } of due.rows) {
-    try {
-      await state.tx(async (db) => {
-        const row = (
-          await db.query(
-            "select id,actor,body,attempts from telegram_outbox where id=$1 and state='pending' and next_attempt<=$2 for update skip locked",
-            [id, now()],
-          )
-        ).rows[0];
-        if (!row) return;
-        const attempts = Number(row.attempts) + 1;
+  let processed = 0;
+  while (processed < limit) {
+    const at = await now();
+    const due = await state.pool.query(
+      `select o.id from telegram_outbox o
+       where o.state='pending' and o.next_attempt<=$1 and (o.lease_until is null or o.lease_until<=$1)
+         and not exists (select 1 from telegram_outbox p where p.actor=o.actor and p.state='pending' and (p.created,p.id)<(o.created,o.id))
+       order by o.created,o.id limit $2`,
+      [at, limit - processed],
+    );
+    if (!due.rowCount) break;
+    let progress = false;
+    for (const { id } of due.rows) {
+      let claimed:
+        | {
+            id: string;
+            actor: string;
+            body: string;
+            attempts: number;
+            request?: string | null;
+            lease: string;
+          }
+        | undefined;
+      try {
+        claimed = await state.tx(async (db) => {
+          const row = (
+            await db.query(
+              `update telegram_outbox o set lease_until=$2::timestamptz+interval '2 minutes'
+               where o.id=$1 and o.state='pending' and o.next_attempt<=$2 and (o.lease_until is null or o.lease_until<=$2)
+                 and not exists (select 1 from telegram_outbox p where p.actor=o.actor and p.state='pending' and (p.created,p.id)<(o.created,o.id))
+               returning o.id,o.actor,o.body,o.attempts,o.request,o.lease_until::text as lease`,
+              [id, at],
+            )
+          ).rows[0];
+          return row;
+        });
+      } catch {
+        log("DELIVERY_FAILED", undefined, "messaging");
+        continue;
+      }
+      if (!claimed) continue;
+      processed++;
+      progress = true;
+      const attempts = Number(claimed.attempts) + 1;
+      try {
+        // Delivery is at-least-once: a crash after send but before the record commit can resend once.
+        await bot.send(claimed.actor, claimed.body, claimed.request ?? undefined);
+      } catch (error) {
+        const permanent =
+          error instanceof Error &&
+          ((error as { permanent?: boolean }).permanent === true ||
+            error.message === "DENIED" ||
+            error.message === "TELEGRAM_CONFIG");
+        const code =
+          error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+            ? error.message
+            : "DELIVERY_FAILED";
+        const retryAfter = (error as { retryAfter?: unknown } | null)?.retryAfter;
+        const delay =
+          typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0
+            ? retryAfter
+            : retrySeconds(attempts);
+        const current = await now();
+        const next = permanent ? current : new Date(current.getTime() + delay * 1000);
         try {
-          // Delivery is at-least-once: a crash after send but before this commit can resend.
-          await bot.send(row.actor, row.body);
-          await db.query(
-            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3 where id=$1",
-            [id, attempts, now()],
-          );
-        } catch (error) {
-          const terminal = attempts >= maxAttempts;
-          const code =
-            error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
-              ? error.message
-              : "DELIVERY_FAILED";
-          const next = new Date(now().getTime() + retrySeconds(attempts) * 1000);
-          await db.query(
-            "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5 where id=$1",
-            [id, attempts, terminal ? "failed" : "pending", code, next],
-          );
-          log(terminal ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
+          await state.tx(async (db) => {
+            await db.query(
+              "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1 and state='pending' and lease_until=$6::timestamptz",
+              [id, attempts, permanent ? "failed" : "pending", code, next, claimed.lease],
+            );
+          });
+        } catch {
+          log("DELIVERY_FAILED", undefined, "messaging");
         }
-      });
-    } catch {
-      log("DELIVERY_FAILED", undefined, "messaging");
+        log(permanent ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
+        continue;
+      }
+      try {
+        await state.tx(async (db) => {
+          await db.query(
+            "update telegram_outbox set state='sent',attempts=$2,last_error=null,sent_at=$3,lease_until=null where id=$1 and state='pending' and lease_until=$4::timestamptz",
+            [id, attempts, await now(), claimed.lease],
+          );
+        });
+      } catch {
+        log("DELIVERY_FAILED", undefined, "messaging");
+      }
     }
+    if (!progress) break;
   }
+}
+export function pairedAfter(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.TELEGRAM_PAIRED_AFTER;
+  if (raw === undefined || raw.trim() === "") return 0;
+  const value = raw.trim();
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw new TelegramConfigError("TELEGRAM_PAIRED_AFTER", "must be a non-negative integer");
+  return Number(value);
+}
+const HANDLER_ATTEMPTS = 3;
+function isDatabaseOutage(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string") {
+    if (/^(08|40|53|57|58)/.test(code)) return true;
+    if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EPIPE", "EAI_AGAIN"].includes(code))
+      return true;
+  }
+  return /connection terminated|connection refused|timeout expired|terminating connection|database system is|server closed the connection/i.test(
+    error.message,
+  );
+}
+async function persistReply(
+  state: State,
+  msg: { actor: string; mid: string },
+  updateId: number,
+  body: string,
+  mid = msg.mid,
+  failed = false,
+) {
+  // Persist the pending reply and acknowledge the offset in one transaction.
+  // The action and its cached reply already committed in Requests.handle, so a
+  // crash before this commit leaves the offset unchanged and replay is idempotent.
+  await state.tx(async (db) => {
+    if (failed) await db.query("insert into events(code,provider) values('MESSAGE_FAILED','messaging')");
+    await db.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
+      [msg.actor, mid, updateId, body],
+    );
+    await db.query(
+      "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
+      [updateId + 1],
+    );
+  });
+  if (failed) log("MESSAGE_FAILED", undefined, "messaging");
 }
 export async function consume(state: State, bot: Messenger, ids: Set<string>) {
   const last = Math.max(
-    Number(process.env.TELEGRAM_PAIRED_AFTER ?? 0),
+    pairedAfter(),
     Number(
       (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
         ?.pointer ?? 0,
@@ -159,30 +332,48 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
     if (!Number.isSafeInteger(update.update_id) || update.update_id < last) continue;
     const msg = authorizedUpdate(update, ids);
     if (msg) {
-      const disk = /storage/i.test(msg.text)
-        ? await storage
-            .verify()
-            .then((d) => Math.floor(d.free / 2 ** 30) + " GiB free")
-            .catch(() => undefined)
-        : undefined;
-      const reply =
-        msg.text.length <= 500
-          ? await requests.handle(msg.actor, msg.mid, msg.text, disk)
-          : { text: "Please use 500 characters or fewer." };
+      if (msg.forwarded) {
+        await persistReply(
+          state,
+          msg,
+          update.update_id,
+          "Forwarded messages are ignored. Send commands directly to this bot.",
+        );
+        continue;
+      }
+      let reply: Reply | undefined;
+      for (let attempt = 1; attempt <= HANDLER_ATTEMPTS; attempt++) {
+        try {
+          const disk = /storage/i.test(msg.text)
+            ? await storage
+                .verify()
+                .then((d) => Math.floor(d.free / 2 ** 30) + " GiB free")
+                .catch(() => undefined)
+            : undefined;
+          reply =
+            msg.text.length <= 500
+              ? await requests.handle(msg.actor, msg.mid, msg.text, disk)
+              : { text: "Please use 500 characters or fewer." };
+          break;
+        } catch (error) {
+          if (isDatabaseOutage(error)) throw error;
+          if (attempt === HANDLER_ATTEMPTS) {
+            await persistReply(
+              state,
+              msg,
+              update.update_id,
+              "Something went wrong handling that message. Please try again.",
+              msg.mid + ":error",
+              true,
+            );
+            reply = undefined;
+            break;
+          }
+        }
+      }
+      if (!reply) continue;
       const body = reply.text + (reply.request ? "\nRequest " + reply.request : "");
-      // Persist the pending reply and acknowledge the offset in one transaction.
-      // The action and its cached reply already committed in Requests.handle, so a
-      // crash before this commit leaves the offset unchanged and replay is idempotent.
-      await state.tx(async (db) => {
-        await db.query(
-          "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,$3,$4,date_trunc('milliseconds',now())) on conflict(actor,mid) do nothing",
-          [msg.actor, msg.mid, update.update_id, body],
-        );
-        await db.query(
-          "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
-          [update.update_id + 1],
-        );
-      });
+      await persistReply(state, msg, update.update_id, body);
     } else
       await state.pool.query(
         "insert into offsets values('telegram',$1) on conflict(channel) do update set pointer=greatest(offsets.pointer,excluded.pointer)",
@@ -193,12 +384,28 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
   await deliverReplies(state, bot);
 }
 export async function listen(state: State, bot = new Telegram()) {
-  if (!process.env.TELEGRAM_TOKEN || !bot.allowed.size) throw Error("TELEGRAM_CONFIG");
+  try {
+    telegramSettings();
+  } catch (error) {
+    if (error instanceof TelegramConfigError) console.error(error.plain);
+    throw error;
+  }
+  if (!bot.allowed.size) {
+    const error = new TelegramConfigError("TELEGRAM_USERS", "is missing");
+    console.error(error.plain);
+    throw error;
+  }
   const client = await state.pool.connect();
   try {
     if (!(await client.query("select pg_try_advisory_lock(772087) ok")).rows[0].ok)
       throw Error("BOT_ACTIVE");
-    const username = await bot.identify();
+    let username: string;
+    try {
+      username = await bot.identify();
+    } catch (error) {
+      if (error instanceof TelegramConfigError) console.error(error.plain);
+      throw error;
+    }
     console.log(
       "Connected to @" + username + ". Send /help in your private chat. Keep this window open.",
     );
