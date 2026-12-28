@@ -11,7 +11,7 @@ References below point to [requirements](REQUIREMENTS.md) and [milestones](MILES
 | SET | §§2,5–7,20 M00–05 | Clean start with documented bundled versions, installed dependencies, isolated PG migrations twice, build/check/lint/offline suite, local health and stop/cleanup | Partial (isolated setup, offline suite, PG x2 and cleanup recorded; final candidate not rerun) |
 | F1 | §§8,10,12–13 M22,25,26,28,30–32 | Conventional movie on 1337x, request through selection, rights, review, transfer, verified video, publish and scan. Preserve pending subtitle work. | Pass (isolated video suite) |
 | F2 | §§8,10,12–13 M24–26,28,29 | Anime movie, 1337x miss followed by Nyaa. No unrelated or duplicate transfer. Japanese audio required. | Pass (isolated video suite) |
-| T1 | §§8–10,12–13 M16,25,28,32–33 | Explicit few episodes, then whole season. Stable IDs/bytes, reused existing episodes, missing-only transfer set. No next season. | Fail (production SELECTION_NOT_CONFIRMED on final season-pack episode) |
+| T1 | §§8–10,12–13 M16,25,28,32–33 | Explicit few episodes, then whole season. Stable IDs/bytes, reused existing episodes, missing-only transfer set. No next season. | Pass (isolated video suite) |
 | T2 | §§5,9–10,12 M16,29,33 | Weekly 1337x title, new release after follow, missed interval and repeated overlapping polls, one effective acquisition/import, gated without standing authorization. | Pass (isolated video suite) |
 | C1 | §§8–11 M10–11,23,27–28 | Complete series. Correct issue set, run and distinct books, verify availability. | Partial (isolated flow test present; no recorded pass) |
 | C2 | §§5,8–11 M16,23,29 | Ongoing series, initial sample/continuation, one new issue and no duplicate on replay. | Partial (simulated one-issue acquisition and standing-source check recorded; no complete ongoing-series library flow) |
@@ -45,7 +45,7 @@ These observations explain which parts can already be reproduced on the earlier 
 
 ## Video flow acceptance
 
-On 28 December 2026 the isolated `Video` library suite ran twice through `scripts/readiness-libraries.ps1 -Library Jellyfin -Suite Video` on branch `t3/video-flow-acceptance-tests` based on `165d378`. Each run used a private Jellyfin with an empty profile, disposable PostgreSQL with migrations applied twice, generated clips, and fake qBittorrent and provider HTTP at the network boundary. F1, F2 and T2 passed; T1 failed on a production season-pack selection bug. See [local video evidence](LOCAL-VIDEO-EVIDENCE.md) for IDs, counts, transfers and the T1 finding.
+On 28 December 2026 the isolated `Video` library suite ran twice through `scripts/readiness-libraries.ps1 -Library Jellyfin -Suite Video` on branch `t3/track-explicit-pack-selections` based on `ad251e1` plus acceptance suite `8cdb391`, after the season-pack selection fix. Each run used a private Jellyfin with an empty profile, disposable PostgreSQL with migrations applied twice, generated clips, and fake qBittorrent and provider HTTP at the network boundary. Both runs passed F1, F2, T1 and T2 (4 passed, 0 failed, exit 0), and the parent Jellyfin inventory ran with 7 items (2 movies, 5 episodes, 7 unique IDs, same IDs on rescan). The T1 fix stores the app's own episode selections in `season_pack_selections` instead of inferring them from qBittorrent priorities, serializes selection per torrent hash, and keeps a legacy priority fallback for torrents with no stored selection. See [local video evidence](LOCAL-VIDEO-EVIDENCE.md) for IDs, counts, transfers and the T1 finding.
 
 ## Live metadata only
 

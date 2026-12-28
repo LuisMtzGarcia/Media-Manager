@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { open, lstat, readFile } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
+import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
 import { releases } from "./listings";
@@ -368,24 +369,55 @@ export function selectPack(files: { name: string; index: number; size: number }[
       .join("|"),
   };
 }
-export function explicitPackSelection(
-  files: readonly { index: number; priority?: number }[],
-  allowed: readonly number[],
+export async function recordedPackSelections(db: Pick<PoolClient, "query">, hash: string) {
+  const result = await db.query(
+    "select file_index from season_pack_selections where hash=$1 order by file_index",
+    [hash],
+  );
+  return (result.rows as { file_index: number | string }[]).map((row) => Number(row.file_index));
+}
+export async function rememberPackSelections(
+  db: Pick<PoolClient, "query">,
+  hash: string,
+  indexes: readonly number[],
 ) {
-  // qBittorrent gives every newly added file priority 1. That default is not
-  // an explicit selection; only a non-default priority state can be prior work.
-  if (!files.length || files.every((file) => (file.priority ?? 0) > 0)) return [];
+  const unique = [...new Set(indexes.filter((index) => Number.isSafeInteger(index) && index >= 0))];
+  if (!unique.length) return;
+  await db.query(
+    `insert into season_pack_selections(hash,file_index)
+     select $1::text, unnest($2::int[])
+     on conflict (hash,file_index) do nothing`,
+    [hash, unique],
+  );
+}
+export function explicitPackSelection(
+  files: readonly { index: number; priority?: number; progress?: number }[],
+  allowed: readonly number[],
+  recorded?: readonly number[],
+) {
+  // Stored selections are authoritative: the app knows which files it chose.
+  // Priorities are only a legacy fallback for torrents with no stored record.
+  if (recorded !== undefined)
+    return [...new Set(recorded.filter((index) => allowed.includes(index)))].sort((a, b) => a - b);
+  if (!files.length) return [];
+  if (files.every((file) => (file.priority ?? 0) > 0)) {
+    // qBittorrent gives every newly added file priority 1. That default is not
+    // an explicit selection unless bytes have already moved (legacy in-progress).
+    if (!files.some((file) => (file.progress ?? 0) > 0)) return [];
+    return [...new Set(allowed)].sort((a, b) => a - b);
+  }
   return files
     .filter((file) => (file.priority ?? 0) > 0 && allowed.includes(file.index))
     .map((file) => file.index)
     .sort((a, b) => a - b);
 }
 export function accumulatePack(
-  files: { index: number; priority?: number }[],
+  files: { index: number; priority?: number; progress?: number }[],
   allowed: readonly number[],
   requested: readonly number[],
+  recorded?: readonly number[],
 ) {
-  const active = explicitPackSelection(files, allowed);
+  const active = explicitPackSelection(files, allowed, recorded);
   return [...new Set([...active, ...requested])].sort((a, b) => a - b);
 }
 const QBIT_ORIGIN = "http://127.0.0.1:8081";

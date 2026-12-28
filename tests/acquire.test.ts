@@ -787,14 +787,50 @@ function seasonPackAcquisition(
   starts: number[][],
   calls: string[],
   marks: unknown[][],
+  options: {
+    selections?: Map<string, Set<number>>;
+    managedError?: string;
+    onStart?: (wanted: number[]) => void;
+  } = {},
 ) {
   let state = torrentState;
+  const selections = options.selections ?? new Map<string, Set<number>>();
+  const query = async (sql: string, params: unknown[] = []) => {
+    const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return { rows: indexes.map((file_index) => ({ file_index })), rowCount: indexes.length };
+    }
+    if (
+      low.startsWith(
+        "insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])",
+      )
+    ) {
+      const hash = String(params[0]);
+      const existing = selections.get(hash) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      selections.set(hash, existing);
+      return { rows: [], rowCount: 1 };
+    }
+    marks.push([sql, params]);
+    return { rows: [], rowCount: 1 };
+  };
+  let lock = Promise.resolve();
   const stateObject = {
-    pool: {
-      query: async (sql: string, params: unknown[]) => {
-        marks.push([sql, params]);
-        return { rows: [], rowCount: 1 };
-      },
+    pool: { query },
+    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
+      const previous = lock;
+      let release!: () => void;
+      lock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await fn({ query });
+      } finally {
+        release();
+      }
     },
   } as unknown as State;
   const storage = {
@@ -804,6 +840,7 @@ function seasonPackAcquisition(
   const qb = {
     managed: async () => {
       calls.push("managed");
+      if (options.managedError) throw Error(options.managedError);
       return { t: { state }, files: structuredClone(files) };
     },
     stage: async () => {
@@ -817,6 +854,7 @@ function seasonPackAcquisition(
       calls.push("start");
       starts.push([...wanted]);
       state = "downloading";
+      options.onStart?.(wanted);
     },
     selection: async () => {
       calls.push("selection");
@@ -833,6 +871,100 @@ function seasonPackFiles(): TorrentFile[] {
     priority: 0,
     progress: 0,
   }));
+}
+
+function seasonPackHarness(
+  _hash: string,
+  initial: TorrentFile[],
+  options: {
+    state?: string;
+    selections?: Map<string, Set<number>>;
+    managedError?: string;
+  } = {},
+) {
+  const files = structuredClone(initial);
+  let state = options.state ?? "stoppedUP";
+  const selections = options.selections ?? new Map<string, Set<number>>();
+  const calls: string[] = [];
+  const starts: number[][] = [];
+  const query = async (sql: string, params: unknown[] = []) => {
+    const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return { rows: indexes.map((file_index) => ({ file_index })), rowCount: indexes.length };
+    }
+    if (
+      low.startsWith(
+        "insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])",
+      )
+    ) {
+      const existing = selections.get(String(params[0])) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      selections.set(String(params[0]), existing);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 1 };
+  };
+  let lock = Promise.resolve();
+  const stateObject = {
+    pool: { query },
+    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
+      const previous = lock;
+      let release!: () => void;
+      lock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await fn({ query });
+      } finally {
+        release();
+      }
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+    publishLarge: async () => {
+      throw Error("PUBLISH_SENTINEL");
+    },
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      if (options.managedError) throw Error(options.managedError);
+      return { t: { state }, files: structuredClone(files) };
+    },
+    stage: async () => {
+      calls.push("stage");
+    },
+    stop: async () => {
+      calls.push("stop");
+      state = "stoppedDL";
+    },
+    start: async (_storage: unknown, _hash: unknown, wanted: number[]) => {
+      calls.push("start");
+      starts.push([...wanted]);
+      for (const file of files) file.priority = wanted.includes(file.index) ? 1 : 0;
+      state = "downloading";
+    },
+    selection: async () => {
+      calls.push("selection");
+    },
+  } as unknown as QBittorrent;
+  return {
+    files,
+    selections,
+    calls,
+    starts,
+    stateObject,
+    storage,
+    qb,
+    setState(next: string) {
+      state = next;
+    },
+  };
 }
 
 test("season pack acquisition requests only the mapped episode and accumulates episodes on the same hash", async () => {
@@ -945,6 +1077,217 @@ test("season pack acquisition rejects missing and ambiguous episodes before sele
     assert.deepEqual(calls, ["managed"]);
     assert.equal(marks.length, 0);
   }
+});
+
+test("season pack selections survive restart and all-priority-one completion", async () => {
+  const hash = "1".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: 1,
+      progress: index === 0 || index === 2 ? 1 : index === 1 ? 0.5 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 1, 2, 3])]]);
+  const harness = seasonPackHarness(hash, files, { state: "downloading", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(2, 1, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+  assert.deepEqual(harness.starts, []);
+  assert.deepEqual(harness.calls, ["managed"]);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+});
+
+test("concurrent episode requests accumulate selections without deselecting each other", async () => {
+  const hash = "2".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 || index === 2 ? 1 : 0,
+      progress: index === 0 || index === 2 ? 1 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 2])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedDL", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const second = seasonPackRule(2, 1, files, hash);
+  const fourth = seasonPackRule(4, 3, files, hash);
+  const results = await Promise.all([
+    acquisition.transfer(seasonPackJob(second), async () => true),
+    acquisition.transfer(seasonPackJob(fourth), async () => true),
+  ]);
+  assert.deepEqual(results, ["pending", "pending"]);
+  assert.equal(harness.starts.length, 1);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+  assert.equal(await acquisition.transfer(seasonPackJob(second), async () => true), "pending");
+  assert.equal(await acquisition.transfer(seasonPackJob(fourth), async () => true), "pending");
+  assert.deepEqual(harness.starts.at(-1), [0, 1, 2, 3]);
+  assert.ok(harness.files.every((file) => file.priority === 1));
+});
+
+test("owner-added unmanaged pack is refused without changing priorities", async () => {
+  const hash = "3".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file) => ({ ...file, priority: 1 }));
+  const harness = seasonPackHarness(hash, files, { managedError: "UNMANAGED_TORRENT" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(2, 1, files, hash);
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(rule), async () => true),
+    /UNMANAGED_TORRENT/,
+  );
+  assert.deepEqual(harness.calls, ["managed"]);
+  assert.ok(harness.files.every((file) => file.priority === 1));
+  assert.equal(harness.selections.size, 0);
+});
+
+test("season pack extras and samples stay unselected and unrecorded", async () => {
+  const hash = "4".repeat(40);
+  const files: TorrentFile[] = [
+    ...seasonPackFiles()
+      .slice(0, 2)
+      .map((file) => ({ ...file, priority: 1 })),
+    {
+      name: "Season 01/Harbor.Lights.S01E01.sample.mkv",
+      index: 2,
+      size: 10,
+      priority: 1,
+      progress: 0,
+    },
+    {
+      name: "Extras/Harbor.Lights.featurette.mkv",
+      index: 3,
+      size: 20,
+      priority: 1,
+      progress: 0,
+    },
+  ];
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(1, 0, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+  assert.deepEqual(harness.starts, [[0]]);
+  assert.deepEqual([...harness.selections.get(hash)!], [0]);
+  assert.deepEqual(
+    harness.files.map((file) => file.priority),
+    [1, 0, 0, 0],
+  );
+});
+
+test("recorded season pack selection still fails closed on wrong priorities or missing files", async () => {
+  const hash = "5".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 2)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 ? 1 : 0,
+      progress: 1,
+    }));
+  const selections = new Map([[hash, new Set([0, 1])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(seasonPackRule(2, 1, files, hash)), async () => true),
+    /SELECTION_NOT_CONFIRMED/,
+  );
+  assert.deepEqual(harness.calls, ["managed"]);
+  const missing = seasonPackFiles().slice(0, 1);
+  const missingHarness = seasonPackHarness(hash, missing, { state: "stoppedUP" });
+  const missingAcquisition = new Acquisition(
+    missingHarness.stateObject,
+    missingHarness.storage,
+    missingHarness.qb,
+  );
+  await assert.rejects(
+    missingAcquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 0, missing, hash)),
+      async () => true,
+    ),
+    /EPISODE_MISSING/,
+  );
+  assert.deepEqual(missingHarness.calls, ["managed"]);
+  const wrong = seasonPackHarness(hash, files, { state: "stoppedUP", selections });
+  const wrongAcquisition = new Acquisition(wrong.stateObject, wrong.storage, wrong.qb);
+  await assert.rejects(
+    wrongAcquisition.transfer(seasonPackJob(seasonPackRule(2, 0, files, hash)), async () => true),
+    /BAD_MANIFEST/,
+  );
+  assert.deepEqual(wrong.calls, ["managed"]);
+});
+
+test("legacy in-progress season pack with no stored selection adopts priorities", async () => {
+  const hash = "6".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 3)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 ? 1 : 0,
+      progress: index === 0 ? 1 : 0,
+    }));
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  assert.equal(
+    await acquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 1, files, hash)),
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.deepEqual(harness.starts, [[0, 1]]);
+  assert.deepEqual([...harness.selections.get(hash)!].sort((a, b) => a - b), [0, 1]);
+  const allFiles = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: 1,
+      progress: index === 0 ? 1 : index === 1 ? 0.5 : 0,
+    }));
+  const allHarness = seasonPackHarness(hash, allFiles, { state: "downloading" });
+  const allAcquisition = new Acquisition(
+    allHarness.stateObject,
+    allHarness.storage,
+    allHarness.qb,
+  );
+  assert.equal(
+    await allAcquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 1, allFiles, hash)),
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.deepEqual(allHarness.starts, []);
+  assert.deepEqual([...allHarness.selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+});
+
+test("episode completion after another failure preserves recorded selections", async () => {
+  const hash = "7".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 || index === 2 ? 1 : 0,
+      progress: index === 0 || index === 2 ? 1 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 2])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedDL", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const second = seasonPackRule(2, 1, files, hash);
+  const fourth = seasonPackRule(4, 3, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(second), async () => true), "pending");
+  assert.deepEqual(harness.starts, [[0, 1, 2]]);
+  harness.setState("stoppedDL");
+  harness.files[1].progress = 0;
+  assert.equal(await acquisition.transfer(seasonPackJob(fourth), async () => true), "pending");
+  assert.deepEqual(harness.starts.at(-1), [0, 1, 2, 3]);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+  harness.setState("stoppedUP");
+  harness.files[3].progress = 1;
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(fourth), async () => true),
+    /PUBLISH_SENTINEL/,
+  );
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
 });
 
 test("completed torrent rejects unconfirmed selection or wrong manifest before stopping and binding", async () => {

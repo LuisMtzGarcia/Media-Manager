@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
-import { authorizedBook, accumulatePack, PixelDrain, QBittorrent, selectPack } from "./transfer";
+import {
+  authorizedBook,
+  accumulatePack,
+  PixelDrain,
+  QBittorrent,
+  recordedPackSelections,
+  rememberPackSelections,
+  selectPack,
+} from "./transfer";
 import { ACTIVE_TRANSFER_SQL, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
@@ -133,6 +141,20 @@ export class Acquisition implements Transport {
     const selected = job.rule;
     if (isBookPlan(selected)) throw Error("BAD_MANIFEST");
     const g = selected;
+    if (g.kind === "tv" || g.kind === "anime") {
+      return this.state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [v.hash]);
+        return this.torrentLocked(job, v, g, active);
+      });
+    }
+    return this.torrentLocked(job, v, g, active);
+  }
+  private async torrentLocked(
+    job: Job,
+    v: Extract<Grant["via"], { type: "torrent" }>,
+    g: Grant,
+    active: () => Promise<boolean>,
+  ) {
     const existing = await this.qb.managed(this.storage, v.hash).catch((e) => {
       if (e.message === "TORRENT_MISSING") return null;
       throw e;
@@ -171,10 +193,12 @@ export class Acquisition implements Transport {
       const file = files.find((item) => item.index === pick.index);
       if (!file) throw Error("BAD_MANIFEST");
       target = { ...file, path: pick.path };
+      const recorded = await recordedPackSelections(this.state.pool, v.hash);
       wanted = accumulatePack(
         files,
         episodes.map((episode) => episode.index),
         [pick.index],
+        recorded.length ? recorded : undefined,
       );
       selectPack(files, wanted);
     } else {
@@ -191,6 +215,7 @@ export class Acquisition implements Transport {
     const bytes = Math.floor((target.progress ?? 0) * target.size);
     if (target.progress === 1) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
+      if (episodes) await rememberPackSelections(this.state.pool, v.hash, wanted);
       const wantedComplete = wanted.every((index) => {
         const file = files.find((item) => item.index === index);
         return file?.progress === 1;
@@ -204,6 +229,7 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
+    if (episodes) await rememberPackSelections(this.state.pool, v.hash, wanted);
     if (t.state === "stoppedDL" || t.state === "stoppedUP") {
       if (!(await active())) throw Error("SEARCH_CHANGED");
       if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;

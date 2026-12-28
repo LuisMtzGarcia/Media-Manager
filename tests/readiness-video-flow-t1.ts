@@ -238,11 +238,11 @@ export async function runT1() {
       throw settleError;
     }
     assert.deepEqual(
-      fake.transfers.map((entry) => entry.name),
+      fake.transfers.map((entry) => entry.name).sort(),
       [
         "Copper Valley S01E01.mkv",
-        "Copper Valley S01E03.mkv",
         "Copper Valley S01E02.mkv",
+        "Copper Valley S01E03.mkv",
         "Copper Valley S01E04.mkv",
       ],
     );

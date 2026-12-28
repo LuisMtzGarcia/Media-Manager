@@ -8,11 +8,11 @@ All observations below are synthetic. They used a disposable PostgreSQL cluster 
 $master = Join-Path $HOME 'Documents\ChatGPT\Media Manager'
 . "$master/scripts/env.ps1"
 pnpm.cmd run build
-node.exe --test tests/readiness-runner.test.cjs tests/readiness-library-guard.test.cjs
+node.exe --test tests/readiness-runner.test.cjs tests/readiness-library-guard.test.cjs tests/readiness-worker.test.cjs
 & "$master/.tools/pwsh/pwsh.exe" -NoProfile -NonInteractive -File ./scripts/readiness-libraries.ps1 -BundleRoot $master -Library Jellyfin -Suite Video
 ```
 
-Latest runs: 28 December 2026 on branch `t3/video-flow-acceptance-tests` based on `165d378`. Guards passed 6/6 with exit 0. Two suite runs each applied migrations twice and produced the same result: F1 pass, F2 pass, T1 fail finding, T2 pass (3 passed, 1 failed). The launcher exited 1 and reported `Jellyfin child stopped and owned sandbox removed` both times. The parent inventory did not run because the child failed on T1.
+Latest runs: 28 December 2026 on branch `t3/track-explicit-pack-selections` based on `ad251e1` plus acceptance suite `8cdb391`, after the season-pack selection fix. Guards passed 9/9 with exit 0. Two suite runs each applied migrations twice and produced the same result: F1 pass, F2 pass, T1 pass, T2 pass (4 passed, 0 failed). The launcher exited 0 and reported `Jellyfin child stopped and owned sandbox removed` both times. The parent inventory ran with 7 items (2 movies, 5 episodes, 7 unique IDs, same IDs on rescan).
 
 ## F1
 
@@ -26,13 +26,13 @@ Production discovery queried 1337x first (`prowlarrAt=1`), rejected the wrong-ye
 
 A second anime film with an English-audio clip and valid subtitle evidence was approved and transferred, then refused by production `prepare` with `AUDIO_REVIEW`. Its acquisition step ended `failed`, the asset stayed `needs_source`, no source row was bound, and Jellyfin contained no item for it.
 
-## T1 and failing finding
+## T1 and fixed finding
 
 Episodes 1 and 3 were requested explicitly, approved, acquired, transferred and imported. The whole-season request scheduled only `[2, 4]`. The fake qBittorrent recorded transfers for E01 and E03 first, then only E02 and E04; E01 and E03 asset IDs, hashes and Jellyfin IDs stayed unchanged, and no season 2 request, asset or follow was created.
 
-Production then failed the final missing episode. After E04 was selected, the fake client showed all four files with priority 1. On the next poll for E02, `explicitPackSelection` in `packages/core/transfer.ts:367-378` treated the all-priority-1 state as the qBittorrent default and returned `[]`. `accumulatePack` at `packages/core/transfer.ts:379-386` therefore returned only `[1]`, `selectPack` marked E01/E03/E04 unwanted, and `Acquisition.torrent` at `packages/core/acquire.ts:176-179` threw `SELECTION_NOT_CONFIRMED` after the E02 bytes had already been transferred and the torrent stopped. The E02 asset remained `needs_source` with no source row or Jellyfin item. E04 bound and imported.
+The baseline reproduced the production failure: after E04 was selected, the fake client showed all four files with priority 1. On the next poll for E02, `explicitPackSelection` treated the all-priority-1 state as the qBittorrent default and returned `[]`, so `accumulatePack` returned only `[1]` and `Acquisition.torrent` threw `SELECTION_NOT_CONFIRMED` after the E02 bytes had already transferred. E02 stayed `needs_source`; E04 bound and imported.
 
-Minimal fix: persist the selected episode indexes (the existing `season_pack_selections` table used by `Staging`) and use them in `Acquisition.torrent` instead of inferring prior selection from qBittorrent priorities, or treat an all-priority-1 completed episode selection as all episode indexes when `target.progress === 1`. Production code was not edited.
+The fix records the app's own episode selections in `season_pack_selections` and treats them as authoritative in `Acquisition.torrent`, serializes selection per torrent hash with an advisory lock, and keeps a priority fallback only for legacy torrents with no stored selection. On both final runs T1 passed: all four episodes imported, E01/E03 IDs and hashes stayed unchanged, and season 2 stayed empty. Transfer order is not fixed by the suite (observed E01, E03, E04, E02).
 
 ## T2
 
@@ -42,4 +42,4 @@ Production 1337x discovery persisted the new release in review with zero transfe
 
 ## Cleanup and limits
 
-Each run stopped its private Jellyfin child, removed its owned sandbox, stopped the disposable PostgreSQL cluster and removed its temporary directory. No live service, database, queue, provider, download or Telegram was used. Physical playback, Dolby Vision, real 1337x/Nyaa/qBittorrent/Jellyfin behavior, speech recognition, translation quality and the T1 production fix remain unproven.
+Each run stopped its private Jellyfin child, removed its owned sandbox, stopped the disposable PostgreSQL cluster and removed its temporary directory. No live service, database, queue, provider, download or Telegram was used. Physical playback, Dolby Vision, real 1337x/Nyaa/qBittorrent/Jellyfin behavior, speech recognition and translation quality remain unproven; the T1 fix is verified only in the isolated suite.

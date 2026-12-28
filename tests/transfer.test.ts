@@ -159,14 +159,16 @@ test("pack traversal and executable rejection, exact selection and ranking polic
     ),
     [0, 1],
   );
-  assert.deepEqual(
-    accumulatePack(
-      pack.map((file) => ({ ...file, priority: 1 })),
-      [0, 1, 2],
-      [1],
-    ),
-    [1],
-  );
+  const allSelected = pack.map((file) => ({ ...file, priority: 1 }));
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1]), [1]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], [0, 2]), [0, 1, 2]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], [0, 3]), [0, 1]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], []), [1]);
+  const inProgress = allSelected.map((file, index) => ({
+    ...file,
+    progress: index === 0 ? 0.5 : 0,
+  }));
+  assert.deepEqual(accumulatePack(inProgress, [0, 1, 2], [1]), [0, 1, 2]);
   assert.throws(() => selectPack(pack, [0, -1]), /BAD_SELECTION/);
   assert.throws(() => selectPack(pack, [0, 0]), /BAD_SELECTION/);
   const longLeaf =
