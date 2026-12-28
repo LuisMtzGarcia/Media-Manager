@@ -12,6 +12,7 @@ import { enrich, artwork } from "../../packages/core/providers";
 import { Telegram, listen } from "../../packages/core/telegram";
 import { mcp } from "./mcp";
 import { serve } from "./api";
+import { webChatCommand } from "./web-chat";
 import { Diagnostics } from "../../packages/core/diagnostics";
 import { LocalAI } from "../../packages/core/ai";
 import { log } from "../../packages/core/log";
@@ -114,6 +115,7 @@ class Command {
         return "Ready";
       }
       if (verb === "telegram") return await listen(state);
+      if (verb === "web-chat") return await webChatCommand(state, args);
       if (verb === "storage") return new Storage().verify();
       if (verb === "dv")
         return JSON.stringify(await dvCommand(new DvJobs(state, new Storage()), args), null, 2);

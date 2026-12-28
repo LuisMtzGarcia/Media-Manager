@@ -60,6 +60,11 @@ class TelegramControlsMemory {
       this.trustedTouched = true;
       throw Error("TRUSTED_SOURCES_TOUCHED");
     }
+    if (low.startsWith("select 1 from owner_channels")) {
+      const actor = String(p[0]);
+      const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
+      return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
+    }
     if (low.startsWith("select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year")) {
       const [actor, pattern] = [String(p[0]), String(p[1])];
       const prefix = pattern.endsWith("%") ? pattern.slice(0, -1) : pattern;

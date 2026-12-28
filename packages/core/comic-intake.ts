@@ -360,6 +360,13 @@ export async function queueIntakeMessage(db: PoolClient, actor: string, mid: str
       "insert into actor_notices(actor,mid,body) values($1,$2,$3) on conflict(actor,mid) do nothing",
       [actor, mid, body],
     );
+    return;
+  }
+  if (actor.startsWith("web:")) {
+    await db.query(
+      "insert into web_outbox(actor,mid,direction,body,state,next_attempt) values($1,$2,'out',$3,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
+      [actor, mid, body],
+    );
   }
 }
 type IntakeChoiceRow = {
@@ -456,6 +463,10 @@ export async function holdIntakeQuestions(db: PoolClient, actor: string): Promis
         "delete from actor_notices where actor=$1 and mid=$2 and delivered is null",
         [actor, row.mid],
       );
+      await db.query(
+        "delete from web_outbox where actor=$1 and mid=$2 and direction='out' and state='pending'",
+        [actor, row.mid],
+      );
     }
     await db.query("update comic_intake_questions set asked_at=null where intake_id=$1", [
       row.intake_id,
@@ -479,9 +490,12 @@ export async function lastDeliveredIntakeQuestion(
   );
   if (!any.rowCount) return;
   const local = actor === "local";
+  const web = actor.startsWith("web:");
   const delivery = local
     ? "(select n.delivered from actor_notices n where n.actor=q.actor and n.mid=q.mid and n.delivered is not null)"
-    : "(select o.sent_at from telegram_outbox o where o.actor=q.actor and o.mid=q.mid and o.state='sent')";
+    : web
+      ? "(select o.sent_at from web_outbox o where o.actor=q.actor and o.mid=q.mid and o.direction='out' and o.state='sent')"
+      : "(select o.sent_at from telegram_outbox o where o.actor=q.actor and o.mid=q.mid and o.state='sent')";
   const rows = (
     await db.query(
       `select q.intake_id,q.actor,q.mid,i.title_text,${delivery} as delivered_at

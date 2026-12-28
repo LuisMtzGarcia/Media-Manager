@@ -144,6 +144,18 @@ async function catalogDelivery(db: PoolClient, actor: string, ctx: Context) {
       return { pending: true };
     }
   }
+  if (actor.startsWith("web:") && ctx.choicesMid) {
+    const row = (
+      await db.query(
+        "select state,sent_at from web_outbox where actor=$1 and mid=$2 and direction='out'",
+        [actor, ctx.choicesMid],
+      )
+    ).rows[0] as { state: string; sent_at: Date | string | null } | undefined;
+    if (row) {
+      if (row.state === "sent" && row.sent_at) return { at: new Date(row.sent_at), pending: false };
+      return { pending: true };
+    }
+  }
   return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
 }
 async function currentQuestion(

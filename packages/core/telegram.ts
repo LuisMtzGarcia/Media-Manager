@@ -4,6 +4,7 @@ import { Requests, type Reply } from "./requests";
 import { storage } from "./diagnostics";
 import { Pipeline } from "./worker";
 import { log } from "./log";
+import { ensureTelegramOwner } from "./owner-channels";
 export type Update = {
   update_id: number;
   message?: {
@@ -359,6 +360,7 @@ export async function consume(state: State, bot: Messenger, ids: Set<string>) {
     if (!Number.isSafeInteger(update.update_id) || update.update_id < last) continue;
     const msg = authorizedUpdate(update, ids);
     if (msg) {
+      await ensureTelegramOwner(state.pool, msg.actor);
       if (msg.forwarded) {
         await persistReply(
           state,

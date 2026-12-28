@@ -346,6 +346,11 @@ class MemoryDB {
       return low.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
     if (low.startsWith("select filename from assets where (id=$1 or hash=$2)"))
       return this.ok([], 0);
+    if (low.startsWith("select 1 from owner_channels")) {
+      const actor = String(params[0]);
+      const allowed = /^telegram:[0-9]+$/.test(actor) || actor === "web:owner";
+      return this.ok(allowed ? [{ ok: 1 }] : [], allowed ? 1 : 0);
+    }
     if (
       low.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested")
     ) {
@@ -557,6 +562,9 @@ class MemoryDB {
     }
     if (low.startsWith("update search_alerts set sent=now()")) return this.ok([], 1);
     if (low.startsWith("update requests set auto_approve=false")) return this.ok([], 1);
+    if (low.startsWith("update requests set auto_approve=false where id=$1")) return this.ok([], 1);
+    if (low.startsWith("update requests set auto_approve=false,auto_approve_basis=null where id=$1"))
+      return this.ok([], 1);
     if (low.startsWith("update searches set phase='cancelled'")) {
       const row = this.searches.get(String(params[0]));
       if (!row) return this.ok([], 0);

@@ -323,6 +323,7 @@ class MemoryDB {
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,t.data")) return this.ok([]);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,a.attempts")) return this.ok([]);
+    if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,a.state,t.data")) return this.ok([]);
 
     if (lower.startsWith("insert into titles values")) {
       this.titles.set(String(p[0]), this.clone(p[1] as Title));
@@ -1106,6 +1107,7 @@ class MemoryDB {
         if (alert.request === String(p[0]) && !alert.sent) alert.sent = now;
       return this.ok([], 1);
     }
+    if (lower.startsWith("delete from search_alerts a using requests r")) return this.ok([], 0);
     if (lower.startsWith("select a.id from search_alerts a join requests r on r.id=a.request")) {
       const rows = this.searchAlerts
         .filter((alert) => {

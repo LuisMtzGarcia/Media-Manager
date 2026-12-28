@@ -14,6 +14,7 @@ import { movieSubtitleRule } from "./intake";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 import { APP_STOPPED, OWNER_PAUSED } from "./transfer";
 import { deliverReplies } from "./telegram";
+import { hasApprovalRights } from "./owner-channels";
 
 export const instructions =
   "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
@@ -88,7 +89,7 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
   if (typeof hash !== "string" || !/^[a-f0-9]{40}$/.test(hash))
     return "Only a stored torrent discovery with an exact info hash can be staged.";
   const episodic = s.kind === "tv" || s.kind === "anime";
-  if (telegramActor.test(s.actor)) {
+  if (await hasApprovalRights(db, s.actor)) {
     if (
       !row.release?.grant &&
       !telegramVideoEligible(
@@ -289,7 +290,6 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
 const noConfirmedSeeder =
   "Discovery only. No confirmed seeder; cannot approve a zero/unknown-seeder torrent.";
 const unconfirmedTorrent = (h: Hit) => !hasConfirmedSeeders(h);
-const telegramActor = /^telegram:\d+$/;
 const torrentProviders = new Set(["nyaa", "prowlarr"]);
 const videoKinds = new Set(["movie", "tv", "anime", "animeMovie"]);
 const telegramAuthorizationNotice =
@@ -302,7 +302,6 @@ export type TelegramSearch = {
   units: number[];
   title_data?: unknown;
 };
-export const telegramActorPattern = telegramActor;
 export function telegramVideoEligible(s: TelegramSearch, row: { release?: unknown; pack?: unknown }) {
   if (!videoKinds.has(s.kind)) return false;
   const h = row.release as Partial<Hit> | undefined;
@@ -593,7 +592,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       return "Choose one requested unit from " + s.units.slice(0, 20).join(", ") + ".";
     if (row.rejected || row.decision.outcome === "reject" || row.release.grant)
       return "Choose an unbound, compatible search result.";
-    if (telegramActor.test(actor) && telegramVideoEligible(s, row))
+    if ((await hasApprovalRights(db, actor)) && telegramVideoEligible(s, row))
       return (
         "Eligible for one-time Telegram authorization. Use /approve " +
         id +
@@ -718,7 +717,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     return noConfirmedSeeder;
   if (op === "/approve" && !row.release.grant) {
     if (s.kind !== "comic" && s.kind !== "manga") {
-      if (!telegramActor.test(actor))
+      if (!(await hasApprovalRights(db, actor)))
         return "Discovery only. Verify permissions and add this release to the local sources manifest before selection.";
       if (!telegramVideoEligible(s, row)) return telegramAuthorizationNotice;
       await db.query("update searches set enabled=true where request=$1", [request]);
