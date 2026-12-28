@@ -621,6 +621,78 @@ export class PostTransfer {
     }
   }
 
+  private async stagedOrComplete(selection: Selection, post: Post) {
+    try {
+      return await this.staged(selection);
+    } catch (error) {
+      if (
+        !(error instanceof HoldError) ||
+        error.code !== "IDENTITY_REVIEW" ||
+        error.detail !== "staged file unavailable"
+      )
+        throw error;
+      const stored = this.evidenceOf(post);
+      const recorded = post.hash;
+      if (
+        !recorded ||
+        !HEX64.test(recorded) ||
+        !stored ||
+        stored.sha256 !== recorded ||
+        Number(stored.bytes) !== selection.bytes ||
+        Number(post.bytes) !== selection.bytes ||
+        post.path !== selection.path ||
+        stored.selection?.infoHash !== selection.infoHash ||
+        stored.selection?.path !== selection.path ||
+        Number(stored.selection?.index) !== selection.index
+      )
+        throw error;
+      const completeName = recorded + ".mkv";
+      let complete: { path: string; bytes: number };
+      try {
+        complete = await this.storage.intake(completeName);
+      } catch (e) {
+        const code = errorCode(e, "IDENTITY_REVIEW");
+        if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
+        if (code === "ENOENT") throw error;
+        throw new HoldError("IDENTITY_REVIEW", "published copy unavailable");
+      }
+      if (complete.bytes !== selection.bytes)
+        throw new HoldError("CHECKSUM", "published copy size differs from recorded evidence");
+      let actual: string;
+      try {
+        actual = await fileHash(complete.path);
+      } catch (e) {
+        const code = errorCode(e, "CHECKSUM");
+        if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
+        throw new HoldError("CHECKSUM", "cannot read published copy");
+      }
+      if (actual !== recorded)
+        throw new HoldError("CHECKSUM", "published copy checksum differs from recorded evidence");
+      return complete;
+    }
+  }
+
+  private async refreshRevision(row: Row, post: Post) {
+    if (Number(row.revision) === Number(row.srevision)) return true;
+    if (!["transferring", "review"].includes(row.phase)) return false;
+    const refreshed = await this.state.tx(async (db) => {
+      const step = await db.query(
+        "update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'",
+        [row.asset, row.srevision, row.request, row.key],
+      );
+      if (!step.rowCount) return false;
+      await db.query(
+        "update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
+        [row.asset, row.srevision, row.request, row.key],
+      );
+      return true;
+    });
+    if (!refreshed) return false;
+    row.revision = row.srevision;
+    post.revision = Number(row.srevision);
+    return true;
+  }
+
   private async assetState(asset: string) {
     const row = (
       await this.state.pool.query(
@@ -885,28 +957,10 @@ export class PostTransfer {
       // Approval, trust and acquisition refresh the search revision without changing the
       // exact staged selection. Retry, cancellation, revocation and refreshed discovery
       // rounds do not qualify.
-      if (!["transferring", "review"].includes(row.phase)) {
+      if (!(await this.refreshRevision(row, post))) {
         await this.stopped(row.asset, "SEARCH_CHANGED", true);
         return;
       }
-      const refreshed = await this.state.tx(async (db) => {
-        const step = await db.query(
-          "update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'",
-          [row.asset, row.srevision, row.request, row.key],
-        );
-        if (!step.rowCount) return false;
-        await db.query(
-          "update post_transfers set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
-          [row.asset, row.srevision, row.request, row.key],
-        );
-        return true;
-      });
-      if (!refreshed) {
-        await this.stopped(row.asset, "SEARCH_CHANGED", true);
-        return;
-      }
-      row.revision = row.srevision;
-      post.revision = Number(row.srevision);
     }
 
     let selection = await this.selection(row, post);
@@ -916,7 +970,7 @@ export class PostTransfer {
     }
     const identityFailure = this.identityIssue(row, selection);
     const rightsFailure = this.rightsIssue(row);
-    const file = await this.staged(selection);
+    const file = await this.stagedOrComplete(selection, post);
     if (file.bytes !== selection.bytes)
       throw new HoldError("CHECKSUM", "staged bytes differ from selected size", true);
 
@@ -1083,8 +1137,11 @@ export class PostTransfer {
       return;
     }
     if (Number(fresh.revision) !== Number(fresh.srevision)) {
-      await this.stopped(row.asset, "SEARCH_CHANGED", true);
-      return;
+      if (!(await this.refreshRevision(fresh, post))) {
+        await this.stopped(row.asset, "SEARCH_CHANGED", true);
+        return;
+      }
+      row.revision = fresh.revision;
     }
     const rightsAgain = this.rightsIssue(fresh);
     if (rightsAgain) throw new HoldError("RIGHTS_REVIEW", rightsAgain);
