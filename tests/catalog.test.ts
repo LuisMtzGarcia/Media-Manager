@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { sample, resolve, catalog } from "../packages/core/catalog";
+import { readFileSync } from "node:fs";
+import {
+  sample,
+  resolve,
+  catalog,
+  normalize,
+  titleLookupKey,
+  titleMatchKey,
+} from "../packages/core/catalog";
+import { loadVerifiedEditionCatalogSync } from "../packages/core/verified-editions";
 test("multiple runs and typo never include Amazing", () => {
   assert.deepEqual(
     resolve("Download Superior Spidermna").map((t) => t.year),
@@ -23,4 +32,35 @@ test("sampling bounds by season, availability and format", () => {
   assert.equal(sample({ ...catalog[2], seasons: [{ released: 12 }] }).length, 3);
   assert.equal(sample(catalog[2], 1, true).length, 9);
   assert.equal(sample(catalog[2], 3).length, 0);
+});
+test("multiplication sign matches x in title comparison without merging fixture titles", () => {
+  assert.equal(normalize("SPY\u00d7FAMILY"), normalize("Spy x Family"));
+  assert.equal(titleMatchKey("SPY\u00d7FAMILY"), titleMatchKey("Spy x Family"));
+  assert.equal(titleLookupKey("SPY\u00d7FAMILY"), titleLookupKey("Spy x Family"));
+  const spy = {
+    id: "spy",
+    name: "SPY\u00d7FAMILY",
+    year: 2019,
+    kind: "manga" as const,
+    aliases: [],
+  };
+  assert.equal(resolve("Spy x Family", [spy])[0]?.id, "spy");
+  assert.equal(resolve("SPY\u00d7FAMILY", [spy])[0]?.id, "spy");
+  assert.notEqual(normalize("SPY\u00d7FAMILY"), normalize("Spy x Family Deluxe"));
+  const names = new Set<string>();
+  for (const title of catalog) names.add(title.name);
+  for (const series of loadVerifiedEditionCatalogSync().series) names.add(series.name);
+  const fixture = JSON.parse(readFileSync("tests/fixtures/kagurabachi-quality.json", "utf8"));
+  if (typeof fixture?.series?.name === "string") names.add(fixture.series.name);
+  for (const keyFn of [normalize, titleMatchKey, titleLookupKey]) {
+    const seen = new Map<string, string>();
+    for (const name of names) {
+      const key = keyFn(name);
+      assert.ok(key, name);
+      const prior = seen.get(key);
+      if (prior !== undefined)
+        assert.equal(prior, name, `${keyFn.name} merged ${prior} and ${name}`);
+      seen.set(key, name);
+    }
+  }
 });

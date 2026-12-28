@@ -141,6 +141,7 @@ export function normalize(s: string) {
     .normalize("NFKD")
     .toLowerCase()
     .replace(/\p{M}/gu, "")
+    .replace(/\u00d7/g, "x")
     .replace(/&/g, "and")
     .replace(/[^\p{L}\p{N}]/gu, "");
 }
@@ -153,6 +154,7 @@ export function titleMatchKey(value: string) {
     .normalize("NFKD")
     .toLowerCase()
     .replace(/\p{M}/gu, "")
+    .replace(/\u00d7/g, "x")
     .replace(/&/g, "and")
     .replace(/['\u2018\u2019`]/g, "")
     .replace(/(?<=\d)\.(?=\d)/g, decimal)
@@ -171,6 +173,7 @@ export function titleLookupKey(value: string) {
     .normalize("NFKD")
     .toLowerCase()
     .replace(/\p{M}/gu, "")
+    .replace(/\u00d7/g, "x")
     .replace(/&/g, " and ")
     .replace(/['\u2018\u2019`]/g, "")
     .replace(/(?<=\d)\.(?=\d)/g, decimal)

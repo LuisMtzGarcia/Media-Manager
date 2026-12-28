@@ -11,6 +11,7 @@ export function normalizeListing(value: string) {
     .replace(/[\p{Cc}\p{Cf}]/gu, " ")
     .replace(/[–—−]/g, "-")
     .replace(/[‘’`]/g, "'")
+    .replace(/\u00d7/g, "x")
     .replace(/\s+/g, " ")
     .trim();
 }
