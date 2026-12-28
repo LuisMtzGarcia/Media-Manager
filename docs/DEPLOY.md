@@ -27,10 +27,10 @@ deployment.
   `0119_comic_intake_auto.sql`, `0120_post_transfer_backoff.sql`,
   `0121_telegram_outbox_lease.sql`, `0123_discovery_budget_progress.sql`,
   `0125_actor_display.sql`, `0126_telegram_state.sql`,
-  `0127_restart_basis_and_item_notices.sql`, `0129_book_feed_budget.sql` and
-  `0130_import_moves.sql`. It does not include `0122` or
-  `0124`. Rollback target is `bd5a272`. Re-check the candidate diff before
-  deploying.
+  `0127_restart_basis_and_item_notices.sql`, `0128_web_chat.sql`,
+  `0129_book_feed_budget.sql` and `0130_import_moves.sql`. It does not include
+  `0122` or `0124`. Rollback target is `bd5a272`. Re-check the candidate diff
+  before deploying.
 
 ## Variables and safety rules
 
@@ -46,7 +46,7 @@ $NewDeploy = Join-Path $Live ".data\deploy-$Short"
 $Supervisor = Join-Path $NewDeploy 'scripts\service-supervisor.ps1'  # candidate snapshot script
 $Recovery = Join-Path $NewDeploy 'scripts\service-recovery.ps1'
 $CandidateMigrations = Join-Path $CandidateWorktree 'migrations'
-$NewMigrationFiles = @(Get-ChildItem -LiteralPath $CandidateMigrations -Filter '*.sql' | Where-Object { $_.Name -gt '0117_retire_placeholders.sql' } | Sort-Object Name)
+$NewMigrationFiles = @(Get-ChildItem -LiteralPath $CandidateMigrations -Filter '*.sql' | Where-Object { $_.Name -gt '0117_retire_placeholders.sql' -and $_.Name -notin @('0118_comic_intake.sql','0120_post_transfer_backoff.sql') } | Sort-Object Name)
 $NewMigrationCount = $NewMigrationFiles.Count
 $ExpectedMaxMigration = ($NewMigrationFiles | Select-Object -Last 1).Name
 $Pwsh = Join-Path $Live '.tools\pwsh\pwsh.exe'
@@ -123,6 +123,7 @@ Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
 `A migrations/0125_actor_display.sql`,
 `A migrations/0126_telegram_state.sql` and
 `A migrations/0127_restart_basis_and_item_notices.sql`,
+`A migrations/0128_web_chat.sql`,
 `A migrations/0129_book_feed_budget.sql` and
 `A migrations/0130_import_moves.sql` (the live snapshot
 already has `0118` and `0120`). If any existing migration is modified or
@@ -141,7 +142,7 @@ pnpm.cmd test
 ```
 
 Expected: every command exits `0`; the focused recovery/script suite passes
-(85/85 on this branch) and the full non-live suite passes (788/788 with
+(85/85 on this branch) and the full non-live suite passes (796/796 with
 `MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
 fails closed). Record the counts. If any test fails, stop.
 
@@ -284,10 +285,12 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (29 rows, max migration `0120_post_transfer_backoff.sql` before cutover;
-after this candidate it is 37 rows, max `0130_import_moves.sql`). The
-Prowlarr baseline file records only timestamps/counts, never the key. Keep these
-files for the after-cutover comparison.
+schema (29 rows, max migration `0120_post_transfer_backoff.sql` before cutover).
+The second update takes it to 36 rows (max `0129_book_feed_budget.sql`), the
+third update to 37 rows (max `0130_import_moves.sql`), and this fourth update
+to 38 rows (max `0130_import_moves.sql`, adding `0128_web_chat.sql` after
+`0130`). The Prowlarr baseline file records only timestamps/counts, never the
+key. Keep these files for the after-cutover comparison.
 
 ### 2.2 PostgreSQL dump and restore verification
 
@@ -383,8 +386,8 @@ Expected: only the candidate's new migrations apply
 (`0119_comic_intake_auto.sql`, `0121_telegram_outbox_lease.sql`,
 `0123_discovery_budget_progress.sql`, `0125_actor_display.sql`,
 `0126_telegram_state.sql`, `0127_restart_basis_and_item_notices.sql`,
-`0129_book_feed_budget.sql` and `0130_import_moves.sql`); max
-migration becomes `0130_import_moves.sql`; the new table
+`0128_web_chat.sql`, `0129_book_feed_budget.sql` and `0130_import_moves.sql`);
+max migration becomes `0130_import_moves.sql`; the new table
 names are non-null; and the new columns/indexes are present. Run the migration
 loop a second time: every row must be skipped and the command must exit `0`
 (idempotence). **Migration ordering:** `State.migrate` sorts filenames and
@@ -392,7 +395,7 @@ applies any missing row, so a lower-numbered migration added after a higher one
 is applied on the next run; higher numbers apply normally. Migrations need not
 all ship together or be renumbered unless a migration's SQL depends on a
 higher-numbered migration having run first. **Old `bd5a272` compatibility:**
-yes for all additive migrations through `0130`; old `State.migrate()` ignores
+yes for all additive migrations through `0130` (including `0128`); old `State.migrate()` ignores
 extra rows in `migrations` and old queries name explicit columns and never
 reference the new tables or columns. In the rehearsal both old `bd5a272` and
 old `838f032` were run against a restored copy in a disposable cluster with an
@@ -574,7 +577,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
-pre-cutover count + `$NewMigrationCount` (29 + 8 = 37) and max name is
+pre-cutover count + `$NewMigrationCount` (29 + 9 = 38 from the live snapshot,
+or 37 + 1 = 38 if the second and third updates already shipped) and max name is
 `$ExpectedMaxMigration` (`0130_import_moves.sql`). `State.migrate` runs
 in one transaction, so a failure rolls back the migration; stop and roll back
 to old API/worker (section 7) without a database restore. `migrate` does not
@@ -707,7 +711,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 
 Expected: max migration `$ExpectedMaxMigration`
 (`0130_import_moves.sql`); count = before + `$NewMigrationCount`
-(29 + 8 = 37); new tables non-null. Verify the `0120` columns and index
+(29 + 9 = 38 from the live snapshot, or 37 + 1 = 38 after the second and third
+updates); new tables non-null. Verify the `0120` columns and index
 too:
 
 ```powershell
@@ -752,8 +757,9 @@ queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
 `titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
-`telegram_outbox` must be equal or greater; `migrations` must be before + 8
-(29 -> 37). Any monitor loss is a rollback trigger.
+`telegram_outbox` must be equal or greater; `migrations` must be before + 9
+(29 -> 38 from the live snapshot; stage counts are second 36, third 37, fourth
+38). Any monitor loss is a rollback trigger.
 
 Held post-transfer rows from before the upgrade have `next_attempt_at` null and
 are eligible on the first worker loop after cutover; later holds use growing
@@ -980,7 +986,7 @@ bounded wait in 5.5 and section 6.1, migration max (for this candidate
 `0130_import_moves.sql`; after 7.1.1 it is the highest
 remaining applied migration, not `0122`), counts/monitors intact, no new
 errors, and the Prowlarr check in 6.4. Old `bd5a272` code runs against additive
-migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0129`, `0130`)
+migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0128`, `0129`, `0130`)
 because old `State.migrate()` ignores extra rows/columns and old queries name
 explicit columns; do not drop the new tables, columns or index. No database
 restore is needed for this candidate. If a later candidate includes
@@ -1091,7 +1097,7 @@ only open intents.
 
 A database restore is **not** needed for the normal code rollback above when
 schema changes are additive (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`,
-`0126`, `0127`, `0129`, `0130`, and any later additive migrations) or an edition boundary
+`0126`, `0127`, `0128`, `0129`, `0130`, and any later additive migrations) or an edition boundary
 change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
 needed only if:
 
