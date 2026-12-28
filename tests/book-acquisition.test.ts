@@ -1335,9 +1335,9 @@ class SearchMemory {
     }
     if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in ("))
       return this.ok([], 0);
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (lower.startsWith("select state,error from acquisition_steps where asset=$1 for update")) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step ? this.ok([{ state: step.state, error: step.error ?? null }], 1) : this.ok([], 0);
     }
     if (
       lower.startsWith(

@@ -1262,6 +1262,42 @@ class MemoryDB {
       return this.ok([], 1);
     }
 
+    if (lower.startsWith("select u as unit,a.state as asset_state,a.last_error,")) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      if (!request) return this.ok([], 0);
+      const rows = request.units.map((unit) => {
+        const asset = this.asset(request.title, request.season, unit);
+        let verified = false;
+        if (asset && asset.state === "available") {
+          if (
+            asset.hash &&
+            this.sources.some((source) => source.asset === asset.id && source.hash === asset.hash)
+          )
+            verified = true;
+          else if (asset.covered_by) {
+            const parent = this.assetById(asset.covered_by);
+            if (
+              parent &&
+              parent.state === "available" &&
+              parent.hash &&
+              this.sources.some(
+                (source) => source.asset === parent.id && source.hash === parent.hash,
+              )
+            )
+              verified = true;
+          }
+        }
+        return {
+          unit,
+          asset_state: asset?.state ?? null,
+          last_error: asset?.last_error ?? null,
+          verified,
+        };
+      });
+      return this.ok(rows);
+    }
+    if (lower.startsWith("select 1 from post_transfers where request=$1 and state in"))
+      return this.ok([], 0);
     if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in (")) {
       const states = [...lower.matchAll(/'([^']+)'/g)].map((match) => match[1]);
       const rows = [...this.steps.values()]
@@ -1270,9 +1306,9 @@ class MemoryDB {
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
     }
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (lower.startsWith("select state,error from acquisition_steps where asset=$1 for update")) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step ? this.ok([{ state: step.state, error: step.error ?? null }], 1) : this.ok([], 0);
     }
     if (
       lower.startsWith(

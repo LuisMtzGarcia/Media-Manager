@@ -251,6 +251,7 @@ class MemoryDB {
       key: step.key,
       state: step.state,
       progress: step.progress,
+      progress_at: step.progress_at,
       revision: step.revision,
       error: step.error,
       phase: search.phase,
@@ -269,6 +270,7 @@ class MemoryDB {
       outcome: discovery.decision?.outcome ?? null,
       dattempt: discovery.attempt,
       rejected: discovery.rejected,
+      accepted: discovery.accepted,
       asset_state: asset.state,
     };
   }
@@ -856,7 +858,11 @@ class MemoryDB {
       });
       return this.ok([], 1);
     }
-    if (low.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,")) {
+    if (
+      low.startsWith(
+        "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+      )
+    ) {
       const states = this.stateList(sql);
       const rows = [...this.steps.values()]
         .filter((step) => states.includes(step.state))
@@ -891,15 +897,16 @@ class MemoryDB {
         !title ||
         !asset ||
         !discovery ||
-        search.revision !== Number(params[3]) ||
+        search.revision < Number(params[3]) ||
         ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
         search.expires <= Date.now() ||
         discovery.attempt !== search.attempt ||
         discovery.rejected ||
+        !discovery.accepted ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
         !["movie", "tv", "anime", "animeMovie"].includes(title.kind) ||
-        (title.kind !== "movie" && !(discovery.accepted && /^telegram:\d+$/.test(req.actor))) ||
+        (title.kind !== "movie" && !/^telegram:\d+$/.test(req.actor)) ||
         title.retired ||
         title.generated ||
         req.actor !== params[5] ||

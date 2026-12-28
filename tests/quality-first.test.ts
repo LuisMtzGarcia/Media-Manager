@@ -409,9 +409,9 @@ class MemoryState {
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
     }
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (lower.startsWith("select state,error from acquisition_steps where asset=$1 for update")) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step ? this.ok([{ state: step.state, error: step.error ?? null }], 1) : this.ok([], 0);
     }
     if (
       lower.startsWith(
@@ -973,7 +973,7 @@ test("preparing and predownloading staging block search refresh, preserve expiry
   assert.equal(search.phase, "searching");
 });
 
-test("normal downloading steps resume while stopped staging states still block fallback", async () => {
+test("normal downloading steps resume while active staging states still block fallback", async () => {
   const topRule = movieGrant(
     "Transformers 2007 2160p HDR10",
     "top.mkv",
@@ -1001,13 +1001,21 @@ test("normal downloading steps resume while stopped staging states still block f
     assert.equal(env.state.steps.get(asset.id)!.key, step.key);
   }
 
-  env.state.steps.get(asset.id)!.state = "prestopped";
+  env.state.steps.get(asset.id)!.state = "preparing";
   search.phase = "transferring";
   search.due = new Date(0);
   env.transfers.length = 0;
   await env.searches.run(env.request);
   assert.equal(env.transfers.length, 0);
-  assert.equal(env.state.steps.get(asset.id)!.state, "prestopped");
+  assert.equal(env.state.steps.get(asset.id)!.state, "preparing");
+
+  env.state.steps.get(asset.id)!.state = "prestopped";
+  search.phase = "transferring";
+  search.due = new Date(0);
+  env.transfers.length = 0;
+  await env.searches.run(env.request);
+  assert.equal(env.transfers.length, 1);
+  assert.equal(env.state.steps.get(asset.id)!.state, "bound");
 });
 
 test("discovery upsert clears accepted for changed hashes and preserves explicit rejection or revocation", async () => {

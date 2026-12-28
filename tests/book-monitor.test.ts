@@ -79,6 +79,7 @@ type StepRow = {
   revision: number;
   progress_at: Date;
   progress: number;
+  error?: string | null;
 };
 
 // In-memory PostgreSQL stand-in for book monitor tests. Only synthetic rows
@@ -848,9 +849,9 @@ class MemoryDB {
       if (asset?.state !== "needs_source") return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
     }
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (lower.startsWith("select state,error from acquisition_steps where asset=$1 for update")) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step ? this.ok([{ state: step.state, error: step.error ?? null }], 1) : this.ok([], 0);
     }
     if (lower.startsWith("insert into acquisition_steps(asset,request,key,state,revision) values")) {
       const [asset, request, keyName, revision] = [
