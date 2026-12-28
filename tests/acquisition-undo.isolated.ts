@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { control } from "../packages/core/controls";
+import { Requests } from "../packages/core/requests";
+import { Searches } from "../packages/core/search";
 import { State } from "../packages/core/state";
 
 async function withSchema<T>(fn: (state: State) => Promise<T>): Promise<T> {
@@ -263,6 +265,48 @@ test("isolated owner-scoped /unacquire disables only exact audited permission an
     assert.equal(
       (await run(state, owner, "/unacquire 44444444 4")).includes("Approval, pack or transfer"),
       true,
+    );
+  });
+});
+
+test("disabled searches are not dispatched by follow repair or due until re-enabled", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "tv:repair-disabled",
+      name: "Repair Harbor",
+      year: 2026,
+      kind: "tv" as const,
+      aliases: [],
+      seasons: [{ released: 1, total: 1 }],
+    };
+    await state.tx((db) => state.put(db, title));
+    await state.pool.query(
+      "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{}','{}',now()-interval '2 hours')",
+      [title.id],
+    );
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    assert.equal(await requests.reconcile(), 1);
+    const created = (
+      await state.pool.query(
+        "select r.id,s.enabled,s.phase from requests r join searches s on s.request=r.id where r.title=$1",
+        [title.id],
+      )
+    ).rows;
+    assert.equal(created.length, 1);
+    assert.equal(created[0].enabled, false);
+    const searches = new Searches(state, {
+      transfer: async () => "pending",
+      stop: async () => {},
+    });
+    assert.deepEqual(await searches.due(), []);
+    const id = String(created[0].id);
+    assert.match(
+      await state.tx((db) => control(db, "local", "/acquire " + id.slice(0, 8))),
+      /Acquisition enabled/,
+    );
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
     );
   });
 });

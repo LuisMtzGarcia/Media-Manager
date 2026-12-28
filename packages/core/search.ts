@@ -220,7 +220,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        "select request from searches where phase in ('waiting','searching','transferring','review','processing') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
+        "select request from searches where phase in ('waiting','searching','transferring','review','processing') and enabled and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
       )
     ).rows as { request: string }[];
   }
