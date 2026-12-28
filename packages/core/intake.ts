@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Title } from "./catalog";
 import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
-import { boundedComponent, component, fileHash, type Storage } from "./storage";
+import { boundedComponent, component, fileHash, verifiedFileHash, type Storage } from "./storage";
 import { inspectVideo } from "./video";
 import { cues, language } from "./subtitles";
 import {
@@ -260,8 +260,7 @@ export async function prepare(
   const t = a.data;
   const required = options?.requiredLanguages ?? requiredSubtitleLanguages();
   const { path, bytes } = await storage.intake(source.source_name);
-  if (bytes !== Number(source.size_bytes) || (await fileHash(path)) !== source.hash)
-    throw Error("CHECKSUM");
+  if (bytes !== Number(source.size_bytes)) throw Error("CHECKSUM");
   if (t.kind === "comic" || t.kind === "manga") {
     const volumeBacked =
       t.kind === "comic"
@@ -348,6 +347,8 @@ export async function prepare(
     if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
       throw Error("AUDIO_REVIEW");
   }
+  const actual = publish ? await verifiedFileHash(path, true) : await verifiedFileHash(path);
+  if (actual !== source.hash) throw Error("CHECKSUM");
   const { parts, stem } = videoPath(t, a.season, a.unit);
   if (publish)
     for (const sub of subs) await storage.publish(parts, stem + "." + sub.tag + ".srt", sub.data);
