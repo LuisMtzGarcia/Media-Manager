@@ -1620,8 +1620,12 @@ test("disabled search queued for work does not call providers until re-enabled",
       )
     ).rows[0].id as string;
     await state.pool.query(
-      "insert into searches(request,phase,enabled,due,expires) values($1,'searching',false,now()-interval '1 minute',now()+interval '30 days')",
+      "insert into searches(request,phase,enabled,due,expires) values($1,'searching',true,now()-interval '1 minute',now()+interval '30 days')",
       [id],
+    );
+    assert.match(
+      await state.tx((db) => control(db, "local", "/unacquire " + id.slice(0, 8) + " 0")),
+      /Acquisition disabled/,
     );
     let calls = 0;
     const searches = new Searches(

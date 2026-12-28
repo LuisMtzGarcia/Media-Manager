@@ -269,7 +269,7 @@ test("isolated owner-scoped /unacquire disables only exact audited permission an
   });
 });
 
-test("disabled searches are not dispatched by follow repair or due until re-enabled", async () => {
+test("follow repair creates a never-enabled search that due dispatches until /unacquire disables it", async () => {
   await withSchema(async (state) => {
     const title = {
       id: "tv:repair-disabled",
@@ -288,7 +288,7 @@ test("disabled searches are not dispatched by follow repair or due until re-enab
     assert.equal(await requests.reconcile(), 1);
     const created = (
       await state.pool.query(
-        "select r.id,s.enabled,s.phase from requests r join searches s on s.request=r.id where r.title=$1",
+        "select r.id,s.enabled,s.phase,s.revision from requests r join searches s on s.request=r.id where r.title=$1",
         [title.id],
       )
     ).rows;
@@ -298,15 +298,126 @@ test("disabled searches are not dispatched by follow repair or due until re-enab
       transfer: async () => "pending",
       stop: async () => {},
     });
-    assert.deepEqual(await searches.due(), []);
     const id = String(created[0].id);
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
+      "a never-enabled follow-repair search is dispatched by due",
+    );
     assert.match(
       await state.tx((db) => control(db, "local", "/acquire " + id.slice(0, 8))),
       /Acquisition enabled/,
     );
+    const enabledRevision = (await searchRow(state, id)).revision;
+    assert.match(
+      await state.tx((db) =>
+        control(db, "local", "/unacquire " + id.slice(0, 8) + " " + enabledRevision),
+      ),
+      /Acquisition disabled/,
+    );
+    assert.deepEqual(await searches.due(), []);
+    assert.match(
+      await state.tx((db) => control(db, "local", "/retry " + id.slice(0, 8))),
+      /Search queued again/,
+    );
     assert.deepEqual(
       (await searches.due()).map((row) => row.request),
       [id],
+    );
+  });
+});
+
+test("ordinary confirmed request never enabled is dispatched by due and runs discovery without acquiring", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "movie:ordinary-harbor",
+      name: "Ordinary Harbor",
+      year: 2026,
+      kind: "movie" as const,
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const reply = await state.tx((db) =>
+      requests.accept(db, "local", { id: title.id, season: 1, units: [1], follow: false }),
+    );
+    assert.ok(reply.request);
+    const id = String(reply.request);
+    const row = (
+      await state.pool.query(
+        "select enabled,phase from searches where request=$1",
+        [id],
+      )
+    ).rows[0];
+    assert.equal(row.enabled, false);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from search_log where request=$1 and code='ACQUISITION_DISABLED'",
+          [id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    const searches = new Searches(state, {
+      transfer: async () => "pending",
+      stop: async () => {},
+    });
+    assert.deepEqual(
+      (await searches.due()).map((entry) => entry.request),
+      [id],
+    );
+    let collectCalls = 0;
+    const discovery = {
+      collect: async () => {
+        collectCalls++;
+        return {
+          hits: [
+            {
+              provider: "prowlarr",
+              origin: "1337x",
+              ref: "7:ordinary",
+              name: "Ordinary Harbor 2026 1080p WEB-DL",
+              infoHash: "a".repeat(40),
+              seeds: 12,
+              bytes: 8 * 1024 ** 3,
+            },
+          ],
+          notes: [],
+        };
+      },
+    };
+    const runner = new Searches(
+      state,
+      { transfer: async () => "pending", stop: async () => {} },
+      discovery as never,
+      async () => [],
+    );
+    await runner.run(id);
+    assert.equal(collectCalls, 1);
+    const after = (
+      await state.pool.query("select enabled,phase,summary from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(after.enabled, false);
+    assert.equal(after.phase, "review");
+    assert.match(after.summary, /Review source and permissions/);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from acquisition_steps where request=$1",
+          [id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from discoveries where request=$1 and accepted",
+          [id],
+        )
+      ).rows[0].n,
+      0,
     );
   });
 });

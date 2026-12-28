@@ -2319,7 +2319,6 @@ test("synthetic manga chapters acquire in order, publish through Komga and rejec
   }
   const acquisition = new Acquisition(state, storage as unknown as Storage);
   const searches = new Searches(state, acquisition, undefined, async () => grants);
-  await ask(`/acquire ${oldRequest}`);
   await searches.run(oldRequest);
   const discoveryKey = [...db.discoveries.values()][0].key;
   assert.equal(db.searches.get(oldRequest)?.phase, "review");
@@ -2656,7 +2655,6 @@ test("synthetic anime season publishes ordered episodes, continues a missing epi
   const grants = [1, 2, 3, 4, 5].map((unit) => animeGrant(unit, episodeFiles));
   const acquisition = new Acquisition(state, storage as unknown as Storage);
   const searches = new Searches(state, acquisition, undefined, async () => grants);
-  await ask(`/acquire ${firstRequest}`);
   await searches.run(firstRequest);
   const key = [...db.discoveries.values()][0].key;
   assert.equal(db.searches.get(firstRequest)?.phase, "review");
