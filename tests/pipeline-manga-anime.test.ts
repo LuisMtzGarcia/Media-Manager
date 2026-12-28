@@ -661,7 +661,7 @@ class MemoryDB {
       const search = this.searches.get(request);
       if (
         !search ||
-        search.revision !== revision ||
+        search.revision < revision ||
         !search.enabled ||
         search.expires.getTime() <= now.getTime() ||
         search.phase === "cancelled"
@@ -1306,9 +1306,42 @@ class MemoryDB {
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
     }
-    if (lower.startsWith("select state,error from acquisition_steps where asset=$1 for update")) {
+    if (
+      lower.startsWith(
+        "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+      )
+    ) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state, error: step.error ?? null }], 1) : this.ok([], 0);
+      return step
+        ? this.ok(
+            [
+              {
+                state: step.state,
+                error: step.error ?? null,
+                request: step.request,
+                key: step.key,
+                revision: step.revision,
+              },
+            ],
+            1,
+          )
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      if (
+        !step ||
+        step.request !== String(p[1]) ||
+        step.key !== String(p[2]) ||
+        step.revision >= Number(p[3])
+      )
+        return this.ok([], 0);
+      step.revision = Number(p[3]);
+      return this.ok([], 1);
     }
     if (
       lower.startsWith(
