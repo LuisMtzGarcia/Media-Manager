@@ -468,6 +468,10 @@ function Get-RecoveryDeploymentRoleConflict {
     foreach($candidate in @($Candidates | Where-Object { $null -ne $_ })){
         $commandLine=[string](Get-RecoveryField $candidate 'CommandLine')
         if([string]::IsNullOrWhiteSpace($commandLine)){continue}
+        if(Test-RecoveryRehearsalMode){
+            $rehearsalRoot=[string]$env:MM_REHEARSAL_ROOT
+            if(-not [string]::IsNullOrWhiteSpace($rehearsalRoot) -and $commandLine.IndexOf($rehearsalRoot,[StringComparison]::OrdinalIgnoreCase) -lt 0){continue}
+        }
         $candidateId=[int](Get-RecoveryField $candidate 'Id')
         $candidatePath=[string](Get-RecoveryField $candidate 'Path')
         if([string]::IsNullOrWhiteSpace($candidatePath)){$candidatePath=[string](Get-RecoveryField $candidate 'ExecutablePath')}
