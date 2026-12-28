@@ -4526,7 +4526,10 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
     if (url === "https://files.example.test/signal-harbor-1.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/zip" },
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
@@ -4583,7 +4586,10 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
     if (url === "https://files.example.test/alt/book.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/octet-stream" },
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
@@ -4709,7 +4715,10 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
       if (url === "https://files.example.test/batman-digital-justice.cbr")
         return new Response(source as unknown as BodyInit, {
           status: 200,
-          headers: { "content-type": "application/octet-stream" },
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(source.length),
+          },
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
@@ -4926,7 +4935,10 @@ test("mirrorless GetComics single-issue offer resolves its validated detail arti
     if (url === "https://files.example.test/alt/book.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/zip" },
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
@@ -5065,6 +5077,78 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }
+});
+
+test("GetComics mirror fallback skips HTML, missing length and non-archive mirrors", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: [
+      "direct:https://files.example.test/html.cbz",
+      "direct:https://files.example.test/nolength.cbz",
+      "direct:https://files.example.test/wrong.cbz",
+      "direct:https://files.example.test/good.cbz",
+    ],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(files);
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://files.example.test/html.cbz")
+      return new Response("<html><body>wait</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html", "content-length": "31" },
+      });
+    if (url === "https://files.example.test/nolength.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip" },
+      });
+    if (url === "https://files.example.test/wrong.cbz")
+      return new Response("not an archive", {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "content-length": "14" },
+      });
+    if (url === "https://files.example.test/good.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = new BookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.deepEqual(requests, [
+    "https://files.example.test/html.cbz",
+    "https://files.example.test/nolength.cbz",
+    "https://files.example.test/wrong.cbz",
+    "https://files.example.test/good.cbz",
+  ]);
+  assert.equal(published.length, 1);
 });
 
 test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async () => {

@@ -101,6 +101,7 @@ export function isBookPlan(value: unknown): value is BookPlan {
 
 const MAX_PACK_BYTES = 64 * 1024 ** 3;
 const MAX_PACK_DEPTH = 3;
+const MAX_MIRROR_ATTEMPTS = 20;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
@@ -1609,7 +1610,7 @@ export class BookAcquisition {
     if (!mirrors.length) throw Error("PROVIDER_REFUSED");
     const available: BookMirror[] = [];
     let skippedMega = false;
-    for (const mirror of mirrors.slice(0, 20)) {
+    for (const mirror of mirrors.slice(0, MAX_MIRROR_ATTEMPTS)) {
       if (
         mirror.kind === "link" &&
         mirror.provider === "mega" &&

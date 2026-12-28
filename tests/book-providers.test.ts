@@ -114,6 +114,68 @@ test("URL validation rejects loopback, private, link-local and mapped literals o
   }
 });
 
+test("mirror failures record safe reason codes without URLs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-mirror-reasons-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => root,
+    } as unknown as Storage;
+    const mirror = {
+      kind: "link" as const,
+      provider: "direct" as const,
+      url: "https://files.example.test/book.cbz",
+    };
+    const cases: [string, () => Response, RegExp][] = [
+      [
+        "html",
+        () =>
+          new Response("<html><body>wait</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html", "content-length": "31" },
+          }),
+        /BAD_MAGIC_HTML/,
+      ],
+      [
+        "no length",
+        () =>
+          new Response(Buffer.from("PK\x03\x04synthetic"), {
+            status: 200,
+            headers: { "content-type": "application/zip" },
+          }),
+        /BAD_MAGIC_NO_LENGTH/,
+      ],
+      [
+        "wrong type",
+        () =>
+          new Response("not an archive", {
+            status: 200,
+            headers: { "content-type": "application/octet-stream", "content-length": "14" },
+          }),
+        /BAD_MAGIC_WRONG_TYPE/,
+      ],
+    ];
+    for (const [label, make, pattern] of cases) {
+      await assert.rejects(
+        downloadBookMirrorLink(
+          (async () => make()) as unknown as typeof fetch,
+          storage,
+          mirror,
+          { signal: new AbortController().signal },
+        ),
+        (error: Error) => {
+          assert.match(error.message, pattern, label);
+          assert.ok(!error.message.includes("https://"), label);
+          assert.ok(!error.message.includes("files.example.test"), label);
+          return true;
+        },
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("hostname resolution rejects names that resolve to private addresses", async () => {
   await assert.rejects(
     assertPublicHost(new URL("https://internal.example/book.cbz"), async () => ["10.0.0.5"]),
