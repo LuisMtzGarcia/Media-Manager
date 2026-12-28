@@ -69,8 +69,10 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     assert.equal(await r.reconcile(), 1);
     assert.equal(await r.reconcile(), 0);
     let calls = 0;
-    const pipeline = new Pipeline(s, undefined, async () => {
+    const sent: string[] = [];
+    const pipeline = new Pipeline(s, undefined, async (_actor, body) => {
       calls++;
+      sent.push(body);
     });
     try {
       const ids = (
@@ -111,17 +113,11 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       assert.equal(outbox.rows[0].actor, "telegram:42");
       assert.equal(outbox.rows[0].state, "pending");
       await pipeline.deliver();
-      assert.equal(calls, 0);
+      assert.equal(calls, 1, "queued notice is delivered on the next pass");
       assert.equal(
         (await s.pool.query("select * from telegram_outbox where mid like 'notice:%'")).rowCount,
         1,
       );
-      const sent: string[] = [];
-      await deliverReplies(s, {
-        send: async (_actor, body) => {
-          sent.push(body);
-        },
-      });
       assert.equal(sent.length, 1);
       assert.match(sent[0], /Signal Harbor/);
       await deliverReplies(s, {
