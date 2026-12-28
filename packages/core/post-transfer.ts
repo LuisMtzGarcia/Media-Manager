@@ -191,7 +191,7 @@ type Selection = {
   releaseName: string;
 };
 
-const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP)$/;
+const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP|pausedDL|pausedUP)$/;
 const VIDEO_KINDS = new Set(["movie", "tv", "anime", "animeMovie"]);
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -1360,7 +1360,7 @@ export class PostTransfer {
     if (typeof pool.connect !== "function") return { db: undefined };
     const db = await pool.connect();
     try {
-      const result = await db.query("select pg_try_advisory_lock(hashtextextended($1,57)) ok", [asset]);
+      const result = await db.query("select pg_try_advisory_lock(hashtextextended($1,58)) ok", [asset]);
       if (!result.rows[0]?.ok) {
         db.release();
         return null;

@@ -136,7 +136,7 @@ class MemoryDB {
     });
   }
   tick() {
-    return ++this.clock;
+    return Date.now() + ++this.clock;
   }
   ok(rows: unknown[] = [], rowCount = rows.length) {
     return { rows, rowCount };
@@ -460,6 +460,22 @@ class MemoryDB {
       const existed = this.trusted.delete(id);
       return this.ok([], existed ? 1 : 0);
     }
+    if (low.startsWith("insert into trusted_sources values($1,$2,$3)")) {
+      this.trusted.add([params[0], params[1], params[2]].join("|"));
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update discoveries set pack=true where request=$1 and key=$2")) {
+      const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
+      if (!row) return this.ok([], 0);
+      row.pack = true;
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update searches set enabled=true where request=$1")) {
+      const row = this.searches.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.enabled = true;
+      return this.ok([], 1);
+    }
     if (low.startsWith("update discoveries set rejected=true")) {
       const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
       if (!row) return this.ok([], 0);
@@ -468,7 +484,11 @@ class MemoryDB {
       row.pack = false;
       return this.ok([], 1);
     }
-    if (low.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,")) {
+    if (
+      low.startsWith(
+        "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+      )
+    ) {
       const match = sql.match(/where a\.state in \(([^)]+)\)/i);
       const states = match ? [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]) : [];
       const rows = [...this.steps.values()]
@@ -487,8 +507,10 @@ class MemoryDB {
               key: step.key,
               state: step.state,
               progress: step.progress,
+              progress_at: step.progress_at,
               revision: step.revision,
               error: step.error,
+              changed: step.changed,
               phase: search.phase,
               expired: search.expires <= Date.now(),
               attempt: search.attempt,
@@ -505,6 +527,7 @@ class MemoryDB {
               outcome: discovery.decision?.outcome ?? null,
               dattempt: discovery.attempt,
               rejected: discovery.rejected,
+              accepted: discovery.accepted,
               asset_state: asset.state,
             },
           ];
@@ -538,15 +561,15 @@ class MemoryDB {
         !title ||
         !asset ||
         !discovery ||
-        search.revision !== Number(params[3]) ||
+        search.revision < Number(params[3]) ||
         ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
         search.expires <= Date.now() ||
         discovery.attempt !== search.attempt ||
         discovery.rejected ||
+        !discovery.accepted ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
-        (title.kind !== "movie" &&
-          !(discovery.accepted && /^telegram:[0-9]+$/.test(request.actor))) ||
+        (title.kind !== "movie" && !/^telegram:[0-9]+$/.test(request.actor)) ||
         title.retired ||
         title.generated ||
         request.actor !== params[5] ||
@@ -558,6 +581,26 @@ class MemoryDB {
       )
         return this.ok([], 0);
       return this.ok([{ ok: 1 }], 1);
+    }
+    if (
+      low.startsWith(
+        "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      )
+    ) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== params[5]
+      )
+        return this.ok([], 0);
+      row.progress = Number(params[4]);
+      row.error = null;
+      row.changed = this.tick();
+      row.progress_at = this.tick();
+      return this.ok([], 1);
     }
     if (
       low.startsWith(
@@ -933,6 +976,39 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     [[video(0, { progress: 1.2 })], /STAGING_UNSAFE_METADATA/],
     [[video(0), video(2, { name: "other.mp4" })], /STAGING_AMBIGUOUS_VIDEO/],
     [[video(0, { name: "sample.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Synthetic Feature (2021)/Extras/feature.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Synthetic Feature (2021)/Bonus/bonus.mkv" })], /STAGING_NOT_FEATURE/],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Featurettes/featurette.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [[video(0, { name: "Synthetic Feature (2021)/Specials/special.mkv" })], /STAGING_NOT_FEATURE/],
+    [[video(0, { name: "Bonus/Extras/feature.mkv" })], /STAGING_NOT_FEATURE/],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Contenido extra/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Suppléments/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Bonusmaterial/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Special Features/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/EXTRAS/Nested/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Extras y Bonus/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [[video(0, { name: "Synthetic Feature (2021)/特典/extra.mkv" })], /STAGING_NOT_FEATURE/],
     [[video(), subtitle(1, { name: "payload.bin" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "run.exe" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "archive.zip" })], /STAGING_UNEXPECTED_FILES/],
@@ -940,6 +1016,19 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     [[video(), subtitle(1), subtitle(2, { index: 1 })], /STAGING_UNSAFE_METADATA/],
   ];
   for (const [files, error] of bad) assert.throws(() => selectFeature(files), error);
+  for (const name of [
+    "Extras (2005)/Extras.2005.1080p.mkv",
+    "Bonus (2022)/Bonus.2022.1080p.mkv",
+    "Featurettes (2020)/Featurettes.2020.mkv",
+    "Extras/Extras.mkv",
+    "Bonus/Bonus.mkv",
+    "The Extras (2005)/The.Extras.2005.mkv",
+    "Bonus Track (2023)/Bonus.Track.2023.mkv",
+    "Special (2019)/Special.2019.mkv",
+    "Special/Special.mkv",
+    "Special Features (2020)/Special.Features.2020.mkv",
+  ])
+    assert.equal(selectFeature([video(0, { name })]).path, name);
   assert.match(stagingUsage, /\/stage ID KEY CONFIRM/);
   assert.match(stagingUsage, /Downloads\/Incomplete/);
   assert.equal(stagingError(Error("STAGING_UNSAFE_METADATA")), "STAGING_UNSAFE_METADATA");
@@ -1412,6 +1501,7 @@ test("restart resumes existing metadata and selections without duplicate submiss
   assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
 
   qb.setFiles([video(0, { progress: 0.4, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })]);
+  db.steps.get(ASSET)!.error = "APP_STOPPED";
   qb.setState("stoppedDL");
   await new Staging(db.asState(), storage.storage, qb.qb).reconcile();
   assert.equal(qb.adds.length, 1);
@@ -1429,6 +1519,40 @@ test("restart resumes existing metadata and selections without duplicate submiss
   assert.equal(otherQb.starts, 0);
   assert.equal(crashed.steps.get(ASSET)!.state, STAGING.downloading);
   assert.equal(crashed.steps.get(ASSET)!.progress, 3000);
+});
+
+test("owner-paused staging stays paused without start or failure and resumes on retry", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "owner-pause-stage");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready([video(), subtitle()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  const starts = qb.starts;
+  qb.setFiles([video(0, { progress: 0.4, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })]);
+  qb.setState("stoppedDL");
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.downloading);
+  assert.equal(step.error, "OWNER_PAUSED");
+  assert.equal(qb.starts, starts);
+  assert.equal(step.failures, 0);
+  qb.setState("downloading");
+  await staging.reconcile();
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 2000);
+  qb.setState("stoppedDL");
+  await staging.reconcile();
+  assert.equal(step.error, "OWNER_PAUSED");
+  assert.equal(qb.starts, starts);
+  step.error = "APP_STOPPED";
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.downloading);
+  assert.equal(step.error, null);
+  assert.equal(qb.starts, starts + 1);
 });
 
 test("volume is verified before metadata and before start; offline pauses safely", async () => {
@@ -1691,6 +1815,141 @@ test("priority drift during download fails closed, stops managed staging and nev
   assert.equal(db.sources.length, 0);
 });
 
+test("staging waiting states stall on progress_at and tolerate rising checking progress", async () => {
+  const minute = 60 * 1000;
+  for (const waiting of ["metaDL", "allocating", "queuedForChecking"]) {
+    const db = new MemoryDB();
+    await stageAuthorized(db, "stall-" + waiting);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.setState(waiting);
+    const step = db.steps.get(ASSET)!;
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed, waiting);
+    assert.equal(step.error, "STALLED", waiting);
+  }
+  for (const checking of ["checkingDL", "checkingResumeData", "moving"]) {
+    const db = new MemoryDB();
+    await stageAuthorized(db, "long-" + checking);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.ready([video(0, { progress: checking === "moving" ? 1 : 0.5 })], checking);
+    const step = db.steps.get(ASSET)!;
+    step.progress_at = Date.now() - 31 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.preparing, checking);
+    assert.equal(step.error, null, checking);
+    step.progress_at = Date.now() - 7 * 60 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed, checking);
+    assert.equal(step.error, "STALLED", checking);
+  }
+  const db = new MemoryDB();
+  await stageAuthorized(db, "rising-check");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  qb.ready([video(0, { progress: 0.5 })], "checkingDL");
+  step.progress_at = Date.now() - 7 * 60 * minute;
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.preparing);
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 2500);
+  assert.ok(step.progress_at > Date.now() - minute);
+  step.progress_at = Date.now() - 7 * 60 * minute;
+  qb.setFiles([video(0, { progress: 0.6 })]);
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.preparing);
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 3000);
+  assert.ok(step.progress_at > Date.now() - minute);
+});
+
+test("staging running downloads stall on progress_at but tolerate app downtime and clock jumps", async () => {
+  const minute = 60 * 1000;
+  const start = async (name: string) => {
+    const db = new MemoryDB();
+    await stageAuthorized(db, name);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.ready([video(0, { progress: 0.5 })], "downloading");
+    await staging.reconcile();
+    assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+    return { db, qb, staging, step: db.steps.get(ASSET)! };
+  };
+  {
+    const { staging, step } = await start("running-stall");
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed);
+    assert.equal(step.error, "STALLED");
+  }
+  for (const label of ["app-off", "clock-jump"]) {
+    const { qb, staging, step } = await start("running-" + label);
+    step.progress_at = Date.now() - 7 * 60 * minute;
+    step.changed = Date.now() - 7 * 60 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.downloading, label);
+    assert.equal(step.error, null, label);
+    assert.ok(step.progress_at > Date.now() - minute, label);
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    qb.setFiles([video(0, { progress: 0.6 })]);
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.downloading, label);
+    assert.equal(step.progress, 3000, label);
+    assert.ok(step.progress_at > Date.now() - minute, label);
+  }
+});
+
+test("staging tolerates additive trust, approve, pack and acquire changes but stops on cancel", async () => {
+  const db = new MemoryDB();
+  const { requests } = await stageAuthorized(db, "additive-stage");
+  const discovery = db.discoveries.get(REQ + "|" + KEY)!;
+  discovery.release.grant = "synthetic-grant";
+  discovery.release.extra = true;
+  discovery.release.bytes = 5000;
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready([video(), subtitle()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  for (const [mid, text, expected] of [
+    ["additive-trust", `/trust ${short} ${keyShort}`, /Trusted/],
+    ["additive-approve", `/approve ${short} ${keyShort}`, /Approved/],
+    ["additive-pack", `/pack ${short} ${keyShort}`, /Allowed the entire/],
+    ["additive-acquire", `/acquire ${short}`, /Acquisition enabled/],
+  ] as const) {
+    const reply = await requests.handle("telegram:42", mid, text);
+    assert.match(reply.text, expected);
+  }
+  qb.setFiles([video(0, { progress: 0.5, priority: 1 }), subtitle(1, { priority: 0 })]);
+  qb.setState("downloading");
+  const stopsBefore = qb.stops;
+  await staging.reconcile();
+  assert.equal(qb.stops, stopsBefore);
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  assert.equal(db.steps.get(ASSET)!.progress, 2500);
+  const cancelled = await requests.handle("telegram:42", "additive-cancel", `/cancel ${short}`);
+  assert.match(cancelled.text, /Active managed transfers will stop/);
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.stopped);
+  assert.equal(db.steps.get(ASSET)!.error, "CANCELLED");
+});
+
 test("terminal prestaged rows do not starve active staging and SQL reads request ownership", async () => {
   const db = new MemoryDB();
   await stageAuthorized(db, "starvation-stage");
@@ -1732,7 +1991,9 @@ test("terminal prestaged rows do not starve active staging and SQL reads request
   assert.equal(db.steps.get(ASSET)!.state, STAGING.preparing);
   assert.equal(db.steps.get(ASSET)!.error, null);
   const reconcileSql = db.queries.find((sql) =>
-    sql.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,"),
+    sql.startsWith(
+      "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+    ),
   );
   assert.ok(reconcileSql);
   assert.match(reconcileSql, /r\.units,r\.actor/);

@@ -1,8 +1,19 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
-import { authorizedBook, accumulatePack, PixelDrain, QBittorrent, selectPack } from "./transfer";
-import { seasonEpisodes, selectEpisodes } from "./staging";
+import {
+  APP_STOPPED,
+  authorizedBook,
+  accumulatePack,
+  OWNER_PAUSED,
+  PixelDrain,
+  QBittorrent,
+  qbitStoppedByClient,
+  recordedPackSelections,
+  rememberPackSelections,
+  selectPack,
+} from "./transfer";
+import { ACTIVE_TRANSFER_SQL, LONG_STALL_MS, seasonEpisodes, selectEpisodes } from "./staging";
 import { megaBook } from "./mega";
 import { digest, type State } from "./state";
 import { capacity, fileHash, Storage } from "./storage";
@@ -60,6 +71,23 @@ export function torrentId(b: Buffer) {
 export function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
   return progress <= previous && now - since.getTime() >= 1800000;
 }
+const packQueues = new Map<string, Promise<void>>();
+async function serialPack<T>(hash: string, run: () => Promise<T>): Promise<T> {
+  const previous = packQueues.get(hash) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  packQueues.set(hash, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+    if (packQueues.get(hash) === tail) packQueues.delete(hash);
+  }
+}
 export class Acquisition implements Transport {
   private readonly books: BookAcquisition;
   constructor(
@@ -78,19 +106,33 @@ export class Acquisition implements Transport {
     try {
       await this.qb.stop(this.storage, hash);
     } catch (e) {
-      if (!(e instanceof Error && e.message === "TORRENT_MISSING")) throw e;
+      if (
+        !(
+          e instanceof Error &&
+          (e.message === "TORRENT_MISSING" || e.message === "UNMANAGED_TORRENT")
+        )
+      )
+        throw e;
     }
   }
   async reconcile() {
+    await this.state.pool.query(
+      `update acquisition_steps a
+       set state='bound',changed=now()
+       from assets ast, sources src
+       where a.asset=ast.id and src.asset=ast.id and src.hash=ast.hash
+         and ast.hash is not null and ast.state not in ('needs_source','covered')
+         and a.state in ('planned','downloading','checking','staging')`,
+    );
     const rows = await this.state.pool.query(
-      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<>a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
+      "select a.asset,a.request,a.key,d.release->>'infoHash' hash from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.state in ('planned','downloading','checking','staging') and (s.phase in ('cancelled','expired','complete') or s.expires<=now() or s.revision<a.revision or d.rejected or (not d.accepted and not exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')))) limit 50",
     );
     for (const row of rows.rows) {
       try {
         let owned = true;
         if (row.hash) {
           const active = await this.state.pool.query(
-            "select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in ('staging','downloading','checking') and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1",
+            `select 1 from acquisition_steps a join searches s on s.request=a.request join discoveries d on d.request=a.request and d.key=a.key join requests r on r.id=s.request join titles t on r.title=t.id where a.asset<>$1 and d.release->>'infoHash'=$2 and a.state in (${ACTIVE_TRANSFER_SQL}) and s.phase not in ('cancelled','expired','complete') and s.expires>now() and s.revision=a.revision and not d.rejected and (d.accepted or exists(select 1 from trusted_sources ts where ts.actor=r.actor and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))) limit 1`,
             [row.asset, row.hash],
           );
           if (active.rowCount) owned = false;
@@ -107,8 +149,28 @@ export class Acquisition implements Transport {
   }
   private async mark(job: Job, state: string, bytes: number) {
     await this.state.pool.query(
-      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,error=null,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
+    );
+  }
+  private async markError(job: Job, code: string) {
+    await this.state.pool.query(
+      "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, code, job.request, job.key, job.revision],
+    );
+  }
+  private async resume(job: Job, bytes: number) {
+    await this.state.pool.query(
+      "update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, bytes, job.request, job.key, job.revision],
+    );
+  }
+  private async wait(job: Job, bytes: number, reset: boolean) {
+    await this.state.pool.query(
+      reset
+        ? "update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')"
+        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, bytes, job.request, job.key, job.revision],
     );
   }
   private async torrent(
@@ -119,6 +181,16 @@ export class Acquisition implements Transport {
     const selected = job.rule;
     if (isBookPlan(selected)) throw Error("BAD_MANIFEST");
     const g = selected;
+    if (g.kind === "tv" || g.kind === "anime")
+      return serialPack(v.hash, () => this.torrentLocked(job, v, g, active));
+    return this.torrentLocked(job, v, g, active);
+  }
+  private async torrentLocked(
+    job: Job,
+    v: Extract<Grant["via"], { type: "torrent" }>,
+    g: Grant,
+    active: () => Promise<boolean>,
+  ) {
     const existing = await this.qb.managed(this.storage, v.hash).catch((e) => {
       if (e.message === "TORRENT_MISSING") return null;
       throw e;
@@ -140,9 +212,36 @@ export class Acquisition implements Transport {
     }
     const { files, t } = existing;
     // Verification is active work; stale byte progress must not look like a stall after restart.
-    if (/checking/i.test(t.state)) return;
+    if (/checking/i.test(t.state)) {
+      const targetFile = files.find((file) => file.index === v.index);
+      const observed = Math.floor((targetFile?.progress ?? 0) * (targetFile?.size ?? 0));
+      const started = new Date(job.started).getTime();
+      const changed = job.changed ? new Date(job.changed).getTime() : started;
+      const now = Date.now();
+      if (observed > job.progress) {
+        await this.wait(job, observed, true);
+        return;
+      }
+      if (now - changed >= LONG_STALL_MS) {
+        await this.wait(job, job.progress, true);
+        return;
+      }
+      if (now - started >= LONG_STALL_MS) throw Error("CHECKING_TIMEOUT");
+      await this.wait(job, job.progress, false);
+      return;
+    }
     if (!files.length || /metaDL/i.test(t.state)) {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     const episodeMode = g.kind === "tv" || g.kind === "anime";
@@ -157,11 +256,20 @@ export class Acquisition implements Transport {
       const file = files.find((item) => item.index === pick.index);
       if (!file) throw Error("BAD_MANIFEST");
       target = { ...file, path: pick.path };
-      wanted = accumulatePack(
-        files,
-        episodes.map((episode) => episode.index),
-        [pick.index],
-      );
+      wanted = await this.state.tx(async (db) => {
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [v.hash]);
+        const recorded = await recordedPackSelections(db, v.hash);
+        const next = accumulatePack(
+          files,
+          episodes.map((episode) => episode.index),
+          [pick.index],
+          recorded.length ? recorded : undefined,
+        );
+        const selected = new Set(next);
+        const confirmed = files.every((item) => selected.has(item.index) === item.priority > 0);
+        if (target.progress !== 1 || confirmed) await rememberPackSelections(db, v.hash, next);
+        return next;
+      });
       selectPack(files, wanted);
     } else {
       selectPack(files, [v.index]);
@@ -190,15 +298,40 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
-    if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
-    if (t.state === "stoppedDL" || t.state === "stoppedUP") {
-      if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.qb.start(this.storage, v.hash, wanted, active);
-    } else if (!confirmed) {
-      if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
-      if (!(await active())) throw Error("SEARCH_CHANGED");
-      await this.stopHash(v.hash);
-      return;
+    const stopped = ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(String(t.state));
+    const resumed = job.error === OWNER_PAUSED;
+    if (stopped) {
+      if (qbitStoppedByClient(t)) throw Error("STALLED");
+      const appStartable =
+        job.error === APP_STOPPED ||
+        job.state === "planned" ||
+        (job.state === "staging" && files.length > 0);
+      if (appStartable) {
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
+      } else {
+        if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
+        return;
+      }
+    } else {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, bytes, true);
+        await this.mark(job, "downloading", bytes);
+        return;
+      }
+      if (resumed) await this.resume(job, bytes);
+      if (!resumed && stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+      if (!confirmed) {
+        if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        await this.markError(job, APP_STOPPED);
+        await this.stopHash(v.hash);
+        return;
+      }
     }
     await this.mark(job, "downloading", bytes);
     return;

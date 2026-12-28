@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import { lstat, open, readFile, readdir, unlink } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parse } from "parse5";
@@ -28,8 +30,137 @@ export type BookMirrorDownload = {
 };
 
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
-const PRIVATE_HOST =
-  /^(?:localhost|127\.|0\.0\.0\.0|\[?::1\]?|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
+
+function parseIpv4(text: string) {
+  const parts = text.split(".");
+  if (parts.length !== 4) return;
+  const nums = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  if (nums.some((n) => !Number.isSafeInteger(n) || n < 0 || n > 255)) return;
+  return nums;
+}
+function privateIpv4(parts: number[]) {
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return a >= 224;
+}
+function parseIpv6(text: string) {
+  if (!text || text.includes("%")) return;
+  let input = text.toLowerCase();
+  const lastColon = input.lastIndexOf(":");
+  if (lastColon >= 0 && input.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIpv4(input.slice(lastColon + 1));
+    if (!v4) return;
+    const hi = ((v4[0] as number) << 8) | (v4[1] as number);
+    const lo = ((v4[2] as number) << 8) | (v4[3] as number);
+    input = input.slice(0, lastColon + 1) + hi.toString(16) + ":" + lo.toString(16);
+  }
+  const halves = input.split("::");
+  if (halves.length > 2) return;
+  const parseSide = (side: string) =>
+    side
+      ? side
+          .split(":")
+          .map((group) => (/^[0-9a-f]{1,4}$/.test(group) ? Number.parseInt(group, 16) : Number.NaN))
+      : [];
+  const left = parseSide(halves[0] as string);
+  const right = halves.length === 2 ? parseSide(halves[1] as string) : [];
+  if ([...left, ...right].some((n) => !Number.isSafeInteger(n) || n < 0 || n > 0xffff)) return;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  if (left.length + right.length >= 8) return;
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
+}
+function embeddedIpv4(hi: number, lo: number) {
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+function privateIpv6(groups: number[]) {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (groups.every((g) => g === 0)) return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1)
+    return true;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+    return privateIpv4(embeddedIpv4(g6, g7));
+  if (g0 === 0x2002) return privateIpv4(embeddedIpv4(g1, g2));
+  if (g0 === 0x2001 && g1 === 0x0000)
+    return (
+      privateIpv4(embeddedIpv4(g2, g3)) ||
+      privateIpv4(embeddedIpv4(g6 ^ 0xffff, g7 ^ 0xffff))
+    );
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+  return false;
+}
+export function isPrivateHost(hostname: string) {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host || host.includes("%")) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  const family = isIP(host);
+  if (family === 4) {
+    const v4 = parseIpv4(host);
+    return !v4 || privateIpv4(v4);
+  }
+  if (family === 6) {
+    const v6 = parseIpv6(host);
+    return !v6 || privateIpv6(v6);
+  }
+  return false;
+}
+const hostLookups = new Map<string, Promise<string[]>>();
+function resolveHost(host: string) {
+  let pending = hostLookups.get(host);
+  if (!pending) {
+    pending = lookup(host, { all: true, verbatim: true })
+      .then((rows) => rows.map((row) => row.address))
+      .catch((error) => {
+        hostLookups.delete(host);
+        throw error;
+      });
+    hostLookups.set(host, pending);
+  }
+  return pending;
+}
+export async function assertPublicHost(
+  url: URL,
+  resolver: (host: string) => Promise<string[]> = resolveHost,
+) {
+  if (isPrivateHost(url.hostname)) throw Error("UNSAFE_URL");
+  const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (isIP(host)) return;
+  let addresses: string[];
+  try {
+    addresses = await resolver(host);
+  } catch {
+    throw Error("PROVIDER_DNS");
+  }
+  if (!Array.isArray(addresses) || !addresses.length) throw Error("PROVIDER_DNS");
+  if (addresses.some((address) => isPrivateHost(address))) throw Error("UNSAFE_URL");
+}
 
 function validLinkUrl(raw: unknown): URL | undefined {
   if (typeof raw !== "string") return;
@@ -43,7 +174,7 @@ function validLinkUrl(raw: unknown): URL | undefined {
     url.username ||
     url.password ||
     !url.hostname ||
-    PRIVATE_HOST.test(url.hostname)
+    isPrivateHost(url.hostname)
   )
     return;
   return url;
@@ -162,13 +293,9 @@ export async function getComicsDetailMirrors(
     headers: { Accept: "text/html;q=0.9, */*;q=0.1" },
     signal: AbortSignal.any([signal, AbortSignal.timeout(16000)]),
   });
-  if (response.status === 429) {
-    await response.body?.cancel().catch(() => undefined);
-    throw Error("RATE_LIMIT");
-  }
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    throw Error("PROVIDER_HTTP");
+    throw httpStatusError(response.status, response);
   }
   const body = (await bounded(response, 4 * 1024 ** 2)).toString();
   const mirrors: BookMirror[] = [];
@@ -186,11 +313,93 @@ export async function getComicsDetailMirrors(
   return mirrors;
 }
 
+function downloadTimeout(name: string, fallback: number) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+function idleGuard(signal: AbortSignal, idleMs: number, totalMs: number) {
+  const controller = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
+  let rejectAbort: ((error: Error) => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  aborted.catch(() => undefined);
+  const abort = (reason: Error) => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectAbort?.(reason);
+  };
+  const reset = () => {
+    if (controller.signal.aborted) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), idleMs);
+    idleTimer.unref?.();
+  };
+  const onAbort = () => abort(signal.reason instanceof Error ? signal.reason : Error("ABORTED"));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  totalTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), totalMs);
+  totalTimer.unref?.();
+  reset();
+  return {
+    signal: controller.signal,
+    reset,
+    race<T>(promise: Promise<T>): Promise<T> {
+      return Promise.race([promise, aborted]);
+    },
+    cleanup() {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
+type IdleGuard = ReturnType<typeof idleGuard>;
+function guardedResponse(response: Response, guard: IdleGuard): Response {
+  const body = response.body;
+  if (!body) {
+    guard.cleanup();
+    return response;
+  }
+  const reader = body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await guard.race(reader.read());
+        if (done) {
+          guard.cleanup();
+          controller.close();
+          return;
+        }
+        guard.reset();
+        controller.enqueue(value);
+      } catch (error) {
+        guard.cleanup();
+        await reader.cancel().catch(() => undefined);
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      guard.cleanup();
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
 async function fetchFollowing(
   http: typeof fetch,
   rawUrl: string,
   init: { method?: string; body?: URLSearchParams; headers?: Record<string, string> },
   signal: AbortSignal,
+  resolver?: (host: string) => Promise<string[]>,
 ): Promise<{ response: Response; url: string }> {
   let current = validLinkUrl(rawUrl);
   if (!current) throw Error("UNSAFE_URL");
@@ -199,17 +408,38 @@ async function fetchFollowing(
   let headers: Record<string, string> = { ...(init.headers ?? {}) };
   for (let hop = 0; hop <= 4; hop++) {
     signal.throwIfAborted();
-    const response = await http(current.href, {
-      method,
-      body,
-      headers,
-      redirect: "manual",
-      credentials: "omit",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
-    });
+    try {
+      await assertPublicHost(current, resolver);
+    } catch (error) {
+      if (error instanceof Error && error.message === "PROVIDER_DNS") throw error;
+      throw Error(hop === 0 ? "UNSAFE_URL" : "UNSAFE_REDIRECT");
+    }
+    const guard = idleGuard(
+      signal,
+      downloadTimeout("MM_DOWNLOAD_IDLE_MS", 60000),
+      downloadTimeout("MM_DOWNLOAD_TOTAL_MS", 6 * 60 * 60 * 1000),
+    );
+    let response: Response;
+    try {
+      response = await guard.race(
+        http(current.href, {
+          method,
+          body,
+          headers,
+          redirect: "manual",
+          credentials: "omit",
+          signal: guard.signal,
+        }),
+      );
+      guard.reset();
+    } catch (error) {
+      guard.cleanup();
+      throw error;
+    }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       await response.body?.cancel().catch(() => undefined);
+      guard.cleanup();
       if (!location || hop === 4) throw Error("UNSAFE_REDIRECT");
       let next: URL | undefined;
       try {
@@ -229,7 +459,7 @@ async function fetchFollowing(
       current = next;
       continue;
     }
-    return { response, url: current.href };
+    return { response: guardedResponse(response, guard), url: current.href };
   }
   throw Error("UNSAFE_REDIRECT");
 }
@@ -304,6 +534,7 @@ async function openMirror(
   signal: AbortSignal,
   depth = 0,
   range?: MirrorRange,
+  resolver?: (host: string) => Promise<string[]>,
 ): Promise<{ response: Response; url: string }> {
   if (depth > 2) throw Error("PROVIDER_REFUSED");
   if (mirror.kind !== "link") throw Error("BAD_MANIFEST");
@@ -313,6 +544,7 @@ async function openMirror(
       mirror.url,
       { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
+      resolver,
     );
   }
   const parsed = validLinkUrl(mirror.url);
@@ -323,6 +555,7 @@ async function openMirror(
       mirror.url,
       { method: "GET", headers: mirrorDownloadHeaders(range) },
       signal,
+      resolver,
     );
   }
   const page = await fetchFollowing(
@@ -330,13 +563,14 @@ async function openMirror(
     mirror.url,
     { method: "GET", headers: { Accept: "text/html, */*;q=0.1" } },
     signal,
+    resolver,
   );
   if (!(await isHtmlResponse(page.response))) return page;
   const html = await readHtml(page.response, signal);
   if (mirror.provider === "mediafire") {
     const direct = resolveMediaFireLink(html);
     if (!direct) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, direct, signal, depth + 1, range);
+    return openMirror(http, direct, signal, depth + 1, range, resolver);
   }
   const form = resolveOneFichierForm(html, page.url);
   if (!form) throw Error("PROVIDER_REFUSED");
@@ -352,11 +586,12 @@ async function openMirror(
       },
     },
     signal,
+    resolver,
   );
   if (await isHtmlResponse(posted.response)) {
     const nested = resolveMediaFireLink(await readHtml(posted.response, signal));
     if (!nested) throw Error("PROVIDER_REFUSED");
-    return openMirror(http, nested, signal, depth + 1, range);
+    return openMirror(http, nested, signal, depth + 1, range, resolver);
   }
   return posted;
 }
@@ -396,21 +631,70 @@ async function discard(response: Response) {
   await response.body?.cancel().catch(() => undefined);
 }
 
-function checkDownloadStatus(response: Response) {
-  if (response.status === 429) throw Error("RATE_LIMIT");
-  if (response.status === 401 || response.status === 403) throw Error("PROVIDER_AUTH");
-}
-
-function declaredLength(response: Response, optional: boolean): number | undefined {
+function declaredLength(response: Response): number | undefined {
   const declared = response.headers.get("content-length");
-  if (declared === null) {
-    if (optional) return undefined;
-    throw Error("BAD_MAGIC");
+  if (declared === null) return undefined;
+  const length = /^\d+$/.test(declared) ? Number(declared) : Number.NaN;
+  if (!Number.isSafeInteger(length) || length < 1) {
+    void response.body?.cancel().catch(() => undefined);
+    throw Error("BAD_MAGIC_NO_LENGTH");
   }
-  if (!/^\d+$/.test(declared)) throw Error("BAD_MAGIC");
-  const length = Number(declared);
-  if (!Number.isSafeInteger(length) || length < 1) throw Error("BAD_MAGIC");
   return length;
+}
+export class ProviderError extends Error {
+  retryAfterSeconds?: number;
+  host?: string;
+  constructor(message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+export function providerRetryAfter(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const value = (error as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? Math.min(seconds, 30 * 86400) : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(30 * 86400, Math.max(0, Math.ceil((at - Date.now()) / 1000)));
+}
+function httpStatusError(status: number, response?: Response) {
+  const retryAfter = response ? parseRetryAfter(response.headers.get("retry-after")) : undefined;
+  const code =
+    status === 401 || status === 403
+      ? "PROVIDER_AUTH"
+      : status === 408
+        ? "PROVIDER_TIMEOUT"
+        : status === 429
+          ? "RATE_LIMIT"
+          : status >= 500 && status <= 599
+            ? "PROVIDER_HTTP_5XX"
+            : status >= 400 && status <= 499
+              ? "PROVIDER_HTTP_4XX"
+              : status >= 100 && status <= 599
+                ? `PROVIDER_HTTP_${Math.floor(status / 100)}XX`
+                : "PROVIDER_HTTP";
+  return new ProviderError(code, retryAfter);
+}
+function htmlLike(data: Buffer) {
+  const head = data.subarray(0, 512).toString("utf8").trimStart().toLowerCase();
+  return (
+    head.startsWith("<!doctype html") ||
+    head.startsWith("<html") ||
+    head.startsWith("<head") ||
+    head.startsWith("<body")
+  );
+}
+function magicError(data: Buffer) {
+  return Error(htmlLike(data) ? "BAD_MAGIC_HTML" : "BAD_MAGIC_WRONG_TYPE");
 }
 
 function responseValidator(response: Response): string | undefined {
@@ -499,6 +783,7 @@ async function legacyCompletePartial(
   total: number,
   expectedSha256: string | undefined,
 ): Promise<{ path: string; data: Buffer; magic: "zip" | "rar" } | undefined> {
+  if (expectedSha256 === undefined || !/^[a-f0-9]{64}$/.test(expectedSha256)) return;
   const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -531,7 +816,7 @@ async function writeStream(
   if (await isHtmlResponse(response)) {
     await discard(response);
     if (resumable) await unlink(part).catch(() => undefined);
-    throw Error("BAD_MAGIC");
+    throw Error("BAD_MAGIC_HTML");
   }
   const reader = response.body.getReader();
   let total = expectedOffset;
@@ -578,13 +863,14 @@ export async function downloadBookMirrorLink(
     signal: AbortSignal;
     onProgress?: (n: number) => void;
     expectedSha256?: string;
+    resolver?: (host: string) => Promise<string[]>;
   },
 ): Promise<BookMirrorDownload> {
   const onProgress = options.onProgress ?? (() => undefined);
   if (mirror.provider === "mega") {
     const data = await megaPublicLink(storage, mirror.url, options.signal);
     const magic = bookMagic(data);
-    if (!magic) throw Error("BAD_MAGIC");
+    if (!magic) throw magicError(data);
     if (options.expectedSha256 !== undefined) {
       if (!/^[a-f0-9]{64}$/.test(options.expectedSha256) || digest(data) !== options.expectedSha256)
         throw Error("CHECKSUM");
@@ -633,9 +919,8 @@ export async function downloadBookMirrorLink(
             : { ifRange: tokenValidator(resume.token) as string }),
         }
       : undefined;
-    const opened = await openMirror(http, mirror, options.signal, 0, range);
+    const opened = await openMirror(http, mirror, options.signal, 0, range, options.resolver);
     const { response } = opened;
-    checkDownloadStatus(response);
     if (response.status === 416 && resume) {
       await discard(response);
       await unlink(resume.path).catch(() => undefined);
@@ -691,28 +976,35 @@ export async function downloadBookMirrorLink(
       const magic = bookMagic(data);
       if (!magic) {
         await unlink(partial.path).catch(() => undefined);
-        throw Error("BAD_MAGIC");
+        throw magicError(data);
       }
       return finishDownload(partial.path, data, magic, options.expectedSha256);
     }
     if (response.status !== 200) {
       await discard(response);
-      throw Error("PROVIDER_HTTP");
+      throw httpStatusError(response.status, response);
     }
     if (resume) {
       await unlink(resume.path).catch(() => undefined);
       resume = undefined;
     }
-    const total = declaredLength(response, true);
-    if (total !== undefined) capacity((await storage.verify()).free, total * 3);
-    else await storage.verify();
+    const total = declaredLength(response);
+    let limit: number | undefined;
     if (total !== undefined) {
+      capacity((await storage.verify()).free, total * 3);
       const legacy = await legacyCompletePartial(dir, total, options.expectedSha256);
       if (legacy) {
         await discard(response);
         onProgress(total);
         return finishDownload(legacy.path, legacy.data, legacy.magic, options.expectedSha256);
       }
+    } else {
+      const free = (await storage.verify()).free;
+      capacity(free, 0);
+      const minFree = Number(process.env.MIN_FREE_GIB ?? 20) * 2 ** 30;
+      const safe = free - minFree;
+      if (!Number.isSafeInteger(safe) || safe < 1) throw Error("LOW_SPACE");
+      limit = Math.min(128 * 2 ** 30, safe);
     }
     const validator = responseValidator(response);
     const token = total === undefined ? undefined : partialToken(validator, options.expectedSha256);
@@ -729,12 +1021,12 @@ export async function downloadBookMirrorLink(
       response,
       options.signal,
       onProgress,
-      total,
+      total ?? limit,
       resumable,
     );
     if (count < 1) {
       await unlink(part).catch(() => undefined);
-      throw Error("BAD_MAGIC");
+      throw Error("BAD_MAGIC_WRONG_TYPE");
     }
     if (total !== undefined && count !== total) {
       if (!resumable) await unlink(part).catch(() => undefined);
@@ -749,7 +1041,7 @@ export async function downloadBookMirrorLink(
     const magic = bookMagic(data);
     if (!magic) {
       await unlink(part).catch(() => undefined);
-      throw Error("BAD_MAGIC");
+      throw magicError(data);
     }
     return finishDownload(part, data, magic, options.expectedSha256);
   }

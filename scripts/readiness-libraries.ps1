@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string] $BundleRoot,
     [ValidateSet('Both', 'Komga', 'Jellyfin')][string] $Library = 'Both',
-    [ValidateSet('Scan', 'Releases', 'Offers', 'Comics', 'Compendiums')][string] $Suite = 'Scan'
+    [ValidateSet('Scan', 'Releases', 'Offers', 'Comics', 'Compendiums', 'Video', 'Manga', 'MangaPacks', 'MangaComic')][string] $Suite = 'Scan'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -18,7 +18,12 @@ $excluded = @(8080, 15432, 16379, 18096, 25601, 9696)
 if ($PSVersionTable.PSVersion.Major -lt 7 -or !$IsWindows) { throw 'Windows PowerShell 7 required' }
 if ($checkout -eq $BundleRoot -or (Test-Path -LiteralPath "$checkout/.env") -or
     (Test-Path -LiteralPath "$checkout/.runtime/volume.json")) { throw 'Use an isolated checkout' }
-if ($Suite -ne 'Scan') {
+if ($Suite -eq 'Video') {
+    if ($Library -eq 'Komga') { throw 'Video tests require Jellyfin' }
+    $Library = 'Jellyfin'
+    $dbTemp = (Resolve-Path -LiteralPath $env:TEMP).Path
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($dbTemp)).DriveFormat -ne 'NTFS') { throw 'Require an NTFS temp directory for PostgreSQL' }
+} elseif ($Suite -ne 'Scan') {
     if ($Library -eq 'Jellyfin') { throw 'Book tests require Komga' }
     $Library = 'Komga'
     $dbTemp = (Resolve-Path -LiteralPath $env:TEMP).Path

@@ -70,7 +70,7 @@ function candidate(key: string, release: Hit, extra: Record<string, unknown> = {
   };
 }
 
-function searchEngine(rows: Record<string, unknown>[]) {
+function searchEngine(rows: Record<string, unknown>[], logRows: { detail: string }[] = []) {
   const request = "11111111-1111-4111-8111-111111111111";
   const queries: { sql: string; params: unknown[] }[] = [];
   const state = {
@@ -78,7 +78,8 @@ function searchEngine(rows: Record<string, unknown>[]) {
       query: async (sql: string, params: unknown[] = []) => {
         queries.push({ sql, params });
         if (sql.startsWith("select d.*,ts.actor")) return { rows, rowCount: rows.length };
-        if (sql.startsWith("select detail from search_log")) return { rows: [], rowCount: 0 };
+        if (sql.startsWith("select detail from search_log"))
+          return { rows: logRows, rowCount: logRows.length };
         throw Error("UNEXPECTED_POOL_QUERY: " + sql);
       },
     },
@@ -178,4 +179,16 @@ test("stored discovery selection reports no viable match when only unconfirmed t
   const update = engine.queries.find((query) => query.params[1] === "waiting");
   assert.ok(update);
   assert.match(String(update.params[2]), /No viable match/);
+});
+
+test("waiting reason reports temporary provider failures instead of no viable match", async () => {
+  for (const code of ["PROVIDER_TEMPORARY", "PROVIDER_AUTH", "BUDGET", "PROVIDER_DNS"]) {
+    const engine = searchEngine([], [{ detail: "getcomics · query · " + code }]);
+    await engine.choose();
+    const update = engine.queries.find((query) => query.params[1] === "waiting");
+    assert.ok(update, code);
+    const summary = String(update.params[2]);
+    assert.match(summary, /Limited search/, code);
+    assert.doesNotMatch(summary, /No viable match/, code);
+  }
 });

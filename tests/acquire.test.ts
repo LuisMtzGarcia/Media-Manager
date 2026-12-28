@@ -65,6 +65,14 @@ test("archive listing allows large collected editions and skips benign watermark
     () => listing(block("zWater.jpg").replace("Encrypted = -", "Encrypted = +")),
     /UNSAFE_ARCHIVE/,
   );
+  const overBudget = Array.from({ length: 70 }, (_, index) =>
+    block(`page-${index}.jpg`, 1024 * 1024),
+  ).join("\n\n");
+  assert.throws(
+    () => listing(overBudget, { dataLength: 1024 * 1024 }),
+    /UNSAFE_ARCHIVE/,
+  );
+  assert.equal(listing(overBudget, { dataLength: 2 * 1024 * 1024 }).length, 70);
 });
 test("torrent identity uses original bytes, rejects duplicates and stalls only without progress", () => {
   const info = "d4:name4:test6:lengthi23ee";
@@ -186,9 +194,394 @@ test("managed torrent checking states stay pending after restart without side ef
     { torrentState: "checkingUP", files: [] },
   ]) {
     const calls: string[] = [];
-    const acquisition = torrentAcquisition(torrentState, files, calls);
-    assert.equal(await acquisition.transfer(torrentJob(), async () => true), "pending");
+    const updates: string[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string) => {
+          updates.push(sql);
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: torrentState }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    const now = Date.now();
+    assert.equal(
+      await acquisition.transfer(
+        {
+          ...torrentJob(),
+          started: new Date(now - 1000),
+          changed: new Date(now - 1000),
+        },
+        async () => true,
+      ),
+      "pending",
+    );
     assert.deepEqual(calls, ["managed"]);
+    assert.ok(updates.some((sql) => sql.includes("changed=now()")));
+  }
+});
+test("acquire checking states time out to owner review after six hours without progress", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const state = {
+    pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  await assert.rejects(
+    acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 1000),
+        progress: 5,
+      },
+      async () => true,
+    ),
+    /CHECKING_TIMEOUT/,
+  );
+});
+test("acquire checking progress resets the six-hour limit", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  const state = {
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  assert.equal(
+    await acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 1000),
+        progress: 0,
+      },
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.ok(
+    updates.some(
+      (entry) =>
+        entry.sql.includes("progress=$2") &&
+        entry.sql.includes("progress_at=now()") &&
+        entry.params[1] === 5,
+    ),
+  );
+});
+test("acquire checking downtime does not count toward the six-hour limit", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  const state = {
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => ({ t: { state: "checkingDL" }, files }),
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const now = Date.now();
+  assert.equal(
+    await acquisition.transfer(
+      {
+        ...torrentJob(),
+        started: new Date(now - 7 * 60 * 60 * 1000),
+        changed: new Date(now - 7 * 60 * 60 * 1000),
+        progress: 5,
+      },
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.ok(
+    updates.some(
+      (entry) =>
+        entry.sql.includes("progress_at=now()") &&
+        entry.params[1] === 5 &&
+        entry.sql.includes("changed=now()"),
+    ),
+  );
+});
+test("owner-paused torrents stay paused without start, stop or retry strikes", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const calls: string[] = [];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  let torrentState = "stoppedDL";
+  const state = {
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      return { t: { state: torrentState }, files };
+    },
+    start: async () => {
+      calls.push("start");
+      torrentState = "downloading";
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  const base = { ...torrentJob(), started: new Date(0), progress: 5, state: "downloading" };
+  assert.equal(await acquisition.transfer(base, async () => true), "pending");
+  assert.deepEqual(calls, ["managed"]);
+  assert.ok(updates.some((entry) => entry.params[1] === "OWNER_PAUSED"));
+  assert.ok(!updates.some((entry) => entry.sql.includes("state=$2")));
+  calls.length = 0;
+  torrentState = "downloading";
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "OWNER_PAUSED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed"]);
+  assert.ok(
+    updates.some(
+      (entry) => entry.sql.includes("state=$2") && entry.params[1] === "downloading",
+    ),
+  );
+  calls.length = 0;
+  torrentState = "stoppedDL";
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "OWNER_PAUSED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed"]);
+  calls.length = 0;
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "APP_STOPPED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed", "start"]);
+});
+test("legacy qBittorrent paused state names are treated as owner pause", async () => {
+  for (const torrentState of ["pausedDL", "pausedUP"]) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const updates: { sql: string; params: unknown[] }[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string, params: unknown[] = []) => {
+          updates.push({ sql, params });
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: torrentState }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    assert.equal(
+      await acquisition.transfer(
+        { ...torrentJob(), started: new Date(0), changed: new Date(), progress: 5, state: "downloading" },
+        async () => true,
+      ),
+      "pending",
+      torrentState,
+    );
+    assert.deepEqual(calls, ["managed"], torrentState);
+    assert.ok(
+      updates.some((entry) => entry.params[1] === "OWNER_PAUSED"),
+      torrentState + " must mark owner pause",
+    );
+  }
+});
+test("old running and waiting torrent steps tolerate app downtime after upgrade", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const old = new Date(Date.now() - 2 * 86400000);
+  for (const [torrentState, jobState] of [
+    ["downloading", "downloading"],
+    ["metaDL", "staging"],
+    ["metaDL", "planned"],
+  ] as const) {
+    const updates: { sql: string; params: unknown[] }[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string, params: unknown[] = []) => {
+          updates.push({ sql, params });
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => ({
+        t: { state: torrentState },
+        files: torrentState === "metaDL" ? [] : files,
+      }),
+      start: async () => undefined,
+      stop: async () => undefined,
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    const job = {
+      ...torrentJob(),
+      state: jobState,
+      started: old,
+      changed: old,
+      progress: torrentState === "metaDL" ? 0 : 5,
+    };
+    assert.equal(await acquisition.transfer(job, async () => true), "pending", torrentState + " " + jobState);
+    assert.ok(
+      updates.some(
+        (entry) =>
+          entry.sql.includes("progress_at=now()") &&
+          entry.sql.includes("changed=now()") &&
+          entry.params[1] === (torrentState === "metaDL" ? 0 : 5),
+      ),
+      torrentState + " " + jobState + " must reset its old clock once",
+    );
+  }
+});
+test("app-stopped and not-yet-started torrents still start after restart", async () => {
+  for (const [jobState, error] of [
+    ["staging", null],
+    ["planned", null],
+    ["downloading", "APP_STOPPED"],
+  ] as const) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const state = {
+      pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: "stoppedDL" }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    assert.equal(
+      await acquisition.transfer(
+        { ...torrentJob(), state: jobState, error, started: new Date(0), progress: 5 },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(calls, ["managed", "start"]);
+  }
+});
+test("qBittorrent self-stopped torrents are not treated as owner pause", async () => {
+  for (const t of [
+    { state: "error", error: 1 },
+    { state: "stoppedDL", error: 1 },
+    { state: "stoppedUP", ratio: 2, max_ratio: 1 },
+  ]) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const updates: string[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string) => {
+          updates.push(sql);
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    await assert.rejects(
+      acquisition.transfer(
+        { ...torrentJob(), started: new Date(0), progress: 5 },
+        async () => true,
+      ),
+      /STALLED/,
+    );
+    assert.deepEqual(calls, ["managed"]);
+    assert.ok(!updates.some((sql) => sql.includes("OWNER_PAUSED")));
   }
 });
 test("metadata wait and missing files still stall with stale start", async () => {
@@ -390,6 +783,35 @@ function syntheticDurableState(job: Job, title: Title) {
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[1] &&
+          row.key === params[2] &&
+          row.revision === params[3],
+      );
+      if (!step || !["planned", "downloading", "checking", "staging"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      step.state = "bound";
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("update acquisition_steps set progress=$2,progress_at=now()")) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[2] &&
+          row.key === params[3] &&
+          row.revision === params[4],
+      );
+      if (!step || ["stopped", "failed", "bound"].includes(step.state))
+        return { rows: [], rowCount: 0 };
+      step.progress = Number(params[1]);
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("update acquisition_steps set changed=now(),error=null")) {
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes("update acquisition_steps set state=$2")) {
       const step = steps.find(
         (row) =>
@@ -597,7 +1019,7 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.ok(intakeNames.includes("en.srt"));
     assert.ok(intakeNames.includes("es-419.srt"));
     assert.ok(!intakeNames.some((name) => /0[13]\.mkv/.test(name)));
-    assert.deepEqual(durable.steps.map((step) => step.state), ["checking"]);
+    assert.deepEqual(durable.steps.map((step) => step.state), ["bound"]);
     assert.equal(durable.asset.state, "queued");
     assert.equal(durable.sources.length, 1);
     const proof = virtualFiles.get("virtual/proof.json");
@@ -626,9 +1048,8 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.deepEqual(inspectCalls[0], ["virtual/" + published, []]);
     assert.equal((inspectCalls[1][1] as unknown[]).length, 2);
 
-    // The worker marks the bound step after transfer returns; redelivery must not
+    // bind marks the step bound in the same transaction; redelivery must not
     // duplicate the approved source or move that durable step back to checking.
-    durable.steps[0].state = "bound";
     durable.steps[0].progress = movie.length;
     const sourcesBefore = structuredClone(durable.sources);
     await assert.rejects(acquisition.transfer(job, active), /NOT_REQUESTED/);
@@ -640,6 +1061,49 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     assert.equal(publications.length, 2);
     assert.deepEqual(publications[1], publications[0]);
     assert.equal(durable.bindSelects, 2);
+  });
+});
+
+test("bind never revives stopped or failed acquisition steps", async () => {
+  for (const terminal of ["stopped", "failed"]) {
+    const fixture = syntheticMovieFixture();
+    const { job, title, movie, virtualFiles } = fixture;
+    const files: TorrentFile[] = [
+      { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 1 },
+    ];
+    const { state, durable } = syntheticDurableState(job, title);
+    durable.steps[0].state = terminal;
+    const { storage } = syntheticStorage(fixture);
+    const qbControl = syntheticQb("stoppedUP", files);
+    const acquisition = new Acquisition(state, storage, qbControl.qb);
+    await withSyntheticRuntime(virtualFiles, async () => {
+      assert.equal(await acquisition.transfer(job, async () => true), "bound");
+      assert.equal(durable.asset.state, "queued");
+      assert.equal(durable.sources.length, 1);
+      assert.equal(durable.steps[0].state, terminal);
+    });
+  }
+});
+
+test("slow resume-data checking stays pending without marking downloading", async () => {
+  const fixture = syntheticMovieFixture();
+  const { title, movie, virtualFiles } = fixture;
+  const files: TorrentFile[] = [
+    { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 0.5 },
+  ];
+  const job: Job = { ...fixture.job, state: "planned", progress: 0, started: new Date(0) };
+  const { state, durable } = syntheticDurableState(job, title);
+  durable.steps[0].state = "planned";
+  const { storage } = syntheticStorage(fixture);
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL" }, files }),
+    start: async () => "pending",
+    stop: async () => undefined,
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  await withSyntheticRuntime(virtualFiles, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.equal(durable.steps[0].state, "planned");
   });
 });
 
@@ -709,6 +1173,7 @@ function seasonPackJob(rule: ReturnType<typeof manifest>[number]): Job {
     started: new Date(),
     progress: 0,
     state: "downloading",
+    error: "APP_STOPPED",
   };
 }
 
@@ -718,14 +1183,50 @@ function seasonPackAcquisition(
   starts: number[][],
   calls: string[],
   marks: unknown[][],
+  options: {
+    selections?: Map<string, Set<number>>;
+    managedError?: string;
+    onStart?: (wanted: number[]) => void;
+  } = {},
 ) {
   let state = torrentState;
+  const selections = options.selections ?? new Map<string, Set<number>>();
+  const query = async (sql: string, params: unknown[] = []) => {
+    const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return { rows: indexes.map((file_index) => ({ file_index })), rowCount: indexes.length };
+    }
+    if (
+      low.startsWith(
+        "insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])",
+      )
+    ) {
+      const hash = String(params[0]);
+      const existing = selections.get(hash) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      selections.set(hash, existing);
+      return { rows: [], rowCount: 1 };
+    }
+    marks.push([sql, params]);
+    return { rows: [], rowCount: 1 };
+  };
+  let lock = Promise.resolve();
   const stateObject = {
-    pool: {
-      query: async (sql: string, params: unknown[]) => {
-        marks.push([sql, params]);
-        return { rows: [], rowCount: 1 };
-      },
+    pool: { query },
+    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
+      const previous = lock;
+      let release!: () => void;
+      lock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await fn({ query });
+      } finally {
+        release();
+      }
     },
   } as unknown as State;
   const storage = {
@@ -735,6 +1236,7 @@ function seasonPackAcquisition(
   const qb = {
     managed: async () => {
       calls.push("managed");
+      if (options.managedError) throw Error(options.managedError);
       return { t: { state }, files: structuredClone(files) };
     },
     stage: async () => {
@@ -748,6 +1250,7 @@ function seasonPackAcquisition(
       calls.push("start");
       starts.push([...wanted]);
       state = "downloading";
+      options.onStart?.(wanted);
     },
     selection: async () => {
       calls.push("selection");
@@ -764,6 +1267,100 @@ function seasonPackFiles(): TorrentFile[] {
     priority: 0,
     progress: 0,
   }));
+}
+
+function seasonPackHarness(
+  _hash: string,
+  initial: TorrentFile[],
+  options: {
+    state?: string;
+    selections?: Map<string, Set<number>>;
+    managedError?: string;
+  } = {},
+) {
+  const files = structuredClone(initial);
+  let state = options.state ?? "stoppedUP";
+  const selections = options.selections ?? new Map<string, Set<number>>();
+  const calls: string[] = [];
+  const starts: number[][] = [];
+  const query = async (sql: string, params: unknown[] = []) => {
+    const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
+    if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
+      const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
+      return { rows: indexes.map((file_index) => ({ file_index })), rowCount: indexes.length };
+    }
+    if (
+      low.startsWith(
+        "insert into season_pack_selections(hash,file_index) select $1::text, unnest($2::int[])",
+      )
+    ) {
+      const existing = selections.get(String(params[0])) ?? new Set<number>();
+      for (const index of params[1] as number[]) existing.add(Number(index));
+      selections.set(String(params[0]), existing);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 1 };
+  };
+  let lock = Promise.resolve();
+  const stateObject = {
+    pool: { query },
+    tx: async <T>(fn: (db: { query: typeof query }) => Promise<T>) => {
+      const previous = lock;
+      let release!: () => void;
+      lock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await previous;
+      try {
+        return await fn({ query });
+      } finally {
+        release();
+      }
+    },
+  } as unknown as State;
+  const storage = {
+    verify: async () => ({ free: 2 ** 40 }),
+    dir: async () => "managed",
+    publishLarge: async () => {
+      throw Error("PUBLISH_SENTINEL");
+    },
+  } as unknown as Storage;
+  const qb = {
+    managed: async () => {
+      calls.push("managed");
+      if (options.managedError) throw Error(options.managedError);
+      return { t: { state }, files: structuredClone(files) };
+    },
+    stage: async () => {
+      calls.push("stage");
+    },
+    stop: async () => {
+      calls.push("stop");
+      state = "stoppedDL";
+    },
+    start: async (_storage: unknown, _hash: unknown, wanted: number[]) => {
+      calls.push("start");
+      starts.push([...wanted]);
+      for (const file of files) file.priority = wanted.includes(file.index) ? 1 : 0;
+      state = "downloading";
+    },
+    selection: async () => {
+      calls.push("selection");
+    },
+  } as unknown as QBittorrent;
+  return {
+    files,
+    selections,
+    calls,
+    starts,
+    stateObject,
+    storage,
+    qb,
+    setState(next: string) {
+      state = next;
+    },
+  };
 }
 
 test("season pack acquisition requests only the mapped episode and accumulates episodes on the same hash", async () => {
@@ -845,6 +1442,35 @@ test("season pack acquisition requests only the mapped episode and accumulates e
   }
 });
 
+test("app stop for season selection records restart marker before stopping", async () => {
+  const hash = "8".repeat(40);
+  const files = seasonPackFiles();
+  files[0] = { ...files[0], priority: 1, progress: 1 };
+  const starts: number[][] = [];
+  const calls: string[] = [];
+  const marks: unknown[][] = [];
+  const acquisition = seasonPackAcquisition("downloading", files, starts, calls, marks);
+  const rule = seasonPackRule(2, 1, files, hash);
+  assert.equal(
+    await acquisition.transfer({ ...seasonPackJob(rule), error: null }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed", "stop"]);
+  assert.ok(
+    marks.some(
+      ([sql, params]) =>
+        String(sql).includes("set error=$2") &&
+        (params as unknown[])[0] === "asset-season" &&
+        (params as unknown[])[1] === "APP_STOPPED",
+    ),
+  );
+  assert.equal(
+    await acquisition.transfer({ ...seasonPackJob(rule), error: "APP_STOPPED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(starts, [[0, 1]]);
+});
+
 test("season pack acquisition rejects missing and ambiguous episodes before selecting files", async () => {
   const hash = "e".repeat(40);
   const files = seasonPackFiles();
@@ -876,6 +1502,217 @@ test("season pack acquisition rejects missing and ambiguous episodes before sele
     assert.deepEqual(calls, ["managed"]);
     assert.equal(marks.length, 0);
   }
+});
+
+test("season pack selections survive restart and all-priority-one completion", async () => {
+  const hash = "1".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: 1,
+      progress: index === 0 || index === 2 ? 1 : index === 1 ? 0.5 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 1, 2, 3])]]);
+  const harness = seasonPackHarness(hash, files, { state: "downloading", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(2, 1, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+  assert.deepEqual(harness.starts, []);
+  assert.deepEqual(harness.calls, ["managed"]);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+});
+
+test("concurrent episode requests accumulate selections without deselecting each other", async () => {
+  const hash = "2".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 || index === 2 ? 1 : 0,
+      progress: index === 0 || index === 2 ? 1 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 2])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedDL", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const second = seasonPackRule(2, 1, files, hash);
+  const fourth = seasonPackRule(4, 3, files, hash);
+  const results = await Promise.all([
+    acquisition.transfer(seasonPackJob(second), async () => true),
+    acquisition.transfer(seasonPackJob(fourth), async () => true),
+  ]);
+  assert.deepEqual(results, ["pending", "pending"]);
+  assert.equal(harness.starts.length, 1);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+  assert.equal(await acquisition.transfer(seasonPackJob(second), async () => true), "pending");
+  assert.equal(await acquisition.transfer(seasonPackJob(fourth), async () => true), "pending");
+  assert.deepEqual(harness.starts.at(-1), [0, 1, 2, 3]);
+  assert.ok(harness.files.every((file) => file.priority === 1));
+});
+
+test("owner-added unmanaged pack is refused without changing priorities", async () => {
+  const hash = "3".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file) => ({ ...file, priority: 1 }));
+  const harness = seasonPackHarness(hash, files, { managedError: "UNMANAGED_TORRENT" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(2, 1, files, hash);
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(rule), async () => true),
+    /UNMANAGED_TORRENT/,
+  );
+  assert.deepEqual(harness.calls, ["managed"]);
+  assert.ok(harness.files.every((file) => file.priority === 1));
+  assert.equal(harness.selections.size, 0);
+});
+
+test("season pack extras and samples stay unselected and unrecorded", async () => {
+  const hash = "4".repeat(40);
+  const files: TorrentFile[] = [
+    ...seasonPackFiles()
+      .slice(0, 2)
+      .map((file) => ({ ...file, priority: 1 })),
+    {
+      name: "Season 01/Harbor.Lights.S01E01.sample.mkv",
+      index: 2,
+      size: 10,
+      priority: 1,
+      progress: 0,
+    },
+    {
+      name: "Extras/Harbor.Lights.featurette.mkv",
+      index: 3,
+      size: 20,
+      priority: 1,
+      progress: 0,
+    },
+  ];
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const rule = seasonPackRule(1, 0, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
+  assert.deepEqual(harness.starts, [[0]]);
+  assert.deepEqual([...harness.selections.get(hash)!], [0]);
+  assert.deepEqual(
+    harness.files.map((file) => file.priority),
+    [1, 0, 0, 0],
+  );
+});
+
+test("recorded season pack selection still fails closed on wrong priorities or missing files", async () => {
+  const hash = "5".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 2)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 ? 1 : 0,
+      progress: 1,
+    }));
+  const selections = new Map([[hash, new Set([0, 1])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(seasonPackRule(2, 1, files, hash)), async () => true),
+    /SELECTION_NOT_CONFIRMED/,
+  );
+  assert.deepEqual(harness.calls, ["managed"]);
+  const missing = seasonPackFiles().slice(0, 1);
+  const missingHarness = seasonPackHarness(hash, missing, { state: "stoppedUP" });
+  const missingAcquisition = new Acquisition(
+    missingHarness.stateObject,
+    missingHarness.storage,
+    missingHarness.qb,
+  );
+  await assert.rejects(
+    missingAcquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 0, missing, hash)),
+      async () => true,
+    ),
+    /EPISODE_MISSING/,
+  );
+  assert.deepEqual(missingHarness.calls, ["managed"]);
+  const wrong = seasonPackHarness(hash, files, { state: "stoppedUP", selections });
+  const wrongAcquisition = new Acquisition(wrong.stateObject, wrong.storage, wrong.qb);
+  await assert.rejects(
+    wrongAcquisition.transfer(seasonPackJob(seasonPackRule(2, 0, files, hash)), async () => true),
+    /BAD_MANIFEST/,
+  );
+  assert.deepEqual(wrong.calls, ["managed"]);
+});
+
+test("legacy in-progress season pack with no stored selection adopts priorities", async () => {
+  const hash = "6".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 3)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 ? 1 : 0,
+      progress: index === 0 ? 1 : 0,
+    }));
+  const harness = seasonPackHarness(hash, files, { state: "stoppedUP" });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  assert.equal(
+    await acquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 1, files, hash)),
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.deepEqual(harness.starts, [[0, 1]]);
+  assert.deepEqual([...harness.selections.get(hash)!].sort((a, b) => a - b), [0, 1]);
+  const allFiles = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: 1,
+      progress: index === 0 ? 1 : index === 1 ? 0.5 : 0,
+    }));
+  const allHarness = seasonPackHarness(hash, allFiles, { state: "downloading" });
+  const allAcquisition = new Acquisition(
+    allHarness.stateObject,
+    allHarness.storage,
+    allHarness.qb,
+  );
+  assert.equal(
+    await allAcquisition.transfer(
+      seasonPackJob(seasonPackRule(2, 1, allFiles, hash)),
+      async () => true,
+    ),
+    "pending",
+  );
+  assert.deepEqual(allHarness.starts, []);
+  assert.deepEqual([...allHarness.selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+});
+
+test("episode completion after another failure preserves recorded selections", async () => {
+  const hash = "7".repeat(40);
+  const files = seasonPackFiles()
+    .slice(0, 4)
+    .map((file, index) => ({
+      ...file,
+      priority: index === 0 || index === 2 ? 1 : 0,
+      progress: index === 0 || index === 2 ? 1 : 0,
+    }));
+  const selections = new Map([[hash, new Set([0, 2])]]);
+  const harness = seasonPackHarness(hash, files, { state: "stoppedDL", selections });
+  const acquisition = new Acquisition(harness.stateObject, harness.storage, harness.qb);
+  const second = seasonPackRule(2, 1, files, hash);
+  const fourth = seasonPackRule(4, 3, files, hash);
+  assert.equal(await acquisition.transfer(seasonPackJob(second), async () => true), "pending");
+  assert.deepEqual(harness.starts, [[0, 1, 2]]);
+  harness.setState("stoppedDL");
+  harness.files[1].progress = 0;
+  assert.equal(await acquisition.transfer(seasonPackJob(fourth), async () => true), "pending");
+  assert.deepEqual(harness.starts.at(-1), [0, 1, 2, 3]);
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
+  harness.setState("stoppedUP");
+  harness.files[3].progress = 1;
+  await assert.rejects(
+    acquisition.transfer(seasonPackJob(fourth), async () => true),
+    /PUBLISH_SENTINEL/,
+  );
+  assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
 });
 
 test("completed torrent rejects unconfirmed selection or wrong manifest before stopping and binding", async () => {

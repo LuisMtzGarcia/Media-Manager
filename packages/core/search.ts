@@ -21,9 +21,17 @@ import {
 import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal, telegramActorPattern, telegramVideoEligible } from "./controls";
-import { isStagingState } from "./staging";
+import { ACTIVE_TRANSFER_SQL, isActiveStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
-import { bookDecision, bookOffer, isBookPlan, type BookOffer, type BookPlan } from "./book-acquisition";
+import {
+  BOOK_RETRY_LIMIT,
+  bookDecision,
+  bookOffer,
+  isBookPlan,
+  providerRetryDelaySeconds,
+  type BookOffer,
+  type BookPlan,
+} from "./book-acquisition";
 import { storedMangaQualityByHash } from "./manga-quality-store";
 
 type Search = Target & {
@@ -48,6 +56,8 @@ export type Job = {
   started: Date;
   progress: number;
   state: string;
+  changed?: Date | string;
+  error?: string | null;
 };
 // Previously stored discoveries may predate rejection of zero/unknown-seeded
 // torrents. Keep them out of selection unless a verified grant authorizes them.
@@ -61,6 +71,97 @@ export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
 }
+export type TransferFailureClass = "retry" | "temporary" | "final" | "review";
+const REVIEW_TRANSFER_CODES = new Set(["CHECKING_TIMEOUT"]);
+const RETRY_TRANSFER_CODES = new Set([
+  "LOW_SPACE",
+  "VOLUME_OFFLINE",
+  "RATE_LIMIT",
+  "COOLDOWN",
+  "BUDGET",
+  "PIXELDRAIN_BUDGET",
+  "PIXELDRAIN_QUOTA",
+  "TRANSFER_BUSY",
+  "QBIT_CONFIG",
+  "MEGA_CONFIG",
+]);
+const TEMPORARY_TRANSFER_CODES = new Set([
+  "TRANSFER_INTERRUPTED",
+  "INTERRUPTED",
+  "PROVIDER_HTTP",
+  "PROVIDER_HTTP_5XX",
+  "BAD_MAGIC_HTML",
+  "TIMEOUT",
+  "ETIMEDOUT",
+  "PROVIDER_TIMEOUT",
+  "PROVIDER_DNS",
+  "PROVIDER_TEMPORARY",
+  "TRANSFER_TIMEOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EPIPE",
+  "ENOSPC",
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "EAGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ESTALE",
+  "QBIT_AUTH",
+  "PIXELDRAIN_AUTH",
+  "PROVIDER_AUTH",
+  "TORRENT_MISSING",
+  "STOP_REQUIRED",
+  "STALLED",
+]);
+const FINAL_TRANSFER_CODES = new Set([
+  "PROVIDER_HTTP_4XX",
+  "BAD_MAGIC_NO_LENGTH",
+  "BAD_MAGIC_WRONG_TYPE",
+]);
+export function classifyTransferFailure(code: string): TransferFailureClass {
+  if (REVIEW_TRANSFER_CODES.has(code)) return "review";
+  if (RETRY_TRANSFER_CODES.has(code)) return "retry";
+  if (TEMPORARY_TRANSFER_CODES.has(code) || code.startsWith("UND_ERR_")) return "temporary";
+  if (FINAL_TRANSFER_CODES.has(code)) return "final";
+  return "final";
+}
+function transferFailureCode(error: unknown) {
+  if (error instanceof Error && /^[A-Z0-9_]{3,40}$/.test(error.message)) return error.message;
+  const direct = (error as { code?: unknown } | null)?.code;
+  if (typeof direct === "string" && /^[A-Z0-9_]{3,40}$/.test(direct)) return direct;
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  if (cause && typeof cause === "object") {
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Z0-9_]{3,40}$/.test(code)) return code;
+  }
+  return failure(error);
+}
+// A requested unit is verified only by its own available hash and matching
+// source row, or (for collection-covered children) by an available parent with
+// a non-null hash and matching source row. Never copy the parent hash.
+export const VERIFIED_UNIT_SQL = `exists(
+  select 1 from assets a
+  where a.title=r.title and a.season=r.season and a.unit=u
+    and a.state='available'
+    and (
+      (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
+      or (a.covered_by is not null and exists(
+            select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
+            where p.id=a.covered_by and p.title=a.title and p.season=a.season
+              and p.state='available' and p.hash is not null
+          ))
+    )
+)`;
 export class Searches {
   constructor(
     readonly state: State,
@@ -74,7 +175,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        "select request from searches where phase in ('waiting','searching','transferring','review') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
+        "select request from searches where phase in ('waiting','searching','transferring','review','processing') and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20",
       )
     ).rows as { request: string }[];
   }
@@ -102,13 +203,8 @@ export class Searches {
              and cardinality(array(select distinct u from unnest(r.units) u))>0
              and not exists(
                select 1 from unnest(r.units) u
-               where not exists(
-                 select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u
-                   and a.state='available' and a.hash is not null
-                   and (exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash)
-                        or exists(select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
-                                  where p.id=a.covered_by and p.state='available' and p.hash is not null))
-               ))
+               where not (${VERIFIED_UNIT_SQL})
+             )
              and not exists(select 1 from acquisition_steps a where a.request=s.request
                and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
              and not exists(select 1 from post_transfers pt where pt.request=s.request
@@ -133,7 +229,7 @@ export class Searches {
   private async current(id: string): Promise<Search | undefined> {
     const row = (
       await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(
-        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting') and (s.due<=now() or s.expires<=now())",
+        "select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())",
         [id],
       )
     ).rows[0];
@@ -161,6 +257,49 @@ export class Searches {
       if (s.summary !== summary || s.phase !== phase)
         await journal(db, s.request, phase.toUpperCase(), summary, alert && s.summary !== summary);
     });
+  }
+  private async exhaustedTemporary(s: Search, job: Job, key: string, delay?: number) {
+    const others = await this.state.pool.query(
+      "select release from discoveries where request=$1 and attempt=$2 and key<>$3 and not rejected and decision->>'outcome'<>'reject' limit 50",
+      [s.request, s.attempt, key],
+    );
+    if (others.rows.some((row) => storedSeedsConfirmed(row.release))) {
+      await this.transport.stop(job).catch(() => undefined);
+      await this.state.pool.query(
+        "update acquisition_steps set state='failed',error='PROVIDER_TEMPORARY',changed=now() where asset=$1 and state in ('planned','downloading','checking','staging')",
+        [job.asset],
+      );
+      return this.set(
+        s,
+        "transferring",
+        "Evaluating alternatives after PROVIDER_TEMPORARY",
+        1,
+        false,
+      );
+    }
+    let wait = delay;
+    if (wait === undefined) {
+      const step = (
+        await this.state.pool.query("select changed from acquisition_steps where asset=$1", [
+          job.asset,
+        ])
+      ).rows[0] as { changed?: Date | string } | undefined;
+      const changed =
+        step?.changed instanceof Date
+          ? step.changed.getTime()
+          : Date.parse(String(step?.changed ?? ""));
+      wait =
+        Number.isFinite(changed) && changed > Date.now()
+          ? Math.max(1, Math.ceil((changed - Date.now()) / 1000))
+          : 86400;
+    }
+    return this.set(
+      s,
+      "transferring",
+      "Source temporarily unavailable after retries. Retrying slowly.",
+      wait,
+      true,
+    );
   }
   private async save(s: Search, hits: Hit[], notes: string[]) {
     const rows = decide(s, hits)
@@ -294,7 +433,9 @@ export class Searches {
       const limits = result.rows
         .map((row) => row.detail.split(" · ").at(-1))
         .filter((c) =>
-          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|CONTROL|PROVIDER_HTTP/.test(c),
+          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
+            c,
+          ),
         );
       return this.set(
         s,
@@ -506,7 +647,7 @@ export class Searches {
         if (h.infoHash) {
           await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
           const busy = await db.query(
-            "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+            `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
             [asset, h.infoHash],
           );
           if (busy.rowCount) return false;
@@ -517,20 +658,34 @@ export class Searches {
             [asset],
           )
         ).rows[0] as
-          | { request: string; key: string; state: string; revision: number | string }
+          | {
+              request: string;
+              key: string;
+              state: string;
+              error: string | null;
+              revision: number | string;
+            }
           | undefined;
         if (existing) {
           if (
             existing.request === s.request &&
             existing.key === option.key &&
-            Number(existing.revision) === Number(s.revision) &&
-            isStagingState(existing.state)
-          )
+            Number(existing.revision) <= Number(s.revision) &&
+            isActiveStagingState(existing.state)
+          ) {
+            if (Number(existing.revision) < Number(s.revision))
+              await db.query(
+                "update acquisition_steps set revision=$2,changed=now() where asset=$1 and state=$3",
+                [asset, s.revision, existing.state],
+              );
             return true;
+          }
+          if (["CANCELLED", "REVOKED", "REJECTED"].includes(String(existing.error ?? "")))
+            return "stopped";
           if (!["failed", "stopped", "prestopped", "prefailed"].includes(existing.state))
             return false;
           await db.query(
-            "update acquisition_steps set request=$2,key=$3,revision=$4,state='preparing',progress=0,error=null,failures=0,changed=now(),progress_at=now() where asset=$1",
+            "update acquisition_steps set request=$2,key=$3,revision=$4,state='preparing',progress=0,error=null,changed=now(),progress_at=now() where asset=$1",
             [asset, s.request, option.key, s.revision],
           );
           await journal(
@@ -548,6 +703,14 @@ export class Searches {
         await journal(db, s.request, "STAGING_AUTHORIZED", option.key);
         return true;
       });
+      if (planned === "stopped")
+        return this.set(
+          s,
+          "review",
+          "Staging was stopped for this unit. Review the discovery or start a new authorization.",
+          86400,
+          false,
+        );
       if (!planned)
         return this.set(
           s,
@@ -582,19 +745,43 @@ export class Searches {
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
       const step = (
-        await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
-      ).rows[0];
-      if (step && isStagingState(step.state)) return;
+        await db.query(
+          "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+          [asset],
+        )
+      ).rows[0] as
+        | { state: string; error: string | null; request: string; key: string; revision: number | string }
+        | undefined;
+      if (step && isActiveStagingState(step.state)) return;
+      if (
+        step &&
+        ["prestopped", "prefailed"].includes(step.state) &&
+        ["CANCELLED", "REVOKED", "REJECTED"].includes(String(step.error ?? ""))
+      )
+        return "stopped";
+      if (
+        step &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state) &&
+        step.request === s.request &&
+        step.key === option.key &&
+        Number(step.revision) <= Number(s.revision)
+      ) {
+        if (Number(step.revision) < Number(s.revision))
+          await db.query(
+            "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+            [asset, s.request, option.key, s.revision],
+          );
+      }
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
-          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('planned','downloading','checking','staging') and d.release->>'infoHash'=$2 limit 1",
+          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$2 limit 1`,
           [asset, h.infoHash],
         );
         if (busy.rowCount) return;
       }
       const inserted = await db.query(
-        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
+        "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
         [asset, s.request, option.key, s.revision],
       );
       if (inserted.rowCount)
@@ -616,8 +803,18 @@ export class Searches {
         started: row.progress_at,
         progress: Number(row.progress),
         state: row.state,
+        changed: row.changed,
+        error: row.error ?? null,
       };
     });
+    if (job === "stopped")
+      return this.set(
+        s,
+        "review",
+        "Staging was stopped for this unit. Review the discovery or start a new authorization.",
+        86400,
+        false,
+      );
     if (!job)
       return this.set(
         s,
@@ -628,7 +825,7 @@ export class Searches {
       );
     const active = async () => {
       const row = await this.state.pool.query(
-        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
         [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
       );
       return (
@@ -640,7 +837,34 @@ export class Searches {
     try {
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const status = await this.transport.transfer(job, active);
-      if (status === "pending")
+      if (status === "pending") {
+        const step = (
+          await this.state.pool.query(
+            "select failures,changed,error from acquisition_steps where asset=$1",
+            [job.asset],
+          )
+        ).rows[0] as
+          | { failures?: unknown; changed?: Date | string; error?: string | null }
+          | undefined;
+        const failures = Number(step?.failures ?? 0);
+        const changed =
+          step?.changed instanceof Date
+            ? step.changed.getTime()
+            : Date.parse(String(step?.changed ?? ""));
+        if (failures > 0 && Number.isFinite(changed) && changed > Date.now()) {
+          const delay = Math.max(1, Math.ceil((changed - Date.now()) / 1000));
+          if (step?.error === "PROVIDER_TEMPORARY")
+            return await this.exhaustedTemporary(s, job, option.key, delay);
+          return this.set(
+            s,
+            "transferring",
+            (step?.error ?? "Temporary failure") + " · retry " + failures,
+            delay,
+            false,
+          );
+        }
+        if (step?.error === "PROVIDER_TEMPORARY")
+          return await this.exhaustedTemporary(s, job, option.key);
         return this.set(
           s,
           "transferring",
@@ -648,9 +872,14 @@ export class Searches {
           10,
           false,
         );
+      }
       await this.state.pool.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1",
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
         [job.asset],
+      );
+      await this.state.pool.query(
+        "update discoveries set priority=greatest(0,priority-1000) where request=$1 and key=$2 and priority>=1000",
+        [s.request, option.key],
       );
       return this.set(
         s,
@@ -663,19 +892,29 @@ export class Searches {
         false,
       );
     } catch (e) {
-      const code = failure(e);
-      if (
-        [
-          "LOW_SPACE",
-          "VOLUME_OFFLINE",
-          "RATE_LIMIT",
-          "PIXELDRAIN_BUDGET",
-          "PIXELDRAIN_QUOTA",
-          "TRANSFER_BUSY",
-          "QBIT_CONFIG",
-          "MEGA_CONFIG",
-        ].includes(code)
-      )
+      const code = transferFailureCode(e);
+      const failureClass = classifyTransferFailure(code);
+      if (failureClass === "review") {
+        try {
+          await this.transport.stop(job);
+        } catch {
+          // The step still moves to owner review; nothing is deleted or rejected.
+        }
+        await this.state.pool.query(
+          "update acquisition_steps set state='stopped',changed=now(),error=$2 where asset=$1 and state in ('planned','downloading','checking','staging')",
+          [job.asset, code],
+        );
+        return this.set(
+          s,
+          "review",
+          "Checking exceeded 6 hours. Nothing was deleted. Use /retry " +
+            s.request.slice(0, 8) +
+            " to resume.",
+          86400,
+          true,
+        );
+      }
+      if (failureClass === "retry")
         return this.set(
           s,
           "transferring",
@@ -684,14 +923,34 @@ export class Searches {
             ? 3600
             : 300,
         );
-      if (["TRANSFER_INTERRUPTED", "PROVIDER_HTTP", "INTERRUPTED"].includes(code)) {
-        const updated = await this.state.pool.query(
-          "update acquisition_steps set failures=failures+1,error=$2 where asset=$1 returning failures",
-          [job.asset, code],
+      if (failureClass === "temporary") {
+        if (code === "PROVIDER_TEMPORARY")
+          return await this.exhaustedTemporary(s, job, option.key);
+        const current = await this.state.pool.query(
+          "select failures from acquisition_steps where asset=$1",
+          [job.asset],
         );
-        const retries = updated.rows[0]?.failures;
-        if (retries <= 3)
-          return this.set(s, "transferring", code + " · retry " + retries, 10 * 2 ** retries);
+        const failures = Number(current.rows[0]?.failures ?? 0) + 1;
+        const delay = providerRetryDelaySeconds(failures);
+        const exhausted = failures >= BOOK_RETRY_LIMIT;
+        await this.state.pool.query(
+          "update acquisition_steps set failures=$2,error=$3,changed=now()+$4*interval '1 second' where asset=$1",
+          [job.asset, failures, exhausted ? "PROVIDER_TEMPORARY" : code, delay],
+        );
+        if (!exhausted)
+          return this.set(
+            s,
+            "transferring",
+            code + " · retry " + failures,
+            delay,
+            false,
+          );
+        if (failures === BOOK_RETRY_LIMIT)
+          await this.state.pool.query(
+            "update discoveries set priority=priority+1000 where request=$1 and key=$2",
+            [s.request, option.key],
+          );
+        return await this.exhaustedTemporary(s, job, option.key, delay);
       }
       await this.transport.stop(job);
       await this.state.pool.query(
@@ -708,6 +967,89 @@ export class Searches {
       });
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
     }
+  }
+  private async verifyProcessing(s: Search) {
+    const rows = (
+      await this.state.pool.query(
+        `select u as unit,a.state as asset_state,a.last_error,(${VERIFIED_UNIT_SQL}) as verified
+         from requests r cross join lateral unnest(r.units) u
+         left join assets a on a.title=r.title and a.season=r.season and a.unit=u
+         where r.id=$1 order by u`,
+        [s.request],
+      )
+    ).rows as {
+      unit: number;
+      asset_state: string | null;
+      last_error: string | null;
+      verified: boolean;
+    }[];
+    const active = await this.state.pool.query(
+      `select 1 from acquisition_steps where request=$1 and state in (${ACTIVE_TRANSFER_SQL}) limit 1`,
+      [s.request],
+    );
+    const post = await this.state.pool.query(
+      "select 1 from post_transfers where request=$1 and state in ('pending','working','held') limit 1",
+      [s.request],
+    );
+    if (active.rowCount || post.rowCount)
+      return this.set(s, "processing", "Waiting for library verification.", 60, false);
+    const held = rows.filter((row) => row.asset_state === "held");
+    if (held.length) {
+      const detail = held
+        .map((row) => "#" + row.unit + (row.last_error ? " " + row.last_error : ""))
+        .join(", ");
+      return this.set(
+        s,
+        "review",
+        "Unit " + detail + " held. Use /retry or /results " + s.request.slice(0, 8) + ".",
+        86400,
+        true,
+      );
+    }
+    const missing = rows.filter((row) => !row.asset_state);
+    if (missing.length)
+      return this.set(
+        s,
+        "review",
+        "Unit " +
+          missing.map((row) => "#" + row.unit).join(", ") +
+          " missing from library. Use /results " +
+          s.request.slice(0, 8) +
+          ".",
+        86400,
+        true,
+      );
+    const unverified = rows.filter((row) => row.asset_state === "available" && !row.verified);
+    if (unverified.length)
+      return this.set(
+        s,
+        "review",
+        "Unit " +
+          unverified.map((row) => "#" + row.unit).join(", ") +
+          " available but verification failed. Use /results " +
+          s.request.slice(0, 8) +
+          ".",
+        86400,
+        true,
+      );
+    if (rows.length && rows.every((row) => row.verified)) {
+      await this.reconcile();
+      const phase = (
+        await this.state.pool.query("select phase from searches where request=$1", [s.request])
+      ).rows[0]?.phase;
+      if (phase === "complete") return;
+      if (!s.enabled)
+        return this.set(
+          s,
+          "review",
+          "Library verified. Enable acquisition with /acquire " +
+            s.request.slice(0, 8) +
+            " to complete.",
+          86400,
+          true,
+        );
+    }
+    return this.set(s, "processing", "Waiting for library verification.", 60, false);
   }
   private async defer(id: string) {
     await this.state.pool.query(
@@ -726,8 +1068,6 @@ export class Searches {
       }
       const s = await this.current(id);
       if (!s) return;
-      if (!s.units.length)
-        return await this.set(s, "processing", "Waiting for library verification.", 0, false);
       if (s.expired)
         return await this.set(
           s,
@@ -735,6 +1075,14 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
+      if (!s.units.length) return await this.verifyProcessing(s);
+      if (s.phase === "searching")
+        await this.state.pool.query(
+          "update discoveries d set priority=greatest(0,d.priority-1000) where d.request=$1 and d.priority>=1000 and not exists(select 1 from acquisition_steps a where a.request=d.request and a.key=d.key and a.failures>0)",
+          [id],
+        );
+      if (s.phase === "processing")
+        return await this.set(s, "searching", "Searching for remaining units.", 0, false);
       const staged = await client.query(
         "select 1 from acquisition_steps where request=$1 and state in ('preparing','predownloading','prestaged','prestop') limit 1",
         [id],

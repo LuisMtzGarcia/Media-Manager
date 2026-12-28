@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import fsp from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { crc32 } from "node:zlib";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import sharp from "sharp";
+import { archiveExecutable } from "../packages/core/archives";
 import {
   COLLECTION_LIMIT,
   DARK_KNIGHT_RETURNS_1986,
@@ -119,6 +125,37 @@ async function makeIssueCbz(
 
 function outerZip(files: Record<string, Uint8Array>) {
   return Buffer.from(zipSync(files, { level: 0, mtime: fixedDate }));
+}
+
+function rar(files: Record<string, Uint8Array>) {
+  function header(type: number, flags: number, length: number) {
+    const b = Buffer.alloc(length);
+    b[2] = type;
+    b.writeUInt16LE(flags, 3);
+    b.writeUInt16LE(length, 5);
+    return b;
+  }
+  function checksum(b: Buffer) {
+    b.writeUInt16LE(crc32(b.subarray(2)) & 65535, 0);
+    return b;
+  }
+  const parts = [Buffer.from("526172211a0700", "hex"), checksum(header(0x73, 0, 13))];
+  for (const [path, bytes] of Object.entries(files)) {
+    const name = Buffer.from(path);
+    const h = header(0x74, 0x8000, 32 + name.length);
+    h.writeUInt32LE(bytes.length, 7);
+    h.writeUInt32LE(bytes.length, 11);
+    h[15] = 2;
+    h.writeUInt32LE(crc32(bytes), 16);
+    h[24] = 20;
+    h[25] = 0x30;
+    h.writeUInt16LE(name.length, 26);
+    h[28] = 32;
+    name.copy(h, 32);
+    parts.push(checksum(h), Buffer.from(bytes));
+  }
+  parts.push(checksum(header(0x7b, 0, 7)));
+  return Buffer.concat(parts);
 }
 
 async function cbzCollection() {
@@ -844,6 +881,52 @@ test("nested CBR members require existing archive preparation and reject bad mag
   );
   assert.equal(callbackCalled, false);
 });
+
+test(
+  "nested CBR members normalize with a verified processing directory and offline drives wait",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const pages = [await jpeg("#111111"), await jpeg("#222222")];
+    const nested = rar({ "001.jpg": pages[0], "002.jpg": pages[1] });
+    const files: Record<string, Uint8Array> = {};
+    for (const unit of units) {
+      files[memberName(unit)] =
+        unit === 1
+          ? Buffer.from(
+              zipSync({ "nested.cbr": nested }, { level: 0, mtime: fixedDate }),
+            )
+          : (await makeIssueCbz(unit)).bytes;
+    }
+    const outer = outerZip(files);
+    const root = await fsp.realpath(await fsp.mkdtemp(join(tmpdir(), "mm-collection-processing-")));
+    try {
+      const processing = join(root, "Processing");
+      await fsp.mkdir(processing);
+      const storage = { dir: async (parts: string[]) => join(root, ...parts) };
+      const split = await splitBookCollection(outer, title, {
+        units,
+        requireMemberYear: true,
+        storage,
+      });
+      assert.equal(split.issues.length, 4);
+      assert.equal(split.issues[0].pages, 2);
+      await assert.rejects(
+        splitBookCollection(outer, title, {
+          units,
+          requireMemberYear: true,
+          storage: {
+            dir: async () => {
+              throw Error("VOLUME_OFFLINE");
+            },
+          },
+        }),
+        /VOLUME_OFFLINE/,
+      );
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test("stages a deterministic private handoff without overwriting and leaves issue CBZs ready for local offers", async () => {
   const fixture = await cbrCollection();

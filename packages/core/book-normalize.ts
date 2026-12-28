@@ -135,6 +135,7 @@ async function readArchive(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
   depth = 0,
+  processingDir?: string,
 ) {
   const zip = await openBookZip(data);
   const pages: Page[] = [];
@@ -221,9 +222,11 @@ async function readArchive(
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
                 throw Error("UNSAFE_ARCHIVE");
+              total += e.uncompressedSize;
+              if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
               const bytes = await extractBookEntry(zip, e);
               if (lower.endsWith(".cbz")) {
-                const inner = await readArchive(bytes, limits, depth + 1);
+                const inner = await readArchive(bytes, limits, depth + 1, processingDir);
                 for (const page of inner.pages) {
                   pages.push({
                     parent,
@@ -235,11 +238,14 @@ async function readArchive(
                 }
                 total += inner.pages.reduce((sum, page) => sum + page.bytes.length, 0);
               } else {
+                if (!processingDir) throw Error("UNSAFE_PATH");
                 const inner = await readRarPages(bytes, {
                   maxEntries: limits.maxEntries,
                   maxEntryBytes: limits.maxEntryBytes,
+                  maxExpandedBytes: limits.maxExpandedBytes,
                   maxRatio: limits.maxRatio,
                   maxXmlBytes: limits.maxXmlBytes,
+                  workDir: processingDir,
                 });
                 for (const page of inner) {
                   pages.push({
@@ -299,18 +305,30 @@ async function readArchive(
   return { pages, xml: xml?.bytes };
 }
 
-function existingMetadata(xml: Buffer, title: Title, unit: number, english: boolean, pages: number) {
-  const info = parseComicInfo(xml.toString());
+function existingMetadata(
+  xml: Buffer,
+  title: Title,
+  unit: number,
+  english: boolean,
+  pages: number,
+  allowUnusableNumber = false,
+) {
+  const info = parseComicInfo(xml.toString(), { allowUnusableNumber, allowMissingYear: true });
   // An ongoing comic's later issues carry a cover year after the series year.
+  // A missing Year is filled from the approved plan; a present wrong year is rejected.
   const coverYear = info.Year;
   const yearMatches =
+    !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
       titleBookStatus(title) === "ongoing" &&
       coverYear > title.year);
+  const numberMatches = allowUnusableNumber
+    ? !Number.isSafeInteger(info.Number) || info.Number === unit
+    : info.Number === unit;
   if (
     (info.Series !== title.name && !(title.aliases ?? []).includes(info.Series)) ||
-    info.Number !== unit ||
+    !numberMatches ||
     !yearMatches ||
     !Number.isSafeInteger(Number(info.PageCount)) ||
     Number(info.PageCount) !== pages
@@ -454,7 +472,7 @@ export async function normalizeBook(
   title: Title,
   unit: number,
   english: boolean,
-  options: { oneShot?: boolean } = {},
+  options: { oneShot?: boolean; collection?: boolean; processingDir?: string } = {},
 ): Promise<Buffer> {
   if (!title || (title.kind !== "comic" && title.kind !== "manga")) throw Error("WRONG_KIND");
   if (
@@ -473,10 +491,12 @@ export async function normalizeBook(
   if (title.kind === "manga" && !english) throw Error("BAD_METADATA");
   const mangaVolume = title.kind === "manga" && english;
   const limits = bookLimits(data.length, mangaVolume);
-  const { pages, xml } = await readArchive(data, limits);
+  const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
   let language: string | undefined;
   if (xml) {
-    language = existingMetadata(xml, title, unit, english, pages.length);
+    const allowUnusableNumber =
+      title.kind === "comic" && (options.oneShot === true || options.collection === true);
+    language = existingMetadata(xml, title, unit, english, pages.length, allowUnusableNumber);
   } else {
     validateSourceLabels(pages, title, unit, options.oneShot === true);
     language = title.kind === "manga" || english ? "en" : undefined;

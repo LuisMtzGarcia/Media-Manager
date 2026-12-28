@@ -21,6 +21,7 @@ export function safeEvent(code: string, trace?: string, provider?: string, ms?: 
         "worker",
         "api",
         "ai",
+        "book",
       ].includes(provider)
         ? provider
         : undefined,

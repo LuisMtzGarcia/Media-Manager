@@ -10,7 +10,11 @@ import {
   type Source,
   QBittorrent,
 } from "../packages/core/transfer";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Storage } from "../packages/core/storage";
+import { digest, type State } from "../packages/core/state";
 import { Metadata } from "../packages/core/providers";
 const info = async () => ({ name: "comic.cbz", bytes: 4 });
 const progress = () => {};
@@ -48,6 +52,20 @@ test("cancellation, oversized response and provider backpressure stop writes", a
     const src = new PixelDrain("authorized", async () => new Response("large", { status }));
     await assert.rejects(resume(src, part, 4, signal, progress), error);
     await assert.rejects(resume(src, part, 4, AbortSignal.abort(), progress));
+  }
+});
+test("transient HTTP 408, 425 and 5xx range responses are temporary provider errors", async () => {
+  const part = { length: async () => 0, append: async () => assert.fail() };
+  for (const [status, code] of [
+    [408, /PROVIDER_TIMEOUT/],
+    [425, /PROVIDER_HTTP_4XX/],
+    [500, /PROVIDER_HTTP_5XX/],
+    [502, /PROVIDER_HTTP_5XX/],
+    [503, /PROVIDER_HTTP_5XX/],
+    [504, /PROVIDER_HTTP_5XX/],
+  ] as const) {
+    const src = new PixelDrain("authorized", async () => new Response("retry", { status }));
+    await assert.rejects(resume(src, part, 4, signal, progress), code, String(status));
   }
 });
 test("resume accepts totals above 128 MiB without buffering and validates ranges", async () => {
@@ -92,6 +110,72 @@ test("resume accepts totals above 128 MiB without buffering and validates ranges
     /SIZE_LIMIT/,
   );
 });
+test("resume uses an idle timeout that resets on progress plus an overall bound", async () => {
+  const previousIdle = process.env.MM_DOWNLOAD_IDLE_MS;
+  const previousTotal = process.env.MM_DOWNLOAD_TOTAL_MS;
+  try {
+    process.env.MM_DOWNLOAD_IDLE_MS = "40";
+    process.env.MM_DOWNLOAD_TOTAL_MS = "1000";
+    const data = Buffer.from("abcdefghij");
+    const makeSource = (delays: number[]): Source => ({
+      inspect: info,
+      range: async () =>
+        new Response(
+          new ReadableStream({
+            async start(controller) {
+              for (let i = 0; i < data.length; i++) {
+                if (delays[i]) await new Promise((ok) => setTimeout(ok, delays[i]));
+                controller.enqueue(Uint8Array.from([data[i]]));
+              }
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    let out = "";
+    const part = {
+      length: async () => out.length,
+      append: async (x: Uint8Array) => {
+        out += Buffer.from(x).toString();
+      },
+    };
+    await resume(
+      makeSource(Array(10).fill(15)),
+      part,
+      10,
+      new AbortController().signal,
+      () => {},
+    );
+    assert.equal(out, "abcdefghij");
+    await assert.rejects(
+      resume(
+        makeSource([0, 120, 0, 0, 0, 0, 0, 0, 0, 0]),
+        { length: async () => 0, append: async () => {} },
+        10,
+        new AbortController().signal,
+        () => {},
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+    process.env.MM_DOWNLOAD_TOTAL_MS = "60";
+    await assert.rejects(
+      resume(
+        makeSource(Array(10).fill(10)),
+        { length: async () => 0, append: async () => {} },
+        10,
+        new AbortController().signal,
+        () => {},
+      ),
+      /DOWNLOAD_TIMEOUT/,
+    );
+  } finally {
+    if (previousIdle === undefined) delete process.env.MM_DOWNLOAD_IDLE_MS;
+    else process.env.MM_DOWNLOAD_IDLE_MS = previousIdle;
+    if (previousTotal === undefined) delete process.env.MM_DOWNLOAD_TOTAL_MS;
+    else process.env.MM_DOWNLOAD_TOTAL_MS = previousTotal;
+  }
+});
 test("authorizedBook accepts manifests above 128 MiB while validating manifest fields", async () => {
   const total = 128 * 1024 ** 2 + 1;
   const hash = "a".repeat(64);
@@ -121,6 +205,165 @@ test("authorizedBook accepts manifests above 128 MiB while validating manifest f
     /BAD_MANIFEST/,
   );
   assert.equal(connected, 1);
+});
+test("authorizedBook quarantines a complete corrupt partial and redownloads on retry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-part-"));
+  try {
+    const incomplete = join(root, "Downloads", "Incomplete");
+    const complete = join(root, "Downloads", "Complete");
+    const quarantine = join(root, "Quarantine");
+    await mkdir(incomplete, { recursive: true });
+    await mkdir(complete, { recursive: true });
+    await mkdir(quarantine, { recursive: true });
+    const valid = Buffer.from("PK\x03\x04valid synthetic archive bytes");
+    const hash = digest(valid);
+    const corrupt = Buffer.from(valid);
+    corrupt[corrupt.length - 1] ^= 0xff;
+    const part = join(incomplete, hash + ".part");
+    await writeFile(part, corrupt);
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[], create = false) => {
+        const path = join(root, ...parts);
+        if (create) await mkdir(path, { recursive: true });
+        return path;
+      },
+      publish: async (parts: string[], name: string, bytes: Buffer) => {
+        const path = join(root, ...parts, name);
+        await mkdir(join(root, ...parts), { recursive: true });
+        await writeFile(path, bytes);
+        return path;
+      },
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    let ranges = 0;
+    const source: Source = {
+      inspect: async () => ({ name: "book.zip", bytes: valid.length }),
+      range: async (start) => {
+        ranges++;
+        assert.equal(start, 0);
+        return new Response(valid, { status: 200 });
+      },
+    };
+    await assert.rejects(
+      authorizedBook(
+        state,
+        storage,
+        [source],
+        hash,
+        valid.length,
+        new AbortController().signal,
+        () => {},
+        "zip",
+      ),
+      /QUARANTINED/,
+    );
+    assert.equal(ranges, 0);
+    assert.deepEqual(await readdir(incomplete), []);
+    assert.deepEqual(await readdir(quarantine), [digest(corrupt) + ".blocked"]);
+    assert.equal(
+      (await readFile(join(quarantine, digest(corrupt) + ".blocked"))).equals(corrupt),
+      true,
+    );
+    await authorizedBook(
+      state,
+      storage,
+      [source],
+      hash,
+      valid.length,
+      new AbortController().signal,
+      () => {},
+      "zip",
+    );
+    assert.equal(ranges, 1);
+    assert.equal((await readFile(join(complete, hash + ".zip"))).equals(valid), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("authorizedBook refuses a hard-linked partial and leaves the library file untouched", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-link-"));
+  try {
+    const incomplete = join(root, "Downloads", "Incomplete");
+    const library = join(root, "Library");
+    await mkdir(incomplete, { recursive: true });
+    await mkdir(library, { recursive: true });
+    const libraryFile = join(library, "book.cbz");
+    await writeFile(libraryFile, "library bytes");
+    const hash = "a".repeat(64);
+    const part = join(incomplete, hash + ".part");
+    let hardLinked = false;
+    try {
+      await link(libraryFile, part);
+      hardLinked = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      await mkdir(part);
+    }
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[]) => join(root, ...parts),
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    let inspected = 0;
+    const source: Source = {
+      inspect: async () => {
+        inspected++;
+        return { name: "book.zip", bytes: 4 };
+      },
+      range: async () => new Response("data", { status: 200 }),
+    };
+    await assert.rejects(
+      authorizedBook(state, storage, [source], hash, 4, new AbortController().signal, () => {}),
+      /UNSAFE_PATH/,
+    );
+    assert.equal(inspected, 0);
+    assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
+    if (hardLinked) assert.equal(await readFile(part, "utf8"), "library bytes");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("authorizedBook preserves PixelDrain HTTP and timeout codes instead of TRANSFER_INTERRUPTED", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-codes-"));
+  try {
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[]) => join(root, ...parts),
+      publish: async () => assert.fail("must not publish"),
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    for (const [status, code] of [
+      [404, "PROVIDER_HTTP_4XX"],
+      [408, "PROVIDER_TIMEOUT"],
+      [500, "PROVIDER_HTTP_5XX"],
+      [503, "PROVIDER_HTTP_5XX"],
+    ] as const) {
+      const source = new PixelDrain(
+        "Abcd1234",
+        (async () => new Response("error", { status })) as typeof fetch,
+      );
+      await assert.rejects(
+        authorizedBook(
+          state,
+          storage,
+          [source],
+          "a".repeat(64),
+          4,
+          new AbortController().signal,
+          () => {},
+        ),
+        new RegExp(code),
+        String(status),
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 test("pack traversal and executable rejection, exact selection and ranking policy", () => {
   const files = [
@@ -152,14 +395,16 @@ test("pack traversal and executable rejection, exact selection and ranking polic
     ),
     [0, 1],
   );
-  assert.deepEqual(
-    accumulatePack(
-      pack.map((file) => ({ ...file, priority: 1 })),
-      [0, 1, 2],
-      [1],
-    ),
-    [1],
-  );
+  const allSelected = pack.map((file) => ({ ...file, priority: 1 }));
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1]), [1]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], [0, 2]), [0, 1, 2]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], [0, 3]), [0, 1]);
+  assert.deepEqual(accumulatePack(allSelected, [0, 1, 2], [1], []), [1]);
+  const inProgress = allSelected.map((file, index) => ({
+    ...file,
+    progress: index === 0 ? 0.5 : 0,
+  }));
+  assert.deepEqual(accumulatePack(inProgress, [0, 1, 2], [1]), [0, 1, 2]);
   assert.throws(() => selectPack(pack, [0, -1]), /BAD_SELECTION/);
   assert.throws(() => selectPack(pack, [0, 0]), /BAD_SELECTION/);
   const longLeaf =
@@ -298,6 +543,37 @@ test("PixelDrain auth and redirect failures fail closed without fallback or key 
   } finally {
     if (previous === undefined) delete process.env.PIXELDRAIN_API_KEY;
     else process.env.PIXELDRAIN_API_KEY = previous;
+  }
+});
+
+test("PixelDrain classifies 404, 408 and 5xx responses with Retry-After", async () => {
+  for (const [status, code, retryAfter] of [
+    [404, "PROVIDER_HTTP_4XX", undefined],
+    [408, "PROVIDER_TIMEOUT", "1800"],
+    [500, "PROVIDER_HTTP_5XX", "7200"],
+    [503, "PROVIDER_HTTP_5XX", "7200"],
+  ] as const) {
+    const src = new PixelDrain(
+      "Abcd1234",
+      (async () =>
+        new Response("error", {
+          status,
+          headers: {
+            "content-type": "text/plain",
+            "content-length": "5",
+            ...(retryAfter ? { "retry-after": retryAfter } : {}),
+          },
+        })) as typeof fetch,
+    );
+    await assert.rejects(src.inspect(), (error: Error) => {
+      assert.equal(error.message, code, String(status));
+      assert.equal(
+        (error as Error & { retryAfterSeconds?: number }).retryAfterSeconds,
+        retryAfter ? Number(retryAfter) : undefined,
+        String(status),
+      );
+      return true;
+    });
   }
 });
 

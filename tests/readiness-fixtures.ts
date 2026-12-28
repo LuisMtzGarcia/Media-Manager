@@ -25,9 +25,13 @@ export async function seedReadinessFixtures(state: State): Promise<void> {
   await state.tx(async (db: PoolClient) => {
     for (const t of titles) await state.put(db, t);
   });
-  // Pre-satisfy Harbor Lights season 1 (1-9) so a TV selection adds no search.
+  // Pre-satisfy Harbor Lights season 1 (1-9) with valid evidence so a TV selection adds no search.
   await state.pool.query(
-    "insert into assets(title,season,unit,state) select $1,1,n,'available' from unnest($2::int[]) n on conflict do nothing",
-    [FIXTURE_IDS.harborLights, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
+    "insert into assets(title,season,unit,state,hash) select $1,1,n,'available',$2||n from unnest($3::int[]) n on conflict do nothing",
+    [FIXTURE_IDS.harborLights, "readiness-harbor-lights-", [1, 2, 3, 4, 5, 6, 7, 8, 9]],
+  );
+  await state.pool.query(
+    "insert into sources(asset,hash,source_name,size_bytes,evidence) select a.id,a.hash,'readiness-fixture',1,'{}'::jsonb from assets a where a.title=$1 and a.season=1 and a.hash is not null on conflict do nothing",
+    [FIXTURE_IDS.harborLights],
   );
 }

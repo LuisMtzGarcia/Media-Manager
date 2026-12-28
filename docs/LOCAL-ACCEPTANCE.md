@@ -8,22 +8,22 @@ References below point to [requirements](REQUIREMENTS.md) and [milestones](MILES
 
 | Case | Reference | Required observation | Status |
 |---|---|---|---|
-| SET | §§2,5–7,20 M00–05 | Clean start with documented bundled versions, installed dependencies, isolated PG migrations twice, build/check/lint/offline suite, local health and stop/cleanup | Untested |
-| F1 | §§8,10,12–13 M22,25,26,28,30–32 | Conventional movie on 1337x, request through selection, rights, review, transfer, verified video, publish and scan. Preserve pending subtitle work. | Untested |
-| F2 | §§8,10,12–13 M24–26,28,29 | Anime movie, 1337x miss followed by Nyaa. No unrelated or duplicate transfer. Japanese audio required. | Fail (baseline order) |
-| T1 | §§8–10,12–13 M16,25,28,32–33 | Explicit few episodes, then whole season. Stable IDs/bytes, reused existing episodes, missing-only transfer set. No next season. | Untested |
-| T2 | §§5,9–10,12 M16,29,33 | Weekly 1337x title, new release after follow, missed interval and repeated overlapping polls, one effective acquisition/import, gated without standing authorization. | Untested |
-| C1 | §§8–11 M10–11,23,27–28 | Complete series. Correct issue set, run and distinct books, verify availability. | Untested |
-| C2 | §§5,8–11 M16,23,29 | Ongoing series, initial sample/continuation, one new issue and no duplicate on replay. | Untested |
-| C3 | §§8,10–11 M10–11,23,28 | One-shot exactly one book without invented follow-up. | Untested |
-| C4 | §§8–11 M10–11,23,27–28 | Authorized fan compendium covers range, one physical CBZ under correct Komga series and year. | Untested |
-| C5 | §§8–11 M10–11,23,27–28 | Several compendiums, unique books, same series and proper numeric reading order, covered issues not reacquired. | Untested |
-| G1 | §§9–11 M10–11,24,35 | English chapters/volume incl. sample, overlap, progress and duplicate coverage after upgrade. | Untested |
-| G2 | §§9–11 M24,25,32,35 | Partial and complete packs. Missing-only selective files, consent for indivisible extra coverage and no false completion. | Untested |
-| G3 | §§5,9–11 M16,24,29 | Ongoing chapter release after restart, English only, once per new unit. | Untested |
+| SET | §§2,5–7,20 M00–05 | Clean start with documented bundled versions, installed dependencies, isolated PG migrations twice, build/check/lint/offline suite, local health and stop/cleanup | Partial (isolated setup, offline suite, PG x2 and cleanup recorded; final candidate not rerun) |
+| F1 | §§8,10,12–13 M22,25,26,28,30–32 | Conventional movie on 1337x, request through selection, rights, review, transfer, verified video, publish and scan. Preserve pending subtitle work. | Pass (isolated video suite) |
+| F2 | §§8,10,12–13 M24–26,28,29 | Anime movie, 1337x miss followed by Nyaa. No unrelated or duplicate transfer. Japanese audio required. | Pass (isolated video suite) |
+| T1 | §§8–10,12–13 M16,25,28,32–33 | Explicit few episodes, then whole season. Stable IDs/bytes, reused existing episodes, missing-only transfer set. No next season. | Pass (isolated video suite) |
+| T2 | §§5,9–10,12 M16,29,33 | Weekly 1337x title, new release after follow, missed interval and repeated overlapping polls, one effective acquisition/import, gated without standing authorization. | Pass (isolated video suite) |
+| C1 | §§8–11 M10–11,23,27–28 | Complete series. Correct issue set, run and distinct books, verify availability. | Partial (isolated flow test present; no recorded pass) |
+| C2 | §§5,8–11 M16,23,29 | Ongoing series, initial sample/continuation, one new issue and no duplicate on replay. | Partial (simulated one-issue acquisition and standing-source check recorded; no complete ongoing-series library flow) |
+| C3 | §§8,10–11 M10–11,23,28 | One-shot exactly one book without invented follow-up. | Partial (one-shot normalization and classifier recorded; no scanned book) |
+| C4 | §§8–11 M10–11,23,27–28 | Authorized fan compendium covers range, one physical CBZ under correct Komga series and year. | Pass (isolated, 28 December at 69b6523) |
+| C5 | §§8–11 M10–11,23,27–28 | Several compendiums, unique books, same series and proper numeric reading order, covered issues not reacquired. | Pass (isolated, 28 December at 69b6523) |
+| G1 | §§9–11 M10–11,24,35 | English chapters/volume incl. sample, overlap, progress and duplicate coverage after upgrade. | Partial (43-source selection and coverage checks recorded; no library scan or progress after upgrade) |
+| G2 | §§9–11 M24,25,32,35 | Partial and complete packs. Missing-only selective files, consent for indivisible extra coverage and no false completion. | Partial (missing-only pack selection and consent checks recorded; no complete pack scan) |
+| G3 | §§5,9–11 M16,24,29 | Ongoing chapter release after restart, English only, once per new unit. | Partial (monitor chapter/restart/expiry tests recorded; no verified library entry) |
 | I1 | §§5,8,10,20 M08,15,22 | Explicit Telegram comic catalog miss with Metron unavailable. Durable discovery before confirmed grant, persisted title and scope. | Pass (isolated) |
-| I2 | §§5,8,10,20 M08,15–17,22,29 | Duplicate updates, crash/restart between intake and discovery, retry failure, one persisted effective search/notification/transfer. | Untested (integrated recovery) |
-| I3 | §§8–10,20–21 M06–09,15,26,30 | Ambiguous title/run asks for clarification, wrong actor, unverified source, revoked consent, insufficient issue coverage remain gated. | Fail (range endpoint) |
+| I2 | §§5,8,10,20 M08,15–17,22,29 | Duplicate updates, crash/restart between intake and discovery, retry failure, one persisted effective search/notification/transfer. | Partial (isolated replay/recovery recorded; ready intake not consumed, no authorized transfer) |
+| I3 | §§8–10,20–21 M06–09,15,26,30 | Ambiguous title/run asks for clarification, wrong actor, unverified source, revoked consent, insufficient issue coverage remain gated. | Partial (range endpoint resolved; title-only intake can match a single issue) |
 | LIVE | §§10,20 M09,23–25,31 | Separate read-only metadata probes for 1337x, Nyaa and GetComics where permitted. Record counts, coverage and limits, no payload acquisition or new live requests. | Blocked (1337x access and positive Nyaa control) |
 
 ## Partial evidence by case
@@ -42,6 +42,10 @@ These observations explain which parts can already be reproduced on the earlier 
 | G3 | The book monitor tests verified a single English chapter, a replacement pack after restart and a late chapter after expiration. | Full actor-initiated follow and one new verified library entry |
 | I1–I3 | One update replayed through the Telegram consumer produced one budget debit and zero download requests. Owner-only controls, multi-row failure recovery and revocation after measurement passed. | Integrated recovery and correct handling of a fractional end to a range |
 | LIVE | [Metadata-only checks](#live-metadata-only) exercised the Nyaa and GetComics RSS parsers. | Eligible Nyaa hit, 1337x access and live-to-library flow |
+
+## Video flow acceptance
+
+On 28 December 2026 the isolated `Video` library suite ran twice through `scripts/readiness-libraries.ps1 -Library Jellyfin -Suite Video` on branch `t3/track-explicit-pack-selections` based on `ad251e1` plus acceptance suite `8cdb391`, after the season-pack selection fix. Each run used a private Jellyfin with an empty profile, disposable PostgreSQL with migrations applied twice, generated clips, and fake qBittorrent and provider HTTP at the network boundary. Both runs passed F1, F2, T1 and T2 (4 passed, 0 failed, exit 0), and the parent Jellyfin inventory ran with 7 items (2 movies, 5 episodes, 7 unique IDs, same IDs on rescan). The T1 fix stores the app's own episode selections in `season_pack_selections` instead of inferring them from qBittorrent priorities, serializes selection per torrent hash, and keeps a legacy priority fallback for torrents with no stored selection. See [local video evidence](LOCAL-VIDEO-EVIDENCE.md) for IDs, counts, transfers and the T1 finding.
 
 ## Live metadata only
 

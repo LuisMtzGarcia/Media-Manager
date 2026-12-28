@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { crc32 } from "node:zlib";
 import sharp from "sharp";
-import { unzipSync, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
 import { normalizeBook } from "../packages/core/book-normalize";
 import { generateBook, inspectBook } from "../packages/core/books";
@@ -40,6 +40,15 @@ const comicTarget: Target = { data: comicTitle, season: 1, units: [1] };
 const absoluteTitle = catalog.find((entry) => entry.id === "absolute")!;
 const absoluteTarget: Target = { data: absoluteTitle, season: 1, units: [25] };
 const nyAAHash = "b".repeat(40);
+const publicResolver = async () => ["93.184.216.34"];
+function newBookAcquisition(
+  state: State,
+  storage?: Storage,
+  qb?: QBittorrent,
+  http?: typeof fetch,
+) {
+  return new BookAcquisition(state, storage, qb, http, publicResolver);
+}
 
 async function jpeg(color: string) {
   return sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
@@ -200,6 +209,7 @@ type BookStep = {
   state: string;
   progress: number;
   progress_at: Date;
+  changed: Date;
   error: string | null;
   failures: number;
 };
@@ -215,6 +225,10 @@ function fakeBookState(
     units?: number[];
     decision?: Record<string, unknown>;
     volume?: { edition: string; volume_number: number; first_unit: number; last_unit: number };
+    cooldownSeconds?: number;
+    budgetExhausted?: boolean;
+    clockDelay?: number;
+    busy?: boolean | (() => boolean);
   } = {},
 ) {
   const unit = options.unit ?? 1;
@@ -259,14 +273,17 @@ function fakeBookState(
     state: "planned",
     progress: 0,
     progress_at: new Date(),
+    changed: new Date(),
     error: null,
     failures: 0,
   };
   const sources: unknown[][] = [];
   const approvals: unknown[][] = [];
+  const queries: string[] = [];
   const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
   const query = async (sqlText: string, params: unknown[] = []) => {
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
+    queries.push(sql);
     const ok = (rows: unknown[] = [], rowCount = rows.length) => ({ rows, rowCount });
     if (sql.startsWith("delete from pixeldrain_budget where expires_at <= $1")) {
       const nowValue = params[0] as Date;
@@ -326,9 +343,72 @@ function fakeBookState(
       return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
     if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
-    if (sql.startsWith("select 1 from acquisition_steps a join discoveries d")) return ok([], 0);
+    if (sql.startsWith("select 1 from acquisition_steps a join discoveries d")) {
+      const busy = typeof options.busy === "function" ? options.busy() : !!options.busy;
+      return busy ? ok([{ "?column?": 1 }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("select failures,changed from acquisition_steps")) {
+      return step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3])
+        ? ok([{ failures: step.failures, changed: step.changed }], 1)
+        : ok([], 0);
+    }
+    if (sql.startsWith("select failures from acquisition_steps")) {
+      return step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3])
+        ? ok([{ failures: step.failures }], 1)
+        : ok([], 0);
+    }
+    if (sql.startsWith("select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))")) {
+      return ok([{ seconds: options.cooldownSeconds ?? 0 }], 1);
+    }
+    if (sql.startsWith("insert into acquisition_budget"))
+      return options.budgetExhausted ? ok([], 0) : ok([{ used: 1 }], 1);
+    if (sql.startsWith("insert into discovery_clock"))
+      return ok([{ delay: options.clockDelay ?? 0 }], 1);
+    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
+      return ok([{ failures: 1 }], 1);
+    }
+    if (sql.startsWith("update discoveries set priority=priority+1000")) {
+      if (discovery.request === params[0] && discovery.key === params[1]) {
+        discovery.priority += 1000;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set failures=$2,error=$3,changed=now()")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[4] &&
+        step.key === params[5] &&
+        step.revision === Number(params[6])
+      ) {
+        step.failures = Number(params[1]);
+        step.error = String(params[2]);
+        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
     if (sql.startsWith("select a.state,exists(select 1 from acquisition_steps o")) {
       return ok([{ state: step.state, other: false }], 1);
+    }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       if (
@@ -341,6 +421,69 @@ function fakeBookState(
         step.state = String(params[1]);
         if (Number(params[2]) > step.progress) step.progress_at = new Date();
         step.progress = Number(params[2]);
+        step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.progress = Number(params[1]);
+        step.progress_at = new Date();
+        step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set changed=now(),error=null")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.changed = new Date();
+        step.error = null;
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set error=$2,changed=now()")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.error = String(params[1]);
+        step.changed = new Date();
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now()")) {
+      if (
+        step.asset === params[0] &&
+        step.request === params[2] &&
+        step.key === params[3] &&
+        step.revision === Number(params[4]) &&
+        !["stopped", "failed", "bound"].includes(step.state)
+      ) {
+        step.state = "downloading";
+        step.progress = Number(params[1]);
+        step.progress_at = new Date();
+        step.changed = new Date();
+        step.error = null;
         return ok([], 1);
       }
       return ok([], 0);
@@ -462,7 +605,20 @@ function fakeBookState(
       }
     },
   } as unknown as State;
-  return { state, asset, step, sources, approvals, request, key, search, discovery, title, budgetRows };
+  return {
+    state,
+    asset,
+    step,
+    sources,
+    approvals,
+    queries,
+    request,
+    key,
+    search,
+    discovery,
+    title,
+    budgetRows,
+  };
 }
 
 function sharedBookState(title: Title, release: Record<string, unknown>, units: number[]) {
@@ -524,6 +680,7 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
       state: "planned",
       progress: 0,
       progress_at: new Date(),
+      changed: new Date(),
       error: null,
       failures: 0,
     });
@@ -541,16 +698,84 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
       return title.id === params[0] ? ok([{ data: title }], 1) : ok([], 0);
     if (sql.startsWith("select pg_try_advisory_lock(772088) ok")) return ok([{ ok: true }], 1);
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 0);
+    if (sql.startsWith("select failures,changed from acquisition_steps")) {
+      const step = steps.get(String(params[0]));
+      return step &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3])
+        ? ok([{ failures: step.failures, changed: step.changed }], 1)
+        : ok([], 0);
+    }
+    if (sql.startsWith("select failures from acquisition_steps")) {
+      const step = steps.get(String(params[0]));
+      return step &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3])
+        ? ok([{ failures: step.failures }], 1)
+        : ok([], 0);
+    }
+    if (sql.startsWith("select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))")) {
+      return ok([{ seconds: 0 }], 1);
+    }
+    if (sql.startsWith("insert into acquisition_budget")) return ok([{ used: 1 }], 1);
+    if (sql.startsWith("insert into discovery_clock")) return ok([{ delay: 0 }], 1);
+    if (sql.startsWith("insert into discovery_health(provider,last_error")) {
+      return ok([{ failures: 1 }], 1);
+    }
+    if (sql.startsWith("update acquisition_steps set state='failed',failures=$2")) {
+      const step = steps.get(String(params[0]));
+      if (
+        step &&
+        step.request === params[4] &&
+        step.key === params[5] &&
+        step.revision === Number(params[6])
+      ) {
+        step.state = "failed";
+        step.failures = Number(params[1]);
+        step.error = String(params[2]);
+        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set failures=$2,error=$3,changed=now()")) {
+      const step = steps.get(String(params[0]));
+      if (
+        step &&
+        step.request === params[4] &&
+        step.key === params[5] &&
+        step.revision === Number(params[6])
+      ) {
+        step.failures = Number(params[1]);
+        step.error = String(params[2]);
+        step.changed = new Date(Date.now() + Number(params[3]) * 1000);
+        return ok([], 1);
+      }
+      return ok([], 0);
+    }
     if (
       sql.startsWith(
-        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('staging','downloading','checking') and d.release->>'infohash'=$2",
+        "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and d.release->>'infohash'=$2 and (a.state in ('downloading','checking','staging','preparing','predownloading','prestaged','prestop') or (a.state='planned' and a.asset<$1 and a.changed>now()-interval '1 hour'))",
       )
     ) {
       const busy = [...steps.values()].some(
         (step) =>
           step.asset !== params[0] &&
-          ["staging", "downloading", "checking"].includes(step.state) &&
-          hashOf(step) === params[1],
+          hashOf(step) === params[1] &&
+          ([
+            "downloading",
+            "checking",
+            "staging",
+            "preparing",
+            "predownloading",
+            "prestaged",
+            "prestop",
+          ].includes(step.state) ||
+            (step.state === "planned" &&
+              step.asset < String(params[0]) &&
+              Date.now() - step.changed.getTime() < 3600000)),
       );
       return ok(busy ? [{ "?column?": 1 }] : [], busy ? 1 : 0);
     }
@@ -561,10 +786,32 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
         [...steps.values()].some(
           (candidate) =>
             candidate.asset !== params[0] &&
-            ["staging", "downloading", "checking"].includes(candidate.state) &&
+            [
+              "downloading",
+              "checking",
+              "staging",
+              "preparing",
+              "predownloading",
+              "prestaged",
+              "prestop",
+            ].includes(candidate.state) &&
             hashOf(candidate) === params[3],
         );
       return step ? ok([{ state: step.state, other }], 1) : ok([], 0);
+    }
+    if (sql.startsWith("update acquisition_steps set state='bound'")) {
+      const step = steps.get(String(params[0]));
+      if (
+        step &&
+        step.request === params[1] &&
+        step.key === params[2] &&
+        step.revision === Number(params[3]) &&
+        ["planned", "downloading", "checking", "staging"].includes(step.state)
+      ) {
+        step.state = "bound";
+        return ok([], 1);
+      }
+      return ok([], 0);
     }
     if (sql.startsWith("update acquisition_steps set state=$2")) {
       const step = steps.get(String(params[0]));
@@ -578,6 +825,7 @@ function sharedBookState(title: Title, release: Record<string, unknown>, units: 
         step.state = String(params[1]);
         if (Number(params[2]) > step.progress) step.progress_at = new Date();
         step.progress = Number(params[2]);
+        step.changed = new Date();
         return ok([], 1);
       }
       return ok([], 0);
@@ -671,7 +919,7 @@ type BookFixture = {
   request: string;
   asset: { id: string };
   key: string;
-  step: { progress_at: Date; progress: number; state: string };
+  step: { progress_at: Date; progress: number; state: string; changed?: Date; error?: string | null };
 };
 
 function bookJob(plan: BookPlan, fixture: BookFixture): Job {
@@ -685,6 +933,8 @@ function bookJob(plan: BookPlan, fixture: BookFixture): Job {
     started: fixture.step.progress_at,
     progress: fixture.step.progress,
     state: fixture.step.state,
+    ...(fixture.step.changed ? { changed: fixture.step.changed } : {}),
+    error: fixture.step.error ?? null,
   };
 }
 
@@ -694,6 +944,8 @@ function refreshJob(job: Job, fixture: BookFixture): Job {
     started: fixture.step.progress_at,
     progress: fixture.step.progress,
     state: fixture.step.state,
+    ...(fixture.step.changed ? { changed: fixture.step.changed } : {}),
+    error: fixture.step.error ?? null,
   };
 }
 
@@ -1186,6 +1438,28 @@ class SearchMemory {
       row.accepted = true;
       return this.ok([], 1);
     }
+    if (lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)")) {
+      const request = String(p[0]);
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== request || row.priority < 1000) continue;
+        if (
+          [...this.steps.values()].some(
+            (step) => step.request === request && step.key === row.key && step.failures > 0,
+          )
+        )
+          continue;
+        row.priority = Math.max(0, row.priority - 1000);
+        count++;
+      }
+      return this.ok([], count);
+    }
+    if (lower.startsWith("update discoveries set priority=greatest(0,priority-1000)")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row || row.priority < 1000) return this.ok([], 0);
+      row.priority = Math.max(0, row.priority - 1000);
+      return this.ok([], 1);
+    }
     if (lower.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data")) {
       const search = this.searches.get(String(p[0]));
       if (!search || !["searching", "transferring", "review", "waiting"].includes(search.phase))
@@ -1308,9 +1582,42 @@ class SearchMemory {
     }
     if (lower.startsWith("select 1 from acquisition_steps where request=$1 and state in ("))
       return this.ok([], 0);
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (
+      lower.startsWith(
+        "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+      )
+    ) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step
+        ? this.ok(
+            [
+              {
+                state: step.state,
+                error: step.error ?? null,
+                request: step.request,
+                key: step.key,
+                revision: step.revision,
+              },
+            ],
+            1,
+          )
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      if (
+        !step ||
+        step.request !== String(p[1]) ||
+        step.key !== String(p[2]) ||
+        step.revision >= Number(p[3])
+      )
+        return this.ok([], 0);
+      step.revision = Number(p[3]);
+      return this.ok([], 1);
     }
     if (
       lower.startsWith(
@@ -1371,7 +1678,7 @@ class SearchMemory {
         String(p[5]),
       ];
       const search = this.searches.get(request);
-      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+      if (!search || search.revision < revision || !search.enabled || search.phase === "cancelled")
         return this.ok([], 0);
       const discovery = this.discoveries.get(`${request}|${key}`);
       const trusted = !!identity && this.trusted.has([actor, kind, identity].join("|"));
@@ -1926,7 +2233,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   ]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   const file = {
     name: "Paper Comet c001.cbz",
@@ -1963,7 +2270,7 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
     qbit.set({ state: "downloading", files: [{ ...file, priority: 1, progress: 1 }] });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", nyAAHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][0], fixture.asset.id);
@@ -1995,6 +2302,364 @@ test("Nyaa book acquisition normalizes CBZ, binds normalized hash and bytes and 
   });
 });
 
+test("book torrent checking uses the shared six-hour progress-based USB stall rule", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0,
+  };
+  await withVirtualFs(files, async () => {
+    qbit.set({ state: "checkingDL", files: [file] });
+    fixture.step.state = "downloading";
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 31 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 31 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+
+    qbit.set({ state: "checkingDL", files: [{ ...file, progress: 0.5 }] });
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 31 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 31 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+    assert.equal(fixture.step.progress, Math.floor(book.length * 0.5));
+
+    qbit.set({ state: "checkingDL", files: [file] });
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    fixture.step.changed = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+
+    fixture.step.progress = 0;
+    fixture.step.progress_at = new Date(Date.now() - 7 * 60 * 60 * 1000);
+    fixture.step.changed = new Date();
+    await assert.rejects(
+      acquisition.transfer(refreshJob(job, fixture), async () => true),
+      /CHECKING_TIMEOUT/,
+    );
+  });
+});
+
+test("book torrents keep owner pause and app-stopped restart behavior", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+  const job = bookJob(offer.plan, fixture);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  await withVirtualFs(files, async () => {
+    fixture.step.state = "downloading";
+    fixture.step.progress = Math.floor(book.length * 0.5);
+    fixture.step.error = null;
+    qbit.set({ state: "stoppedDL", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "pending");
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+    assert.equal(fixture.step.error, "OWNER_PAUSED");
+
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "OWNER_PAUSED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+
+    qbit.set({ state: "downloading", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "OWNER_PAUSED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]]);
+    assert.equal(fixture.step.error, null);
+
+    qbit.set({ state: "stoppedDL", files: [file] });
+    qbit.calls.length = 0;
+    assert.equal(
+      await acquisition.transfer(
+        { ...refreshJob(job, fixture), error: "APP_STOPPED" },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(qbit.calls, [
+      ["managed", nyAAHash],
+      ["start", nyAAHash, [0]],
+    ]);
+  });
+});
+
+test("legacy qBittorrent paused state names keep book torrents owner-paused", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  for (const torrentState of ["pausedDL", "pausedUP"]) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    fixture.step.state = "downloading";
+    fixture.step.progress = Math.floor(book.length * 0.5);
+    fixture.step.error = null;
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    qbit.set({ state: torrentState, files: [file] });
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(job, async () => true),
+        "pending",
+        torrentState,
+      );
+    });
+    assert.deepEqual(qbit.calls, [["managed", nyAAHash]], torrentState);
+    assert.equal(fixture.step.error, "OWNER_PAUSED", torrentState);
+  }
+});
+
+test("old book running and waiting steps tolerate app downtime after upgrade", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const old = new Date(Date.now() - 2 * 86400000);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  for (const [torrentState, stepState] of [
+    ["downloading", "downloading"],
+    ["metaDL", "staging"],
+    ["metaDL", "planned"],
+  ] as const) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    fixture.step.state = stepState;
+    fixture.step.progress = torrentState === "metaDL" ? 0 : Math.floor(book.length * 0.5);
+    fixture.step.progress_at = old;
+    fixture.step.changed = old;
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    qbit.set({ state: torrentState, files: torrentState === "metaDL" ? [] : [file] });
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(job, async () => true),
+        "pending",
+        torrentState + " " + stepState,
+      );
+    });
+    assert.ok(
+      fixture.step.progress_at.getTime() > old.getTime() + 86400000,
+      torrentState + " " + stepState + " must reset its old clock once",
+    );
+  }
+});
+
+test("Nyaa single-file and pack paths share hash lock 56 and wait on busy without network calls", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const single: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const singleOffer = bookOffer(mangaTarget, single, decide(mangaTarget, [single])[0]);
+  assert.ok(singleOffer);
+  assert.equal(singleOffer.plan.file, undefined);
+  const pack: Hit = {
+    provider: "nyaa",
+    ref: "/view/2",
+    name: "Paper Comet v01,001-003 (2026) (Digital) (Group)",
+    infoHash: "c".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet v01.cbz (101.2 MiB)",
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const packOffer = bookOffer(mangaTarget, pack, decide(mangaTarget, [pack])[0]);
+  assert.ok(packOffer);
+  assert.ok(packOffer.plan.file);
+  for (const [label, release, offer] of [
+    ["single", single, singleOffer],
+    ["pack", pack, packOffer],
+  ] as const) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+      busy: true,
+    });
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+        label,
+      );
+    });
+    assert.deepEqual(qbit.calls, [], label + " must not touch qBittorrent while busy");
+    assert.ok(
+      fixture.queries.some((sql) => sql.includes("pg_advisory_xact_lock(hashtextextended($1,56))")),
+      label + " must take hash lock 56",
+    );
+    assert.ok(
+      !fixture.queries.some((sql) => sql.includes("hashtextextended($1,57)")),
+      label + " must not take lock 57",
+    );
+  }
+});
+
+test("single-file Nyaa request waits for the active owner and later continues", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const firstFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const secondFixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>, {
+    busy: () => ["staging", "downloading", "checking"].includes(firstFixture.step.state),
+  });
+  const files = new Map<string, Buffer>([
+    [join("virtual", "Downloads", "Incomplete", "Paper Comet c001.cbz"), book],
+  ]);
+  const { storage } = virtualStorage(files);
+  const qbit = fakeQbit();
+  const first = newBookAcquisition(firstFixture.state, storage, qbit.qb);
+  const second = newBookAcquisition(secondFixture.state, storage, qbit.qb);
+  const firstJob = bookJob(offer.plan, firstFixture);
+  const secondJob = bookJob(offer.plan, secondFixture);
+  await withVirtualFs(files, async () => {
+    assert.equal(await first.transfer(firstJob, async () => true), "pending");
+    assert.equal(firstFixture.step.state, "staging");
+    const calls = qbit.calls.length;
+    assert.equal(await second.transfer(secondJob, async () => true), "pending");
+    assert.equal(qbit.calls.length, calls, "waiting request must not touch qBittorrent");
+    assert.equal(secondFixture.step.state, "planned");
+    await second.stop(secondJob);
+    assert.equal(qbit.calls.length, calls, "cancelling the waiting request must not stop the owner");
+    qbit.set({
+      state: "downloading",
+      files: [
+        {
+          name: "Paper Comet c001.cbz",
+          index: 0,
+          size: book.length,
+          priority: 1,
+          progress: 1,
+        },
+      ],
+    });
+    assert.equal(await first.transfer(refreshJob(firstJob, firstFixture), async () => true), "bound");
+    assert.equal(firstFixture.step.state, "bound");
+    assert.equal(await second.transfer(refreshJob(secondJob, secondFixture), async () => true), "bound");
+    assert.equal(secondFixture.step.state, "bound");
+  });
+});
+
 test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapter or corrupt archives", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
@@ -2018,7 +2683,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>();
     const { storage } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2049,7 +2714,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>([[path, wrong]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2081,7 +2746,7 @@ test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapt
     const files = new Map<string, Buffer>([[path, corrupt]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -2436,7 +3101,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
   ]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   const baseFiles: TorrentFile[] = [
     { name: "Paper Comet v01.cbz", index: 0, size: 900, priority: 0, progress: 0 },
@@ -2474,7 +3139,7 @@ test("Nyaa mixed pack acquisition selects only the exact managed file and preser
     });
     assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
     assert.deepEqual(qbit.calls.at(-1), ["stop", packHash]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
@@ -2558,7 +3223,7 @@ test("real-shape rooted mixed pack uses verified qBittorrent t.name distinct fro
   assert.notEqual(root, release.name);
   assert.equal(offer.plan.name, listingName);
   qbit.set({ state: "stoppedUP", files: qbitFiles, name: root });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -2691,7 +3356,7 @@ test("real-shape nested anthology pack stages the exact depth-3 CBZ from a verif
     },
   ];
   qbit.set({ state: "stoppedDL", files: qbitFiles, name: torrentRoot });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -2783,7 +3448,7 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
   const { storage } = virtualStorage(new Map());
   const qbit = fakeQbit();
   qbit.set({ state: "stoppedUP", files: metadata, name: torrentName });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   assert.equal(await acquisition.transfer(job, async () => true), "pending");
   assert.deepEqual(qbit.calls, [
@@ -2883,7 +3548,7 @@ test("collection volume acquisition selects the exact managed volume file and bi
     progress: 0,
   }));
   qbit.set({ state: "stoppedUP", files: managedFiles });
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(offer.plan, fixture);
   await withVirtualFs(files, async () => {
     assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -3094,7 +3759,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       files: item.files,
       ...(item.torrentName === undefined ? {} : { name: item.torrentName }),
     });
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     await withVirtualFs(map, async () => {
       await assert.rejects(
         acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
@@ -3126,7 +3791,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
       },
       stop: async () => {},
     } as unknown as QBittorrent;
-    const acquisition = new BookAcquisition(fixture.state, storage, wrongHashQb);
+    const acquisition = newBookAcquisition(fixture.state, storage, wrongHashQb);
     await withVirtualFs(map, async () => {
       await assert.rejects(
         acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
@@ -3143,7 +3808,7 @@ test("Nyaa mixed pack acquisition rejects bad managed metadata and unconfirmed p
     const { storage, published } = virtualStorage(map);
     const qbit = fakeQbit();
     qbit.set({ state: "stoppedDL", files: base() });
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(map, async () => {
       assert.equal(await acquisition.transfer(job, async () => true), "pending");
@@ -3232,8 +3897,8 @@ test("concurrent mixed pack jobs for one hash never race file priorities", async
     [join("virtual", "Downloads", "Incomplete", secondPlan.file!), book],
   ]);
   const { storage } = virtualStorage(map);
-  const first = new BookAcquisition(firstFixture.state, storage, qb);
-  const second = new BookAcquisition(secondFixture.state, storage, qb);
+  const first = newBookAcquisition(firstFixture.state, storage, qb);
+  const second = newBookAcquisition(secondFixture.state, storage, qb);
   await withVirtualFs(map, async () => {
     const results = await Promise.allSettled([
       first.transfer(bookJob(firstPlan, firstFixture), async () => true),
@@ -3302,8 +3967,8 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
   const job2 = bookJob(plan2, second);
   await withVirtualFs(files, async () => {
     qbit.set({ state: "stoppedUP", files: baseFiles });
-    const sessionA = new BookAcquisition(shared.state, storage, qbit.qb);
-    const sessionB = new BookAcquisition(shared.state, storage, qbit.qb);
+    const sessionA = newBookAcquisition(shared.state, storage, qbit.qb);
+    const sessionB = newBookAcquisition(shared.state, storage, qbit.qb);
     assert.equal(await sessionA.transfer(job1, async () => true), "pending");
     assert.deepEqual(qbit.calls, [
       ["managed", packHash],
@@ -3344,13 +4009,12 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     });
     assert.equal(await sessionA.transfer(refreshJob(job1, first), async () => true), "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Complete", hash1 + ".cbz"))!.equals(normalized1), true);
-    assert.equal(shared.steps.get(first.asset.id)!.state, "checking");
-    shared.steps.get(first.asset.id)!.state = "bound";
+    assert.equal(shared.steps.get(first.asset.id)!.state, "bound");
     assert.equal(files.get(join("virtual", "Downloads", "Incomplete", priorFile))!.equals(priorBytes), true);
 
     // Restart the second worker/session. Once the first is bound, the waiting
     // request acquires ownership, preserves completed files and finishes.
-    const restarted = new BookAcquisition(shared.state, storage, qbit.qb);
+    const restarted = newBookAcquisition(shared.state, storage, qbit.qb);
     const restartJob2 = bookJob(plan2, second);
     assert.equal(await restarted.transfer(restartJob2, async () => true), "pending");
     assert.deepEqual(qbit.calls.at(-1), ["start", packHash, [1]]);
@@ -3384,7 +4048,7 @@ test("durable pack serialization waits across sessions and ticks, survives waiti
     const { storage: store } = virtualStorage(map);
     const qb = fakeQbit();
     qb.set({ state: "stoppedUP", files: [baseFiles[0], baseFiles[1]] });
-    const run = new BookAcquisition(active.state, store, qb.qb);
+    const run = newBookAcquisition(active.state, store, qb.qb);
     await withVirtualFs(map, async () => {
       assert.equal(await run.transfer(bookJob(plan1, owner), async () => true), "pending");
       const before = qb.calls.length;
@@ -3433,7 +4097,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -3446,7 +4110,7 @@ test("GetComics direct PixelDrain verifies /info hash_sha256 before normalizatio
       "https://pixeldrain.com/api/file/Abcd1234/info",
       "https://pixeldrain.com/api/file/Abcd1234",
     ]);
-    assert.equal(fixture.step.state, "checking");
+    assert.equal(fixture.step.state, "bound");
     assert.equal(fixture.asset.state, "queued");
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0][1], hash);
@@ -3501,7 +4165,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         hash_sha256: digest(book),
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3538,7 +4202,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         headers: { "content-type": "application/octet-stream" },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3573,7 +4237,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         size: book.length,
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3610,7 +4274,7 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
         headers: { "content-type": "application/octet-stream" },
       });
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -3634,6 +4298,194 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
       assert.equal(fixture.asset.state, "needs_source");
     });
   }
+});
+
+test("PixelDrain book transfer quarantines a complete corrupt partial and redownloads on retry", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-pd-corrupt-part-"));
+  try {
+    const corrupt = Buffer.from(book);
+    corrupt[corrupt.length - 1] ^= 0xff;
+    const key = digest(
+      ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbz", String(book.length)].join("/"),
+    ).slice(0, 40);
+    const dir = join(root, "Downloads", "Incomplete");
+    await fspModule.mkdir(dir, { recursive: true });
+    await fspModule.writeFile(join(dir, key + ".part"), corrupt);
+    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const firstStorage = virtualStorage(new Map(), root);
+    let fileRequests = 0;
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: digest(book),
+        });
+      fileRequests++;
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    };
+    const firstAcquisition = newBookAcquisition(
+      first.state,
+      firstStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      firstAcquisition.transfer(bookJob(offer.plan, first), async () => true),
+      /CHECKSUM/,
+    );
+    assert.equal(fileRequests, 0);
+    assert.deepEqual(await fspModule.readdir(dir), []);
+    assert.deepEqual(
+      firstStorage.quarantine.map((item) => item.name),
+      [digest(corrupt) + ".blocked"],
+    );
+    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const secondStorage = virtualStorage(new Map(), root);
+    const secondAcquisition = newBookAcquisition(
+      second.state,
+      secondStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await secondAcquisition.transfer(bookJob(offer.plan, second), async () => true),
+      "bound",
+    );
+    assert.equal(fileRequests, 1);
+    assert.equal(secondStorage.published.length, 1);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PixelDrain book transfer refuses a hard-linked partial and leaves the library file untouched", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-pd-link-part-"));
+  try {
+    const key = digest(
+      ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbz", String(book.length)].join("/"),
+    ).slice(0, 40);
+    const dir = join(root, "Downloads", "Incomplete");
+    const library = join(root, "Library");
+    await fspModule.mkdir(dir, { recursive: true });
+    await fspModule.mkdir(library, { recursive: true });
+    const libraryFile = join(library, "book.cbz");
+    await fspModule.writeFile(libraryFile, "library bytes");
+    const part = join(dir, key + ".part");
+    let hardLinked = false;
+    try {
+      await fspModule.link(libraryFile, part);
+      hardLinked = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      await fspModule.mkdir(part);
+    }
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const { storage } = virtualStorage(new Map(), root);
+    let fileRequests = 0;
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: digest(book),
+        });
+      fileRequests++;
+      return new Response(book as unknown as BodyInit, { status: 200 });
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /UNSAFE_PATH/,
+    );
+    assert.equal(fileRequests, 0);
+    assert.equal(await fspModule.readFile(libraryFile, "utf8"), "library bytes");
+    if (hardLinked) assert.equal(await fspModule.readFile(part, "utf8"), "library bytes");
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("PixelDrain 5xx responses stay pending with durable Retry-After backoff", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage } = virtualStorage(files);
+  let calls = 0;
+  const http = async () => {
+    calls++;
+    return new Response("down", {
+      status: 503,
+      headers: { "content-type": "text/plain", "content-length": "4", "retry-after": "3600" },
+    });
+  };
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
+    );
+  });
+  assert.equal(calls, 1);
+  assert.equal(fixture.step.error, "PROVIDER_HTTP_5XX");
+  const delay = (fixture.step.changed.getTime() - Date.now()) / 1000;
+  assert.ok(delay >= 3590 && delay <= 3601, String(delay));
 });
 
 test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {
@@ -3711,7 +4563,7 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -3779,7 +4631,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
     const files = new Map<string, Buffer>([[path, raw]]);
     const { storage, published, quarantine } = virtualStorage(files);
     const qbit = fakeQbit();
-    const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
     const job = bookJob(offer.plan, fixture);
     await withVirtualFs(files, async () => {
       await acquisition.transfer(job, async () => true);
@@ -3818,7 +4670,7 @@ test("manga CBZ lacking ComicInfo requires explicit external English evidence su
   const files = new Map<string, Buffer>([[path, raw]]);
   const { storage, published, quarantine } = virtualStorage(files);
   const qbit = fakeQbit();
-  const acquisition = new BookAcquisition(fixture.state, storage, qbit.qb);
+  const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
   const job = bookJob(evidencedOffer.plan, fixture);
   await withVirtualFs(files, async () => {
     await acquisition.transfer(job, async () => true);
@@ -3891,7 +4743,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
       const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published } = virtualStorage(files);
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -3926,7 +4778,7 @@ test("GetComics PixelDrain sends optional local bearer auth and fails closed on 
       const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
       const files = new Map<string, Buffer>();
       const { storage, published, quarantine } = virtualStorage(files);
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -3993,7 +4845,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
           });
         throw Error("UNEXPECTED_FILE_REQUEST");
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -4045,7 +4897,7 @@ test("PixelDrain book transfer enforces durable rolling budget, exact resume off
       }
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4206,7 +5058,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixtureState.state,
         storage,
         undefined,
@@ -4320,7 +5172,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixtureState.state,
         storage,
         undefined,
@@ -4403,7 +5255,7 @@ test("GetComics PixelDrain CBR extension gate rejects .rar and manga CBR before 
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4449,11 +5301,14 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
     if (url === "https://files.example.test/signal-harbor-1.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/zip" },
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4470,6 +5325,50 @@ test("GetComics non-PixelDrain direct links download, normalize and bind with in
   assert.equal(published[0]?.parts[1], "Complete");
   assert.equal(fixture.sources.length, 1);
   assert.equal(fixture.asset.state, "queued");
+});
+
+test("offline storage during normalization is retryable and never quarantines the download", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/signal-harbor-1.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, quarantine } = virtualStorage(files);
+  const offline = {
+    ...storage,
+    dir: async (parts: string[]) => {
+      if (parts[0] === "Processing") throw Error("VOLUME_OFFLINE");
+      return storage.dir(parts);
+    },
+  } as unknown as Storage;
+  const http = async () =>
+    new Response(book as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(book.length) },
+    });
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    offline,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /VOLUME_OFFLINE/,
+    );
+  });
+  assert.equal(quarantine.length, 0);
 });
 
 test("GetComics article page fallback resolves other providers and rejects unsafe redirects", async () => {
@@ -4506,11 +5405,14 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
     if (url === "https://files.example.test/alt/book.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/octet-stream" },
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4542,7 +5444,7 @@ test("GetComics article page fallback resolves other providers and rejects unsaf
   const unsafeStorage = virtualStorage(unsafeFiles);
   const unsafeHttp = async () =>
     new Response(null, { status: 302, headers: { location: "https://127.0.0.1/secret" } });
-  const unsafeAcquisition = new BookAcquisition(
+  const unsafeAcquisition = newBookAcquisition(
     unsafeFixture.state,
     unsafeStorage.storage,
     undefined,
@@ -4632,11 +5534,14 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
       if (url === "https://files.example.test/batman-digital-justice.cbr")
         return new Response(source as unknown as BodyInit, {
           status: 200,
-          headers: { "content-type": "application/octet-stream" },
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(source.length),
+          },
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4716,7 +5621,7 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4737,6 +5642,80 @@ test("GetComics one-shot graphic novel CBZ without ComicInfo allows page-numbere
   assert.equal(inspected.info.Year, 1988);
   assert.equal(inspected.pages, 2);
   assert.equal(fixture.sources[0]![6], "iron-man-crash-collection-v01");
+});
+
+test("GetComics one-shot CBZ with unusable ComicInfo number rebuilds metadata from the plan", async () => {
+  const title: Title = {
+    id: "comic:iron-man-crash",
+    name: "Iron Man: Crash",
+    year: 1988,
+    kind: "comic",
+    aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
+    finished: true,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const pages = [await jpeg("#223344"), await jpeg("#556677")];
+  const raw = cbz({
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Iron Man: Crash</Series><Number>[nn]</Number><Year>1988</Year><PageCount>2</PageCount></ComicInfo>",
+    ),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/marvel/iron-man-crash-1988-2019-gn/",
+    name: "Iron Man \u00e2\u20ac\u201c Crash (1988, 2019) (GN)",
+    issuer: "The Comic Guy",
+    mirrors: ["pixeldrain:IronMan1"],
+    bytes: raw.length,
+  };
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    comicCollectionFixtureOptions("iron-man-crash-collection-v01", 1, 1, [1]),
+  );
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url === "https://pixeldrain.com/api/file/IronMan1/info")
+      return Response.json({
+        id: "IronMan1",
+        name: "Iron Man Crash 001.cbz",
+        size: raw.length,
+        hash_sha256: digest(raw),
+      });
+    if (url === "https://pixeldrain.com/api/file/IronMan1")
+      return new Response(raw as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(quarantine.length, 0);
+  assert.equal(published.length, 1);
+  const normalized = files.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Iron Man: Crash");
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 1988);
+  assert.equal(inspected.pages, 2);
 });
 
 test("mirrorless GetComics single-issue offer resolves its validated detail article at transfer time", async () => {
@@ -4775,11 +5754,14 @@ test("mirrorless GetComics single-issue offer resolves its validated detail arti
     if (url === "https://files.example.test/alt/book.cbz")
       return new Response(book as unknown as BodyInit, {
         status: 200,
-        headers: { "content-type": "application/zip" },
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
       });
     throw Error("UNEXPECTED_URL: " + url);
   };
-  const acquisition = new BookAcquisition(
+  const acquisition = newBookAcquisition(
     fixture.state,
     storage,
     undefined,
@@ -4882,7 +5864,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
         });
       throw Error("UNEXPECTED_URL: " + url);
     };
-    const acquisition = new BookAcquisition(
+    const acquisition = newBookAcquisition(
       fixture.state,
       storage,
       undefined,
@@ -4914,6 +5896,475 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }
+});
+
+test("GetComics mirror fallback skips HTML, invalid length and non-archive mirrors", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: [
+      "direct:https://files.example.test/html.cbz",
+      "direct:https://files.example.test/nolength.cbz",
+      "direct:https://files.example.test/wrong.cbz",
+      "direct:https://files.example.test/good.cbz",
+    ],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(files);
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === "https://files.example.test/html.cbz")
+      return new Response("<html><body>wait</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html", "content-length": "31" },
+      });
+    if (url === "https://files.example.test/nolength.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": "abc" },
+      });
+    if (url === "https://files.example.test/wrong.cbz")
+      return new Response("not an archive", {
+        status: 200,
+        headers: { "content-type": "application/octet-stream", "content-length": "14" },
+      });
+    if (url === "https://files.example.test/good.cbz")
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
+      });
+    throw Error("UNEXPECTED_URL: " + url);
+  };
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.deepEqual(requests, [
+    "https://files.example.test/html.cbz",
+    "https://files.example.test/nolength.cbz",
+    "https://files.example.test/wrong.cbz",
+    "https://files.example.test/good.cbz",
+  ]);
+  assert.equal(published.length, 1);
+});
+
+test("temporary GetComics server errors stay pending and permanent errors carry status class", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/book.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const url = "https://files.example.test/book.cbz";
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage, published } = virtualStorage(files);
+    let calls = 0;
+    const http = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      calls++;
+      if (calls === 1)
+        return new Response("down", {
+          status: 503,
+          headers: { "content-type": "text/plain", "content-length": "4" },
+        });
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+        },
+      });
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+      assert.equal(published.length, 0);
+      assert.equal(fixture.asset.state, "needs_source");
+      assert.equal(fixture.step.failures, 1);
+      assert.equal(fixture.step.error, "PROVIDER_HTTP_5XX");
+      assert.ok(fixture.step.changed.getTime() > Date.now());
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+      assert.equal(calls, 1);
+      fixture.step.changed = new Date(Date.now() - 1000);
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "bound",
+      );
+    });
+    assert.equal(calls, 2);
+    assert.equal(published.length, 1);
+  }
+  {
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const http = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      return new Response("missing", {
+        status: 404,
+        headers: { "content-type": "text/plain", "content-length": "7" },
+      });
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /PROVIDER_HTTP_4XX/,
+      );
+    });
+  }
+});
+
+test("temporary provider failures use durable growing backoff and stop after the retry limit", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/book.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage } = virtualStorage(files);
+  let calls = 0;
+  const http = async () => {
+    calls++;
+    return new Response("down", {
+      status: 503,
+      headers: { "content-type": "text/plain", "content-length": "4" },
+    });
+  };
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  const expected = [300, 600, 1200, 2400, 4800, 9600, 14400];
+  await withVirtualFs(files, async () => {
+    for (let attempt = 1; attempt <= expected.length; attempt++) {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+      assert.equal(fixture.step.failures, attempt);
+      assert.equal(fixture.step.error, "PROVIDER_HTTP_5XX");
+      const delay = (fixture.step.changed.getTime() - Date.now()) / 1000;
+      assert.ok(delay > expected[attempt - 1] - 5 && delay <= expected[attempt - 1] + 1, String(delay));
+      fixture.step.changed = new Date(Date.now() - 1000);
+    }
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
+    );
+    assert.equal(fixture.step.failures, 8);
+    assert.equal(fixture.step.error, "PROVIDER_TEMPORARY");
+    assert.ok((fixture.step.changed.getTime() - Date.now()) / 1000 > 14000);
+    assert.equal(fixture.discovery.priority, 1000);
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
+    );
+    assert.equal(calls, 8);
+  });
+  assert.equal(calls, 8);
+  assert.ok(!fixture.queries.some((sql) => sql.includes("pg_try_advisory_lock")));
+});
+
+test("retry gate prevents a request storm and survives restart without blocking another download", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/book.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage } = virtualStorage(files);
+  let calls = 0;
+  const http = async () => {
+    calls++;
+    return new Response("down", {
+      status: 503,
+      headers: { "content-type": "text/plain", "content-length": "4" },
+    });
+  };
+  const first = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(await first.transfer(bookJob(offer.plan, fixture), async () => true), "pending");
+    assert.equal(calls, 1);
+    const restarted = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    for (let i = 0; i < 360; i++)
+      assert.equal(
+        await restarted.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+    assert.equal(calls, 1);
+    for (let i = 0; i < 8640 - 360; i++)
+      assert.equal(
+        await restarted.transfer(bookJob(offer.plan, fixture), async () => true),
+        "pending",
+      );
+    assert.equal(calls, 1);
+    assert.equal(fixture.step.failures, 1);
+    const other = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const otherFiles = new Map<string, Buffer>();
+    const { storage: otherStorage, published } = virtualStorage(otherFiles);
+    const good = newBookAcquisition(
+      other.state,
+      otherStorage,
+      undefined,
+      (async () =>
+        new Response(book as unknown as BodyInit, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(book.length) },
+        })) as unknown as typeof fetch,
+    );
+    await withVirtualFs(otherFiles, async () => {
+      assert.equal(
+        await good.transfer(bookJob(offer.plan, other), async () => true),
+        "bound",
+      );
+    });
+    assert.equal(published.length, 1);
+  });
+});
+
+test("Retry-After and 408/429 stay retryable while 401/403/404 are final for a mirror", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const setup = (
+    mirrors: string[],
+    respond: (url: string) => Response,
+    options: { cooldownSeconds?: number; budgetExhausted?: boolean; clockDelay?: number } = {},
+  ) => {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors,
+      bytes: book.length,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(
+      comicTitle,
+      release as unknown as Record<string, unknown>,
+      options,
+    );
+    const files = new Map<string, Buffer>();
+    const { storage, published } = virtualStorage(files);
+    const requests: string[] = [];
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      return respond(url);
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    return { offer, fixture, files, published, requests, acquisition };
+  };
+  const good = () =>
+    new Response(book as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(book.length) },
+    });
+  const error = (status: number, retryAfter?: string) =>
+    new Response("error", {
+      status,
+      headers: {
+        "content-type": "text/plain",
+        "content-length": "5",
+        ...(retryAfter ? { "retry-after": retryAfter } : {}),
+      },
+    });
+  for (const status of [404, 401, 403, 408, 429]) {
+    const run = setup(
+      ["direct:https://first.example.test/book.cbz", "direct:https://second.example.test/book.cbz"],
+      (url) => (url.includes("first") ? error(status) : good()),
+    );
+    await withVirtualFs(run.files, async () => {
+      assert.equal(
+        await run.acquisition.transfer(bookJob(run.offer.plan, run.fixture), async () => true),
+        "bound",
+        String(status),
+      );
+    });
+    assert.deepEqual(run.requests, [
+      "https://first.example.test/book.cbz",
+      "https://second.example.test/book.cbz",
+    ]);
+    assert.equal(run.published.length, 1);
+  }
+  for (const [status, code] of [
+    [404, "PROVIDER_HTTP_4XX"],
+    [401, "PROVIDER_AUTH"],
+    [403, "PROVIDER_AUTH"],
+  ] as const) {
+    const run = setup(["direct:https://first.example.test/book.cbz"], () => error(status));
+    await withVirtualFs(run.files, async () => {
+      await assert.rejects(
+        run.acquisition.transfer(bookJob(run.offer.plan, run.fixture), async () => true),
+        new RegExp(code),
+      );
+    });
+  }
+  for (const [status, code, retryAfter, minimum] of [
+    [408, "PROVIDER_TIMEOUT", "1800", 1790],
+    [429, "RATE_LIMIT", "5400", 5390],
+    [503, "PROVIDER_HTTP_5XX", "7200", 7190],
+  ] as const) {
+    const run = setup(["direct:https://first.example.test/book.cbz"], () =>
+      error(status, retryAfter),
+    );
+    await withVirtualFs(run.files, async () => {
+      assert.equal(
+        await run.acquisition.transfer(bookJob(run.offer.plan, run.fixture), async () => true),
+        "pending",
+        String(status),
+      );
+    });
+    assert.equal(run.fixture.step.error, code);
+    const delay = (run.fixture.step.changed.getTime() - Date.now()) / 1000;
+    assert.ok(delay >= minimum && delay <= Number(retryAfter) + 1, String(delay));
+  }
+});
+
+test("shared provider cooldown, budget and spacing are respected before mirror requests", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const run = async (
+    options: { cooldownSeconds?: number; budgetExhausted?: boolean; clockDelay?: number },
+  ) => {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/comics/signal-harbor-1/",
+      name: "Signal Harbor #1 (2026) (Digital)",
+      issuer: "getcomics-uploader",
+      mirrors: ["direct:https://files.example.test/book.cbz"],
+      bytes: book.length,
+    };
+    const [decision] = decide(comicTarget, [release]);
+    const offer = bookOffer(comicTarget, release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(
+      comicTitle,
+      release as unknown as Record<string, unknown>,
+      options,
+    );
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    let calls = 0;
+    const http = async () => {
+      calls++;
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(book.length) },
+      });
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    const started = Date.now();
+    let result: string | undefined;
+    await withVirtualFs(files, async () => {
+      result = await acquisition.transfer(bookJob(offer.plan, fixture), async () => true);
+    });
+    return { result, calls, elapsed: Date.now() - started, fixture };
+  };
+  const cooldown = await run({ cooldownSeconds: 1800 });
+  assert.equal(cooldown.result, "pending");
+  assert.equal(cooldown.calls, 0);
+  assert.equal(cooldown.fixture.step.error, "COOLDOWN");
+  assert.ok((cooldown.fixture.step.changed.getTime() - Date.now()) / 1000 >= 1790);
+  const budget = await run({ budgetExhausted: true });
+  assert.equal(budget.result, "pending");
+  assert.equal(budget.calls, 0);
+  assert.equal(budget.fixture.step.error, "BUDGET");
+  assert.ok(budget.fixture.step.changed.getTime() > Date.now());
+  const spaced = await run({ clockDelay: 25 });
+  assert.equal(spaced.result, "bound");
+  assert.equal(spaced.calls, 1);
+  assert.ok(spaced.elapsed >= 20);
 });
 
 test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another mirror", async () => {
@@ -4958,7 +6409,7 @@ test("GetComics mirror fallback skips unconfigured MEGA and succeeds via another
           });
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -5016,7 +6467,7 @@ test("GetComics MEGA-only mirror still reports MEGA_CONFIG when unconfigured", a
           );
         throw Error("UNEXPECTED_URL: " + url);
       };
-      const acquisition = new BookAcquisition(
+      const acquisition = newBookAcquisition(
         fixture.state,
         storage,
         undefined,
@@ -5078,7 +6529,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
         },
       );
     };
-    const firstAcquisition = new BookAcquisition(
+    const firstAcquisition = newBookAcquisition(
       first.state,
       firstStorage.storage,
       undefined,
@@ -5116,7 +6567,7 @@ test("GetComics direct mirror resumes a matching partial and finalizes without a
         },
       });
     };
-    const secondAcquisition = new BookAcquisition(
+    const secondAcquisition = newBookAcquisition(
       second.state,
       secondStorage.storage,
       undefined,
@@ -5176,7 +6627,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       );
     };
-    const firstAcquisition = new BookAcquisition(
+    const firstAcquisition = newBookAcquisition(
       first.state,
       firstStorage.storage,
       undefined,
@@ -5205,7 +6656,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       });
     };
-    const secondAcquisition = new BookAcquisition(
+    const secondAcquisition = newBookAcquisition(
       second.state,
       secondStorage.storage,
       undefined,
@@ -5222,9 +6673,12 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
     const third = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const thirdStorage = virtualStorage(new Map(), root);
     await fspModule.mkdir(dir, { recursive: true });
-    await fspModule.writeFile(join(dir, "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part"), book);
+    const legacyName = "0d48c0bd-3250-45ee-9899-8d9f24118ee8.part";
+    await fspModule.writeFile(join(dir, legacyName), book);
+    let thirdCalls = 0;
     const thirdHttp = async (input: string | URL | Request) => {
       assert.equal(String(input), url);
+      thirdCalls++;
       return new Response(book as unknown as BodyInit, {
         status: 200,
         headers: {
@@ -5234,7 +6688,7 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
         },
       });
     };
-    const thirdAcquisition = new BookAcquisition(
+    const thirdAcquisition = newBookAcquisition(
       third.state,
       thirdStorage.storage,
       undefined,
@@ -5244,9 +6698,140 @@ test("GetComics direct mirror does not append a changed partial and reuses compl
       await thirdAcquisition.transfer(bookJob(offer.plan, third), async () => true),
       "bound",
     );
+    assert.equal(thirdCalls, 1);
     assert.equal(thirdStorage.published.length, 1);
+    assert.deepEqual(await fspModule.readdir(dir), [legacyName]);
+
+    const fourth = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const fourthStorage = virtualStorage(new Map(), root);
+    let fourthCalls = 0;
+    const fourthHttp = async (input: string | URL | Request) => {
+      assert.equal(String(input), url);
+      fourthCalls++;
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-length": String(book.length),
+          etag: '"v4"',
+        },
+      });
+    };
+    const fourthAcquisition = newBookAcquisition(
+      fourth.state,
+      fourthStorage.storage,
+      undefined,
+      fourthHttp as unknown as typeof fetch,
+    );
+    assert.equal(
+      await fourthAcquisition.transfer(
+        bookJob({ ...offer.plan, sha256: digest(book) }, fourth),
+        async () => true,
+      ),
+      "bound",
+    );
+    assert.equal(fourthCalls, 1);
+    assert.equal(fourthStorage.published.length, 1);
     assert.deepEqual(await fspModule.readdir(dir), []);
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }
+});
+
+test("pending qBittorrent start leaves a book step unmarked while checking", async () => {
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/90",
+    name: "Paper Comet c001 (2026) (Digital) (Group)",
+    infoHash: "7".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: ["Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)"],
+    bytes: 1024,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const files: TorrentFile[] = [
+    {
+      name: "Paper Comet c001 (2026) (Digital) (Group).cbz",
+      index: 0,
+      size: 100,
+      priority: 0,
+      progress: 0,
+    },
+  ];
+  const calls: string[] = [];
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL", hash: release.infoHash }, files }),
+    start: async () => {
+      calls.push("start");
+      return "pending";
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const { storage } = virtualStorage(new Map());
+  const acquisition = new BookAcquisition(fixture.state, storage, qb);
+  assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "pending");
+  assert.deepEqual(calls, ["start"]);
+  assert.equal(fixture.step.state, "planned");
+});
+
+test("book hash busy checks include active staging states", async () => {
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/91",
+    name: "Paper Comet v01,001-002 (2026) (Digital) (Group)",
+    infoHash: "8".repeat(40),
+    seeds: 5,
+    issuer: "Group",
+    language: "en",
+    files: [
+      "Paper Comet c001 (2026) (Digital) (Group).cbz (3.1 MiB)",
+      "Paper Comet c002 (2026) (Digital) (Group).cbz (3.2 MiB)",
+    ],
+    bytes: 1024,
+  };
+  const target2: Target = { data: mangaTitle, season: 1, units: [2] };
+  const secondPlan = bookOffer(target2, release, decide(target2, [release])[0])?.plan;
+  assert.ok(secondPlan);
+  const shared = sharedBookState(mangaTitle, release as unknown as Record<string, unknown>, [1, 2]);
+  const asset1 = shared.assets.get(1)!;
+  const asset2 = shared.assets.get(2)!;
+  shared.steps.get(asset1.id)!.state = "preparing";
+  const step2 = shared.steps.get(asset2.id)!;
+  const files: TorrentFile[] = [
+    { name: secondPlan.file!, index: 0, size: 100, priority: 0, progress: 0 },
+    { name: "Paper Comet c001 (2026) (Digital) (Group).cbz", index: 1, size: 100, priority: 0, progress: 0 },
+  ];
+  const calls: string[] = [];
+  const qb = {
+    managed: async () => ({ t: { state: "stoppedDL", hash: release.infoHash }, files }),
+    start: async () => {
+      calls.push("start");
+      return "started";
+    },
+    stop: async () => {
+      calls.push("stop");
+    },
+  } as unknown as QBittorrent;
+  const { storage } = virtualStorage(new Map());
+  const acquisition = new BookAcquisition(shared.state, storage, qb);
+  const job: Job = {
+    request: step2.request,
+    actor: "local",
+    asset: asset2.id,
+    revision: 1,
+    key: step2.key,
+    rule: secondPlan,
+    started: step2.progress_at,
+    progress: step2.progress,
+    state: step2.state,
+  };
+  assert.equal(await acquisition.transfer(job, async () => true), "pending");
+  assert.deepEqual(calls, []);
+  assert.equal(step2.state, "planned");
 });

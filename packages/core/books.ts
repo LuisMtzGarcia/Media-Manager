@@ -7,18 +7,19 @@ import type { Title } from "./catalog";
 import { boundedComponent } from "./storage";
 
 export const BOOK_MIB = 1024 ** 2;
-// Books have no total-size ceiling. Per-entry, entry-count and ratio limits
-// still bound memory while inspecting archives.
+// Books have no compressed-size ceiling. Per-entry, entry-count and ratio limits
+// bound memory while inspecting archives; total expansion is capped at 50x the
+// compressed size with a 64 MiB floor, so multi-GB ordinary books still pass.
 export const BOOK_LIMIT = {
   maxEntries: 2000,
   maxEntryBytes: 16 * BOOK_MIB,
   maxXmlChars: 65536,
   maxXmlBytes: 256 * 1024,
   maxRatio: 150,
+  totalRatio: 50,
+  minExpandedBytes: 64 * BOOK_MIB,
   ordinaryBytes: Number.MAX_SAFE_INTEGER,
   mangaVolumeBytes: Number.MAX_SAFE_INTEGER,
-  ordinaryExpandedBytes: Number.MAX_SAFE_INTEGER,
-  mangaVolumeExpandedBytes: Number.MAX_SAFE_INTEGER,
 } as const;
 
 export function bookArchiveLimit(_mangaVolume = false) {
@@ -30,7 +31,7 @@ export function bookLimits(dataLength: number, _mangaVolume = false) {
     throw Error("ARCHIVE_LIMIT");
   const maxExpandedBytes = Math.min(
     Number.MAX_SAFE_INTEGER,
-    Math.max(BOOK_LIMIT.ordinaryExpandedBytes, Math.floor((dataLength * 3) / 2)),
+    Math.max(BOOK_LIMIT.minExpandedBytes, Math.floor(dataLength * BOOK_LIMIT.totalRatio)),
   );
   return {
     maxEntries: BOOK_LIMIT.maxEntries,
@@ -99,14 +100,15 @@ export async function extractBookEntry(zip: ZipFile, e: Entry) {
   const stream = await new Promise<NodeJS.ReadableStream>((ok, no) =>
     zip.openReadStream(e, (err, s) => (err ? no(err) : ok(s))),
   );
-  const chunks: Buffer[] = [];
-  let bytes = 0;
+  const data = Buffer.allocUnsafe(e.uncompressedSize);
+  let offset = 0;
   for await (const chunk of stream) {
-    bytes += chunk.length;
-    if (bytes > e.uncompressedSize) throw Error("ARCHIVE_LIMIT");
-    chunks.push(Buffer.from(chunk));
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (offset + bytes.length > e.uncompressedSize) throw Error("ARCHIVE_LIMIT");
+    bytes.copy(data, offset);
+    offset += bytes.length;
   }
-  const data = Buffer.concat(chunks);
+  if (offset !== e.uncompressedSize) throw Error("CORRUPT_ARCHIVE");
   if (crc32(data) !== e.crc32) throw Error("CORRUPT_ARCHIVE");
   return data;
 }
@@ -149,7 +151,10 @@ export type BookInfo = {
   LanguageISO?: unknown;
   [key: string]: unknown;
 };
-export function parseComicInfo(xml: string): BookInfo {
+export function parseComicInfo(
+  xml: string,
+  options?: { allowUnusableNumber?: boolean; allowMissingYear?: boolean },
+): BookInfo {
   if (
     !xml ||
     xml.length > BOOK_LIMIT.maxXmlChars ||
@@ -163,13 +168,19 @@ export function parseComicInfo(xml: string): BookInfo {
     typeof info !== "object" ||
     Array.isArray(info) ||
     typeof info.Series !== "string" ||
-    info.Series.length > 220 ||
-    typeof info.Number !== "number" ||
-    !Number.isSafeInteger(info.Number) ||
-    typeof info.Year !== "number" ||
-    !Number.isSafeInteger(info.Year)
+    info.Series.length > 220
   )
     throw Error("BAD_METADATA");
+  if (info.Year === undefined || info.Year === "") {
+    if (!options?.allowMissingYear) throw Error("BAD_METADATA");
+    info.Year = Number.NaN;
+  } else if (typeof info.Year !== "number" || !Number.isSafeInteger(info.Year)) {
+    throw Error("BAD_METADATA");
+  }
+  if (typeof info.Number !== "number" || !Number.isSafeInteger(info.Number)) {
+    if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
+    info.Number = Number.NaN;
+  }
   info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
   if (!info.Series) throw Error("BAD_METADATA");
   if (
@@ -179,68 +190,101 @@ export function parseComicInfo(xml: string): BookInfo {
     throw Error("BAD_METADATA");
   return info as BookInfo;
 }
+async function scanBookZip(
+  data: Buffer,
+  onEntry: (zip: ZipFile, e: Entry) => Promise<void> | void,
+) {
+  const zip = await openBookZip(data);
+  try {
+    await new Promise<void>((ok, no) => {
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        no(error);
+      };
+      zip.on("error", fail).once("end", () => {
+        if (settled) return;
+        settled = true;
+        ok();
+      });
+      zip.on("entry", (e: Entry) => {
+        if (settled) return;
+        void Promise.resolve()
+          .then(() => onEntry(zip, e))
+          .then(() => {
+            if (!settled) zip.readEntry();
+          })
+          .catch(fail);
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
+}
+
 export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolean }) {
   const limits = bookLimits(data.length, options?.mangaVolume === true);
-  const zip = await openBookZip(data);
-  const entries = new Map<string, Buffer>();
   const seen = new Set<string>();
   let metronInfo = false;
   let total = 0;
   let count = 0;
-  await new Promise<void>((ok, no) => {
-    zip.on("error", no).once("end", ok);
-    zip.on("entry", (e: Entry) => {
-      const rawName = e.fileName;
-      const name = rawName.toLowerCase();
-      const isMetronInfo = rawName === "MetronInfo.xml";
-      total += e.uncompressedSize;
-      if (
-        ++count > limits.maxEntries ||
-        e.uncompressedSize > limits.maxEntryBytes ||
-        total > limits.maxExpandedBytes ||
-        e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
-        e.generalPurposeBitFlag & 1 ||
-        ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
-        seen.has(name) ||
-        (!isMetronInfo && !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name))
-      )
-        return no(Error("UNSAFE_ARCHIVE"));
-      seen.add(name);
-      if (isMetronInfo) {
-        if (metronInfo || e.uncompressedSize <= 0) return no(Error("UNSAFE_ARCHIVE"));
-        if (e.uncompressedSize > limits.maxXmlBytes) return no(Error("BAD_METADATA"));
-        metronInfo = true;
-      }
-      extractBookEntry(zip, e)
-        .then((buf) => {
-          if (!isMetronInfo) entries.set(name, buf);
-          zip.readEntry();
-        })
-        .catch(no);
-    });
-    zip.readEntry();
-  }).finally(() => zip.close());
-  const xml = entries.get("comicinfo.xml")?.toString();
-  if (!xml || Buffer.byteLength(xml, "utf8") > limits.maxXmlBytes) throw Error("BAD_METADATA");
-  const info = parseComicInfo(xml);
-  entries.delete("comicinfo.xml");
-  if (
-    !entries.size ||
-    entries.size !== Number(info.PageCount) ||
-    !Number.isSafeInteger(Number(info.PageCount))
-  )
+  let xml: Buffer | undefined;
+  let pages = 0;
+  let coverName: string | undefined;
+  await scanBookZip(data, async (zip, e) => {
+    const rawName = e.fileName;
+    const name = rawName.toLowerCase();
+    const isMetronInfo = rawName === "MetronInfo.xml";
+    total += e.uncompressedSize;
+    if (
+      ++count > limits.maxEntries ||
+      e.uncompressedSize > limits.maxEntryBytes ||
+      total > limits.maxExpandedBytes ||
+      e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
+      e.generalPurposeBitFlag & 1 ||
+      ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
+      seen.has(name) ||
+      (!isMetronInfo && !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name))
+    )
+      throw Error("UNSAFE_ARCHIVE");
+    seen.add(name);
+    if (isMetronInfo) {
+      if (metronInfo || e.uncompressedSize <= 0) throw Error("UNSAFE_ARCHIVE");
+      if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
+      metronInfo = true;
+      await extractBookEntry(zip, e);
+      return;
+    }
+    if (name === "comicinfo.xml") {
+      if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
+      xml = await extractBookEntry(zip, e);
+      return;
+    }
+    pages++;
+    if (!coverName || name.localeCompare(coverName, "en", { numeric: true }) < 0) coverName = name;
+  });
+  const xmlText = xml?.toString();
+  if (!xmlText || Buffer.byteLength(xmlText, "utf8") > limits.maxXmlBytes)
     throw Error("BAD_METADATA");
-  const names = [...entries.keys()].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
-  for (const name of names) {
-    const bytes = entries.get(name) as Buffer;
+  const info = parseComicInfo(xmlText);
+  if (!pages || pages !== Number(info.PageCount) || !Number.isSafeInteger(Number(info.PageCount)))
+    throw Error("BAD_METADATA");
+  let coverBytes: Buffer | undefined;
+  await scanBookZip(data, async (zip, e) => {
+    const name = e.fileName.toLowerCase();
+    if (name === "comicinfo.xml" || e.fileName === "MetronInfo.xml") return;
+    const bytes = await extractBookEntry(zip, e);
     await validateImagePage(bytes, name);
-  }
-  const first = entries.get(names[0]) as Buffer;
+    if (name === coverName) coverBytes = bytes;
+  });
+  const first = coverBytes as Buffer;
   const cover =
     imageFormat(first) === "jpeg"
       ? first
       : await sharp(first, { limitInputPixels: 24000000 }).jpeg({ quality: 95 }).toBuffer();
-  return { info, cover, pages: names.length };
+  return { info, cover, pages };
 }
 export type Edition = {
   id: string;

@@ -9,11 +9,12 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
-import { archiveExecutable, prepareArchive } from "../packages/core/archives";
+import { archiveExecutable, listing, prepareArchive, readRarPages } from "../packages/core/archives";
 import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
 import { validateIdentity } from "../packages/core/intake";
+import { root } from "../packages/core/storage";
 
 const mib = 1024 ** 2;
 const absolute: Title = {
@@ -229,6 +230,147 @@ test("validates existing ComicInfo and rejects conflicting series, number, year,
     ),
     /BAD_METADATA/,
   );
+});
+
+test("one-shot and collection comics rebuild unusable ComicInfo numbers but keep series and year strict", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const superman: Title = {
+    id: "comic:superman-by-grant-morrison-omnibus",
+    name: "Superman by Grant Morrison Omnibus",
+    year: 2021,
+    kind: "comic",
+    aliases: [
+      "Superman by Grant Morrison Omnibus (2021)",
+      "Superman Grant Morrison Omnibus",
+      "Superman by Grant Morrison",
+      "Grant Morrison Superman Omnibus",
+    ],
+    finished: true,
+    released: 1,
+  };
+  const xml = (number: string, series = superman.name, year = 2021) =>
+    strToU8(
+      "<ComicInfo><Series>" +
+        series +
+        "</Series><Number>" +
+        number +
+        "</Number><Year>" +
+        year +
+        "</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    );
+  const archive = (number: string, series = superman.name, year = 2021) =>
+    cbz({ "ComicInfo.xml": xml(number, series, year), "001.jpg": pages[0], "002.jpg": pages[1] });
+  const normalized = await normalizeBook(archive("[nn]"), superman, 1, true, {
+    oneShot: true,
+    collection: true,
+  });
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, superman.name);
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 2021);
+  await assert.rejects(
+    normalizeBook(archive("[nn]", "Superman"), superman, 1, true, {
+      oneShot: true,
+      collection: true,
+    }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(
+    normalizeBook(archive("[nn]", superman.name, 2020), superman, 1, true, {
+      oneShot: true,
+      collection: true,
+    }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(
+    normalizeBook(archive("2"), superman, 1, true, { oneShot: true, collection: true }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(normalizeBook(archive("[nn]"), superman, 1, true), /BAD_METADATA/);
+  const radiant: Title = {
+    id: "comic:radiant-black-2021",
+    name: "Radiant Black",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+    released: 44,
+  };
+  const collection = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": xml("[nn]", "Radiant Black", 2021),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    radiant,
+    1,
+    true,
+    { collection: true },
+  );
+  assert.equal((await inspectBook(collection)).info.Number, 1);
+});
+
+test("CBZ ComicInfo without Year uses the approved plan year while keeping series and issue strict", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const missingYear = (series: string, number: number) =>
+    strToU8(
+      "<ComicInfo><Series>" +
+        series +
+        "</Series><Number>" +
+        number +
+        "</Number><PageCount>2</PageCount></ComicInfo>",
+    );
+  const normalized = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": missingYear("Absolute Batman", 25),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    absolute,
+    25,
+    true,
+  );
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Absolute Batman");
+  assert.equal(inspected.info.Number, 25);
+  assert.equal(inspected.info.Year, 2024);
+  const radiant: Title = {
+    id: "comic:radiant-black-2021",
+    name: "Radiant Black",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+    released: 44,
+  };
+  const collection = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": missingYear("Radiant Black", 1),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    radiant,
+    1,
+    true,
+    { collection: true },
+  );
+  assert.equal((await inspectBook(collection)).info.Year, 2021);
+  for (const xml of [
+    missingYear("Superman", 25),
+    missingYear("Absolute Batman", 26),
+    strToU8(
+      "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2025</Year><PageCount>2</PageCount></ComicInfo>",
+    ),
+  ])
+    await assert.rejects(
+      normalizeBook(
+        cbz({ "ComicInfo.xml": xml, "001.jpg": pages[0], "002.jpg": pages[1] }),
+        absolute,
+        25,
+        true,
+      ),
+      /BAD_METADATA/,
+    );
 });
 
 test("accepts later cover year in ComicInfo for an ongoing comic and normalizes to series year", async () => {
@@ -455,12 +597,16 @@ test("books have no total-size ceiling while archive structure stays bounded", a
   assert.equal(bookArchiveLimit(true), Number.MAX_SAFE_INTEGER);
   assert.equal(BOOK_LIMIT.maxEntryBytes, 16 * mib);
   assert.equal(BOOK_LIMIT.maxRatio, 150);
-  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(BOOK_LIMIT.totalRatio, 50);
+  assert.equal(BOOK_LIMIT.minExpandedBytes, 64 * mib);
+  assert.equal(bookLimits(128 * mib, false).maxExpandedBytes, 128 * mib * 50);
+  assert.equal(bookLimits(220 * mib, true).maxExpandedBytes, 220 * mib * 50);
+  assert.equal(bookLimits(320 * mib, true).maxExpandedBytes, 320 * mib * 50);
+  assert.equal(bookLimits(1 * mib, false).maxExpandedBytes, 64 * mib);
+  assert.equal(bookLimits(5 * 1024 * mib, false).maxExpandedBytes, 5 * 1024 * mib * 50);
   assert.throws(() => bookLimits(0, true), /ARCHIVE_LIMIT/);
-  assert.equal(bookLimits(128 * mib + 1, false).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
-  assert.equal(bookLimits(320 * mib + 1, true).maxExpandedBytes, Number.MAX_SAFE_INTEGER);
+  assert.equal(bookLimits(128 * mib + 1, false).maxExpandedBytes, (128 * mib + 1) * 50);
+  assert.equal(bookLimits(320 * mib + 1, true).maxExpandedBytes, (320 * mib + 1) * 50);
 
   const oversized = Buffer.alloc(128 * mib + 1);
   try {
@@ -471,6 +617,83 @@ test("books have no total-size ceiling while archive structure stays bounded", a
   } finally {
     oversized.fill(0);
   }
+});
+
+test("real comic and compressible black-and-white manga pages pass the expansion budget", async () => {
+  const noise = async (width: number, height: number) => {
+    const raw = Buffer.alloc(width * height * 3);
+    let state = 123456789;
+    for (let i = 0; i < raw.length; i++) {
+      state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+      raw[i] = state >>> 24;
+    }
+    return sharp(raw, { raw: { width, height, channels: 3 } }).jpeg({ quality: 85 }).toBuffer();
+  };
+  const bw = async (width: number, height: number) => {
+    const raw = Buffer.alloc(width * height, 255);
+    for (let y = 80; y < height - 80; y += 32)
+      for (let x = 80; x < width - 80; x++) if ((x + y) % 9 < 2) raw[y * width + x] = 0;
+    return sharp(raw, { raw: { width, height, channels: 1 } })
+      .png({ compressionLevel: 9 })
+      .toBuffer();
+  };
+  const comicPages = await Promise.all([1, 2, 3, 4].map(() => noise(800, 1200)));
+  const comicFiles: Record<string, Uint8Array> = {};
+  let comicExpanded = 0;
+  for (let i = 0; i < comicPages.length; i++) {
+    comicFiles["Absolute Batman 025/" + String(i + 1).padStart(3, "0") + ".jpg"] =
+      comicPages[i] as Buffer;
+    comicExpanded += (comicPages[i] as Buffer).length;
+  }
+  const comic = cbz(comicFiles, 6);
+  assert.ok(bookLimits(comic.length, false).maxExpandedBytes >= comicExpanded);
+  const normalizedComic = await normalizeBook(comic, absolute, 25, true);
+  assert.equal((await inspectBook(normalizedComic)).pages, 4);
+  const mangaPages = await Promise.all([1, 2, 3, 4].map(() => bw(1200, 1800)));
+  const mangaFiles: Record<string, Uint8Array> = {};
+  let mangaExpanded = 0;
+  for (let i = 0; i < mangaPages.length; i++) {
+    mangaFiles["One Piece v01/" + String(i + 1).padStart(3, "0") + ".png"] =
+      mangaPages[i] as Buffer;
+    mangaExpanded += (mangaPages[i] as Buffer).length;
+  }
+  const manga = cbz(mangaFiles, 6);
+  assert.ok(bookLimits(manga.length, true).maxExpandedBytes >= mangaExpanded);
+  const normalizedManga = await normalizeBook(manga, onePiece, 1, true);
+  assert.equal((await inspectBook(normalizedManga)).pages, 4);
+});
+
+test("expansion budget fails exactly above max(64 MiB, 50 x compressed size)", () => {
+  const entry = (name: string, size: number) => "Path = " + name + "\nSize = " + size + "\n";
+  const atLimit = entry("001.jpg", 32 * mib) + "\n" + entry("002.jpg", 32 * mib);
+  assert.equal(listing(atLimit, { dataLength: 1 * mib }).length, 2);
+  assert.throws(
+    () => listing(atLimit + "\n" + entry("003.jpg", 1), { dataLength: 1 * mib }),
+    /UNSAFE_ARCHIVE/,
+  );
+  const scaled = entry("001.jpg", 50 * mib) + "\n" + entry("002.jpg", 50 * mib);
+  assert.equal(listing(scaled, { dataLength: 2 * mib }).length, 2);
+  assert.throws(
+    () => listing(scaled + "\n" + entry("003.jpg", 1), { dataLength: 2 * mib }),
+    /UNSAFE_ARCHIVE/,
+  );
+});
+
+test("rejects a high-ratio archive whose total expanded size exceeds the budget", async () => {
+  const block = Buffer.alloc(4 * 1024);
+  for (let i = 0; i < block.length; i++) block[i] = (i * 37 + 11) & 0xff;
+  const page = Buffer.alloc(mib);
+  for (let i = 0; i < page.length; i += block.length) block.copy(page, i);
+  const files: Record<string, Uint8Array> = {};
+  for (let i = 1; i <= 70; i++) files[String(i).padStart(4, "0") + ".jpg"] = page;
+  files["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2024</Year><PageCount>70</PageCount></ComicInfo>",
+  );
+  const bomb = cbz(files, 6);
+  assert.ok(bomb.length < 2 * mib);
+  assert.ok(70 * mib > bookLimits(bomb.length, false).maxExpandedBytes);
+  await assert.rejects(inspectBook(bomb), /UNSAFE_ARCHIVE/);
+  await assert.rejects(normalizeBook(bomb, absolute, 25, true), /UNSAFE_ARCHIVE/);
 });
 
 test("grants have no book size ceiling and keep chapter coverage explicit", () => {
@@ -600,6 +823,59 @@ test(
   },
 );
 
+test(
+  "Radiant Black #1-3 collection CBR with ComicInfo missing Year normalizes from the plan",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const title: Title = {
+      id: "comic:radiant-black-2021",
+      name: "Radiant Black",
+      year: 2021,
+      kind: "comic",
+      aliases: ["Radiant Black Image", "Radiant Black Kyle Higgins"],
+      finished: false,
+      released: 44,
+    };
+    const pages = [await jpeg("#101010"), await jpeg("#202020")];
+    const source = rar({
+      "Radiant Black 001-001.jpg": pages[0],
+      "Radiant Black 001-002.jpg": pages[1],
+      "ComicInfo.xml": strToU8(
+        "<ComicInfo><Series>Radiant Black</Series><Number>1</Number><PageCount>2</PageCount></ComicInfo>",
+      ),
+    });
+    const dir = await fsp.mkdtemp(join(tmpdir(), "mm-radiant-"));
+    try {
+      const path = join(dir, "source.cbr");
+      await fsp.writeFile(path, source);
+      const [grant] = manifest([
+        {
+          title: title.id,
+          year: title.year,
+          kind: "comic",
+          season: 1,
+          unit: 1,
+          authorized: true,
+          name: title.name,
+          bytes: source.length,
+          sha256: createHash("sha256").update(source).digest("hex"),
+          via: { type: "local", file: "source.cbr" },
+          archive: { format: "cbr" },
+        },
+      ]);
+      const prepared = await prepareArchive(path, grant, title);
+      const normalized = await normalizeBook(prepared, title, 1, true, { collection: true });
+      const inspected = await inspectBook(normalized);
+      assert.equal(inspected.info.Series, "Radiant Black");
+      assert.equal(inspected.info.Number, 1);
+      assert.equal(inspected.info.Year, 2021);
+      assert.equal(inspected.pages, 2);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 test("normalizes a collection archive of nested CBZ issues in natural issue and page order", async () => {
   const marvels: Title = {
     id: "comic:marvels-1994",
@@ -644,6 +920,88 @@ test("normalizes a collection archive of nested CBZ issues in natural issue and 
   const inspected = await inspectBook(normalized);
   assert.equal(inspected.info.Series, "Marvels");
   assert.equal(inspected.pages, 5);
+});
+
+test(
+  "nested CBR extraction uses the verified processing area and cleans up",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const marvels: Title = {
+      id: "comic:marvels-1994",
+      name: "Marvels",
+      year: 1994,
+      kind: "comic",
+      aliases: [],
+    };
+    const pages = [await jpeg("#111111"), await jpeg("#222222")];
+    const issue = rar({ "001.jpg": pages[0], "002.jpg": pages[1] });
+    const outer = cbz({ "Marvels 001-002 (1994)/Marvels 001.cbr": issue });
+    const processing = join(root, "Processing");
+    const before = new Set(await fsp.readdir(processing));
+    const sentinel = join(processing, "mm-sentinel-" + crypto.randomUUID());
+    await fsp.writeFile(sentinel, "keep");
+    const previousTemp = process.env.TEMP;
+    const previousTmp = process.env.TMP;
+    process.env.TEMP = join(tmpdir(), "mm-missing-temp-" + crypto.randomUUID());
+    process.env.TMP = process.env.TEMP;
+    try {
+      const normalized = await normalizeBook(outer, marvels, 1, true, { processingDir: processing });
+      assert.equal((await inspectBook(normalized)).pages, 2);
+      assert.equal(await fsp.readFile(sentinel, "utf8"), "keep");
+    } finally {
+      if (previousTemp === undefined) delete process.env.TEMP;
+      else process.env.TEMP = previousTemp;
+      if (previousTmp === undefined) delete process.env.TMP;
+      else process.env.TMP = previousTmp;
+      await fsp.rm(sentinel, { force: true });
+    }
+    const after = await fsp.readdir(processing);
+    assert.deepEqual(
+      after.filter((name) => name.startsWith("mm-book-rar-") && !before.has(name)),
+      [],
+    );
+  },
+);
+
+test("nested CBR extraction requires a verified processing directory and fails safely", async () => {
+  const marvels: Title = {
+    id: "comic:marvels-1994",
+    name: "Marvels",
+    year: 1994,
+    kind: "comic",
+    aliases: [],
+  };
+  const issue = rar({ "001.jpg": await jpeg("#111111") });
+  const outer = cbz({ "Marvels 001-002 (1994)/Marvels 001.cbr": issue });
+  await assert.rejects(normalizeBook(outer, marvels, 1, true), /UNSAFE_PATH/);
+  const limits = {
+    maxEntries: 10,
+    maxEntryBytes: 1024,
+    maxExpandedBytes: 1024,
+    maxRatio: 150,
+    maxXmlBytes: 1024,
+  };
+  const magic = Buffer.from("526172211a0700", "hex");
+  await assert.rejects(readRarPages(magic, limits), /UNSAFE_PATH/);
+  const missing = join(tmpdir(), "mm-missing-volume-" + crypto.randomUUID());
+  await assert.rejects(readRarPages(magic, { ...limits, workDir: missing }), /VOLUME_OFFLINE/);
+  const target = await fsp.mkdtemp(join(tmpdir(), "mm-rar-target-"));
+  const link = join(tmpdir(), "mm-rar-link-" + crypto.randomUUID());
+  try {
+    try {
+      await fsp.symlink(target, link, "junction");
+      await assert.rejects(readRarPages(magic, { ...limits, workDir: link }), /UNSAFE_PATH/);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      const file = join(target, "not-a-directory");
+      await fsp.writeFile(file, "x");
+      await assert.rejects(readRarPages(magic, { ...limits, workDir: file }), /UNSAFE_PATH/);
+    }
+  } finally {
+    await fsp.rm(link, { recursive: true, force: true }).catch(() => undefined);
+    await fsp.rm(target, { recursive: true, force: true });
+  }
 });
 
 test("rejects traversal and unsafe entries inside nested collection issues", async () => {
@@ -713,7 +1071,9 @@ test(
       [`${folder}/Marvels 001.cbr`]: issue1,
       [`${folder}/Marvels 002.cbr`]: issue2,
     });
-    const normalized = await normalizeBook(outer, marvels, 1, true);
+    const normalized = await normalizeBook(outer, marvels, 1, true, {
+      processingDir: join(root, "Processing"),
+    });
     const files = unzipSync(normalized);
     for (let index = 0; index < pages.length; index++)
       assert.deepEqual(

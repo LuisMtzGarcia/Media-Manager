@@ -358,6 +358,15 @@ class MemoryState {
       }
       return this.ok([], count);
     }
+    if (lower.startsWith("update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3")) {
+      let count = 0;
+      for (const step of this.steps.values()) {
+        if (step.request !== String(p[0]) || step.error !== String(p[2])) continue;
+        step.error = String(p[1]);
+        count++;
+      }
+      return this.ok([], count);
+    }
     if (
       lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false") ||
       lower.startsWith("update discoveries set rejected=true where request=$1 and key=$2")
@@ -381,6 +390,28 @@ class MemoryState {
       const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
       if (!row) return this.ok([], 0);
       row.accepted = true;
+      return this.ok([], 1);
+    }
+    if (lower.startsWith("update discoveries d set priority=greatest(0,d.priority-1000)")) {
+      const request = String(p[0]);
+      let count = 0;
+      for (const row of this.discoveries.values()) {
+        if (row.request !== request || row.priority < 1000) continue;
+        if (
+          [...this.steps.values()].some(
+            (step) => step.request === request && step.key === row.key && step.failures > 0,
+          )
+        )
+          continue;
+        row.priority = Math.max(0, row.priority - 1000);
+        count++;
+      }
+      return this.ok([], count);
+    }
+    if (lower.startsWith("update discoveries set priority=greatest(0,priority-1000)")) {
+      const row = this.discoveries.get(`${String(p[0])}|${String(p[1])}`);
+      if (!row || row.priority < 1000) return this.ok([], 0);
+      row.priority = Math.max(0, row.priority - 1000);
       return this.ok([], 1);
     }
     if (
@@ -409,9 +440,42 @@ class MemoryState {
         .map(() => ({ "?column?": 1 }));
       return this.ok(rows);
     }
-    if (lower.startsWith("select state from acquisition_steps where asset=$1 for update")) {
+    if (
+      lower.startsWith(
+        "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+      )
+    ) {
       const step = this.steps.get(String(p[0]));
-      return step ? this.ok([{ state: step.state }], 1) : this.ok([], 0);
+      return step
+        ? this.ok(
+            [
+              {
+                state: step.state,
+                error: step.error ?? null,
+                request: step.request,
+                key: step.key,
+                revision: step.revision,
+              },
+            ],
+            1,
+          )
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
+      )
+    ) {
+      const step = this.steps.get(String(p[0]));
+      if (
+        !step ||
+        step.request !== String(p[1]) ||
+        step.key !== String(p[2]) ||
+        step.revision >= Number(p[3])
+      )
+        return this.ok([], 0);
+      step.revision = Number(p[3]);
+      return this.ok([], 1);
     }
     if (
       lower.startsWith(
@@ -476,7 +540,7 @@ class MemoryState {
       const search = this.searches.get(request);
       if (
         !search ||
-        search.revision !== revision ||
+        search.revision < revision ||
         !search.enabled ||
         search.expires.getTime() <= Date.now() ||
         search.phase === "cancelled"
@@ -506,6 +570,11 @@ class MemoryState {
       step.failures++;
       step.error = String(p[1]);
       return this.ok([{ failures: step.failures }], 1);
+    }
+    if (lower.startsWith("update acquisition_steps set failures=0 where request=$1")) {
+      for (const step of this.steps.values())
+        if (step.request === String(p[0])) step.failures = 0;
+      return this.ok([], 1);
     }
     throw Error(`unexpected sql: ${sql}`);
   }
@@ -973,7 +1042,7 @@ test("preparing and predownloading staging block search refresh, preserve expiry
   assert.equal(search.phase, "searching");
 });
 
-test("normal downloading steps resume while stopped staging states still block fallback", async () => {
+test("normal downloading steps resume while active staging states still block fallback", async () => {
   const topRule = movieGrant(
     "Transformers 2007 2160p HDR10",
     "top.mkv",
@@ -1001,13 +1070,21 @@ test("normal downloading steps resume while stopped staging states still block f
     assert.equal(env.state.steps.get(asset.id)!.key, step.key);
   }
 
-  env.state.steps.get(asset.id)!.state = "prestopped";
+  env.state.steps.get(asset.id)!.state = "preparing";
   search.phase = "transferring";
   search.due = new Date(0);
   env.transfers.length = 0;
   await env.searches.run(env.request);
   assert.equal(env.transfers.length, 0);
-  assert.equal(env.state.steps.get(asset.id)!.state, "prestopped");
+  assert.equal(env.state.steps.get(asset.id)!.state, "preparing");
+
+  env.state.steps.get(asset.id)!.state = "prestopped";
+  search.phase = "transferring";
+  search.due = new Date(0);
+  env.transfers.length = 0;
+  await env.searches.run(env.request);
+  assert.equal(env.transfers.length, 1);
+  assert.equal(env.state.steps.get(asset.id)!.state, "bound");
 });
 
 test("discovery upsert clears accepted for changed hashes and preserves explicit rejection or revocation", async () => {

@@ -1,9 +1,16 @@
 import { parse } from "parse5";
 import type { Entry } from "yauzl";
-import { prepareArchive } from "./archives";
+import { prepareArchive, readRarPages } from "./archives";
 import { normalize as normalizeText, type Title } from "./catalog";
 import { normalizeBook } from "./book-normalize";
-import { BOOK_LIMIT, bookArchiveLimit, extractBookEntry, inspectBook, openBookZip } from "./books";
+import {
+  BOOK_LIMIT,
+  bookArchiveLimit,
+  bookLimits,
+  extractBookEntry,
+  inspectBook,
+  openBookZip,
+} from "./books";
 import { manifest } from "./grants";
 import { attr, text as textOf, walk } from "./html";
 import { validateIdentity } from "./intake";
@@ -102,6 +109,7 @@ export interface SplitBookCollectionOptions {
     title: Title,
     unit: number,
   ) => Promise<Buffer>;
+  storage?: Pick<Storage, "dir">;
 }
 
 export type CollectionHandoff = {
@@ -606,7 +614,7 @@ function comparePageNames(left: string, right: string) {
   return a.localeCompare(b, "en", { numeric: true }) || (left < right ? -1 : left > right ? 1 : 0);
 }
 
-async function pageHashes(data: Buffer) {
+async function pageHashes(data: Buffer, processingDir?: string) {
   const zip = await openBookZip(data);
   const pages: { base: string; hash: string }[] = [];
   let count = 0;
@@ -629,12 +637,22 @@ async function pageHashes(data: Buffer) {
           try {
             if (++count > BOOK_LIMIT.maxEntries) throw Error("UNSAFE_ARCHIVE");
             const name = entry.fileName;
-            if (!name.endsWith("/") && /\.(?:jpe?g|png|webp)$/i.test(name)) {
+            const lower = name.toLowerCase();
+            if (!name.endsWith("/") && /\.(?:jpe?g|png|webp)$/i.test(lower)) {
               const bytes = await extractBookEntry(zip, entry);
               pages.push({
                 base: (name.split("/").pop() ?? name).toLowerCase(),
                 hash: digest(bytes),
               });
+            } else if (!name.endsWith("/") && lower.endsWith(".cbr")) {
+              if (!processingDir) throw Error("UNSAFE_PATH");
+              const bytes = await extractBookEntry(zip, entry);
+              const inner = await readRarPages(bytes, {
+                ...bookLimits(data.length),
+                workDir: processingDir,
+              });
+              for (const page of inner)
+                pages.push({ base: page.base.toLowerCase(), hash: digest(page.bytes) });
             }
             zip.readEntry();
           } catch (error) {
@@ -681,6 +699,7 @@ export async function splitBookCollection(
     if (!/^[a-f0-9]{64}$/.test(options.expectedSha256) || archiveSha256 !== options.expectedSha256)
       throw Error("CHECKSUM");
   }
+  const processingDir = options.storage ? await options.storage.dir(["Processing"]) : undefined;
   const members = await readOuterArchive(data);
   if (members.length !== units.length) throw Error("BAD_EDITION");
   const seenUnits = new Set<number>();
@@ -718,12 +737,18 @@ export async function splitBookCollection(
         : await prepareCbrWithArchiveHelper(member, title, item.unit, options.cbrPath);
       if (!isZip(sourceCbz)) throw Error("BAD_MAGIC");
     }
-    const normalized = await normalizeBook(sourceCbz, title, item.unit, true);
+    const normalized = await normalizeBook(
+      sourceCbz,
+      title,
+      item.unit,
+      true,
+      processingDir ? { processingDir } : {},
+    );
     const inspected = await inspectBook(normalized);
     validateIdentity(title, item.unit, inspected.info);
     if (inspected.info.LanguageISO !== "en") throw Error("BAD_METADATA");
     if (options.verifyImages !== false) {
-      const sourcePages = await pageHashes(sourceCbz);
+      const sourcePages = await pageHashes(sourceCbz, processingDir);
       const normalizedPages = await pageHashes(normalized);
       if (
         sourcePages.length !== normalizedPages.length ||

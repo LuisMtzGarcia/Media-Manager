@@ -257,6 +257,7 @@ class MemoryDB {
       key: step.key,
       state: step.state,
       progress: step.progress,
+      progress_at: step.progress_at,
       revision: step.revision,
       error: step.error,
       phase: search.phase,
@@ -275,6 +276,7 @@ class MemoryDB {
       outcome: discovery.decision?.outcome ?? null,
       dattempt: discovery.attempt,
       rejected: discovery.rejected,
+      accepted: discovery.accepted,
       asset_state: asset.state,
     };
   }
@@ -575,6 +577,15 @@ class MemoryDB {
       }
       return this.ok([], count);
     }
+    if (low.startsWith("update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3")) {
+      let count = 0;
+      for (const step of this.steps.values()) {
+        if (step.request !== String(params[0]) || step.error !== String(params[2])) continue;
+        step.error = String(params[1]);
+        count++;
+      }
+      return this.ok([], count);
+    }
     if (low.startsWith("update discoveries set rejected=true")) {
       const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
       if (!row) return this.ok([], 0);
@@ -843,6 +854,15 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
+    if (low.startsWith("update acquisition_steps set failures=0 where request=$1")) {
+      let changed = 0;
+      for (const row of this.steps.values())
+        if (row.request === String(params[0])) {
+          row.failures = 0;
+          changed++;
+        }
+      return this.ok([], changed);
+    }
     if (
       low.startsWith(
         "insert into acquisition_steps(asset,request,key,state,revision,progress,error,changed,progress_at)",
@@ -863,7 +883,11 @@ class MemoryDB {
       });
       return this.ok([], 1);
     }
-    if (low.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,")) {
+    if (
+      low.startsWith(
+        "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+      )
+    ) {
       const states = this.stateList(sql);
       const rows = [...this.steps.values()]
         .filter((step) => states.includes(step.state))
@@ -898,15 +922,16 @@ class MemoryDB {
         !title ||
         !asset ||
         !discovery ||
-        search.revision !== Number(params[3]) ||
+        search.revision < Number(params[3]) ||
         ["cancelled", "expired", "complete", "processing"].includes(search.phase) ||
         search.expires <= Date.now() ||
         discovery.attempt !== search.attempt ||
         discovery.rejected ||
+        !discovery.accepted ||
         discovery.decision?.outcome === "reject" ||
         discovery.release?.infoHash !== params[4] ||
         !["movie", "tv", "anime", "animeMovie"].includes(title.kind) ||
-        (title.kind !== "movie" && !(discovery.accepted && /^telegram:\d+$/.test(req.actor))) ||
+        (title.kind !== "movie" && !/^telegram:\d+$/.test(req.actor)) ||
         title.retired ||
         title.generated ||
         req.actor !== params[5] ||
@@ -1513,6 +1538,7 @@ function fakeQb() {
   let present = false;
   let state = "metaDL";
   let files: StageFile[] = [];
+  let pendingStart = false;
   const calls: string[] = [];
   const qb = {
     managed: async () => {
@@ -1528,8 +1554,13 @@ function fakeQb() {
     },
     start: async (_storage: unknown, _hash: string, wanted: number[]) => {
       calls.push("start");
-      state = "downloading";
       files = files.map((file) => ({ ...file, priority: wanted.includes(file.index) ? 1 : 0 }));
+      if (pendingStart) {
+        state = "checkingResumeData";
+        return "pending";
+      }
+      state = "downloading";
+      return "started";
     },
     stop: async () => {
       calls.push("stop");
@@ -1550,6 +1581,9 @@ function fakeQb() {
       present = presentNext;
       state = stateNext;
       files = structuredClone(filesNext);
+    },
+    setStartPending(value: boolean) {
+      pendingStart = value;
     },
   };
 }
@@ -3618,4 +3652,201 @@ test("season pack approval stages only requested episodes, publishes each, and l
   assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
   assert.equal(qbEnv.files.find((file) => file.index === 1)?.progress, 1);
   assert.equal(db.trusted.size, 0);
+});
+
+test("partly owned season restarts during checking and accepts a new approval before the final episode", async (t) => {
+  const db = new MemoryDB();
+  const title: Title = {
+    id: "harness:partly-owned-tv",
+    name: "Harbor Ledger",
+    year: 2030,
+    kind: "tv",
+    aliases: [],
+    seasons: [{ total: 8, released: 8 }],
+  };
+  db.titles.set(title.id, title);
+  const R2 = "22222222-2222-4222-8222-222222222222";
+  const R3 = "33333333-3333-4333-8333-333333333333";
+  const A1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+  const A2 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+  const A3 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
+  const HASH = "d".repeat(40);
+  const release: Hit = {
+    provider: "prowlarr",
+    ref: "1:season-pack",
+    name: "Harbor Ledger S01 1080p COMPLETE",
+    infoHash: HASH,
+    bytes: 9000,
+    seeds: 5,
+    issuer: "SyntheticSource",
+  };
+  const key = fingerprint(release);
+  db.assets.set(A1, {
+    id: A1,
+    title: title.id,
+    season: 1,
+    unit: 1,
+    state: "available",
+    hash: "1".repeat(64),
+  });
+  db.sources.push({
+    asset: A1,
+    hash: "1".repeat(64),
+    source_name: "owned-e01.mkv",
+    size_bytes: "1",
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
+  for (const [request, asset, unit] of [
+    [R2, A2, 2],
+    [R3, A3, 3],
+  ] as const) {
+    db.requests.set(request, { id: request, actor: ACTOR, title: title.id, season: 1, units: [unit] });
+    db.searches.set(request, {
+      request,
+      phase: "review",
+      attempt: 1,
+      revision: SEARCH_REVISION,
+      changed: 0,
+      expires: Date.now() + 86400000,
+      summary: "Review source",
+      enabled: false,
+    });
+    db.assets.set(asset, {
+      id: asset,
+      title: title.id,
+      season: 1,
+      unit,
+      state: "needs_source",
+      hash: null,
+    });
+    db.discoveries.set(request + "|" + key, {
+      request,
+      key,
+      release: structuredClone(release) as unknown as Record<string, unknown>,
+      decision: { key, outcome: "review", units: [unit], reasons: ["needs authorized file manifest"] },
+      attempt: 1,
+      rejected: false,
+      accepted: false,
+      pack: false,
+      priority: 0,
+    });
+  }
+  const e1 = Buffer.from("partly owned season episode one synthetic video bytes");
+  const e2 = Buffer.from("partly owned season episode two different synthetic bytes!");
+  const e3 = Buffer.from("partly owned season episode three final synthetic bytes");
+  const h1 = digest(e1);
+  const h2 = digest(e2);
+  const h3 = digest(e3);
+  db.assets.get(A1)!.hash = h1;
+  db.sources[0].hash = h1;
+  const path1 = "Season 01/Harbor.Ledger.S01E01.1080p.mkv";
+  const path2 = "Season 01/Harbor.Ledger.S01E02.1080p.mkv";
+  const path3 = "Season 01/Harbor.Ledger.S01E03.1080p.mkv";
+  const files = new Map<string, Buffer>([
+    ["virtual/Downloads/Incomplete/" + path1, e1],
+    ["virtual/Downloads/Incomplete/" + path2, e2],
+    ["virtual/Downloads/Incomplete/" + path3, e3],
+  ]);
+  addSubtitles(files, { name: h2, sidecarHash: h2 });
+  addSubtitles(files, { name: h3, sidecarHash: h3 });
+  runtime(t, { files });
+  const storageEnv = fakeStorage(files);
+  const qbEnv = fakeQb();
+  const episodeFiles = (
+    first: Partial<StageFile>,
+    second: Partial<StageFile>,
+    third: Partial<StageFile>,
+  ): StageFile[] => [
+    { name: path1, index: 0, priority: 0, progress: 0, size: e1.length, ...first },
+    { name: path2, index: 1, priority: 0, progress: 0, size: e2.length, ...second },
+    { name: path3, index: 2, priority: 0, progress: 0, size: e3.length, ...third },
+  ];
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, {}, {}), "stoppedDL");
+  const staging = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
+  const post = new PostTransfer(db.asState(), storageEnv.storage, qbEnv.qb);
+  const transport: Transport = {
+    transfer: async () => {
+      throw Error("UNEXPECTED_TRANSFER");
+    },
+    stop: async () => {
+      throw Error("UNEXPECTED_STOP");
+    },
+  };
+  const searches = new Searches(db.asState(), transport, undefined, async () => []);
+
+  // Approve E02 while E01 is already owned; the pending start persists the selection.
+  assert.match(await db.control(ACTOR, `/approve ${R2} ${key}`), /^Approved /);
+  await searches.run(R2);
+  const step2 = db.steps.get(A2);
+  assert.ok(step2);
+  assert.equal(step2.state, STAGING.preparing);
+  qbEnv.setStartPending(true);
+  await staging.reconcile();
+  assert.equal(step2.state, STAGING.preparing);
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])].sort((a, b) => a - b), [0, 1]);
+  assert.equal(qbEnv.state, "checkingResumeData");
+
+  // Restart during checking keeps the step pending and preserves the selection.
+  const restarted = new Staging(db.asState(), storageEnv.storage, qbEnv.qb);
+  await restarted.reconcile();
+  assert.equal(step2.state, STAGING.preparing);
+  assert.equal(step2.error, null);
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])].sort((a, b) => a - b), [0, 1]);
+
+  // A new approval for the final episode arrives before E02 finishes; shared hash
+  // ownership defers it without losing the approval.
+  assert.match(await db.control(ACTOR, `/approve ${R3} ${key}`), /^Approved /);
+  await searches.run(R3);
+  assert.equal(db.steps.has(A3), false);
+  assert.match(db.searches.get(R3)!.summary, /Another transfer/);
+
+  // E02 finishes after the restart and hands off; E03 then reuses the same hash.
+  qbEnv.setStartPending(false);
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, {}, {}), "stoppedDL");
+  await restarted.reconcile();
+  assert.equal(step2.state, STAGING.downloading);
+  qbEnv.set(episodeFiles({ progress: 1, priority: 1 }, { progress: 1, priority: 1 }, {}), "downloading");
+  await restarted.reconcile();
+  assert.equal(step2.state, STAGING.staged);
+  await post.reconcile();
+  assert.equal(db.post.get(A2)!.state, "handed");
+  assert.equal(step2.state, "bound");
+  assert.equal(db.sources.length, 2);
+
+  await searches.run(R3);
+  const step3 = db.steps.get(A3);
+  assert.ok(step3);
+  assert.equal(step3.state, STAGING.preparing);
+  qbEnv.set(
+    episodeFiles(
+      { progress: 1, priority: 1 },
+      { progress: 1, priority: 1 },
+      { progress: 0, priority: 0 },
+    ),
+    "stoppedDL",
+  );
+  await restarted.reconcile();
+  assert.equal(step3.state, STAGING.downloading);
+  assert.deepEqual([...(db.selections.get(HASH) ?? [])].sort((a, b) => a - b), [0, 1, 2]);
+  qbEnv.set(
+    episodeFiles(
+      { progress: 1, priority: 1 },
+      { progress: 1, priority: 1 },
+      { progress: 1, priority: 1 },
+    ),
+    "downloading",
+  );
+  await restarted.reconcile();
+  assert.equal(step3.state, STAGING.staged);
+  await post.reconcile();
+  assert.equal(db.post.get(A3)!.state, "handed");
+  assert.equal(step3.state, "bound");
+  assert.equal(db.sources.length, 3);
+  assert.deepEqual(db.sources.map((source) => source.hash).sort(), [h1, h2, h3].sort());
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 0)?.progress, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
+  assert.equal(qbEnv.files.find((file) => file.index === 2)?.priority, 1);
 });

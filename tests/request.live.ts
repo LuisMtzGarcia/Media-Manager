@@ -61,9 +61,22 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       calls++;
     });
     try {
-      const id = (await s.pool.query("select id from assets where title=$1 limit 1", [FIXTURE_IDS.signalHarbor])).rows[0].id;
-      // Test-only authorization: one source row so process() reaches storage.verify.
-      await s.pool.query("insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'test-only',1,'{}'::jsonb)", [id, "test-only-" + id]);
+      const ids = (
+        await s.pool.query("select id from assets where title=$1 order by unit", [
+          FIXTURE_IDS.signalHarbor,
+        ])
+      ).rows.map((row) => String(row.id));
+      const id = ids[0];
+      // Test-only authorization: matching hash and source rows so process() reaches
+      // storage.verify and deliver can verify the finished library items.
+      for (const assetId of ids) {
+        const hash = "test-only-" + assetId;
+        await s.pool.query(
+          "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'test-only',1,'{}'::jsonb)",
+          [assetId, hash],
+        );
+        await s.pool.query("update assets set hash=$2 where id=$1", [assetId, hash]);
+      }
       await s.pool.query("update assets set state='retry' where id=$1", [id]);
       pipeline.storage.verify = async () => {
         throw Error("VOLUME_OFFLINE");

@@ -32,6 +32,10 @@ const suites = {
   Offers: { kind: "komga", test: "offers.live" },
   Comics: { kind: "komga", test: "readiness-comic-flow.isolated" },
   Compendiums: { kind: "komga", test: "readiness-compendium-flow.isolated" },
+  Video: { kind: "jellyfin", test: "readiness-video-flow.isolated" },
+  Manga: { kind: "komga", test: "readiness-manga-flow.isolated" },
+  MangaPacks: { kind: "komga", test: "readiness-manga-flow-packs.isolated" },
+  MangaComic: { kind: "komga", test: "readiness-manga-flow-comic.isolated" },
 };
 
 // Entry points validate their own exact suites. Keep enrollment, library credentials

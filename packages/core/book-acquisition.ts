@@ -1,5 +1,6 @@
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
 import {
@@ -7,6 +8,8 @@ import {
   downloadBookMirrorLink,
   getComicsDetailMirrors,
   parseBookMirrors,
+  ProviderError,
+  providerRetryAfter,
   type BookMirror,
 } from "./book-providers";
 import {
@@ -22,7 +25,7 @@ import {
 import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
-import { isMangaAnthology } from "./discovery";
+import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
 import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
@@ -31,7 +34,20 @@ import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
 import { capacity, component, Storage } from "./storage";
 import { digest, type State } from "./state";
-import { PixelDrain, QBittorrent, pixelDrainFetch, resume, selectPack } from "./transfer";
+import {
+  APP_STOPPED,
+  OWNER_PAUSED,
+  PixelDrain,
+  QBittorrent,
+  pixelDrainFetch,
+  qbitStoppedByClient,
+  resume,
+  selectPack,
+} from "./transfer";
+import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
+
+const BOOK_ACTIVE_TRANSFER_STATES = ACTIVE_TRANSFER_STATES.filter((state) => state !== "planned");
+const BOOK_ACTIVE_TRANSFER_SQL = BOOK_ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
 import type { Job } from "./search";
 import {
@@ -101,10 +117,11 @@ export function isBookPlan(value: unknown): value is BookPlan {
 
 const MAX_PACK_BYTES = 64 * 1024 ** 3;
 const MAX_PACK_DEPTH = 3;
+const MAX_MIRROR_ATTEMPTS = 20;
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const PIXEL_ID = /^[a-z0-9_-]{4,32}$/i;
-const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
+const STOPPED = new Set(["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"]);
 const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
 const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
 const ERROR_STATE = /^(?:error|missingFiles)$/i;
@@ -135,6 +152,58 @@ const REJECT_REASONS = new Set([
 
 function stalled(progress: number, previous: number, since: Date, now = Date.now()) {
   return progress <= previous && now - since.getTime() >= 1800000;
+}
+
+export const BOOK_RETRY_BASE_SECONDS = 300;
+export const BOOK_RETRY_MAX_SECONDS = 4 * 3600;
+export const BOOK_RETRY_LIMIT = 8;
+const TEMPORARY_CODES = new Set([
+  "PROVIDER_HTTP_5XX",
+  "PROVIDER_TIMEOUT",
+  "RATE_LIMIT",
+  "PROVIDER_DNS",
+  "COOLDOWN",
+  "BUDGET",
+]);
+function temporaryProviderError(error: unknown): error is Error {
+  return error instanceof Error && TEMPORARY_CODES.has(error.message);
+}
+export function providerRetryDelaySeconds(failures: number, retryAfterSeconds?: number) {
+  const exponent = Math.max(0, Math.min(10, failures - 1));
+  const backoff = Math.min(BOOK_RETRY_MAX_SECONDS, BOOK_RETRY_BASE_SECONDS * 2 ** exponent);
+  const retryAfter =
+    typeof retryAfterSeconds === "number" &&
+    Number.isFinite(retryAfterSeconds) &&
+    retryAfterSeconds > 0
+      ? Math.ceil(retryAfterSeconds)
+      : 0;
+  return Math.max(backoff, retryAfter);
+}
+function hostKeyForUrl(raw: string): string | undefined {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    if (
+      host === "getcomics.org" ||
+      host === "www.getcomics.org" ||
+      host === "light.getcomics.info" ||
+      host === "shadow.getcomics.info"
+    )
+      return "getcomics";
+    if (host === "nyaa.si" || host === "www.nyaa.si") return "nyaa";
+    if (host === "pixeldrain.com" || host === "www.pixeldrain.com") return "pixeldrain";
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+function hostKeyForMirror(mirror: BookMirror): string | undefined {
+  if (mirror.kind === "pixeldrain") return "pixeldrain";
+  return hostKeyForUrl(mirror.url);
+}
+function secondsUntilNextDay(now = Date.now()) {
+  const date = new Date(now);
+  const next = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - now) / 1000));
 }
 
 function releaseName(name: string) {
@@ -1151,7 +1220,94 @@ export class BookAcquisition {
     readonly storage = new Storage(),
     readonly qb = new QBittorrent(),
     private http: typeof fetch = fetch,
+    private resolver?: (host: string) => Promise<string[]>,
   ) {}
+
+  private async retryGate(job: Job) {
+    const row = (
+      await this.state.pool.query(
+        "select failures,changed from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+        [job.asset, job.request, job.key, job.revision],
+      )
+    ).rows[0] as { failures?: unknown; changed?: Date | string } | undefined;
+    if (!row) return false;
+    const failures = Number(row.failures ?? 0);
+    if (failures <= 0) return false;
+    const changed =
+      row.changed instanceof Date ? row.changed.getTime() : Date.parse(String(row.changed ?? ""));
+    return Number.isFinite(changed) && changed > Date.now();
+  }
+
+  private async reserveHost(request: string, host: string) {
+    const slot = await this.state.tx(async (db) => {
+      const state = await db.query(
+        "select greatest(0, ceil(extract(epoch from (max(paused_until)-now()))))::int seconds from discovery_health where (provider=$1 or (split_part(provider,'-',1)=$2 and last_error in ('RATE_LIMIT','ACCESS_REQUIRED'))) and paused_until>now()",
+        [host, host],
+      );
+      const paused = Number((state.rows[0] as { seconds?: unknown } | undefined)?.seconds ?? 0);
+      if (paused > 0) throw new ProviderError("COOLDOWN", paused);
+      const quota = await db.query(
+        "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
+        [host, request, discoveryDailyBudget(host)],
+      );
+      if (!quota.rowCount) throw new ProviderError("BUDGET", secondsUntilNextDay());
+      return (
+        await db.query(
+          "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
+          [host, host === "nyaa" ? 5500 : 1000],
+        )
+      ).rows[0].delay;
+    });
+    if (slot > 0) await wait(Math.ceil(Number(slot)));
+  }
+
+  private async handleTemporary(job: Job, error: Error): Promise<"pending"> {
+    const host = (error as ProviderError).host;
+    const retryAfter = providerRetryAfter(error);
+    const current = await this.state.pool.query(
+      "select failures from acquisition_steps where asset=$1 and request=$2 and key=$3 and revision=$4",
+      [job.asset, job.request, job.key, job.revision],
+    );
+    const failures =
+      Number((current.rows[0] as { failures?: unknown } | undefined)?.failures ?? 0) + 1;
+    const delay = providerRetryDelaySeconds(failures, retryAfter);
+    if (host && !["COOLDOWN", "BUDGET"].includes(error.message)) {
+      await this.state.pool.query(
+        "insert into discovery_health(provider,last_error,failures,paused_until) values($1,$2,1,now()+$3*interval '1 second') on conflict(provider) do update set failures=discovery_health.failures+1,last_error=$2,paused_until=greatest(coalesce(discovery_health.paused_until,now()),now()+$3*interval '1 second') returning failures",
+        [host, error.message, delay],
+      );
+    }
+    if (typeof this.state.event === "function") {
+      try {
+        await this.state.event(error.message, job.asset, "book");
+      } catch {
+        // Recording the safe status class must not hide the retry.
+      }
+    }
+    const exhausted = failures >= BOOK_RETRY_LIMIT;
+    await this.state.pool.query(
+      "update acquisition_steps set failures=$2,error=$3,changed=now()+$4*interval '1 second' where asset=$1 and request=$5 and key=$6 and revision=$7",
+      [
+        job.asset,
+        failures,
+        exhausted ? "PROVIDER_TEMPORARY" : error.message,
+        delay,
+        job.request,
+        job.key,
+        job.revision,
+      ],
+    );
+    if (failures === BOOK_RETRY_LIMIT) {
+      // Demote this listing once so search can try another source without rejecting it.
+      await this.state.pool
+        .query("update discoveries set priority=priority+1000 where request=$1 and key=$2", [
+          job.request,
+          job.key,
+        ])
+        .catch(() => undefined);
+    }
+    return "pending";
+  }
 
   private async stopHash(hash: string) {
     try {
@@ -1165,20 +1321,18 @@ export class BookAcquisition {
     const plan = job.rule;
     if (!isBookPlan(plan)) return;
     if (plan.source === "nyaa" && plan.infoHash) {
-      if (plan.file !== undefined) {
-        const row = (
-          await this.state.pool.query(
-            "select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in ('staging','downloading','checking') and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5",
-            [job.asset, job.request, job.key, plan.infoHash, job.revision],
-          )
-        ).rows[0];
-        if (
-          !row ||
-          !["staging", "downloading", "checking"].includes(String(row.state)) ||
-          row.other
+      const row = (
+        await this.state.pool.query(
+          `select a.state,exists(select 1 from acquisition_steps o join discoveries d on d.request=o.request and d.key=o.key where o.asset<>a.asset and o.state in (${BOOK_ACTIVE_TRANSFER_SQL}) and d.release->>'infoHash'=$4) other from acquisition_steps a where a.asset=$1 and a.request=$2 and a.key=$3 and a.revision=$5`,
+          [job.asset, job.request, job.key, plan.infoHash, job.revision],
         )
-          return;
-      }
+      ).rows[0];
+      if (
+        !row ||
+        !(BOOK_ACTIVE_TRANSFER_STATES as readonly string[]).includes(String(row.state)) ||
+        row.other
+      )
+        return;
       await this.stopHash(plan.infoHash);
     }
   }
@@ -1190,9 +1344,38 @@ export class BookAcquisition {
     db: { query: (sql: string, params?: unknown[]) => Promise<unknown> } = this.state.pool,
   ) {
     await db.query(
-      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,error=null,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
     );
+  }
+
+  private async markError(job: Job, code: string) {
+    await this.state.pool.query(
+      "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, code, job.request, job.key, job.revision],
+    );
+  }
+
+  private async wait(job: Job, bytes: number, reset: boolean) {
+    await this.state.pool.query(
+      reset
+        ? "update acquisition_steps set progress=$2,progress_at=now(),changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')"
+        : "update acquisition_steps set changed=now(),error=null where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      reset
+        ? [job.asset, bytes, job.request, job.key, job.revision]
+        : [job.asset, job.request, job.key, job.revision],
+    );
+  }
+
+  private async claimNyaa(job: Job, hash: string) {
+    return this.state.tx(async (db) => {
+      await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [hash]);
+      const busy = await db.query(
+        `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and d.release->>'infoHash'=$2 and (a.state in (${BOOK_ACTIVE_TRANSFER_SQL}) or (a.state='planned' and a.asset<$1 and a.changed>now()-interval '1 hour')) limit 1`,
+        [job.asset, hash],
+      );
+      return !busy.rowCount;
+    });
   }
 
   private async nyaa(
@@ -1204,22 +1387,10 @@ export class BookAcquisition {
     const hash = plan.infoHash;
     const expected = plan.file === undefined ? undefined : canonicalBookFile(plan.file);
     if (plan.file !== undefined && (!expected || !bookPath(expected))) throw Error("BAD_MANIFEST");
-    type MarkDb = { query: (sql: string, params?: unknown[]) => Promise<unknown> };
-    const run = (db?: MarkDb) => this.nyaaManaged(job, hash, expected, active, db);
-    if (expected === undefined) return run();
-    return serialPack(hash, () =>
-      this.state.tx(async (db) => {
-        await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
-          "book-pack:" + hash,
-        ]);
-        const busy = await db.query(
-          "select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.asset<>$1 and a.state in ('staging','downloading','checking') and d.release->>'infoHash'=$2 limit 1",
-          [job.asset, hash],
-        );
-        if (busy.rowCount) return undefined;
-        return run(db);
-      }),
-    );
+    return serialPack(hash, async () => {
+      if (!(await this.claimNyaa(job, hash))) return undefined;
+      return this.nyaaManaged(job, hash, expected, active);
+    });
   }
 
   private async nyaaManaged(
@@ -1227,7 +1398,6 @@ export class BookAcquisition {
     hash: string,
     expected: string | undefined,
     active: () => Promise<boolean>,
-    db?: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
     maxFileBytes?: number,
   ): Promise<Download | undefined> {
     const existing = await this.qb.managed(this.storage, hash).catch((e) => {
@@ -1238,22 +1408,68 @@ export class BookAcquisition {
       if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
       if (!(await active())) throw Error("SEARCH_CHANGED");
       await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
-      await this.mark(job, "staging", 0, db);
+      await this.mark(job, "staging", 0);
       return;
     }
     const { files, t } = existing;
     if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
     const torrentRoot = expected === undefined ? undefined : managedTorrentRoot(t);
     const state = String((t as { state?: unknown } | undefined)?.state ?? "");
+    if (/^(?:checking|moving)/i.test(state)) {
+      let target: Record<string, unknown> | undefined;
+      if (expected !== undefined) {
+        try {
+          target = managedPackFile(files, expected, torrentRoot, maxFileBytes) as unknown as Record<
+            string,
+            unknown
+          >;
+        } catch {
+          target = undefined;
+        }
+      } else target = files[0] as unknown as Record<string, unknown> | undefined;
+      const observed = Math.floor(Number(target?.progress ?? 0) * Number(target?.size ?? 0));
+      const started = new Date(job.started).getTime();
+      const changed = job.changed ? new Date(job.changed).getTime() : started;
+      const now = Date.now();
+      if (observed > job.progress) {
+        await this.wait(job, observed, true);
+        return;
+      }
+      if (now - changed >= LONG_STALL_MS) {
+        await this.wait(job, job.progress, true);
+        return;
+      }
+      if (now - started >= LONG_STALL_MS) throw Error("CHECKING_TIMEOUT");
+      await this.wait(job, job.progress, false);
+      return;
+    }
     if (WAITING.test(state)) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     if (ERROR_STATE.test(state)) throw Error("TORRENT_INVALID");
     if (!Array.isArray(files) || !files.length) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0, db);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     let file: ManagedFile;
@@ -1290,7 +1506,7 @@ export class BookAcquisition {
     const confirmed = hasSelection(files as { index: number; priority?: number }[], file.index);
     if (progress === 1 && confirmed) {
       if (expected !== undefined && job.state === "planned")
-        await this.mark(job, "downloading", Math.floor(progress * file.size), db);
+        await this.mark(job, "downloading", Math.floor(progress * file.size));
       await this.stopHash(hash);
       const dir = await this.storage.dir(["Downloads", "Incomplete"]);
       const path = join(dir, ...parts);
@@ -1312,20 +1528,39 @@ export class BookAcquisition {
       return { data, bytes: data.length };
     }
     if (STOPPED.has(state)) {
+      if (qbitStoppedByClient(t)) throw Error("STALLED");
+      const appStartable =
+        job.error === APP_STOPPED ||
+        job.state === "planned" ||
+        (job.state === "staging" && files.length > 0);
+      if (!appStartable) {
+        if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
+        return;
+      }
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const disk = await this.storage.verify();
       capacity(disk.free, file.size * 3);
       if (expected !== undefined && job.state === "planned")
-        await this.mark(job, "staging", Math.floor(progress * file.size), db);
-      await this.qb.start(this.storage, hash, [file.index], active);
-      await this.mark(job, "downloading", Math.floor(progress * file.size), db);
+        await this.mark(job, "staging", Math.floor(progress * file.size));
+      if ((await this.qb.start(this.storage, hash, [file.index], active)) === "pending") return;
+      await this.mark(job, "downloading", Math.floor(progress * file.size));
       return;
     }
     if (RUNNING.test(state)) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
       const bytes = Math.floor(progress * file.size);
-      if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
-      await this.mark(job, "downloading", bytes, db);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, bytes, true);
+        await this.mark(job, "downloading", bytes);
+        return;
+      }
+      if (job.error !== OWNER_PAUSED && stalled(bytes, job.progress, job.started))
+        throw Error("STALLED");
+      await this.mark(job, "downloading", bytes);
       return;
     }
     if (stalled(Math.floor(progress * file.size), job.progress, job.started)) throw Error("STALLED");
@@ -1442,6 +1677,9 @@ export class BookAcquisition {
           const sha256 = digest(data);
           if (sha256 !== info.sha256) {
             await this.quarantine(sha256, data);
+            const current = await lstat(part).catch(() => null);
+            if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+              await unlink(part).catch(() => undefined);
             throw Error("CHECKSUM");
           }
           await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes: total }).catch(
@@ -1496,6 +1734,10 @@ export class BookAcquisition {
           "PIXELDRAIN_QUOTA",
           "RATE_LIMIT",
           "PIXELDRAIN_BUDGET",
+          "PROVIDER_HTTP_4XX",
+          "PROVIDER_HTTP_5XX",
+          "PROVIDER_TIMEOUT",
+          "PROVIDER_DNS",
         ].includes(last.message)
       )
         throw last;
@@ -1549,6 +1791,7 @@ export class BookAcquisition {
     plan: BookPlan,
     signal: AbortSignal,
     onProgress: (n: number) => void,
+    request: string,
   ): Promise<Download> {
     if (
       typeof plan.ref !== "string" ||
@@ -1597,8 +1840,8 @@ export class BookAcquisition {
         if (
           !megaOnlyUnconfigured ||
           signal.aborted ||
-          (error instanceof Error &&
-            (error.message === "RATE_LIMIT" || error.message === "SEARCH_CHANGED"))
+          temporaryProviderError(error) ||
+          (error instanceof Error && error.message === "SEARCH_CHANGED")
         )
           throw error;
       }
@@ -1606,7 +1849,7 @@ export class BookAcquisition {
     if (!mirrors.length) throw Error("PROVIDER_REFUSED");
     const available: BookMirror[] = [];
     let skippedMega = false;
-    for (const mirror of mirrors.slice(0, 20)) {
+    for (const mirror of mirrors.slice(0, MAX_MIRROR_ATTEMPTS)) {
       if (
         mirror.kind === "link" &&
         mirror.provider === "mega" &&
@@ -1627,22 +1870,51 @@ export class BookAcquisition {
     ];
     if (!ordered.length) throw Error(skippedMega ? "MEGA_CONFIG" : "PROVIDER_REFUSED");
     let last: unknown;
+    let temporary: Error | undefined;
+    const skippedHosts = new Set<string>();
+    const rememberTemporary = (error: Error) => {
+      if (
+        !temporary ||
+        (providerRetryAfter(error) ?? 0) > (providerRetryAfter(temporary) ?? 0)
+      )
+        temporary = error;
+    };
+    const failHost = (host: string | undefined, error: Error) => {
+      if (host) (error as ProviderError).host = host;
+      if (temporaryProviderError(error)) {
+        if (host) skippedHosts.add(host);
+        rememberTemporary(error);
+      }
+      last = error;
+    };
     for (const raw of ordered) {
       signal.throwIfAborted();
+      const rawHost = hostKeyForMirror(raw);
+      if (rawHost && skippedHosts.has(rawHost)) {
+        last = temporary ?? last;
+        continue;
+      }
       let mirror: BookMirror | undefined;
       try {
+        if (rawHost) await this.reserveHost(request, rawHost);
         mirror = await this.resolveGetComicsMirror(raw, signal);
       } catch (error) {
         if (signal.aborted) throw error;
-        if (error instanceof Error && error.message === "RATE_LIMIT") throw error;
-        last = error;
+        if (error instanceof Error) failHost(rawHost, error);
+        else last = error;
         continue;
       }
       if (!mirror) {
         last = Error("PROVIDER_REFUSED");
         continue;
       }
+      const mirrorHost = hostKeyForMirror(mirror);
+      if (mirrorHost && skippedHosts.has(mirrorHost)) {
+        last = temporary ?? last;
+        continue;
+      }
       try {
+        if (mirrorHost && mirrorHost !== rawHost) await this.reserveHost(request, mirrorHost);
         if (mirror.kind === "pixeldrain") {
           return await this.downloadPixelDrain(
             { ...plan, source: "pixeldrain", ids: [mirror.id] },
@@ -1654,6 +1926,7 @@ export class BookAcquisition {
           signal,
           onProgress,
           ...(plan.sha256 ? { expectedSha256: plan.sha256 } : {}),
+          ...(this.resolver ? { resolver: this.resolver } : {}),
         });
         return downloaded;
       } catch (error) {
@@ -1665,7 +1938,6 @@ export class BookAcquisition {
               "CHECKSUM",
               "UNSAFE_PATH",
               "QUARANTINED",
-              "RATE_LIMIT",
               "PIXELDRAIN_AUTH",
               "PIXELDRAIN_QUOTA",
               "PIXELDRAIN_BUDGET",
@@ -1674,11 +1946,11 @@ export class BookAcquisition {
             ].includes(error.message)
           )
             throw error;
-        }
-        last = error;
+          failHost(mirrorHost ?? rawHost, error);
+        } else last = error;
       }
     }
-    throw last instanceof Error ? last : Error("TRANSFER_INTERRUPTED");
+    throw temporary ?? (last instanceof Error ? last : Error("TRANSFER_INTERRUPTED"));
   }
 
   private async quarantine(hash: string, data: Buffer) {
@@ -1723,10 +1995,12 @@ export class BookAcquisition {
       english = true;
     }
     const number = plan.volume?.number ?? plan.unit;
+    const collection = plan.volume !== undefined;
     const oneShot =
       plan.volume !== undefined &&
       plan.volume.first === plan.volume.last &&
       plan.volume.number === 1;
+    const processingDir = await this.storage.dir(["Processing"]);
     let normalized: Buffer;
     try {
       let input = data;
@@ -1761,10 +2035,15 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      normalized = await normalizeBook(input, title, number, english, { oneShot });
+      normalized = await normalizeBook(input, title, number, english, {
+        oneShot,
+        collection,
+        processingDir,
+      });
     } catch (e) {
-      await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";
+      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw e;
+      await this.quarantine(originalHash, data);
       throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
     }
     if (normalized.length < 1) {
@@ -1800,6 +2079,7 @@ export class BookAcquisition {
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);
     } else if (plan.source === "pixeldrain" || plan.source === "getcomics") {
+      if (await this.retryGate(job)) return "pending";
       const cancel = new AbortController();
       let running = false;
       let received = 0;
@@ -1817,11 +2097,17 @@ export class BookAcquisition {
       }, 1500);
       try {
         if (plan.source === "getcomics") {
-          downloaded = await this.downloadGetComics(plan, cancel.signal, (n) => {
-            received = n;
-          });
+          downloaded = await this.downloadGetComics(
+            plan,
+            cancel.signal,
+            (n) => {
+              received = n;
+            },
+            job.request,
+          );
         } else {
           try {
+            await this.reserveHost(job.request, "pixeldrain");
             downloaded = await this.downloadPixelDrain(plan, cancel.signal, (n) => {
               received = n;
             });
@@ -1841,11 +2127,18 @@ export class BookAcquisition {
               (n) => {
                 received = n;
               },
+              job.request,
             );
           }
         }
       } catch (e) {
+        clearInterval(timer);
         if (cancel.signal.aborted && cancel.signal.reason instanceof Error) throw cancel.signal.reason;
+        if (temporaryProviderError(e)) {
+          if (!(e as ProviderError).host)
+            (e as ProviderError).host = plan.source === "pixeldrain" ? "pixeldrain" : "getcomics";
+          return await this.handleTemporary(job, e);
+        }
         throw e;
       } finally {
         clearInterval(timer);

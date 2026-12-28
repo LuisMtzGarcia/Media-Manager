@@ -1,6 +1,7 @@
 import { join } from "node:path";
-import { open, lstat, readFile } from "node:fs/promises";
+import { open, lstat, readFile, unlink } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
+import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
 import { releases } from "./listings";
@@ -8,6 +9,90 @@ import { inspectBook } from "./books";
 import { bounded } from "./providers";
 import type { Kind } from "./catalog";
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
+// Advisory lock registry and order (all locks are PostgreSQL advisory locks):
+//   0     session try-lock, key job id: one publication worker per asset.
+//   55    session try-lock, key request id: one Searches.run per request.
+//   56    xact lock, key torrent infoHash: torrent hash ownership/start
+//         serialization across search selection and book Nyaa acquisition
+//         (single-file and pack). Held only for the busy check and ownership
+//         mark; never across network calls.
+//   57    xact lock, key torrent hash: season-pack selection memory
+//         (recorded/accumulate/remember selections). DB-only transaction.
+//   58    session try-lock, key asset id: one post-transfer reconciliation per
+//         asset.
+//   61    xact lock, key 'pixeldrain-budget': rolling PixelDrain budget rows.
+//   772015 xact lock: schema migrations.
+//   772087 session try-lock: single Telegram listener.
+//   772088 session try-lock: single PixelDrain transfer writer.
+//   887710 xact lock: publication disk-capacity reservation.
+// Order: 55 -> 56, 55 -> 57, 55 -> 772088 -> 61. Locks 56, 57 and 61 are
+// transaction-scoped, never nested with each other, and never held across a
+// network call. Session locks 55, 58 and 772088 are non-blocking try-locks
+// scoped to their long-running operation (search run, post-transfer asset,
+// PixelDrain transfer writer).
+export const APP_STOPPED = "APP_STOPPED";
+export const OWNER_PAUSED = "OWNER_PAUSED";
+export function qbitStoppedByClient(t: unknown) {
+  if (!t || typeof t !== "object") return false;
+  const row = t as Record<string, unknown>;
+  const state = String(row.state ?? "");
+  if (/^(?:error|missingFiles)$/i.test(state)) return true;
+  if (Number(row.error ?? 0) !== 0) return true;
+  if (state === "stoppedUP" || state === "pausedUP") {
+    const ratio = Number(row.ratio ?? 0);
+    const maxRatio = Number(row.max_ratio ?? 0);
+    const seeding = Number(row.seeding_time ?? 0);
+    const maxSeeding = Number(row.max_seeding_time ?? 0);
+    if ((maxRatio > 0 && ratio >= maxRatio) || (maxSeeding > 0 && seeding >= maxSeeding))
+      return true;
+  }
+  return false;
+}
+function downloadTimeout(name: string, fallback: number) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+function idleGuard(signal: AbortSignal, idleMs: number, totalMs: number) {
+  const controller = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
+  let rejectAbort: ((error: Error) => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  aborted.catch(() => undefined);
+  const abort = (reason: Error) => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectAbort?.(reason);
+  };
+  const reset = () => {
+    if (controller.signal.aborted) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), idleMs);
+    idleTimer.unref?.();
+  };
+  const onAbort = () => abort(signal.reason instanceof Error ? signal.reason : Error("ABORTED"));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  totalTimer = setTimeout(() => abort(Error("DOWNLOAD_TIMEOUT")), totalMs);
+  totalTimer.unref?.();
+  reset();
+  return {
+    signal: controller.signal,
+    reset,
+    race<T>(promise: Promise<T>): Promise<T> {
+      return Promise.race([promise, aborted]);
+    },
+    cleanup() {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
 export interface Candidate {
   name: string;
   bytes: number;
@@ -30,6 +115,33 @@ export function pixelDrainHeaders(extra: Record<string, string> = {}) {
   const auth = pixelDrainAuth();
   return { ...extra, ...(auth ? { Authorization: auth } : {}) };
 }
+function pixelRetryAfter(response: Response): number | undefined {
+  const value = response.headers.get("retry-after");
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? Math.min(seconds, 30 * 86400) : undefined;
+  }
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return undefined;
+  return Math.min(30 * 86400, Math.max(0, Math.ceil((at - Date.now()) / 1000)));
+}
+function pixelStatusError(status: number, response: Response) {
+  const code =
+    status === 408
+      ? "PROVIDER_TIMEOUT"
+      : status >= 500 && status <= 599
+        ? "PROVIDER_HTTP_5XX"
+        : status >= 400 && status <= 499
+          ? "PROVIDER_HTTP_4XX"
+          : "PROVIDER_HTTP";
+  const error = Error(code) as Error & { retryAfterSeconds?: number };
+  const retryAfter = pixelRetryAfter(response);
+  if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+  return error;
+}
 export async function pixelDrainFetch(
   http: typeof fetch,
   url: string,
@@ -43,7 +155,14 @@ export async function pixelDrainFetch(
   const response = await http(url, { ...init, headers, redirect: "error" });
   if (response.status === 429) {
     await response.body?.cancel();
-    throw Error("RATE_LIMIT");
+    const error = Error("RATE_LIMIT") as Error & { retryAfterSeconds?: number };
+    const retryAfter = pixelRetryAfter(response);
+    if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter;
+    throw error;
+  }
+  if (response.status === 408 || response.status >= 500 || (response.status >= 400 && response.status <= 499 && response.status !== 401 && response.status !== 403)) {
+    await response.body?.cancel();
+    throw pixelStatusError(response.status, response);
   }
   if (response.status === 401 || response.status === 403) {
     let value = "";
@@ -159,7 +278,7 @@ export class PixelDrain implements Source {
   range(start: number, signal: AbortSignal) {
     return pixelDrainFetch(this.http, this.url, {
       headers: start ? { Range: "bytes=" + start + "-" } : {},
-      signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]),
+      signal,
     });
   }
 }
@@ -178,42 +297,54 @@ export async function resume(
   let n = await part.length();
   if (!Number.isSafeInteger(total) || total < 1 || n < 0 || n > total) throw Error("SIZE_LIMIT");
   if (n === total) return;
-  const res = await source.range(n, signal);
-  if (res.status === 429) {
-    await res.body?.cancel();
-    throw Error("RATE_LIMIT");
-  }
-  if (res.status === 401 || res.status === 403) {
-    await res.body?.cancel();
-    throw Error("PIXELDRAIN_AUTH");
-  }
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel();
-    throw Error("PIXELDRAIN_REDIRECT");
-  }
-  if (
-    !res.body ||
-    (n === 0
-      ? res.status !== 200
-      : res.status !== 206 ||
-        res.headers.get("content-range") !== "bytes " + n + "-" + (total - 1) + "/" + total)
-  ) {
-    await res.body?.cancel();
-    throw Error("RANGE_MISMATCH");
-  }
-  const reader = res.body.getReader();
+  const guard = idleGuard(
+    signal,
+    downloadTimeout("MM_DOWNLOAD_IDLE_MS", 60000),
+    downloadTimeout("MM_DOWNLOAD_TOTAL_MS", 6 * 60 * 60 * 1000),
+  );
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    const res = await guard.race(source.range(n, guard.signal));
+    if (res.status === 429) {
+      await res.body?.cancel();
+      throw Error("RATE_LIMIT");
+    }
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel();
+      throw Error("PIXELDRAIN_AUTH");
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel();
+      throw Error("PIXELDRAIN_REDIRECT");
+    }
+    if (res.status === 408 || res.status === 425 || res.status >= 500) {
+      await res.body?.cancel();
+      throw Error("PROVIDER_HTTP");
+    }
+    if (
+      !res.body ||
+      (n === 0
+        ? res.status !== 200
+        : res.status !== 206 ||
+          res.headers.get("content-range") !== "bytes " + n + "-" + (total - 1) + "/" + total)
+    ) {
+      await res.body?.cancel();
+      throw Error("RANGE_MISMATCH");
+    }
+    reader = res.body.getReader();
     for (;;) {
       signal.throwIfAborted();
-      const { done, value } = await reader.read();
+      const { done, value } = await guard.race(reader.read());
       if (done) break;
+      guard.reset();
       if (value.length + n > total) throw Error("SIZE_LIMIT");
       await part.append(value);
       n += value.length;
       onProgress(n);
     }
   } finally {
-    await reader.cancel();
+    guard.cleanup();
+    await reader?.cancel().catch(() => undefined);
   }
   if (n !== total) throw Error("INTERRUPTED");
 }
@@ -311,7 +442,20 @@ export async function authorizedBook(
             ].includes(e.message))
         )
           throw e;
-        if (src === sources.slice(0, 3).at(-1)) throw Error("TRANSFER_INTERRUPTED");
+        if (src === sources.slice(0, 3).at(-1)) {
+          if (
+            e instanceof Error &&
+            [
+              "PROVIDER_HTTP_4XX",
+              "PROVIDER_HTTP_5XX",
+              "PROVIDER_TIMEOUT",
+              "PROVIDER_HTTP",
+              "PROVIDER_DNS",
+            ].includes(e.message)
+          )
+            throw e;
+          throw Error("TRANSFER_INTERRUPTED");
+        }
         await wait(500);
       }
     }
@@ -323,6 +467,9 @@ export async function authorizedBook(
       if (!archive) await inspectBook(data);
     } catch {
       await storage.publish(["Quarantine"], digest(data) + ".blocked", data);
+      const current = await lstat(part).catch(() => null);
+      if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+        await unlink(part).catch(() => undefined);
       throw Error("QUARANTINED");
     }
     return storage.publish(["Downloads", "Complete"], hash + "." + (archive ?? "cbz"), data);
@@ -364,24 +511,55 @@ export function selectPack(files: { name: string; index: number; size: number }[
       .join("|"),
   };
 }
-export function explicitPackSelection(
-  files: readonly { index: number; priority?: number }[],
-  allowed: readonly number[],
+export async function recordedPackSelections(db: Pick<PoolClient, "query">, hash: string) {
+  const result = await db.query(
+    "select file_index from season_pack_selections where hash=$1 order by file_index",
+    [hash],
+  );
+  return (result.rows as { file_index: number | string }[]).map((row) => Number(row.file_index));
+}
+export async function rememberPackSelections(
+  db: Pick<PoolClient, "query">,
+  hash: string,
+  indexes: readonly number[],
 ) {
-  // qBittorrent gives every newly added file priority 1. That default is not
-  // an explicit selection; only a non-default priority state can be prior work.
-  if (!files.length || files.every((file) => (file.priority ?? 0) > 0)) return [];
+  const unique = [...new Set(indexes.filter((index) => Number.isSafeInteger(index) && index >= 0))];
+  if (!unique.length) return;
+  await db.query(
+    `insert into season_pack_selections(hash,file_index)
+     select $1::text, unnest($2::int[])
+     on conflict (hash,file_index) do nothing`,
+    [hash, unique],
+  );
+}
+export function explicitPackSelection(
+  files: readonly { index: number; priority?: number; progress?: number }[],
+  allowed: readonly number[],
+  recorded?: readonly number[],
+) {
+  // Stored selections are authoritative: the app knows which files it chose.
+  // Priorities are only a legacy fallback for torrents with no stored record.
+  if (recorded !== undefined)
+    return [...new Set(recorded.filter((index) => allowed.includes(index)))].sort((a, b) => a - b);
+  if (!files.length) return [];
+  if (files.every((file) => (file.priority ?? 0) > 0)) {
+    // qBittorrent gives every newly added file priority 1. That default is not
+    // an explicit selection unless bytes have already moved (legacy in-progress).
+    if (!files.some((file) => (file.progress ?? 0) > 0)) return [];
+    return [...new Set(allowed)].sort((a, b) => a - b);
+  }
   return files
     .filter((file) => (file.priority ?? 0) > 0 && allowed.includes(file.index))
     .map((file) => file.index)
     .sort((a, b) => a - b);
 }
 export function accumulatePack(
-  files: { index: number; priority?: number }[],
+  files: { index: number; priority?: number; progress?: number }[],
   allowed: readonly number[],
   requested: readonly number[],
+  recorded?: readonly number[],
 ) {
-  const active = explicitPackSelection(files, allowed);
+  const active = explicitPackSelection(files, allowed, recorded);
   return [...new Set([...active, ...requested])].sort((a, b) => a - b);
 }
 const QBIT_ORIGIN = "http://127.0.0.1:8081";
@@ -598,26 +776,48 @@ export class QBittorrent {
     await this.managed(storage, hash);
     await this.call("stop", new URLSearchParams({ hashes: hash }));
   }
-  async start(storage: Storage, hash: string, wanted: number[], active?: () => Promise<boolean>) {
+  async start(
+    storage: Storage,
+    hash: string,
+    wanted: number[],
+    active?: () => Promise<boolean>,
+  ): Promise<"started" | "pending"> {
     await this.selection(storage, hash, wanted, active);
     // qBittorrent may still report the completed previous selection while it updates priorities.
+    let lastState = "";
+    let lastFiles: { index: number; priority: number }[] = [];
     for (let i = 0; i < 20; i++) {
       const { t, files } = await this.managed(storage, hash);
+      lastState = String(t.state ?? "");
+      lastFiles = files;
       if (
-        (t.state === "stoppedDL" || t.state === "stoppedUP") &&
+        ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(t.state) &&
         wanted.every((n) => files.some((f) => f.index === n)) &&
         files.every((f) => wanted.includes(f.index) === f.priority > 0)
       ) {
         if (active && !(await active())) throw Error("SEARCH_CHANGED");
         await this.call("start", new URLSearchParams({ hashes: hash }), active);
-        return;
+        return "started";
       }
       if (
-        !["stoppedUP", "stoppedDL", "checkingResumeData", "checkingDL", "checkingUP"].includes(t.state)
+        ![
+          "stoppedUP",
+          "stoppedDL",
+          "pausedUP",
+          "pausedDL",
+          "checkingResumeData",
+          "checkingDL",
+          "checkingUP",
+        ].includes(t.state)
       )
         break;
       await wait(250);
     }
+    if (
+      /^checking(?:ResumeData|DL|UP)$/.test(lastState) &&
+      wanted.every((n) => lastFiles.some((f) => f.index === n))
+    )
+      return "pending";
     throw Error("SELECTION_NOT_CONFIRMED");
   }
   async selection(
@@ -627,7 +827,8 @@ export class QBittorrent {
     active?: () => Promise<boolean>,
   ) {
     const { t, files } = await this.managed(storage, hash);
-    if (!["stoppedDL", "stoppedUP"].includes(t.state)) throw Error("STOP_REQUIRED");
+    if (!["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(t.state))
+      throw Error("STOP_REQUIRED");
     const pick = selectPack(files, wanted);
     capacity((await storage.verify()).free, pick.bytes * 2);
     if (pick.unwanted)
