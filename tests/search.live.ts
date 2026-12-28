@@ -948,12 +948,15 @@ test("temporary transfer errors retry with growing minute delays and final error
       );
       return { request, asset, grant, key };
     };
+    const stops: string[] = [];
     const runWith = async (seeded: Awaited<ReturnType<typeof seed>>, code: string) => {
       const transport: Transport = {
         transfer: async () => {
           throw Error(code);
         },
-        stop: async () => undefined,
+        stop: async (job) => {
+          stops.push(job.key);
+        },
       };
       await new Searches(state, transport, undefined, async () => [seeded.grant]).run(
         seeded.request,
@@ -1006,6 +1009,7 @@ test("temporary transfer errors retry with growing minute delays and final error
     assert.equal(repeated.error, "PROVIDER_TEMPORARY");
     assert.equal(repeated.priority, 1000);
     assert.equal(repeated.alerts, 1, "owner is told once");
+    assert.deepEqual(stops, [], "slow retry of the only source must not stop it");
     for (const code of [
       "PROVIDER_HTTP_4XX",
       "BAD_MAGIC_HTML",

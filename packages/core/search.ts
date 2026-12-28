@@ -264,6 +264,7 @@ export class Searches {
       [s.request, s.attempt, key],
     );
     if (others.rows.some((row) => storedSeedsConfirmed(row.release))) {
+      await this.transport.stop(job).catch(() => undefined);
       await this.state.pool.query(
         "update acquisition_steps set state='failed',error='PROVIDER_TEMPORARY',changed=now() where asset=$1 and state in ('planned','downloading','checking','staging')",
         [job.asset],
@@ -945,7 +946,6 @@ export class Searches {
             "update discoveries set priority=priority+1000 where request=$1 and key=$2",
             [s.request, option.key],
           );
-        await this.transport.stop(job).catch(() => undefined);
         return await this.exhaustedTemporary(s, job, option.key, delay);
       }
       await this.transport.stop(job);
