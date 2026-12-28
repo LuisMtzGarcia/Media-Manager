@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
+import { Releases } from "../packages/core/releases";
 import {
   markAlertsSeen,
   say,
@@ -700,6 +701,92 @@ test("missed completion notices show oldest first, count remaining and mark afte
     assert.equal(second.alerts[0].body, "completion-20");
     await markAlertsSeen(state, second.alerts);
     assert.equal((await unseenAlertsPage(state)).alerts.length, 0);
+  });
+});
+
+test("reconcile repairs an old comic follow without queueing the back catalog", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "test:old-follow",
+      name: "Old Harbor",
+      year: 2026,
+      kind: "comic" as const,
+      aliases: [],
+      released: 10,
+      finished: false,
+    };
+    await state.tx((db) => state.put(db, title));
+    await state.pool.query(
+      "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{1}','{1}',now()-interval '2 hours')",
+      [title.id],
+    );
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values($1,1,1,'available')",
+      [title.id],
+    );
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    assert.equal(await requests.reconcile(), 1);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from requests")).rows[0].n,
+      0,
+      "old follow must not queue the back catalog",
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from searches")).rows[0].n,
+      0,
+    );
+    const monitor = (
+      await state.pool.query(
+        "select state,seen,auto_acquire,pack_state from book_monitors where actor='local' and title=$1 and season=1",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(monitor.state, "active");
+    assert.deepEqual(monitor.seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert.equal(monitor.auto_acquire, true);
+    assert.deepEqual(monitor.pack_state, { mode: "follow" });
+    let feed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const releases = new Releases(
+      state,
+      async () => {
+        throw Error("NO_NETWORK");
+      },
+      async () => [...feed],
+    );
+    assert.equal(await releases.checkBooks(), 1);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from requests")).rows[0].n,
+      0,
+      "first scan after repair must not backfill",
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from searches")).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from acquisition_steps")).rows[0].n,
+      0,
+    );
+    feed = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    await state.pool.query(
+      "update follows set checked=now()-interval '2 hours' where actor='local' and title=$1",
+      [title.id],
+    );
+    assert.equal(await releases.checkBooks(), 1);
+    const created = (
+      await state.pool.query(
+        "select r.units,r.auto_approve,s.enabled from requests r join searches s on s.request=r.id",
+      )
+    ).rows;
+    assert.equal(created.length, 1);
+    assert.deepEqual(created[0].units, [11]);
+    assert.equal(created[0].enabled, true);
+    assert.equal(created[0].auto_approve, false);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from acquisition_steps")).rows[0].n,
+      0,
+      "no download without approval or trusted grant",
+    );
   });
 });
 

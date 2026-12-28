@@ -1210,13 +1210,17 @@ export class Requests {
           "select f.*,t.data from follows f join titles t on t.id=f.title where f.enabled and f.checked<now()-interval '1 hour' and not exists(select 1 from book_monitors m where m.actor=f.actor and m.title=f.title and m.season=f.season) order by checked limit 50 for update of f skip locked",
         )
       ).rows;
-      for (const r of rows)
-        await this.accept(db, r.actor, {
-          id: r.title,
-          season: r.season,
-          units: sample(r.data, r.season, true),
-          follow: true,
-        });
+      for (const r of rows) {
+        const t = r.data as Title;
+        if (t.kind === "comic") await this.followBookMonitor(db, r.actor, t, r.season, "");
+        else
+          await this.accept(db, r.actor, {
+            id: r.title,
+            season: r.season,
+            units: sample(t, r.season, true),
+            follow: true,
+          });
+      }
       return rows.length;
     });
   }
