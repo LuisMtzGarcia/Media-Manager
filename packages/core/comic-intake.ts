@@ -631,7 +631,7 @@ export async function completeExactIntake(
     if (searchActive) {
       if (request)
         await db.query(
-          "update requests set auto_approve=true,comic_intake=coalesce(comic_intake,$2) where id=$1",
+          "update requests set auto_approve=true,auto_approve_basis='comic_exact',comic_intake=coalesce(comic_intake,$2) where id=$1",
           [request, intake.id],
         );
       message =

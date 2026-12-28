@@ -672,7 +672,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       request,
       row.key,
     ]);
-    await db.query("update requests set auto_approve=false where id=$1", [request]);
+    await db.query("update requests set auto_approve=false,auto_approve_basis=null where id=$1", [
+      request,
+    ]);
     if (source) {
       const removed = await db.query(
         "delete from trusted_sources where actor=$1 and kind=$2 and identity=$3",
@@ -696,7 +698,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update acquisition_steps set state='prestop',error='REJECTED',changed=now() where request=$1 and key=$2 and state in ('preparing','predownloading','prestaged')",
       [request, row.key],
     );
-    await db.query("update requests set auto_approve=false where id=$1", [request]);
+    await db.query("update requests set auto_approve=false,auto_approve_basis=null where id=$1", [
+      request,
+    ]);
     return refresh("Rejected " + key + ".");
   }
   if (row.rejected || row.decision.outcome === "reject") {

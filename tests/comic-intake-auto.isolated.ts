@@ -444,6 +444,18 @@ test("exact match auto-approves in choose and transfers without /approve or /acq
     assert.equal(row.enabled, true);
     assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 1);
     assert.equal(await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]), 1);
+    const asset = (
+      await state.pool.query(
+        "select a.id from assets a join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.id=$1",
+        [id],
+      )
+    ).rows[0] as { id: string };
+    const hash = "a".repeat(64);
+    await state.pool.query("update assets set hash=$2 where id=$1", [asset.id, hash]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'verified',1,'{}'::jsonb)",
+      [asset.id, hash],
+    );
     await searches.run(id);
     assert.equal(jobs.length, 1);
     assert.equal(await count(state, "select count(*)::int n from acquisition_steps where request=$1 and state='bound'", [id]), 1);
@@ -1237,4 +1249,98 @@ test("pre-0119 writers still insert requests and comic intakes after 0119", asyn
     ).rows[0];
     assert.equal(old.actor, "old-code");
   });
+});
+
+test("restarting a cancelled exact comic request restores automatic start for the same person", async () => {
+  await withSchema(async (state) => {
+    const id = await exactIntake(state);
+    await state.tx((db) => control(db, "telegram:42", `/cancel ${id.slice(0, 8)}`));
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [id]),
+      0,
+    );
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const ask = (mid: string, text: string) => requests.handle("telegram:42", mid, text);
+    assert.match((await ask("restart-offer", "Download Harbor Signal issue 1")).text, /Harbor Signal/);
+    const offer = await ask("restart-yes", "yes");
+    assert.match(offer.text, /cancelled/i);
+    assert.equal(offer.request, id);
+    const restarted = await ask("restart-confirm", "yes");
+    assert.equal(restarted.request, id);
+    assert.match(restarted.text, /searching/i);
+    assert.doesNotMatch(restarted.text, /approval will be needed/i);
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [id]),
+      1,
+    );
+    const { searches, jobs } = searchFixture(state, [hit("Harbor Signal #1 (2026)")]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      1,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]),
+      1,
+    );
+  });
+});
+
+test("restart keeps approval needed for other people, rejected releases, revoked grants and stale matches", async () => {
+  const cases: Array<{ name: string; setup: (state: State, id: string) => Promise<void> }> = [
+    {
+      name: "different person",
+      setup: async (state, id) => {
+        await state.pool.query("update comic_intakes set actor='telegram:43' where request=$1", [id]);
+      },
+    },
+    {
+      name: "expired match",
+      setup: async (state, id) => {
+        await state.pool.query("update comic_intakes set expires=now()-interval '1 day' where request=$1", [id]);
+      },
+    },
+    {
+      name: "rejected release",
+      setup: async (state, id) => {
+        const { searches } = searchFixture(state, [hit("Harbor Signal #1 (2026)")]);
+        await searches.run(id);
+        await state.pool.query(
+          "update discoveries set rejected=true,reject_source='user' where request=$1 and accepted",
+          [id],
+        );
+      },
+    },
+    {
+      name: "revoked grant",
+      setup: async (state, id) => {
+        const { searches } = searchFixture(state, [hit("Harbor Signal #1 (2026)")]);
+        await searches.run(id);
+        const key = (await state.pool.query("select key from discoveries where request=$1 and accepted", [id])).rows[0].key;
+        await state.tx((db) => control(db, "telegram:42", `/revoke ${id.slice(0, 8)} ${key}`));
+      },
+    },
+  ];
+  for (const c of cases) {
+    await withSchema(async (state) => {
+      const id = await exactIntake(state);
+      await c.setup(state, id);
+      await state.tx((db) => control(db, "telegram:42", `/cancel ${id.slice(0, 8)}`));
+      const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+      const ask = (mid: string, text: string) => requests.handle("telegram:42", mid, text);
+      assert.match((await ask("restart-offer", "Download Harbor Signal issue 1")).text, /Harbor Signal/, c.name);
+      const offer = await ask("restart-yes", "yes");
+      assert.match(offer.text, /cancelled/i, c.name);
+      const restarted = await ask("restart-confirm", "yes");
+      assert.equal(restarted.request, id, c.name);
+      assert.match(restarted.text, /searching/i, c.name);
+      assert.match(restarted.text, /approval will be needed/i, c.name);
+      assert.equal(
+        await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [id]),
+        0,
+        c.name,
+      );
+    });
+  }
 });

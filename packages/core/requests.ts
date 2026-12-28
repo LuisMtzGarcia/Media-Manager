@@ -35,7 +35,9 @@ import {
   cancelIntakeQuestion,
   holdIntakeQuestions,
   lastDeliveredIntakeQuestion,
+  listingUnits,
   parseComicRequest,
+  parseListingName,
   promoteIntakeQuestion,
   recordComicIntake,
 } from "./comic-intake";
@@ -1064,10 +1066,21 @@ export class Requests {
   }
   private async restart(db: PoolClient, actor: string, offer: RestartOffer): Promise<Reply> {
     const found = await db.query(
-      "select r.id,t.data from requests r join titles t on t.id=r.title join searches s on s.request=r.id where r.id=$1 and r.actor=$2 and (s.phase in ('cancelled','expired') or s.expires<=now()) for update of s",
+      "select r.id,r.actor,r.auto_approve,r.auto_approve_basis,r.comic_intake,r.season,r.units,t.data from requests r join titles t on t.id=r.title join searches s on s.request=r.id where r.id=$1 and r.actor=$2 and (s.phase in ('cancelled','expired') or s.expires<=now()) for update of s",
       [offer.request, actor],
     );
-    const row = found.rows[0] as { id: string; data: Title } | undefined;
+    const row = found.rows[0] as
+      | {
+          id: string;
+          actor: string;
+          auto_approve: boolean;
+          auto_approve_basis: string | null;
+          comic_intake: string | number | null;
+          season: number;
+          units: number[];
+          data: Title;
+        }
+      | undefined;
     if (!row) return { text: "That request is no longer available to restart. Start a new search." };
     const updated = await db.query(
       "update searches set phase='searching',due=now(),changed=now(),revision=revision+1,summary='Search restarted.',expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1 and (phase in ('cancelled','expired') or expires<=now()) returning request",
@@ -1075,15 +1088,111 @@ export class Requests {
     );
     if (!updated.rowCount)
       return { text: "That request is no longer available to restart. Start a new search." };
-    await db.query("update requests set auto_approve=false where id=$1", [offer.request]);
+    const restore = await this.restartAutoApprove(db, actor, row);
     await db.query(
-      "insert into search_log(request,code,detail) values($1,'RESTART','Search restarted from chat.')",
+      restore
+        ? "update requests set auto_approve=true where id=$1"
+        : "update requests set auto_approve=false,auto_approve_basis=null where id=$1",
       [offer.request],
+    );
+    await db.query(
+      "insert into search_log(request,code,detail) values($1,'RESTART',$2)",
+      [
+        offer.request,
+        restore
+          ? "Search restarted from chat; automatic start restored for exact matches."
+          : "Search restarted from chat; approval will be needed.",
+      ],
     );
     return {
       request: offer.request,
-      text: label(row.data) + " · searching again · use /searches for progress.",
+      text:
+        label(row.data) +
+        " · searching again · " +
+        (restore
+          ? "automatic start restored for exact matches."
+          : "approval will be needed before download."),
     };
+  }
+  private async restartAutoApprove(
+    db: PoolClient,
+    actor: string,
+    row: {
+      id: string;
+      actor: string;
+      auto_approve: boolean;
+      auto_approve_basis: string | null;
+      comic_intake: string | number | null;
+      season: number;
+      units: number[];
+      data: Title;
+    },
+  ) {
+    if (row.actor !== actor || row.data.retired) return false;
+    if (!row.comic_intake) return false;
+    const intake = (
+      await db.query(
+        "select id,actor,request,classification,state,expires>now() live from comic_intakes where id=$1",
+        [row.comic_intake],
+      )
+    ).rows[0] as
+      | {
+          id: string | number;
+          actor: string;
+          request: string | null;
+          classification: string | null;
+          state: string;
+          live: boolean;
+        }
+      | undefined;
+    if (!intake) return false;
+    const basis =
+      row.auto_approve_basis === "comic_exact" ||
+      (row.auto_approve && intake.classification === "exact");
+    if (!basis) return false;
+    if (
+      intake.actor !== actor ||
+      intake.request !== row.id ||
+      intake.classification !== "exact" ||
+      intake.state !== "ready" ||
+      !intake.live
+    )
+      return false;
+    const discovery = (
+      await db.query(
+        "select provider,name,year,ref from comic_intake_discoveries where intake_id=$1",
+        [intake.id],
+      )
+    ).rows[0] as
+      | { provider: string; name: string; year: number | null; ref: string }
+      | undefined;
+    if (!discovery) return false;
+    const listing = parseListingName({
+      provider: discovery.provider,
+      name: discovery.name,
+      ref: discovery.ref,
+      ...(discovery.year !== null ? { year: discovery.year } : {}),
+    });
+    if (!listing || listing.kind === "invalid") return false;
+    if (
+      listing.year !== row.data.year ||
+      normalize(listing.series) !== normalize(row.data.name)
+    )
+      return false;
+    const expected = listingUnits(listing).sort((a, b) => a - b);
+    const requested = [...row.units].map(Number).sort((a, b) => a - b);
+    if (expected.length !== requested.length || expected.some((unit, i) => unit !== requested[i]))
+      return false;
+    const rejected = await db.query(
+      "select 1 from discoveries where request=$1 and rejected and coalesce(reject_source,'user')='user' limit 1",
+      [row.id],
+    );
+    if (rejected.rowCount) return false;
+    const revoked = await db.query(
+      "select 1 from discoveries d join titles t on t.id=$2 where d.request=$1 and d.accepted and d.release ? 'grant' and not exists (select 1 from trusted_sources ts where ts.actor=$3 and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer')) limit 1",
+      [row.id, row.data.id, actor],
+    );
+    return !revoked.rowCount;
   }
   async accept(db: PoolClient, actor: string, o: Offer, ctx?: Context): Promise<Reply> {
     const t = await title(db, o.id);
