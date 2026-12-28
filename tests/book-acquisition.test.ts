@@ -3636,6 +3636,83 @@ test("GetComics PixelDrain requires /info hash_sha256, checks original checksum 
   }
 });
 
+test("PixelDrain book transfer quarantines a complete corrupt partial and redownloads on retry", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-pd-corrupt-part-"));
+  try {
+    const corrupt = Buffer.from(book);
+    corrupt[corrupt.length - 1] ^= 0xff;
+    const key = digest(
+      ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbz", String(book.length)].join("/"),
+    ).slice(0, 40);
+    const dir = join(root, "Downloads", "Incomplete");
+    await fspModule.mkdir(dir, { recursive: true });
+    await fspModule.writeFile(join(dir, key + ".part"), corrupt);
+    const first = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const firstStorage = virtualStorage(new Map(), root);
+    let fileRequests = 0;
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: digest(book),
+        });
+      fileRequests++;
+      return new Response(book as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      });
+    };
+    const firstAcquisition = new BookAcquisition(
+      first.state,
+      firstStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      firstAcquisition.transfer(bookJob(offer.plan, first), async () => true),
+      /CHECKSUM/,
+    );
+    assert.equal(fileRequests, 0);
+    assert.deepEqual(await fspModule.readdir(dir), []);
+    assert.deepEqual(
+      firstStorage.quarantine.map((item) => item.name),
+      [digest(corrupt) + ".blocked"],
+    );
+    const second = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const secondStorage = virtualStorage(new Map(), root);
+    const secondAcquisition = new BookAcquisition(
+      second.state,
+      secondStorage.storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    assert.equal(
+      await secondAcquisition.transfer(bookJob(offer.plan, second), async () => true),
+      "bound",
+    );
+    assert.equal(fileRequests, 1);
+    assert.equal(secondStorage.published.length, 1);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {
   const pages = [await jpeg("#102030"), await jpeg("#405060")];
   const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";

@@ -1,4 +1,4 @@
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
@@ -1442,6 +1442,9 @@ export class BookAcquisition {
           const sha256 = digest(data);
           if (sha256 !== info.sha256) {
             await this.quarantine(sha256, data);
+            const current = await lstat(part).catch(() => null);
+            if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+              await unlink(part).catch(() => undefined);
             throw Error("CHECKSUM");
           }
           await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes: total }).catch(

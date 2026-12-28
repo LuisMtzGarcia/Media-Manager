@@ -10,7 +10,11 @@ import {
   type Source,
   QBittorrent,
 } from "../packages/core/transfer";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Storage } from "../packages/core/storage";
+import { digest, type State } from "../packages/core/state";
 import { Metadata } from "../packages/core/providers";
 const info = async () => ({ name: "comic.cbz", bytes: 4 });
 const progress = () => {};
@@ -121,6 +125,82 @@ test("authorizedBook accepts manifests above 128 MiB while validating manifest f
     /BAD_MANIFEST/,
   );
   assert.equal(connected, 1);
+});
+test("authorizedBook quarantines a complete corrupt partial and redownloads on retry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-part-"));
+  try {
+    const incomplete = join(root, "Downloads", "Incomplete");
+    const complete = join(root, "Downloads", "Complete");
+    const quarantine = join(root, "Quarantine");
+    await mkdir(incomplete, { recursive: true });
+    await mkdir(complete, { recursive: true });
+    await mkdir(quarantine, { recursive: true });
+    const valid = Buffer.from("PK\x03\x04valid synthetic archive bytes");
+    const hash = digest(valid);
+    const corrupt = Buffer.from(valid);
+    corrupt[corrupt.length - 1] ^= 0xff;
+    const part = join(incomplete, hash + ".part");
+    await writeFile(part, corrupt);
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[], create = false) => {
+        const path = join(root, ...parts);
+        if (create) await mkdir(path, { recursive: true });
+        return path;
+      },
+      publish: async (parts: string[], name: string, bytes: Buffer) => {
+        const path = join(root, ...parts, name);
+        await mkdir(join(root, ...parts), { recursive: true });
+        await writeFile(path, bytes);
+        return path;
+      },
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    let ranges = 0;
+    const source: Source = {
+      inspect: async () => ({ name: "book.zip", bytes: valid.length }),
+      range: async (start) => {
+        ranges++;
+        assert.equal(start, 0);
+        return new Response(valid, { status: 200 });
+      },
+    };
+    await assert.rejects(
+      authorizedBook(
+        state,
+        storage,
+        [source],
+        hash,
+        valid.length,
+        new AbortController().signal,
+        () => {},
+        "zip",
+      ),
+      /QUARANTINED/,
+    );
+    assert.equal(ranges, 0);
+    assert.deepEqual(await readdir(incomplete), []);
+    assert.deepEqual(await readdir(quarantine), [digest(corrupt) + ".blocked"]);
+    assert.equal(
+      (await readFile(join(quarantine, digest(corrupt) + ".blocked"))).equals(corrupt),
+      true,
+    );
+    await authorizedBook(
+      state,
+      storage,
+      [source],
+      hash,
+      valid.length,
+      new AbortController().signal,
+      () => {},
+      "zip",
+    );
+    assert.equal(ranges, 1);
+    assert.equal((await readFile(join(complete, hash + ".zip"))).equals(valid), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 test("pack traversal and executable rejection, exact selection and ranking policy", () => {
   const files = [

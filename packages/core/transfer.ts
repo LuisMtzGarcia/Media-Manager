@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { open, lstat, readFile } from "node:fs/promises";
+import { open, lstat, readFile, unlink } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { type State, digest } from "./state";
 import { capacity, component, type Storage } from "./storage";
@@ -323,6 +323,9 @@ export async function authorizedBook(
       if (!archive) await inspectBook(data);
     } catch {
       await storage.publish(["Quarantine"], digest(data) + ".blocked", data);
+      const current = await lstat(part).catch(() => null);
+      if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
+        await unlink(part).catch(() => undefined);
       throw Error("QUARANTINED");
     }
     return storage.publish(["Downloads", "Complete"], hash + "." + (archive ?? "cbz"), data);
