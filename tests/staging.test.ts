@@ -136,7 +136,7 @@ class MemoryDB {
     });
   }
   tick() {
-    return ++this.clock;
+    return Date.now() + ++this.clock;
   }
   ok(rows: unknown[] = [], rowCount = rows.length) {
     return { rows, rowCount };
@@ -468,7 +468,11 @@ class MemoryDB {
       row.pack = false;
       return this.ok([], 1);
     }
-    if (low.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,")) {
+    if (
+      low.startsWith(
+        "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+      )
+    ) {
       const match = sql.match(/where a\.state in \(([^)]+)\)/i);
       const states = match ? [...match[1].matchAll(/'([^']+)'/g)].map((item) => item[1]) : [];
       const rows = [...this.steps.values()]
@@ -487,6 +491,7 @@ class MemoryDB {
               key: step.key,
               state: step.state,
               progress: step.progress,
+              progress_at: step.progress_at,
               revision: step.revision,
               error: step.error,
               phase: search.phase,
@@ -558,6 +563,26 @@ class MemoryDB {
       )
         return this.ok([], 0);
       return this.ok([{ ok: 1 }], 1);
+    }
+    if (
+      low.startsWith(
+        "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      )
+    ) {
+      const row = this.steps.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[1] ||
+        row.key !== params[2] ||
+        row.revision !== Number(params[3]) ||
+        row.state !== params[5]
+      )
+        return this.ok([], 0);
+      row.progress = Number(params[4]);
+      row.error = null;
+      row.changed = this.tick();
+      row.progress_at = this.tick();
+      return this.ok([], 1);
     }
     if (
       low.startsWith(
@@ -1691,6 +1716,64 @@ test("priority drift during download fails closed, stops managed staging and nev
   assert.equal(db.sources.length, 0);
 });
 
+test("staging waiting states stall on progress_at and tolerate rising checking progress", async () => {
+  const minute = 60 * 1000;
+  for (const waiting of ["metaDL", "allocating", "queuedForChecking"]) {
+    const db = new MemoryDB();
+    await stageAuthorized(db, "stall-" + waiting);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.setState(waiting);
+    const step = db.steps.get(ASSET)!;
+    step.progress_at = Date.now() - 31 * minute;
+    step.changed = Date.now();
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed, waiting);
+    assert.equal(step.error, "STALLED", waiting);
+  }
+  for (const checking of ["checkingDL", "checkingResumeData", "moving"]) {
+    const db = new MemoryDB();
+    await stageAuthorized(db, "long-" + checking);
+    const storage = fakeStorage();
+    const qb = fakeQb(HASH);
+    const staging = new Staging(db.asState(), storage.storage, qb.qb);
+    await staging.reconcile();
+    qb.ready([video(0, { progress: checking === "moving" ? 1 : 0.5 })], checking);
+    const step = db.steps.get(ASSET)!;
+    step.progress_at = Date.now() - 31 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.preparing, checking);
+    assert.equal(step.error, null, checking);
+    step.progress_at = Date.now() - 7 * 60 * minute;
+    await staging.reconcile();
+    assert.equal(step.state, STAGING.failed, checking);
+    assert.equal(step.error, "STALLED", checking);
+  }
+  const db = new MemoryDB();
+  await stageAuthorized(db, "rising-check");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  qb.ready([video(0, { progress: 0.5 })], "checkingDL");
+  step.progress_at = Date.now() - 7 * 60 * minute;
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.preparing);
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 2500);
+  assert.ok(step.progress_at > Date.now() - minute);
+  step.progress_at = Date.now() - 7 * 60 * minute;
+  qb.setFiles([video(0, { progress: 0.6 })]);
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.preparing);
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 3000);
+  assert.ok(step.progress_at > Date.now() - minute);
+});
+
 test("terminal prestaged rows do not starve active staging and SQL reads request ownership", async () => {
   const db = new MemoryDB();
   await stageAuthorized(db, "starvation-stage");
@@ -1732,7 +1815,9 @@ test("terminal prestaged rows do not starve active staging and SQL reads request
   assert.equal(db.steps.get(ASSET)!.state, STAGING.preparing);
   assert.equal(db.steps.get(ASSET)!.error, null);
   const reconcileSql = db.queries.find((sql) =>
-    sql.startsWith("select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,"),
+    sql.startsWith(
+      "select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,",
+    ),
   );
   assert.ok(reconcileSql);
   assert.match(reconcileSql, /r\.units,r\.actor/);

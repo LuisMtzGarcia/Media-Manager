@@ -265,6 +265,7 @@ type StagingRow = {
   key: string;
   state: string;
   progress: number | string;
+  progress_at: Date | string | number;
   revision: number;
   error: string | null;
   phase: string;
@@ -289,6 +290,36 @@ type StagingRow = {
 const WAITING = /^(?:forced)?metaDL$|^checking|^allocating$|^moving$|^queuedForChecking$/i;
 const RUNNING = /^(?:downloading|stalledDL|queuedDL|forcedDL|uploading|stalledUP|queuedUP|forcedUP)$/i;
 const STOPPED = new Set(["stoppedDL", "stoppedUP"]);
+const STALL_MS = 30 * 60 * 1000;
+// Managed staging lives on the verified USB ExtHDD; checking and moving large
+// files there can legitimately run for hours without byte progress.
+const LONG_STALL_MS = 6 * 60 * 60 * 1000;
+
+export function stagingStalled(
+  progressAt: Date | string | number,
+  limitMs: number,
+  now = Date.now(),
+) {
+  const since =
+    progressAt instanceof Date
+      ? progressAt.getTime()
+      : typeof progressAt === "number"
+        ? progressAt
+        : Date.parse(progressAt);
+  return Number.isFinite(since) && now - since >= limitMs;
+}
+
+function waitingProgress(files: readonly StageFile[]) {
+  let bytes = 0;
+  for (const file of files) {
+    const progress =
+      typeof file.progress === "number" && Number.isFinite(file.progress)
+        ? Math.min(1, Math.max(0, file.progress))
+        : 0;
+    bytes += Math.floor(progress * file.size);
+  }
+  return bytes;
+}
 
 export function stagingError(error: unknown) {
   return error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
@@ -427,6 +458,13 @@ export class Staging {
     if (!updated.rowCount) await this.stopManaged(row, "SEARCH_CHANGED");
   }
 
+  private async updateWaitingProgress(row: StagingRow, progress: number) {
+    await this.state.pool.query(
+      "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state=$6",
+      [row.asset, row.request, row.key, row.revision, progress, row.state],
+    );
+  }
+
   private async updateProgress(row: StagingRow, progress: number) {
     const updated = await this.state.pool.query(
       "update acquisition_steps set progress=$5,error=null,changed=now(),progress_at=case when $5>progress then now() else progress_at end where asset=$1 and request=$2 and key=$3 and revision=$4 and state='predownloading'",
@@ -460,6 +498,13 @@ export class Staging {
     if (!Array.isArray(files)) throw Error("STAGING_UNSAFE_METADATA");
     if (/^(?:error|missingFiles)$/i.test(tstate)) throw Error("STAGING_TORRENT_ERROR");
     if (WAITING.test(tstate)) {
+      const observed = waitingProgress(files);
+      if (observed > Number(row.progress)) {
+        await this.updateWaitingProgress(row, observed);
+        return;
+      }
+      const limit = /^(?:checking|moving)/i.test(tstate) ? LONG_STALL_MS : STALL_MS;
+      if (stagingStalled(row.progress_at, limit)) throw Error("STALLED");
       await this.setActiveError(row, null);
       return;
     }
@@ -582,7 +627,7 @@ export class Staging {
   async reconcile() {
     const rows = (
       await this.state.pool.query(
-        `select a.asset,a.request,a.key,a.state,a.progress,a.revision,a.error,
+        `select a.asset,a.request,a.key,a.state,a.progress,a.progress_at,a.revision,a.error,
                 s.phase,s.expires<=now() expired,s.attempt,s.revision as srevision,r.units,r.actor,
                 r.title,r.season,ast.unit,t.data->>'kind' as kind,
                 t.data->>'retired' as retired,t.data->>'generated' as generated,
