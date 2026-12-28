@@ -141,7 +141,7 @@ pnpm.cmd test
 ```
 
 Expected: every command exits `0`; the focused recovery/script suite passes
-(71/71 on this branch) and the full non-live suite passes (753/753 with
+(85/85 on this branch) and the full non-live suite passes (788/788 with
 `MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
 fails closed). Record the counts. If any test fails, stop.
 
@@ -752,8 +752,8 @@ queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
 `titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
-`telegram_outbox` must be equal or greater; `migrations` must be before + 2
-(27 -> 29). Any monitor loss is a rollback trigger.
+`telegram_outbox` must be equal or greater; `migrations` must be before + 8
+(29 -> 37). Any monitor loss is a rollback trigger.
 
 Held post-transfer rows from before the upgrade have `next_attempt_at` null and
 are eligible on the first worker loop after cutover; later holds use growing
@@ -1057,10 +1057,17 @@ $movedSql = @"
 SELECT a.id,a.state,a.filename,s.source_name,s.moved_to,im.state AS move_state
 FROM assets a JOIN sources s ON s.asset=a.id
 LEFT JOIN import_moves im ON im.asset=a.id
-WHERE s.moved_to IS NOT NULL AND a.state NOT IN ('available','published');
+WHERE s.moved_to IS NOT NULL AND a.state NOT IN ('available','published') AND a.filename IS NULL;
 "@
 & $Psql -X -q -w -A -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $movedSql
 ```
+
+The `a.filename IS NULL` filter excludes items already published to the
+Library: `worker.ts` sets `filename` when it publishes an asset (around line
+266), and a later verification failure only changes the state to `retry` or
+`held` (around line 345) while leaving `filename` set. Those Library files must
+never be moved back; only unpublished moved sources may be returned to
+`Downloads/Complete`.
 
 For each returned row, verify the target SHA-256 equals the recorded
 `sources.hash`/`import_moves.sha256`. If the target exists and the source is

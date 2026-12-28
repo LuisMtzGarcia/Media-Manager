@@ -192,6 +192,8 @@ type Selection = {
   bytes: number;
   infoHash: string;
   releaseName: string;
+  torrentState: string | null;
+  files: StageFile[] | null;
 };
 
 const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP|pausedDL|pausedUP)$/;
@@ -534,11 +536,15 @@ export class PostTransfer {
       else throw new HoldError("SELECTION_REVIEW", code);
     }
     let selected: { path: string; index: number; bytes: number };
+    let torrentState: string | null = null;
+    let torrentFiles: StageFile[] | null = null;
     if (managed) {
       const state = String(managed.t?.state ?? "");
       if (!STOPPED_TORRENT.test(state))
         throw new HoldError("SELECTION_REVIEW", "torrent is not stopped");
       const files = managed.files;
+      torrentState = state;
+      torrentFiles = Array.isArray(files) ? files : null;
       if (!Array.isArray(files)) throw new HoldError("IDENTITY_REVIEW", "unsafe file metadata");
       const episodic = row.title_data.kind === "tv" || row.title_data.kind === "anime";
       let episodes: ReturnType<typeof seasonEpisodes> = null;
@@ -629,7 +635,57 @@ export class PostTransfer {
       post.bytes = selected.bytes;
       post.state = POST_TRANSFER.working;
     }
-    return { ...selected, infoHash, releaseName };
+    return { ...selected, infoHash, releaseName, torrentState, files: torrentFiles };
+  }
+
+  private async otherTorrentWorkRemains(selection: Selection, row: Row) {
+    const files = selection.files;
+    if (!files) return false;
+    const episodic = row.title_data.kind === "tv" || row.title_data.kind === "anime";
+    let episodeIndexes = new Set<number>();
+    if (episodic) {
+      try {
+        episodeIndexes = new Set((seasonEpisodes(files) ?? []).map((episode) => episode.index));
+      } catch {
+        return true;
+      }
+    }
+    for (const file of files) {
+      if (file.index === selection.index) continue;
+      const wanted = file.priority > 0;
+      const packEpisode = episodic && episodeIndexes.has(file.index);
+      if (!wanted && !packEpisode) continue;
+      if ((file.progress ?? 0) < 1) return true;
+      const parts = file.name.replaceAll("\\", "/").split("/");
+      const leaf = parts.pop();
+      if (!leaf) continue;
+      try {
+        await this.storage.staged(["Downloads", "Incomplete", ...parts], leaf);
+        return true;
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (code === "VOLUME_OFFLINE") return true;
+      }
+    }
+    return false;
+  }
+
+  private async forgetTorrent(selection: Selection, row: Row) {
+    if (typeof this.qb.forget !== "function") return;
+    if (!selection.files || !selection.torrentState) return;
+    if (
+      !STOPPED_TORRENT.test(selection.torrentState) ||
+      /^(?:uploading|stalledUP|queuedUP|forcedUP)$/i.test(selection.torrentState)
+    )
+      return;
+    if (await this.otherTorrentWorkRemains(selection, row)) return;
+    try {
+      await this.qb.forget(this.storage, selection.infoHash);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "TORRENT_MISSING")) {
+        // A failed forget must not fail or repeat the import.
+      }
+    }
   }
 
   private async staged(selection: Selection) {
@@ -1321,6 +1377,7 @@ export class PostTransfer {
         throw new HoldError("IDENTITY_REVIEW", "staged path unavailable");
       throw new HoldError(code);
     }
+    await this.forgetTorrent(selection, row);
 
     try {
       await bind(this.state, this.storage, row.asset, completeName, hash, subtitleSidecar, {

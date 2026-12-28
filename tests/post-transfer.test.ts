@@ -1567,12 +1567,21 @@ function fakeQb() {
   let state = "metaDL";
   let files: StageFile[] = [];
   let pendingStart = false;
+  let forgetError: Error | null = null;
   const calls: string[] = [];
+  const forgetCalls: string[] = [];
   const qb = {
     managed: async () => {
       calls.push("managed");
       if (!present) throw Error("TORRENT_MISSING");
       return { t: { state }, files: structuredClone(files) };
+    },
+    forget: async (_storage: unknown, hash: string) => {
+      calls.push("forget");
+      forgetCalls.push(hash);
+      if (!present) throw Error("TORRENT_MISSING");
+      if (forgetError) throw forgetError;
+      present = false;
     },
     stage: async () => {
       calls.push("stage");
@@ -1599,11 +1608,15 @@ function fakeQb() {
   return {
     qb,
     calls,
+    forgetCalls,
     get state() {
       return state;
     },
     get files() {
       return files;
+    },
+    get present() {
+      return present;
     },
     set(filesNext: StageFile[], stateNext = "stoppedDL", presentNext = true) {
       present = presentNext;
@@ -1612,6 +1625,9 @@ function fakeQb() {
     },
     setStartPending(value: boolean) {
       pendingStart = value;
+    },
+    setForgetError(value: Error | null) {
+      forgetError = value;
     },
   };
 }
@@ -1744,6 +1760,7 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
 
 function fakeStorage(files: Map<string, Buffer>) {
   let offline = false;
+  let moveOnPublish = false;
   let onCopy: ((dest: string) => void | Promise<void>) | undefined;
   const copies: { name: string; source: string; hash: string; bytes: number }[] = [];
   const intakes: string[] = [];
@@ -1807,6 +1824,7 @@ function fakeStorage(files: Map<string, Buffer>) {
       if (digest(data) !== hash) throw Error("CHECKSUM");
       copies.push({ name, source: from, hash, bytes });
       files.set(target, Buffer.from(data));
+      if (moveOnPublish) files.delete(from);
       return target;
     },
   } as unknown as Storage;
@@ -1817,6 +1835,9 @@ function fakeStorage(files: Map<string, Buffer>) {
     verifyCalls,
     setOffline(value: boolean) {
       offline = value;
+    },
+    setMoveOnPublish(value: boolean) {
+      moveOnPublish = value;
     },
     setOnCopy(fn: ((dest: string) => void | Promise<void>) | undefined) {
       onCopy = fn;
@@ -3598,6 +3619,7 @@ test("season pack approval stages only requested episodes, publishes each, and l
   addSubtitles(files, { name: h2, sidecarHash: h2 });
   runtime(t, { files });
   const storageEnv = fakeStorage(files);
+  storageEnv.setMoveOnPublish(true);
   const qbEnv = fakeQb();
   const episodeFiles = (first: Partial<StageFile>, second: Partial<StageFile>): StageFile[] => [
     { name: path1, index: 0, priority: 0, progress: 0, size: e1.length, ...first },
@@ -3645,6 +3667,8 @@ test("season pack approval stages only requested episodes, publishes each, and l
     [h1 + ".mkv"],
   );
   assert.equal(db.trusted.size, 0);
+  assert.deepEqual(qbEnv.forgetCalls, [], "the pack still needs the torrent for E02");
+  assert.equal(qbEnv.present, true);
 
   // Later E02 request adds its own file on the same torrent hash without
   // deselecting or re-downloading the completed E01 episode.
@@ -3680,6 +3704,8 @@ test("season pack approval stages only requested episodes, publishes each, and l
   assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
   assert.equal(qbEnv.files.find((file) => file.index === 1)?.progress, 1);
   assert.equal(db.trusted.size, 0);
+  assert.deepEqual(qbEnv.forgetCalls, [HASH], "the finished pack forgets the torrent entry");
+  assert.equal(qbEnv.present, false);
 });
 
 test("partly owned season restarts during checking and accepts a new approval before the final episode", async (t) => {
@@ -3891,4 +3917,58 @@ test("DV_REVIEW and failed validations hold the staged item untouched without mo
   assert.equal(env.storage.copies.length, 0);
   assert.deepEqual(env.files.get(INCOMPLETE), MOVIE);
   assert.equal(env.files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"), false);
+});
+
+test("finished single-file torrent is forgotten without deleting published files", async (t) => {
+  const env = fixture(t);
+  env.storage.setMoveOnPublish(true);
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, 1);
+  assert.deepEqual(env.qb.forgetCalls, [HASH]);
+  assert.equal(env.qb.present, false);
+  assert.equal(env.files.has(INCOMPLETE), false);
+  assert.equal(env.files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"), true);
+});
+
+test("crash between moving the file and forgetting the torrent finishes forget on the next run", async (t) => {
+  const env = fixture(t);
+  env.storage.setMoveOnPublish(true);
+  const forget = env.qb.qb.forget;
+  (env.qb.qb as unknown as { forget?: unknown }).forget = undefined;
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.deepEqual(env.qb.forgetCalls, []);
+  (env.qb.qb as unknown as { forget?: unknown }).forget = forget;
+  const copies = env.storage.copies.length;
+  env.db.post.get(ASSET)!.state = "working";
+  env.db.post.get(ASSET)!.handed_at = null;
+  env.db.steps.get(ASSET)!.state = STAGING.staged;
+  env.db.assets.get(ASSET)!.state = "needs_source";
+  env.db.sources.length = 0;
+  env.files.delete(INCOMPLETE);
+  await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, copies);
+  assert.deepEqual(env.qb.forgetCalls, [HASH]);
+  assert.equal(env.qb.present, false);
+});
+
+test("failed forget does not fail or repeat the import", async (t) => {
+  const env = fixture(t);
+  env.qb.setForgetError(new Error("QBIT_FORGET_FAILED"));
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, 1);
+  assert.deepEqual(env.qb.forgetCalls, [HASH]);
+  assert.equal(env.qb.present, true);
+  assert.equal(env.files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"), true);
+  await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, 1);
+  assert.deepEqual(env.qb.forgetCalls, [HASH]);
 });
