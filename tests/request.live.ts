@@ -6,6 +6,7 @@ import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { Releases } from "../packages/core/releases";
 import {
+  displayAlerts,
   markAlertsSeen,
   say,
   sayAndDisplay,
@@ -729,6 +730,84 @@ test("missed completion notices show oldest first, count remaining and mark afte
   });
 });
 
+test("live chat displays every unseen alert once, including older pages and clock-skewed rows", async () => {
+  await withSchema(async (state) => {
+    const base = new Date(
+      (await state.pool.query("select clock_timestamp() as t")).rows[0].t,
+    ).getTime();
+    for (let i = 0; i < 25; i++)
+      await state.pool.query(
+        "insert into actor_notices(actor,mid,body,created) values('local',$1,$2,$3)",
+        ["n" + i, "notice-" + i, new Date(base - 3600000 + i * 1000).toISOString()],
+      );
+    const first: string[] = [];
+    const page1 = await displayAlerts(state, (body) => { first.push(body); });
+    assert.equal(page1.alerts.length, 20);
+    assert.equal(page1.remaining, 5);
+    assert.equal(first.length, 20);
+    const second: string[] = [];
+    const page2 = await displayAlerts(state, (body) => { second.push(body); });
+    assert.equal(page2.alerts.length, 5);
+    assert.equal(page2.remaining, 0);
+    assert.equal(second[0], "notice-20");
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,'{1}') returning id",
+        [FIXTURE_IDS.signalHarbor],
+      )
+    ).rows[0].id;
+    await state.pool.query("insert into searches(request) values($1)", [request]);
+    await state.pool.query(
+      "insert into search_alerts(request,body,due) values($1,'skewed',clock_timestamp()-interval '1 hour')",
+      [request],
+    );
+    const third: string[] = [];
+    const page3 = await displayAlerts(state, (body) => { third.push(body); });
+    assert.deepEqual(third, ["skewed"]);
+    assert.equal(page3.alerts.length, 1);
+  });
+});
+
+test("two chat windows do not display the same alert twice and a failed display keeps it unseen", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into actor_notices(actor,mid,body,created) values('local','two-window','once',now())",
+    );
+    await assert.rejects(
+      displayAlerts(state, () => {
+        throw Error("DISPLAY_FAILED");
+      }),
+      /DISPLAY_FAILED/,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int n from actor_notices where actor='local' and delivered is null",
+        )
+      ).rows[0].n,
+      1,
+    );
+    const printed: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const inFirst = new Promise<void>((resolve) => (started = resolve));
+    const first = displayAlerts(state, async (body) => {
+      printed.push(body);
+      started();
+      await gate;
+    });
+    await inFirst;
+    const second = displayAlerts(state, (body) => { printed.push("second:" + body); });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assert.deepEqual(printed, ["once"]);
+    assert.equal(a.alerts.length, 1);
+    assert.equal(b.alerts.length, 0);
+  });
+});
+
 test("reconcile repairs an old comic follow without queueing the back catalog", async () => {
   await withSchema(async (state) => {
     const title = {
@@ -812,6 +891,64 @@ test("reconcile repairs an old comic follow without queueing the back catalog", 
       0,
       "no download without approval or trusted grant",
     );
+  });
+});
+
+test("reconcile keeps requested gaps in a partly owned run visible without backfill", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "test:partly-owned-follow",
+      name: "Partly Owned Harbor",
+      year: 2026,
+      kind: "comic" as const,
+      aliases: [],
+      released: 10,
+      finished: false,
+    };
+    await state.tx((db) => state.put(db, title));
+    await state.pool.query(
+      "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{1,2,3,4,5}','{1,2}',now()-interval '2 hours')",
+      [title.id],
+    );
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values($1,1,1,'available'),($1,1,2,'available'),($1,1,3,'needs_source'),($1,1,4,'needs_source'),($1,1,5,'needs_source')",
+      [title.id],
+    );
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,'{3,4,5}') returning id",
+        [title.id],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into searches(request,phase,expires) values($1,'expired',now()-interval '1 day')",
+      [request],
+    );
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    assert.equal(await requests.reconcile(), 1);
+    assert.equal(await state.pool.query("select count(*)::int n from requests").then((r) => r.rows[0].n), 1);
+    const monitor = (
+      await state.pool.query(
+        "select state,seen from book_monitors where actor='local' and title=$1 and season=1",
+        [title.id],
+      )
+    ).rows[0];
+    assert.equal(monitor.state, "active");
+    assert.deepEqual(monitor.seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const releases = new Releases(
+      state,
+      async () => {
+        throw Error("NO_NETWORK");
+      },
+      async () => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    );
+    assert.equal(await releases.checkBooks(), 1);
+    assert.equal(await state.pool.query("select count(*)::int n from requests").then((r) => r.rows[0].n), 1);
+    const search = (
+      await state.pool.query("select phase,expires>now() future from searches where request=$1", [request])
+    ).rows[0];
+    assert.equal(search.phase, "searching");
+    assert.equal(search.future, true);
   });
 });
 

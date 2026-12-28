@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import type { Pool, PoolClient } from "pg";
 import type { State } from "../../packages/core/state";
 import { instructions } from "../../packages/core/controls";
 import { Requests, type Reply } from "../../packages/core/requests";
@@ -60,16 +61,17 @@ export async function unseenAlertsPage(
 export async function unseenAlerts(state: State, limit = ALERT_LIMIT): Promise<LocalAlert[]> {
   return (await unseenAlertsPage(state, limit)).alerts;
 }
-async function markCompletionSeen(state: State, ids: string[]) {
+async function markCompletionSeen(db: Pool | PoolClient, ids: string[]) {
   if (!ids.length) return;
+  const client = db as PoolClient;
   const latest = (
-    await state.pool.query(
+    await client.query(
       "select request,sent from notices where request=any($1::uuid[]) order by sent desc,request desc limit 1",
       [ids],
     )
   ).rows[0] as { request: string; sent: Date | string } | undefined;
   if (!latest) return;
-  await state.pool.query(
+  await client.query(
     `insert into actor_display(actor,displayed_through,last_request) values('local',$1::timestamptz,$2::uuid)
      on conflict(actor) do update set displayed_through=excluded.displayed_through,last_request=excluded.last_request
      where actor_display.displayed_through<excluded.displayed_through
@@ -77,23 +79,45 @@ async function markCompletionSeen(state: State, ids: string[]) {
     [latest.sent, latest.request],
   );
 }
-export async function markAlertsSeen(state: State, alerts: LocalAlert[]) {
+async function markAlertsWith(db: Pool | PoolClient, alerts: LocalAlert[]) {
+  const client = db as PoolClient;
   const searchIds = alerts.filter((alert) => alert.kind === "search").map((alert) => alert.id);
   const noticeIds = alerts.filter((alert) => alert.kind === "notice").map((alert) => alert.id);
   const completionIds = alerts
     .filter((alert) => alert.kind === "completion")
     .map((alert) => alert.id);
   if (searchIds.length)
-    await state.pool.query(
+    await client.query(
       "update search_alerts set sent=now() where id=any($1::bigint[]) and sent is null",
       [searchIds],
     );
   if (noticeIds.length)
-    await state.pool.query(
+    await client.query(
       "update actor_notices set delivered=now() where id=any($1::bigint[]) and delivered is null",
       [noticeIds],
     );
-  await markCompletionSeen(state, completionIds);
+  await markCompletionSeen(client, completionIds);
+}
+export async function markAlertsSeen(state: State, alerts: LocalAlert[]) {
+  await markAlertsWith(state.pool, alerts);
+}
+export async function displayAlerts(
+  state: State,
+  print: (body: string) => void | Promise<void>,
+  limit = ALERT_LIMIT,
+): Promise<{ alerts: LocalAlert[]; remaining: number }> {
+  const bounded = Math.min(100, Math.max(1, Math.trunc(limit)));
+  return state.tx(async (db) => {
+    await db.query("select pg_advisory_xact_lock(hashtextextended('local-chat-display',59))");
+    const rows = (await db.query(unseenAlertSql, [bounded])).rows as Array<
+      LocalAlert & { total: number }
+    >;
+    const alerts = rows.map(({ total: _total, ...alert }) => alert);
+    const remaining = rows.length ? Math.max(0, Number(rows[0].total) - rows.length) : 0;
+    for (const alert of alerts) await print(alert.body);
+    await markAlertsWith(db, alerts);
+    return { alerts, remaining };
+  });
 }
 export type SayResult = Reply & { pending?: LocalAlert[] };
 export async function say(
@@ -145,58 +169,17 @@ export async function sayAndDisplay(
   return result;
 }
 export async function chat(state: State) {
-  let since = (await state.pool.query("select clock_timestamp()::text as started")).rows[0].started;
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "You > " });
   console.log(chatIntro);
-  const opening = await unseenAlertsPage(state);
-  for (const alert of opening.alerts) console.log("\n" + alert.body);
+  const opening = await displayAlerts(state, (body) => console.log("\n" + body));
   if (opening.remaining > 0) console.log(`\n${opening.remaining} more remain.`);
-  if (opening.alerts.length) await markAlertsSeen(state, opening.alerts);
   let busy = false;
   const tick = setInterval(async () => {
     if (busy) return;
     busy = true;
     try {
-      const events = (
-        await state.pool.query(
-          `select body,event_time::text as cursor,notice_id,alert_id,completion_id from (
-             select n.body,n.sent as event_time,null::bigint as notice_id,null::bigint as alert_id,n.request as completion_id
-             from notices n join requests r on r.id=n.request left join actor_display d on d.actor='local'
-             where r.actor='local' and d.displayed_through is not null and (
-               n.sent>d.displayed_through or
-               (n.sent=d.displayed_through and (d.last_request is null or n.request>d.last_request))
-             )
-             union all select body,due as event_time,null::bigint as notice_id,search_alerts.id as alert_id,null::uuid as completion_id from search_alerts join requests on request=requests.id where actor='local' and sent is null
-             union all select body,created as event_time,id as notice_id,null::bigint as alert_id,null::uuid as completion_id from actor_notices where actor='local' and delivered is null
-           ) alerts where event_time>$1 or completion_id is not null order by event_time limit 100`,
-          [since],
-        )
-      ).rows as Array<{
-        body: string;
-        cursor: string;
-        notice_id: string | null;
-        alert_id: string | null;
-        completion_id: string | null;
-      }>;
-      for (const e of events) {
-        console.log("\n" + e.body);
-        if (e.cursor > since) since = e.cursor;
-      }
-      const noticeIds = events.flatMap((e) => (e.notice_id ? [e.notice_id] : []));
-      const alertIds = events.flatMap((e) => (e.alert_id ? [e.alert_id] : []));
-      const completionIds = events.flatMap((e) => (e.completion_id ? [e.completion_id] : []));
-      if (noticeIds.length)
-        await state.pool.query(
-          "update actor_notices set delivered=now() where id=any($1::bigint[])",
-          [noticeIds],
-        );
-      if (alertIds.length)
-        await state.pool.query(
-          "update search_alerts set sent=now() where id=any($1::bigint[]) and sent is null",
-          [alertIds],
-        );
-      await markCompletionSeen(state, completionIds);
-      if (events.length) rl.prompt(true);
+      const events = await displayAlerts(state, (body) => console.log("\n" + body), 100);
+      if (events.alerts.length) rl.prompt(true);
     } catch {
       clearInterval(tick);
       console.error("Live notices unavailable. Use status.");
