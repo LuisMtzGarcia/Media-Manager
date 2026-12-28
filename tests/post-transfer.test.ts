@@ -433,6 +433,16 @@ class MemoryDB {
     }
     if (
       low.startsWith(
+        "select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1",
+      )
+    ) {
+      const found = this.logs.some(
+        (row) => row.request === String(params[0]) && row.code === "ACQUISITION_DISABLED",
+      );
+      return this.ok(found ? [{ "?column?": 1 }] : [], found ? 1 : 0);
+    }
+    if (
+      low.startsWith(
         "insert into search_alerts(request,body,asset,post_revision,post_state,error_code,due)",
       )
     ) {
