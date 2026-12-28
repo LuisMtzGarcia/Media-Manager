@@ -3,8 +3,9 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import type { State } from "./state";
-import { isXkcd, sample, titleBookStatus, type Title } from "./catalog";
+import { isXkcd, normalize, sample, titleBookStatus, type Title } from "./catalog";
 import { AnimeMetadata } from "./anime";
+import { getcomicsQueries } from "./discovery";
 import { bounded } from "./providers";
 import { coverage } from "./books";
 import { log } from "./log";
@@ -43,6 +44,21 @@ const feed = z
 export type EditionInput = z.infer<typeof edition>;
 const today = () =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Mexico_City" }).format(new Date());
+export const BOOK_FEED_HOURLY_BUDGET = 60;
+export function bookFeedHourlyBudget(env: NodeJS.ProcessEnv = process.env) {
+  const raw = typeof env.BOOK_FEED_BUDGET === "string" ? env.BOOK_FEED_BUDGET.trim() : "";
+  if (!/^\d{1,6}$/.test(raw)) return BOOK_FEED_HOURLY_BUDGET;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 100000 ? value : BOOK_FEED_HOURLY_BUDGET;
+}
+function bookFeedKey(title: Title) {
+  if (title.kind === "comic") return "comic:" + getcomicsQueries(title).join("|").toLowerCase();
+  const names = [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]
+    .filter((name): name is string => typeof name === "string")
+    .map((name) => normalize(name))
+    .filter(Boolean);
+  return "manga:" + names.join("|");
+}
 export function episodeList(input: unknown, day = today()) {
   const rows = z
     .array(z.object({ episode_number: z.number().int(), air_date: z.iso.date().nullish() }))
@@ -942,7 +958,7 @@ export class Releases {
         and t.data->>'retired' is null
         and (f.checked is null or f.checked<now()-interval '1 hour')
         and exists(select 1 from book_monitors m where m.actor=f.actor and m.title=f.title and m.season=f.season and m.state in ('pending','active'))
-      order by f.checked nulls first,f.title,f.actor limit 30`);
+      order by f.checked nulls first,f.title,f.actor limit 50`);
     if (!due.rowCount) return 0;
     const discover = this.bookDiscovery ?? (await loadBookDiscovery());
     if (!discover) {
@@ -958,27 +974,66 @@ export class Releases {
       }
       return 0;
     }
+    const hourlyBudget = bookFeedHourlyBudget();
+    const reserve = async (url: string) => {
+      let host = "unknown";
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        host = "unknown";
+      }
+      const result = await this.state.pool.query(
+        `insert into book_feed_budget(host,window_start,used) values($1,date_trunc('hour',now()),1)
+         on conflict(host,window_start) do update set used=book_feed_budget.used+1 where book_feed_budget.used<$2
+         returning used`,
+        [host, hourlyBudget],
+      );
+      if (!result.rowCount) throw Error("BUDGET");
+    };
+    const budgetHttp: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      await reserve(url);
+      return this.http(input, init);
+    };
     const groups = new Map<string, { title: Title; rows: BookDueRow[] }>();
     for (const row of due.rows) {
       const group = groups.get(row.title) ?? { title: row.data, rows: [] };
       group.rows.push(row);
       groups.set(row.title, group);
     }
+    const feedCache = new Map<string, { snapshot?: BookFeedSnapshot; failure?: string }>();
     let checked = 0;
+    let budgetExhausted = false;
     for (const group of groups.values()) {
+      if (budgetExhausted) break;
       let snapshot: BookFeedSnapshot | undefined;
       let failure: string | undefined;
       const status = titleBookStatus(group.title);
       if (status !== "finished" && status !== "cancelled") {
-        try {
-          const cursor = Math.min(...group.rows.map((row) => packCursor(row.pack_state)));
-          snapshot = discoveredFeed(await discover(group.title, this.http, { pack_cursor: cursor }));
-        } catch (error) {
-          failure =
-            error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
-              ? error.message
-              : "BOOK_FEED_FAILED";
-          await this.state.event("METADATA_FAILED", undefined, "book-feed");
+        const key = bookFeedKey(group.title);
+        const cached = feedCache.get(key);
+        if (cached) {
+          snapshot = cached.snapshot;
+          failure = cached.failure;
+        } else {
+          try {
+            const cursor = Math.min(...group.rows.map((row) => packCursor(row.pack_state)));
+            snapshot = discoveredFeed(
+              await discover(group.title, budgetHttp, { pack_cursor: cursor }),
+            );
+          } catch (error) {
+            if (error instanceof Error && error.message === "BUDGET") {
+              budgetExhausted = true;
+              break;
+            }
+            failure =
+              error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
+                ? error.message
+                : "BOOK_FEED_FAILED";
+            await this.state.event("METADATA_FAILED", undefined, "book-feed");
+          }
+          feedCache.set(key, { snapshot, failure });
         }
       }
       for (const row of group.rows) {

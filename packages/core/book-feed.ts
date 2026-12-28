@@ -171,7 +171,8 @@ export async function discoverBookFeed(
         ACCEPT,
       );
       return { rows: feed ? site.feed(body) : site.page(body), failed: false };
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.message === "BUDGET") throw error;
       return { rows: undefined, failed: true };
     }
   };
@@ -258,7 +259,8 @@ export async function discoverBookFeed(
         packs.push({ key, ref: hit.ref, name: hit.name, units, complete: true });
         successful.add(key);
         packUnits.push(...units);
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === "BUDGET") throw error;
         // A missing or malformed detail page never invents chapters from title
         // ranges and never blocks standalone chapter detection.
         packs.push({ key, ref: hit.ref, name: hit.name, units: [], complete: false });

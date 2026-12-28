@@ -988,6 +988,17 @@ code ignores them. Do not edit `0122` or `data/verified-editions.json`. Verify
 old `main.js migrate` prints `Ready` and old `State.put` for Saviour/Saga/
 Berserk succeeds before starting old services.
 
+### 7.1.2 Rollback notes for 0129_book_feed_budget.sql
+
+`0129_book_feed_budget.sql` is additive: it only creates the
+`book_feed_budget` table and its window index. Old code ignores the table, so
+normal code rollback needs no SQL and no database restore. If the owner wants
+to remove it after rolling back, stop API/worker and run
+`DROP TABLE IF EXISTS book_feed_budget;` and
+`DELETE FROM migrations WHERE name='0129_book_feed_budget.sql';` in one
+transaction; this only discards monitor request-budget counters and never
+touches media, requests, follows or monitors.
+
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when

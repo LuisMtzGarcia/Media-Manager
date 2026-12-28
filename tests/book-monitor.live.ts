@@ -890,6 +890,10 @@ test("isolated /follow and live checkBooks deduplicate manga and comic releases,
     assert.deepEqual(calls.sort(), [
       searchUrl("getcomics", "Tide Ledger", "1_2", true),
       searchUrl("nyaa", "Lantern Diary", "3_1", true),
+      searchUrl("nyaa", "Weekly Viz, ShonenJump and MangaPlus Chapter Updates", "3_1", false),
+      searchUrl("nyaa", "Weekly Viz, ShonenJump and MangaPlus Chapter Updates", "3_1", true),
+      searchUrl("nyaa", "Weekly Viz", "3_1", false),
+      searchUrl("nyaa", "Weekly Viz", "3_1", true),
     ]);
 
     // Exact new releases are requested without implying skipped units.
@@ -2534,5 +2538,123 @@ test("isolated late chapter 121 after 30-day expiry reactivates missing acquisit
       ).rows[0].phase,
       "cancelled",
     );
+  });
+});
+
+test("isolated book monitors share one fetch per feed and stay under the durable hourly per-host budget across restart and racing workers", async () => {
+  await withSchema(async (state) => {
+    const shared = {
+      id: "manga:shared-feed",
+      name: "Shared Feed",
+      year: 2026,
+      kind: "manga" as const,
+      aliases: [],
+      released: 1,
+    };
+    await state.tx((db) => state.put(db, shared));
+    for (let i = 1; i <= 10; i++) {
+      await state.pool.query(
+        "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values($1,$2,1,true,'{}','{}',null)",
+        [`telegram:${i}`, shared.id],
+      );
+      await state.pool.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,pack_state) values($1,$2,1,'active','{}',false,true,'{}'::jsonb)",
+        [`telegram:${i}`, shared.id],
+      );
+    }
+    let calls = 0;
+    const http = (async (input: string | URL | Request) => {
+      calls++;
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const q = url.searchParams.get("q") ?? "Shared Feed";
+      return new Response(nyaaFeed([`${q} #1`]), { status: 200 });
+    }) as typeof fetch;
+    const releases = new Releases(state, http);
+    assert.equal(await releases.checkBooks(), 10);
+    assert.equal(calls, 3, "all followers of one title share one bounded feed scan");
+    assert.equal(
+      (
+        await state.pool.query(
+          "select coalesce(sum(used),0)::int n from book_feed_budget where host='nyaa.si' and window_start=date_trunc('hour',now())",
+        )
+      ).rows[0].n,
+      3,
+    );
+  });
+
+  await withSchema(async (state) => {
+    for (let i = 1; i <= 50; i++) {
+      const title = {
+        id: `manga:budget-${String(i).padStart(2, "0")}`,
+        name: `Budget Series ${String(i).padStart(2, "0")}`,
+        year: 2026,
+        kind: "manga" as const,
+        aliases: ["Alias One", "Alias Two"],
+        released: 1,
+      };
+      await state.tx((db) => state.put(db, title));
+      await state.pool.query(
+        "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{}','{}',null)",
+        [title.id],
+      );
+      await state.pool.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,pack_state) values('local',$1,1,'active','{}',false,true,'{}'::jsonb)",
+        [title.id],
+      );
+    }
+    let calls = 0;
+    const http = (async (input: string | URL | Request) => {
+      calls++;
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const q = url.searchParams.get("q") ?? "Budget";
+      return new Response(nyaaFeed([`${q} #1`]), { status: 200 });
+    }) as typeof fetch;
+    const usedThisHour = async () =>
+      (
+        await state.pool.query(
+          "select coalesce(sum(used),0)::int n from book_feed_budget where host='nyaa.si' and window_start=date_trunc('hour',now())",
+        )
+      ).rows[0].n as number;
+    const checkedCount = async () =>
+      (
+        await state.pool.query(
+          "select count(*)::int n from follows where title like 'manga:budget-%' and checked is not null",
+        )
+      ).rows[0].n as number;
+    const releases = new Releases(state, http);
+    const first = await releases.checkBooks();
+    assert.ok(first > 0 && first < 50, `first pass should be budget-limited, got ${first}`);
+    assert.ok(calls <= 60, `worst-case requests per hour per host must be <= 60, got ${calls}`);
+    assert.equal(await usedThisHour(), calls);
+    const checkedAfterFirst = await checkedCount();
+    assert.equal(checkedAfterFirst, first);
+
+    const restarted = new Releases(state, http);
+    const callsBeforeRestart = calls;
+    assert.equal(await restarted.checkBooks(), 0, "restart within the same hour must not burst");
+    assert.equal(calls, callsBeforeRestart);
+    assert.equal(await usedThisHour(), callsBeforeRestart);
+
+    await state.pool.query(
+      "update book_feed_budget set window_start=window_start-interval '1 hour' where host='nyaa.si'",
+    );
+    const callsBeforeRace = calls;
+    const [a, b] = await Promise.all([
+      new Releases(state, http).checkBooks(),
+      new Releases(state, http).checkBooks(),
+    ]);
+    assert.ok(a + b > 0);
+    assert.ok(calls - callsBeforeRace <= 60, "racing workers share the same durable hourly budget");
+    assert.equal(await usedThisHour(), calls - callsBeforeRace);
+
+    let guard = 0;
+    while ((await checkedCount()) < 50 && guard < 10) {
+      guard++;
+      await state.pool.query(
+        "update book_feed_budget set window_start=window_start-interval '1 hour' where host='nyaa.si'",
+      );
+      await new Releases(state, http).checkBooks();
+    }
+    assert.equal(await checkedCount(), 50, "fair rotation eventually checks every monitor");
   });
 });
