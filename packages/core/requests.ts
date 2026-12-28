@@ -1075,6 +1075,7 @@ export class Requests {
     );
     if (!updated.rowCount)
       return { text: "That request is no longer available to restart. Start a new search." };
+    await db.query("update requests set auto_approve=false where id=$1", [offer.request]);
     await db.query(
       "insert into search_log(request,code,detail) values($1,'RESTART','Search restarted from chat.')",
       [offer.request],

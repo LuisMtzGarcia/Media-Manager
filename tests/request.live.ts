@@ -267,6 +267,31 @@ test("cancelled and expired requests offer a restart and keep rejected releases 
   });
 });
 
+test("restarting a cancelled auto-approved request does not keep auto approval", async () => {
+  await withSchema(async (state) => {
+    const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "restart-auto";
+    const ask = (mid: string, text: string) => requests.handle(actor, mid, text);
+    assert.match((await ask("offer", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    const first = await ask("yes", "yes");
+    assert.ok(first.request);
+    await state.pool.query("update requests set auto_approve=true where id=$1", [first.request]);
+    await state.pool.query(
+      "update searches set phase='cancelled',summary='Search cancelled' where request=$1",
+      [first.request],
+    );
+    assert.match((await ask("again-offer", "Download Signal Harbor issue 1")).text, /Signal Harbor/);
+    assert.match((await ask("again-yes", "yes")).text, /cancelled/i);
+    const restarted = await ask("again-confirm", "yes");
+    assert.equal(restarted.request, first.request);
+    assert.match(restarted.text, /searching/i);
+    const row = (
+      await state.pool.query("select auto_approve from requests where id=$1", [first.request])
+    ).rows[0];
+    assert.equal(row.auto_approve, false);
+  });
+});
+
 test("ordinary phrases and polite confirmations work without clearing offers", async () => {
   await withSchema(async (state) => {
     const requests = new Requests(state, undefined, undefined, { suggest: async () => null });
