@@ -3,8 +3,9 @@ import test from "node:test";
 import { State } from "../packages/core/state";
 import { Diagnostics } from "../packages/core/diagnostics";
 import { deliverAlerts } from "../packages/core/controls";
+import { markAlertsSeen } from "../apps/manager/chat";
 import { Requests } from "../packages/core/requests";
-import { seedReadinessFixtures } from "./readiness-fixtures";
+import { FIXTURE_IDS, seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
   deliverReplies,
@@ -257,6 +258,84 @@ test("Telegram 403 and 400 send failures stay permanent", async () => {
       assert.equal(row.last_error, "TELEGRAM_HTTP", String(status));
     });
   }
+});
+
+test("Telegram delivery and local display never mark each other's alerts", async () => {
+  await withSchema(async (state) => {
+    const localRequest = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,'{1}') returning id",
+        [FIXTURE_IDS.signalHarbor],
+      )
+    ).rows[0].id;
+    const telegramRequest = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('telegram:42',$1,1,'{1}') returning id",
+        [FIXTURE_IDS.signalHarbor],
+      )
+    ).rows[0].id;
+    await state.pool.query("insert into searches(request) values($1),($2)", [
+      localRequest,
+      telegramRequest,
+    ]);
+    const localAlert = (
+      await state.pool.query(
+        "insert into search_alerts(request,body) values($1,'local-alert') returning id",
+        [localRequest],
+      )
+    ).rows[0].id;
+    const localNotice = (
+      await state.pool.query(
+        "insert into actor_notices(actor,mid,body) values('local','local-notice','local-notice-body') returning id",
+      )
+    ).rows[0].id;
+    await state.pool.query(
+      "insert into search_alerts(request,body) values($1,'telegram-alert')",
+      [telegramRequest],
+    );
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','pending-one',1,'hello',date_trunc('milliseconds',now()))",
+    );
+    const sent: string[] = [];
+    await deliverAlerts(state, async (_actor, body) => {
+      sent.push(body);
+    });
+    assert.ok(sent.includes("telegram-alert"));
+    assert.equal(
+      (
+        await state.pool.query("select sent from search_alerts where id=$1", [localAlert])
+      ).rows[0].sent,
+      null,
+      "Telegram delivery must not mark a local search alert",
+    );
+    assert.equal(
+      (
+        await state.pool.query("select delivered from actor_notices where id=$1", [localNotice])
+      ).rows[0].delivered,
+      null,
+      "Telegram delivery must not mark a local actor notice",
+    );
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','pending-two',2,'later',date_trunc('milliseconds',now()))",
+    );
+    await markAlertsSeen(state, [
+      { kind: "search", id: String(localAlert), body: "local-alert", at: new Date().toISOString() },
+      { kind: "notice", id: String(localNotice), body: "local-notice-body", at: new Date().toISOString() },
+    ]);
+    assert.equal(
+      (
+        await state.pool.query("select state from telegram_outbox where mid='pending-two'")
+      ).rows[0].state,
+      "pending",
+      "local display must not mark a Telegram outbox row",
+    );
+    assert.equal(
+      (
+        await state.pool.query("select sent from search_alerts where id=$1", [localAlert])
+      ).rows[0].sent !== null,
+      true,
+    );
+  });
 });
 
 test("diagnostics reports pending and failed outbox counts without message text or user ids", async () => {
