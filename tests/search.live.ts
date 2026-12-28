@@ -1012,7 +1012,6 @@ test("temporary transfer errors retry with growing minute delays and final error
     assert.deepEqual(stops, [], "slow retry of the only source must not stop it");
     for (const code of [
       "PROVIDER_HTTP_4XX",
-      "BAD_MAGIC_HTML",
       "BAD_MAGIC_NO_LENGTH",
       "BAD_MAGIC_WRONG_TYPE",
       "BAD_MAGIC",
@@ -1032,7 +1031,13 @@ test("temporary transfer errors retry with growing minute delays and final error
       assert.equal(row.reject_source, "auto", code);
       assert.equal(row.step_state, "failed", code);
     }
-    for (const code of ["PROVIDER_HTTP", "INTERRUPTED", "TRANSFER_INTERRUPTED", "PROVIDER_AUTH"]) {
+    for (const code of [
+      "PROVIDER_HTTP",
+      "BAD_MAGIC_HTML",
+      "INTERRUPTED",
+      "TRANSFER_INTERRUPTED",
+      "PROVIDER_AUTH",
+    ]) {
       const seeded = await seed();
       await runWith(seeded, code);
       const row = (
@@ -1369,6 +1374,7 @@ test("transfer failure classification treats network, disk and session failures 
     "STOP_REQUIRED",
     "STALLED",
     "PROVIDER_HTTP",
+    "BAD_MAGIC_HTML",
     "INTERRUPTED",
     "TRANSFER_INTERRUPTED",
   ])
@@ -1388,7 +1394,6 @@ test("transfer failure classification treats network, disk and session failures 
     assert.equal(classifyTransferFailure(code), "retry", code);
   for (const code of [
     "PROVIDER_HTTP_4XX",
-    "BAD_MAGIC_HTML",
     "BAD_MAGIC_NO_LENGTH",
     "BAD_MAGIC_WRONG_TYPE",
     "CHECKSUM",
