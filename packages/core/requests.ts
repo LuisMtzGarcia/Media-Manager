@@ -506,7 +506,7 @@ export class Requests {
       const { title: titleText, scope } = parseComicRequest(text);
       if (scope.invalid) {
         return {
-          text: "No reliable match. Clarify the issue range (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+          text: "No reliable match. Clarify the issue range with one title and one issue or range per message (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
         };
       }
       // Any valid explicit comic intake (title alone included) starts discovery,

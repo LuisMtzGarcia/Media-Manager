@@ -159,6 +159,39 @@ test("scope parsing: # syntax, ranges, year, polite comicbook, decimals", () => 
   });
 });
 
+test("scope parsing: combined, reversed and bare ranges ask instead of narrowing", () => {
+  const scope = (s: string) => intakeScope("Download Harbor Signal comic " + s);
+  for (const s of [
+    "#2, #3",
+    "#2-4 and #7",
+    "#2-4, #7",
+    "#114-154 plus Annual 2001",
+    "issue 2 & annual 1",
+  ])
+    assert.deepEqual(
+      { ...scope(s), year: undefined },
+      { kind: "comic", invalid: "extra", year: undefined },
+      s,
+    );
+  for (const s of ["#4-2", "2 to 4", "2-4"])
+    assert.deepEqual(scope(s), { kind: "comic", invalid: "range" }, s);
+  const range = { kind: "comic", issueFrom: 2, issueTo: 4 };
+  for (const s of ["#2-4", "#2 to #4", "issues 2 to 4", "#2–4", "#2—4", "ISSUE 2-4", "#2-4 please"])
+    assert.deepEqual(scope(s), range, s);
+  assert.deepEqual(scope("#2-4 (2013)"), { ...range, year: 2013 });
+  assert.deepEqual(scope("#2 2013"), { kind: "comic", issue: 2, year: 2013 });
+  assert.deepEqual(intakeScope("Download Harbor Signal #2 comic book"), { kind: "comic", issue: 2 });
+  for (const t of ["100 Bullets", "2000 AD", "Road to Perdition", "Batman 66"])
+    assert.deepEqual(intakeScope(`Download ${t} comic`), { kind: "comic" }, t);
+});
+test("combined issue request asks for clarification and records nothing", async () => {
+  await withSchema(async (state) => {
+    const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #2-4 and #7")]);
+    await consume(state, bot, new Set(["42"]));
+    assert.match(sends.map((s) => s.body).join("\n"), /one issue or range per message/i);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 0);
+  });
+});
 test("fetchPage with comicIntake key: 3x LAYOUT_CHANGED pauses, no alerts, 4th blocked", async () => {
   await withSchema(async (state) => {
     const row = (
@@ -177,7 +210,9 @@ test("fetchPage with comicIntake key: 3x LAYOUT_CHANGED pauses, no alerts, 4th b
       });
     for (let i = 0; i < 3; i++) await assert.rejects(attempt(), /LAYOUT_CHANGED/);
     const health = (
-      await state.pool.query("select failures,last_error,paused_until from discovery_health where provider='getcomics-rss'")
+      await state.pool.query(
+        "select failures,last_error,paused_until from discovery_health where provider='getcomics-rss'",
+      )
     ).rows[0];
     assert.equal(health.failures, 3);
     assert.equal(health.last_error, "LAYOUT_CHANGED");

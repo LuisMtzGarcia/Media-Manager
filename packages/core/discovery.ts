@@ -533,7 +533,8 @@ export class Discovery {
         );
       } catch (e) {
         record("prowlarr", "directory", failure(e));
-        return [];
+        // One directory failure per search, even when two passes need the list.
+        indexerCache = [];
       }
       return indexerCache;
     };

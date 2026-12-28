@@ -212,6 +212,16 @@ test("authorized compendium grants bind exactly one C4 and two C5 files", async 
             row.release.coverage,
             Array.from({ length: range.last - range.first + 1 }, (_, index) => range.first + index),
           );
+          await state.tx((db) => control(db, "intruder", `/approve ${confirmed.request} ${row.key}`));
+          assert.equal(
+            (
+              await state.pool.query("select accepted from discoveries where request=$1 and key=$2", [
+                confirmed.request,
+                row.key,
+              ])
+            ).rows[0].accepted,
+            false,
+          );
           assert.match(
             await state.tx((db) => control(db, "local", `/approve ${confirmed.request} ${row.key}`)),
             /Approved/i,

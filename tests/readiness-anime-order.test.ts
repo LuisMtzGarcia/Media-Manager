@@ -35,6 +35,7 @@ async function runCollect(opts: {
   prowlarr?: string;
   hashMode?: "magnet" | "none" | "bad";
   failProwlarr?: boolean;
+  failDirectory?: boolean;
 }) {
   const calls: string[] = [];
   const oldKey = process.env.PROWLARR_KEY;
@@ -45,6 +46,7 @@ async function runCollect(opts: {
     const d = new Discovery(fakeState);
     d.fetchPage = async (_req, provider, _url, parse) => {
       calls.push(provider);
+      if (provider === "prowlarr-directory" && opts.failDirectory) throw Error("LAYOUT_CHANGED");
       if (provider === "prowlarr-directory")
         return parse(
           JSON.stringify([
@@ -115,6 +117,14 @@ test("animeMovie: missing hash falls back to direct Nyaa", async () => {
 });
 test("animeMovie: Prowlarr error falls back to direct Nyaa", async () => {
   const { calls } = await runCollect({ failProwlarr: true });
+  assert.ok(
+    calls.some((c) => c.startsWith("nyaa-rss")),
+    calls.join(","),
+  );
+});
+test("animeMovie: a failed indexer directory is fetched once, then direct Nyaa", async () => {
+  const { calls } = await runCollect({ failDirectory: true });
+  assert.equal(calls.filter((c) => c === "prowlarr-directory").length, 1, calls.join(","));
   assert.ok(
     calls.some((c) => c.startsWith("nyaa-rss")),
     calls.join(","),

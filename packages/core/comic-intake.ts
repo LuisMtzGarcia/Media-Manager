@@ -31,23 +31,21 @@ export function parseComicRequest(text: string): { title: string; scope: Record<
   // valid range. Separators are dashes or the word "to", never single t/o.
   // A suffixed single (#2A) is likewise malformed.
   const malformedRange =
-    /(?:\b(?:issues?|no\.?)\s*#?\s*\d+|#\s*\d+)\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+|[A-Za-z])/i.test(
-      text,
-    );
+    /(?:\b(?:issues?|no\.?)\s*#?\s*\d+|#\s*\d+)\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+|[A-Za-z])/i.test(text);
   const malformedSingle =
     /(?:\b(?:issues?|no\.?)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]|#\s*\d+(?:\.\d+)?[A-Za-z])/.test(text) &&
     !/(?:[-–—]|\bto\b)\s*#?\s*\d+/.test(text);
-  const malformed = malformedRange || malformedSingle;
   const range = malformedRange
     ? undefined
     : (text.match(
         /\b(?:issues?|#|no\.?)\s*#?\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i,
       ) ?? text.match(/#\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
-  const single =
-    range || malformed
+  const singleToken =
+    range || malformedRange || malformedSingle
       ? undefined
-      : (text.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+(?:\.\d+)?)(?!\d|\.\d|[A-Za-z])/i)?.[1] ??
-        text.match(/#\s*(\d+(?:\.\d+)?)(?!\d|\.\d|[A-Za-z])/)?.[1]);
+      : (text.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+(?:\.\d+)?)(?!\d|\.\d|[A-Za-z])/i) ??
+        text.match(/#\s*(\d+(?:\.\d+)?)(?!\d|\.\d|[A-Za-z])/));
+  const single = singleToken?.[1];
   const season = text.match(/\bseason\s+(\d+)\b/i)?.[1];
   const title = (p.query || "")
     .replace(/#\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]*)?/gi, "")
@@ -55,14 +53,33 @@ export function parseComicRequest(text: string): { title: string; scope: Record<
     .replace(/\s+((?:18|19|20)\d{2})\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  // One title with one issue or range. Anything left after that token (#2, #3,
+  // #2-4 and #7, #1-5 plus Annual 2001) would be dropped silently, so ask instead.
+  const token = range ?? singleToken;
+  const rest = token
+    ? text
+        .slice((token.index ?? 0) + token[0].length)
+        .replace(/\b(?:comic(?: ?book)?s?|please|season\s+\d+)\b/gi, " ")
+        .replace(/[([]?\b(?:18|19|20)\d{2}\b[)\]]?/, " ")
+    : "";
+  const reversed = !!range && Number(range[1]) > Number(range[2]);
+  const bareRange = !token && /\s\d+\s*(?:[-–—]|to)\s*\d+$/i.test(title);
+  const invalid =
+    malformedRange || reversed || bareRange
+      ? "range"
+      : malformedSingle
+        ? "issue"
+        : /[\p{L}\p{N}#]/u.test(rest)
+          ? "extra"
+          : undefined;
   return {
     title,
     scope: {
       kind: "comic",
       ...(p.year !== undefined ? { year: p.year } : {}),
-      ...(malformed ? { invalid: malformedRange ? "range" : "issue" } : {}),
-      ...(range ? { issueFrom: Number(range[1]), issueTo: Number(range[2]) } : {}),
-      ...(single ? { issue: Number(single) } : {}),
+      ...(invalid ? { invalid } : {}),
+      ...(range && !invalid ? { issueFrom: Number(range[1]), issueTo: Number(range[2]) } : {}),
+      ...(single && !invalid ? { issue: Number(single) } : {}),
       ...(season ? { season: Number(season) } : {}),
     },
   };
