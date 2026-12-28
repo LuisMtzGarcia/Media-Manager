@@ -1193,7 +1193,11 @@ class MemoryDB {
       asset.last_error = code;
       asset.attempts++;
       asset.state =
-        hold || (asset.attempts >= 4 && !["LOW_SPACE", "VOLUME_OFFLINE"].includes(code))
+        hold ||
+        (asset.attempts >= 4 &&
+          !["LOW_SPACE", "VOLUME_OFFLINE", "SCAN_PENDING", "KOMGA_HTTP", "JELLY_HTTP"].includes(
+            code,
+          ))
           ? "held"
           : "retry";
       asset.retry_at = new Date(now.getTime() + 10000 * 2 ** Math.min(asset.attempts - 1, 6));
@@ -2671,4 +2675,63 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   assert.equal(sent.length, 3);
   assert.equal(sent[2].text, "Partial Lanterns (2024) available · 1, 2, 3");
   assert.equal(db.requests[0].notified, true);
+});
+
+test("temporary library scan failures keep retrying instead of holding", { timeout: 30000 }, async (t) => {
+  const files = new Map<string, Buffer>();
+  const { db, state, storage, pipeline } = runtime(t, files);
+  const title: Title = {
+    id: "manga-temporary-scan",
+    name: "Temporary Scan",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+  };
+  await state.tx((client) => state.put(client, title));
+  const book = await generateBook(
+    { ...catalog[1], id: "demo-manga", name: title.name, year: title.year, generated: true },
+    1,
+  );
+  const name = "temporary-scan-c001.cbz";
+  files.set(join(storage.root, "Downloads", "Complete", name), book);
+  const id = "00000000-0000-4000-8000-000000000099";
+  db.assets.push({
+    id,
+    title: title.id,
+    season: 1,
+    unit: 1,
+    state: "queued",
+    attempts: 0,
+    retry_at: db.now,
+    bytes: 0,
+    hash: null,
+    filename: null,
+    report: null,
+    changed: db.now,
+    last_error: null,
+    covered_by: null,
+  });
+  db.sources.push({
+    asset: id,
+    hash: digest(book),
+    source_name: name,
+    size_bytes: String(book.length),
+    evidence: {},
+    volume_number: null,
+    edition_id: null,
+  });
+  pipeline.library.verify = async () => {
+    throw Error("SCAN_PENDING");
+  };
+  for (let i = 0; i < 4; i++) {
+    const asset = db.assetById(id);
+    assert.ok(asset);
+    asset.state = "queued";
+    asset.retry_at = db.now;
+    await assert.rejects(pipeline.process(id), /SCAN_PENDING/);
+  }
+  const asset = db.assetById(id);
+  assert.ok(asset);
+  assert.equal(asset.last_error, "SCAN_PENDING");
+  assert.equal(asset.state, "retry");
 });

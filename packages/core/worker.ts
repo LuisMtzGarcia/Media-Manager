@@ -227,7 +227,7 @@ export class Pipeline {
       ].includes(code);
       if (locked) {
         await db.query(
-          "update assets set last_error=$3,state=case when $2 or (attempts>=4 and $3 not in ('LOW_SPACE','VOLUME_OFFLINE')) then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
+          "update assets set last_error=$3,state=case when $2 or (attempts>=4 and $3 not in ('LOW_SPACE','VOLUME_OFFLINE','SCAN_PENDING','KOMGA_HTTP','JELLY_HTTP')) then 'held' else 'retry' end,attempts=attempts+1,retry_at=now()+interval '10 seconds'*power(2,least(attempts,6)),changed=now() where id=$1 and state<>'available'",
           [id, hold, code],
         );
         await this.state.event(code, id, "pipeline", Date.now() - start);

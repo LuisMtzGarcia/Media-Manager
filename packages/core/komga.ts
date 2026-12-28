@@ -56,29 +56,44 @@ export class Komga implements Library, SeriesArtLibrary {
     timeout = 6000,
   ): Promise<unknown> {
     const headers: Record<string, string> = { Authorization: this.authHeader() };
-    const res = await fetch(BASE + path, {
-      headers,
-      method,
-      body,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeout),
-    });
+    let res: Response;
+    try {
+      res = await fetch(BASE + path, {
+        headers,
+        method,
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch {
+      throw Error("KOMGA_HTTP");
+    }
     if (!res.ok) throw Error("KOMGA_HTTP");
-    if (method === "GET") return res.json();
-    const type = res.headers.get("content-type") ?? "";
-    if (res.status !== 204 && type.includes("json")) return res.json();
-    return undefined;
+    try {
+      if (method === "GET") return await res.json();
+      const type = res.headers.get("content-type") ?? "";
+      if (res.status !== 204 && type.includes("json")) return await res.json();
+      return undefined;
+    } catch {
+      throw Error("KOMGA_HTTP");
+    }
   }
 
   private async binary(path: string, timeout = 15000): Promise<Buffer> {
-    const res = await fetch(BASE + path, {
-      headers: { Authorization: this.authHeader() },
-      method: "GET",
-      redirect: "error",
-      signal: AbortSignal.timeout(timeout),
-    });
-    if (!res.ok) throw Error("KOMGA_HTTP");
-    return Buffer.from(await res.arrayBuffer());
+    const headers = { Authorization: this.authHeader() };
+    try {
+      const res = await fetch(BASE + path, {
+        headers,
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(timeout),
+      });
+      if (!res.ok) throw Error("KOMGA_HTTP");
+      return Buffer.from(await res.arrayBuffer());
+    } catch (error) {
+      if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)) throw error;
+      throw Error("KOMGA_HTTP");
+    }
   }
 
   private async libraries() {
