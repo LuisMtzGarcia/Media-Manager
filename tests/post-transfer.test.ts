@@ -113,6 +113,8 @@ type PostRow = {
   changed: number;
   measured_at: number | null;
   handed_at: number | null;
+  next_attempt_at?: number | null;
+  subtitle_probe?: string | null;
 };
 type SourceRow = {
   asset: string;
@@ -126,6 +128,10 @@ type SourceRow = {
 
 class MemoryDB {
   clock = 0;
+  time = 1_000_000;
+  advance(ms: number) {
+    this.time += ms;
+  }
   titles = new Map<string, Title & { retired?: boolean; generated?: boolean }>();
   requests = new Map<string, RequestRow>();
   searches = new Map<string, SearchRow>();
@@ -322,6 +328,7 @@ class MemoryDB {
       post_revision: pt?.revision ?? null,
       post_request: pt?.request ?? null,
       post_key: pt?.key ?? null,
+      post_subtitle_probe: pt?.subtitle_probe ?? null,
     };
   }
   query = async (sqlText: string, params: unknown[] = []) => {
@@ -1014,6 +1021,8 @@ class MemoryDB {
           changed: this.tick(),
           measured_at: null,
           handed_at: null,
+          next_attempt_at: null,
+          subtitle_probe: null,
         });
       }
       return this.ok([], 1);
@@ -1083,7 +1092,54 @@ class MemoryDB {
         changed: this.tick(),
         measured_at: null,
         handed_at: null,
+        next_attempt_at: null,
+        subtitle_probe: null,
       });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set revision=$2,state='pending'")) {
+      const row = this.post.get(String(params[0]));
+      if (
+        !row ||
+        row.request !== params[2] ||
+        row.key !== params[3] ||
+        ["handed", "stopped"].includes(row.state)
+      )
+        return this.ok([], 0);
+      Object.assign(row, {
+        revision: Number(params[1]),
+        state: "pending",
+        path: null,
+        file_index: null,
+        bytes: null,
+        hash: null,
+        evidence: null,
+        error: null,
+        attempts: 0,
+        next_attempt_at: null,
+        subtitle_probe: null,
+        changed: this.tick(),
+        measured_at: null,
+        handed_at: null,
+      });
+      return this.ok([], 1);
+    }
+    if (low.startsWith("update post_transfers set subtitle_probe=$2 where asset=$1")) {
+      const row = this.post.get(String(params[0]));
+      if (!row) return this.ok([], 0);
+      row.subtitle_probe = String(params[1]);
+      return this.ok([], 1);
+    }
+    if (
+      low.startsWith(
+        "update post_transfers set next_attempt_at=now(),attempts=0,changed=now() where asset=$1 and state='held'",
+      )
+    ) {
+      const row = this.post.get(String(params[0]));
+      if (!row || row.state !== "held") return this.ok([], 0);
+      row.next_attempt_at = this.time;
+      row.attempts = 0;
+      row.changed = this.tick();
       return this.ok([], 1);
     }
     if (low.startsWith("update post_transfers set path=$2,file_index=$3,bytes=$4,state='working'")) {
@@ -1095,6 +1151,7 @@ class MemoryDB {
         bytes: Number(params[3]),
         state: "working",
         error: null,
+        next_attempt_at: null,
         changed: this.tick(),
       });
       return this.ok([], 1);
@@ -1116,33 +1173,28 @@ class MemoryDB {
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (low.startsWith("update post_transfers set state='held',error=$2,hash=null,evidence=null")) {
+    if (low.startsWith("update post_transfers set state='held',error=$2")) {
       const row = this.post.get(String(params[0]));
       if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
+      const oldAttempts = row.attempts;
       row.state = "held";
       row.error = String(params[1]);
-      row.hash = null;
-      row.evidence = null;
+      if (low.includes("hash=null")) {
+        row.hash = null;
+        row.evidence = null;
+      }
+      row.attempts = oldAttempts + 1;
+      row.next_attempt_at =
+        this.time + Math.min(3_600_000, 30_000 * 2 ** Math.min(oldAttempts, 7));
       row.changed = this.tick();
       return this.ok([], 1);
     }
-    if (
-      low.startsWith(
-        "update post_transfers set state='held',error=$2,changed=now() where asset=$1 and state not in",
-      )
-    ) {
-      const row = this.post.get(String(params[0]));
-      if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
-      row.state = "held";
-      row.error = String(params[1]);
-      row.changed = this.tick();
-      return this.ok([], 1);
-    }
-    if (low.startsWith("update post_transfers set state='handed',error=null,handed_at=now()")) {
+    if (low.startsWith("update post_transfers set state='handed',error=null")) {
       const row = this.post.get(String(params[0]));
       if (!row) return this.ok([], 0);
       row.state = "handed";
       row.error = null;
+      row.next_attempt_at = null;
       row.handed_at = this.tick();
       row.changed = this.tick();
       return this.ok([], 1);
@@ -1156,13 +1208,14 @@ class MemoryDB {
     }
     if (
       low.startsWith(
-        "update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in",
+        "update post_transfers set state='stopped',error=$2,next_attempt_at=null,changed=now() where asset=$1 and state not in",
       )
     ) {
       const row = this.post.get(String(params[0]));
       if (!row || ["handed", "stopped"].includes(row.state)) return this.ok([], 0);
       row.state = "stopped";
       row.error = String(params[1]);
+      row.next_attempt_at = null;
       row.changed = this.tick();
       return this.ok([], 1);
     }
@@ -1199,11 +1252,68 @@ class MemoryDB {
       return this.ok(rows.slice(0, 1));
     }
     if (
+      low.startsWith(
+        "select pt.asset as asset,pt.hash as hash,pt.subtitle_probe as probe from post_transfers pt join acquisition_steps a",
+      )
+    ) {
+      const rows = [];
+      for (const pt of this.post.values()) {
+        if (pt.state !== "held" || !["SUBTITLE_REVIEW", "STALE_EVIDENCE"].includes(pt.error ?? ""))
+          continue;
+        if ((pt.next_attempt_at ?? 0) <= this.time) continue;
+        const step = this.steps.get(pt.asset);
+        if (!step || step.state !== STAGING.staged) continue;
+        rows.push({ asset: pt.asset, hash: pt.hash, probe: pt.subtitle_probe ?? null });
+      }
+      return this.ok(rows);
+    }
+    if (
       low.startsWith("select a.asset as asset,a.request as request,a.key as key,a.revision as revision,")
     ) {
       const one = low.includes("where a.asset=$1");
       const steps = [...this.steps.values()]
-        .filter((step) => (one ? step.asset === params[0] : step.state === STAGING.staged))
+        .filter((step) => {
+          if (one) return step.asset === params[0];
+          if (step.state !== STAGING.staged) return false;
+          const pt = this.post.get(step.asset);
+          if (!pt || pt.state !== "held") return true;
+          if (pt.next_attempt_at == null || pt.next_attempt_at <= this.time) return true;
+          const search = this.searches.get(step.request);
+          const discovery = this.discoveries.get(step.request + "|" + step.key);
+          const req = this.requests.get(step.request);
+          const title = req ? this.titles.get(req.title) : undefined;
+          const release = discovery?.release as Record<string, unknown> | undefined;
+          const identity =
+            release?.issuer && release?.provider
+              ? `${String(release.provider)}/${String(release.issuer)}`
+              : "";
+          const trusted =
+            !!identity &&
+            !!req &&
+            !!title &&
+            this.trusted.has([req.actor, title.kind, identity].join("|"));
+          const extra = !!release?.extra;
+          const rightsRepaired =
+            pt.error === "RIGHTS_REVIEW" &&
+            (discovery?.accepted || (!!search?.enabled && trusted)) &&
+            (!extra || !!discovery?.pack);
+          const selectionRestored =
+            pt.error === "SELECTION_REVIEW" &&
+            (pt.evidence as { selection?: { infoHash?: string } } | null)?.selection?.infoHash ===
+              release?.infoHash;
+          return (
+            pt.revision !== step.revision ||
+            (search ? search.revision !== step.revision : false) ||
+            (search
+              ? ["cancelled", "expired", "complete", "processing"].includes(search.phase)
+              : false) ||
+            (discovery
+              ? discovery.rejected || discovery.decision?.outcome === "reject"
+              : false) ||
+            rightsRepaired ||
+            selectionRestored
+          );
+        })
         .sort((a, b) => {
           const left = this.post.get(a.asset)?.changed ?? a.changed;
           const right = this.post.get(b.asset)?.changed ?? b.changed;
@@ -1469,6 +1579,18 @@ type RuntimeOptions = {
 
 function runtime(t: test.TestContext, options: RuntimeOptions) {
   const inspectCalls: { file: string; tracks: unknown[] }[] = [];
+  const reads = { calls: 0, bytes: 0 };
+  const restoreReaddir = replaceProperty(fspModule, "readdir", (async (path: unknown) => {
+    const prefix = String(path).replace(/[\\/]+$/, "") + "/";
+    return [...options.files.keys()]
+      .filter((key) => key.startsWith(prefix) && !key.slice(prefix.length).includes("/"))
+      .map((key) => ({
+        name: key.slice(prefix.length),
+        isFile: () => true,
+        isDirectory: () => false,
+        isSymbolicLink: () => false,
+      }));
+  }) as unknown as typeof fspModule.readdir);
   const restoreRead = replaceProperty(fspModule, "readFile", (async (
     path: unknown,
     encoding?: unknown,
@@ -1479,6 +1601,23 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
       typeof encoding === "string" ? encoding : (encoding as { encoding?: BufferEncoding })?.encoding;
     return enc ? data.toString(enc as BufferEncoding) : Buffer.from(data);
   }) as typeof fspModule.readFile);
+  const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => {
+    const key = String(path);
+    const data = options.files.get(key) ?? options.files.get(key.replaceAll("\\", "/"));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    const mtimeMs = data.reduce((acc, byte) => (acc * 31 + byte) >>> 0, 7);
+    return {
+      isFile: () => true,
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      nlink: 1,
+      size: data.length,
+      dev: 1,
+      ino: 1,
+      birthtimeMs: 1,
+      mtimeMs,
+    };
+  }) as unknown as typeof fspModule.lstat);
   const restoreStream = replaceProperty(fsModule, "createReadStream", ((path: unknown) => {
     const data = options.files.get(String(path));
     if (!data) {
@@ -1488,7 +1627,13 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
         },
       });
     }
-    return Readable.from([Buffer.from(data)]);
+    return Readable.from(
+      (async function* () {
+        reads.calls++;
+        reads.bytes += data.length;
+        yield Buffer.from(data);
+      })(),
+    );
   }) as unknown as typeof fsModule.createReadStream);
   const defaultReport = () => ({
     action: "preserve",
@@ -1520,12 +1665,17 @@ function runtime(t: test.TestContext, options: RuntimeOptions) {
   t.after(() => {
     restoreInspect();
     restoreStream();
+    restoreLstat();
+    restoreReaddir();
     restoreRead();
   });
   return {
     inspectCalls,
+    reads,
     restoreInspect,
     restoreStream,
+    restoreLstat,
+    restoreReaddir,
     restoreRead,
   };
 }
@@ -1666,6 +1816,7 @@ function fixture(
     stepState?: string;
     offline?: boolean;
     existingFiles?: Map<string, Buffer>;
+    audioLanguage?: string;
   } = {},
 ) {
   const db = new MemoryDB();
@@ -1687,7 +1838,11 @@ function fixture(
       db.steps.get(ASSET)!.progress = 0;
     }
   }
-  const runtimeEnv = runtime(t, { files, report: options.probe });
+  const runtimeEnv = runtime(t, {
+    files,
+    report: options.probe,
+    audioLanguage: options.audioLanguage,
+  });
   const storageEnv = fakeStorage(files);
   if (options.offline) storageEnv.setOffline(true);
   const qbEnv = fakeQb();
@@ -2011,6 +2166,7 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   assert.match(denied, /Staged evidence belongs to another release/);
   assert.equal(discovery.accepted, false);
   assert.equal(changed.db.trusted.size, 0);
+  changed.db.advance(60_000);
   await changed.post.reconcile();
   assert.equal(changed.db.post.get(ASSET)!.error, "SELECTION_REVIEW");
   assert.equal(changed.db.sources.length, 0);
@@ -2091,6 +2247,7 @@ test("stage authorization denies changed hash, revision, identity and pack witho
   assert.equal(identity.db.sources.length, 0);
   assert.equal(identity.storage.copies.length, 0);
   identity.db.discoveries.get(REQ + "|" + KEY)!.release.name = "Synthetic Feature 2021 1080p";
+  identity.db.advance(60_000);
   await identity.post.reconcile();
   assert.equal(identity.db.post.get(ASSET)!.state, "handed");
   assert.equal(identity.db.sources.length, 1);
@@ -2331,6 +2488,7 @@ test("identity, selection and quality failures hold safely and can be repaired",
   // Repairing identity evidence reuses the measured hash and proceeds.
   (wrongYear.db.discoveries.get(REQ + "|" + KEY)!.release as Record<string, unknown>).name =
     "Synthetic Feature 2021 1080p";
+  wrongYear.db.advance(60_000);
   await wrongYear.post.reconcile();
   assert.equal(wrongYear.db.post.get(ASSET)!.state, "handed");
 
@@ -2344,6 +2502,7 @@ test("identity, selection and quality failures hold safely and can be repaired",
   assert.equal(drift.db.sources.length, 0);
   assert.equal(drift.storage.copies.length, 0);
   drift.qb.set([videoFile(), subtitleFile()], "stoppedDL");
+  drift.db.advance(60_000);
   await drift.post.reconcile();
   assert.equal(drift.db.post.get(ASSET)!.state, "handed");
 
@@ -2372,6 +2531,7 @@ test("identity, selection and quality failures hold safely and can be repaired",
   assert.equal(row.hash, MOVIE_HASH);
   assert.equal(failedProbe.db.sources.length, 0);
   failProbe = false;
+  failedProbe.db.advance(60_000);
   await failedProbe.post.reconcile();
   row = failedProbe.db.post.get(ASSET)!;
   assert.equal(row.state, "handed");
@@ -2396,6 +2556,7 @@ test("identity, selection and quality failures hold safely and can be repaired",
   assert.equal(row.evidence, null);
   assert.equal(tampered.db.sources.length, 0);
   addSubtitles(tampered.files, { name: changedHash, sidecarHash: changedHash });
+  tampered.db.advance(60_000);
   await tampered.post.reconcile();
   row = tampered.db.post.get(ASSET)!;
   assert.equal(row.state, "handed");
@@ -2426,6 +2587,7 @@ test("duplicate content and conflicting destinations are held without overwritin
   assert.equal(duplicate.storage.copies.length, 0);
   // Removing the duplicate lets the exact measured evidence continue.
   duplicate.db.assets.delete(other);
+  duplicate.db.advance(60_000);
   await duplicate.post.reconcile();
   assert.equal(duplicate.db.post.get(ASSET)!.state, "handed");
 
@@ -2493,6 +2655,7 @@ test("cancellation, rejection and drive outage are safe through replay and recov
   assert.equal(outage.db.sources.length, 0);
   assert.equal(outage.storage.copies.length, 0);
   outage.storage.setOffline(false);
+  outage.db.advance(60_000);
   await outage.post.reconcile();
   row = outage.db.post.get(ASSET)!;
   assert.equal(row.state, "handed");
@@ -2694,6 +2857,121 @@ test("additive approval during post-transfer is tolerated while cancel, revoke a
     assert.equal(env.db.post.get(ASSET)!.error, expected, command);
     assert.equal(env.db.sources.length, 0, command);
   }
+});
+
+test("held subtitle review does not rehash and another queued item progresses in the same loop", async (t) => {
+  const env = fixture(t, { subtitles: false });
+  env.db.titles.get(TITLE)!.kind = "animeMovie";
+  const REQ2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const ASSET2 = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const TITLE2 = "wikidata:Q900002";
+  const KEY2 = "abcdef012345" + "6789abcdef02";
+  env.db.titles.set(TITLE2, {
+    id: TITLE2,
+    name: "Synthetic Feature",
+    year: 2021,
+    kind: "movie",
+    aliases: [],
+  });
+  env.db.requests.set(REQ2, { id: REQ2, actor: ACTOR, title: TITLE2, season: 1, units: [1] });
+  env.db.searches.set(REQ2, {
+    request: REQ2,
+    phase: "review",
+    attempt: 1,
+    revision: SEARCH_REVISION,
+    changed: 0,
+    expires: Date.now() + 86400000,
+    summary: "Review source",
+    enabled: true,
+  });
+  env.db.assets.set(ASSET2, {
+    id: ASSET2,
+    title: TITLE2,
+    season: 1,
+    unit: 1,
+    state: "needs_source",
+    hash: null,
+  });
+  env.db.discoveries.set(REQ2 + "|" + KEY2, {
+    request: REQ2,
+    key: KEY2,
+    release: structuredClone(env.db.discoveries.get(REQ + "|" + KEY)!.release),
+    decision: { key: KEY2, outcome: "review", reasons: ["needs authorized file manifest"] },
+    attempt: 1,
+    rejected: false,
+    accepted: true,
+    pack: false,
+    priority: 0,
+  });
+  env.db.steps.set(ASSET2, {
+    asset: ASSET2,
+    request: REQ2,
+    key: KEY2,
+    state: STAGING.staged,
+    progress: MOVIE.length,
+    revision: SEARCH_REVISION,
+    error: null,
+    changed: 1,
+    progress_at: 0,
+    failures: 0,
+  });
+  env.db.steps.get(ASSET)!.changed = 0;
+
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "held");
+  assert.equal(env.db.post.get(ASSET)!.error, "SUBTITLE_REVIEW");
+  assert.equal(env.db.post.get(ASSET2)!.state, "handed", env.db.post.get(ASSET2)!.error ?? "no error");
+  assert.equal(env.db.sources.length, 1);
+  const bytes = env.runtime.reads.bytes;
+  const probes = env.runtime.inspectCalls.length;
+  for (let i = 0; i < 20; i++) await env.post.reconcile();
+  assert.equal(env.runtime.reads.bytes, bytes, "held row does not re-read the movie");
+  assert.equal(env.runtime.inspectCalls.length, probes, "held row does not re-probe the movie");
+  assert.equal(env.db.post.get(ASSET)!.attempts, 1);
+  assert.equal(env.db.post.get(ASSET2)!.state, "handed");
+});
+
+test("held rows use durable growing backoff, owner retry and new subtitle evidence recheck promptly", async (t) => {
+  const env = fixture(t, { subtitles: false, audioLanguage: "jpn" });
+  env.db.titles.get(TITLE)!.kind = "animeMovie";
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SUBTITLE_REVIEW");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.next_attempt_at, env.db.time + 30_000);
+  const bytes = env.runtime.reads.bytes;
+  const probes = env.runtime.inspectCalls.length;
+  for (let i = 0; i < 10; i++) await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.attempts, 1);
+  assert.equal(env.runtime.reads.bytes, bytes);
+  assert.equal(env.runtime.inspectCalls.length, probes);
+  env.db.advance(30_000);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.attempts, 2);
+  assert.equal(row.next_attempt_at, env.db.time + 60_000);
+  assert.equal(env.runtime.reads.bytes, bytes);
+  env.db.advance(60_000);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.attempts, 3);
+  assert.equal(row.next_attempt_at, env.db.time + 120_000);
+
+  assert.match(await env.db.control(ACTOR, `/retry ${SHORT}`), /Search queued again/);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "SUBTITLE_REVIEW");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.next_attempt_at, env.db.time + 30_000);
+
+  addSubtitles(env.files);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(env.db.sources.length, 1);
 });
 
 test("concurrent reconciliation is serialized and crashed handoff replay is idempotent", async (t) => {

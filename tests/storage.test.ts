@@ -5,7 +5,7 @@ import { join } from "node:path";
 import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
 import { digest } from "../packages/core/state";
-import { Storage } from "../packages/core/storage";
+import { Storage, verifiedFileHash } from "../packages/core/storage";
 
 function replaceProperty<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
   const old = target[key];
@@ -16,11 +16,36 @@ function replaceProperty<T extends object, K extends keyof T>(target: T, key: K,
 function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
   const files = new Map(initial);
   const dirs = new Set<string>();
+  const meta = new Map<string, { mtimeMs: number; ino: number }>();
+  const reads = { calls: 0, bytes: 0 };
   const root = "V:\\MediaManager";
   const stat = (path: string) => {
     const data = files.get(path);
-    if (data) return { isFile: () => true, isSymbolicLink: () => false, isDirectory: () => false, nlink: 1, size: data.length };
-    if (dirs.has(path)) return { isFile: () => false, isSymbolicLink: () => false, isDirectory: () => true, nlink: 1, size: 0 };
+    const extra = meta.get(path) ?? { mtimeMs: 1, ino: 1 };
+    if (data)
+      return {
+        isFile: () => true,
+        isSymbolicLink: () => false,
+        isDirectory: () => false,
+        nlink: 1,
+        size: data.length,
+        dev: 1,
+        ino: extra.ino,
+        birthtimeMs: 1,
+        mtimeMs: extra.mtimeMs,
+      };
+    if (dirs.has(path))
+      return {
+        isFile: () => false,
+        isSymbolicLink: () => false,
+        isDirectory: () => true,
+        nlink: 1,
+        size: 0,
+        dev: 1,
+        ino: extra.ino,
+        birthtimeMs: 1,
+        mtimeMs: extra.mtimeMs,
+      };
     throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
   };
   const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => stat(String(path))) as typeof fspModule.lstat);
@@ -47,7 +72,14 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
         },
       });
     }
-    return Readable.from([Buffer.from(data.subarray(options?.start ?? 0))]);
+    return Readable.from(
+      (async function* () {
+        const chunk = Buffer.from(data.subarray(options?.start ?? 0));
+        reads.calls++;
+        reads.bytes += chunk.length;
+        yield chunk;
+      })(),
+    );
   }) as unknown as typeof fsModule.createReadStream);
   const storage = new Storage();
   storage.verify = async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 });
@@ -80,7 +112,16 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
     restoreOpen();
     restoreLstat();
   });
-  return { files, storage, root };
+  return {
+    files,
+    storage,
+    root,
+    reads,
+    touch(path: string, patch: { mtimeMs?: number; ino?: number }) {
+      const current = meta.get(path) ?? { mtimeMs: 1, ino: 1 };
+      meta.set(path, { ...current, ...patch });
+    },
+  };
 }
 
 test("publishLarge quarantines a complete corrupt copy partial and retries from the source", async (t) => {
@@ -124,4 +165,29 @@ test("publishLarge quarantines a complete corrupt copy partial and retries from 
   assert.equal(published, targetPath);
   assert.deepEqual(files.get(targetPath), source);
   assert.deepEqual(files.get(sourcePath), source);
+});
+
+test("verifiedFileHash reuses only unchanged size, mtime and identity and forces full verification", async (t) => {
+  const data = Buffer.from("synthetic movie bytes for verified hash reuse");
+  const path = join("V:\\MediaManager", "Downloads", "Complete", "movie.mkv");
+  const { files, reads, touch } = virtualStorage(t, new Map([[path, Buffer.from(data)]]));
+  assert.equal(await verifiedFileHash(path), digest(data));
+  assert.equal(reads.bytes, data.length);
+  assert.equal(await verifiedFileHash(path), digest(data));
+  assert.equal(reads.bytes, data.length, "unchanged file reuses the verified hash");
+  touch(path, { mtimeMs: 2 });
+  assert.equal(await verifiedFileHash(path), digest(data));
+  assert.equal(reads.bytes, data.length * 2, "changed mtime forces a full hash");
+  touch(path, { ino: 2 });
+  assert.equal(await verifiedFileHash(path), digest(data));
+  assert.equal(reads.bytes, data.length * 3, "changed identity forces a full hash");
+  files.set(path, Buffer.concat([data, Buffer.from("!")]));
+  assert.equal(await verifiedFileHash(path), digest(Buffer.concat([data, Buffer.from("!")])));
+  assert.equal(reads.bytes, data.length * 3 + data.length + 1, "changed size forces a full hash");
+  assert.equal(await verifiedFileHash(path, true), digest(Buffer.concat([data, Buffer.from("!")])));
+  assert.equal(
+    reads.bytes,
+    data.length * 3 + (data.length + 1) * 2,
+    "forced verification always reads the full file",
+  );
 });

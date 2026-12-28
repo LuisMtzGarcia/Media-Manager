@@ -5,6 +5,47 @@ export async function fileHash(path: string) {
   for await (const chunk of createReadStream(path, { highWaterMark: 1024 ** 2 })) hash.update(chunk);
   return hash.digest("hex");
 }
+type VerifiedHash = { size: number; mtimeMs: number; identity: string; hash: string };
+const verifiedHashes = new Map<string, VerifiedHash>();
+function fileIdentity(st: { dev?: number; ino?: number; birthtimeMs?: number }) {
+  if (!Number.isFinite(st.dev) || !Number.isFinite(st.ino) || !Number.isFinite(st.birthtimeMs))
+    return undefined;
+  return `${st.dev}:${st.ino}:${st.birthtimeMs}`;
+}
+export async function verifiedFileHash(path: string, force = false) {
+  const before = await lstat(path);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw Error("UNSAFE_FILE");
+  const identity = fileIdentity(before);
+  if (!identity) return fileHash(path);
+  const cached = verifiedHashes.get(path);
+  if (
+    !force &&
+    cached &&
+    cached.size === before.size &&
+    cached.mtimeMs === before.mtimeMs &&
+    cached.identity === identity
+  )
+    return cached.hash;
+  const hash = await fileHash(path);
+  const after = await lstat(path);
+  const afterIdentity = fileIdentity(after);
+  if (
+    !afterIdentity ||
+    afterIdentity !== identity ||
+    after.size !== before.size ||
+    after.mtimeMs !== before.mtimeMs
+  )
+    throw Error("CHECKSUM");
+  verifiedHashes.set(path, { size: after.size, mtimeMs: after.mtimeMs, identity: afterIdentity, hash });
+  return hash;
+}
+function rememberVerifiedHash(path: string, hash: string) {
+  return lstat(path).then((st) => {
+    const identity = fileIdentity(st);
+    if (identity && st.isFile() && !st.isSymbolicLink() && st.nlink === 1)
+      verifiedHashes.set(path, { size: st.size, mtimeMs: st.mtimeMs, identity, hash });
+  });
+}
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { lstat, statfs, readFile, mkdir, realpath, open, unlink } from "node:fs/promises";
@@ -122,7 +163,7 @@ export class Storage {
         throw e;
       });
       if (!st) return false;
-      if (!st.isFile() || st.isSymbolicLink() || st.size !== bytes || (await fileHash(path)) !== hash)
+      if (!st.isFile() || st.isSymbolicLink() || st.size !== bytes || (await verifiedFileHash(path)) !== hash)
         throw Error("CONFLICT");
       return true;
     };
@@ -159,6 +200,7 @@ export class Storage {
     }
     if ((await this.dir(parts)) !== dirname(path)) throw Error("UNSAFE_PATH");
     await this.move(tmp, path);
+    await rememberVerifiedHash(path, hash);
     if (!(await valid())) throw Error("CHECKSUM");
     return path;
   }

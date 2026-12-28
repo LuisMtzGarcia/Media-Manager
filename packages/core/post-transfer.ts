@@ -1,4 +1,5 @@
-import { readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { PoolClient } from "pg";
 import { normalize, type Title } from "./catalog";
 import { bind, evidence, type RequiredLanguage, verifiedTracks } from "./intake";
@@ -23,7 +24,7 @@ import {
 } from "./staging";
 import type { Hit } from "./selection";
 import { type State } from "./state";
-import { component, fileHash, Storage } from "./storage";
+import { component, Storage, verifiedFileHash } from "./storage";
 import { QBittorrent } from "./transfer";
 
 export const POST_TRANSFER = {
@@ -85,6 +86,7 @@ type Row = {
   post_revision: number | string | null;
   post_request: string | null;
   post_key: string | null;
+  post_subtitle_probe: string | null;
 };
 
 type SweepRow = {
@@ -116,6 +118,7 @@ type Post = {
   bytes: number | null;
   hash: string | null;
   evidence: Partial<EvidenceDoc> | null;
+  subtitleProbe: string | null;
 };
 
 type Technical = {
@@ -203,7 +206,7 @@ const SELECT_FIELDS = `select a.asset as asset,a.request as request,a.key as key
   pt.state as post_state,pt.path as post_path,pt.file_index as post_index,
   pt.bytes as post_bytes,pt.hash as post_hash,pt.evidence as post_evidence,
   pt.error as post_error,pt.revision as post_revision,pt.request as post_request,
-  pt.key as post_key
+  pt.key as post_key,pt.subtitle_probe as post_subtitle_probe
 from acquisition_steps a
 join searches s on s.request=a.request
 join requests r on r.id=s.request
@@ -212,7 +215,18 @@ join assets ast on ast.id=a.asset
 join discoveries d on d.request=a.request and d.key=a.key
 left join post_transfers pt on pt.asset=a.asset`;
 
-const SELECT_ROWS = `${SELECT_FIELDS} where a.state='prestaged' order by coalesce(pt.changed,a.changed),a.asset limit 25`;
+const SELECT_ROWS = `${SELECT_FIELDS} where a.state='prestaged'
+  and (pt.state is null or pt.state<>'held' or pt.next_attempt_at is null or pt.next_attempt_at<=now()
+    or pt.revision<>a.revision or s.revision<>a.revision
+    or s.phase in ('cancelled','expired','complete','processing')
+    or d.rejected or d.decision->>'outcome'='reject'
+    or (pt.state='held' and pt.error='RIGHTS_REVIEW' and (
+      (d.accepted or (s.enabled and exists(select 1 from trusted_sources ts where ts.actor=r.actor
+        and ts.kind=t.data->>'kind' and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer'))))
+      and (coalesce((d.release->>'extra')::boolean,false)=false or d.pack)))
+    or (pt.state='held' and pt.error='SELECTION_REVIEW'
+      and pt.evidence->'selection'->>'infoHash'=d.release->>'infoHash'))
+  order by coalesce(pt.changed,a.changed),a.asset limit 25`;
 
 const SELECT_ONE = `${SELECT_FIELDS} where a.asset=$1`;
 
@@ -363,6 +377,7 @@ export class PostTransfer {
       bytes: row.post_bytes === null ? null : Number(row.post_bytes),
       hash: row.post_hash,
       evidence: row.post_evidence,
+      subtitleProbe: row.post_subtitle_probe,
     };
   }
 
@@ -595,7 +610,7 @@ export class PostTransfer {
       Number(post.bytes) !== selected.bytes
     ) {
       await this.state.pool.query(
-        "update post_transfers set path=$2,file_index=$3,bytes=$4,state='working',error=null,changed=now() where asset=$1",
+        "update post_transfers set path=$2,file_index=$3,bytes=$4,state='working',error=null,next_attempt_at=null,changed=now() where asset=$1",
         [row.asset, selected.path, selected.index, selected.bytes],
       );
       post.path = selected.path;
@@ -660,7 +675,7 @@ export class PostTransfer {
         throw new HoldError("CHECKSUM", "published copy size differs from recorded evidence");
       let actual: string;
       try {
-        actual = await fileHash(complete.path);
+        actual = await verifiedFileHash(complete.path);
       } catch (e) {
         const code = errorCode(e, "CHECKSUM");
         if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
@@ -726,12 +741,12 @@ export class PostTransfer {
   private async held(asset: string, request: string, code: string, clear = false) {
     if (clear) {
       await this.state.pool.query(
-        "update post_transfers set state='held',error=$2,hash=null,evidence=null,changed=now() where asset=$1 and state not in ('handed','stopped')",
+        "update post_transfers set state='held',error=$2,hash=null,evidence=null,attempts=attempts+1,next_attempt_at=now()+interval '30 seconds'*least(120,power(2,least(attempts,7))),changed=now() where asset=$1 and state not in ('handed','stopped')",
         [asset, code],
       );
     } else {
       await this.state.pool.query(
-        "update post_transfers set state='held',error=$2,changed=now() where asset=$1 and state not in ('handed','stopped')",
+        "update post_transfers set state='held',error=$2,attempts=attempts+1,next_attempt_at=now()+interval '30 seconds'*least(120,power(2,least(attempts,7))),changed=now() where asset=$1 and state not in ('handed','stopped')",
         [asset, code],
       );
     }
@@ -747,7 +762,7 @@ export class PostTransfer {
     subtitleLanguages?: readonly string[],
   ) {
     await this.state.pool.query(
-      "update post_transfers set state='handed',error=null,handed_at=now(),changed=now() where asset=$1",
+      "update post_transfers set state='handed',error=null,next_attempt_at=null,handed_at=now(),changed=now() where asset=$1",
       [asset],
     );
     await this.state.pool.query(
@@ -770,7 +785,7 @@ export class PostTransfer {
   private async stopped(asset: string, code: string, touchStep: boolean) {
     const normalized = /^[A-Z_]{3,40}$/.test(code) ? code : "STOPPED";
     const updated = await this.state.pool.query(
-      "update post_transfers set state='stopped',error=$2,changed=now() where asset=$1 and state not in ('handed','stopped')",
+      "update post_transfers set state='stopped',error=$2,next_attempt_at=null,changed=now() where asset=$1 and state not in ('handed','stopped')",
       [asset, normalized],
     );
     if (updated.rowCount) await dismissPostAlerts(this.state, asset);
@@ -784,7 +799,7 @@ export class PostTransfer {
   private async reset(row: Row, post: Post) {
     await dismissPostAlerts(this.state, row.asset);
     await this.state.pool.query(
-      "update post_transfers set request=$2,key=$3,revision=$4,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,changed=now(),measured_at=null,handed_at=null where asset=$1",
+      "update post_transfers set request=$2,key=$3,revision=$4,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,changed=now(),measured_at=null,handed_at=null where asset=$1",
       [row.asset, row.request, row.key, row.revision],
     );
     Object.assign(post, {
@@ -797,7 +812,60 @@ export class PostTransfer {
       bytes: null,
       hash: null,
       evidence: null,
+      subtitleProbe: null,
     });
+  }
+
+  private async ownerRetry(row: Row, post: Post) {
+    await dismissPostAlerts(this.state, row.asset);
+    const updated = await this.state.tx(async (db) => {
+      const step = await db.query(
+        "update acquisition_steps set revision=$2,changed=now() where asset=$1 and request=$3 and key=$4 and state='prestaged'",
+        [row.asset, row.srevision, row.request, row.key],
+      );
+      if (!step.rowCount) return false;
+      await db.query(
+        "update post_transfers set revision=$2,state='pending',path=null,file_index=null,bytes=null,hash=null,evidence=null,error=null,attempts=0,next_attempt_at=null,subtitle_probe=null,changed=now(),measured_at=null,handed_at=null where asset=$1 and request=$3 and key=$4 and state not in ('handed','stopped')",
+        [row.asset, row.srevision, row.request, row.key],
+      );
+      return true;
+    });
+    if (!updated) throw new HoldError("SEARCH_CHANGED");
+    row.revision = row.srevision;
+    Object.assign(post, {
+      state: POST_TRANSFER.pending,
+      revision: Number(row.srevision),
+      path: null,
+      index: null,
+      bytes: null,
+      hash: null,
+      evidence: null,
+      subtitleProbe: null,
+    });
+  }
+
+  private async subtitleFingerprint() {
+    try {
+      const dir = await this.storage.dir(["Downloads", "Complete"]);
+      const entries = await readdir(dir, { withFileTypes: true });
+      const parts: string[] = [];
+      for (const entry of entries) {
+        if (
+          !entry.isFile() ||
+          !entry.name.endsWith(".json") ||
+          entry.name.length > 120 ||
+          component(entry.name) !== entry.name
+        )
+          continue;
+        const st = await lstat(join(dir, entry.name)).catch(() => null);
+        if (st?.isFile() && !st.isSymbolicLink())
+          parts.push(entry.name + ":" + st.size + ":" + st.mtimeMs);
+      }
+      return parts.sort().join("|").slice(0, 4000);
+    } catch (error) {
+      if (errorCode(error, "") === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
+      return "";
+    }
   }
 
   private async subtitle(hash: string, duration: number, subtitlePreference?: unknown) {
@@ -955,9 +1023,11 @@ export class PostTransfer {
     }
     if (Number(row.revision) !== Number(row.srevision)) {
       // Approval, trust and acquisition refresh the search revision without changing the
-      // exact staged selection. Retry, cancellation, revocation and refreshed discovery
-      // rounds do not qualify.
-      if (!(await this.refreshRevision(row, post))) {
+      // exact staged selection. An explicit owner /retry on a held row resets its durable
+      // backoff and evidence. Cancellation, revocation and refreshed discovery still stop.
+      if (post.state === POST_TRANSFER.held && row.phase === "searching") {
+        await this.ownerRetry(row, post);
+      } else if (!(await this.refreshRevision(row, post))) {
         await this.stopped(row.asset, "SEARCH_CHANGED", true);
         return;
       }
@@ -998,7 +1068,7 @@ export class PostTransfer {
       hash = post.hash;
     } else {
       try {
-        hash = await fileHash(file.path);
+        hash = await verifiedFileHash(file.path);
       } catch (error) {
         const code = errorCode(error, "CHECKSUM");
         if (code === "VOLUME_OFFLINE") throw new HoldError("VOLUME_OFFLINE");
@@ -1122,6 +1192,16 @@ export class PostTransfer {
       evidenceDoc = { ...evidenceDoc, subtitle: subtitle.evidence };
       await this.setEvidence(row.asset, post, evidenceDoc);
     }
+    const probe = await this.subtitleFingerprint();
+    if (probe !== (post.subtitleProbe ?? "")) {
+      await this.state.pool.query("update post_transfers set subtitle_probe=$2 where asset=$1", [
+        row.asset,
+        probe,
+      ]);
+      post.subtitleProbe = probe;
+    }
+    if (subtitle.status === "pending" && row.title_data.kind !== "movie")
+      throw new HoldError("SUBTITLE_REVIEW", subtitle.evidence.detail ?? "subtitle evidence required");
     const pendingSubtitles = subtitle.status === "pending";
     const subtitleSidecar = subtitle.status === "verified" ? subtitle.sidecar : undefined;
 
@@ -1290,7 +1370,31 @@ export class PostTransfer {
     }
   }
 
+  private async releaseSubtitleEvidence() {
+    const rows = (
+      await this.state.pool.query(
+        "select pt.asset as asset,pt.hash as hash,pt.subtitle_probe as probe from post_transfers pt join acquisition_steps a on a.asset=pt.asset where pt.state='held' and pt.error in ('SUBTITLE_REVIEW','STALE_EVIDENCE') and pt.next_attempt_at>now() and a.state='prestaged'",
+      )
+    ).rows as { asset: string; hash: string | null; probe: string | null }[];
+    for (const row of rows) {
+      if (!row.hash || !HEX64.test(row.hash)) continue;
+      let probe: string;
+      try {
+        probe = await this.subtitleFingerprint();
+      } catch {
+        continue;
+      }
+      if (probe !== (row.probe ?? "")) {
+        await this.state.pool.query(
+          "update post_transfers set next_attempt_at=now(),attempts=0,changed=now() where asset=$1 and state='held'",
+          [row.asset],
+        );
+      }
+    }
+  }
+
   async reconcile() {
+    await this.releaseSubtitleEvidence();
     const rows = (await this.state.pool.query(SELECT_ROWS)).rows as Row[];
     for (const candidate of rows) {
       const lock = await this.acquire(candidate.asset);
