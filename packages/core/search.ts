@@ -48,6 +48,8 @@ export type Job = {
   started: Date;
   progress: number;
   state: string;
+  changed?: Date | string;
+  error?: string | null;
 };
 // Previously stored discoveries may predate rejection of zero/unknown-seeded
 // torrents. Keep them out of selection unless a verified grant authorizes them.
@@ -740,6 +742,8 @@ export class Searches {
         started: row.progress_at,
         progress: Number(row.progress),
         state: row.state,
+        changed: row.changed,
+        error: row.error ?? null,
       };
     });
     if (job === "stopped")

@@ -1501,6 +1501,7 @@ test("restart resumes existing metadata and selections without duplicate submiss
   assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
 
   qb.setFiles([video(0, { progress: 0.4, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })]);
+  db.steps.get(ASSET)!.error = "APP_STOPPED";
   qb.setState("stoppedDL");
   await new Staging(db.asState(), storage.storage, qb.qb).reconcile();
   assert.equal(qb.adds.length, 1);
@@ -1518,6 +1519,40 @@ test("restart resumes existing metadata and selections without duplicate submiss
   assert.equal(otherQb.starts, 0);
   assert.equal(crashed.steps.get(ASSET)!.state, STAGING.downloading);
   assert.equal(crashed.steps.get(ASSET)!.progress, 3000);
+});
+
+test("owner-paused staging stays paused without start or failure and resumes on retry", async () => {
+  const db = new MemoryDB();
+  await stageAuthorized(db, "owner-pause-stage");
+  const storage = fakeStorage();
+  const qb = fakeQb(HASH);
+  const staging = new Staging(db.asState(), storage.storage, qb.qb);
+  await staging.reconcile();
+  qb.ready([video(), subtitle()], "stoppedDL");
+  await staging.reconcile();
+  assert.equal(db.steps.get(ASSET)!.state, STAGING.downloading);
+  const starts = qb.starts;
+  qb.setFiles([video(0, { progress: 0.4, priority: 1 }), subtitle(1, { progress: 0, priority: 0 })]);
+  qb.setState("stoppedDL");
+  await staging.reconcile();
+  const step = db.steps.get(ASSET)!;
+  assert.equal(step.state, STAGING.downloading);
+  assert.equal(step.error, "OWNER_PAUSED");
+  assert.equal(qb.starts, starts);
+  assert.equal(step.failures, 0);
+  qb.setState("downloading");
+  await staging.reconcile();
+  assert.equal(step.error, null);
+  assert.equal(step.progress, 2000);
+  qb.setState("stoppedDL");
+  await staging.reconcile();
+  assert.equal(step.error, "OWNER_PAUSED");
+  assert.equal(qb.starts, starts);
+  step.error = "APP_STOPPED";
+  await staging.reconcile();
+  assert.equal(step.state, STAGING.downloading);
+  assert.equal(step.error, null);
+  assert.equal(qb.starts, starts + 1);
 });
 
 test("volume is verified before metadata and before start; offline pauses safely", async () => {

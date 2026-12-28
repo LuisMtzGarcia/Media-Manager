@@ -577,6 +577,15 @@ class MemoryDB {
       }
       return this.ok([], count);
     }
+    if (low.startsWith("update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3")) {
+      let count = 0;
+      for (const step of this.steps.values()) {
+        if (step.request !== String(params[0]) || step.error !== String(params[2])) continue;
+        step.error = String(params[1]);
+        count++;
+      }
+      return this.ok([], count);
+    }
     if (low.startsWith("update discoveries set rejected=true")) {
       const row = this.discoveries.get(String(params[0]) + "|" + String(params[1]));
       if (!row) return this.ok([], 0);

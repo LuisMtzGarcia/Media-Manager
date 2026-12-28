@@ -9,6 +9,24 @@ import { inspectBook } from "./books";
 import { bounded } from "./providers";
 import type { Kind } from "./catalog";
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
+export const APP_STOPPED = "APP_STOPPED";
+export const OWNER_PAUSED = "OWNER_PAUSED";
+export function qbitStoppedByClient(t: unknown) {
+  if (!t || typeof t !== "object") return false;
+  const row = t as Record<string, unknown>;
+  const state = String(row.state ?? "");
+  if (/^(?:error|missingFiles)$/i.test(state)) return true;
+  if (Number(row.error ?? 0) !== 0) return true;
+  if (state === "stoppedUP") {
+    const ratio = Number(row.ratio ?? 0);
+    const maxRatio = Number(row.max_ratio ?? 0);
+    const seeding = Number(row.seeding_time ?? 0);
+    const maxSeeding = Number(row.max_seeding_time ?? 0);
+    if ((maxRatio > 0 && ratio >= maxRatio) || (maxSeeding > 0 && seeding >= maxSeeding))
+      return true;
+  }
+  return false;
+}
 export interface Candidate {
   name: string;
   bytes: number;

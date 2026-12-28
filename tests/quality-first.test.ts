@@ -358,6 +358,15 @@ class MemoryState {
       }
       return this.ok([], count);
     }
+    if (lower.startsWith("update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3")) {
+      let count = 0;
+      for (const step of this.steps.values()) {
+        if (step.request !== String(p[0]) || step.error !== String(p[2])) continue;
+        step.error = String(p[1]);
+        count++;
+      }
+      return this.ok([], count);
+    }
     if (
       lower.startsWith("update discoveries set rejected=true,accepted=false,pack=false") ||
       lower.startsWith("update discoveries set rejected=true where request=$1 and key=$2")

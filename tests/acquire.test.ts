@@ -191,11 +191,18 @@ test("managed torrent checking states stay pending after restart without side ef
     assert.deepEqual(calls, ["managed"]);
   }
 });
-test("owner-paused torrents resume instead of stalling on stale progress", async () => {
+test("owner-paused torrents stay paused without start, stop or retry strikes", async () => {
   const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
   const calls: string[] = [];
+  const updates: { sql: string; params: unknown[] }[] = [];
+  let torrentState = "stoppedDL";
   const state = {
-    pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+    pool: {
+      query: async (sql: string, params: unknown[] = []) => {
+        updates.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+      },
+    },
   } as unknown as State;
   const storage = {
     verify: async () => ({ free: 2 ** 40 }),
@@ -204,18 +211,130 @@ test("owner-paused torrents resume instead of stalling on stale progress", async
   const qb = {
     managed: async () => {
       calls.push("managed");
-      return { t: { state: "stoppedDL" }, files };
+      return { t: { state: torrentState }, files };
     },
     start: async () => {
       calls.push("start");
+      torrentState = "downloading";
     },
     stop: async () => {
       calls.push("stop");
     },
   } as unknown as QBittorrent;
   const acquisition = new Acquisition(state, storage, qb);
-  assert.equal(await acquisition.transfer(torrentJob(), async () => true), "pending");
+  const base = { ...torrentJob(), started: new Date(0), progress: 5, state: "downloading" };
+  assert.equal(await acquisition.transfer(base, async () => true), "pending");
+  assert.deepEqual(calls, ["managed"]);
+  assert.ok(updates.some((entry) => entry.params[1] === "OWNER_PAUSED"));
+  assert.ok(!updates.some((entry) => entry.sql.includes("state=$2")));
+  calls.length = 0;
+  torrentState = "downloading";
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "OWNER_PAUSED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed"]);
+  assert.ok(
+    updates.some(
+      (entry) => entry.sql.includes("state=$2") && entry.params[1] === "downloading",
+    ),
+  );
+  calls.length = 0;
+  torrentState = "stoppedDL";
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "OWNER_PAUSED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed"]);
+  calls.length = 0;
+  assert.equal(
+    await acquisition.transfer({ ...base, error: "APP_STOPPED" }, async () => true),
+    "pending",
+  );
   assert.deepEqual(calls, ["managed", "start"]);
+});
+test("app-stopped and not-yet-started torrents still start after restart", async () => {
+  for (const [jobState, error] of [
+    ["staging", null],
+    ["planned", null],
+    ["downloading", "APP_STOPPED"],
+  ] as const) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const state = {
+      pool: { query: async () => ({ rows: [], rowCount: 1 }) },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t: { state: "stoppedDL" }, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    assert.equal(
+      await acquisition.transfer(
+        { ...torrentJob(), state: jobState, error, started: new Date(0), progress: 5 },
+        async () => true,
+      ),
+      "pending",
+    );
+    assert.deepEqual(calls, ["managed", "start"]);
+  }
+});
+test("qBittorrent self-stopped torrents are not treated as owner pause", async () => {
+  for (const t of [
+    { state: "error", error: 1 },
+    { state: "stoppedDL", error: 1 },
+    { state: "stoppedUP", ratio: 2, max_ratio: 1 },
+  ]) {
+    const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+    const calls: string[] = [];
+    const updates: string[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string) => {
+          updates.push(sql);
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => {
+        calls.push("managed");
+        return { t, files };
+      },
+      start: async () => {
+        calls.push("start");
+      },
+      stop: async () => {
+        calls.push("stop");
+      },
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    await assert.rejects(
+      acquisition.transfer(
+        { ...torrentJob(), started: new Date(0), progress: 5 },
+        async () => true,
+      ),
+      /STALLED/,
+    );
+    assert.deepEqual(calls, ["managed"]);
+    assert.ok(!updates.some((sql) => sql.includes("OWNER_PAUSED")));
+  }
 });
 test("metadata wait and missing files still stall with stale start", async () => {
   const file = { name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0 };
@@ -255,6 +374,17 @@ async function withSyntheticRuntime<T>(
       typeof options === "string" ? options : (options as { encoding?: BufferEncoding })?.encoding;
     return encoding ? data.toString(encoding as BufferEncoding) : Buffer.from(data);
   });
+  const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return {
+      isFile: () => true,
+      isDirectory: () => false,
+      isSymbolicLink: () => false,
+      size: data.length,
+      nlink: 1,
+    };
+  }) as typeof fspModule.lstat);
   const restoreStream = replaceProperty(fsModule, "createReadStream", (path: unknown) => {
     const data = files.get(String(path));
     if (!data) {
@@ -286,6 +416,7 @@ async function withSyntheticRuntime<T>(
   } finally {
     restoreInspect();
     restoreStream();
+    restoreLstat();
     restoreRead();
   }
 }
@@ -778,6 +909,7 @@ function seasonPackJob(rule: ReturnType<typeof manifest>[number]): Job {
     started: new Date(),
     progress: 0,
     state: "downloading",
+    error: "APP_STOPPED",
   };
 }
 
@@ -1044,6 +1176,35 @@ test("season pack acquisition requests only the mapped episode and accumulates e
     assert.equal(await acquisition.transfer(seasonPackJob(rule), async () => true), "pending");
     assert.deepEqual(starts, [[0]]);
   }
+});
+
+test("app stop for season selection records restart marker before stopping", async () => {
+  const hash = "8".repeat(40);
+  const files = seasonPackFiles();
+  files[0] = { ...files[0], priority: 1, progress: 1 };
+  const starts: number[][] = [];
+  const calls: string[] = [];
+  const marks: unknown[][] = [];
+  const acquisition = seasonPackAcquisition("downloading", files, starts, calls, marks);
+  const rule = seasonPackRule(2, 1, files, hash);
+  assert.equal(
+    await acquisition.transfer({ ...seasonPackJob(rule), error: null }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(calls, ["managed", "stop"]);
+  assert.ok(
+    marks.some(
+      ([sql, params]) =>
+        String(sql).includes("set error=$2") &&
+        (params as unknown[])[0] === "asset-season" &&
+        (params as unknown[])[1] === "APP_STOPPED",
+    ),
+  );
+  assert.equal(
+    await acquisition.transfer({ ...seasonPackJob(rule), error: "APP_STOPPED" }, async () => true),
+    "pending",
+  );
+  assert.deepEqual(starts, [[0, 1]]);
 });
 
 test("season pack acquisition rejects missing and ambiguous episodes before selecting files", async () => {

@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
 import {
+  APP_STOPPED,
   authorizedBook,
   accumulatePack,
+  OWNER_PAUSED,
   PixelDrain,
   QBittorrent,
+  qbitStoppedByClient,
   recordedPackSelections,
   rememberPackSelections,
   selectPack,
@@ -129,8 +132,20 @@ export class Acquisition implements Transport {
   }
   private async mark(job: Job, state: string, bytes: number) {
     await this.state.pool.query(
-      "update acquisition_steps set state=$2,changed=now(),progress=$3,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
+      "update acquisition_steps set state=$2,changed=now(),progress=$3,error=null,progress_at=case when $3>progress then now() else progress_at end where asset=$1 and request=$4 and key=$5 and revision=$6 and state not in ('stopped','failed','bound')",
       [job.asset, state, bytes, job.request, job.key, job.revision],
+    );
+  }
+  private async markError(job: Job, code: string) {
+    await this.state.pool.query(
+      "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, code, job.request, job.key, job.revision],
+    );
+  }
+  private async resume(job: Job, bytes: number) {
+    await this.state.pool.query(
+      "update acquisition_steps set state='downloading',changed=now(),progress=$2,error=null,progress_at=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
+      [job.asset, bytes, job.request, job.key, job.revision],
     );
   }
   private async torrent(
@@ -230,14 +245,28 @@ export class Acquisition implements Transport {
       return name;
     }
     if (episodes) await rememberPackSelections(this.state.pool, v.hash, wanted);
-    if (t.state === "stoppedDL" || t.state === "stoppedUP") {
-      if (!(await active())) throw Error("SEARCH_CHANGED");
-      if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
+    const stopped = t.state === "stoppedDL" || t.state === "stoppedUP";
+    const resumed = job.error === OWNER_PAUSED;
+    if (stopped) {
+      if (qbitStoppedByClient(t)) throw Error("STALLED");
+      const appStartable =
+        job.error === APP_STOPPED ||
+        job.state === "planned" ||
+        (job.state === "staging" && files.length > 0);
+      if (appStartable) {
+        if (!(await active())) throw Error("SEARCH_CHANGED");
+        if ((await this.qb.start(this.storage, v.hash, wanted, active)) === "pending") return;
+      } else {
+        if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
+        return;
+      }
     } else {
-      if (stalled(bytes, job.progress, job.started)) throw Error("STALLED");
+      if (resumed) await this.resume(job, bytes);
+      if (!resumed && stalled(bytes, job.progress, job.started)) throw Error("STALLED");
       if (!confirmed) {
         if (!episodes) throw Error("SELECTION_NOT_CONFIRMED");
         if (!(await active())) throw Error("SEARCH_CHANGED");
+        await this.markError(job, APP_STOPPED);
         await this.stopHash(v.hash);
         return;
       }

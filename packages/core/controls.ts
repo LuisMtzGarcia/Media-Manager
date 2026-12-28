@@ -11,21 +11,28 @@ import {
 } from "./selection";
 import type { State } from "./state";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
+import { APP_STOPPED, OWNER_PAUSED } from "./transfer";
 
 export const instructions =
   "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
 export const command =
   /^\/(searches|results|history|why|template|approve|trust|revoke|pack|reject|retry|cancel|acquire|unacquire|stage|providers|collection)(?:\s|$)/i;
 
+function stepError(error: string | null | undefined) {
+  return error === OWNER_PAUSED
+    ? "Paused in qBittorrent. Resume it there or use /retry."
+    : error;
+}
 function stagingProgress(row: { state: string; progress: unknown; error?: string | null }) {
   const bytes = Number(row.progress);
+  const error = stepError(row.error);
   return (
     "Progress: " +
     row.state +
     " · " +
     (Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0) +
     " bytes" +
-    (row.error ? " · " + row.error : "")
+    (error ? " · " + error : "")
   );
 }
 const stagingNotice =
@@ -497,7 +504,9 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     return [
       s.name + " · " + s.phase + (s.enabled ? " · acquisition enabled" : " · discovery only"),
       s.summary,
-      ...steps.rows.map((a) => [a.state, a.progress + " bytes", a.error].filter(Boolean).join(" · ")),
+      ...steps.rows.map((a) =>
+        [a.state, a.progress + " bytes", stepError(a.error)].filter(Boolean).join(" · "),
+      ),
       ...result.rows.map((r) => describe(r)),
     ].join("\n");
   }
@@ -529,6 +538,10 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await db.query(
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
+    );
+    await db.query(
+      "update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3",
+      [request, APP_STOPPED, OWNER_PAUSED],
     );
     return refresh("Search queued again.", true);
   }

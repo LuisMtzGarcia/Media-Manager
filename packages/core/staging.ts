@@ -1,7 +1,10 @@
 import { capacity, component, Storage } from "./storage";
 import {
+  APP_STOPPED,
   explicitPackSelection,
+  OWNER_PAUSED,
   QBittorrent,
+  qbitStoppedByClient,
   recordedPackSelections,
   rememberPackSelections,
 } from "./transfer";
@@ -597,6 +600,11 @@ export class Staging {
         }
       }
       if (STOPPED.has(tstate)) {
+        if (qbitStoppedByClient(existing.t)) throw Error("STALLED");
+        if (!files.length && row.error !== APP_STOPPED) {
+          if (row.error !== OWNER_PAUSED) await this.setActiveError(row, OWNER_PAUSED);
+          return;
+        }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
@@ -639,6 +647,11 @@ export class Staging {
         return;
       }
       if (STOPPED.has(tstate)) {
+        if (qbitStoppedByClient(existing.t)) throw Error("STALLED");
+        if (row.error !== APP_STOPPED) {
+          if (row.error !== OWNER_PAUSED) await this.setActiveError(row, OWNER_PAUSED);
+          return;
+        }
         if (!(await active())) return this.stopManaged(row, "SEARCH_CHANGED");
         const disk = await this.storage.verify();
         capacity(disk.free, totalSize * 2);
