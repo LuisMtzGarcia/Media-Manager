@@ -54,7 +54,8 @@ const BENIGN_SIDE =
   /\.(?:txt|nfo|sfv|md5|sha1|sha256|url|m3u|cue|log|jpe?g|png|webp|gif|bmp|avif|tiff?|ttf|otf|woff2?|mka|flac|mp3|m4a|aac|ogg|opus|wav)$/i;
 const SIDE_MARKER =
   /\b(?:trailer|teaser|featurette|sample|recap|bonus\s+only|deleted\s+scenes|behind\s+the\s+scenes|making\s+of)\b/i;
-const SIDE_FOLDER = /^(?:extras?|bonus|specials?|featurettes?)$/i;
+const SIDE_FOLDER =
+  /^(?:extras?|bonus(?:es)?|specials?|featurettes?|special features|bonus features|extra features|bonus material|bonusmaterial|sondermaterial|extras? (?:&|and|y) bonus|contenido extra|material extra|contenidos especiales|suppléments?|supplements?|contenuti speciali|materiali extra|bônus|дополнительные материалы|бонусы|特典(?:映像)?|花絮|특별 영상|보너스|interviews?|trailers?|samples?)$/i;
 const EPISODE_TOKEN =
   /(?<![A-Za-z0-9])(?:S(\d{1,3})E(\d{1,4})|(?:episode|ep|e)[\s._-]*(\d{1,4}))(?![0-9])/gi;
 const EPISODE_RANGE =

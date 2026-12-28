@@ -984,6 +984,31 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     ],
     [[video(0, { name: "Synthetic Feature (2021)/Specials/special.mkv" })], /STAGING_NOT_FEATURE/],
     [[video(0, { name: "Bonus/Extras/feature.mkv" })], /STAGING_NOT_FEATURE/],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Contenido extra/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Suppléments/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Bonusmaterial/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Special Features/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/EXTRAS/Nested/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [
+      [video(0, { name: "Synthetic Feature (2021)/Extras y Bonus/extra.mkv" })],
+      /STAGING_NOT_FEATURE/,
+    ],
+    [[video(0, { name: "Synthetic Feature (2021)/特典/extra.mkv" })], /STAGING_NOT_FEATURE/],
     [[video(), subtitle(1, { name: "payload.bin" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "run.exe" })], /STAGING_UNEXPECTED_FILES/],
     [[video(), subtitle(1, { name: "archive.zip" })], /STAGING_UNEXPECTED_FILES/],
@@ -999,6 +1024,9 @@ test("feature selection accepts one safe video and refuses unsafe or ambiguous m
     "Bonus/Bonus.mkv",
     "The Extras (2005)/The.Extras.2005.mkv",
     "Bonus Track (2023)/Bonus.Track.2023.mkv",
+    "Special (2019)/Special.2019.mkv",
+    "Special/Special.mkv",
+    "Special Features (2020)/Special.Features.2020.mkv",
   ])
     assert.equal(selectFeature([video(0, { name })]).path, name);
   assert.match(stagingUsage, /\/stage ID KEY CONFIRM/);
