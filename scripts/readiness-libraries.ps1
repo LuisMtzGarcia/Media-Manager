@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string] $BundleRoot,
     [ValidateSet('Both', 'Komga', 'Jellyfin')][string] $Library = 'Both',
-    [ValidateSet('Scan', 'Releases', 'Offers', 'Comics', 'Compendiums', 'Video')][string] $Suite = 'Scan'
+    [ValidateSet('Scan', 'Releases', 'Offers', 'Comics', 'Compendiums', 'Video', 'Manga', 'MangaPacks', 'MangaComic')][string] $Suite = 'Scan'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
