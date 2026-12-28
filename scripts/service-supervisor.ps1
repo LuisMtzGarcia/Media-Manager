@@ -2192,6 +2192,39 @@ function Get-ServiceSupervisionStopManagedRole {
     return [pscustomobject]@{ Verified=@($verified); Conflicts=@($conflicts); OwnershipStatus=$ownershipStatus }
 }
 
+function Clear-ServiceSupervisionManagedState {
+    param(
+        [Parameter(Mandatory=$true)][string]$StateFile,
+        [hashtable]$Adapters=@{}
+    )
+    $readState=Get-RecoveryAdapter $Adapters 'ReadState' {
+        param($path)
+        if(!(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{return [IO.File]::ReadAllText($path)}catch{return $null}
+    }
+    $writeState=Get-RecoveryAdapter $Adapters 'WriteState' { param($path,$content) Write-ServiceSupervisionTextFile -Path $path -Text $content }
+    $raw=& $readState $StateFile
+    if([string]::IsNullOrWhiteSpace([string]$raw)){return $false}
+    $state=ConvertFrom-ServiceSupervisionState -Json ([string]$raw)
+    $changed=$false
+    foreach($name in @('api','worker')){
+        $entry=$state.services[$name]
+        if($null -eq $entry){continue}
+        if($null -ne $entry.probation -or [int]$entry.failures -ne 0 -or [int64]$entry.nextAttemptEpochSeconds -ne 0 -or $null -ne $entry.outage){
+            $entry.probation=$null
+            $entry.failures=0
+            $entry.nextAttemptEpochSeconds=[int64]0
+            $entry.outage=$null
+            $changed=$true
+        }
+    }
+    if(-not $changed){return $false}
+    $state.updatedAtEpochSeconds=Get-ServiceSupervisionUtcUnixSeconds
+    $json=ConvertTo-ServiceSupervisionStateJson -State $state
+    & $writeState $StateFile $json
+    return $true
+}
+
 function Invoke-ServiceSupervisionStopManaged {
     [CmdletBinding()]
     param(
@@ -2257,6 +2290,7 @@ function Invoke-ServiceSupervisionStopManaged {
                     }
                 }
             }
+            $stateCleared=Clear-ServiceSupervisionManagedState -StateFile $config.StateFile -Adapters $Adapters
             $status='NotRunning'
             if($stopped.Count -gt 0){$status='Stopped'}
             return [pscustomobject]@{
@@ -2265,6 +2299,7 @@ function Invoke-ServiceSupervisionStopManaged {
                 Stopped=@($stopped)
                 Preserved=@()
                 Ownership=@($ownership)
+                StateCleared=$stateCleared
             }
         }finally{
             & $exitLock $startupLock

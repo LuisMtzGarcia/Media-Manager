@@ -3495,6 +3495,62 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.deepEqual(raw.processes, []);
 });
 
+test("stop-managed clears api and worker probation state so rollback can start the other snapshot", () => {
+  const initialStateRaw = JSON.stringify({
+    schema: "media-manager-service-supervision-v3",
+    updatedAtEpochSeconds: 100,
+    services: {
+      api: {
+        failures: 1,
+        nextAttemptEpochSeconds: 200,
+        probation: { processId: 101, startIdentity: "fixture-start-101", startedAtEpochSeconds: 90 },
+        outage: { startedAtEpochSeconds: 80, reason: "probation failed" },
+        lastRecovery: null,
+      },
+      worker: {
+        failures: 0,
+        nextAttemptEpochSeconds: 0,
+        probation: { processId: 102, startIdentity: "fixture-start-102", startedAtEpochSeconds: 90 },
+        outage: null,
+        lastRecovery: null,
+      },
+      postgres: { failures: 0, nextAttemptEpochSeconds: 0, probation: null, outage: null, lastRecovery: null },
+    },
+    events: [],
+  });
+  const fixture = defaultFixture({
+    pauseInitially: true,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+    ],
+    initialStateRaw,
+  });
+  const body = `
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; stateCleared=[bool]$result.StateCleared; stateRaw=[string]$state.stateText; stateWrites=[int]$state.stateWrites }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    status: string;
+    stateCleared: boolean;
+    stateRaw: string;
+    stateWrites: number;
+  };
+  assert.equal(raw.status, "Stopped");
+  assert.equal(raw.stateCleared, true);
+  assert.equal(raw.stateWrites, 1);
+  const state = JSON.parse(raw.stateRaw) as {
+    services: Record<string, { failures: number; nextAttemptEpochSeconds: number; probation: unknown; outage: unknown }>;
+  };
+  assert.equal(state.services.api.probation, null);
+  assert.equal(state.services.api.failures, 0);
+  assert.equal(state.services.api.nextAttemptEpochSeconds, 0);
+  assert.equal(state.services.api.outage, null);
+  assert.equal(state.services.worker.probation, null);
+  assert.equal(state.services.postgres.probation, null);
+});
+
 test("stop-managed fails when start time cannot be verified and force-stops verified processes when graceful wait expires", () => {
   const missingStart = defaultFixture({
     pauseInitially: true,
