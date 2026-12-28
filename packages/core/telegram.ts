@@ -86,10 +86,8 @@ export function authorizedUpdate(update: Update, ids: Set<string>) {
     return null;
   return { actor: "telegram:" + m.from.id, mid: String(update.update_id), text: m.text };
 }
-const MAX_REPLY_ATTEMPTS = 5;
 export type DeliveryOptions = {
   limit?: number;
-  maxAttempts?: number;
   now?: () => Date;
 };
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
@@ -104,7 +102,6 @@ export async function deliverReplies(
     const row = (await state.pool.query("select now() as now")).rows[0];
     return new Date(row.now);
   };
-  const maxAttempts = Math.max(1, options.maxAttempts ?? MAX_REPLY_ATTEMPTS);
   const limit = Math.min(200, Math.max(1, options.limit ?? 50));
   const at = await now();
   const due = await state.pool.query(
@@ -133,7 +130,11 @@ export async function deliverReplies(
       // Delivery is at-least-once: a crash after send but before the record commit can resend once.
       await bot.send(claimed.actor, claimed.body);
     } catch (error) {
-      const terminal = attempts >= maxAttempts;
+      const permanent =
+        error instanceof Error &&
+        ((error as { permanent?: boolean }).permanent === true ||
+          error.message === "DENIED" ||
+          error.message === "TELEGRAM_CONFIG");
       const code =
         error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)
           ? error.message
@@ -143,18 +144,19 @@ export async function deliverReplies(
         typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0
           ? retryAfter
           : retrySeconds(attempts);
-      const next = new Date((await now()).getTime() + delay * 1000);
+      const current = await now();
+      const next = permanent ? current : new Date(current.getTime() + delay * 1000);
       try {
         await state.tx(async (db) => {
           await db.query(
             "update telegram_outbox set attempts=$2,state=$3,last_error=$4,next_attempt=$5,lease_until=null where id=$1",
-            [id, attempts, terminal ? "failed" : "pending", code, next],
+            [id, attempts, permanent ? "failed" : "pending", code, next],
           );
         });
       } catch {
         log("DELIVERY_FAILED", undefined, "messaging");
       }
-      log(terminal ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
+      log(permanent ? "NOTIFICATION_FAILED" : "DELIVERY_FAILED", undefined, "messaging");
       continue;
     }
     try {

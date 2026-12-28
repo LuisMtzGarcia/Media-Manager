@@ -18,6 +18,7 @@ export const query = z
         "providers",
         "searches",
         "transfers",
+        "telegram",
       ])
       .default("summary"),
     trace: z.uuid().optional(),
@@ -78,6 +79,15 @@ export class Diagnostics {
         return sql(searches, [...page, q.trace ?? null]);
       case "transfers":
         return sql(transfers, [...page, q.trace ?? null]);
+      case "telegram": {
+        const rows = await sql(
+          "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
+        );
+        return {
+          pending: Number(rows[0]?.pending ?? 0),
+          failed: Number(rows[0]?.failed ?? 0),
+        };
+      }
       case "trace":
         if (!q.trace) throw Error("TRACE_REQUIRED");
         return sql(
@@ -110,7 +120,7 @@ export class Diagnostics {
       case "jobs":
         return sql(jobs + "order by changed desc limit $1 offset $2", page);
       default: {
-        const [db, queue, searchQueue, disk, komga, jellyfin, ai] = await Promise.all([
+        const [db, queue, searchQueue, disk, komga, jellyfin, ai, outbox] = await Promise.all([
           sql("select 1")
             .then(() => true)
             .catch(() => false),
@@ -120,7 +130,16 @@ export class Diagnostics {
           probe("http://127.0.0.1:25601/api/v1/claim"),
           probe("http://127.0.0.1:18096/health"),
           probe("http://127.0.0.1:8080/v1/models"),
+          sql(
+            "select count(*) filter (where state='pending')::int pending,count(*) filter (where state='failed')::int failed from telegram_outbox",
+          )
+            .then((rows) => rows[0])
+            .catch(() => ({ pending: 0, failed: 0 })),
         ]);
+        const telegram = {
+          pending: Number(outbox?.pending ?? 0),
+          failed: Number(outbox?.failed ?? 0),
+        };
         const health = {
           db,
           queue,
@@ -129,6 +148,7 @@ export class Diagnostics {
           komga,
           jellyfin,
           ai,
+          telegram,
           uptime: uptime(),
           freeMemory: freemem(),
           memory: totalmem(),
@@ -137,6 +157,7 @@ export class Diagnostics {
         if (!db || q.view === "health") return health;
         return {
           health,
+          telegram,
           providers: await sql(providers, page),
           searches: await sql(searches, [...page, q.trace ?? null]),
           transfers: await sql(transfers, [...page, q.trace ?? null]),

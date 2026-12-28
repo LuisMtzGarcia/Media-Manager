@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { State } from "../packages/core/state";
+import { Diagnostics } from "../packages/core/diagnostics";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import {
   consume,
@@ -57,7 +58,7 @@ function fakeBot(
   return { bot, sends, polls };
 }
 
-test("permanent send failure for one actor never blocks another and reaches terminal failure", async () => {
+test("temporary send failure stays pending with capped growing delays and never blocks another actor", async () => {
   await withSchema(async (state) => {
     const updates = [
       message(1, 42, "status"),
@@ -66,8 +67,6 @@ test("permanent send failure for one actor never blocks another and reaches term
     ];
     const { bot, sends } = fakeBot(updates, { fail: (actor) => actor === "telegram:42" });
     await consume(state, bot, new Set(["42", "43"]));
-
-    // Actor 42's failed send does not block actor 43 or acknowledgement of the offset.
     assert.deepEqual(
       sends.map((s) => s.actor),
       ["telegram:43"],
@@ -86,10 +85,8 @@ test("permanent send failure for one actor never blocks another and reaches term
     assert.equal(row.state, "pending");
     assert.equal(row.attempts, 1);
     assert.equal(row.last_error, "TELEGRAM_HTTP");
-
-    // Retry with exponential backoff until the terminal failure state.
     let previous = new Date(row.next_attempt).getTime();
-    for (let attempt = 2; attempt <= 5; attempt++) {
+    for (let attempt = 2; attempt <= 12; attempt++) {
       const due = new Date(previous);
       await deliverReplies(state, bot, { now: () => due });
       row = (
@@ -99,15 +96,12 @@ test("permanent send failure for one actor never blocks another and reaches term
         )
       ).rows[0];
       assert.equal(row.attempts, attempt);
-      assert.equal(row.state, attempt === 5 ? "failed" : "pending");
+      assert.equal(row.state, "pending");
       const next = new Date(row.next_attempt).getTime();
       assert.ok(next > previous);
+      assert.ok(next - previous <= 3600000);
       previous = next;
     }
-    assert.equal(sends.length, 1);
-
-    // Terminal failure is not retried, and a later authorized actor still succeeds.
-    await deliverReplies(state, bot, { now: () => new Date(previous + 3600000) });
     assert.equal(sends.length, 1);
     const later = fakeBot([message(4, 45, "status")], { fail: (actor) => actor === "telegram:42" });
     await consume(state, later.bot, new Set(["42", "43", "45"]));
@@ -115,6 +109,55 @@ test("permanent send failure for one actor never blocks another and reaches term
       later.sends.map((s) => s.actor),
       ["telegram:45"],
     );
+  });
+});
+
+test("permanent send failure is terminal and not retried", async () => {
+  await withSchema(async (state) => {
+    const updates = [message(1, 42, "status"), message(2, 43, "status")];
+    const bot: Messenger = {
+      async poll(offset) {
+        return updates.filter((u) => u.update_id >= offset);
+      },
+      async send(actor) {
+        if (actor === "telegram:42") throw Error("DENIED");
+      },
+    };
+    await consume(state, bot, new Set(["42", "43"]));
+    let row = (
+      await state.pool.query(
+        "select state,attempts,last_error from telegram_outbox where actor=$1",
+        ["telegram:42"],
+      )
+    ).rows[0];
+    assert.equal(row.state, "failed");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.last_error, "DENIED");
+    await deliverReplies(state, bot, { now: () => new Date(Date.now() + 86400000) });
+    row = (
+      await state.pool.query(
+        "select state,attempts from telegram_outbox where actor=$1",
+        ["telegram:42"],
+      )
+    ).rows[0];
+    assert.equal(row.state, "failed");
+    assert.equal(row.attempts, 1);
+  });
+});
+
+test("diagnostics reports pending and failed outbox counts without message text or user ids", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,state,last_error) values('telegram:42','p',1,'secret pending body','pending',null),('telegram:43','f',2,'secret failed body','failed','DENIED')",
+    );
+    const report = (await new Diagnostics(state).report({ view: "telegram" })) as {
+      pending: number;
+      failed: number;
+    };
+    assert.equal(report.pending, 1);
+    assert.equal(report.failed, 1);
+    const text = JSON.stringify(report);
+    assert.doesNotMatch(text, /secret|telegram:42|telegram:43|pending body|failed body/);
   });
 });
 
