@@ -106,6 +106,11 @@ function Start-RecoveryDetachedProcess {
         if(-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)){$windowsPowerShell='powershell.exe'}
         $brokerCommand=(ConvertTo-DetachedWindowsArgument $windowsPowerShell)+' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File '+(ConvertTo-DetachedWindowsArgument $script:DetachedLaunchBrokerPath)+' -Broker '+(ConvertTo-DetachedWindowsArgument $configPath)
         $brokerId=Start-RecoveryBrokerProcess -CommandLine $brokerCommand -WorkingDirectory $workingDirectory -Environment $Environment
+        $brokerStart=$null
+        try{
+            $brokerItem=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$brokerId) -ErrorAction Stop
+            if($null -ne $brokerItem -and $brokerItem.CreationDate -is [DateTime]){$brokerStart=$brokerItem.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}
+        }catch{}
         $sleepMilliseconds=50
         $waited=0
         while($waited -lt $HandshakeTimeoutMilliseconds -and -not (Test-Path -LiteralPath $handshakePath -PathType Leaf)){
@@ -113,7 +118,15 @@ function Start-RecoveryDetachedProcess {
             $waited+=$sleepMilliseconds
         }
         if(-not (Test-Path -LiteralPath $handshakePath -PathType Leaf)){
-            try{Stop-Process -Id $brokerId -Force -ErrorAction SilentlyContinue}catch{}
+            try{
+                $current=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$brokerId) -ErrorAction SilentlyContinue
+                if($null -ne $current -and $current.CreationDate -is [DateTime] -and -not [string]::IsNullOrWhiteSpace($brokerStart)){
+                    $actual=$current.CreationDate.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)
+                    if($actual -ceq $brokerStart -and ([string]$current.CommandLine).IndexOf($configPath,[StringComparison]::OrdinalIgnoreCase) -ge 0){
+                        Stop-Process -Id ([int]$brokerId) -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }catch{}
             throw "Detached process handshake timed out after $HandshakeTimeoutMilliseconds ms"
         }
         $raw=[IO.File]::ReadAllText($handshakePath)

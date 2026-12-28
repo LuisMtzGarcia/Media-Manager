@@ -16,6 +16,8 @@ import test from "node:test";
 import {
   cleanupProcessesByMarker,
   findProcessesByMarker,
+  getProcessStartIdentity,
+  killRecordedProcesses,
   registerExitCleanup,
   type RecordedProcess,
 } from "./process-cleanup";
@@ -171,10 +173,9 @@ Start-Sleep -Seconds 60
       assert.equal(existsSync(errorPath), true);
 
       if (launcherPid) {
-        spawnSync("taskkill.exe", ["/PID", String(launcherPid), "/T", "/F"], {
-          encoding: "utf8",
-          windowsHide: true,
-        });
+        const launcherStart = getProcessStartIdentity(launcherPid);
+        if (launcherStart)
+          killRecordedProcesses([{ pid: launcherPid, startIdentity: launcherStart }]);
       }
       await new Promise((resolveDelay) => setTimeout(resolveDelay, 400));
       assert.ok(process.kill(childPid, 0), "detached child should survive launcher tree teardown");
@@ -188,10 +189,9 @@ Start-Sleep -Seconds 60
     } finally {
       if (launcherPid) {
         try {
-          spawnSync("taskkill.exe", ["/PID", String(launcherPid), "/T", "/F"], {
-            encoding: "utf8",
-            windowsHide: true,
-          });
+          const launcherStart = getProcessStartIdentity(launcherPid);
+          if (launcherStart)
+            killRecordedProcesses([{ pid: launcherPid, startIdentity: launcherStart }]);
         } catch {}
       }
       unregisterExitCleanup();

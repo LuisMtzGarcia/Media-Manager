@@ -1176,18 +1176,37 @@ function Stop-RecoveryVerifiedProcessTree {
     if($tree.Count -eq 0){$tree=@([pscustomobject]@{ Id=$ProcessId; ParentId=0; Path=$null; CommandLine=$null; StartIdentity=$rootStart })}
     $captured=@()
     $seen=@{}
+    $starts=@{}
+    $starts[$ProcessId]=$rootStart
+    $captured+=[pscustomobject]@{ Id=$ProcessId; StartIdentity=$rootStart; ParentId=0 }
+    $seen[$ProcessId]=$true
+    $pending=@()
     foreach($item in $tree){
         $id=[int](Get-RecoveryField $item 'Id')
-        if($id -lt 1 -or $seen.ContainsKey($id)){continue}
-        $seen[$id]=$true
+        if($id -lt 1 -or $id -eq $ProcessId -or $seen.ContainsKey($id)){continue}
         $start=[string](& $getStartIdentity $id)
         if([string]::IsNullOrWhiteSpace($start)){$start=[string](Get-RecoveryField $item 'StartIdentity')}
-        if([string]::IsNullOrWhiteSpace($start)){
-            return [pscustomobject]@{ Stopped=$false; Gone=$false; Preserved=$true; Detail="cannot verify start time for process $id"; ProcessId=$ProcessId; TreeIds=@($seen.Keys) }
-        }
-        $captured+=[pscustomobject]@{ Id=$id; StartIdentity=$start; ParentId=[int](Get-RecoveryField $item 'ParentId') }
+        if([string]::IsNullOrWhiteSpace($start)){continue}
+        $pending+=[pscustomobject]@{ Id=$id; StartIdentity=$start; ParentId=[int](Get-RecoveryField $item 'ParentId') }
     }
-    if(-not $seen.ContainsKey($ProcessId)){$captured+=[pscustomobject]@{ Id=$ProcessId; StartIdentity=$rootStart; ParentId=0 }}
+    $progress=$true
+    while($progress){
+        $progress=$false
+        foreach($entry in @($pending)){
+            if($seen.ContainsKey($entry.Id)){continue}
+            if(-not $starts.ContainsKey($entry.ParentId)){continue}
+            $parentStart=[string]$starts[$entry.ParentId]
+            $parentTime=[DateTimeOffset]::MinValue
+            $childTime=[DateTimeOffset]::MinValue
+            if(-not [DateTimeOffset]::TryParse($parentStart,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$parentTime)){continue}
+            if(-not [DateTimeOffset]::TryParse($entry.StartIdentity,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind,[ref]$childTime)){continue}
+            if($childTime -lt $parentTime){continue}
+            $seen[$entry.Id]=$true
+            $starts[$entry.Id]=$entry.StartIdentity
+            $captured+=[pscustomobject]@{ Id=$entry.Id; StartIdentity=$entry.StartIdentity; ParentId=$entry.ParentId }
+            $progress=$true
+        }
+    }
     $isGone={
         param($entry)
         $now=& $getProcess ([int]$entry.Id)
@@ -1276,7 +1295,13 @@ function Get-RecoveryNativeProcessTree {
         if($created -is [DateTime]){$start=$created.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}elseif($null -ne $created){$start=[string]$created}
         $result+=[pscustomobject]@{ Id=$current; ParentId=[int]$item.ParentProcessId; Path=$path; CommandLine=$item.CommandLine; StartIdentity=$start }
         if($byParent.ContainsKey($current)){
-            foreach($child in @($byParent[$current])){$queue.Enqueue([int]$child)}
+            foreach($child in @($byParent[$current])){
+                $childItem=$byId[[int]$child]
+                if($null -eq $childItem){continue}
+                if(-not ($item.CreationDate -is [DateTime]) -or -not ($childItem.CreationDate -is [DateTime])){continue}
+                if($childItem.CreationDate.ToUniversalTime() -lt $item.CreationDate.ToUniversalTime()){continue}
+                $queue.Enqueue([int]$child)
+            }
         }
     }
     return $result
@@ -1287,7 +1312,7 @@ function Request-RecoveryNativeGracefulStop {
     try{
         $taskkill=Join-Path $env:SystemRoot 'System32\taskkill.exe'
         if(Test-Path -LiteralPath $taskkill -PathType Leaf){
-            & $taskkill /PID $ProcessId /T 2>$null | Out-Null
+            & $taskkill /PID $ProcessId 2>$null | Out-Null
         }else{
             Stop-Process -Id $ProcessId -ErrorAction SilentlyContinue
         }

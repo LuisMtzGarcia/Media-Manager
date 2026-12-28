@@ -3816,14 +3816,14 @@ test("stop-managed stops only the verified process tree and preserves unrelated 
     pauseInitially: true,
     gracefulStopSucceeds: false,
     initialProcesses: [
-      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
-      { id: 201, path: memoryNode, commandLine: `"${memoryNode}" child.js` },
-      { id: 202, path: memoryNode, commandLine: `"${memoryNode}" unrelated.js` },
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}`, startIdentity: "2026-01-01T00:00:00.0000000Z" },
+      { id: 201, path: memoryNode, commandLine: `"${memoryNode}" child.js`, startIdentity: "2026-01-01T00:00:05.0000000Z" },
+      { id: 202, path: memoryNode, commandLine: `"${memoryNode}" unrelated.js`, startIdentity: "2026-01-01T00:00:06.0000000Z" },
     ],
   });
   const body = `
 $adapters['GetProcessTree']={ param($processId)
-  if([int]$processId -eq 101){ return @([pscustomobject]@{ Id=101; ParentId=0; StartIdentity='fixture-start-101' }, [pscustomobject]@{ Id=201; ParentId=101; StartIdentity='fixture-start-201' }) }
+  if([int]$processId -eq 101){ return @([pscustomobject]@{ Id=101; ParentId=0; StartIdentity='2026-01-01T00:00:00.0000000Z' }, [pscustomobject]@{ Id=201; ParentId=101; StartIdentity='2026-01-01T00:00:05.0000000Z' }) }
   return @()
 }.GetNewClosure()
 $adapters['RequestGracefulStop']={ param($processId)
@@ -3842,6 +3842,38 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.equal(raw.status, "Stopped");
   assert.deepEqual(raw.actions, ["graceful:101", "stop:201"]);
   assert.deepEqual(raw.processes, [202]);
+});
+
+test("stop-managed preserves a process whose recorded parent PID was reused before it started", () => {
+  const fixture = defaultFixture({
+    pauseInitially: true,
+    gracefulStopSucceeds: false,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}`, startIdentity: "2026-01-01T00:00:10.0000000Z" },
+      { id: 201, path: memoryNode, commandLine: `"${memoryNode}" stale-child.js`, startIdentity: "2026-01-01T00:00:00.0000000Z" },
+    ],
+  });
+  const body = `
+$adapters['GetProcessTree']={ param($processId)
+  if([int]$processId -eq 101){ return @([pscustomobject]@{ Id=101; ParentId=0; StartIdentity='2026-01-01T00:00:10.0000000Z' }, [pscustomobject]@{ Id=201; ParentId=101; StartIdentity='2026-01-01T00:00:00.0000000Z' }) }
+  return @()
+}.GetNewClosure()
+$adapters['RequestGracefulStop']={ param($processId)
+  [void]$state.actions.Add('graceful:'+[int]$processId)
+  if([int]$processId -eq 101){ $state.processes=@($state.processes | Where-Object { [int]$_.Id -ne 101 }) }
+}.GetNewClosure()
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -GracefulStopTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; actions=@($state.actions); processes=@($state.processes | ForEach-Object { [int]$_.Id }) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    status: string;
+    actions: string[];
+    processes: number[];
+  };
+  assert.equal(raw.status, "Stopped");
+  assert.deepEqual(raw.actions, ["graceful:101"]);
+  assert.deepEqual(raw.processes, [201]);
 });
 
 test("explicit snapshot root without a pinned manifest fails closed", () => {
