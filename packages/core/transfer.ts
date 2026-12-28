@@ -191,6 +191,10 @@ export async function resume(
     await res.body?.cancel();
     throw Error("PIXELDRAIN_REDIRECT");
   }
+  if (res.status === 408 || res.status === 425 || res.status >= 500) {
+    await res.body?.cancel();
+    throw Error("PROVIDER_HTTP");
+  }
   if (
     !res.body ||
     (n === 0

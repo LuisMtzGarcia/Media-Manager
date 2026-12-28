@@ -83,21 +83,50 @@ const TEMPORARY_TRANSFER_CODES = new Set([
   "TRANSFER_TIMEOUT",
   "ECONNRESET",
   "ECONNREFUSED",
+  "ECONNABORTED",
   "EAI_AGAIN",
+  "ENOTFOUND",
+  "EPIPE",
+  "ENOSPC",
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "EAGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EHOSTDOWN",
+  "ESTALE",
+  "QBIT_AUTH",
+  "PIXELDRAIN_AUTH",
+  "PROVIDER_AUTH",
+  "TORRENT_MISSING",
+  "STOP_REQUIRED",
+  "STALLED",
 ]);
 export function classifyTransferFailure(code: string): TransferFailureClass {
   if (RETRY_TRANSFER_CODES.has(code)) return "retry";
-  if (TEMPORARY_TRANSFER_CODES.has(code)) return "temporary";
+  if (TEMPORARY_TRANSFER_CODES.has(code) || code.startsWith("UND_ERR_")) return "temporary";
   return "final";
 }
 function transferFailureCode(error: unknown) {
   if (error instanceof Error && /^[A-Z0-9_]{3,40}$/.test(error.message)) return error.message;
+  const direct = (error as { code?: unknown } | null)?.code;
+  if (typeof direct === "string" && /^[A-Z0-9_]{3,40}$/.test(direct)) return direct;
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  if (cause && typeof cause === "object") {
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === "string" && /^[A-Z0-9_]{3,40}$/.test(code)) return code;
+  }
   return failure(error);
 }
 function temporaryRetryDelay(retries: number) {
   if (retries <= 1) return 300;
   if (retries === 2) return 1800;
-  return 7200;
+  return 86400;
 }
 // A requested unit is verified only by its own available hash and matching
 // source row, or (for collection-covered children) by an available parent with

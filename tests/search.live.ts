@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { seedReadinessFixtures } from "./readiness-fixtures";
-import { Searches, type Job, type Transport } from "../packages/core/search";
+import {
+  Searches,
+  classifyTransferFailure,
+  type Job,
+  type Transport,
+} from "../packages/core/search";
 import { Acquisition } from "../packages/core/acquire";
 import { manifest, authorizedHits } from "../packages/core/grants";
 import { fingerprint } from "../packages/core/selection";
@@ -1097,6 +1102,154 @@ test("acquisition reconcile hash ownership includes active staging states", asyn
         .rows[0].state,
       "stopped",
     );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("transfer failure classification treats network, disk and session failures as temporary", () => {
+  for (const code of [
+    "ENOTFOUND",
+    "EPIPE",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_SOCKET",
+    "ENOSPC",
+    "EBUSY",
+    "EPERM",
+    "QBIT_AUTH",
+    "PIXELDRAIN_AUTH",
+    "PROVIDER_AUTH",
+    "TORRENT_MISSING",
+    "STOP_REQUIRED",
+    "STALLED",
+    "PROVIDER_HTTP",
+    "INTERRUPTED",
+    "TRANSFER_INTERRUPTED",
+  ])
+    assert.equal(classifyTransferFailure(code), "temporary", code);
+  for (const code of [
+    "LOW_SPACE",
+    "VOLUME_OFFLINE",
+    "RATE_LIMIT",
+    "PIXELDRAIN_BUDGET",
+    "PIXELDRAIN_QUOTA",
+    "TRANSFER_BUSY",
+    "QBIT_CONFIG",
+    "MEGA_CONFIG",
+  ])
+    assert.equal(classifyTransferFailure(code), "retry", code);
+  for (const code of [
+    "CHECKSUM",
+    "BAD_MANIFEST",
+    "UNSAFE_PATH",
+    "TORRENT_INVALID",
+    "PROVIDER_REFUSED",
+    "QUARANTINED",
+  ])
+    assert.equal(classifyTransferFailure(code), "final", code);
+});
+
+test("a day-long network outage retries without auto-rejecting a good release", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:day-outage",
+      name: "Day Outage",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Day Outage 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "a".repeat(40), index: 0, path: "Day.Outage.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [1] }, [grant])[0];
+    const key = fingerprint(hit);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    const network = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND pixeldrain.com"), {
+        code: "ENOTFOUND",
+      }),
+    });
+    const outage: Transport = {
+      transfer: async () => {
+        throw network;
+      },
+      stop: async () => undefined,
+    };
+    const searches = new Searches(state, outage, undefined, async () => [grant]);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await searches.run(request);
+      const row = (
+        await state.pool.query(
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          [request, key],
+        )
+      ).rows[0];
+      assert.match(row.summary, new RegExp("ENOTFOUND · retry " + attempt));
+      assert.equal(row.rejected, false);
+      assert.equal(row.failures, attempt);
+      assert.notEqual(row.step_state, "failed");
+      if (attempt === 3) assert.ok(row.delay >= 80000, "third delay spans a day: " + row.delay);
+      await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+        request,
+      ]);
+    }
+    const recovered: Transport = {
+      transfer: async () => "pending",
+      stop: async () => undefined,
+    };
+    await new Searches(state, recovered, undefined, async () => [grant]).run(request);
+    const after = (
+      await state.pool.query(
+        "select s.phase,s.summary,d.rejected,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        [request, key],
+      )
+    ).rows[0];
+    assert.equal(after.rejected, false);
+    assert.notEqual(after.step_state, "failed");
+    assert.match(after.summary, /Transfer in progress/);
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");
