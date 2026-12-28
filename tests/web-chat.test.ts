@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { createDecipheriv, createECDH, createHmac, generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  bindHost,
+  isLoopbackHost,
+  originAllowed,
+  parseCookies,
+  RateLimiter,
+  readJsonBody,
+} from "../packages/core/web-security";
+import {
+  formatPairingCode,
+  generatePairingCode,
+  hashToken,
+  normalizePairingCode,
+  sessionCookie,
+  clearSessionCookie,
+} from "../packages/core/web-auth";
+import {
+  encryptWebPush,
+  pushPayload,
+  validSubscription,
+  vapidAuthorization,
+  type VapidKeys,
+} from "../packages/core/web-push";
+
+test("server refuses non-loopback bind addresses", () => {
+  for (const host of ["0.0.0.0", "::", "192.168.1.5", "10.0.0.2", "example.com", ""]) {
+    assert.equal(isLoopbackHost(host), false, host);
+    assert.throws(() => bindHost(host), /WEB_CHAT_LOOPBACK_ONLY/, host);
+  }
+  assert.equal(bindHost("127.0.0.1"), "127.0.0.1");
+  assert.equal(bindHost("::1"), "::1");
+  assert.equal(bindHost("localhost"), "127.0.0.1");
+});
+
+test("pairing codes are high entropy, normalized and stored only as hashes", () => {
+  const code = generatePairingCode();
+  assert.match(code, /^[A-Z2-9]{16}$/);
+  assert.equal(normalizePairingCode(formatPairingCode(code)), code);
+  assert.equal(normalizePairingCode("abcd-efgh"), "ABCDEFGH");
+  assert.notEqual(hashToken(code), code);
+  assert.equal(hashToken(code).length, 64);
+  assert.notEqual(generatePairingCode(), generatePairingCode());
+});
+
+test("session cookie is HttpOnly, Secure, SameSite=Strict and clears", () => {
+  const cookie = sessionCookie("secret-token");
+  assert.match(cookie, /^mm_session=secret-token;/);
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /Secure/);
+  assert.match(cookie, /SameSite=Strict/);
+  assert.match(cookie, /Path=\//);
+  assert.match(clearSessionCookie(), /Max-Age=0/);
+  assert.deepEqual(parseCookies("a=1; mm_session=abc%2Fdef; a=2"), { a: "1", mm_session: "abc/def" });
+});
+
+test("origin checks reject cross-origin and missing-origin state changes", () => {
+  const req = (headers: Record<string, string>) => ({ headers }) as never;
+  const same = req({ host: "127.0.0.1:3220", origin: "http://127.0.0.1:3220" });
+  assert.equal(originAllowed(same, { requireOrigin: true }), true);
+  assert.equal(
+    originAllowed(req({ host: "127.0.0.1:3220", origin: "https://evil.example" }), {
+      requireOrigin: true,
+    }),
+    false,
+  );
+  assert.equal(originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: true }), false);
+  assert.equal(originAllowed(req({ host: "127.0.0.1:3220" }), { requireOrigin: false }), true);
+  assert.equal(
+    originAllowed(
+      req({
+        host: "127.0.0.1:3220",
+        origin: "http://127.0.0.1:3220",
+        "sec-fetch-site": "cross-site",
+      }),
+      { requireOrigin: true },
+    ),
+    false,
+  );
+  assert.equal(
+    originAllowed(req({ host: "pc.tailnet.ts.net", origin: "https://pc.tailnet.ts.net" }), {
+      requireOrigin: true,
+    }),
+    true,
+  );
+  assert.equal(
+    originAllowed(req({ host: "127.0.0.1:3220", origin: "https://pc.tailnet.ts.net" }), {
+      requireOrigin: true,
+      configured: "https://pc.tailnet.ts.net",
+    }),
+    true,
+  );
+});
+
+test("rate limiter bounds attempts and reports retry delay", () => {
+  const limiter = new RateLimiter(3, 60_000);
+  const now = 1_000_000;
+  assert.equal(limiter.check("ip", now).allowed, true);
+  assert.equal(limiter.check("ip", now + 1).allowed, true);
+  assert.equal(limiter.check("ip", now + 2).allowed, true);
+  const blocked = limiter.check("ip", now + 3);
+  assert.equal(blocked.allowed, false);
+  assert.ok(blocked.retryAfter > 0 && blocked.retryAfter <= 60);
+  assert.equal(limiter.check("other", now + 3).allowed, true);
+});
+
+test("body reader enforces JSON content type and size limit", async () => {
+  const request = (body: string, type = "application/json", length?: number) =>
+    ({
+      headers: {
+        "content-type": type,
+        ...(length === undefined ? {} : { "content-length": String(length) }),
+      },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    }) as never;
+  assert.deepEqual(await readJsonBody(request('{"ok":true}')), { ok: true });
+  await assert.rejects(readJsonBody(request("{}", "text/plain")), /unsupported media type/);
+  await assert.rejects(readJsonBody(request("x".repeat(200), "application/json", 200), 100), /too large/);
+  await assert.rejects(readJsonBody(request("{bad")), /invalid request/);
+});
+
+test("push subscriptions require HTTPS and valid key lengths", () => {
+  const ecdh = createECDH("prime256v1");
+  ecdh.generateKeys();
+  const p256dh = ecdh.getPublicKey().toString("base64url");
+  const auth = randomBytes(16).toString("base64url");
+  assert.ok(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh, auth } }));
+  assert.equal(validSubscription({ endpoint: "http://push.example/x", keys: { p256dh, auth } }), undefined);
+  assert.equal(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh: "bad", auth } }), undefined);
+  assert.equal(validSubscription({ endpoint: "https://push.example/x", keys: { p256dh, auth: "bad" } }), undefined);
+});
+
+test("push payload is generic by default and never contains approval links", () => {
+  const generic = JSON.parse(pushPayload(false, "Signal Harbor (2026) available"));
+  assert.equal(generic.body, "Media Manager has an update");
+  assert.doesNotMatch(JSON.stringify(generic), /Signal Harbor|approve|token|https?:/i);
+  const titled = JSON.parse(pushPayload(true, "Signal Harbor (2026) available"));
+  assert.match(titled.body, /Signal Harbor/);
+  assert.equal(titled.url, "/");
+});
+
+test("web push encryption round-trips and VAPID JWT is ES256", () => {
+  const ua = createECDH("prime256v1");
+  ua.generateKeys();
+  const auth = randomBytes(16);
+  const payload = Buffer.from(JSON.stringify({ body: "Media Manager has an update" }));
+  const body = encryptWebPush(payload, {
+    p256dh: ua.getPublicKey().toString("base64url"),
+    auth: auth.toString("base64url"),
+  });
+  const salt = body.subarray(0, 16);
+  const idLength = body[20]!;
+  const asPublic = body.subarray(21, 21 + idLength);
+  const ciphertext = body.subarray(21 + idLength);
+  const shared = ua.computeSecret(asPublic);
+  const hmac = (key: Buffer, data: Buffer) => createHmac("sha256", key).update(data).digest();
+  const prkKey = hmac(auth, shared);
+  const ikm = hmac(
+    prkKey,
+    Buffer.concat([Buffer.from("WebPush: info\0"), ua.getPublicKey(), asPublic, Buffer.from([1])]),
+  );
+  const prk = hmac(salt, ikm);
+  const cek = hmac(prk, Buffer.concat([Buffer.from("Content-Encoding: aes128gcm\0"), Buffer.from([1])])).subarray(0, 16);
+  const nonce = hmac(prk, Buffer.concat([Buffer.from("Content-Encoding: nonce\0"), Buffer.from([1])])).subarray(0, 12);
+  const decipher = createDecipheriv("aes-128-gcm", cek, nonce);
+  decipher.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
+  const plain = Buffer.concat([
+    decipher.update(ciphertext.subarray(0, ciphertext.length - 16)),
+    decipher.final(),
+  ]);
+  assert.equal(plain.at(-1), 2);
+  assert.deepEqual(plain.subarray(0, -1), payload);
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const jwk = pair.publicKey.export({ format: "jwk" }) as { x: string; y: string };
+  const keys: VapidKeys = {
+    publicKey: Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(jwk.x, "base64url"),
+      Buffer.from(jwk.y, "base64url"),
+    ]).toString("base64url"),
+    privateKey: Buffer.from(pair.privateKey.export({ format: "der", type: "pkcs8" })).toString("base64url"),
+    subject: "mailto:owner@localhost.invalid",
+  };
+  const header = vapidAuthorization("https://push.example/x", keys, 1000);
+  const match = header.match(/^vapid t=([^,]+), k=(.+)$/);
+  assert.ok(match);
+  assert.equal(match[2], keys.publicKey);
+  const [h, p, s] = match[1]!.split(".");
+  assert.deepEqual(JSON.parse(Buffer.from(h!, "base64url").toString()), { typ: "JWT", alg: "ES256" });
+  const claims = JSON.parse(Buffer.from(p!, "base64url").toString());
+  assert.equal(claims.aud, "https://push.example");
+  assert.equal(claims.exp, 1000 + 12 * 3600);
+  assert.equal(
+    verify(
+      "sha256",
+      Buffer.from(`${h}.${p}`),
+      { key: pair.publicKey, dsaEncoding: "ieee-p1363" },
+      Buffer.from(s!, "base64url"),
+    ),
+    true,
+  );
+});
+
+test("page shell has no inline script or inline handlers and renders text safely", () => {
+  const html = readFileSync("apps/manager/web/index.html", "utf8");
+  const scripts = [...html.matchAll(/<script\b[^>]*>/gi)].map((m) => m[0]);
+  assert.ok(scripts.length > 0);
+  assert.ok(scripts.every((tag) => /\bsrc=/.test(tag)), "all scripts must be external");
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
+  assert.doesNotMatch(html, /style\s*=/i);
+  const app = readFileSync("apps/manager/web/app.js", "utf8");
+  const render = readFileSync("apps/manager/web/render.js", "utf8");
+  assert.doesNotMatch(app, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  assert.doesNotMatch(render, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  assert.match(render, /textContent/);
+});

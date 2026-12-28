@@ -12,9 +12,9 @@ const root = path.resolve(__dirname, "..");
 const tools = path.resolve(opt("--tools"));
 const keep = args.includes("--keep");
 const tests = (opt("--tests") ? opt("--tests").split(",") : [
-  "dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js", "dist/tests/comic-intake.isolated.js", "dist/tests/comic-intake-auto.isolated.js",
+  "dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js", "dist/tests/comic-intake.isolated.js", "dist/tests/comic-intake-auto.isolated.js", "dist/tests/web-chat.isolated.js",
 ]).filter(Boolean);
-const allowed = new Set(["dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js", "dist/tests/comic-intake.isolated.js", "dist/tests/comic-intake-auto.isolated.js"]);
+const allowed = new Set(["dist/tests/search.live.js", "dist/tests/telegram.persistence.isolated.js", "dist/tests/request.live.js", "dist/tests/comic-intake.isolated.js", "dist/tests/comic-intake-auto.isolated.js", "dist/tests/web-chat.isolated.js"]);
 for (const t of tests) if (!allowed.has(t)) throw Error("READINESS_TEST_NOT_ALLOWLISTED");
 for (const f of ["initdb.exe", "pg_ctl.exe"]) if (!fs.existsSync(path.join(tools, "pgsql", "bin", f))) throw Error("READINESS_TOOLS_MISSING");
 const bin = path.join(tools, "pgsql", "bin");
