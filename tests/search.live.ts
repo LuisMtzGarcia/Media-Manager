@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { PoolClient } from "pg";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
 import { seedReadinessFixtures } from "./readiness-fixtures";
@@ -10,6 +11,7 @@ import {
   type Transport,
 } from "../packages/core/search";
 import { Acquisition } from "../packages/core/acquire";
+import { control } from "../packages/core/controls";
 import { manifest, authorizedHits } from "../packages/core/grants";
 import { fingerprint } from "../packages/core/selection";
 import type { Title } from "../packages/core/catalog";
@@ -958,69 +960,51 @@ test("temporary transfer errors retry with growing minute delays and final error
       );
     };
     const temporary = await seed();
-    await runWith(temporary, "PROVIDER_HTTP_5XX");
-    const first = (
-      await state.pool.query(
-        "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
-        [temporary.request, temporary.key],
-      )
-    ).rows[0];
-    assert.equal(first.phase, "transferring");
-    assert.match(first.summary, /retry 1/);
-    assert.ok(first.delay >= 240, "delay should be minutes: " + first.delay);
-    assert.equal(first.rejected, false);
-    assert.equal(first.failures, 1);
-    assert.notEqual(first.step_state, "failed");
-    for (const [attempt, minDelay] of [
-      [2, 1500],
-      [3, 6000],
-    ] as const) {
+    const expectedDelays = [300, 600, 1200, 2400, 4800, 9600, 14400, 14400];
+    for (let attempt = 1; attempt <= expectedDelays.length; attempt++) {
       await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
         temporary.request,
       ]);
       await runWith(temporary, "PROVIDER_HTTP_5XX");
       const row = (
         await state.pool.query(
-          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,d.priority,a.failures,a.error,a.state step_state,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
           [temporary.request, temporary.key],
         )
       ).rows[0];
-      assert.match(row.summary, new RegExp("retry " + attempt));
-      assert.ok(row.delay >= minDelay, "delay should grow: " + row.delay);
-      assert.equal(row.rejected, false);
-      assert.equal(row.failures, attempt);
+      assert.equal(row.phase, "transferring");
+      assert.equal(row.rejected, false, String(attempt));
+      assert.equal(row.failures, attempt, String(attempt));
+      assert.notEqual(row.step_state, "failed", String(attempt));
+      assert.ok(
+        row.delay >= expectedDelays[attempt - 1] - 10 &&
+          row.delay <= expectedDelays[attempt - 1] + 2,
+        "attempt " + attempt + " delay " + row.delay,
+      );
+      if (attempt < expectedDelays.length) {
+        assert.match(row.summary, new RegExp("retry " + attempt));
+        assert.equal(row.priority, 0);
+        assert.equal(row.alerts, 0);
+      } else {
+        assert.equal(row.error, "PROVIDER_TEMPORARY");
+        assert.equal(row.priority, 1000);
+        assert.match(row.summary, /temporarily unavailable/i);
+        assert.equal(row.alerts, 1);
+      }
     }
-    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
-      temporary.request,
-    ]);
-    await runWith(temporary, "PROVIDER_HTTP_5XX");
-    const exhausted = (
-      await state.pool.query(
-        "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.reject_source,d.priority,a.failures,a.error,a.state step_state,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
-        [temporary.request, temporary.key],
-      )
-    ).rows[0];
-    assert.equal(exhausted.rejected, false);
-    assert.equal(exhausted.reject_source, null);
-    assert.notEqual(exhausted.step_state, "failed");
-    assert.equal(exhausted.failures, 4);
-    assert.equal(exhausted.error, "PROVIDER_TEMPORARY");
-    assert.equal(exhausted.priority, 1000);
-    assert.match(exhausted.summary, /temporarily unavailable/i);
-    assert.ok(exhausted.delay >= 86000, "slow retry: " + exhausted.delay);
-    assert.equal(exhausted.alerts, 1);
     await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
       temporary.request,
     ]);
     await runWith(temporary, "PROVIDER_HTTP_5XX");
     const repeated = (
       await state.pool.query(
-        "select d.rejected,a.error,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        "select d.rejected,d.priority,a.error,(select count(*)::int from search_alerts where request=s.request) alerts from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
         [temporary.request, temporary.key],
       )
     ).rows[0];
     assert.equal(repeated.rejected, false);
     assert.equal(repeated.error, "PROVIDER_TEMPORARY");
+    assert.equal(repeated.priority, 1000);
     assert.equal(repeated.alerts, 1, "owner is told once");
     for (const code of [
       "PROVIDER_HTTP_4XX",
@@ -1044,7 +1028,7 @@ test("temporary transfer errors retry with growing minute delays and final error
       assert.equal(row.reject_source, "auto", code);
       assert.equal(row.step_state, "failed", code);
     }
-    for (const code of ["PROVIDER_HTTP", "INTERRUPTED", "TRANSFER_INTERRUPTED"]) {
+    for (const code of ["PROVIDER_HTTP", "INTERRUPTED", "TRANSFER_INTERRUPTED", "PROVIDER_AUTH"]) {
       const seeded = await seed();
       await runWith(seeded, code);
       const row = (
@@ -1054,7 +1038,7 @@ test("temporary transfer errors retry with growing minute delays and final error
         )
       ).rows[0];
       assert.match(row.summary, /retry 1/, code);
-      assert.ok(row.delay >= 240, code + " delay " + row.delay);
+      assert.ok(row.delay >= 290, code + " delay " + row.delay);
       assert.equal(row.rejected, false, code);
       assert.equal(row.failures, 1, code);
     }
@@ -1482,25 +1466,35 @@ test("a day-long network outage retries without auto-rejecting a good release", 
       stop: async () => undefined,
     };
     const searches = new Searches(state, outage, undefined, async () => [grant]);
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    const expectedDelays = [300, 600, 1200, 2400, 4800, 9600, 14400, 14400];
+    for (let attempt = 1; attempt <= expectedDelays.length; attempt++) {
       await searches.run(request);
       const row = (
         await state.pool.query(
-          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,a.failures,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+          "select s.summary,extract(epoch from s.due-now())::int delay,d.rejected,d.priority,a.failures,a.error,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
           [request, key],
         )
       ).rows[0];
-      assert.match(row.summary, new RegExp("ENOTFOUND · retry " + attempt));
       assert.equal(row.rejected, false);
       assert.equal(row.failures, attempt);
       assert.notEqual(row.step_state, "failed");
-      if (attempt === 3) assert.ok(row.delay >= 80000, "third delay spans a day: " + row.delay);
+      assert.ok(
+        row.delay >= expectedDelays[attempt - 1] - 10 &&
+          row.delay <= expectedDelays[attempt - 1] + 2,
+        "attempt " + attempt + " delay " + row.delay,
+      );
+      if (attempt < expectedDelays.length) assert.match(row.summary, new RegExp("ENOTFOUND · retry " + attempt));
+      else {
+        assert.equal(row.error, "PROVIDER_TEMPORARY");
+        assert.equal(row.priority, 1000);
+        assert.match(row.summary, /temporarily unavailable/i);
+      }
       await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
         request,
       ]);
     }
     const recovered: Transport = {
-      transfer: async () => "pending",
+      transfer: async () => "bound",
       stop: async () => undefined,
     };
     await new Searches(state, recovered, undefined, async () => [grant]).run(request);
@@ -1512,7 +1506,114 @@ test("a day-long network outage retries without auto-rejecting a good release", 
     ).rows[0];
     assert.equal(after.rejected, false);
     assert.notEqual(after.step_state, "failed");
-    assert.match(after.summary, /Transfer in progress/);
+    assert.match(after.summary, /Verified unit 1 queued for publication/);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("book step waiting follows stored retry time and reset keeps failures until /retry", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const title: Title = {
+      id: "tmdb:stored-retry-time",
+      name: "Stored Retry Time",
+      year: 2026,
+      kind: "movie",
+      aliases: [],
+    };
+    await state.tx((db) => state.put(db, title));
+    const grant = manifest([
+      {
+        title: title.id,
+        year: 2026,
+        kind: "movie",
+        season: 1,
+        unit: 1,
+        issuer: "Synthetic Studio",
+        authorized: true,
+        name: "Stored Retry Time 2026 1080p",
+        bytes: 100,
+        sha256: "a".repeat(64),
+        via: { type: "torrent", hash: "a".repeat(40), index: 0, path: "Stored.Retry.Time.2026.mkv" },
+      },
+    ])[0];
+    const hit = authorizedHits({ data: title, season: 1, units: [1] }, [grant])[0];
+    const key = fingerprint(hit);
+    const request = crypto.randomUUID();
+    const asset = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,'{1}')",
+      [request, title.id],
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,due,expires,attempt,revision) values($1,'transferring',true,now()-interval '1 hour',now()+interval '30 days',1,0)",
+      [request],
+    );
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state) values($1,$2,1,1,'needs_source')",
+      [asset, title.id],
+    );
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      [
+        request,
+        key,
+        JSON.stringify(hit),
+        JSON.stringify({ key, outcome: "accept", reasons: [], units: [1], quality: 0 }),
+      ],
+    );
+    await state.pool.query(
+      "insert into acquisition_steps(asset,request,key,state,revision,failures,error,changed) values($1,$2,$3,'planned',0,2,'PROVIDER_HTTP_5XX',now()+interval '10 minutes')",
+      [asset, request, key],
+    );
+    const transport: Transport = {
+      transfer: async () => "pending",
+      stop: async () => undefined,
+    };
+    const searches = new Searches(state, transport, undefined, async () => [grant]);
+    await searches.run(request);
+    const waiting = (
+      await state.pool.query(
+        "select s.phase,s.summary,extract(epoch from s.due-now())::int delay,a.failures,a.error from searches s join acquisition_steps a on a.request=s.request where s.request=$1",
+        [request],
+      )
+    ).rows[0];
+    assert.equal(waiting.phase, "transferring");
+    assert.match(waiting.summary, /PROVIDER_HTTP_5XX · retry 2/);
+    assert.ok(waiting.delay >= 590 && waiting.delay <= 601, "stored retry delay: " + waiting.delay);
+    assert.equal(waiting.failures, 2, "pending wait must not count the failure twice");
+    assert.equal(waiting.error, "PROVIDER_HTTP_5XX");
+
+    await state.pool.query(
+      "update acquisition_steps set state='failed',error='PROVIDER_HTTP_5XX',changed=now() where asset=$1",
+      [asset],
+    );
+    await state.pool.query("update searches set due=now()-interval '1 second' where request=$1", [
+      request,
+    ]);
+    await searches.run(request);
+    const reset = (
+      await state.pool.query("select state,failures from acquisition_steps where asset=$1", [asset])
+    ).rows[0];
+    assert.equal(reset.state, "planned");
+    assert.equal(reset.failures, 2, "reset to planned keeps failure history");
+
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", "/retry " + request),
+      /Search queued again/,
+    );
+    const retried = (
+      await state.pool.query("select failures from acquisition_steps where asset=$1", [asset])
+    ).rows[0];
+    assert.equal(retried.failures, 0, "owner /retry clears failure history");
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");

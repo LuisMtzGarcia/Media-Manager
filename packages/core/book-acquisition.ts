@@ -1297,8 +1297,8 @@ export class BookAcquisition {
         job.revision,
       ],
     );
-    if (exhausted) {
-      // Demote this listing so search can try another source without rejecting it.
+    if (failures === BOOK_RETRY_LIMIT) {
+      // Demote this listing once so search can try another source without rejecting it.
       await this.state.pool
         .query("update discoveries set priority=priority+1000 where request=$1 and key=$2", [
           job.request,

@@ -242,7 +242,7 @@ async function stageVideo(db: PoolClient, s: StageSearch, id: string, key: strin
       row.key,
     ]);
     await db.query(
-      "update acquisition_steps set state='preparing',revision=$4,progress=0,error=null,failures=0,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3",
+      "update acquisition_steps set state='preparing',revision=$4,progress=0,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2 and key=$3",
       [asset.id, s.request, row.key, s.revision],
     );
     await journal(db, s.request, "STAGING_AUTHORIZED", row.key + " restarted after " + existing.state);
@@ -539,6 +539,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
     );
+    await db.query("update acquisition_steps set failures=0 where request=$1", [request]);
     await db.query(
       "update acquisition_steps set error=$2,changed=now() where request=$1 and error=$3",
       [request, APP_STOPPED, OWNER_PAUSED],
