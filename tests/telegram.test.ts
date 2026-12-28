@@ -23,6 +23,19 @@ test("long poll sends offset, never sends to unlisted chat", async () => {
   assert.deepEqual(await api.poll(30), []);
   await assert.rejects(api.send("telegram:41", "denied"), /DENIED/);
 });
+test("rate limit returns immediately with the full retry_after", async () => {
+  const api = new Telegram("fake", async () =>
+    Response.json({ ok: false, parameters: { retry_after: 2 } }, { status: 429 }),
+  );
+  api.allowed.clear();
+  api.allowed.add("42");
+  const started = Date.now();
+  await assert.rejects(api.send("telegram:42", "busy"), (error: unknown) => {
+    assert.equal((error as { retryAfter?: number }).retryAfter, 2);
+    return true;
+  });
+  assert.ok(Date.now() - started < 1000, "send must not wait inside the API call");
+});
 const fakeToken = "123456:" + "a".repeat(35);
 test("private pairing ignores /start, groups, mismatched users, wrong codes and bots", async () => {
   const lines: string[] = [];

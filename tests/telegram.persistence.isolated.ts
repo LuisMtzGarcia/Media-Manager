@@ -118,6 +118,85 @@ test("permanent send failure for one actor never blocks another and reaches term
   });
 });
 
+test("delivery sends outside a transaction and honors full retry_after from the database clock", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','rate',1,'hello',date_trunc('milliseconds',now()))",
+    );
+    let openTransactions = -1;
+    const bot: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send() {
+        openTransactions = (
+          await state.pool.query(
+            "select count(*)::int n from pg_stat_activity where datname=current_database() and state='idle in transaction'",
+          )
+        ).rows[0].n;
+        const error = Error("TELEGRAM_HTTP") as Error & { retryAfter?: number };
+        error.retryAfter = 120;
+        throw error;
+      },
+    };
+    await deliverReplies(state, bot);
+    assert.equal(openTransactions, 0);
+    const row = (
+      await state.pool.query(
+        "select state,attempts,last_error,extract(epoch from next_attempt-now())::float8 as wait from telegram_outbox where mid='rate'",
+      )
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.last_error, "TELEGRAM_HTTP");
+    assert.ok(row.wait > 110 && row.wait <= 125, "full retry_after must be honored: " + row.wait);
+  });
+});
+
+test("crash between send and record resends once after the lease expires and never loses the message", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','crash',1,'hello',date_trunc('milliseconds',now()))",
+    );
+    const sends: string[] = [];
+    const bot: Messenger = {
+      async poll() {
+        return [];
+      },
+      async send(_actor, body) {
+        sends.push(body);
+      },
+    };
+    const original = state.tx.bind(state);
+    let calls = 0;
+    state.tx = async (fn) => {
+      calls++;
+      if (calls === 2) throw Error("CRASH");
+      return original(fn);
+    };
+    try {
+      await deliverReplies(state, bot);
+    } finally {
+      state.tx = original;
+    }
+    assert.deepEqual(sends, ["hello"]);
+    let row = (
+      await state.pool.query("select state,lease_until from telegram_outbox where mid='crash'")
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.ok(row.lease_until);
+    await deliverReplies(state, bot);
+    assert.deepEqual(sends, ["hello"]);
+    await state.pool.query(
+      "update telegram_outbox set lease_until=now()-interval '1 second' where mid='crash'",
+    );
+    await deliverReplies(state, bot);
+    assert.deepEqual(sends, ["hello", "hello"]);
+    row = (await state.pool.query("select state from telegram_outbox where mid='crash'")).rows[0];
+    assert.equal(row.state, "sent");
+  });
+});
+
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
