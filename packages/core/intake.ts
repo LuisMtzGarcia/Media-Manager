@@ -206,6 +206,9 @@ export async function verifiedTracks(
   }
   return result;
 }
+export function movieSubtitleRule(kind: string) {
+  return kind === "movie" || kind === "animeMovie";
+}
 // A retry can outlive the staged files. Only the published pair and its original
 // approval can establish that the captions still belong to this release.
 export async function verifyPublishedTracks(
@@ -220,7 +223,7 @@ export async function verifyPublishedTracks(
   if (join(dir, stem + ".mkv") !== filename) throw Error("CHECKSUM");
   const pending = pendingSubtitleWorkOf(source.evidence);
   if (pending) {
-    if (target.data.kind !== "movie" || pending.verifiedFor !== hash || source.hash !== hash)
+    if (!movieSubtitleRule(target.data.kind) || pending.verifiedFor !== hash || source.hash !== hash)
       throw Error("STALE_EVIDENCE");
     return "pending" as const;
   }
@@ -287,7 +290,7 @@ export async function prepare(
   if (!/\.mkv$/i.test(source.source_name)) throw Error("BAD_MANIFEST");
   const base = await inspectVideo(path, []);
   if (base.action !== "preserve") throw Error("DV_REVIEW");
-  const movie = t.kind === "movie";
+  const movie = movieSubtitleRule(t.kind);
   let proof: Evidence | null = null;
   let subs: Awaited<ReturnType<typeof verifiedTracks>> = [];
   let pending: PendingSubtitles | null = null;
@@ -342,11 +345,9 @@ export async function prepare(
         },
       }
     : inspected;
-  if (!movie) {
-    if (!report.ready) throw Error("SUBTITLE_REVIEW");
-    if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
-      throw Error("AUDIO_REVIEW");
-  }
+  if (!movie && !report.ready) throw Error("SUBTITLE_REVIEW");
+  if (t.kind.startsWith("anime") && !report.audio.some((x) => /^(ja|jpn)$/i.test(x.language ?? "")))
+    throw Error("AUDIO_REVIEW");
   const actual = publish ? await verifiedFileHash(path, true) : await verifiedFileHash(path);
   if (actual !== source.hash) throw Error("CHECKSUM");
   const { parts, stem } = videoPath(t, a.season, a.unit);
@@ -398,7 +399,7 @@ export async function bind(
     try {
       proof = await readSubtitleProof(storage, sidecar);
     } catch (error) {
-      if (a.data.kind !== "movie" || !subtitleSkippable(error)) throw error;
+      if (!movieSubtitleRule(a.data.kind) || !subtitleSkippable(error)) throw error;
       proof = null;
     }
   }

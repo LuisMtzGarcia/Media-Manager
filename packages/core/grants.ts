@@ -4,6 +4,7 @@ import { component } from "./storage";
 import { digest } from "./state";
 import type { Hit, Target } from "./selection";
 import { megaPath } from "./mega";
+import { movieSubtitleRule } from "./intake";
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
 const label = z
   .string()
@@ -74,7 +75,7 @@ const rule = z
     if (
       !book &&
       (r.archive ||
-        (r.kind !== "movie" && !r.sidecar) ||
+        (!movieSubtitleRule(r.kind) && !r.sidecar) ||
         (r.sidecar !== undefined && !r.sidecar.endsWith(".json")) ||
         r.via.type === "mega" ||
         r.via.type === "pixeldrain")

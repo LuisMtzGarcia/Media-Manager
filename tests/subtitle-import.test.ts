@@ -35,7 +35,7 @@ function title(kind: Title["kind"]): Title {
   return { ...found, id: "synthetic:subtitle-" + kind, kind };
 }
 
-function runtime(t: test.TestContext, files: Map<string, Buffer>) {
+function runtime(t: test.TestContext, files: Map<string, Buffer>, audioLanguage = "eng") {
   const inspectCalls: { file: string; tracks: unknown[] }[] = [];
   const restoreRead = replaceProperty(fspModule, "readFile", (async (
     path: unknown,
@@ -82,7 +82,7 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>) {
       height: 1080,
       codec: "h264",
       pq: false,
-      audio: [{ language: "eng", codec: "aac", delivery: "no verified Atmos" }],
+      audio: [{ language: audioLanguage, codec: "aac", delivery: "no verified Atmos" }],
       embedded: [{ language: "eng", forced: false, codec: "subrip" }],
       subtitles: {
         ready: tracks.length >= 1,
@@ -138,13 +138,13 @@ function fakeStorage(files: Map<string, Buffer>) {
   return { storage, published };
 }
 
-function fixture(t: test.TestContext, kind: Title["kind"] = "movie") {
+function fixture(t: test.TestContext, kind: Title["kind"] = "movie", audioLanguage = "eng") {
   const movie = Buffer.from("synthetic movie bytes for subtitle import verification");
   const hash = digest(movie);
   const files = new Map<string, Buffer>([
     [join("virtual", "Downloads", "Complete", hash + ".mkv"), movie],
   ]);
-  const runtimeEnv = runtime(t, files);
+  const runtimeEnv = runtime(t, files, audioLanguage);
   const storageEnv = fakeStorage(files);
   const target = title(kind);
   const source = (evidence: unknown): Authorized => ({
@@ -418,6 +418,88 @@ test("English-only subtitle evidence passes by default for movies and TV, includ
         { hash: env.hash, evidence: proof },
       ),
       "verified",
+      kind,
+    );
+  }
+});
+
+test("anime movies follow the movie subtitle rule while keeping Japanese audio and episode holds", async (t) => {
+  const japanese = fixture(t, "animeMovie", "jpn");
+  const pending = await prepare(
+    japanese.storage.storage,
+    { id: japanese.target.id, data: japanese.target, season: 1, unit: 1 },
+    japanese.source(null),
+    true,
+  );
+  const pendingReport = videoReport(pending);
+  assert.equal(pendingReport.ready, false);
+  assert.equal(pendingReport.subtitles.ready, false);
+  assert.deepEqual(pendingReport.subtitles.missing, ["en"]);
+  assert.deepEqual(pendingReport.pendingSubtitles, {
+    status: "pending",
+    verifiedFor: japanese.hash,
+    languages: ["en"],
+  });
+  assert.deepEqual(pendingSubtitleWorkOf(pending.subtitleEvidence), {
+    status: "pending",
+    verifiedFor: japanese.hash,
+    languages: ["en"],
+  });
+  assert.equal(
+    japanese.storage.published.some((path) => path.endsWith(".srt")),
+    false,
+  );
+  assert.equal(
+    await verifyPublishedTracks(
+      japanese.storage.storage,
+      { id: japanese.target.id, data: japanese.target, season: 1, unit: 1 },
+      pending.filename,
+      japanese.hash,
+      { hash: japanese.hash, evidence: pending.subtitleEvidence },
+    ),
+    "pending",
+  );
+
+  const english = fixture(t, "animeMovie", "eng");
+  await assert.rejects(
+    prepare(
+      english.storage.storage,
+      { id: english.target.id, data: english.target, season: 1, unit: 1 },
+      english.source(null),
+      true,
+    ),
+    /AUDIO_REVIEW/,
+  );
+
+  const stale = fixture(t, "animeMovie", "jpn");
+  const proof = addProof(stale.files, stale.hash);
+  const staleResult = await prepare(
+    stale.storage.storage,
+    { id: stale.target.id, data: stale.target, season: 1, unit: 1 },
+    stale.source({ ...proof, verifiedFor: "a".repeat(64) }),
+    true,
+  );
+  assert.equal(videoReport(staleResult).ready, false);
+  assert.deepEqual(videoReport(staleResult).pendingSubtitles, {
+    status: "pending",
+    verifiedFor: stale.hash,
+    languages: ["en"],
+  });
+  assert.equal(
+    stale.storage.published.some((path) => path.endsWith(".srt")),
+    false,
+  );
+
+  for (const kind of ["tv", "anime"] as const) {
+    const episode = fixture(t, kind, kind === "anime" ? "jpn" : "eng");
+    await assert.rejects(
+      prepare(
+        episode.storage.storage,
+        { id: episode.target.id, data: episode.target, season: 1, unit: 1 },
+        episode.source(null),
+        true,
+      ),
+      /SUBTITLE_REVIEW/,
       kind,
     );
   }
