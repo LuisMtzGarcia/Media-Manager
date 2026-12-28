@@ -578,6 +578,21 @@ test("torrent start requires managed stopped state and re-read priorities, stop 
   }
 });
 
+test("anime movie grant drafts follow the movie subtitle rule", async () => {
+  const memory = new TelegramControlsMemory();
+  const seeded = memory.seed(unseenTitles.animeMovie, videoRelease("animeMovie"), {
+    actor: "local",
+  });
+  const reply = await control(
+    memory.asPool(),
+    "local",
+    `/template ${seeded.short} ${seeded.keyShort} 1`,
+  );
+  assert.match(reply, /anime movie drafts import without subtitles/);
+  const draft = JSON.parse(reply.split("\n").slice(1).join("\n"));
+  assert.equal("sidecar" in draft, false);
+});
+
 test("season-pack video grant drafts map only the requested episode file path and refuse missing or ambiguous episodes", async () => {
   const memory = new TelegramControlsMemory();
   const release = videoRelease("tv", {

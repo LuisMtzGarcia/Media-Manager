@@ -10,6 +10,7 @@ import {
   type Verdict,
 } from "./selection";
 import type { State } from "./state";
+import { movieSubtitleRule } from "./intake";
 import { isStagingState, STAGING, stagingUsage } from "./staging";
 
 export const instructions =
@@ -605,8 +606,8 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       id +
       (book
         ? ""
-        : s.kind === "movie"
-          ? ". Movie drafts import without subtitles; an optional sidecar may name a .json file with measured English + Spanish subtitle evidence, and unverified sidecars are skipped"
+        : movieSubtitleRule(s.kind)
+          ? ". Movie and anime movie drafts import without subtitles; an optional sidecar may name a .json file with measured English + Spanish subtitle evidence, and unverified sidecars are skipped"
           : ". Video drafts require the sidecar to name the .json file holding measured English + Spanish subtitle evidence") +
       "." +
       seasonPackNote +
@@ -623,7 +624,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
           bytes: null,
           sha256: "",
           via,
-          ...(book || s.kind === "movie" ? {} : { sidecar: "subtitle-proof.json" }),
+          ...(book || movieSubtitleRule(s.kind) ? {} : { sidecar: "subtitle-proof.json" }),
         },
         null,
         2,
