@@ -24,7 +24,15 @@ import {
   type MangaIntent,
 } from "./manga";
 import type { State } from "./state";
-import { answerIntakeQuestion, parseComicRequest, recordComicIntake } from "./comic-intake";
+import {
+  answerIntakeQuestion,
+  cancelIntakeQuestion,
+  holdIntakeQuestions,
+  lastDeliveredIntakeQuestion,
+  parseComicRequest,
+  promoteIntakeQuestion,
+  recordComicIntake,
+} from "./comic-intake";
 type MoviePreference = {
   subtitles?: string;
   subtitleLanguage?: "Spanish" | "English";
@@ -43,8 +51,46 @@ type Context = {
   current?: string;
   season?: number;
   choices?: Offer[];
+  choicesAt?: string;
+  choicesMid?: string;
   preference?: MoviePreference;
 };
+type QuestionTarget =
+  | { kind: "catalog" }
+  | { kind: "intake"; intakeId: number; titleText: string }
+  | undefined;
+async function catalogDelivery(db: PoolClient, actor: string, ctx: Context) {
+  if (!ctx.choices?.length) return { pending: false } as { at?: Date; pending: boolean };
+  if (actor === "local")
+    return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
+  if (/^telegram:\d+$/.test(actor) && ctx.choicesMid) {
+    const row = (
+      await db.query("select state,sent_at from telegram_outbox where actor=$1 and mid=$2", [
+        actor,
+        ctx.choicesMid,
+      ])
+    ).rows[0] as { state: string; sent_at: Date | string | null } | undefined;
+    if (row) {
+      if (row.state === "sent" && row.sent_at) return { at: new Date(row.sent_at), pending: false };
+      return { pending: true };
+    }
+  }
+  return { at: ctx.choicesAt ? new Date(ctx.choicesAt) : new Date(0), pending: false };
+}
+async function currentQuestion(
+  db: PoolClient,
+  actor: string,
+  ctx: Context,
+): Promise<QuestionTarget> {
+  const catalog = await catalogDelivery(db, actor, ctx);
+  const intake = await lastDeliveredIntakeQuestion(db, actor);
+  const catalogAt = catalog.at?.getTime();
+  const intakeAt = intake?.deliveredAt.getTime();
+  if (intake && (catalogAt === undefined || (intakeAt as number) > catalogAt))
+    return { kind: "intake", intakeId: intake.intakeId, titleText: intake.titleText };
+  if (catalog.at) return { kind: "catalog" };
+  return undefined;
+}
 
 function mangaTextWithoutTitle(text: string, title: Title) {
   let rest = text;
@@ -343,6 +389,8 @@ export class Requests {
       let result: Reply;
       if (/^\/lookup\b/i.test(raw.trim())) {
         delete ctx.choices;
+        delete ctx.choicesAt;
+        delete ctx.choicesMid;
         if (!found?.length)
           result = {
             text:
@@ -366,10 +414,12 @@ export class Requests {
                 [found],
               )
             ).rows.map((r) => r.data),
+            mid,
           );
-      } else result = await this.interpret(db, actor, ctx, raw.trim(), storage);
+      } else result = await this.interpret(db, actor, ctx, raw.trim(), storage, undefined, mid);
       if (lookupError && found?.length) result.text += `\n${lookupError}`;
       if (movieError) result.text += `\n${movieError}`;
+      await promoteIntakeQuestion(db, actor, !!ctx.choices?.length);
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
       return result;
@@ -382,6 +432,7 @@ export class Requests {
     text: string,
     storage?: string,
     selected?: Title[],
+    mid?: string,
   ): Promise<Reply> {
     if (/^\/(?:un)?follow(?:\s|$)/i.test(text)) return this.monitorBook(db, actor, text);
     if (command.test(text)) return { text: await control(db, actor, text) };
@@ -417,26 +468,44 @@ export class Requests {
         ctx.current,
       ]);
       delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       return { text: "Stopped monitoring." };
     }
     if (/^(cancel|no)$/i.test(text)) {
+      const current = await currentQuestion(db, actor, ctx);
+      if (current?.kind === "intake")
+        return { text: await cancelIntakeQuestion(db, actor, current.intakeId) };
       const offers = ctx.choices ?? [];
       delete ctx.choices;
-      await db.query("delete from comic_intake_questions where actor=$1", [actor]);
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       await cancelMangaIntent(db, actor, offers);
       return { text: "Selection cleared." };
     }
+    const yearChoice = text.match(/^(?:yes|confirm)?\s*(\d+)?\s*((?:18|19|20)\d{2})$/i);
+    if (yearChoice) {
+      const current = await currentQuestion(db, actor, ctx);
+      if (current?.kind === "intake") {
+        const intake = await answerIntakeQuestion(db, actor, yearChoice[1], Number(yearChoice[2]));
+        if (intake) return intake;
+      }
+    }
     const yes = text.match(/^(?:yes|confirm)(?:\s+(\d+))?$|^(\d+)$/i);
     if (yes) {
-      if (!ctx.choices?.length) {
+      const current = await currentQuestion(db, actor, ctx);
+      if (current?.kind === "intake") {
         const intake = await answerIntakeQuestion(db, actor, yes[1] || yes[2] || undefined);
         if (intake) return intake;
       }
+      if (current?.kind !== "catalog")
+        return { text: "Choose a listed number or start a new search." };
       const pick = yes[1] || yes[2] || (ctx.choices?.length === 1 ? "1" : "0");
       const offer = ctx.choices?.[Number(pick) - 1];
       if (!offer) return { text: "Choose a listed number or start a new search." };
       delete ctx.choices;
-      await db.query("delete from comic_intake_questions where actor=$1", [actor]);
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
       ctx.current = offer.id;
       ctx.season = offer.season;
       if (offer.preference) ctx.preference = { ...ctx.preference, ...offer.preference };
@@ -444,6 +513,8 @@ export class Requests {
       return this.accept(db, actor, offer);
     }
     delete ctx.choices;
+    delete ctx.choicesAt;
+    delete ctx.choicesMid;
     const next = /\bnext season\b/i.test(text);
     const more =
       /^(?:i liked it[,!]?\s*)?(?:(?:download|get)\s+)?(?:the rest|more|continue|complete(?: the (?:series|season|run))?|finish(?: the (?:season|series))?)[.!]?$/i.test(
@@ -675,8 +746,11 @@ export class Requests {
                 " publication endpoint is unresolved; series intent preserved and no sample was queued."
               : "No matching released units. Check the season or issue.",
       };
-    await db.query("delete from comic_intake_questions where actor=$1", [actor]);
+    await holdIntakeQuestions(db, actor);
     ctx.choices = choices;
+    ctx.choicesAt = new Date().toISOString();
+    if (mid) ctx.choicesMid = mid;
+    else delete ctx.choicesMid;
     return {
       text:
         lines.join("\n") +

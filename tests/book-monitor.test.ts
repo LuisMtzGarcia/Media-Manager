@@ -236,6 +236,7 @@ class MemoryDB {
     }
     if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
     if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("select state,sent_at from telegram_outbox")) return this.ok([], 0);
 
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
       const [actor, title, season] = key();

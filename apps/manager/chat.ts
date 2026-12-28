@@ -44,7 +44,7 @@ export async function say(state: State, raw: string) {
     return rows;
   });
   if (pending.length)
-    result.text = pending.map((row) => row.body).join("\n") + "\n" + result.text;
+    result.text = result.text + "\n" + pending.map((row) => row.body).join("\n");
   return result;
 }
 export async function chat(state: State) {

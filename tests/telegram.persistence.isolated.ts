@@ -121,15 +121,26 @@ test("permanent send failure for one actor never blocks another and reaches term
 test("crash after action commit but before reply persistence loses no request and duplicates no acquisition", async () => {
   await withSchema(async (state) => {
     const updates = [message(1, 42, "Download Signal Harbor"), message(2, 42, "yes")];
-    const { bot, sends } = fakeBot(updates);
+    const sends: { actor: string; body: string }[] = [];
+    const bot: Messenger = {
+      async poll(offset) {
+        return updates.filter((u) => u.update_id >= offset).slice(0, 1);
+      },
+      async send(actor, body) {
+        sends.push({ actor, body });
+      },
+    };
     // Warm the idempotent schema setup so the injected crash lands on reply persistence.
     await deliverReplies(state, bot);
+    await consume(state, bot, new Set(["42"]));
+    assert.equal(sends.length, 1);
+    assert.match(sends[0]!.body, /Signal Harbor/);
 
     const original = state.tx.bind(state);
     let calls = 0;
     state.tx = async (fn) => {
       calls++;
-      if (calls === 4) throw Error("CRASH");
+      if (calls === 2) throw Error("CRASH");
       return original(fn);
     };
     try {
@@ -150,7 +161,7 @@ test("crash after action commit but before reply persistence loses no request an
       1,
     );
     assert.equal((await state.pool.query("select count(*)::int n from telegram_outbox")).rows[0].n, 1);
-    assert.equal(sends.length, 0);
+    assert.equal(sends.length, 1);
 
     // Replaying the unacknowledged update reuses the cached action and delivers both replies once.
     await consume(state, bot, new Set(["42"]));
@@ -173,8 +184,8 @@ test("crash after action commit but before reply persistence loses no request an
       sends.map((s) => s.actor),
       ["telegram:42", "telegram:42"],
     );
-    assert.match(sends[0].body, /Signal Harbor/);
-    assert.match(sends[1].body, /Request /);
+    assert.match(sends[0]!.body, /Signal Harbor/);
+    assert.match(sends[1]!.body, /Request /);
   });
 });
 
@@ -220,18 +231,28 @@ test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it
 
 test("duplicate update delivery is idempotent and replies never leak across chats", async () => {
   await withSchema(async (state) => {
-    const updates = [
+    let updates = [
       message(20, 42, "Download Signal Harbor"),
       message(20, 42, "Download Signal Harbor"),
+    ];
+    const sends: { actor: string; body: string }[] = [];
+    const bot: Messenger = {
+      async poll() {
+        return updates;
+      },
+      async send(actor, body) {
+        sends.push({ actor, body });
+      },
+    };
+    const ids = new Set(["42", "43"]);
+    await consume(state, bot, ids);
+    updates = [
       message(21, 42, "yes"),
       message(21, 42, "yes"),
       message(22, 43, "status"),
       message(22, 43, "status"),
       message(23, 44, "status"),
     ];
-    const { bot, sends } = fakeBot(updates, { ignoreOffset: true });
-    const ids = new Set(["42", "43"]);
-    await consume(state, bot, ids);
     await consume(state, bot, ids);
 
     assert.equal(

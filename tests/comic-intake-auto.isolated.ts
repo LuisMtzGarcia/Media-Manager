@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { State } from "../packages/core/state";
+import { digest, State } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { consume, deliverReplies, type Messenger, type Update } from "../packages/core/telegram";
-import { ComicIntakeWorker, type IntakeHit } from "../packages/core/comic-intake";
+import {
+  classifyIntake,
+  ComicIntakeWorker,
+  parseListingName,
+  type IntakeHit,
+} from "../packages/core/comic-intake";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { control } from "../packages/core/controls";
 import { Requests } from "../packages/core/requests";
@@ -161,7 +167,11 @@ test("an intake question never hijacks a reply meant for another pending questio
     assert.ok(accepted.request);
     assert.equal(await count(state, "select count(*)::int n from requests where actor='telegram:42'"), 1);
     assert.equal(await count(state, "select count(*)::int n from comic_intakes where request is not null"), 0);
-    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 1);
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"),
+      1,
+    );
   });
 });
 
@@ -364,6 +374,7 @@ test("yes confirms a single unsure choice and spaced-dash range exact match work
     const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1 (2026)")]);
     await consume(state, bot, new Set(["42"]));
     await withHttp(rssBody("Harbor Signal #1"), () => new ComicIntakeWorker(state).runDue());
+    await deliverReplies(state, bot);
     const yes = botFor([msg(2, 42, "yes")]);
     await consume(state, yes.bot, new Set(["42"]));
     assert.ok(yes.sends.some((s) => /Starting download: Harbor Signal \(2026\) #1/.test(s.body)));
@@ -462,5 +473,408 @@ test("local chat unsure choices survive and a number continues through exact sta
     assert.ok(chosen.request);
     assert.equal(await count(state, "select count(*)::int n from requests where actor='local'"), 1);
     assert.equal(await count(state, "select count(*)::int n from assets where state='needs_source'"), 1);
+  });
+});
+
+test("yearless listing never invents the current year and asks for the year", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1"), () => new ComicIntakeWorker(state).runDue());
+    await deliverReplies(state, bot);
+    const pick = botFor([msg(2, 42, "1")]);
+    await consume(state, pick.bot, new Set(["42"]));
+    assert.match(pick.sends[0]!.body, /does not state a year/);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    assert.equal(await count(state, "select count(*)::int n from titles where id like 'getcomics:%'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 1);
+    const year = botFor([msg(3, 42, "2026")]);
+    await consume(state, year.bot, new Set(["42"]));
+    assert.match(year.sends[0]!.body, /Starting download: Harbor Signal \(2026\) #1/);
+    const title = (await state.pool.query("select t.data from requests r join titles t on t.id=r.title")).rows[0].data;
+    assert.equal(title.year, 2026);
+  });
+});
+
+test("GetComics year ranges use the start year and keep series and issue range", () => {
+  for (const name of [
+    "Y – The Last Man #1 – 60 (2003-2008)",
+    "Y – The Last Man #1 – 60 (2003 – 2008)",
+    "Y – The Last Man #1 – 60 (2003–2008)",
+  ]) {
+    const p = parseListingName(hit(name));
+    assert.ok(p, name);
+    assert.equal(p.year, 2003, name);
+    assert.equal(p.series, "Y – The Last Man", name);
+    assert.equal(p.kind, "range", name);
+    assert.equal(p.issueFrom, 1, name);
+    assert.equal(p.issueTo, 60, name);
+  }
+  const x = parseListingName(hit("New X-Men #114 – 154 (2001-2004)"));
+  assert.equal(x?.year, 2001);
+  assert.equal(x?.series, "New X-Men");
+  assert.equal(x?.issueFrom, 114);
+  assert.equal(x?.issueTo, 154);
+  const edition = parseListingName(hit("Y – The Last Man (2003-2008)"));
+  assert.equal(edition?.year, 2003);
+  assert.equal(edition?.series, "Y – The Last Man");
+  assert.equal(edition?.kind, "edition");
+  const exact = classifyIntake(
+    [hit("Y – The Last Man #1 – 60 (2003-2008)")],
+    "Y – The Last Man",
+    { kind: "comic", year: 2003, issueFrom: 1, issueTo: 60 },
+  );
+  assert.equal(exact.kind, "exact");
+  if (exact.kind === "exact") assert.equal(exact.units.length, 60);
+});
+
+test("unanswered ambiguous intake expires after 30 days with one message", async () => {
+  await withSchema(async (state) => {
+    const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    await deliverReplies(state, bot);
+    await state.pool.query("update comic_intakes set expires=now()-interval '1 day'");
+    let calls = 0;
+    await new ComicIntakeWorker(state).runDue(async () => {
+      calls++;
+      return [];
+    });
+    assert.equal(calls, 0);
+    const row = (await state.pool.query("select state,last_error from comic_intakes")).rows[0];
+    assert.equal(row.state, "failed");
+    assert.equal(row.last_error, "EXPIRED");
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:expired'"), 1);
+    await new ComicIntakeWorker(state).runDue(async () => {
+      calls++;
+      return [];
+    });
+    assert.equal(calls, 0);
+    await deliverReplies(state, bot);
+    assert.equal(sends.filter((s) => /expired after 30 days without a choice/.test(s.body)).length, 1);
+  });
+});
+
+test("cancel and no end only the delivered intake question and say so", async () => {
+  for (const word of ["cancel", "no"]) {
+    await withSchema(async (state) => {
+      const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+      await consume(state, bot, new Set(["42"]));
+      await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+      await deliverReplies(state, bot);
+      const stop = botFor([msg(2, 42, word)]);
+      await consume(state, stop.bot, new Set(["42"]));
+      assert.match(stop.sends[0]!.body, /Cancelled the comic request for "Harbor Signal"/);
+      const row = (await state.pool.query("select state,classification,last_error from comic_intakes")).rows[0];
+      assert.equal(row.state, "failed");
+      assert.equal(row.classification, "cancelled");
+      assert.equal(row.last_error, "CANCELLED");
+      assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+      assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    });
+  }
+});
+
+test("cancelling catalog choices keeps the pending intake question and re-asks it", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    await deliverReplies(state, bot);
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const offer = await r.handle("telegram:42", "catalog-offer", "Download Harbor Lights");
+    assert.match(offer.text, /Harbor Lights/);
+    const cancelled = await r.handle("telegram:42", "catalog-cancel", "cancel");
+    assert.match(cancelled.text, /Selection cleared/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"), 2);
+  });
+});
+
+test("two pending intake questions are asked one at a time and bind to the delivered one", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([
+      msg(1, 42, "Download Harbor Signal comic #1"),
+      msg(2, 42, "Download Harbor Signal comic #2"),
+    ]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(
+      rssItems([
+        "Harbor Signal #1 (2024)",
+        "Harbor Signal #1 (2026)",
+        "Harbor Signal #2 (2024)",
+        "Harbor Signal #2 (2026)",
+      ]),
+      () => new ComicIntakeWorker(state).runDue(),
+    );
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 2);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where asked_at is not null"), 1);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"), 1);
+    await deliverReplies(state, bot);
+    const first = botFor([msg(3, 42, "2")]);
+    await consume(state, first.bot, new Set(["42"]));
+    assert.ok(first.sends.some((s) => /Starting download: Harbor Signal \(2026\) #1/.test(s.body)));
+    assert.ok(first.sends.some((s) => /Harbor Signal \(2026\) #2/.test(s.body)));
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 1);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"), 2);
+    const second = botFor([msg(4, 42, "2")]);
+    await consume(state, second.bot, new Set(["42"]));
+    assert.match(second.sends[0]!.body, /Starting download: Harbor Signal \(2026\) #2/);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 2);
+  });
+});
+
+test("intake question arriving while catalog choices are open is held until catalog resolves", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const offer = await r.handle("telegram:42", "catalog-offer", "Download Harbor Lights");
+    assert.match(offer.text, /Harbor Lights/);
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where asked_at is not null"), 0);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"), 0);
+    const accepted = await r.handle("telegram:42", "catalog-yes", "yes");
+    assert.ok(accepted.request);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where asked_at is not null"), 1);
+    assert.equal(await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:choices%'"), 1);
+  });
+});
+
+test("answers bind to the last delivered question, not an unseen one", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const unseen = await r.handle("telegram:42", "answer-before-delivery", "1");
+    assert.match(unseen.text, /Choose a listed number or start a new search/);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, bot);
+    const seen = await r.handle("telegram:42", "answer-after-delivery", "2");
+    assert.match(seen.text, /Starting download: Harbor Signal \(2026\) #1/);
+  });
+});
+
+test("a delivered intake question wins over an undelivered catalog reply", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    await deliverReplies(state, bot);
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const offer = await r.handle("telegram:42", "catalog-offer", "Download Harbor Lights");
+    assert.match(offer.text, /Harbor Lights/);
+    await state.pool.query(
+      "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values('telegram:42','catalog-offer',0,$1,now())",
+      [offer.text],
+    );
+    const answer = await r.handle("telegram:42", "answer-intake", "2");
+    assert.match(answer.text, /Starting download: Harbor Signal \(2026\) #1/);
+    assert.equal(await count(state, "select count(*)::int n from requests where actor='telegram:42'"), 1);
+    await state.pool.query("update telegram_outbox set state='sent',sent_at=now() where mid='catalog-offer'");
+    const catalog = await r.handle("telegram:42", "answer-catalog", "yes");
+    assert.ok(catalog.request);
+    assert.equal(await count(state, "select count(*)::int n from requests where actor='telegram:42'"), 2);
+  });
+});
+
+test("edition match does not mark an ongoing series finished with one issue", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal (2026)"), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
+    const title = (await state.pool.query("select t.data from requests r join titles t on t.id=r.title")).rows[0].data;
+    assert.notEqual(title.finished, true);
+    assert.equal(title.released, undefined);
+    assert.equal(title.year, 2026);
+  });
+});
+
+test("existing catalog title with same name and year is reused", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "existing-harbor",
+      { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from requests where title='existing-harbor'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from titles where id like 'getcomics:%'"), 0);
+  });
+});
+
+test("arrived issues do not make an exact range match ask again", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1-5 (2026)")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssBody("Harbor Signal #1-5 (2026)"), () => new ComicIntakeWorker(state).runDue());
+    const id = await requestId(state);
+    assert.ok(id);
+    await state.pool.query(
+      "update assets set state='available' where title=(select title from requests where id=$1) and unit=1",
+      [id],
+    );
+    const { searches, jobs } = searchFixture(state, [
+      hit("Harbor Signal #1-5 (2026)", "/other-comics/harbor-signal/"),
+    ]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 1);
+    assert.equal(await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]), 1);
+  });
+});
+
+test("partial range is not auto-approved", async () => {
+  await withSchema(async (state) => {
+    const id = await exactIntake(state, "Download Harbor Signal comic #1-5 (2026)", 42, "Harbor Signal #1-5 (2026)");
+    const { searches, jobs } = searchFixture(state, [
+      hit("Harbor Signal #1-4 (2026)", "/other-comics/harbor-signal-partial/"),
+    ]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
+    assert.equal(row.phase, "review");
+    assert.match(row.summary, /Automatic approval skipped/);
+    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 0);
+  });
+});
+
+test("after a failed first release the next exact release is checked and auto-approved", async () => {
+  await withSchema(async (state) => {
+    const id = await exactIntake(state);
+    let attempts = 0;
+    const transport: Transport = {
+      async transfer() {
+        attempts++;
+        if (attempts === 1) throw Error("DENIED");
+        return "bound";
+      },
+      async stop() {},
+    };
+    const discovery = {
+      collect: async () => ({
+        hits: [
+          hit("Harbor Signal #1 (2026)", "/other-comics/harbor-signal-a/"),
+          hit("Harbor Signal #1 (2026)", "/other-comics/harbor-signal-b/"),
+        ],
+        notes: [],
+      }),
+    } as unknown as ConstructorParameters<typeof Searches>[2];
+    const searches = new Searches(state, transport, discovery, async () => []);
+    for (let i = 0; i < 4; i++) {
+      await state.pool.query("update searches set due=now() where request=$1", [id]);
+      await searches.run(id);
+    }
+    assert.equal(attempts, 2);
+    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and rejected", [id]), 1);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted and not rejected", [id]),
+      1,
+    );
+    assert.equal(await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]), 2);
+  });
+});
+
+test("local and telegram intake questions stay isolated", async () => {
+  await withSchema(async (state) => {
+    await say(state, "Download Harbor Signal comic #1");
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await withHttp(rssItems(["Harbor Signal #1 (2024)", "Harbor Signal #1 (2026)"]), () => new ComicIntakeWorker(state).runDue());
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where actor='local'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where actor='telegram:42'"), 1);
+    const shown = await say(state, "status");
+    assert.match(shown.text, /I found more than one possible match/);
+    const chosen = await say(state, "2");
+    assert.match(chosen.text, /Starting download: Harbor Signal \(2026\) #1/);
+    assert.equal(await count(state, "select count(*)::int n from requests where actor='local'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from requests where actor='telegram:42'"), 0);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where actor='telegram:42'"), 1);
+  });
+});
+
+test("0119 applies to a populated database and twice in a row", async () => {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  let state: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    state = new State(schema);
+    await state.pool.query("create table if not exists migrations(name text primary key, hash text not null)");
+    const files = (await readdir("migrations")).filter((f) => f.endsWith(".sql") && f < "0119").sort();
+    for (const file of files) {
+      const sql = await readFile("migrations/" + file, "utf8");
+      await state.pool.query(sql);
+      await state.pool.query("insert into migrations values($1,$2)", [
+        file,
+        digest(sql.replaceAll("\r\n", "\n")),
+      ]);
+    }
+    const intake = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash) values('local','Harbor Signal','harborsignal','{\"kind\":\"comic\"}','x') returning id",
+      )
+    ).rows[0];
+    const request = (
+      await state.pool.query("insert into requests(actor,season,units) values('local',1,'{1}') returning id")
+    ).rows[0];
+    const sql = await readFile("migrations/0119_comic_intake_auto.sql", "utf8");
+    await state.pool.query(sql);
+    await state.pool.query(sql);
+    const columns = (
+      await state.pool.query(
+        "select column_name from information_schema.columns where table_schema=$1 and table_name='comic_intakes'",
+        [schema],
+      )
+    ).rows.map((r: { column_name: string }) => r.column_name);
+    assert.ok(columns.includes("classification") && columns.includes("expires"));
+    const row = (
+      await state.pool.query(
+        "select expires>now()+interval '29 days' future from comic_intakes where id=$1",
+        [intake.id],
+      )
+    ).rows[0];
+    assert.equal(row.future, true);
+    const req = (
+      await state.pool.query("select auto_approve,comic_intake from requests where id=$1", [request.id])
+    ).rows[0];
+    assert.equal(req.auto_approve, false);
+    assert.equal(req.comic_intake, null);
+    await state.migrate();
+    await state.migrate();
+  } finally {
+    if (state) await state.close();
+    await parent.pool.query("drop schema if exists " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("pre-0119 writers still insert requests and comic intakes after 0119", async () => {
+  await withSchema(async (state) => {
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,season,units) values('old-code',1,'{1}') returning id,auto_approve",
+      )
+    ).rows[0];
+    assert.equal(request.auto_approve, false);
+    const intake = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash) values('old-code','Harbor Signal','harborsignal','{\"kind\":\"comic\"}','old') returning id,state,classification",
+      )
+    ).rows[0];
+    assert.equal(intake.state, "pending");
+    assert.equal(intake.classification, null);
+    const old = (
+      await state.pool.query("select id,actor,title,season,units from requests where id=$1", [request.id])
+    ).rows[0];
+    assert.equal(old.actor, "old-code");
   });
 });

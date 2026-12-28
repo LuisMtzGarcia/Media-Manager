@@ -23,8 +23,14 @@ CREATE TABLE IF NOT EXISTS comic_intake_choices(
 CREATE TABLE IF NOT EXISTS comic_intake_questions(
   intake_id bigint PRIMARY KEY REFERENCES comic_intakes(id),
   actor text NOT NULL,
-  created timestamptz NOT NULL DEFAULT now()
+  created timestamptz NOT NULL DEFAULT now(),
+  asked_at timestamptz,
+  ask_count int NOT NULL DEFAULT 0,
+  mid text
 );
+ALTER TABLE comic_intake_questions ADD COLUMN IF NOT EXISTS asked_at timestamptz;
+ALTER TABLE comic_intake_questions ADD COLUMN IF NOT EXISTS ask_count int NOT NULL DEFAULT 0;
+ALTER TABLE comic_intake_questions ADD COLUMN IF NOT EXISTS mid text;
 CREATE INDEX IF NOT EXISTS comic_intake_questions_actor
   ON comic_intake_questions(actor, created DESC, intake_id DESC);
 -- Channel-neutral notices for actors without a push channel (local chat).

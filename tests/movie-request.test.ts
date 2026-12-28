@@ -115,6 +115,7 @@ class MemoryState {
     }
     if (sql.startsWith("select intake_id from comic_intake_questions")) return ok([], 0);
     if (sql.startsWith("delete from comic_intake_questions")) return ok([], 0);
+    if (sql.startsWith("select state,sent_at from telegram_outbox")) return ok([], 0);
     if (sql.startsWith("select data from titles where id="))
       return ok([{ data: this.titles.get(String(params[0])) }]);
     if (sql.startsWith("insert into follows")) {

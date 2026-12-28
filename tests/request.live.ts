@@ -46,7 +46,10 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       message: { from: { id: 42 }, chat: { type: "private", id: 42 }, text },
     });
     const bot: Messenger = {
-      poll: async () => [msg(1, "Download Signal Harbor"), msg(2, "yes"), msg(2, "yes")],
+      poll: async (offset) =>
+        offset < 2
+          ? [msg(1, "Download Signal Harbor")]
+          : [msg(2, "yes"), msg(2, "yes")],
       send: async () => {},
     };
     await consume(s, bot, new Set(["42"]));

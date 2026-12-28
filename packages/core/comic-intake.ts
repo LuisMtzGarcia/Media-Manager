@@ -114,7 +114,10 @@ export async function recordComicIntake(
 
 function hitYear(name: string): number | undefined {
   const m =
-    name.match(/\(((?:19|20)\d{2})\)\s*$/) ??
+    name.match(/\(\s*((?:18|19|20)\d{2})\s*(?:[-–—]|to)\s*(?:18|19|20)\d{2}\s*\)\s*$/i) ??
+    name.match(/\[\s*((?:18|19|20)\d{2})\s*(?:[-–—]|to)\s*(?:18|19|20)\d{2}\s*\]\s*$/i) ??
+    name.match(/\(\s*((?:19|20)\d{2})\s*\)\s*$/) ??
+    name.match(/\b((?:18|19|20)\d{2})\s*(?:[-–—]|to)\s*(?:18|19|20)\d{2}\s*$/) ??
     name.match(/\b((?:19|20)\d{2})\s*$/) ??
     name.match(/,\s*((?:19|20)\d{2})\s*$/);
   return m ? Number(m[1]) : undefined;
@@ -142,10 +145,11 @@ export type ParsedListing = {
   publisherStripped: boolean;
 };
 function stripTrailingYear(name: string) {
+  const yearRange = "(?:18|19|20)\\d{2}(?:\\s*[-–—]\\s*(?:18|19|20)\\d{2})?";
   return name
-    .replace(/\s*[([,]\s*(?:18|19|20)\d{2}\s*[)\]]\s*$/, "")
-    .replace(/\s+(?:18|19|20)\d{2}\s*$/, "")
-    .replace(/,\s*(?:18|19|20)\d{2}\s*$/, "")
+    .replace(new RegExp(`\\s*[([,]\\s*${yearRange}\\s*[)\\]]\\s*$`), "")
+    .replace(new RegExp(`\\s+${yearRange}\\s*$`), "")
+    .replace(new RegExp(`,\\s*${yearRange}\\s*$`), "")
     .trim();
 }
 function stripPublisherPossessive(value: string) {
@@ -216,12 +220,6 @@ export function formatIssues(units: number[]) {
   const contiguous = units.every((unit, i) => i === 0 || unit === units[i - 1]! + 1);
   return contiguous ? `${units[0]}–${units[units.length - 1]}` : units.join(", ");
 }
-function listingIssues(p: ParsedListing) {
-  if (p.kind === "range") return `#${p.issueFrom}–${p.issueTo}`;
-  if (p.kind === "single") return `#${p.issue}`;
-  return "single book";
-}
-
 export type IntakeClassification =
   | { kind: "exact"; listing: ParsedListing; units: number[] }
   | { kind: "unsure"; choices: ParsedListing[]; reason: string }
@@ -336,6 +334,181 @@ export async function queueIntakeMessage(db: PoolClient, actor: string, mid: str
     );
   }
 }
+type IntakeChoiceRow = {
+  idx: number;
+  provider: string;
+  name: string;
+  series: string;
+  year: number | null;
+  ref: string;
+  kind: string;
+  issue: number | null;
+  issue_from: number | null;
+  issue_to: number | null;
+};
+function choiceIssues(row: IntakeChoiceRow) {
+  if (row.kind === "range") return `#${row.issue_from}–${row.issue_to}`;
+  if (row.kind === "single") return `#${row.issue}`;
+  return "single book";
+}
+export async function promoteIntakeQuestion(
+  db: PoolClient,
+  actor: string,
+  catalogOpen?: boolean,
+): Promise<boolean> {
+  const any = await db.query(
+    "select intake_id from comic_intake_questions where actor=$1 limit 1",
+    [actor],
+  );
+  if (!any.rowCount) return false;
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+    "intake-question:" + actor,
+  ]);
+  if (catalogOpen === undefined) {
+    const conv = (await db.query("select context from conversations where actor=$1", [actor]))
+      .rows[0] as { context?: { choices?: unknown[] } } | undefined;
+    catalogOpen = Array.isArray(conv?.context?.choices) && conv.context.choices.length > 0;
+  }
+  if (catalogOpen) return false;
+  const active = await db.query(
+    "select 1 from comic_intake_questions where actor=$1 and asked_at is not null limit 1",
+    [actor],
+  );
+  if (active.rowCount) return false;
+  const next = (
+    await db.query(
+      `select q.intake_id,q.ask_count,i.title_text from comic_intake_questions q
+       join comic_intakes i on i.id=q.intake_id
+       where q.actor=$1 and q.asked_at is null and i.state='ambiguous' and i.expires>now()
+       order by q.created,q.intake_id limit 1 for update of q`,
+      [actor],
+    )
+  ).rows[0] as { intake_id: number | string; ask_count: number; title_text: string } | undefined;
+  if (!next) return false;
+  const intakeId = Number(next.intake_id);
+  const choices = (
+    await db.query("select * from comic_intake_choices where intake_id=$1 order by idx", [intakeId])
+  ).rows as IntakeChoiceRow[];
+  if (!choices.length) return false;
+  const askCount = Number(next.ask_count) + 1;
+  const mid = askCount === 1 ? `intake:${intakeId}:choices` : `intake:${intakeId}:choices:${askCount}`;
+  const lines = choices.map(
+    (p, i) => `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}`,
+  );
+  const body = `I found more than one possible match for "${next.title_text}". Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
+  await db.query(
+    "update comic_intake_questions set asked_at=now(),ask_count=$2,mid=$3 where intake_id=$1",
+    [intakeId, askCount, mid],
+  );
+  await queueIntakeMessage(db, actor, mid, body);
+  return true;
+}
+export async function holdIntakeQuestions(db: PoolClient, actor: string): Promise<void> {
+  const active = await db.query(
+    "select intake_id from comic_intake_questions where actor=$1 and asked_at is not null limit 1",
+    [actor],
+  );
+  if (!active.rowCount) return;
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+    "intake-question:" + actor,
+  ]);
+  const rows = (
+    await db.query(
+      "select intake_id,mid from comic_intake_questions where actor=$1 and asked_at is not null for update",
+      [actor],
+    )
+  ).rows as Array<{ intake_id: number | string; mid: string | null }>;
+  for (const row of rows) {
+    if (row.mid) {
+      await db.query(
+        "delete from telegram_outbox where actor=$1 and mid=$2 and state='pending'",
+        [actor, row.mid],
+      );
+      await db.query(
+        "delete from actor_notices where actor=$1 and mid=$2 and delivered is null",
+        [actor, row.mid],
+      );
+    }
+    await db.query("update comic_intake_questions set asked_at=null where intake_id=$1", [
+      row.intake_id,
+    ]);
+  }
+}
+export type DeliveredIntakeQuestion = {
+  intakeId: number;
+  actor: string;
+  titleText: string;
+  mid: string;
+  deliveredAt: Date;
+};
+export async function lastDeliveredIntakeQuestion(
+  db: PoolClient,
+  actor: string,
+): Promise<DeliveredIntakeQuestion | undefined> {
+  const any = await db.query(
+    "select intake_id from comic_intake_questions where actor=$1 limit 1",
+    [actor],
+  );
+  if (!any.rowCount) return;
+  const local = actor === "local";
+  const delivery = local
+    ? "(select n.delivered from actor_notices n where n.actor=q.actor and n.mid=q.mid and n.delivered is not null)"
+    : "(select o.sent_at from telegram_outbox o where o.actor=q.actor and o.mid=q.mid and o.state='sent')";
+  const rows = (
+    await db.query(
+      `select q.intake_id,q.actor,q.mid,i.title_text,${delivery} as delivered_at
+       from comic_intake_questions q join comic_intakes i on i.id=q.intake_id
+       where q.actor=$1 and q.mid is not null`,
+      [actor],
+    )
+  ).rows as Array<{
+    intake_id: number | string;
+    actor: string;
+    mid: string;
+    title_text: string;
+    delivered_at: Date | string | null;
+  }>;
+  const delivered = rows
+    .filter((row) => row.delivered_at !== null && row.delivered_at !== undefined)
+    .sort(
+      (a, b) =>
+        new Date(b.delivered_at as Date | string).getTime() -
+          new Date(a.delivered_at as Date | string).getTime() ||
+        Number(b.intake_id) - Number(a.intake_id),
+    );
+  const top = delivered[0];
+  if (!top) return;
+  return {
+    intakeId: Number(top.intake_id),
+    actor: top.actor,
+    titleText: top.title_text,
+    mid: top.mid,
+    deliveredAt: new Date(top.delivered_at as Date | string),
+  };
+}
+export async function cancelIntakeQuestion(
+  db: PoolClient,
+  actor: string,
+  intakeId: number,
+): Promise<string> {
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+    "intake-question:" + actor,
+  ]);
+  const row = (
+    await db.query("select title_text from comic_intakes where id=$1 and actor=$2 for update", [
+      intakeId,
+      actor,
+    ])
+  ).rows[0] as { title_text: string } | undefined;
+  if (!row) return "Nothing to cancel.";
+  await db.query(
+    "update comic_intakes set state='failed',classification='cancelled',last_error='CANCELLED',lease_token=null,lease_until=null,updated=now() where id=$1",
+    [intakeId],
+  );
+  await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
+  await promoteIntakeQuestion(db, actor);
+  return `Cancelled the comic request for "${row.title_text}". Nothing was downloaded.`;
+}
 export async function completeExactIntake(
   db: PoolClient,
   intake: { id: number; actor: string; title_text: string },
@@ -360,7 +533,6 @@ export async function completeExactIntake(
       year: listing.year,
       kind: "comic",
       aliases: [],
-      ...(listing.kind === "edition" ? { finished: true, released: 1 } : {}),
     };
     const inserted = await db.query(
       "insert into titles(id,data) values($1,$2) on conflict(id) do nothing",
@@ -420,32 +592,24 @@ export async function answerIntakeQuestion(
   db: PoolClient,
   actor: string,
   pick: string | undefined,
+  yearReply?: number,
 ): Promise<{ text: string; request?: string } | undefined> {
+  const delivered = await lastDeliveredIntakeQuestion(db, actor);
+  if (!delivered) return;
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,57))", [
+    "intake-question:" + actor,
+  ]);
   const question = (
     await db.query(
-      "select intake_id from comic_intake_questions where actor=$1 order by created desc,intake_id desc limit 1 for update",
-      [actor],
+      "select intake_id from comic_intake_questions where intake_id=$1 and actor=$2 for update",
+      [delivered.intakeId, actor],
     )
   ).rows[0] as { intake_id: number | string } | undefined;
   if (!question) return;
   const intakeId = Number(question.intake_id);
   const choices = (
-    await db.query(
-      "select * from comic_intake_choices where intake_id=$1 order by idx",
-      [intakeId],
-    )
-  ).rows as Array<{
-    idx: number;
-    provider: string;
-    name: string;
-    series: string;
-    year: number | null;
-    ref: string;
-    kind: string;
-    issue: number | null;
-    issue_from: number | null;
-    issue_to: number | null;
-  }>;
+    await db.query("select * from comic_intake_choices where intake_id=$1 order by idx", [intakeId])
+  ).rows as IntakeChoiceRow[];
   const index = pick === undefined ? (choices.length === 1 ? 1 : 0) : Number(pick);
   if (!Number.isInteger(index) || index < 1 || index > choices.length)
     return { text: "Choose a listed number or start a new search." };
@@ -460,14 +624,30 @@ export async function answerIntakeQuestion(
     | undefined;
   if (!intake || intake.actor !== actor) return;
   if (intake.expired) {
+    await db.query(
+      "update comic_intakes set state='failed',classification='none',last_error='EXPIRED',lease_token=null,lease_until=null,updated=now() where id=$1",
+      [intakeId],
+    );
     await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
+    await promoteIntakeQuestion(db, actor);
     return { text: "That comic request expired. Start a new search." };
   }
   if (intake.state !== "ambiguous") {
     await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
+    await promoteIntakeQuestion(db, actor);
     return { text: "That choice is no longer available." };
   }
-  const year = choice.year ?? (typeof intake.scope.year === "number" ? intake.scope.year : new Date().getUTCFullYear());
+  const year =
+    choice.year ??
+    (typeof intake.scope.year === "number" ? intake.scope.year : yearReply);
+  if (year === undefined)
+    return {
+      text: `That listing for "${intake.title_text}" does not state a year, so I won't guess one. ${
+        choices.length > 1
+          ? "Reply with the number and year (for example 1 2026)"
+          : "Reply with the year (for example 2026)"
+      } or start a new search with the year.`,
+    };
   const listing: IntakeListing = {
     provider: choice.provider,
     name: choice.name,
@@ -488,6 +668,7 @@ export async function answerIntakeQuestion(
     units,
     { queueMessage: false },
   );
+  await promoteIntakeQuestion(db, actor);
   return { text: done.message, ...(done.request ? { request: done.request } : {}) };
 }
 export class ComicIntakeWorker {
@@ -507,7 +688,7 @@ export class ComicIntakeWorker {
         );
       });
     const due = await this.state.pool.query(
-      "select id from comic_intakes where (next_attempt<=now() or expires<=now()) and (state='pending' or (state='running' and lease_until<now())) order by id limit 5",
+      "select id from comic_intakes where (next_attempt<=now() or expires<=now()) and (state='pending' or (state='running' and lease_until<now()) or (state='ambiguous' and expires<=now())) order by id limit 5",
     );
     // Sequential claims: leases begin only when ready and a rejected claim
     // propagates before the next row starts, holding no detached promises.
@@ -516,12 +697,12 @@ export class ComicIntakeWorker {
       const claimed = (
         await this.state.pool.query(
           `update comic_intakes set state='running',lease_token=$2,lease_until=now()+interval '30 seconds',attempts=attempts+1,updated=now()
-         where id=$1 and (next_attempt<=now() or expires<=now()) and (state='pending' or (state='running' and lease_until<now()))
-         returning id,actor,title_text,scope,attempts,expires<=now() expired`,
+         where id=$1 and (next_attempt<=now() or expires<=now()) and (state='pending' or (state='running' and lease_until<now()) or (state='ambiguous' and expires<=now()))
+         returning id,actor,title_text,scope,attempts,classification,expires<=now() expired`,
           [id, token],
         )
       ).rows[0] as
-        | { id: number; actor: string; title_text: string; scope: Record<string, unknown>; attempts: number; expired: boolean }
+        | { id: number; actor: string; title_text: string; scope: Record<string, unknown>; attempts: number; classification: string | null; expired: boolean }
         | undefined;
       if (!claimed) return 0;
       // All writes fenced by token + unexpired lease; ready writes evidence and
@@ -545,6 +726,10 @@ export class ComicIntakeWorker {
             [id, state, extra.last_error ?? null, token],
           );
         });
+      const expiredBody =
+        claimed.classification === "unsure"
+          ? `The comic request for "${claimed.title_text}" expired after 30 days without a choice. Nothing was downloaded.`
+          : `No exact match for "${claimed.title_text}" was found after 30 days. Discovery stopped.`;
       const finishExpired = async () =>
         this.state.tx(async (db) => {
           if (!(await fenced(db))) return false;
@@ -552,12 +737,9 @@ export class ComicIntakeWorker {
             "update comic_intakes set state='failed',classification='none',lease_token=null,lease_until=null,last_error='EXPIRED',updated=now() where id=$1 and state='running' and lease_token=$2",
             [id, token],
           );
-          await queueIntakeMessage(
-            db,
-            claimed.actor,
-            `intake:${id}:expired`,
-            `No exact match for "${claimed.title_text}" was found after 30 days. Discovery stopped.`,
-          );
+          await queueIntakeMessage(db, claimed.actor, `intake:${id}:expired`, expiredBody);
+          await db.query("delete from comic_intake_questions where intake_id=$1", [id]);
+          await promoteIntakeQuestion(db, claimed.actor);
           return true;
         });
       const finishNone = async () =>
@@ -571,12 +753,9 @@ export class ComicIntakeWorker {
               "update comic_intakes set state='failed',classification='none',lease_token=null,lease_until=null,last_error='EXPIRED',updated=now() where id=$1 and state='running' and lease_token=$2",
               [id, token],
             );
-            await queueIntakeMessage(
-              db,
-              claimed.actor,
-              `intake:${id}:expired`,
-              `No exact match for "${claimed.title_text}" was found after 30 days. Discovery stopped.`,
-            );
+            await queueIntakeMessage(db, claimed.actor, `intake:${id}:expired`, expiredBody);
+            await db.query("delete from comic_intake_questions where intake_id=$1", [id]);
+            await promoteIntakeQuestion(db, claimed.actor);
             return true;
           }
           const backoff = Math.min(3600, 60 * 2 ** Math.max(0, claimed.attempts - 1));
@@ -604,18 +783,14 @@ export class ComicIntakeWorker {
             );
           }
           await db.query(
-            "insert into comic_intake_questions(intake_id,actor,created) values($1,$2,now()) on conflict(intake_id) do update set actor=excluded.actor,created=now()",
+            "insert into comic_intake_questions(intake_id,actor,created,asked_at,ask_count,mid) values($1,$2,now(),null,0,null) on conflict(intake_id) do update set actor=excluded.actor,created=now(),asked_at=null,ask_count=0,mid=null",
             [id, claimed.actor],
           );
           await db.query(
             "update comic_intakes set state='ambiguous',classification='unsure',lease_token=null,lease_until=null,last_error=$3,updated=now() where id=$1 and state='running' and lease_token=$2",
             [id, token, reason.slice(0, 120)],
           );
-          const lines = choices.map(
-            (p, i) => `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${listingIssues(p)}`,
-          );
-          const body = `I found more than one possible match for "${claimed.title_text}". Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
-          await queueIntakeMessage(db, claimed.actor, `intake:${id}:choices`, body);
+          await promoteIntakeQuestion(db, claimed.actor);
           return true;
         });
       const finishExact = async (listing: ParsedListing, units: number[]) =>

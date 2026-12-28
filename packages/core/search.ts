@@ -77,6 +77,30 @@ function listingIdentity(release: Hit) {
     coverage: sortedUnits(listingUnits(parsed)),
   };
 }
+function exactComicAutoApproval(
+  s: Search,
+  release: Hit,
+  decision: Parameters<typeof bookOffer>[2],
+  pack: boolean,
+) {
+  if (s.data.kind !== "comic" || release.grant || release.extra || pack) return false;
+  const offer = bookOffer(s, release, decision, pack);
+  if (!offer) return false;
+  const requested = sortedUnits(s.requested ?? s.units);
+  const remaining = sortedUnits(s.units);
+  const identity = listingIdentity(release);
+  const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+  return (
+    !!identity &&
+    identity.year !== undefined &&
+    identity.year === s.data.year &&
+    identity.series === normalize(s.data.name) &&
+    sameUnits(identity.coverage, requested) &&
+    sameUnits(planCoverage, remaining) &&
+    offer.plan.title === s.data.id &&
+    offer.plan.year === s.data.year
+  );
+}
 export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
@@ -267,15 +291,42 @@ export class Searches {
   private async autoApprove(s: Search, discoveryKey: string) {
     return this.state.tx(async (db) => {
       const found = await db.query(
-        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' and enabled and expires>now() and exists(select 1 from requests r where r.id=searches.request and r.auto_approve) for update",
+        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.enabled and s.expires>now() and r.auto_approve for update of s",
         [s.request, s.revision],
       );
       if (!found.rowCount) return false;
       const disc = await db.query(
-        "select key from discoveries where request=$1 and key=$2 and not rejected and decision->>'outcome'<>'reject' for update",
+        "select key,release,decision,pack from discoveries where request=$1 and key=$2 and not rejected and decision->>'outcome'<>'reject' for update",
         [s.request, discoveryKey],
       );
-      if (!disc.rowCount) return false;
+      const row = disc.rows[0] as
+        | { key: string; release: Hit; decision: Parameters<typeof bookOffer>[2]; pack: boolean }
+        | undefined;
+      if (!row) return false;
+      if (!exactComicAutoApproval(s, row.release, row.decision, !!row.pack)) return false;
+      const others = await db.query(
+        "select key,release,decision,pack from discoveries where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' and key<>$3",
+        [s.request, found.rows[0].attempt, discoveryKey],
+      );
+      const requested = sortedUnits(s.requested ?? s.units);
+      for (const other of others.rows as Array<{
+        key: string;
+        release: Hit;
+        decision: Parameters<typeof bookOffer>[2];
+        pack: boolean;
+      }>) {
+        if (!storedSeedsConfirmed(other.release)) continue;
+        const otherOffer = bookOffer(s, other.release, other.decision, !!other.pack);
+        if (!otherOffer) continue;
+        const identity = listingIdentity(other.release);
+        if (
+          !identity ||
+          identity.year !== s.data.year ||
+          identity.series !== normalize(s.data.name) ||
+          !sameUnits(identity.coverage, requested)
+        )
+          return false;
+      }
       await db.query("update searches set enabled=true where request=$1", [s.request]);
       await db.query("update discoveries set accepted=true where request=$1 and key=$2", [
         s.request,
@@ -541,7 +592,8 @@ export class Searches {
       if (!offer) {
         autoNote = "Automatic approval skipped: discovery is not an exact single-book match. ";
       } else if (!(option.accepted || option.trusted)) {
-        const requestUnits = sortedUnits(s.units);
+        const requestUnits = sortedUnits(s.requested ?? s.units);
+        const remainingUnits = sortedUnits(s.units);
         const requestSeries = normalize(s.data.name);
         const requestYear = s.data.year;
         const chosenIdentity = listingIdentity(h);
@@ -552,7 +604,7 @@ export class Searches {
           chosenIdentity.year === requestYear &&
           chosenIdentity.series === requestSeries &&
           sameUnits(chosenIdentity.coverage, requestUnits) &&
-          sameUnits(planCoverage, requestUnits) &&
+          sameUnits(planCoverage, remainingUnits) &&
           offer.plan.title === s.data.id &&
           offer.plan.year === requestYear &&
           !h.extra &&
@@ -580,7 +632,7 @@ export class Searches {
         } else {
           const approved = await this.autoApprove(s, option.key);
           if (approved) return;
-          return;
+          autoNote = "Automatic approval skipped: discovery changed before approval. ";
         }
       }
     }
