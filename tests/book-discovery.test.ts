@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import { curatedComicTitles } from "../packages/core/book-catalog";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
 import { details, rss } from "../packages/core/listings";
@@ -118,6 +119,84 @@ test("comic year filtering accepts ongoing issues while keeping runs strict", ()
   );
   assert.equal(explicitOngoing.outcome, "review");
   assert.deepEqual(explicitOngoing.units, [1]);
+});
+
+test("ongoing comic issue years after series start are accepted only for the right series", () => {
+  const curated = curatedComicTitles();
+  const find = (id: string) => {
+    const title = curated.find((entry) => entry.id === id);
+    assert.ok(title, id);
+    return title;
+  };
+  const cases: [string, string, number][] = [
+    ["comic:transformers-2023", "Transformers #6 (2024)", 6],
+    ["comic:saga-2012", "Saga #57 (2022)", 57],
+    ["comic:radiant-black-2021", "Radiant Black #12 (2022)", 12],
+  ];
+  for (const [id, name, unit] of cases) {
+    const target = { data: find(id), season: 1, units: [unit] };
+    const hit: Hit = {
+      provider: "getcomics",
+      ref: "/comics/series-issue/",
+      name,
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+    };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(verdict.outcome, "review", name);
+    assert.deepEqual(verdict.units, [unit], name);
+    assert.ok(!verdict.reasons.includes("wrong year or run"), name);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, unit, name);
+    const decision = bookDecision(target, verdict);
+    assert.equal(decision.outcome, "review", name);
+    assert.deepEqual(decision.units, [unit], name);
+  }
+  const older: [string, string, number][] = [
+    ["comic:transformers-2023", "Transformers #6 (2022)", 6],
+    ["comic:saga-2012", "Saga #57 (2011)", 57],
+    ["comic:radiant-black-2021", "Radiant Black #12 (2020)", 12],
+  ];
+  for (const [id, name, unit] of older) {
+    const target = { data: find(id), season: 1, units: [unit] };
+    const hit: Hit = {
+      provider: "getcomics",
+      ref: "/comics/series-issue/",
+      name,
+      issuer: "getcomics-uploader",
+      mirrors: ["pixeldrain:Abcd1234"],
+    };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(verdict.outcome, "reject", name);
+    assert.ok(verdict.reasons.includes("wrong year or run"), name);
+    assert.equal(bookOffer(target, hit, verdict), undefined, name);
+  }
+  // A same-name relaunch in the catalog and a spin-off stay rejected.
+  const superior = catalog.find((entry) => entry.id === "superior-2013");
+  assert.ok(superior);
+  const relaunch: Hit = {
+    provider: "getcomics",
+    ref: "/comics/superior-spider-man/",
+    name: "Superior Spider-Man #1 (2023)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+  };
+  const [relaunchVerdict] = decide({ data: superior, season: 1, units: [1] }, [relaunch]);
+  assert.equal(relaunchVerdict.outcome, "reject");
+  assert.ok(relaunchVerdict.reasons.includes("wrong year or run"));
+  assert.equal(bookOffer({ data: superior, season: 1, units: [1] }, relaunch, relaunchVerdict), undefined);
+  const spinOff: Hit = {
+    provider: "getcomics",
+    ref: "/comics/saga-deluxe/",
+    name: "Saga Deluxe #57 (2022)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+  };
+  const [spinOffVerdict] = decide({ data: find("comic:saga-2012"), season: 1, units: [57] }, [spinOff]);
+  assert.equal(spinOffVerdict.outcome, "reject");
+  assert.ok(spinOffVerdict.reasons.includes("spin-off or different title"));
+  assert.equal(bookOffer({ data: find("comic:saga-2012"), season: 1, units: [57] }, spinOff, spinOffVerdict), undefined);
 });
 
 test("comic matching separates spin-offs, collections, variants and wrong series", () => {
