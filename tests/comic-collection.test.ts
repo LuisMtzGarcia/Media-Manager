@@ -1303,3 +1303,49 @@ test("partial verified collections approve covered units while uncovered request
   const [disjointVerdict] = decide(disjointTarget, [collection]);
   assert.equal(bookOffer(disjointTarget, collection, disjointVerdict, false, disjoint), undefined);
 });
+
+test("Walking Dead Comics heading parses and offers the stated issue run", () => {
+  const walkingDead: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: ["Walking Dead", "The Walking Dead 2003"],
+    finished: true,
+    released: 12,
+  };
+  const hit = getComics("The Walking Dead Comics #1 \u2013 193 (2003-2019)", {
+    ref: "/comics/walking-dead/",
+    mirrors: ["pixeldrain:WalkingDead1"],
+  });
+  const units = Array.from({ length: 12 }, (_, index) => index + 1);
+  const target = { data: walkingDead, season: 1, units };
+  const [verdict] = decide(target, [hit]);
+  assert.equal(verdict.outcome, "review");
+  assert.deepEqual(verdict.units, units);
+  const parsed = parseComicCollectionRelease(walkingDead, hit.name);
+  assert.deepEqual(parsed, { issues: Array.from({ length: 193 }, (_, index) => index + 1) });
+  const catalog = loadVerifiedEditionCatalogSync();
+  assert.equal(verifiedComicCollection(catalog, walkingDead, parsed as never), undefined);
+  const offer = bookOffer(target, hit, verdict, false, catalog);
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
+  assert.deepEqual(offer.plan.coverage, units);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 193,
+    edition: "listing-collection-1-193",
+  });
+  const decision = bookDecision(target, verdict, catalog);
+  assert.equal(decision.outcome, "review");
+  assert.deepEqual(decision.units, units);
+  for (const name of [
+    "The Walking Dead Deluxe #1 - 193 (2003-2019)",
+    "The Walking Dead Comics: Survivors #1 - 193 (2003-2019)",
+    "The Walking Dead Comics Comics #1 - 193 (2003-2019)",
+    "The Walking Dead Comics #1 - 193 (2004-2019)",
+    "The Walking Dead Comics #1 - 193",
+  ])
+    assert.equal(parseComicCollectionRelease(walkingDead, name), undefined, name);
+});
