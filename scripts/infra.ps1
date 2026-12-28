@@ -4,6 +4,9 @@ $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"
 . "$PSScriptRoot\service-recovery.ps1"
+if(-not $Stop){
+    Assert-RecoveryRehearsalUnsupported -Script 'infra.ps1' -Reason 'it uses live ports 15432 and 16379; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
+}
 $env:Path="$tools\redis\Memurai;$env:Path"
 $memurai=Join-Path $tools 'redis\Memurai\memurai.exe'
 function New-LocalSecret { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) }
@@ -21,6 +24,9 @@ if(!$env:PGPASSWORD -or !$env:REDIS_PASSWORD){throw 'Missing database configurat
 $env:REDISCLI_AUTH=$env:REDIS_PASSWORD
 $redisPidFile=Join-Path $PWD '.runtime\redis.pid'
 if($Stop){
+    if((Test-RecoveryRehearsalMode) -and (Test-Path -LiteralPath $memurai -PathType Leaf)){
+        throw 'infra.ps1 -Stop does not support rehearsal mode for Memurai: it uses live port 16379'
+    }
     if(Test-Path .runtime/pg/PG_VERSION){
         pg_ctl -D .runtime/pg status | Out-Null
         if(!$LASTEXITCODE){

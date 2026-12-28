@@ -3,6 +3,7 @@ param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
+Assert-RecoveryRehearsalUnsupported -Script 'jellyfin.ps1' -Reason 'it uses live port 18096; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 & "$PSScriptRoot\volume.ps1"
 New-Item -Type Directory -Force .runtime/jellyfin/config | Out-Null
 if(!(Test-Path .runtime/jellyfin/config/network.xml)){

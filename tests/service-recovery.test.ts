@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1658,6 +1659,83 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
       assert.equal(output.pidExists, false, item.name);
       assert.equal(output.sentinelSame, true, item.name);
     }
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("rehearsal mode requires explicit ports and refuses scripts with hardcoded live ports", () => {
+  const createdRoots: string[] = [];
+  try {
+    const root = createRehearsalRoot();
+    createdRoots.push(root);
+    writeFileSync(join(root, "sentinel.txt"), "unchanged");
+    const portScript = `$ErrorActionPreference='Stop'
+$env:MM_REHEARSAL_MODE='1'
+$env:MM_REHEARSAL_ROOT=${psQuote(root)}
+. ${psQuote(join(root, "scripts", "service-recovery.ps1"))}
+$out=[ordered]@{ error=$null; sentinel=[IO.File]::ReadAllText(${psQuote(join(root, "sentinel.txt"))}) }
+try { $null=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432 } catch { $out.error=$_.Exception.Message }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+    const portOutput = JSON.parse(runPowerShell(portScript)) as { error: string | null; sentinel: string };
+    assert.match(portOutput.error ?? "", /MM_REHEARSAL_PG_PORT is required/i);
+    assert.equal(portOutput.sentinel, "unchanged");
+
+    const scriptRoot = createRehearsalRoot();
+    createdRoots.push(scriptRoot);
+    for (const name of ["env.ps1", "device-setup.ps1"]) {
+      copyFileSync(join(scriptsRoot, name), join(scriptRoot, "scripts", name));
+    }
+    mkdirSync(join(scriptRoot, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+    writeFileSync(join(scriptRoot, ".tools", "node-v24.24.0-win-x64", "node.exe"), "");
+    writeFileSync(join(scriptRoot, "sentinel.txt"), "unchanged");
+    const scriptNames = [
+      "infra.ps1",
+      "komga.ps1",
+      "jellyfin.ps1",
+      "komga-relay.ps1",
+      "start.ps1",
+      "qbittorrent.ps1",
+      "prowlarr.ps1",
+      "flaresolverr.ps1",
+      "setup-komga.ps1",
+      "setup-jellyfin.ps1",
+    ];
+    for (const name of scriptNames) {
+      copyFileSync(join(scriptsRoot, name), join(scriptRoot, "scripts", name));
+    }
+    const before = readdirSync(scriptRoot, { recursive: true }).map(String).sort();
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (!key.toUpperCase().startsWith("MM_REHEARSAL_")) env[key] = value;
+    }
+    env.MM_REHEARSAL_MODE = "1";
+    env.MM_REHEARSAL_ROOT = scriptRoot;
+    for (const name of scriptNames) {
+      const result = spawnSync(
+        shell,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          join(scriptRoot, "scripts", name),
+        ],
+        { encoding: "utf8", timeout: 30000, env },
+      );
+      assert.notEqual(result.status, 0, `${name} should refuse rehearsal mode`);
+      assert.match(
+        `${result.stdout}\n${result.stderr}`,
+        /does not support rehearsal mode/i,
+        `${name} refusal message`,
+      );
+    }
+    const after = readdirSync(scriptRoot, { recursive: true }).map(String).sort();
+    assert.deepEqual(after, before);
+    assert.equal(readFileSync(join(scriptRoot, "sentinel.txt"), "utf8"), "unchanged");
   } finally {
     for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
   }

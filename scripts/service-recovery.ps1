@@ -93,11 +93,21 @@ function Get-RecoveryRehearsalPort {
     )
     if(-not (Test-RecoveryRehearsalMode)){return $Default}
     $raw=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_'+$Name)
-    if([string]::IsNullOrWhiteSpace($raw)){return $Default}
+    if([string]::IsNullOrWhiteSpace($raw)){throw "Rehearsal port MM_REHEARSAL_$Name is required in rehearsal mode"}
     $value=0
     if(-not [int]::TryParse($raw,[ref]$value) -or $value -lt 20000 -or $value -gt 65535){throw "Invalid rehearsal port for $Name"}
     if(@(3210,8080,8081,8191,9696,15432,16379,18096,25601) -contains $value){throw "Rehearsal port for $Name must not use a live port"}
     return $value
+}
+
+function Assert-RecoveryRehearsalUnsupported {
+    param(
+        [Parameter(Mandatory=$true)][string]$Script,
+        [Parameter(Mandatory=$true)][string]$Reason
+    )
+    if(Test-RecoveryRehearsalMode){
+        throw "$Script does not support rehearsal mode: $Reason"
+    }
 }
 
 function ConvertFrom-RecoveryPidText {

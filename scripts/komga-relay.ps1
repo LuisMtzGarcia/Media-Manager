@@ -58,6 +58,7 @@ function Start-KomgaRelay {
         [Parameter(Mandatory=$true)][string]$RepositoryRoot,
         [hashtable]$Adapters=@{}
     )
+    Assert-RecoveryRehearsalUnsupported -Script 'komga-relay.ps1' -Reason 'it uses live port 25601; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
     $config=Get-KomgaRelayConfiguration -RepositoryRoot $RepositoryRoot
     $exists=Get-RecoveryAdapter $Adapters 'Exists' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
     $resolve=Get-RecoveryAdapter $Adapters 'ResolvePath' { param($path) (Resolve-Path -LiteralPath $path -ErrorAction Stop).Path }
@@ -113,6 +114,7 @@ function Stop-KomgaRelay {
         [Parameter(Mandatory=$true)][string]$RepositoryRoot,
         [hashtable]$Adapters=@{}
     )
+    Assert-RecoveryRehearsalUnsupported -Script 'komga-relay.ps1' -Reason 'it uses live port 25601; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
     $config=Get-KomgaRelayConfiguration -RepositoryRoot $RepositoryRoot
     $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
     $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}

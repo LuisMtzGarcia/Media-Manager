@@ -3,6 +3,7 @@ param()
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
+Assert-RecoveryRehearsalUnsupported -Script 'qbittorrent.ps1' -Reason 'it uses live port 8081; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $exe='C:\Program Files\qBittorrent\qbittorrent.exe'
 if(!(Test-Path -LiteralPath $exe -PathType Leaf)){throw 'qBittorrent not installed'}
