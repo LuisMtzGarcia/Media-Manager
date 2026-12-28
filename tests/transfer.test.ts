@@ -10,7 +10,7 @@ import {
   type Source,
   QBittorrent,
 } from "../packages/core/transfer";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Storage } from "../packages/core/storage";
@@ -264,6 +264,43 @@ test("authorizedBook quarantines a complete corrupt partial and redownloads on r
     );
     assert.equal(ranges, 1);
     assert.equal((await readFile(join(complete, hash + ".zip"))).equals(valid), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+test("authorizedBook refuses a hard-linked partial and leaves the library file untouched", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-authorized-link-"));
+  try {
+    const incomplete = join(root, "Downloads", "Incomplete");
+    const library = join(root, "Library");
+    await mkdir(incomplete, { recursive: true });
+    await mkdir(library, { recursive: true });
+    const libraryFile = join(library, "book.cbz");
+    await writeFile(libraryFile, "library bytes");
+    const hash = "a".repeat(64);
+    const part = join(incomplete, hash + ".part");
+    await link(libraryFile, part);
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async (parts: string[]) => join(root, ...parts),
+    } as unknown as Storage;
+    const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
+    const state = { pool: { connect: async () => db } } as unknown as State;
+    let inspected = 0;
+    const source: Source = {
+      inspect: async () => {
+        inspected++;
+        return { name: "book.zip", bytes: 4 };
+      },
+      range: async () => new Response("data", { status: 200 }),
+    };
+    await assert.rejects(
+      authorizedBook(state, storage, [source], hash, 4, new AbortController().signal, () => {}),
+      /UNSAFE_PATH/,
+    );
+    assert.equal(inspected, 0);
+    assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
+    assert.equal(await readFile(part, "utf8"), "library bytes");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

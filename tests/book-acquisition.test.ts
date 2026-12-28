@@ -3857,6 +3857,64 @@ test("PixelDrain book transfer quarantines a complete corrupt partial and redown
   }
 });
 
+test("PixelDrain book transfer refuses a hard-linked partial and leaves the library file untouched", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: 2048,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-pd-link-part-"));
+  try {
+    const key = digest(
+      ["book-pixeldrain", "Abcd1234", "Signal Harbor 001.cbz", String(book.length)].join("/"),
+    ).slice(0, 40);
+    const dir = join(root, "Downloads", "Incomplete");
+    const library = join(root, "Library");
+    await fspModule.mkdir(dir, { recursive: true });
+    await fspModule.mkdir(library, { recursive: true });
+    const libraryFile = join(library, "book.cbz");
+    await fspModule.writeFile(libraryFile, "library bytes");
+    await fspModule.link(libraryFile, join(dir, key + ".part"));
+    const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+    const { storage } = virtualStorage(new Map(), root);
+    let fileRequests = 0;
+    const http = async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/info"))
+        return Response.json({
+          id: "Abcd1234",
+          name: "Signal Harbor 001.cbz",
+          size: book.length,
+          hash_sha256: digest(book),
+        });
+      fileRequests++;
+      return new Response(book as unknown as BodyInit, { status: 200 });
+    };
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /UNSAFE_PATH/,
+    );
+    assert.equal(fileRequests, 0);
+    assert.equal(await fspModule.readFile(libraryFile, "utf8"), "library bytes");
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {
   const pages = [await jpeg("#102030"), await jpeg("#405060")];
   const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";

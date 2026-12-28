@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   providerRetryAfter,
 } from "../packages/core/book-providers";
 import type { Storage } from "../packages/core/storage";
+import { digest } from "../packages/core/state";
 
 const publicResolver = async () => ["93.184.216.34"];
 
@@ -302,6 +303,67 @@ test("HTTP failures record the status class safely", async () => {
         return true;
       },
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("mirror cleanup only removes app-created partials and never library files or link targets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mm-mirror-safety-"));
+  try {
+    const incomplete = join(root, "Downloads", "Incomplete");
+    const library = join(root, "Library");
+    await mkdir(incomplete, { recursive: true });
+    await mkdir(library, { recursive: true });
+    const libraryFile = join(library, "book.cbz");
+    await writeFile(libraryFile, "library bytes");
+    const sentinel = join(incomplete, "keep.part");
+    await writeFile(sentinel, "sentinel");
+    const storage = {
+      verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
+      dir: async () => incomplete,
+    } as unknown as Storage;
+    const mirror = {
+      kind: "link" as const,
+      provider: "direct" as const,
+      url: "https://files.example.test/book.cbz",
+    };
+    const zip = Buffer.from("PK\x03\x04synthetic");
+    const downloaded = await downloadBookMirrorLink(
+      (async () =>
+        new Response(zip, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(zip.length) },
+        })) as unknown as typeof fetch,
+      storage,
+      mirror,
+      { signal: new AbortController().signal, resolver: publicResolver },
+    );
+    assert.equal(downloaded.data.equals(zip), true);
+    assert.deepEqual((await readdir(incomplete)).sort(), ["keep.part"]);
+    assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
+    const expectedSha256 = "a".repeat(64);
+    const baseKey = digest(
+      ["book-mirror-part", mirror.provider, mirror.url, expectedSha256].join("\n"),
+    ).slice(0, 40);
+    const linked = join(incomplete, baseKey + ".1000.tok.part");
+    await link(libraryFile, linked);
+    let calls = 0;
+    await assert.rejects(
+      downloadBookMirrorLink(
+        (async () => {
+          calls++;
+          throw Error("HTTP should not run");
+        }) as unknown as typeof fetch,
+        storage,
+        mirror,
+        { signal: new AbortController().signal, resolver: publicResolver, expectedSha256 },
+      ),
+      /UNSAFE_PATH/,
+    );
+    assert.equal(calls, 0);
+    assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
+    assert.equal(await readFile(linked, "utf8"), "library bytes");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
