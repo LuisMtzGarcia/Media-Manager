@@ -28,6 +28,14 @@ if($Stop){
         throw 'infra.ps1 -Stop does not support rehearsal mode for Memurai: it uses live port 16379'
     }
     if(Test-Path .runtime/pg/PG_VERSION){
+        if(Test-RecoveryRehearsalMode){
+            $pgDataDirectory=Join-Path $PWD '.runtime\pg'
+            $postmaster=Get-RecoveryPostgresPostmasterRecord -DataDirectory $pgDataDirectory
+            $ownDataDirectory=Get-RecoveryCanonicalPathOrFull $pgDataDirectory
+            if($null -eq $postmaster -or -not (Test-RecoveryPathEqual $postmaster.DataDirectory $ownDataDirectory)){
+                throw 'Rehearsal mode refuses to stop PostgreSQL: .runtime/pg/postmaster.pid does not name this root''s data directory'
+            }
+        }
         pg_ctl -D .runtime/pg status | Out-Null
         if(!$LASTEXITCODE){
             pg_ctl -D .runtime/pg -m fast -w stop

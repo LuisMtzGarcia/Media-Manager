@@ -1741,6 +1741,125 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
   }
 });
 
+test("rehearsal infra stop refuses PostgreSQL unless postmaster.pid names this root's data directory", () => {
+  const createdRoots: string[] = [];
+  try {
+    const outside = mkdtempSync(join(tmpdir(), "mm-infra-outside-"));
+    createdRoots.push(outside);
+    mkdirSync(join(outside, "pg"), { recursive: true });
+
+    function createInfraRoot(): { root: string; marker: string } {
+      const root = createRehearsalRoot();
+      createdRoots.push(root);
+      copyFileSync(join(scriptsRoot, "env.ps1"), join(root, "scripts", "env.ps1"));
+      copyFileSync(join(scriptsRoot, "infra.ps1"), join(root, "scripts", "infra.ps1"));
+      mkdirSync(join(root, ".tools", "node-v24.24.0-win-x64"), { recursive: true });
+      writeFileSync(join(root, ".tools", "node-v24.24.0-win-x64", "node.exe"), "");
+      mkdirSync(join(root, ".tools", "pgsql", "bin"), { recursive: true });
+      const marker = join(root, "pg_ctl.calls");
+      writeFileSync(
+        join(root, ".tools", "pgsql", "bin", "pg_ctl.cmd"),
+        `@echo off\r\necho %*>>"${marker}"\r\nexit /b 0\r\n`,
+      );
+      mkdirSync(join(root, ".runtime", "pg"), { recursive: true });
+      writeFileSync(join(root, ".runtime", "pg", "PG_VERSION"), "17\n");
+      writeFileSync(
+        join(root, ".env"),
+        `PGPASSWORD=${"a".repeat(64)}\nREDIS_PASSWORD=${"b".repeat(64)}\n`,
+      );
+      return { root, marker };
+    }
+
+    function runInfraStop(root: string, rehearsal: boolean): { status: number | null; output: string } {
+      const env: NodeJS.ProcessEnv = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (!key.toUpperCase().startsWith("MM_REHEARSAL_")) env[key] = value;
+      }
+      if (rehearsal) {
+        env.MM_REHEARSAL_MODE = "1";
+        env.MM_REHEARSAL_ROOT = root;
+      }
+      const result = spawnSync(
+        shell,
+        [
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          join(root, "scripts", "infra.ps1"),
+          "-Stop",
+        ],
+        { encoding: "utf8", timeout: 30000, env },
+      );
+      return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+    }
+
+    const mismatch = createInfraRoot();
+    writeFileSync(
+      join(mismatch.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(outside, "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const mismatchBefore = readdirSync(mismatch.root, { recursive: true }).map(String).sort();
+    const mismatchResult = runInfraStop(mismatch.root, true);
+    assert.notEqual(mismatchResult.status, 0);
+    assert.match(mismatchResult.output, /postmaster\.pid does not name this root's data directory/i);
+    assert.equal(existsSync(mismatch.marker), false);
+    assert.deepEqual(readdirSync(mismatch.root, { recursive: true }).map(String).sort(), mismatchBefore);
+
+    const missing = createInfraRoot();
+    const missingBefore = readdirSync(missing.root, { recursive: true }).map(String).sort();
+    const missingResult = runInfraStop(missing.root, true);
+    assert.notEqual(missingResult.status, 0);
+    assert.match(missingResult.output, /postmaster\.pid does not name this root's data directory/i);
+    assert.equal(existsSync(missing.marker), false);
+    assert.deepEqual(readdirSync(missing.root, { recursive: true }).map(String).sort(), missingBefore);
+
+    const matching = createInfraRoot();
+    writeFileSync(
+      join(matching.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(matching.root, ".runtime", "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const matchingResult = runInfraStop(matching.root, true);
+    assert.equal(matchingResult.status, 0, matchingResult.output);
+    assert.equal(existsSync(matching.marker), true);
+    assert.match(readFileSync(matching.marker, "utf8"), /-m fast -w stop/);
+
+    const liveMismatch = createInfraRoot();
+    writeFileSync(
+      join(liveMismatch.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(outside, "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const liveResult = runInfraStop(liveMismatch.root, false);
+    assert.equal(liveResult.status, 0, liveResult.output);
+    assert.equal(existsSync(liveMismatch.marker), true);
+    assert.match(readFileSync(liveMismatch.marker, "utf8"), /-m fast -w stop/);
+
+    const memurai = createInfraRoot();
+    mkdirSync(join(memurai.root, ".tools", "redis", "Memurai"), { recursive: true });
+    writeFileSync(join(memurai.root, ".tools", "redis", "Memurai", "memurai.exe"), "");
+    const memuraiMarker = join(memurai.root, "memurai.calls");
+    writeFileSync(
+      join(memurai.root, ".tools", "redis", "Memurai", "memurai-cli.cmd"),
+      `@echo off\r\necho %*>>"${memuraiMarker}"\r\nexit /b 0\r\n`,
+    );
+    writeFileSync(
+      join(memurai.root, ".runtime", "pg", "postmaster.pid"),
+      `12345\n${join(memurai.root, ".runtime", "pg")}\n2026-01-01 00:00:00\n15432\n`,
+    );
+    const memuraiBefore = readdirSync(memurai.root, { recursive: true }).map(String).sort();
+    const memuraiResult = runInfraStop(memurai.root, true);
+    assert.notEqual(memuraiResult.status, 0);
+    assert.match(memuraiResult.output, /Memurai/i);
+    assert.equal(existsSync(memurai.marker), false);
+    assert.equal(existsSync(memuraiMarker), false);
+    assert.deepEqual(readdirSync(memurai.root, { recursive: true }).map(String).sort(), memuraiBefore);
+  } finally {
+    for (const root of createdRoots) rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("production PowerShell scripts parse cleanly with the test shell", () => {
   const scripts = [
     "service-recovery.ps1",
