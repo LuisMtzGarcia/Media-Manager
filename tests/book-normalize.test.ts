@@ -9,7 +9,7 @@ import { crc32 } from "node:zlib";
 import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
-import { archiveExecutable, prepareArchive, readRarPages } from "../packages/core/archives";
+import { archiveExecutable, listing, prepareArchive, readRarPages } from "../packages/core/archives";
 import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
@@ -617,6 +617,66 @@ test("books have no total-size ceiling while archive structure stays bounded", a
   } finally {
     oversized.fill(0);
   }
+});
+
+test("real comic and compressible black-and-white manga pages pass the expansion budget", async () => {
+  const noise = async (width: number, height: number) => {
+    const raw = Buffer.alloc(width * height * 3);
+    let state = 123456789;
+    for (let i = 0; i < raw.length; i++) {
+      state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+      raw[i] = state >>> 24;
+    }
+    return sharp(raw, { raw: { width, height, channels: 3 } }).jpeg({ quality: 85 }).toBuffer();
+  };
+  const bw = async (width: number, height: number) => {
+    const raw = Buffer.alloc(width * height, 255);
+    for (let y = 80; y < height - 80; y += 32)
+      for (let x = 80; x < width - 80; x++) if ((x + y) % 9 < 2) raw[y * width + x] = 0;
+    return sharp(raw, { raw: { width, height, channels: 1 } })
+      .png({ compressionLevel: 9 })
+      .toBuffer();
+  };
+  const comicPages = await Promise.all([1, 2, 3, 4].map(() => noise(800, 1200)));
+  const comicFiles: Record<string, Uint8Array> = {};
+  let comicExpanded = 0;
+  for (let i = 0; i < comicPages.length; i++) {
+    comicFiles["Absolute Batman 025/" + String(i + 1).padStart(3, "0") + ".jpg"] =
+      comicPages[i] as Buffer;
+    comicExpanded += (comicPages[i] as Buffer).length;
+  }
+  const comic = cbz(comicFiles, 6);
+  assert.ok(bookLimits(comic.length, false).maxExpandedBytes >= comicExpanded);
+  const normalizedComic = await normalizeBook(comic, absolute, 25, true);
+  assert.equal((await inspectBook(normalizedComic)).pages, 4);
+  const mangaPages = await Promise.all([1, 2, 3, 4].map(() => bw(1200, 1800)));
+  const mangaFiles: Record<string, Uint8Array> = {};
+  let mangaExpanded = 0;
+  for (let i = 0; i < mangaPages.length; i++) {
+    mangaFiles["One Piece v01/" + String(i + 1).padStart(3, "0") + ".png"] =
+      mangaPages[i] as Buffer;
+    mangaExpanded += (mangaPages[i] as Buffer).length;
+  }
+  const manga = cbz(mangaFiles, 6);
+  assert.ok(bookLimits(manga.length, true).maxExpandedBytes >= mangaExpanded);
+  const normalizedManga = await normalizeBook(manga, onePiece, 1, true);
+  assert.equal((await inspectBook(normalizedManga)).pages, 4);
+});
+
+test("expansion budget fails exactly above max(64 MiB, 50 x compressed size)", () => {
+  const entry = (name: string, size: number) => "Path = " + name + "\nSize = " + size + "\n";
+  const atLimit = entry("001.jpg", 32 * mib) + "\n" + entry("002.jpg", 32 * mib);
+  assert.equal(listing(atLimit, { dataLength: 1 * mib }).length, 2);
+  assert.throws(
+    () => listing(atLimit + "\n" + entry("003.jpg", 1), { dataLength: 1 * mib }),
+    /UNSAFE_ARCHIVE/,
+  );
+  const scaled = entry("001.jpg", 50 * mib) + "\n" + entry("002.jpg", 50 * mib);
+  assert.equal(listing(scaled, { dataLength: 2 * mib }).length, 2);
+  assert.throws(
+    () => listing(scaled + "\n" + entry("003.jpg", 1), { dataLength: 2 * mib }),
+    /UNSAFE_ARCHIVE/,
+  );
 });
 
 test("rejects a high-ratio archive whose total expanded size exceeds the budget", async () => {
