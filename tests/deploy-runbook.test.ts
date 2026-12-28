@@ -141,6 +141,14 @@ function findPowerShell(): string {
   throw new Error("PowerShell is required for deploy runbook tests");
 }
 
+test("rollback runbook neutralizes new pause markers and processing searches before old code starts", () => {
+  const markdown = readFileSync(deployPath, "utf8");
+  assert.match(markdown, /OWNER_PAUSED/);
+  assert.match(markdown, /APP_STOPPED/);
+  assert.match(markdown, /UPDATE searches SET phase='searching'/);
+  assert.match(markdown, /WHERE phase='processing' AND enabled/);
+});
+
 test("runbook scripts reject unknown arguments and conflicting actions with nonzero exits", () => {
   const shell = findPowerShell();
   const scripts = [

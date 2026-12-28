@@ -911,6 +911,26 @@ and before the old snapshot starts; if it fails, stop and fix the reported
 conflict, port, dependency or missing file.
 
 ```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+$rollbackMarkers = @"
+BEGIN;
+UPDATE acquisition_steps SET state='prestopped',changed=now()
+WHERE state IN ('preparing','predownloading') AND error IN ('OWNER_PAUSED','APP_STOPPED');
+UPDATE acquisition_steps SET state='failed',changed=now()
+WHERE state IN ('planned','downloading','checking','staging') AND error IN ('OWNER_PAUSED','APP_STOPPED');
+UPDATE searches SET phase='searching',due=now(),changed=now()
+WHERE phase='processing' AND enabled;
+COMMIT;
+"@
+& $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c $rollbackMarkers
+if($LASTEXITCODE -ne 0){ throw 'Rollback marker SQL failed' }
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+Pass condition: exit `0`. This neutralizes new `OWNER_PAUSED`/`APP_STOPPED`
+active steps so old `bd5a272` cannot restart a stopped torrent, and returns
+`processing` searches to `searching` so old `due()` processes them.
+
+```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $OldDeploy
 ```
 Pass condition: exit `0` with dependencies `Adopted` and old api/worker
