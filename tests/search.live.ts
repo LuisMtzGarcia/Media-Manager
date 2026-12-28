@@ -1509,12 +1509,13 @@ test("a day-long network outage retries without auto-rejecting a good release", 
     await new Searches(state, recovered, undefined, async () => [grant]).run(request);
     const after = (
       await state.pool.query(
-        "select s.phase,s.summary,d.rejected,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
+        "select s.phase,s.summary,d.rejected,d.priority,a.state step_state from searches s join discoveries d on d.request=s.request and d.key=$2 join acquisition_steps a on a.request=s.request where s.request=$1",
         [request, key],
       )
     ).rows[0];
     assert.equal(after.rejected, false);
     assert.notEqual(after.step_state, "failed");
+    assert.equal(after.priority, 0, "priority restored after the source recovers");
     assert.match(after.summary, /Verified unit 1 queued for publication/);
   } finally {
     await state.close();
@@ -1571,7 +1572,7 @@ test("book step waiting follows stored retry time and reset keeps failures until
       [asset, title.id],
     );
     await state.pool.query(
-      "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true)",
+      "insert into discoveries(request,key,release,decision,attempt,accepted,priority) values($1,$2,$3,$4,1,true,1000)",
       [
         request,
         key,
@@ -1623,6 +1624,19 @@ test("book step waiting follows stored retry time and reset keeps failures until
       await state.pool.query("select failures from acquisition_steps where asset=$1", [asset])
     ).rows[0];
     assert.equal(retried.failures, 0, "owner /retry clears failure history");
+    const failing = {
+      collect: async () => {
+        throw Error("PROVIDER_HTTP_5XX");
+      },
+    } as never;
+    await new Searches(state, transport, failing, async () => [grant]).run(request);
+    const priority = (
+      await state.pool.query("select priority from discoveries where request=$1 and key=$2", [
+        request,
+        key,
+      ])
+    ).rows[0];
+    assert.equal(priority.priority, 0, "owner /retry restores demoted priority");
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");

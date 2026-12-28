@@ -877,6 +877,10 @@ export class Searches {
         "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
         [job.asset],
       );
+      await this.state.pool.query(
+        "update discoveries set priority=greatest(0,priority-1000) where request=$1 and key=$2 and priority>=1000",
+        [s.request, option.key],
+      );
       return this.set(
         s,
         "transferring",
@@ -1072,6 +1076,11 @@ export class Searches {
           0,
         );
       if (!s.units.length) return await this.verifyProcessing(s);
+      if (s.phase === "searching")
+        await this.state.pool.query(
+          "update discoveries d set priority=greatest(0,d.priority-1000) where d.request=$1 and d.priority>=1000 and not exists(select 1 from acquisition_steps a where a.request=d.request and a.key=d.key and a.failures>0)",
+          [id],
+        );
       if (s.phase === "processing")
         return await this.set(s, "searching", "Searching for remaining units.", 0, false);
       const staged = await client.query(
