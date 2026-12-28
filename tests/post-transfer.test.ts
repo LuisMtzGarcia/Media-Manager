@@ -2613,6 +2613,89 @@ test("held rows rotate fairly so more than 25 early holds cannot starve newer el
   }
 });
 
+test("crash after publishLarge before bind continues only from a verified Complete copy", async (t) => {
+  const env = fixture(t);
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed");
+  const complete = "virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv";
+  assert.ok(env.files.has(complete));
+  const crash = () => {
+    env.db.post.get(ASSET)!.state = "working";
+    env.db.post.get(ASSET)!.handed_at = null;
+    env.db.steps.get(ASSET)!.state = STAGING.staged;
+    env.db.assets.get(ASSET)!.state = "needs_source";
+    env.db.sources.length = 0;
+    env.files.delete(INCOMPLETE);
+  };
+  crash();
+  const copies = env.storage.copies.length;
+  const inspect = env.runtime.inspectCalls.length;
+  await new PostTransfer(env.db.asState(), env.storage.storage, env.qb.qb).reconcile();
+  assert.equal(env.db.post.get(ASSET)!.state, "handed", env.db.post.get(ASSET)!.error ?? "no error");
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.storage.copies.length, copies);
+  assert.equal(env.runtime.inspectCalls.length, inspect + 2);
+
+  const mismatch = fixture(t);
+  await mismatch.post.reconcile();
+  mismatch.db.post.get(ASSET)!.state = "working";
+  mismatch.db.post.get(ASSET)!.handed_at = null;
+  mismatch.db.steps.get(ASSET)!.state = STAGING.staged;
+  mismatch.db.assets.get(ASSET)!.state = "needs_source";
+  mismatch.db.sources.length = 0;
+  mismatch.files.delete(INCOMPLETE);
+  const tampered = Buffer.from(MOVIE);
+  tampered[0] ^= 0xff;
+  mismatch.files.set(complete, tampered);
+  await new PostTransfer(mismatch.db.asState(), mismatch.storage.storage, mismatch.qb.qb).reconcile();
+  assert.equal(mismatch.db.post.get(ASSET)!.state, "held");
+  assert.equal(mismatch.db.post.get(ASSET)!.error, "CHECKSUM");
+  assert.equal(mismatch.db.sources.length, 0);
+});
+
+test("additive approval during post-transfer is tolerated while cancel, revoke and reject still stop", async (t) => {
+  const approved = fixture(t, { authorized: false });
+  await approved.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+  const originalIntake = approved.storage.storage.intake.bind(approved.storage.storage);
+  let triggered = false;
+  approved.storage.storage.intake = async (name: string) => {
+    if (!triggered) {
+      triggered = true;
+      await approved.db.control(ACTOR, `/approve ${SHORT} ${KEY_SHORT}`);
+    }
+    return originalIntake(name);
+  };
+  await approved.post.reconcile();
+  const row = approved.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal(approved.db.sources.length, 1);
+  assert.equal(approved.db.steps.get(ASSET)!.revision, approved.db.searches.get(REQ)!.revision);
+  assert.equal(row.revision, approved.db.searches.get(REQ)!.revision);
+
+  for (const [command, expected] of [
+    [`/cancel ${SHORT}`, "CANCELLED"],
+    [`/revoke ${SHORT} ${KEY_SHORT}`, "REVOKED"],
+    [`/reject ${SHORT} ${KEY_SHORT}`, "REJECTED"],
+  ] as const) {
+    const env = fixture(t, { authorized: false });
+    await env.db.control(ACTOR, `/stage ${SHORT} ${KEY_SHORT} CONFIRM`);
+    const intake = env.storage.storage.intake.bind(env.storage.storage);
+    let fired = false;
+    env.storage.storage.intake = async (name: string) => {
+      if (!fired) {
+        fired = true;
+        await env.db.control(ACTOR, command);
+      }
+      return intake(name);
+    };
+    await env.post.reconcile();
+    assert.equal(env.db.post.get(ASSET)!.state, "stopped", command);
+    assert.equal(env.db.post.get(ASSET)!.error, expected, command);
+    assert.equal(env.db.sources.length, 0, command);
+  }
+});
+
 test("concurrent reconciliation is serialized and crashed handoff replay is idempotent", async (t) => {
   const env = fixture(t);
   let releaseCopy: (() => void) | undefined;
