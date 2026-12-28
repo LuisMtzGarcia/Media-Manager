@@ -1764,7 +1764,11 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      normalized = await normalizeBook(input, title, number, english, { oneShot });
+      const processingDir = await this.storage.dir(["Processing"]);
+      normalized = await normalizeBook(input, title, number, english, {
+        oneShot,
+        processingDir,
+      });
     } catch (e) {
       await this.quarantine(originalHash, data);
       const code = e instanceof Error ? e.message : "";

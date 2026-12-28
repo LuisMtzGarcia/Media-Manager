@@ -135,6 +135,7 @@ async function readArchive(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
   depth = 0,
+  processingDir?: string,
 ) {
   const zip = await openBookZip(data);
   const pages: Page[] = [];
@@ -225,7 +226,7 @@ async function readArchive(
               if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
               const bytes = await extractBookEntry(zip, e);
               if (lower.endsWith(".cbz")) {
-                const inner = await readArchive(bytes, limits, depth + 1);
+                const inner = await readArchive(bytes, limits, depth + 1, processingDir);
                 for (const page of inner.pages) {
                   pages.push({
                     parent,
@@ -243,6 +244,7 @@ async function readArchive(
                   maxExpandedBytes: limits.maxExpandedBytes,
                   maxRatio: limits.maxRatio,
                   maxXmlBytes: limits.maxXmlBytes,
+                  ...(processingDir ? { workDir: processingDir } : {}),
                 });
                 for (const page of inner) {
                   pages.push({
@@ -457,7 +459,7 @@ export async function normalizeBook(
   title: Title,
   unit: number,
   english: boolean,
-  options: { oneShot?: boolean } = {},
+  options: { oneShot?: boolean; processingDir?: string } = {},
 ): Promise<Buffer> {
   if (!title || (title.kind !== "comic" && title.kind !== "manga")) throw Error("WRONG_KIND");
   if (
@@ -476,7 +478,7 @@ export async function normalizeBook(
   if (title.kind === "manga" && !english) throw Error("BAD_METADATA");
   const mangaVolume = title.kind === "manga" && english;
   const limits = bookLimits(data.length, mangaVolume);
-  const { pages, xml } = await readArchive(data, limits);
+  const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
   let language: string | undefined;
   if (xml) {
     language = existingMetadata(xml, title, unit, english, pages.length);

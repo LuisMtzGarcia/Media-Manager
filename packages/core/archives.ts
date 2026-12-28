@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { lstat, mkdtemp, realpath, rm, statfs, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { strToU8 } from "fflate";
-import { component, fileHash } from "./storage";
+import { capacity, component, fileHash, root } from "./storage";
 import { digest } from "./state";
 import type { Grant } from "./grants";
 import type { Title } from "./catalog";
@@ -110,6 +109,7 @@ export type RarLimits = {
   maxExpandedBytes: number;
   maxRatio: number;
   maxXmlBytes: number;
+  workDir?: string;
 };
 
 function validRarPart(part: string, benign: boolean) {
@@ -220,7 +220,17 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
   const rar5 = Buffer.from("526172211a070100", "hex");
   if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
     throw Error("UNSAFE_ARCHIVE");
-  const dir = await mkdtemp(join(tmpdir(), "mm-book-rar-"));
+  const base = limits.workDir ?? join(root, "Processing");
+  const baseStat = await lstat(base);
+  if (
+    !baseStat.isDirectory() ||
+    baseStat.isSymbolicLink() ||
+    (await realpath(base)).toLowerCase() !== base.toLowerCase()
+  )
+    throw Error("UNSAFE_PATH");
+  const space = await statfs(base);
+  capacity(space.bavail * space.bsize, data.length * 2);
+  const dir = await mkdtemp(join(base, "mm-book-rar-"));
   const path = join(dir, "book.cbr");
   try {
     await writeFile(path, data, { flag: "wx" });
@@ -259,7 +269,9 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
     }
     return pages;
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(
+      () => undefined,
+    );
   }
 }
 

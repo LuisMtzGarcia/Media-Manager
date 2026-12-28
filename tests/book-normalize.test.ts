@@ -14,6 +14,7 @@ import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packag
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
 import { validateIdentity } from "../packages/core/intake";
+import { root } from "../packages/core/storage";
 
 const mib = 1024 ** 2;
 const absolute: Title = {
@@ -666,6 +667,43 @@ test("normalizes a collection archive of nested CBZ issues in natural issue and 
   assert.equal(inspected.info.Series, "Marvels");
   assert.equal(inspected.pages, 5);
 });
+
+test(
+  "nested CBR extraction uses the verified processing area and cleans up",
+  { skip: !existsSync(archiveExecutable()) },
+  async () => {
+    const marvels: Title = {
+      id: "comic:marvels-1994",
+      name: "Marvels",
+      year: 1994,
+      kind: "comic",
+      aliases: [],
+    };
+    const pages = [await jpeg("#111111"), await jpeg("#222222")];
+    const issue = rar({ "001.jpg": pages[0], "002.jpg": pages[1] });
+    const outer = cbz({ "Marvels 001-002 (1994)/Marvels 001.cbr": issue });
+    const processing = join(root, "Processing");
+    const before = new Set(await fsp.readdir(processing));
+    const previousTemp = process.env.TEMP;
+    const previousTmp = process.env.TMP;
+    process.env.TEMP = join(tmpdir(), "mm-missing-temp-" + crypto.randomUUID());
+    process.env.TMP = process.env.TEMP;
+    try {
+      const normalized = await normalizeBook(outer, marvels, 1, true);
+      assert.equal((await inspectBook(normalized)).pages, 2);
+    } finally {
+      if (previousTemp === undefined) delete process.env.TEMP;
+      else process.env.TEMP = previousTemp;
+      if (previousTmp === undefined) delete process.env.TMP;
+      else process.env.TMP = previousTmp;
+    }
+    const after = await fsp.readdir(processing);
+    assert.deepEqual(
+      after.filter((name) => name.startsWith("mm-book-rar-") && !before.has(name)),
+      [],
+    );
+  },
+);
 
 test("rejects traversal and unsafe entries inside nested collection issues", async () => {
   const page = await jpeg("#abcdef");
