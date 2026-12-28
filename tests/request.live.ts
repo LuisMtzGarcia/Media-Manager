@@ -1,4 +1,4 @@
-import { consume, type Messenger } from "../packages/core/telegram";
+import { consume, deliverReplies, type Messenger } from "../packages/core/telegram";
 import { Pipeline } from "../packages/core/worker";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -59,7 +59,6 @@ test("serialized duplicate messages, continuation, contextual season and actor i
     let calls = 0;
     const pipeline = new Pipeline(s, undefined, async () => {
       calls++;
-      if (calls === 1) throw Error("test");
     });
     try {
       const id = (await s.pool.query("select id from assets where title=$1 limit 1", [FIXTURE_IDS.signalHarbor])).rows[0].id;
@@ -78,14 +77,36 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       await s.pool.query("update requests set notified=true where title=$1", [FIXTURE_IDS.harborLights]);
       pipeline.storage.verify = async () => ({ free: 1e11, total: 2e11 });
       await pipeline.deliver();
-      assert.equal((await s.pool.query("select * from notices")).rowCount, 0);
-      await pipeline.deliver();
-      assert.equal(calls, 1);
-      await s.pool.query("update requests set next_notice=now() where notice_attempts>0");
-      await pipeline.deliver();
-      await pipeline.deliver();
-      assert.equal(calls, 2);
+      assert.equal(calls, 0, "Telegram notices are queued instead of sent directly");
       assert.equal((await s.pool.query("select * from notices")).rowCount, 1);
+      const outbox = await s.pool.query(
+        "select actor,body,state from telegram_outbox where mid like 'notice:%'",
+      );
+      assert.equal(outbox.rowCount, 1);
+      assert.equal(outbox.rows[0].actor, "telegram:42");
+      assert.equal(outbox.rows[0].state, "pending");
+      await pipeline.deliver();
+      assert.equal(calls, 0);
+      assert.equal(
+        (await s.pool.query("select * from telegram_outbox where mid like 'notice:%'")).rowCount,
+        1,
+      );
+      const sent: string[] = [];
+      await deliverReplies(s, {
+        poll: async () => [],
+        send: async (_actor, body) => {
+          sent.push(body);
+        },
+      });
+      assert.equal(sent.length, 1);
+      assert.match(sent[0], /Signal Harbor/);
+      await deliverReplies(s, {
+        poll: async () => [],
+        send: async () => {
+          throw Error("unexpected duplicate");
+        },
+      });
+      assert.equal(sent.length, 1);
     } finally {
       await pipeline.close();
     }

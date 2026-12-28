@@ -229,6 +229,17 @@ async function withSyntheticRuntime<T>(
       typeof options === "string" ? options : (options as { encoding?: BufferEncoding })?.encoding;
     return encoding ? data.toString(encoding as BufferEncoding) : Buffer.from(data);
   });
+  const restoreLstat = replaceProperty(fspModule, "lstat", async (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return {
+      isFile: () => true,
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      nlink: 1,
+      size: data.length,
+    };
+  });
   const restoreStream = replaceProperty(fsModule, "createReadStream", (path: unknown) => {
     const data = files.get(String(path));
     if (!data) {
@@ -260,6 +271,7 @@ async function withSyntheticRuntime<T>(
   } finally {
     restoreInspect();
     restoreStream();
+    restoreLstat();
     restoreRead();
   }
 }

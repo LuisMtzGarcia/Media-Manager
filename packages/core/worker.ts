@@ -350,12 +350,16 @@ export class Pipeline {
           const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
           if (audio.state !== "none") body += " · Audio preference: " + audio.label;
         }
+        if (r.actor !== "local" && !r.actor.startsWith("telegram:")) {
+          if (!this.notify) throw Error("NOTIFY_UNAVAILABLE");
+          await this.notify(r.actor, body, id);
+        }
         await this.state.tx(async (db) => {
           await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
             id,
             body,
           ]);
-          if (r.actor !== "local")
+          if (r.actor.startsWith("telegram:"))
             await db.query(
               "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
               [r.actor, "notice:" + id, body],
@@ -432,8 +436,12 @@ export class Pipeline {
           `${r.data.name} (${r.data.year}) partially available · new ${fresh.join(", ")}` +
           ` · readable ${available.join(", ")} · gaps ${gaps.join(", ")}`;
         const coverage = `PARTIAL_NOTIFIED:${available.join(",")}`;
+        if (r.actor !== "local" && !r.actor.startsWith("telegram:")) {
+          if (!this.notify) throw Error("NOTIFY_UNAVAILABLE");
+          await this.notify(r.actor, body, id);
+        }
         await this.state.tx(async (db) => {
-          if (r.actor !== "local")
+          if (r.actor.startsWith("telegram:"))
             await db.query(
               "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
               [r.actor, "partial:" + id + ":" + available.join(","), body],
