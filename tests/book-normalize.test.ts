@@ -988,8 +988,16 @@ test("nested CBR extraction requires a verified processing directory and fails s
   const target = await fsp.mkdtemp(join(tmpdir(), "mm-rar-target-"));
   const link = join(tmpdir(), "mm-rar-link-" + crypto.randomUUID());
   try {
-    await fsp.symlink(target, link, "junction");
-    await assert.rejects(readRarPages(magic, { ...limits, workDir: link }), /UNSAFE_PATH/);
+    try {
+      await fsp.symlink(target, link, "junction");
+      await assert.rejects(readRarPages(magic, { ...limits, workDir: link }), /UNSAFE_PATH/);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      const file = join(target, "not-a-directory");
+      await fsp.writeFile(file, "x");
+      await assert.rejects(readRarPages(magic, { ...limits, workDir: file }), /UNSAFE_PATH/);
+    }
   } finally {
     await fsp.rm(link, { recursive: true, force: true }).catch(() => undefined);
     await fsp.rm(target, { recursive: true, force: true });

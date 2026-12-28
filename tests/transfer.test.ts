@@ -279,7 +279,15 @@ test("authorizedBook refuses a hard-linked partial and leaves the library file u
     await writeFile(libraryFile, "library bytes");
     const hash = "a".repeat(64);
     const part = join(incomplete, hash + ".part");
-    await link(libraryFile, part);
+    let hardLinked = false;
+    try {
+      await link(libraryFile, part);
+      hardLinked = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      await mkdir(part);
+    }
     const storage = {
       verify: async () => ({ free: 2 ** 40, total: 2 ** 41 }),
       dir: async (parts: string[]) => join(root, ...parts),
@@ -300,7 +308,7 @@ test("authorizedBook refuses a hard-linked partial and leaves the library file u
     );
     assert.equal(inspected, 0);
     assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
-    assert.equal(await readFile(part, "utf8"), "library bytes");
+    if (hardLinked) assert.equal(await readFile(part, "utf8"), "library bytes");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

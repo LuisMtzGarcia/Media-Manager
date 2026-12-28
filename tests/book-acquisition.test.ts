@@ -3882,7 +3882,16 @@ test("PixelDrain book transfer refuses a hard-linked partial and leaves the libr
     await fspModule.mkdir(library, { recursive: true });
     const libraryFile = join(library, "book.cbz");
     await fspModule.writeFile(libraryFile, "library bytes");
-    await fspModule.link(libraryFile, join(dir, key + ".part"));
+    const part = join(dir, key + ".part");
+    let hardLinked = false;
+    try {
+      await fspModule.link(libraryFile, part);
+      hardLinked = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      await fspModule.mkdir(part);
+    }
     const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const { storage } = virtualStorage(new Map(), root);
     let fileRequests = 0;
@@ -3910,9 +3919,53 @@ test("PixelDrain book transfer refuses a hard-linked partial and leaves the libr
     );
     assert.equal(fileRequests, 0);
     assert.equal(await fspModule.readFile(libraryFile, "utf8"), "library bytes");
+    if (hardLinked) assert.equal(await fspModule.readFile(part, "utf8"), "library bytes");
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
   }
+});
+
+test("PixelDrain 5xx responses stay pending with durable Retry-After backoff", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: book.length,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage } = virtualStorage(files);
+  let calls = 0;
+  const http = async () => {
+    calls++;
+    return new Response("down", {
+      status: 503,
+      headers: { "content-type": "text/plain", "content-length": "4", "retry-after": "3600" },
+    });
+  };
+  const acquisition = newBookAcquisition(
+    fixture.state,
+    storage,
+    undefined,
+    http as unknown as typeof fetch,
+  );
+  await withVirtualFs(files, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "pending",
+    );
+  });
+  assert.equal(calls, 1);
+  assert.equal(fixture.step.error, "PROVIDER_HTTP_5XX");
+  const delay = (fixture.step.changed.getTime() - Date.now()) / 1000;
+  assert.ok(delay >= 3590 && delay <= 3601, String(delay));
 });
 
 test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-style CBZ without ComicInfo", async () => {

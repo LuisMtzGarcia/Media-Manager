@@ -347,7 +347,15 @@ test("mirror cleanup only removes app-created partials and never library files o
       ["book-mirror-part", mirror.provider, mirror.url, expectedSha256].join("\n"),
     ).slice(0, 40);
     const linked = join(incomplete, baseKey + ".1000.tok.part");
-    await link(libraryFile, linked);
+    let hardLinked = false;
+    try {
+      await link(libraryFile, linked);
+      hardLinked = true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!["EPERM", "EISDIR", "ENOTSUP", "EXDEV", "ENOSYS"].includes(String(code))) throw error;
+      await mkdir(linked);
+    }
     let calls = 0;
     await assert.rejects(
       downloadBookMirrorLink(
@@ -363,7 +371,7 @@ test("mirror cleanup only removes app-created partials and never library files o
     );
     assert.equal(calls, 0);
     assert.equal(await readFile(libraryFile, "utf8"), "library bytes");
-    assert.equal(await readFile(linked, "utf8"), "library bytes");
+    if (hardLinked) assert.equal(await readFile(linked, "utf8"), "library bytes");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
