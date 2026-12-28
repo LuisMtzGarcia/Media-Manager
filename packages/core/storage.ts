@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 export async function fileHash(path: string) {
   const hash = createHash("sha256");
@@ -7,7 +7,7 @@ export async function fileHash(path: string) {
 }
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
-import { lstat, statfs, readFile, mkdir, realpath, open } from "node:fs/promises";
+import { lstat, statfs, readFile, mkdir, realpath, open, unlink } from "node:fs/promises";
 import { join, dirname, win32 } from "node:path";
 import { digest } from "./state";
 const run = promisify(execFile);
@@ -143,7 +143,10 @@ export class Storage {
     } finally {
       await fd.close();
     }
-    if ((await fileHash(tmp)) !== hash) throw Error("CHECKSUM");
+    if ((await fileHash(tmp)) !== hash) {
+      await this.quarantinePartial(tmp, hash);
+      throw Error("CHECKSUM");
+    }
     if ((await this.dir(parts)) !== dirname(path)) throw Error("UNSAFE_PATH");
     await this.move(tmp, path);
     if (!(await valid())) throw Error("CHECKSUM");
@@ -183,6 +186,28 @@ export class Storage {
     await this.move(tmp, target);
     if (!(await exists())) throw Error("CHECKSUM");
     return target;
+  }
+  private async quarantinePartial(tmp: string, hash: string) {
+    // Only the exact Processing/<hash>.copy.part file created by publishLarge is eligible.
+    const st = await lstat(tmp).catch((e) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+    if (!st) return;
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return;
+    const dir = await this.dir(["Quarantine"], true);
+    let target = join(dir, hash + ".copy.part");
+    const existing = await lstat(target).catch((e) => {
+      if (e.code === "ENOENT") return null;
+      throw e;
+    });
+    if (existing) target = join(dir, hash + "." + randomUUID() + ".copy.part");
+    try {
+      await this.move(tmp, target);
+    } catch {
+      // The validated app-created temporary file must not block every future copy.
+      await unlink(tmp).catch(() => undefined);
+    }
   }
   private async move(tmp: string, target: string) {
     // File.Move is same-volume, fails if destination exists. No shell interpolation.

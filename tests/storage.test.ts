@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Readable } from "node:stream";
+import { join } from "node:path";
+import fsModule = require("node:fs");
+import fspModule = require("node:fs/promises");
+import { digest } from "../packages/core/state";
+import { Storage } from "../packages/core/storage";
+
+function replaceProperty<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
+  const old = target[key];
+  Object.defineProperty(target, key, { value, configurable: true, writable: true });
+  return () => Object.defineProperty(target, key, { value: old, configurable: true, writable: true });
+}
+
+function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
+  const files = new Map(initial);
+  const dirs = new Set<string>();
+  const root = "V:\\MediaManager";
+  const stat = (path: string) => {
+    const data = files.get(path);
+    if (data) return { isFile: () => true, isSymbolicLink: () => false, isDirectory: () => false, nlink: 1, size: data.length };
+    if (dirs.has(path)) return { isFile: () => false, isSymbolicLink: () => false, isDirectory: () => true, nlink: 1, size: 0 };
+    throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+  };
+  const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => stat(String(path))) as typeof fspModule.lstat);
+  const restoreOpen = replaceProperty(fspModule, "open", (async (path: unknown, flags: unknown) => {
+    const key = String(path);
+    if (flags === "wx" && files.has(key)) throw Object.assign(Error("EEXIST"), { code: "EEXIST" });
+    if (flags === "a" && !files.has(key)) files.set(key, Buffer.alloc(0));
+    if (flags === "wx") files.set(key, Buffer.alloc(0));
+    return {
+      writeFile: async (chunk: Buffer) => {
+        const current = files.get(key) ?? Buffer.alloc(0);
+        files.set(key, Buffer.concat([current, Buffer.from(chunk)]));
+      },
+      sync: async () => undefined,
+      close: async () => undefined,
+    };
+  }) as unknown as typeof fspModule.open);
+  const restoreStream = replaceProperty(fsModule, "createReadStream", ((path: unknown, options?: { start?: number }) => {
+    const data = files.get(String(path));
+    if (!data) {
+      return new Readable({
+        read() {
+          this.destroy(Object.assign(Error("ENOENT"), { code: "ENOENT" }));
+        },
+      });
+    }
+    return Readable.from([Buffer.from(data.subarray(options?.start ?? 0))]);
+  }) as unknown as typeof fsModule.createReadStream);
+  const storage = new Storage();
+  storage.verify = async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 });
+  storage.dir = async (parts: string[], create = false) => {
+    const path = join(root, ...parts);
+    if (create) dirs.add(path);
+    return path;
+  };
+  storage.staged = async (parts: string[], name: string) => {
+    const path = join(root, ...parts, name);
+    const data = files.get(path);
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return { path, bytes: data.length };
+  };
+  storage.intake = async (name: string) => {
+    const path = join(root, "Downloads", "Complete", name);
+    const data = files.get(path);
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return { path, bytes: data.length };
+  };
+  (storage as unknown as { move: (tmp: string, target: string) => Promise<void> }).move = async (tmp, target) => {
+    const data = files.get(tmp);
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    if (files.has(target)) throw Error("CONFLICT");
+    files.set(target, data);
+    files.delete(tmp);
+  };
+  t.after(() => {
+    restoreStream();
+    restoreOpen();
+    restoreLstat();
+  });
+  return { files, storage, root };
+}
+
+test("publishLarge quarantines a complete corrupt copy partial and retries from the source", async (t) => {
+  const source = Buffer.from("synthetic movie bytes for copy partial recovery");
+  const hash = digest(source);
+  const sourcePath = join("V:\\MediaManager", "Downloads", "Incomplete", "Feature", "movie.mkv");
+  const tmpPath = join("V:\\MediaManager", "Processing", hash + ".copy.part");
+  const targetPath = join("V:\\MediaManager", "Downloads", "Complete", hash + ".mkv");
+  const unrelated = join("V:\\MediaManager", "Processing", "unrelated.part");
+  const corrupt = Buffer.from(source);
+  corrupt[0] ^= 0xff;
+  const { files, storage } = virtualStorage(
+    t,
+    new Map<string, Buffer>([
+      [sourcePath, Buffer.from(source)],
+      [tmpPath, corrupt],
+      [unrelated, Buffer.from("keep")],
+    ]),
+  );
+  await assert.rejects(
+    storage.publishLarge(["Downloads", "Complete"], hash + ".mkv", "movie.mkv", source.length, hash, ["Feature"]),
+    /CHECKSUM/,
+  );
+  assert.deepEqual(files.get(sourcePath), source, "source bytes are untouched");
+  assert.equal(files.has(targetPath), false, "no library file is created from corrupt bytes");
+  assert.equal(files.has(tmpPath), false, "the exact app-created partial is moved out of Processing");
+  assert.deepEqual(files.get(unrelated), Buffer.from("keep"), "unrelated Processing files are untouched");
+  const quarantined = [...files.entries()].filter(([path]) => path.includes("\\Quarantine\\"));
+  assert.equal(quarantined.length, 1);
+  assert.match(quarantined[0][0], new RegExp(hash + "\\.copy\\.part$"));
+  assert.deepEqual(quarantined[0][1], corrupt);
+
+  const published = await storage.publishLarge(
+    ["Downloads", "Complete"],
+    hash + ".mkv",
+    "movie.mkv",
+    source.length,
+    hash,
+    ["Feature"],
+  );
+  assert.equal(published, targetPath);
+  assert.deepEqual(files.get(targetPath), source);
+  assert.deepEqual(files.get(sourcePath), source);
+});
