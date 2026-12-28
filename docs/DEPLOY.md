@@ -38,6 +38,12 @@ $CandidateWorktree = 'C:\path\to\candidate\worktree'   # set to the tested candi
 $CandidateSha = (git -C $CandidateWorktree rev-parse HEAD).Trim()
 $Short = $CandidateSha.Substring(0,7)
 $NewDeploy = Join-Path $Live ".data\deploy-$Short"
+$Supervisor = Join-Path $NewDeploy 'scripts\service-supervisor.ps1'  # candidate snapshot script
+$Recovery = Join-Path $NewDeploy 'scripts\service-recovery.ps1'
+$CandidateMigrations = Join-Path $CandidateWorktree 'migrations'
+$NewMigrationFiles = @(Get-ChildItem -LiteralPath $CandidateMigrations -Filter '*.sql' | Where-Object { $_.Name -gt '0117_retire_placeholders.sql' } | Sort-Object Name)
+$NewMigrationCount = $NewMigrationFiles.Count
+$ExpectedMaxMigration = ($NewMigrationFiles | Select-Object -Last 1).Name
 $Pwsh = Join-Path $Live '.tools\pwsh\pwsh.exe'
 $Node = Join-Path $Live '.tools\node-v24.24.0-win-x64\node.exe'
 $Psql = Join-Path $Live '.tools\pgsql\bin\psql.exe'
@@ -57,6 +63,41 @@ Safety rules:
 - Run one heavy command at a time; other workers may be testing on this PC.
 - Keep the old snapshot `deploy-838f032` intact until the owner accepts the new
   deployment.
+
+## Start paths and settings (names only)
+
+Only two supported start paths exist for API and worker:
+
+- `scripts\start.ps1` (used by the sign-in task): sources `scripts\env.ps1`,
+  calls `scripts\infra.ps1`, then `scripts\prowlarr.ps1` when
+  `.runtime\indexer\config.xml` exists. `prowlarr.ps1` validates the config and
+  sets `$env:PROWLARR_KEY` in the same PowerShell process;
+  `Start-RecoveryDetachedProcess` copies the current process environment into
+  the detached child, so the worker inherits it.
+- `scripts\service-supervisor.ps1 -Run`: before dependencies/services it calls
+  `Set-ServiceSupervisionProviderEnvironment`, which reads
+  `.runtime\indexer\config.xml`, validates it, and sets `$env:PROWLARR_KEY`;
+  `Start-RecoveryDetachedProcess` passes it to the API/worker children.
+
+Never start API or worker with `node ... main.js api|worker` directly or with
+`.runtime\reload-*.ps1`: those paths skip `PROWLARR_KEY` (the 23 Dec reload did
+this and the worker logged `PROWLARR_CONFIG`). Never put `PROWLARR_KEY` in
+`.env`, Git, a command line, or output.
+
+Settings supplied by the runbook's start paths (names only):
+
+| Setting | Source | Supplied to API/worker |
+| --- | --- | --- |
+| PGPASSWORD, REDIS_PASSWORD, DASHBOARD_TOKEN, OPERATOR_TOKEN, KOMGA_PASSWORD, JELLY_PASSWORD, JELLY_KEY, JELLY_VIEWER_PASSWORD, QBIT_SID, PIXELDRAIN_API_KEY, PIXELDRAIN_BUDGET_BYTES, PIXELDRAIN_BUDGET_HEADROOM_BYTES | `$Live\.env` (hardlinked as snapshot `.env`, loaded by `node --env-file`) | yes |
+| PROWLARR_KEY | `$Live\.runtime\indexer\config.xml` via `prowlarr.ps1` or `Set-ServiceSupervisionProviderEnvironment` | yes |
+| TELEGRAM_TOKEN, TELEGRAM_USERS, TELEGRAM_PAIRED_AFTER | not in live `.env`; `.runtime\telegram.env` absent; only the separate Telegram launcher loads it | no (unchanged from current live worker) |
+| BRAVE_SEARCH_KEY, METRON_TOKEN, OPENSUBTITLES_KEY, OPENSUBTITLES_TOKEN, TMDB_TOKEN, ARCHIVE_7Z, MIN_FREE_GIB, LOG_LEVEL | not in live `.env`; optional/unset; defaults apply | no (unchanged) |
+
+The current live worker was started by `reload-838f032.ps1` with only
+`--env-file` (all `.env` names above) and no `PROWLARR_KEY`; its
+`discovery_health.prowlarr.last_success` is stuck at 2026-12-23 01:30 local and
+`search_log` has `PROWLARR_CONFIG` rows. The cutover and rollback below use only
+`$Supervisor -Run` (or `start.ps1` in recovery), which restores `PROWLARR_KEY`.
 
 ## 1. Preflight
 
@@ -79,6 +120,8 @@ deleted, stop and reassess rollback before continuing.
 Set-Location $CandidateWorktree
 pnpm.cmd install --frozen-lockfile --offline --ignore-scripts
 pnpm.cmd run build
+pnpm.cmd run check
+pnpm.cmd run lint
 $env:MM_SUPERVISION_TOOLS = Join-Path $Live '.tools'
 node --test tests/service-recovery.test.ts tests/service-supervision.test.ts tests/unattended-startup.test.ts tests/powershell-script-scope.test.ts
 pnpm.cmd test
@@ -199,25 +242,36 @@ runbook it resolves the newest pinned snapshot. Record the baseline counts:
 ```powershell
 $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
 $countSql = @"
-select 'assets' k, count(*)::text v from assets
+select 'titles' k, count(*)::text v from titles
+union all select 'requests', count(*)::text from requests
+union all select 'assets', count(*)::text from assets
 union all select 'acquisition_steps', count(*)::text from acquisition_steps
 union all select 'searches', count(*)::text from searches
 union all select 'book_monitors_active', count(*)::text from book_monitors where state in ('pending','active')
 union all select 'book_monitors_total', count(*)::text from book_monitors
 union all select 'follows_enabled', count(*)::text from follows where enabled
+union all select 'telegram_outbox', count(*)::text from telegram_outbox
 union all select 'migrations', count(*)::text from migrations
 order by 1;
 "@
 $beforeCounts = & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $countSql
 $beforeCounts
 $beforeCounts | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-counts-before-$Short.txt") -Encoding utf8
+$prowlarrBefore = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select coalesce(last_success::text,'') from discovery_health where provider='prowlarr'").Trim()
+$prowlarrConfigBefore = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*) from search_log where detail like '%PROWLARR_CONFIG%'").Trim()
+$indexer = ([xml](Get-Content -Raw -LiteralPath "$Live\.runtime\indexer\config.xml")).Config
+$prowlarrHeaders = @{ 'X-Api-Key' = [string]$indexer.ApiKey }
+$prowlarrHistoryBefore = (Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/history?page=1&pageSize=1&sortKey=date&sortDirection=descending' -Headers $prowlarrHeaders -NoProxy -TimeoutSec 5).records[0].date
+@("prowlarr_last_success=$prowlarrBefore","prowlarr_config_rows=$prowlarrConfigBefore","prowlarr_history_newest=$prowlarrHistoryBefore") |
+  Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-prowlarr-before-$Short.txt") -Encoding utf8
 .\mm.ps1 diag repeated - 50 0 | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-repeated-before-$Short.json") -Encoding utf8
 .\mm.ps1 diag failures - 50 0 | Set-Content -LiteralPath (Join-Path $Live ".runtime\deploy-failures-before-$Short.json") -Encoding utf8
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (max migration `0117_retire_placeholders.sql` before cutover). Keep these
+schema (max migration `0117_retire_placeholders.sql` before cutover). The
+Prowlarr baseline file records only timestamps/counts, never the key. Keep these
 files for the after-cutover comparison.
 
 ### 2.2 PostgreSQL dump and restore verification
@@ -293,15 +347,25 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 ```
 
 Expected: only the candidate's new migrations apply (for `165d378`, only
-`0118_comic_intake.sql`); max migration becomes `0118_comic_intake.sql`; the
-three new table names are non-null. **Old `838f032` compatibility:** yes for
-`165d378`. `0118_comic_intake.sql` only creates new tables/indexes; it does not
-alter existing tables or columns. Old `State.migrate()` iterates only its own
-migration files through `0117` and ignores extra rows in `migrations`; old
-queries never reference the new tables. This is verified by migration diff and
-SQL inspection, not by running old code against the rehearsal database (the
-app hardcodes database `postgres`). If the candidate changes an existing table,
-re-evaluate rollback and plan a database restore.
+`0118_comic_intake.sql`; for a later candidate, its `$NewMigrationFiles`); max
+migration becomes `$ExpectedMaxMigration`; the three new table names are
+non-null. Run the migration loop a second time: every row must be skipped and
+the command must exit `0` (idempotence). **Migration ordering:** `State.migrate`
+sorts filenames and applies any missing row, so a lower-numbered migration added
+after a higher one is applied on the next run (tested with `0119`-`0121` after
+`0122`); higher numbers (`0123`, `0124`) apply normally. Migrations need not all
+ship together or be renumbered unless a migration's SQL depends on a
+higher-numbered migration having run first. **Old `838f032` compatibility:** yes
+for additive `0118`; `0118_comic_intake.sql` only creates new tables/indexes.
+Old `State.migrate()` iterates only its own migration files through `0117` and
+ignores extra rows in `migrations`; old queries never reference the new tables.
+In the rehearsal old `838f032` was also run against a restored copy in a
+disposable cluster with an isolated preload retargeting port `15432` (`migrate`
+returned `Ready`, normal reads/writes succeeded). Do not run old code against
+the live database. If the candidate changes an existing table or verified
+edition boundary (for example `0122_saviour_collection_boundary.sql`), old
+`838f032` raises `EDITION_CONFLICT`; use the rollback SQL in 7.1.1 before
+starting old code.
 
 ```powershell
 & $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c "DROP DATABASE `"$rehearsal`""
@@ -375,9 +439,14 @@ stay running.
 
 ### 5.1 Pause supervision and pin the old deployment
 
+Use `$Supervisor` (the candidate snapshot's script), not
+`$Live\scripts\service-supervisor.ps1`: the live root script is still `838f032`,
+which lacks `-StopManaged` and does not recognize tasks owned by another
+snapshot. The candidate script still accepts `-DeploymentRoot $OldDeploy`.
+
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Pause -DeploymentRoot $OldDeploy -PauseReason "deploy $Short"
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $OldDeploy -PauseReason "deploy $Short"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy
 ```
 
 Expected: `Service supervision pause: Paused` or `AlreadyPaused`; then
@@ -388,18 +457,20 @@ lets the supervisor manage it safely. If pinning fails, stop; do not cut over.
 ### 5.2 Stop only the old API and worker
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -StopManaged -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $OldDeploy
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
   Where-Object { $_.CommandLine -match 'main\.js|komga-relay\.mjs' } |
   Select-Object ProcessId,ExecutablePath,CommandLine | Format-List
 ```
 
 Expected: `Service supervision stop: Stopped (api:<pid>, worker:<pid>)` or
-`NotRunning`. Only verified old API/worker processes are stopped; the relay and
-all dependency listeners remain. If old API/worker remain, stop and investigate;
-do not start the new snapshot.
+`Service supervision stop: NotRunning ()`. Only verified old API/worker
+processes are stopped; the relay and all dependency listeners remain. If old
+API/worker remain, stop and investigate; do not start the new snapshot. Never
+start API/worker with `node` directly or with `.runtime\reload-*.ps1`; those
+skip `PROWLARR_KEY`.
 
-### 5.3 Apply migrations 0118+ to the live database
+### 5.3 Apply candidate migrations above the live version to the live database
 
 ```powershell
 Push-Location $NewDeploy
@@ -412,18 +483,20 @@ $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -m
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
-Expected: `Ready` and exit `0`; migration count is the pre-cutover count + 1
-and max name is `0118_comic_intake.sql`. `State.migrate` runs in one
-transaction, so a failure rolls back the migration; stop and roll back to old
-API/worker (section 6) without a database restore.
+Expected: `Ready` and exit `0`; migration count is the pre-cutover count +
+`$NewMigrationCount` and max name is `$ExpectedMaxMigration` (for `165d378`:
+`0118_comic_intake.sql`). `State.migrate` runs in one transaction, so a failure
+rolls back the migration; stop and roll back to old API/worker (section 7)
+without a database restore. `migrate` does not start services and does not need
+`PROWLARR_KEY`.
 
 ### 5.4 Pin the new snapshot and update supervision
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -Command ". '$Live\scripts\service-recovery.ps1'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Install -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Status -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
 ```
 
 Expected: new snapshot pinned; resolver prints `$NewDeploy`; `-Install` prints
@@ -431,14 +504,15 @@ Expected: new snapshot pinned; resolver prints `$NewDeploy`; `-Install` prints
 time) or `Updated` (existing task from another snapshot is recognized as owned
 by this repository); `-Status` shows `Ready`, `Owned: True`, bundled `pwsh.exe`,
 arguments with `-DeploymentRoot "$NewDeploy" -Run`, working directory
-`$NewDeploy`, `Paused: True`. Task registration may require an elevated shell
-depending on host policy `[OWNER]`.
+`$NewDeploy`, `Paused: True`. The installed task runs `$Supervisor -Run`, which
+loads `PROWLARR_KEY` from `.runtime\indexer\config.xml` on every cycle. Task
+registration may require an elevated shell depending on host policy `[OWNER]`.
 
 ### 5.5 Resume and start the new API and worker
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Resume -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Run -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Resume -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\unattended-startup.ps1') -Status
 ```
 
@@ -447,7 +521,10 @@ Expected: `Service supervision resume: Resumed`; `-Run` exits `0` and prints
 flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
 komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
-If any dependency is not `Adopted` or API/worker is not `Probation`, inspect
+`-Run` calls `Set-ServiceSupervisionProviderEnvironment` before starting
+dependencies/services, so the new worker inherits `PROWLARR_KEY` from
+`.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
+dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
 roll back. Sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
@@ -484,8 +561,8 @@ $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -m
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
-Expected: max migration `0118_comic_intake.sql`; count = before + 1; three new
-tables non-null.
+Expected: max migration `$ExpectedMaxMigration`; count = before +
+`$NewMigrationCount`; three new tables non-null (for `165d378`).
 
 ### 6.3 Worker consuming jobs, monitors, and counts
 
@@ -497,12 +574,15 @@ Set-Location $Live
 .\mm.ps1 diag stalled - 50 0
 $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
 $countSql = @"
-select 'assets' k, count(*)::text v from assets
+select 'titles' k, count(*)::text v from titles
+union all select 'requests', count(*)::text from requests
+union all select 'assets', count(*)::text from assets
 union all select 'acquisition_steps', count(*)::text from acquisition_steps
 union all select 'searches', count(*)::text from searches
 union all select 'book_monitors_active', count(*)::text from book_monitors where state in ('pending','active')
 union all select 'book_monitors_total', count(*)::text from book_monitors
 union all select 'follows_enabled', count(*)::text from follows where enabled
+union all select 'telegram_outbox', count(*)::text from telegram_outbox
 union all select 'migrations', count(*)::text from migrations
 order by 1;
 "@
@@ -516,10 +596,39 @@ were waiting before cutover, their counts decrease and states advance (if the
 queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
-`assets`, `acquisition_steps`, and `searches` must be equal or greater;
-`migrations` must be before + 1. Any monitor loss is a rollback trigger.
+`titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
+`telegram_outbox` must be equal or greater; `migrations` must be before + 1. Any
+monitor loss is a rollback trigger.
 
-### 6.4 No new error pattern for at least 10 minutes
+### 6.4 Worker has the Prowlarr key (no secret printed)
+
+Do not start a search just for this check; wait for a due search to run. Read
+the baseline file from step 2.1 and compare after at least one due search has
+run:
+
+```powershell
+Set-Location $Live
+. .\scripts\env.ps1
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+$prowlarrAfter = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select coalesce(last_success::text,'') from discovery_health where provider='prowlarr'").Trim()
+$prowlarrConfigAfter = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*) from search_log where detail like '%PROWLARR_CONFIG%'").Trim()
+$prowlarrConfigRecent = (& $Psql -X -q -w -A -t -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*) from search_log where detail like '%PROWLARR_CONFIG%' and happened > now() - interval '15 minutes'").Trim()
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+$indexer = ([xml](Get-Content -Raw -LiteralPath "$Live\.runtime\indexer\config.xml")).Config
+$prowlarrHeaders = @{ 'X-Api-Key' = [string]$indexer.ApiKey }
+$prowlarrHistoryAfter = (Invoke-RestMethod 'http://127.0.0.1:9696/api/v1/history?page=1&pageSize=1&sortKey=date&sortDirection=descending' -Headers $prowlarrHeaders -NoProxy -TimeoutSec 5).records[0].date
+"last_success=$prowlarrAfter config_rows=$prowlarrConfigAfter recent_config=$prowlarrConfigRecent history=$prowlarrHistoryAfter"
+Get-Content -LiteralPath "$Live\.runtime\deploy-prowlarr-before-$Short.txt"
+```
+
+Expected: after a due search runs, `last_success` moves forward past the
+baseline, Prowlarr history newest date moves forward past the baseline, and no
+new `PROWLARR_CONFIG` rows appear (`config_rows` equals baseline and
+`recent_config` is `0`). If no due search runs in the observation window,
+record "no due search observed" and re-check later; do not start a search just
+for this. Never print `$prowlarrHeaders` or the key.
+
+### 6.5 No new error pattern for at least 10 minutes
 
 ```powershell
 Set-Location $Live
@@ -537,7 +646,7 @@ occurrences compared with `deploy-failures-before-$Short.json`; health still
 healthy; supervision log shows no repeated failures. Any new error pattern is a
 rollback trigger.
 
-### 6.5 One harmless read-only request through local chat
+### 6.6 One harmless read-only request through local chat
 
 ```powershell
 Set-Location $Live
@@ -550,7 +659,7 @@ Expected: chat prints the library list (up to 200 available assets, or an empty
 list) and exits `0`; `diag transfers` remains `[]`; no download or transfer is
 created. This writes only conversation state.
 
-### 6.6 Periodic supervision proof
+### 6.7 Periodic supervision proof
 
 ```powershell
 Get-ScheduledTaskInfo -TaskName 'MediaManager.ServiceSupervision' |
@@ -568,35 +677,82 @@ sign-in.
 
 Triggers (any one): API/worker fail to start or crash-loop; `diag health` shows
 `db:false`, missing `disk`, `komga`/`jellyfin` not `up`; migration failure or
-unexpected schema; new error pattern during the 10-minute observation; monitor
-or count loss; owner decision.
+unexpected schema; new error pattern during the 10-minute observation; new
+`PROWLARR_CONFIG` rows or Prowlarr `last_success` not moving forward; monitor or
+count loss; owner decision.
 
-### 7.1 Code rollback to `deploy-838f032` (no database restore for additive 0118)
+### 7.1 Code rollback to `deploy-838f032` (no database restore; 0122 needs 7.1.1)
+
+Use `$Supervisor` (the new snapshot's script) for every step: the live root
+script lacks `-StopManaged` and cannot update a task owned by another snapshot.
+Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
+`Paused` without starting anything.
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 838f032"
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -StopManaged -DeploymentRoot $NewDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -PinDeployment -DeploymentRoot $OldDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Run -DeploymentRoot $OldDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Install -DeploymentRoot $OldDeploy
-& $Pwsh -NoLogo -NoProfile -File (Join-Path $Live 'scripts\service-supervisor.ps1') -Resume -DeploymentRoot $OldDeploy
-& $Pwsh -NoLogo -NoProfile -Command ". '$Live\scripts\service-recovery.ps1'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 838f032"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $NewDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Resume -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Run -DeploymentRoot $OldDeploy
+& $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
 ```
 
-Expected: pause `Paused`/`AlreadyPaused`; stop `Stopped`/`NotRunning`; old
+Expected: pause `Paused`/`AlreadyPaused`; stop `Stopped`/`NotRunning ()`; old
 snapshot pinned (its `pinnedAtEpochSeconds` becomes newest, so sign-in resolves
-it); `-Run` exits `0` with dependencies `Adopted` and old api/worker
-`Probation`; `-Install` prints `Updated`; resume `Resumed`; resolver prints
-`$OldDeploy`. Old `838f032` code runs against the migrated schema because
-`0118` is additive only; do not drop the new tables. Verify health, migration
-max remains `0118_comic_intake.sql`, counts/monitors intact, and no new errors.
-The new snapshot directory stays intact for inspection; remove it only after
-owner acceptance `[OWNER]`.
+it); `-Install` prints `Updated`; resume `Resumed`; `-Run` exits `0` with
+dependencies `Adopted` and old api/worker `Probation`; resolver prints
+`$OldDeploy`. `-Run` uses the new supervisor script with `-DeploymentRoot
+$OldDeploy`, so it loads `PROWLARR_KEY` from the shared
+`.runtime\indexer\config.xml` before starting the old worker. Old `838f032` code
+runs against additive migrations (`0118`, `0119`-`0121`) because old
+`State.migrate()` ignores extra rows/columns; do not drop the new tables. If the
+candidate includes `0122_saviour_collection_boundary.sql` (or any migration
+that changes an existing verified edition boundary), run 7.1.1 before starting
+old code; otherwise old `main.js migrate`/`syncAllVerifiedEditions` throws
+`EDITION_CONFLICT`. Verify health, migration max (after 7.1.1 it is the highest
+remaining applied migration, not `0122`), counts/monitors intact, no new errors,
+and the Prowlarr check in 6.4. The new snapshot directory stays intact for
+inspection; remove it only after owner acceptance `[OWNER]`.
+
+### 7.1.1 Rollback SQL for verified-edition boundary migrations (e.g., 0122)
+
+`0122_saviour_collection_boundary.sql` changes existing edition
+`saviour-collection-v01` from `last_unit=6` to `5`. Old `838f032` bundles data
+that still says `6`, so `syncVerifiedEditions`/`syncAllVerifiedEditions` raises
+`EDITION_CONFLICT` on `comic:saviour-1989` (old `main.js migrate` exits `1`;
+old `State.put` for that title fails; old worker startup itself stays alive
+until a Saviour update). Extra Saga/Berserk editions do not conflict because
+old bundled data has no series entry for them. Before starting old code, run
+this exact rollback SQL on the live database (after stopping new API/worker):
+
+```powershell
+$env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
+$rollbackSql = @"
+BEGIN;
+UPDATE editions SET last_unit = 6 WHERE title='comic:saviour-1989' AND id='saviour-collection-v01' AND first_unit=1 AND last_unit=5;
+DELETE FROM migrations WHERE name='0122_saviour_collection_boundary.sql';
+COMMIT;
+"@
+& $Psql -X -q -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 15432 -U manager -d postgres -c $rollbackSql
+if($LASTEXITCODE -ne 0){ throw 'Rollback SQL failed' }
+Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+```
+
+Expected: exit `0`; `saviour-collection-v01` is back to `last_unit=6`; the
+`0122` ledger row is removed so a later re-upgrade re-applies `0122` (new code
+`migrate` then sets `last_unit=5` again and syncs Saga/Berserk without
+conflict). No other data is deleted; extra Saga/Berserk editions remain and old
+code ignores them. Do not edit `0122` or `data/verified-editions.json`. Verify
+old `main.js migrate` prints `Ready` and old `State.put` for Saviour/Saga/
+Berserk succeeds before starting old services.
 
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when
-the only schema change is additive (`0118`). It **is** needed only if:
+schema changes are additive (`0118`, `0119`-`0121`) or an edition boundary
+change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
+needed only if:
 
 - a candidate migration modified or deleted existing tables/columns or corrupted
   existing data (check `git diff 838f032 <candidate> -- migrations/`);
@@ -613,7 +769,9 @@ current `.runtime\pg` cluster privately, create a fresh cluster, restore the
 verified dump with `pg_restore -w --exit-on-error --single-transaction
 --no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d <fresh-database>
 <dump-file>`, verify the inventory against the manifest, cut over, then start
-with `.\scripts\start.ps1` and check `.\mm.ps1 diag health`. **Data written
+with `.\scripts\start.ps1` (or `$Supervisor -Run`; both load `PROWLARR_KEY` from
+`.runtime\indexer\config.xml`; never start API/worker with `node` directly or
+with `.runtime\reload-*.ps1`) and check `.\mm.ps1 diag health`. **Data written
 since the backup is lost** (assets, steps, searches, requests, progress,
 monitors, comic intakes, and any other database rows); media files on `D:` are
 not part of the database backup and are not deleted. Restore requires owner
@@ -643,5 +801,6 @@ during/after the deployment:
   stays down until the next sign-in or manual `start.ps1`/`jellyfin.ps1`.
 - Plex is external and not managed by these scripts.
 - The 10-minute error observation, live backup/restore verification, migration
-  rehearsal on the live cluster, and the harmless chat request are live-only.
+  rehearsal on the live cluster, the Prowlarr key check (6.4), and the harmless
+  chat request are live-only.
 
