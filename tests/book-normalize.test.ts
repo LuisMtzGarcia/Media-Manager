@@ -310,6 +310,69 @@ test("one-shot and collection comics rebuild unusable ComicInfo numbers but keep
   assert.equal((await inspectBook(collection)).info.Number, 1);
 });
 
+test("CBZ ComicInfo without Year uses the approved plan year while keeping series and issue strict", async () => {
+  const pages = [await jpeg("#123456"), await jpeg("#654321")];
+  const missingYear = (series: string, number: number) =>
+    strToU8(
+      "<ComicInfo><Series>" +
+        series +
+        "</Series><Number>" +
+        number +
+        "</Number><PageCount>2</PageCount></ComicInfo>",
+    );
+  const normalized = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": missingYear("Absolute Batman", 25),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    absolute,
+    25,
+    true,
+  );
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "Absolute Batman");
+  assert.equal(inspected.info.Number, 25);
+  assert.equal(inspected.info.Year, 2024);
+  const radiant: Title = {
+    id: "comic:radiant-black-2021",
+    name: "Radiant Black",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+    released: 44,
+  };
+  const collection = await normalizeBook(
+    cbz({
+      "ComicInfo.xml": missingYear("Radiant Black", 1),
+      "001.jpg": pages[0],
+      "002.jpg": pages[1],
+    }),
+    radiant,
+    1,
+    true,
+    { collection: true },
+  );
+  assert.equal((await inspectBook(collection)).info.Year, 2021);
+  for (const xml of [
+    missingYear("Superman", 25),
+    missingYear("Absolute Batman", 26),
+    strToU8(
+      "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2025</Year><PageCount>2</PageCount></ComicInfo>",
+    ),
+  ])
+    await assert.rejects(
+      normalizeBook(
+        cbz({ "ComicInfo.xml": xml, "001.jpg": pages[0], "002.jpg": pages[1] }),
+        absolute,
+        25,
+        true,
+      ),
+      /BAD_METADATA/,
+    );
+});
+
 test("accepts later cover year in ComicInfo for an ongoing comic and normalizes to series year", async () => {
   const pages = [await jpeg("#123456"), await jpeg("#654321")];
   const transformers: Title = {

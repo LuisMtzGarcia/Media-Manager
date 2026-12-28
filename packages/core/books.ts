@@ -152,7 +152,7 @@ export type BookInfo = {
 };
 export function parseComicInfo(
   xml: string,
-  options?: { allowUnusableNumber?: boolean },
+  options?: { allowUnusableNumber?: boolean; allowMissingYear?: boolean },
 ): BookInfo {
   if (
     !xml ||
@@ -167,11 +167,15 @@ export function parseComicInfo(
     typeof info !== "object" ||
     Array.isArray(info) ||
     typeof info.Series !== "string" ||
-    info.Series.length > 220 ||
-    typeof info.Year !== "number" ||
-    !Number.isSafeInteger(info.Year)
+    info.Series.length > 220
   )
     throw Error("BAD_METADATA");
+  if (info.Year === undefined || info.Year === "") {
+    if (!options?.allowMissingYear) throw Error("BAD_METADATA");
+    info.Year = Number.NaN;
+  } else if (typeof info.Year !== "number" || !Number.isSafeInteger(info.Year)) {
+    throw Error("BAD_METADATA");
+  }
   if (typeof info.Number !== "number" || !Number.isSafeInteger(info.Number)) {
     if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
     info.Number = Number.NaN;

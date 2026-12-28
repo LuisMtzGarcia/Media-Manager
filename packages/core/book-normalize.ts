@@ -313,10 +313,12 @@ function existingMetadata(
   pages: number,
   allowUnusableNumber = false,
 ) {
-  const info = parseComicInfo(xml.toString(), { allowUnusableNumber });
+  const info = parseComicInfo(xml.toString(), { allowUnusableNumber, allowMissingYear: true });
   // An ongoing comic's later issues carry a cover year after the series year.
+  // A missing Year is filled from the approved plan; a present wrong year is rejected.
   const coverYear = info.Year;
   const yearMatches =
+    !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
       titleBookStatus(title) === "ongoing" &&
