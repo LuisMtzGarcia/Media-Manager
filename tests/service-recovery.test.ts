@@ -74,17 +74,22 @@ function inMemoryPidPrefix(): string {
 function Read-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path)
   if(-not $global:__mmPidStore.ContainsKey($Path)){
-    return [pscustomobject]@{ Exists=$false; Valid=$false; Value=$null }
+    return [pscustomobject]@{ Exists=$false; Valid=$false; Value=$null; StartIdentity=$null; LastWriteTimeUtc=$null }
   }
-  $processId=ConvertFrom-RecoveryPidText ([string]$global:__mmPidStore[$Path])
+  $lines=@(([string]$global:__mmPidStore[$Path]) -split "\r?\n")
+  $processId=ConvertFrom-RecoveryPidText ([string]$lines[0])
   if($null -eq $processId){
-    return [pscustomobject]@{ Exists=$true; Valid=$false; Value=$null }
+    return [pscustomobject]@{ Exists=$true; Valid=$false; Value=$null; StartIdentity=$null; LastWriteTimeUtc=$null }
   }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId }
+  $startIdentity=$null
+  if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
 }
 function Write-RecoveryPidFile {
-  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
-  $global:__mmPidStore[$Path]=([string]$ProcessId)+[Environment]::NewLine
+  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
+  $content=([string]$ProcessId)+[Environment]::NewLine
+  if(-not [string]::IsNullOrWhiteSpace($StartIdentity)){ $content+=$StartIdentity.Trim()+[Environment]::NewLine }
+  $global:__mmPidStore[$Path]=$content
 }
 function Remove-RecoveryPidFileIfMatch {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
@@ -306,11 +311,13 @@ interface ProcessFixture {
   id: number;
   path: string;
   commandLine: string;
+  startIdentity?: string;
 }
 
 interface ListenerFixture {
   localAddress: string;
   owningProcess: number;
+  localPort?: number;
 }
 
 interface Scenario {
@@ -338,6 +345,7 @@ interface Scenario {
   allowedListenerAddresses?: string[] | null;
   matcher?: "rejectExtra" | null;
   startListenerAddress?: string;
+  rehearsal?: boolean;
 }
 
 interface ScenarioOutput {
@@ -397,6 +405,7 @@ function defaultScenario(): Required<
     allowedListenerAddresses: null,
     matcher: null,
     startListenerAddress: "127.0.0.1",
+    rehearsal: false,
   };
 }
 
@@ -427,12 +436,20 @@ function scenarioFixture(overrides: Partial<Scenario>) {
     allowedListenerAddresses: scenario.allowedListenerAddresses,
     matcher: scenario.matcher,
     startListenerAddress: scenario.startListenerAddress,
+    rehearsal: scenario.rehearsal,
     pidFile: syntheticPidFile,
   };
 }
 
 function scenarioBody(): string {
   return `
+if([bool]$fixture.rehearsal){
+  $env:MM_REHEARSAL_MODE='1'
+  $env:MM_REHEARSAL_ROOT='C:\\__mm_rehearsal_root__'
+}else{
+  Remove-Item Env:MM_REHEARSAL_MODE -ErrorAction SilentlyContinue
+  Remove-Item Env:MM_REHEARSAL_ROOT -ErrorAction SilentlyContinue
+}
 if($null -ne $fixture.initialPidText){ $global:__mmPidStore[[string]$fixture.pidFile]=[string]$fixture.initialPidText }
 $state = @{
   processes = @()
@@ -456,10 +473,18 @@ $state = @{
 }
 if([string]::IsNullOrWhiteSpace([string]$state.listenerAddress)){ $state.listenerAddress='127.0.0.1' }
 foreach($p in @($fixture.initialProcesses)){
-  if($null -ne $p){ $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine } }
+  if($null -ne $p){
+    $start=[string]$p.startIdentity
+    if([string]::IsNullOrWhiteSpace($start)){ $start='start:'+[int]$p.id }
+    $state.processes += @{ Id=[int]$p.id; Path=[string]$p.path; CommandLine=[string]$p.commandLine; Start=$start }
+  }
 }
 foreach($l in @($fixture.initialListeners)){
-  if($null -ne $l){ $state.listeners += @{ LocalAddress=[string]$l.localAddress; OwningProcess=[int]$l.owningProcess } }
+  if($null -ne $l){
+    $localPort=[int]$fixture.port
+    if($null -ne $l.localPort){ $localPort=[int]$l.localPort }
+    $state.listeners += @{ LocalAddress=[string]$l.localAddress; OwningProcess=[int]$l.owningProcess; LocalPort=$localPort }
+  }
 }
 if(@($state.processes).Count -gt 0){
   foreach($p in $state.processes){
@@ -474,10 +499,33 @@ $adapters=@{
   GetListeners=({
     param($port)
     $state.listenerCalls++
-    if($state.listenerAfter -gt 0 -and $state.listenerCalls -ge $state.listenerAfter -and @($state.listeners).Count -eq 0 -and $state.listenerTarget -gt 0){
-      $state.listeners += @{ LocalAddress=[string]$state.listenerAddress; OwningProcess=[int]$state.listenerTarget }
+    $targetPresent=$false
+    foreach($existing in @($state.listeners)){
+      if([int]$existing.OwningProcess -eq [int]$state.listenerTarget -and [int]$existing.LocalPort -eq [int]$fixture.port){ $targetPresent=$true }
     }
-    return @($state.listeners)
+    if($state.listenerAfter -gt 0 -and $state.listenerCalls -ge $state.listenerAfter -and -not $targetPresent -and $state.listenerTarget -gt 0){
+      $state.listeners += @{ LocalAddress=[string]$state.listenerAddress; OwningProcess=[int]$state.listenerTarget; LocalPort=[int]$fixture.port }
+    }
+    $result=@()
+    foreach($l in @($state.listeners)){
+      if([int]$l.LocalPort -eq [int]$port){ $result += [pscustomobject]@{ LocalAddress=[string]$l.LocalAddress; OwningProcess=[int]$l.OwningProcess; LocalPort=[int]$l.LocalPort } }
+    }
+    return $result
+  }).GetNewClosure()
+  GetProcessListeners=({
+    param($processId)
+    $result=@()
+    foreach($l in @($state.listeners)){
+      if([int]$l.OwningProcess -eq [int]$processId){ $result += [pscustomobject]@{ LocalAddress=[string]$l.LocalAddress; OwningProcess=[int]$l.OwningProcess; LocalPort=[int]$l.LocalPort } }
+    }
+    return $result
+  }).GetNewClosure()
+  GetProcessStartIdentity=({
+    param($processId)
+    foreach($p in $state.processes){
+      if([int]$p.Id -eq [int]$processId){ return [string]$p.Start }
+    }
+    return $null
   }).GetNewClosure()
   GetProcess=({
     param($processId)
@@ -526,12 +574,12 @@ $start=({
     $state.listenerTarget=0
     $state.listenerAfter=0
   }else{
-    $state.processes += @{ Id=$newId; Path=$state.expectedPath; CommandLine=[string]$fixture.commandLine }
+    $state.processes += @{ Id=$newId; Path=$state.expectedPath; CommandLine=[string]$fixture.commandLine; Start=('start:'+$newId) }
     if($fixture.startMode -eq 'listen'){
       $state.listenerTarget=$newId
       $state.listenerAfter=$state.listenerCalls + [int]$fixture.startListenerAfterCalls
     }elseif($fixture.startMode -eq 'foreignListener'){
-      $state.processes += @{ Id=7777; Path='C:\\other\\foreign.exe'; CommandLine='foreign' }
+      $state.processes += @{ Id=7777; Path='C:\\other\\foreign.exe'; CommandLine='foreign'; Start='start:7777' }
       $state.listenerTarget=7777
       $state.listenerAfter=$state.listenerCalls + 1
     }else{
@@ -664,7 +712,7 @@ test("healthy managed listener is adopted without restart and stale PID files ar
   assert.equal(scenario.result?.ProcessId, 100);
   assert.deepEqual(scenario.actions, []);
   assert.equal(scenario.pidFile.value, 100);
-  assert.equal(scenario.pidFile.raw?.trim(), "100");
+  assert.equal(scenario.pidFile.raw?.trim().split(/\r?\n/)[0], "100");
   assert.deepEqual(
     scenario.processes.map((p) => p.id).sort((a, b) => a - b),
     [55, 100],
@@ -788,6 +836,7 @@ test("existing managed process that exits lets startup continue; stuck partial p
     },
     {
       initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialPidText: "100",
       attempts: 3,
     },
   ]);
@@ -1205,6 +1254,214 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
   assert.equal(output.ownError, null);
   assert.match(output.legacyError ?? "", /Legacy relative-entry worker process found \(11\)/);
   assert.match(output.conflictError ?? "", /conflicting deployment root/);
+});
+
+test("rehearsal Memurai startup preserves a live-shaped process on 16379 and starts its own copy", () => {
+  const memurai = "C:\\__mm_live_root__\\.tools\\redis\\Memurai\\memurai.exe";
+  const scenario = runScenario({
+    name: "redis",
+    port: 26379,
+    rehearsal: true,
+    expectedPath: memurai,
+    requiredTokens: ["local.conf"],
+    commandLine: `${memurai} local.conf`,
+    initialProcesses: [
+      {
+        id: 500,
+        path: memurai,
+        commandLine: `${memurai} local.conf`,
+        startIdentity: "2026-12-28T09:00:00.0000000Z",
+      },
+    ],
+    initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 500, localPort: 16379 }],
+    initialPidText: null,
+    attempts: 3,
+    delay: 10,
+  });
+  assert.equal(scenario.ok, true, scenario.error ?? "");
+  assert.equal(scenario.result?.Status, "Started");
+  assert.equal(scenario.result?.ProcessId, 9001);
+  assert.equal(scenario.actions.includes("stop:500"), false);
+  assert.ok(scenario.actions.includes("start:9001"));
+  assert.deepEqual(
+    scenario.processes.map((p) => p.id).sort((a, b) => a - b),
+    [500, 9001],
+  );
+  assert.ok(scenario.listeners.some((l) => l.owningProcess === 500));
+  assert.equal(scenario.pidFile.value, 9001);
+});
+
+test("live mode fails closed on an unproven orphan and recovers a proven-owned hung service", () => {
+  const [unproven, proven, oldPidOnly] = runScenarios([
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialPidText: "100\nstart:100",
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      initialProcesses: [{ id: 100, path: executable, commandLine: defaultScenario().commandLine }],
+      initialPidText: "100",
+      attempts: 3,
+      delay: 10,
+    },
+  ]);
+  assert.equal(unproven.ok, false);
+  assert.match(unproven.error ?? "", /ownership is unproven/i);
+  assert.equal(unproven.actions.some((a) => a.startsWith("stop:")), false);
+  assert.deepEqual(
+    unproven.processes.map((p) => p.id),
+    [100],
+  );
+
+  for (const recovered of [proven, oldPidOnly]) {
+    assert.equal(recovered.ok, true, recovered.error ?? "");
+    assert.equal(recovered.result?.Status, "Recovered");
+    assert.ok(recovered.actions.includes("stop:100"));
+    assert.ok(recovered.actions.includes("start:9001"));
+    assert.equal(recovered.pidFile.value, 9001);
+  }
+});
+
+test("PID reuse and rehearsal live-port ownership never stop or adopt another root's process", () => {
+  const [reusedLive, reusedRehearsal, rehearsalWithMatchingPid] = runScenarios([
+    {
+      initialProcesses: [
+        {
+          id: 100,
+          path: executable,
+          commandLine: defaultScenario().commandLine,
+          startIdentity: "start:new",
+        },
+      ],
+      initialPidText: "100\nstart:old",
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      rehearsal: true,
+      port: 26379,
+      initialProcesses: [
+        {
+          id: 100,
+          path: executable,
+          commandLine: defaultScenario().commandLine,
+          startIdentity: "start:new",
+        },
+      ],
+      initialPidText: "100\nstart:old",
+      attempts: 3,
+      delay: 10,
+    },
+    {
+      rehearsal: true,
+      port: 26379,
+      initialProcesses: [
+        {
+          id: 500,
+          path: executable,
+          commandLine: defaultScenario().commandLine,
+          startIdentity: "start:500",
+        },
+      ],
+      initialListeners: [{ localAddress: "127.0.0.1", owningProcess: 500, localPort: 16379 }],
+      initialPidText: "500\nstart:500",
+      attempts: 3,
+      delay: 10,
+    },
+  ]);
+  assert.equal(reusedLive.ok, false);
+  assert.match(reusedLive.error ?? "", /start time mismatch|ownership is unproven/i);
+  assert.equal(reusedLive.actions.some((a) => a.startsWith("stop:")), false);
+
+  assert.equal(reusedRehearsal.ok, true, reusedRehearsal.error ?? "");
+  assert.equal(reusedRehearsal.result?.Status, "Started");
+  assert.equal(reusedRehearsal.actions.some((a) => a.startsWith("stop:")), false);
+  assert.equal(reusedRehearsal.pidFile.value, 9001);
+
+  assert.equal(rehearsalWithMatchingPid.ok, true, rehearsalWithMatchingPid.error ?? "");
+  assert.equal(rehearsalWithMatchingPid.result?.Status, "Started");
+  assert.equal(rehearsalWithMatchingPid.actions.some((a) => a.startsWith("stop:")), false);
+  assert.ok(rehearsalWithMatchingPid.processes.some((p) => p.id === 500));
+  assert.equal(rehearsalWithMatchingPid.pidFile.value, 9001);
+});
+
+test("rehearsal preserves live-port owners for every managed service and multiple matches", () => {
+  const services = [
+    { name: "redis", port: 26379, livePort: 16379, path: "C:\\svc\\memurai.exe", tokens: ["local.conf"], commandLine: "memurai.exe local.conf" },
+    { name: "postgres", port: 25432, livePort: 15432, path: "C:\\svc\\postgres.exe", tokens: ["-D", "pg"], commandLine: "postgres.exe -D pg" },
+    { name: "flaresolverr", port: 28191, livePort: 8191, path: "C:\\svc\\flaresolverr.exe", tokens: [], commandLine: "flaresolverr.exe" },
+    { name: "prowlarr", port: 29696, livePort: 9696, path: "C:\\svc\\Prowlarr.Console.exe", tokens: ["-nobrowser"], commandLine: "Prowlarr.Console.exe -nobrowser" },
+    { name: "komga", port: 35601, livePort: 25601, path: "C:\\svc\\java.exe", tokens: ["komga.jar"], commandLine: "java.exe -jar komga.jar" },
+    { name: "qbittorrent", port: 28081, livePort: 8081, path: "C:\\svc\\qbittorrent.exe", tokens: ["--profile="], commandLine: "qbittorrent.exe --profile=profile" },
+    { name: "jellyfin", port: 28096, livePort: 18096, path: "C:\\svc\\jellyfin.exe", tokens: ["--datadir"], commandLine: "jellyfin.exe --datadir data" },
+    { name: "komga-relay", port: 35602, livePort: 25601, path: "C:\\svc\\node.exe", tokens: ["komga-relay.mjs"], commandLine: "node.exe komga-relay.mjs" },
+    { name: "api", port: 23210, livePort: 3210, path: "C:\\svc\\node.exe", tokens: ["main.js", "api"], commandLine: "node.exe main.js api" },
+    { name: "worker", port: 0, livePort: 0, path: "C:\\svc\\node.exe", tokens: ["main.js", "worker"], commandLine: "node.exe main.js worker" },
+  ];
+  const scenarios = services.map((service) => ({
+    name: service.name,
+    port: service.port,
+    rehearsal: true,
+    expectedPath: service.path,
+    requiredTokens: service.tokens,
+    commandLine: service.commandLine,
+    initialProcesses: [
+      {
+        id: 500,
+        path: service.path,
+        commandLine: service.commandLine,
+        startIdentity: "start:500",
+      },
+    ],
+    initialListeners:
+      service.livePort > 0
+        ? [{ localAddress: "127.0.0.1", owningProcess: 500, localPort: service.livePort }]
+        : [],
+    initialPidText: service.name === "worker" ? null : "500\nstart:500",
+    attempts: 3,
+    delay: 10,
+  }));
+  const results = runScenarios(scenarios);
+  for (const [index, result] of results.entries()) {
+    const service = services[index];
+    assert.equal(result.ok, true, `${service.name}: ${result.error ?? ""}`);
+    assert.equal(result.result?.Status, "Started", service.name);
+    assert.equal(result.actions.some((a) => a.startsWith("stop:")), false, service.name);
+    assert.ok(result.processes.some((p) => p.id === 500), service.name);
+    assert.equal(result.pidFile.value, 9001, service.name);
+  }
+
+  const multiple = runScenario({
+    name: "redis",
+    port: 26379,
+    rehearsal: true,
+    expectedPath: "C:\\svc\\memurai.exe",
+    requiredTokens: ["local.conf"],
+    commandLine: "memurai.exe local.conf",
+    initialProcesses: [
+      { id: 500, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "start:500" },
+      { id: 501, path: "C:\\svc\\memurai.exe", commandLine: "memurai.exe local.conf", startIdentity: "start:501" },
+    ],
+    initialListeners: [
+      { localAddress: "127.0.0.1", owningProcess: 500, localPort: 16379 },
+      { localAddress: "127.0.0.1", owningProcess: 501, localPort: 16380 },
+    ],
+    attempts: 3,
+    delay: 10,
+  });
+  assert.equal(multiple.ok, true, multiple.error ?? "");
+  assert.equal(multiple.result?.Status, "Started");
+  assert.equal(multiple.actions.some((a) => a.startsWith("stop:")), false);
+  assert.deepEqual(
+    multiple.processes.map((p) => p.id).sort((a, b) => a - b),
+    [500, 501, 9001],
+  );
 });
 
 test("production PowerShell scripts parse cleanly with the test shell", () => {

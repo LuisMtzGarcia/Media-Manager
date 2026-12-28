@@ -71,17 +71,22 @@ function inMemoryPidPrefix(): string {
 function Read-RecoveryPidFile {
   param([Parameter(Mandatory=$true)][string]$Path)
   if(-not $global:__mmPidStore.ContainsKey($Path)){
-    return [pscustomobject]@{ Exists=$false; Valid=$false; Value=$null }
+    return [pscustomobject]@{ Exists=$false; Valid=$false; Value=$null; StartIdentity=$null; LastWriteTimeUtc=$null }
   }
-  $processId=ConvertFrom-RecoveryPidText ([string]$global:__mmPidStore[$Path])
+  $lines=@(([string]$global:__mmPidStore[$Path]) -split "\r?\n")
+  $processId=ConvertFrom-RecoveryPidText ([string]$lines[0])
   if($null -eq $processId){
-    return [pscustomobject]@{ Exists=$true; Valid=$false; Value=$null }
+    return [pscustomobject]@{ Exists=$true; Valid=$false; Value=$null; StartIdentity=$null; LastWriteTimeUtc=$null }
   }
-  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId }
+  $startIdentity=$null
+  if($lines.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace([string]$lines[1])){ $startIdentity=([string]$lines[1]).Trim() }
+  return [pscustomobject]@{ Exists=$true; Valid=$true; Value=[int]$processId; StartIdentity=$startIdentity; LastWriteTimeUtc=$null }
 }
 function Write-RecoveryPidFile {
-  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
-  $global:__mmPidStore[$Path]=([string]$ProcessId)+[Environment]::NewLine
+  param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId,[AllowNull()][AllowEmptyString()][string]$StartIdentity='')
+  $content=([string]$ProcessId)+[Environment]::NewLine
+  if(-not [string]::IsNullOrWhiteSpace($StartIdentity)){ $content+=$StartIdentity.Trim()+[Environment]::NewLine }
+  $global:__mmPidStore[$Path]=$content
 }
 function Remove-RecoveryPidFileIfMatch {
   param([Parameter(Mandatory=$true)][string]$Path,[Parameter(Mandatory=$true)][int]$ProcessId)
