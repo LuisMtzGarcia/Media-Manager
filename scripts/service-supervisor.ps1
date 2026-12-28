@@ -1341,9 +1341,12 @@ function ConvertFrom-ServiceSupervisionState {
             $probationRaw=Get-RecoveryField $entry 'probation'
             if($null -ne $probationRaw){
                 $probationPidRaw=Get-RecoveryField $probationRaw 'processId'
-                $probationStart=Get-RecoveryField $probationRaw 'startIdentity'
+                $probationStartRaw=Get-RecoveryField $probationRaw 'startIdentity'
+                $probationStart=''
+                if($probationStartRaw -is [DateTime]){$probationStart=$probationStartRaw.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}
+                elseif($null -ne $probationStartRaw){$probationStart=[string]$probationStartRaw}
                 $probationStartedRaw=Get-RecoveryField $probationRaw 'startedAtEpochSeconds'
-                if($null -ne $probationPidRaw -and $null -ne $probationStart -and $null -ne $probationStartedRaw){
+                if($null -ne $probationPidRaw -and -not [string]::IsNullOrWhiteSpace($probationStart) -and $null -ne $probationStartedRaw){
                     $probationPid=0
                     $probationStarted=[int64]-1
                     $pidParsed=[int]::TryParse([string]$probationPidRaw,[ref]$probationPid)
