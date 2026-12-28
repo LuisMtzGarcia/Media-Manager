@@ -1444,14 +1444,32 @@ export class BookAcquisition {
       return;
     }
     if (WAITING.test(state)) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     if (ERROR_STATE.test(state)) throw Error("TORRENT_INVALID");
     if (!Array.isArray(files) || !files.length) {
-      if (expected !== undefined && job.state === "planned") await this.mark(job, "staging", 0);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     let file: ManagedFile;
@@ -1531,6 +1549,15 @@ export class BookAcquisition {
     if (RUNNING.test(state)) {
       if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
       const bytes = Math.floor(progress * file.size);
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, bytes, true);
+        await this.mark(job, "downloading", bytes);
+        return;
+      }
       if (job.error !== OWNER_PAUSED && stalled(bytes, job.progress, job.started))
         throw Error("STALLED");
       await this.mark(job, "downloading", bytes);

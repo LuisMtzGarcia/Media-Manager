@@ -231,7 +231,17 @@ export class Acquisition implements Transport {
       return;
     }
     if (!files.length || /metaDL/i.test(t.state)) {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
       if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
       return;
     }
     const episodeMode = g.kind === "tv" || g.kind === "anime";
@@ -288,7 +298,7 @@ export class Acquisition implements Transport {
       await this.storage.publishLarge(["Downloads", "Complete"], name, source, g.bytes, g.sha256, parts);
       return name;
     }
-    const stopped = t.state === "stoppedDL" || t.state === "stoppedUP";
+    const stopped = ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(String(t.state));
     const resumed = job.error === OWNER_PAUSED;
     if (stopped) {
       if (qbitStoppedByClient(t)) throw Error("STALLED");
@@ -304,6 +314,15 @@ export class Acquisition implements Transport {
         return;
       }
     } else {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, bytes, true);
+        await this.mark(job, "downloading", bytes);
+        return;
+      }
       if (resumed) await this.resume(job, bytes);
       if (!resumed && stalled(bytes, job.progress, job.started)) throw Error("STALLED");
       if (!confirmed) {

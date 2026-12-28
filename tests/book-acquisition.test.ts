@@ -2421,6 +2421,59 @@ test("book torrents keep owner pause and app-stopped restart behavior", async ()
   });
 });
 
+test("old book running and waiting steps tolerate app downtime after upgrade", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const offer = bookOffer(mangaTarget, release, decide(mangaTarget, [release])[0]);
+  assert.ok(offer);
+  const old = new Date(Date.now() - 2 * 86400000);
+  const file = {
+    name: "Paper Comet c001.cbz",
+    index: 0,
+    size: book.length,
+    priority: 1,
+    progress: 0.5,
+  };
+  for (const [torrentState, stepState] of [
+    ["downloading", "downloading"],
+    ["metaDL", "staging"],
+    ["metaDL", "planned"],
+  ] as const) {
+    const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+    fixture.step.state = stepState;
+    fixture.step.progress = torrentState === "metaDL" ? 0 : Math.floor(book.length * 0.5);
+    fixture.step.progress_at = old;
+    fixture.step.changed = old;
+    const files = new Map<string, Buffer>();
+    const { storage } = virtualStorage(files);
+    const qbit = fakeQbit();
+    qbit.set({ state: torrentState, files: torrentState === "metaDL" ? [] : [file] });
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await withVirtualFs(files, async () => {
+      assert.equal(
+        await acquisition.transfer(job, async () => true),
+        "pending",
+        torrentState + " " + stepState,
+      );
+    });
+    assert.ok(
+      fixture.step.progress_at.getTime() > old.getTime() + 86400000,
+      torrentState + " " + stepState + " must reset its old clock once",
+    );
+  }
+});
+
 test("Nyaa single-file and pack paths share hash lock 56 and wait on busy without network calls", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);

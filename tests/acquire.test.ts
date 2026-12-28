@@ -407,6 +407,55 @@ test("owner-paused torrents stay paused without start, stop or retry strikes", a
   );
   assert.deepEqual(calls, ["managed", "start"]);
 });
+test("old running and waiting torrent steps tolerate app downtime after upgrade", async () => {
+  const files = [{ name: "pack/01.mkv", index: 0, size: 10, priority: 1, progress: 0.5 }];
+  const old = new Date(Date.now() - 2 * 86400000);
+  for (const [torrentState, jobState] of [
+    ["downloading", "downloading"],
+    ["metaDL", "staging"],
+    ["metaDL", "planned"],
+  ] as const) {
+    const updates: { sql: string; params: unknown[] }[] = [];
+    const state = {
+      pool: {
+        query: async (sql: string, params: unknown[] = []) => {
+          updates.push({ sql, params });
+          return { rows: [], rowCount: 1 };
+        },
+      },
+    } as unknown as State;
+    const storage = {
+      verify: async () => ({ free: 2 ** 40 }),
+      dir: async () => "managed",
+    } as unknown as Storage;
+    const qb = {
+      managed: async () => ({
+        t: { state: torrentState },
+        files: torrentState === "metaDL" ? [] : files,
+      }),
+      start: async () => undefined,
+      stop: async () => undefined,
+    } as unknown as QBittorrent;
+    const acquisition = new Acquisition(state, storage, qb);
+    const job = {
+      ...torrentJob(),
+      state: jobState,
+      started: old,
+      changed: old,
+      progress: torrentState === "metaDL" ? 0 : 5,
+    };
+    assert.equal(await acquisition.transfer(job, async () => true), "pending", torrentState + " " + jobState);
+    assert.ok(
+      updates.some(
+        (entry) =>
+          entry.sql.includes("progress_at=now()") &&
+          entry.sql.includes("changed=now()") &&
+          entry.params[1] === (torrentState === "metaDL" ? 0 : 5),
+      ),
+      torrentState + " " + jobState + " must reset its old clock once",
+    );
+  }
+});
 test("app-stopped and not-yet-started torrents still start after restart", async () => {
   for (const [jobState, error] of [
     ["staging", null],
