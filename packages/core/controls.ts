@@ -500,7 +500,12 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       [request],
     );
     return [
-      s.name + " · " + s.phase + (s.enabled ? " · acquisition enabled" : " · discovery only"),
+      s.name +
+        " · " +
+        s.phase +
+        (s.enabled ? " · acquisition enabled" : " · discovery only") +
+        " · revision " +
+        s.revision,
       s.summary,
       ...steps.rows.map((a) => [a.state, a.progress + " bytes", a.error].filter(Boolean).join(" · ")),
       ...result.rows.map((r) => describe(r)),
@@ -530,14 +535,20 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await journal(db, request, "REVIEW", message);
     return message;
   };
-  if (op === "/retry" && s.phase !== "complete") {
+  if (op === "/retry") {
+    if (s.phase === "complete")
+      return "Search is already complete. Use /results " + id + " for progress.";
     await db.query(
       "update discoveries set rejected=false,reject_source=null where request=$1 and reject_source='auto'",
       [request],
     );
     return refresh("Search queued again.", true);
   }
-  if (op === "/acquire" && !terminal) {
+  if (op === "/acquire") {
+    if (terminal)
+      return s.phase === "complete"
+        ? "Search is already complete. Use /results " + id + " for progress."
+        : "Search is closed. Use /retry " + id + " before changing acquisition.";
     await db.query("update searches set enabled=true where request=$1", [request]);
     return refresh(
       "Acquisition enabled for this request only. Source and pack approvals still apply.",
