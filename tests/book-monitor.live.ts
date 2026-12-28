@@ -2712,3 +2712,110 @@ test("isolated 200 distinct manga monitors complete within 12 hours at the 60 pe
     assert.ok(hours <= 12, `200 monitors took ${hours} hours`);
   });
 });
+
+test("isolated book feed cache reuses only successful GET responses and retries temporary failures", async () => {
+  for (const status of [429, 500]) {
+    await withSchema(async (state) => {
+      const name = `Retry Harbor ${status}`;
+      const titles = [
+        {
+          id: `manga:retry-${status}-a`,
+          name,
+          year: 2026,
+          kind: "manga" as const,
+          aliases: [`${name} Alpha`, `${name} Beta`],
+          released: 1,
+        },
+        {
+          id: `manga:retry-${status}-b`,
+          name,
+          year: 2026,
+          kind: "manga" as const,
+          aliases: [`${name} Beta`, `${name} Alpha`],
+          released: 1,
+        },
+      ];
+      for (const title of titles) {
+        await state.tx((db) => state.put(db, title));
+        await state.pool.query(
+          "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{}','{}',null)",
+          [title.id],
+        );
+        await state.pool.query(
+          "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,pack_state) values('local',$1,1,'active','{}',false,true,'{}'::jsonb)",
+          [title.id],
+        );
+      }
+      let calls = 0;
+      const http = (async (input: string | URL | Request) => {
+        calls++;
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+        );
+        const q = url.searchParams.get("q") ?? name;
+        if (calls <= 6) return new Response("temporary failure", { status });
+        return new Response(nyaaFeed([`${q} #1`]), { status: 200 });
+      }) as typeof fetch;
+      assert.equal(await new Releases(state, http).checkBooks(), 2);
+      assert.ok(calls >= 9, `status ${status} must not be replayed from cache (calls=${calls})`);
+      const rows = (
+        await state.pool.query(
+          "select title,seen from book_monitors where title like $1 order by title",
+          [`manga:retry-${status}-%`],
+        )
+      ).rows as { title: string; seen: number[] }[];
+      assert.deepEqual(rows[0].seen, []);
+      assert.deepEqual(rows[1].seen, [1]);
+    });
+  }
+  await withSchema(async (state) => {
+    const name = "Cache Harbor";
+    const titles = [
+      {
+        id: "manga:cache-a",
+        name,
+        year: 2026,
+        kind: "manga" as const,
+        aliases: [`${name} Alpha`, `${name} Beta`],
+        released: 1,
+      },
+      {
+        id: "manga:cache-b",
+        name,
+        year: 2026,
+        kind: "manga" as const,
+        aliases: [`${name} Beta`, `${name} Alpha`],
+        released: 1,
+      },
+    ];
+    for (const title of titles) {
+      await state.tx((db) => state.put(db, title));
+      await state.pool.query(
+        "insert into follows(actor,title,season,enabled,requested,downloaded,checked) values('local',$1,1,true,'{}','{}',null)",
+        [title.id],
+      );
+      await state.pool.query(
+        "insert into book_monitors(actor,title,season,state,seen,complete,auto_acquire,pack_state) values('local',$1,1,'active','{}',false,true,'{}'::jsonb)",
+        [title.id],
+      );
+    }
+    let calls = 0;
+    const http = (async (input: string | URL | Request) => {
+      calls++;
+      const url = new URL(
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      );
+      const q = url.searchParams.get("q") ?? name;
+      return new Response(nyaaFeed([`${q} #1`]), { status: 200 });
+    }) as typeof fetch;
+    assert.equal(await new Releases(state, http).checkBooks(), 2);
+    assert.ok(calls <= 4, `successful GET responses are shared across feed keys (calls=${calls})`);
+    const rows = (
+      await state.pool.query(
+        "select title,seen from book_monitors where title like 'manga:cache-%' order by title",
+      )
+    ).rows as { title: string; seen: number[] }[];
+    assert.deepEqual(rows[0].seen, [1]);
+    assert.deepEqual(rows[1].seen, [1]);
+  });
+});

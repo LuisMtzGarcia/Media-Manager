@@ -994,11 +994,15 @@ export class Releases {
     const budgetHttp: typeof fetch = async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const cached = responseCache.get(url);
+      const method = (
+        init?.method ?? (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+      const cacheable = method === "GET";
+      const cached = cacheable ? responseCache.get(url) : undefined;
       if (cached) return cached.clone();
       await reserve(url);
       const response = await this.http(input, init);
-      responseCache.set(url, response.clone());
+      if (cacheable && response.ok) responseCache.set(url, response.clone());
       return response;
     };
     const groups = new Map<string, { title: Title; rows: BookDueRow[] }>();
