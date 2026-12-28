@@ -26,8 +26,9 @@ deployment.
 - This candidate adds only additive migrations: `0118_comic_intake.sql`,
   `0119_comic_intake_auto.sql`, `0120_post_transfer_backoff.sql`,
   `0121_telegram_outbox_lease.sql`, `0123_discovery_budget_progress.sql`,
-  `0125_actor_display.sql`, `0126_telegram_state.sql` and
-  `0127_restart_basis_and_item_notices.sql` and `0129_book_feed_budget.sql`. It does not include `0122` or
+  `0125_actor_display.sql`, `0126_telegram_state.sql`,
+  `0127_restart_basis_and_item_notices.sql`, `0129_book_feed_budget.sql` and
+  `0130_import_moves.sql`. It does not include `0122` or
   `0124`. Rollback target is `bd5a272`. Re-check the candidate diff before
   deploying.
 
@@ -121,8 +122,9 @@ Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
 `A migrations/0123_discovery_budget_progress.sql`,
 `A migrations/0125_actor_display.sql`,
 `A migrations/0126_telegram_state.sql` and
-`A migrations/0127_restart_basis_and_item_notices.sql` and
-`A migrations/0129_book_feed_budget.sql` (the live snapshot
+`A migrations/0127_restart_basis_and_item_notices.sql`,
+`A migrations/0129_book_feed_budget.sql` and
+`A migrations/0130_import_moves.sql` (the live snapshot
 already has `0118` and `0120`). If any existing migration is modified or
 deleted, stop and reassess rollback before continuing.
 
@@ -283,7 +285,7 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 
 Expected: one `key|count` line per row; `migrations` count matches the live
 schema (29 rows, max migration `0120_post_transfer_backoff.sql` before cutover;
-after this candidate it is 36 rows, max `0129_book_feed_budget.sql`). The
+after this candidate it is 37 rows, max `0130_import_moves.sql`). The
 Prowlarr baseline file records only timestamps/counts, never the key. Keep these
 files for the after-cutover comparison.
 
@@ -372,16 +374,17 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries')"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='post_transfers' and column_name in ('next_attempt_at','subtitle_probe') order by 1"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select indexname from pg_indexes where schemaname='public' and tablename='post_transfers' and indexname='post_transfer_due'"
-& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.actor_notices'), to_regclass('public.actor_display'), to_regclass('public.telegram_state'), to_regclass('public.item_notices'), to_regclass('public.book_feed_budget')"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select to_regclass('public.actor_notices'), to_regclass('public.actor_display'), to_regclass('public.telegram_state'), to_regclass('public.item_notices'), to_regclass('public.book_feed_budget'), to_regclass('public.import_moves')"
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='requests' and column_name in ('auto_approve','comic_intake','auto_approve_basis') order by 1"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='sources' and column_name in ('moved_to','moved_at') order by 1"
 ```
 
 Expected: only the candidate's new migrations apply
 (`0119_comic_intake_auto.sql`, `0121_telegram_outbox_lease.sql`,
 `0123_discovery_budget_progress.sql`, `0125_actor_display.sql`,
-`0126_telegram_state.sql`, `0127_restart_basis_and_item_notices.sql` and
-`0129_book_feed_budget.sql`); max
-migration becomes `0129_book_feed_budget.sql`; the new table
+`0126_telegram_state.sql`, `0127_restart_basis_and_item_notices.sql`,
+`0129_book_feed_budget.sql` and `0130_import_moves.sql`); max
+migration becomes `0130_import_moves.sql`; the new table
 names are non-null; and the new columns/indexes are present. Run the migration
 loop a second time: every row must be skipped and the command must exit `0`
 (idempotence). **Migration ordering:** `State.migrate` sorts filenames and
@@ -389,7 +392,7 @@ applies any missing row, so a lower-numbered migration added after a higher one
 is applied on the next run; higher numbers apply normally. Migrations need not
 all ship together or be renumbered unless a migration's SQL depends on a
 higher-numbered migration having run first. **Old `bd5a272` compatibility:**
-yes for all additive migrations through `0129`; old `State.migrate()` ignores
+yes for all additive migrations through `0130`; old `State.migrate()` ignores
 extra rows in `migrations` and old queries name explicit columns and never
 reference the new tables or columns. In the rehearsal both old `bd5a272` and
 old `838f032` were run against a restored copy in a disposable cluster with an
@@ -571,8 +574,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
-pre-cutover count + `$NewMigrationCount` (29 + 7 = 36) and max name is
-`$ExpectedMaxMigration` (`0129_book_feed_budget.sql`). `State.migrate` runs
+pre-cutover count + `$NewMigrationCount` (29 + 8 = 37) and max name is
+`$ExpectedMaxMigration` (`0130_import_moves.sql`). `State.migrate` runs
 in one transaction, so a failure rolls back the migration; stop and roll back
 to old API/worker (section 7) without a database restore. `migrate` does not
 start services and does not need `PROWLARR_KEY`.
@@ -698,13 +701,13 @@ API/worker PIDs; relay and dependencies still running.
 ```powershell
 $env:PGPASSWORD = ((Get-Content -LiteralPath "$Live\.env" | Where-Object { $_ -match '^PGPASSWORD=' } | Select-Object -First 1) -replace '^PGPASSWORD=','')
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select count(*), max(name) from migrations"
-& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries'), to_regclass('public.book_feed_budget')"
+& $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c "select to_regclass('public.comic_intakes'), to_regclass('public.comic_intake_budget'), to_regclass('public.comic_intake_discoveries'), to_regclass('public.book_feed_budget'), to_regclass('public.import_moves')"
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: max migration `$ExpectedMaxMigration`
-(`0129_book_feed_budget.sql`); count = before + `$NewMigrationCount`
-(29 + 7 = 36); new tables non-null. Verify the `0120` columns and index
+(`0130_import_moves.sql`); count = before + `$NewMigrationCount`
+(29 + 8 = 37); new tables non-null. Verify the `0120` columns and index
 too:
 
 ```powershell
@@ -974,10 +977,10 @@ it as a bare number (`PidRepaired: true`). Do not hand-edit PID files.
 ```
 Pass condition: exit `0` and prints `$OldDeploy`. Then verify health with the
 bounded wait in 5.5 and section 6.1, migration max (for this candidate
-`0129_book_feed_budget.sql`; after 7.1.1 it is the highest
+`0130_import_moves.sql`; after 7.1.1 it is the highest
 remaining applied migration, not `0122`), counts/monitors intact, no new
 errors, and the Prowlarr check in 6.4. Old `bd5a272` code runs against additive
-migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0129`)
+migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0129`, `0130`)
 because old `State.migrate()` ignores extra rows/columns and old queries name
 explicit columns; do not drop the new tables, columns or index. No database
 restore is needed for this candidate. If a later candidate includes
@@ -1030,11 +1033,58 @@ to remove it after rolling back, stop API/worker and run
 transaction; this only discards monitor request-budget counters and never
 touches media, requests, follows or monitors.
 
+### 7.1.3 Rollback after import moves (0130)
+
+Old `bd5a272` ignores `import_moves` and `moved_to` and expects a
+pre-publication source in `Downloads/Complete`; a moved-but-unpublished item
+therefore fails with `ENOENT`. Before starting old code, stop the new API/worker
+(7.1) and drain or finish moves first. Check for any still-open intents:
+
+```powershell
+$openSql = @"
+SELECT id,asset,source,target,state,error,leftover_source,updated
+FROM import_moves WHERE state<>'done' ORDER BY updated;
+"@
+& $Psql -X -q -w -A -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $openSql
+```
+
+Expected: no rows. If rows remain, do not start old code yet; let the new
+worker finish them, or for each row apply the recovery below. Also list
+moved-but-unpublished assets:
+
+```powershell
+$movedSql = @"
+SELECT a.id,a.state,a.filename,s.source_name,s.moved_to,im.state AS move_state
+FROM assets a JOIN sources s ON s.asset=a.id
+LEFT JOIN import_moves im ON im.asset=a.id
+WHERE s.moved_to IS NOT NULL AND a.state NOT IN ('available','published');
+"@
+& $Psql -X -q -w -A -F '|' -h 127.0.0.1 -p 15432 -U manager -d postgres -c $movedSql
+```
+
+For each returned row, verify the target SHA-256 equals the recorded
+`sources.hash`/`import_moves.sha256`. If the target exists and the source is
+missing, move the target back to its `import_moves.source` path (same-volume
+atomic rename), then clear the pointer:
+
+```sql
+UPDATE sources SET moved_to=NULL,moved_at=NULL WHERE asset='<asset-id>';
+UPDATE post_transfers SET moved_to=NULL WHERE asset='<asset-id>';
+UPDATE acquisition_steps SET moved_to=NULL WHERE asset='<asset-id>';
+UPDATE import_moves SET state='rolled_back',updated=now() WHERE asset='<asset-id>';
+```
+
+If both source and target exist, leave both and use the source. If neither
+exists, restore the source from backup before starting old code. Never delete
+Library files for `available`/`published` assets; old code serves them from
+`assets.filename`. Re-upgrading later ignores `rolled_back` rows and reconciles
+only open intents.
+
 ### 7.2 When a database restore is needed
 
 A database restore is **not** needed for the normal code rollback above when
 schema changes are additive (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`,
-`0126`, `0127`, `0129`, and any later additive migrations) or an edition boundary
+`0126`, `0127`, `0129`, `0130`, and any later additive migrations) or an edition boundary
 change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
 needed only if:
 

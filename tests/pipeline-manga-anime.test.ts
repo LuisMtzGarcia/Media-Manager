@@ -311,6 +311,15 @@ class MemoryDB {
     const ago = (ms: number) => new Date(now.getTime() - ms);
 
     if (lower.startsWith("select pg_try_advisory_lock")) return this.ok([{ ok: true }]);
+    if (lower.includes("pg_advisory_xact_lock(887711)")) return this.ok([], 0);
+    if (
+      lower.includes("admitted_at") ||
+      lower.includes("reserved_bytes") ||
+      lower.includes("admission_bypasses")
+    )
+      return lower.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
+    if (lower.startsWith("select filename from assets where hash=$1")) return this.ok([], 0);
+    if (lower.startsWith("update sources set moved_to=$2")) return this.ok([], 1);
     if (lower.startsWith("select pg_advisory_xact_lock")) return this.ok([], 0);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,t.data")) return this.ok([]);
     if (lower.startsWith("select a.id as asset,a.unit,a.last_error as reason,a.attempts")) return this.ok([]);
@@ -1366,7 +1375,7 @@ class MemoryDB {
 
     if (
       lower.startsWith(
-        "select hash,source_name,size_bytes,evidence,volume_number from sources where asset=$1",
+        "select hash,source_name,size_bytes,evidence,volume_number,moved_to from sources where asset=$1",
       )
     ) {
       const source = this.sources.find((row) => row.asset === String(p[0]));
@@ -1379,6 +1388,7 @@ class MemoryDB {
                 size_bytes: source.size_bytes,
                 evidence: this.clone(source.evidence),
                 volume_number: source.volume_number,
+                moved_to: null,
               },
             ],
             1,
@@ -1945,7 +1955,16 @@ class MemoryStorage {
     const path = join(await this.dir(parts, true), name);
     const existing = this.files.get(path);
     if (existing) {
-      if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+      if (existing.length !== bytes || digest(existing) !== hash)
+        throw Error("MOVE_TARGET_MISMATCH");
+      const sourcePath = subfolder
+        ? join(await this.dir(["Downloads", "Incomplete", ...subfolder]), source)
+        : join(await this.dir(["Downloads", "Complete"]), source);
+      const sourceData = this.files.get(sourcePath);
+      if (sourceData) {
+        if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+        this.files.delete(sourcePath);
+      }
       return path;
     }
     const src = subfolder
@@ -1954,7 +1973,39 @@ class MemoryStorage {
     const data = this.files.get(src);
     if (!data || data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
     this.files.set(path, Buffer.from(data));
+    this.files.delete(src);
     this.large.push({ parts: [...parts], name, path, hash });
+    return path;
+  }
+  async moveFileTo(
+    parts: string[],
+    name: string,
+    sourcePath: string,
+    bytes: number,
+    hash: string,
+  ) {
+    if (this.offline) throw Error("VOLUME_OFFLINE");
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw Error("CHECKSUM");
+    this.assertPart(name);
+    const path = join(await this.dir(parts, true), name);
+    const existing = this.files.get(path);
+    if (existing) {
+      if (existing.length !== bytes || digest(existing) !== hash)
+        throw Error("MOVE_TARGET_MISMATCH");
+      const sourceData = this.files.get(sourcePath);
+      if (sourceData) {
+        if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+        this.files.delete(sourcePath);
+      }
+      return path;
+    }
+    const data = this.files.get(sourcePath);
+    if (!data || data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
+    this.files.set(path, Buffer.from(data));
+    this.files.delete(sourcePath);
+    if (name.endsWith(".cbz"))
+      this.published.push({ parts: [...parts], name, path, bytes: Buffer.from(data) });
+    else this.large.push({ parts: [...parts], name, path, hash });
     return path;
   }
 }

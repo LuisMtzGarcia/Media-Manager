@@ -13,15 +13,26 @@ function replaceProperty<T extends object, K extends keyof T>(target: T, key: K,
   return () => Object.defineProperty(target, key, { value: old, configurable: true, writable: true });
 }
 
+let virtualStorageSeq = 0;
 function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
+  const instance = ++virtualStorageSeq;
   const files = new Map(initial);
   const dirs = new Set<string>();
   const meta = new Map<string, { mtimeMs: number; ino: number | bigint; ctimeMs?: number }>();
+  const inos = new Map<string, number>();
+  const inoFor = (path: string) => {
+    let value = inos.get(path);
+    if (value === undefined) {
+      value = inos.size + 1;
+      inos.set(path, value);
+    }
+    return value;
+  };
   const reads = { calls: 0, bytes: 0 };
   const root = "V:\\MediaManager";
   const stat = (path: string, options?: { bigint?: boolean }) => {
     const data = files.get(path);
-    const extra = meta.get(path) ?? { mtimeMs: 1, ino: 1 };
+    const extra = meta.get(path) ?? { mtimeMs: 1, ino: inoFor(path) };
     const isDir = !data && dirs.has(path);
     if (!data && !isDir) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
     if (options?.bigint) {
@@ -33,7 +44,7 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
         isDirectory: () => isDir,
         nlink: 1n,
         size: BigInt(data?.length ?? 0),
-        dev: 1n,
+        dev: BigInt(instance),
         ino: typeof extra.ino === "bigint" ? extra.ino : BigInt(extra.ino),
         birthtimeNs: 1n,
         mtimeNs,
@@ -46,7 +57,7 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
       isDirectory: () => isDir,
       nlink: 1,
       size: data?.length ?? 0,
-      dev: 1,
+      dev: instance,
       ino: typeof extra.ino === "bigint" ? Number(extra.ino) : extra.ino,
       birthtimeMs: 1,
       mtimeMs: extra.mtimeMs,
@@ -61,6 +72,11 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
   const restoreUnlink = replaceProperty(fspModule, "unlink", (async (path: unknown) => {
     if (!files.delete(String(path))) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
   }) as typeof fspModule.unlink);
+  const restoreReadFile = replaceProperty(fspModule, "readFile", (async (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return Buffer.from(data);
+  }) as typeof fspModule.readFile);
   const restoreOpen = replaceProperty(fspModule, "open", (async (path: unknown, flags: unknown) => {
     const key = String(path);
     if (flags === "wx" && files.has(key)) throw Object.assign(Error("EEXIST"), { code: "EEXIST" });
@@ -93,7 +109,7 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
       })(),
     );
   }) as unknown as typeof fsModule.createReadStream);
-  const storage = new Storage();
+  const storage = new Storage("V:\\MediaManager");
   storage.verify = async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 });
   storage.dir = async (parts: string[], create = false) => {
     const path = join(root, ...parts);
@@ -118,12 +134,16 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
     if (files.has(target)) throw Error("CONFLICT");
     files.set(target, data);
     files.delete(tmp);
+    const current = meta.get(tmp) ?? { mtimeMs: 1, ino: inoFor(tmp) };
+    meta.set(target, current);
+    meta.delete(tmp);
   };
   t.after(() => {
     restoreStream();
     restoreOpen();
     restoreLstat();
     restoreUnlink();
+    restoreReadFile();
   });
   return {
     files,
@@ -131,42 +151,18 @@ function virtualStorage(t: test.TestContext, initial: Map<string, Buffer>) {
     root,
     reads,
     touch(path: string, patch: { mtimeMs?: number; ino?: number | bigint; ctimeMs?: number }) {
-      const current = meta.get(path) ?? { mtimeMs: 1, ino: 1 };
+      const current = meta.get(path) ?? { mtimeMs: 1, ino: inoFor(path) };
       meta.set(path, { ...current, ...patch });
     },
   };
 }
 
-test("publishLarge quarantines a complete corrupt copy partial and retries from the source", async (t) => {
-  const source = Buffer.from("synthetic movie bytes for copy partial recovery");
+test("publishLarge moves source to target without a second copy and reuses the verified hash", async (t) => {
+  const source = Buffer.from("synthetic movie bytes for atomic move verification");
   const hash = digest(source);
   const sourcePath = join("V:\\MediaManager", "Downloads", "Incomplete", "Feature", "movie.mkv");
-  const tmpPath = join("V:\\MediaManager", "Processing", hash + ".copy.part");
   const targetPath = join("V:\\MediaManager", "Downloads", "Complete", hash + ".mkv");
-  const unrelated = join("V:\\MediaManager", "Processing", "unrelated.part");
-  const corrupt = Buffer.from(source);
-  corrupt[0] ^= 0xff;
-  const { files, storage } = virtualStorage(
-    t,
-    new Map<string, Buffer>([
-      [sourcePath, Buffer.from(source)],
-      [tmpPath, corrupt],
-      [unrelated, Buffer.from("keep")],
-    ]),
-  );
-  await assert.rejects(
-    storage.publishLarge(["Downloads", "Complete"], hash + ".mkv", "movie.mkv", source.length, hash, ["Feature"]),
-    /CHECKSUM/,
-  );
-  assert.deepEqual(files.get(sourcePath), source, "source bytes are untouched");
-  assert.equal(files.has(targetPath), false, "no library file is created from corrupt bytes");
-  assert.equal(files.has(tmpPath), false, "the exact app-created partial is moved out of Processing");
-  assert.deepEqual(files.get(unrelated), Buffer.from("keep"), "unrelated Processing files are untouched");
-  const quarantined = [...files.entries()].filter(([path]) => path.includes("\\Quarantine\\"));
-  assert.equal(quarantined.length, 1);
-  assert.match(quarantined[0][0], new RegExp(hash + "\\.copy\\.part$"));
-  assert.deepEqual(quarantined[0][1], corrupt);
-
+  const { files, storage, reads } = virtualStorage(t, new Map([[sourcePath, Buffer.from(source)]]));
   const published = await storage.publishLarge(
     ["Downloads", "Complete"],
     hash + ".mkv",
@@ -177,7 +173,19 @@ test("publishLarge quarantines a complete corrupt copy partial and retries from 
   );
   assert.equal(published, targetPath);
   assert.deepEqual(files.get(targetPath), source);
-  assert.deepEqual(files.get(sourcePath), source);
+  assert.equal(files.has(sourcePath), false, "the source is moved, not copied");
+  assert.equal(files.size, 1, "only one copy exists");
+  assert.equal(reads.bytes, source.length, "the verified hash is reused after the rename");
+  const again = await storage.publishLarge(
+    ["Downloads", "Complete"],
+    hash + ".mkv",
+    "movie.mkv",
+    source.length,
+    hash,
+    ["Feature"],
+  );
+  assert.equal(again, targetPath, "target-only matching content finishes idempotently");
+  assert.equal(files.size, 1);
 });
 
 test("verifiedFileHash reuses only unchanged size, mtime and identity and forces full verification", async (t) => {
@@ -226,30 +234,47 @@ test("verifiedFileHash distinguishes bigint NTFS identity and change time", asyn
   assert.equal(reads.bytes, afterFirst + second.length + third.length);
 });
 
-test("publishLarge fully verifies the final target after move", async (t) => {
-  const source = Buffer.from("synthetic movie bytes for final verification");
+test("publishLarge treats an identical existing target as done and holds differing content", async (t) => {
+  const source = Buffer.from("synthetic movie bytes for target conflict");
   const hash = digest(source);
   const sourcePath = join("V:\\MediaManager", "Downloads", "Incomplete", "Feature", "movie.mkv");
   const targetPath = join("V:\\MediaManager", "Downloads", "Complete", hash + ".mkv");
-  const { files, storage } = virtualStorage(t, new Map([[sourcePath, Buffer.from(source)]]));
-  const originalMove = (storage as unknown as { move: (tmp: string, target: string) => Promise<void> }).move;
-  (storage as unknown as { move: (tmp: string, target: string) => Promise<void> }).move = async (
-    tmp,
-    target,
-  ) => {
-    if (target === targetPath) {
-      const data = files.get(tmp);
-      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
-      const swapped = Buffer.from(data);
-      swapped[0] ^= 0xff;
-      files.set(target, swapped);
-      files.delete(tmp);
-      return;
-    }
-    return originalMove(tmp, target);
+  const same = virtualStorage(
+    t,
+    new Map<string, Buffer>([
+      [sourcePath, Buffer.from(source)],
+      [targetPath, Buffer.from(source)],
+    ]),
+  );
+  const journal = {
+    begin: async () => ({ id: "move-1", state: "intent" }),
+    finish: async () => undefined,
+    hold: async () => undefined,
+    discardSource: async () => true,
   };
+  assert.equal(
+    await same.storage.publishLarge(
+      ["Downloads", "Complete"],
+      hash + ".mkv",
+      "movie.mkv",
+      source.length,
+      hash,
+      ["Feature"],
+      { journal },
+    ),
+    targetPath,
+  );
+  assert.deepEqual(same.files.get(targetPath), source, "existing target is kept");
+  assert.equal(same.files.has(sourcePath), false, "app staging duplicate is removed");
+  const different = virtualStorage(
+    t,
+    new Map<string, Buffer>([
+      [sourcePath, Buffer.from(source)],
+      [targetPath, Buffer.from("different target bytes")],
+    ]),
+  );
   await assert.rejects(
-    storage.publishLarge(
+    different.storage.publishLarge(
       ["Downloads", "Complete"],
       hash + ".mkv",
       "movie.mkv",
@@ -257,12 +282,51 @@ test("publishLarge fully verifies the final target after move", async (t) => {
       hash,
       ["Feature"],
     ),
-    /CHECKSUM/,
+    /MOVE_TARGET_MISMATCH/,
+  );
+  assert.deepEqual(different.files.get(sourcePath), source, "source is untouched");
+  assert.deepEqual(
+    different.files.get(targetPath),
+    Buffer.from("different target bytes"),
+    "existing target is untouched",
+  );
+  const onlyDifferent = virtualStorage(
+    t,
+    new Map([[targetPath, Buffer.from("different target bytes")]]),
+  );
+  await assert.rejects(
+    onlyDifferent.storage.publishLarge(
+      ["Downloads", "Complete"],
+      hash + ".mkv",
+      "movie.mkv",
+      source.length,
+      hash,
+      ["Feature"],
+    ),
+    /MOVE_TARGET_MISMATCH/,
   );
 });
 
-test("two concurrent publishLarge calls on one hash never share a partial", async (t) => {
-  const source = Buffer.from("synthetic movie bytes for concurrent copy");
+test("publish removes only its own temp file when publication fails", async (t) => {
+  const bytes = Buffer.from("synthetic small file for temp cleanup");
+  const { files, storage } = virtualStorage(
+    t,
+    new Map([[join("V:\\MediaManager", "Processing", "unrelated.part"), Buffer.from("keep")]]),
+  );
+  (storage as unknown as { move: (a: string, b: string) => Promise<void> }).move = async () => {
+    throw Error("MOVE_FAILED");
+  };
+  await assert.rejects(
+    storage.publish(["Library", "Movies", "Synthetic (2021)"], "Synthetic.mkv", bytes),
+    /MOVE_FAILED/,
+  );
+  const processing = [...files.keys()].filter((path) => path.includes("\\Processing\\"));
+  assert.deepEqual(processing, [join("V:\\MediaManager", "Processing", "unrelated.part")]);
+  assert.equal(files.has(join("V:\\MediaManager", "Library", "Movies", "Synthetic (2021)", "Synthetic.mkv")), false);
+});
+
+test("two concurrent publishLarge calls on one hash race safely with one moved copy", async (t) => {
+  const source = Buffer.from("synthetic movie bytes for concurrent move");
   const hash = digest(source);
   const sourcePath = join("V:\\MediaManager", "Downloads", "Incomplete", "Feature", "movie.mkv");
   const targetPath = join("V:\\MediaManager", "Downloads", "Complete", hash + ".mkv");
@@ -277,5 +341,19 @@ test("two concurrent publishLarge calls on one hash never share a partial", asyn
   ]);
   assert.deepEqual(results, [targetPath, targetPath]);
   assert.deepEqual(files.get(targetPath), source);
+  assert.equal(files.has(sourcePath), false);
+  assert.equal(files.size, 1);
+});
+
+test("moveVerified fails closed across volumes without touching either path", async (t) => {
+  const source = Buffer.from("synthetic movie bytes for cross volume");
+  const hash = digest(source);
+  const sourcePath = join("V:\\MediaManager", "Downloads", "Incomplete", "Feature", "movie.mkv");
+  const { files, storage } = virtualStorage(t, new Map([[sourcePath, Buffer.from(source)]]));
+  await assert.rejects(
+    storage.moveVerified(sourcePath, "W:\\MediaManager\\Library\\Movies\\movie.mkv", source.length, hash),
+    /CROSS_VOLUME/,
+  );
   assert.deepEqual(files.get(sourcePath), source);
+  assert.equal(files.size, 1);
 });

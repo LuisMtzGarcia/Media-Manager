@@ -122,15 +122,50 @@ function fakeStorage(files: Map<string, Buffer>) {
     },
     publishLarge: async (parts: string[], name: string, source: string, bytes: number, hash: string) => {
       const target = join("virtual", ...parts, name);
+      const from = join("virtual", "Downloads", "Complete", source);
       const existing = files.get(target);
       if (existing) {
-        if (existing.length !== bytes || digest(existing) !== hash) throw Error("CONFLICT");
+        if (existing.length !== bytes || digest(existing) !== hash)
+          throw Error("MOVE_TARGET_MISMATCH");
+        const sourceData = files.get(from);
+        if (sourceData) {
+          if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+          files.delete(from);
+        }
         return target;
       }
-      const data = files.get(join("virtual", "Downloads", "Complete", source));
+      const data = files.get(from);
       if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
       if (data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
       files.set(target, Buffer.from(data));
+      files.delete(from);
+      published.push(target);
+      return target;
+    },
+    moveFileTo: async (
+      parts: string[],
+      name: string,
+      sourcePath: string,
+      bytes: number,
+      hash: string,
+    ) => {
+      const target = join("virtual", ...parts, name);
+      const existing = files.get(target);
+      if (existing) {
+        if (existing.length !== bytes || digest(existing) !== hash)
+          throw Error("MOVE_TARGET_MISMATCH");
+        const sourceData = files.get(sourcePath);
+        if (sourceData) {
+          if (sourceData.length !== bytes || digest(sourceData) !== hash) throw Error("CHECKSUM");
+          files.delete(sourcePath);
+        }
+        return target;
+      }
+      const data = files.get(sourcePath);
+      if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+      if (data.length !== bytes || digest(data) !== hash) throw Error("CHECKSUM");
+      files.set(target, Buffer.from(data));
+      files.delete(sourcePath);
       published.push(target);
       return target;
     },

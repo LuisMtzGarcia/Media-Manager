@@ -251,8 +251,24 @@ test("chunked archives without Content-Length are accepted with a size limit and
         mirror,
         { signal: new AbortController().signal, resolver: publicResolver },
       ),
-      /SIZE_LIMIT/,
+      /Not enough free space/,
     );
+    const previousEstimate = process.env.MM_ESTIMATE_COMIC_BYTES;
+    process.env.MM_ESTIMATE_COMIC_BYTES = "50";
+    try {
+      await assert.rejects(
+        downloadBookMirrorLink(
+          (async () => chunked(Buffer.alloc(200, 0x50))) as unknown as typeof fetch,
+          tight,
+          mirror,
+          { signal: new AbortController().signal, resolver: publicResolver, kind: "comic" },
+        ),
+        /SIZE_LIMIT/,
+      );
+    } finally {
+      if (previousEstimate === undefined) delete process.env.MM_ESTIMATE_COMIC_BYTES;
+      else process.env.MM_ESTIMATE_COMIC_BYTES = previousEstimate;
+    }
     assert.deepEqual(await readdir(root), []);
   } finally {
     await rm(root, { recursive: true, force: true });

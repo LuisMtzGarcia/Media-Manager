@@ -10,7 +10,7 @@ import {
   type Source,
   QBittorrent,
 } from "../packages/core/transfer";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Storage } from "../packages/core/storage";
@@ -234,9 +234,22 @@ test("authorizedBook quarantines a complete corrupt partial and redownloads on r
         await writeFile(path, bytes);
         return path;
       },
+      moveFileTo: async (parts: string[], name: string, sourcePath: string) => {
+        const path = join(root, ...parts, name);
+        await mkdir(join(root, ...parts), { recursive: true });
+        await rename(sourcePath, path);
+        return path;
+      },
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     let ranges = 0;
     const source: Source = {
       inspect: async () => ({ name: "book.zip", bytes: valid.length }),
@@ -307,7 +320,14 @@ test("authorizedBook refuses a hard-linked partial and leaves the library file u
       dir: async (parts: string[]) => join(root, ...parts),
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     let inspected = 0;
     const source: Source = {
       inspect: async () => {
@@ -336,7 +356,14 @@ test("authorizedBook preserves PixelDrain HTTP and timeout codes instead of TRAN
       publish: async () => assert.fail("must not publish"),
     } as unknown as Storage;
     const db = { query: async () => ({ rows: [{ ok: true }] }), release: () => {} };
-    const state = { pool: { connect: async () => db } } as unknown as State;
+    const state = {
+      pool: {
+        connect: async () => db,
+        query: async () => ({ rows: [], rowCount: 0 }),
+      },
+      tx: async <T>(fn: (client: { query: () => Promise<{ rows: unknown[]; rowCount: number }> }) => Promise<T>) =>
+        fn({ query: async () => ({ rows: [], rowCount: 0 }) }),
+    } as unknown as State;
     for (const [status, code] of [
       [404, "PROVIDER_HTTP_4XX"],
       [408, "PROVIDER_TIMEOUT"],

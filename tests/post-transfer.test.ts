@@ -337,6 +337,15 @@ class MemoryDB {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const low = sql.toLowerCase();
     this.queries.push(sql);
+    if (low.includes("pg_advisory_xact_lock(887711)")) return this.ok([], 0);
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
+    if (low.startsWith("select filename from assets where (id=$1 or hash=$2)"))
+      return this.ok([], 0);
     if (
       low.startsWith("select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested")
     ) {
@@ -3860,4 +3869,18 @@ test("partly owned season restarts during checking and accepts a new approval be
   assert.equal(qbEnv.files.find((file) => file.index === 0)?.progress, 1);
   assert.equal(qbEnv.files.find((file) => file.index === 1)?.priority, 1);
   assert.equal(qbEnv.files.find((file) => file.index === 2)?.priority, 1);
+});
+
+test("DV_REVIEW and failed validations hold the staged item untouched without moving or deleting it", async (t) => {
+  const env = fixture(t, {
+    probe: () => ({ action: "review enhancement-layer loss" }),
+  });
+  await env.post.reconcile();
+  const row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "DV_REVIEW");
+  assert.equal(env.db.sources.length, 0);
+  assert.equal(env.storage.copies.length, 0);
+  assert.deepEqual(env.files.get(INCOMPLETE), MOVIE);
+  assert.equal(env.files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"), false);
 });

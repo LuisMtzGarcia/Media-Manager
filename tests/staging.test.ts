@@ -163,6 +163,13 @@ class MemoryDB {
     const sql = sqlText.replace(/\s+/g, " ").trim();
     const low = sql.toLowerCase();
     this.queries.push(sql);
+    if (low.includes("pg_advisory_xact_lock(887711)")) return this.ok([], 0);
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? this.ok([], 0) : this.ok([], 1);
     if (/s\.(?:units|actor)\b/i.test(sql)) throw Error("WRONG_OWNER_SOURCE");
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(this.selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);

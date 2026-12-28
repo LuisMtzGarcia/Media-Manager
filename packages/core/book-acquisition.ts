@@ -32,7 +32,9 @@ import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
 import { selectMangaCollection } from "./manga";
 import { bounded } from "./providers";
-import { capacity, component, Storage } from "./storage";
+import { component, Storage } from "./storage";
+import { admitDownload, releaseAdmission } from "./space";
+import { DbMoveJournal } from "./import-move";
 import { digest, type State } from "./state";
 import {
   APP_STOPPED,
@@ -1086,7 +1088,14 @@ async function hasComicInfo(data: Buffer) {
   return found;
 }
 
-type Download = { data: Buffer; bytes: number; path?: string; cbr?: boolean };
+type Download = {
+  data: Buffer;
+  bytes: number;
+  path?: string;
+  cbr?: boolean;
+  torrentHash?: string;
+  otherSelectedPaths?: string[];
+};
 type PixelInfo = { name: string; bytes: number; sha256: string };
 
 const packQueues = new Map<string, Promise<void>>();
@@ -1355,6 +1364,21 @@ export class BookAcquisition {
       [job.asset, code, job.request, job.key, job.revision],
     );
   }
+  private async space(job: Job, needed: number, bytes?: number, progress?: number) {
+    const kind = isBookPlan(job.rule) ? job.rule.kind : job.rule.kind;
+    try {
+      await admitDownload(this.storage, this.state, {
+        asset: job.asset,
+        kind,
+        bytes: bytes ?? needed,
+        progress: progress ?? 0,
+      });
+    } catch (error) {
+      if (error instanceof Error && (error as { code?: string }).code === "LOW_SPACE")
+        await this.markError(job, error.message);
+      throw error;
+    }
+  }
 
   private async wait(job: Job, bytes: number, reset: boolean) {
     await this.state.pool.query(
@@ -1507,7 +1531,39 @@ export class BookAcquisition {
     if (progress === 1 && confirmed) {
       if (expected !== undefined && job.state === "planned")
         await this.mark(job, "downloading", Math.floor(progress * file.size));
+      const otherSelectedIncomplete = files.some(
+        (item) =>
+          item.index !== file.index &&
+          (item as { priority?: number }).priority !== undefined &&
+          ((item as { priority?: number }).priority ?? 0) > 0 &&
+          (item.progress ?? 0) < 1,
+      );
+      if (otherSelectedIncomplete) {
+        if (
+          ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP", "stalledDL"].includes(state) ||
+          qbitStoppedByClient(t)
+        )
+          throw Error("STALLED");
+        await this.markError(job, "TORRENT_PACK_PENDING");
+        return undefined;
+      }
       await this.stopHash(hash);
+      const stopped = await this.qb
+        .managed(this.storage, hash)
+        .catch((e) => {
+          if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
+          throw e;
+        });
+      if (stopped) {
+        const stoppedState = String(stopped.t?.state ?? "");
+        if (
+          !["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(stoppedState) ||
+          /^(?:uploading|stalledUP|queuedUP|forcedUP)$/i.test(stoppedState)
+        ) {
+          await this.markError(job, "TORRENT_SEEDING");
+          return undefined;
+        }
+      }
       const dir = await this.storage.dir(["Downloads", "Incomplete"]);
       const path = join(dir, ...parts);
       const stat = await lstat(path);
@@ -1525,7 +1581,17 @@ export class BookAcquisition {
         (maxFileBytes !== undefined && data.length > maxFileBytes)
       )
         throw Error("BAD_MANIFEST");
-      return { data, bytes: data.length };
+      const otherSelectedPaths: string[] = [];
+      for (const item of files) {
+        if (item.index === file.index) continue;
+        const priority = (item as { priority?: number }).priority ?? 0;
+        if (priority <= 0) continue;
+        const name = (item as { name?: unknown }).name;
+        if (typeof name !== "string") continue;
+        const otherParts = bookPath(name);
+        if (otherParts) otherSelectedPaths.push(join(dir, ...otherParts));
+      }
+      return { data, bytes: data.length, path, torrentHash: hash, otherSelectedPaths };
     }
     if (STOPPED.has(state)) {
       if (qbitStoppedByClient(t)) throw Error("STALLED");
@@ -1538,8 +1604,12 @@ export class BookAcquisition {
         return;
       }
       if (!(await active())) throw Error("SEARCH_CHANGED");
-      const disk = await this.storage.verify();
-      capacity(disk.free, file.size * 3);
+      await this.space(
+        job,
+        Math.max(0, file.size - Math.floor(progress * file.size)),
+        file.size,
+        Math.floor(progress * file.size),
+      );
       if (expected !== undefined && job.state === "planned")
         await this.mark(job, "staging", Math.floor(progress * file.size));
       if ((await this.qb.start(this.storage, hash, [file.index], active)) === "pending") return;
@@ -1583,6 +1653,7 @@ export class BookAcquisition {
     plan: BookPlan,
     signal: AbortSignal,
     onProgress: (n: number) => void,
+    asset?: string,
   ): Promise<Download> {
     if (
       !Array.isArray(plan.ids) ||
@@ -1606,16 +1677,21 @@ export class BookAcquisition {
           info = await this.pixelInfo(id);
         } catch (e) {
           if (
-            e instanceof Error &&
-            [
-              "PIXELDRAIN_AUTH",
-              "PIXELDRAIN_QUOTA",
-              "PIXELDRAIN_REDIRECT",
-              "RATE_LIMIT",
-              "PIXELDRAIN_BUDGET",
-            ].includes(e.message)
-          )
+            (e instanceof Error &&
+              [
+                "PIXELDRAIN_AUTH",
+                "PIXELDRAIN_QUOTA",
+                "PIXELDRAIN_REDIRECT",
+                "RATE_LIMIT",
+                "PIXELDRAIN_BUDGET",
+                "LOW_SPACE",
+              ].includes(e.message)) ||
+            (e as { code?: string }).code === "LOW_SPACE"
+          ) {
+            if ((e as { code?: string }).code === "LOW_SPACE")
+              await releaseAdmission(this.state, asset);
             throw e;
+          }
           if (e instanceof Error && e.message === "BAD_MANIFEST") invalid = true;
           last = e;
           continue;
@@ -1638,7 +1714,6 @@ export class BookAcquisition {
           invalid = true;
           continue;
         }
-        capacity((await this.storage.verify()).free, total * 3);
         const key = digest(["book-pixeldrain", id, leaf, String(total)].join("/")).slice(0, 40);
         const part = join(dir, key + ".part");
         const st = await lstat(part).catch((e) => {
@@ -1647,6 +1722,12 @@ export class BookAcquisition {
         });
         if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink > 1 || st.size > total))
           throw Error("UNSAFE_PATH");
+        await admitDownload(this.storage, this.state, {
+          ...(asset ? { asset } : {}),
+          kind: plan.kind,
+          bytes: total,
+          progress: st?.size ?? 0,
+        });
         const budgetKey = "pixeldrain:book:" + key;
         let budgetHeld = false;
         try {
@@ -1689,7 +1770,8 @@ export class BookAcquisition {
           return {
             data,
             bytes: data.length,
-            ...(cbr ? { path: part, cbr: true } : {}),
+            path: part,
+            ...(cbr ? { cbr: true } : {}),
           };
         } catch (e) {
           if (budgetHeld) {
@@ -1716,9 +1798,14 @@ export class BookAcquisition {
                 "PIXELDRAIN_REDIRECT",
                 "PIXELDRAIN_QUOTA",
                 "PIXELDRAIN_BUDGET",
-              ].includes(e.message))
-          )
+                "LOW_SPACE",
+              ].includes(e.message)) ||
+            (e as { code?: string }).code === "LOW_SPACE"
+          ) {
+            if ((e as { code?: string }).code === "LOW_SPACE")
+              await releaseAdmission(this.state, asset);
             throw e;
+          }
           last = e;
         }
       }
@@ -1734,6 +1821,7 @@ export class BookAcquisition {
           "PIXELDRAIN_QUOTA",
           "RATE_LIMIT",
           "PIXELDRAIN_BUDGET",
+          "LOW_SPACE",
           "PROVIDER_HTTP_4XX",
           "PROVIDER_HTTP_5XX",
           "PROVIDER_TIMEOUT",
@@ -1792,6 +1880,7 @@ export class BookAcquisition {
     signal: AbortSignal,
     onProgress: (n: number) => void,
     request: string,
+    asset?: string,
   ): Promise<Download> {
     if (
       typeof plan.ref !== "string" ||
@@ -1920,6 +2009,7 @@ export class BookAcquisition {
             { ...plan, source: "pixeldrain", ids: [mirror.id] },
             signal,
             onProgress,
+            asset,
           );
         }
         const downloaded = await downloadBookMirrorLink(this.http, this.storage, mirror, {
@@ -1927,6 +2017,9 @@ export class BookAcquisition {
           onProgress,
           ...(plan.sha256 ? { expectedSha256: plan.sha256 } : {}),
           ...(this.resolver ? { resolver: this.resolver } : {}),
+          state: this.state,
+          kind: plan.kind,
+          ...(asset ? { asset } : {}),
         });
         return downloaded;
       } catch (error) {
@@ -1943,9 +2036,14 @@ export class BookAcquisition {
               "PIXELDRAIN_BUDGET",
               "PIXELDRAIN_REDIRECT",
               "SEARCH_CHANGED",
-            ].includes(error.message)
-          )
+              "LOW_SPACE",
+            ].includes(error.message) ||
+            (error as { code?: string }).code === "LOW_SPACE"
+          ) {
+            if ((error as { code?: string }).code === "LOW_SPACE")
+              await releaseAdmission(this.state, asset);
             throw error;
+          }
           failHost(mirrorHost ?? rawHost, error);
         } else last = error;
       }
@@ -2041,10 +2139,14 @@ export class BookAcquisition {
         processingDir,
       });
     } catch (e) {
-      const code = e instanceof Error ? e.message : "";
-      if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw e;
+      const code =
+        (e instanceof Error ? e.message : "") ||
+        String((e as { code?: unknown } | null)?.code ?? "");
+      const errorCode =
+        (e as { code?: unknown } | null)?.code === "LOW_SPACE" ? "LOW_SPACE" : code;
+      if (errorCode === "VOLUME_OFFLINE" || errorCode === "LOW_SPACE") throw e;
       await this.quarantine(originalHash, data);
-      throw Error(NORMALIZE_ERRORS.has(code) ? code : "QUARANTINED");
+      throw Error(NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED");
     }
     if (normalized.length < 1) {
       await this.quarantine(originalHash, data);
@@ -2104,13 +2206,19 @@ export class BookAcquisition {
               received = n;
             },
             job.request,
+            job.asset,
           );
         } else {
           try {
             await this.reserveHost(job.request, "pixeldrain");
-            downloaded = await this.downloadPixelDrain(plan, cancel.signal, (n) => {
-              received = n;
-            });
+            downloaded = await this.downloadPixelDrain(
+              plan,
+              cancel.signal,
+              (n) => {
+                received = n;
+              },
+              job.asset,
+            );
           } catch (e) {
             if (cancel.signal.aborted && cancel.signal.reason instanceof Error)
               throw cancel.signal.reason;
@@ -2128,6 +2236,7 @@ export class BookAcquisition {
                 received = n;
               },
               job.request,
+              job.asset,
             );
           }
         }
@@ -2152,7 +2261,25 @@ export class BookAcquisition {
     const originalHash = digest(downloaded.data);
     const prepared = await this.normalizeDownload(plan, downloaded, originalHash);
     const name = prepared.hash + ".cbz";
-    await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
+    let stagedPath = downloaded.path;
+    if (
+      stagedPath &&
+      prepared.hash === originalHash &&
+      prepared.data.length === downloaded.data.length &&
+      typeof this.storage.moveFileTo === "function"
+    ) {
+      await this.storage.moveFileTo(
+        ["Downloads", "Complete"],
+        name,
+        stagedPath,
+        prepared.data.length,
+        prepared.hash,
+        { journal: new DbMoveJournal(this.state), asset: job.asset },
+      );
+      stagedPath = undefined;
+    } else {
+      await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
+    }
     if (!(await active())) throw Error("SEARCH_CHANGED");
     const sidecar = plan.volume ? "volume-" + plan.volume.edition : undefined;
     await bind(this.state, this.storage, job.asset, name, prepared.hash, sidecar, {
@@ -2166,6 +2293,24 @@ export class BookAcquisition {
       ...(plan.file ? { file: plan.file } : {}),
       ...(plan.volume ? { volume: plan.volume } : {}),
     });
+    if (stagedPath) await unlink(stagedPath).catch(() => undefined);
+    if (downloaded.torrentHash) {
+      let otherSelectedRemain = false;
+      for (const other of downloaded.otherSelectedPaths ?? []) {
+        if (await lstat(other).then((st) => st.isFile()).catch(() => false)) {
+          otherSelectedRemain = true;
+          break;
+        }
+      }
+      if (!otherSelectedRemain && typeof this.qb.forget === "function") {
+        try {
+          await this.qb.forget(this.storage, downloaded.torrentHash);
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
+        }
+      }
+    }
+    await releaseAdmission(this.state, job.asset);
     return "bound";
   }
 }

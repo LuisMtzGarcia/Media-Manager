@@ -111,6 +111,22 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>) {
       typeof encoding === "string" ? encoding : (encoding as { encoding?: BufferEncoding })?.encoding;
     return enc ? data.toString(enc as BufferEncoding) : Buffer.from(data);
   }) as typeof fspModule.readFile);
+  const restoreLstat = replaceProperty(fspModule, "lstat", (async (path: unknown) => {
+    const data = files.get(String(path));
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return {
+      isFile: () => true,
+      isSymbolicLink: () => false,
+      isDirectory: () => false,
+      nlink: 1,
+      size: data.length,
+      dev: 1,
+      ino: 1,
+      birthtimeMs: 1,
+      mtimeMs: 1,
+      ctimeMs: 1,
+    };
+  }) as unknown as typeof fspModule.lstat);
   const restoreReaddir = replaceProperty(fspModule, "readdir", (async (path: unknown) => {
     const prefix = `${String(path).replace(/[\\/]+$/, "")}/`;
     return [...files.keys()]
@@ -161,6 +177,7 @@ function runtime(t: test.TestContext, files: Map<string, Buffer>) {
     restoreInspect();
     restoreStream();
     restoreReaddir();
+    restoreLstat();
     restoreRead();
   });
   return { inspectCalls };
@@ -206,6 +223,7 @@ function fakeStorage(files: Map<string, Buffer>) {
       if (digest(data) !== hash) throw Error("CHECKSUM");
       copies.push({ name, source: from, hash, bytes });
       files.set(target, Buffer.from(data));
+      files.delete(from);
       return target;
     },
   } as unknown as Storage;
@@ -473,7 +491,9 @@ test("held rows rotate beyond 25 in PostgreSQL without starving newer eligible w
       0,
     );
 
-    assert.equal(await post.reconcile(), 25);
+    // The 25 just-held rows now carry durable backoff; only the eligible row
+    // and the one remaining unprocessed old held row are due immediately.
+    assert.equal(await post.reconcile(), 2);
     const eligiblePost = (
       await state.pool.query(
         "select state,error,hash,bytes,path,file_index,handed_at from post_transfers where asset=$1",
@@ -764,7 +784,8 @@ test("revoked trust after full measurement stops the prepared row without bindin
     assert.equal(runtimeEnv.inspectCalls.length, 0);
     assert.equal(storageEnv.copies.length, 0);
 
-    assert.equal(await post.reconcile(), 1);
+    // Held rows carry durable backoff, so an immediate repeat is not due yet.
+    assert.equal(await post.reconcile(), 0);
     assert.equal(runtimeEnv.inspectCalls.length, 0);
 
     const trusted = await state.tx((db) =>

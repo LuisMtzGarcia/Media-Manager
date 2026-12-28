@@ -783,6 +783,19 @@ function syntheticDurableState(job: Job, title: Title) {
   ];
   const durable = { asset, sources, steps, approvals, bindSelects: 0, txCount: 0 };
   const query = async (sql: string, params: unknown[] = []) => {
+    if (sql.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      sql.includes("admitted_at") ||
+      sql.includes("reserved_bytes") ||
+      sql.includes("admission_bypasses")
+    )
+      return sql.trim().toLowerCase().startsWith("select")
+        ? { rows: [], rowCount: 0 }
+        : { rows: [], rowCount: 1 };
+    if (sql.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
+    if (sql.startsWith("select file_index from season_pack_selections where hash=$1"))
+      return { rows: [], rowCount: 0 };
+    if (sql.startsWith("insert into season_pack_selections")) return { rows: [], rowCount: 1 };
     if (sql.startsWith("update acquisition_steps set state='bound'")) {
       const step = steps.find(
         (row) =>
@@ -811,6 +824,21 @@ function syntheticDurableState(job: Job, title: Title) {
     }
     if (sql.includes("update acquisition_steps set changed=now(),error=null")) {
       return { rows: [], rowCount: 1 };
+    }
+    if (
+      sql.includes(
+        "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3",
+      )
+    ) {
+      const step = steps.find(
+        (row) =>
+          row.asset === params[0] &&
+          row.request === params[2] &&
+          row.key === params[3] &&
+          row.revision === params[4],
+      );
+      if (step) (step as unknown as { error?: string | null }).error = String(params[1]);
+      return { rows: [], rowCount: step ? 1 : 0 };
     }
     if (sql.includes("update acquisition_steps set state=$2")) {
       const step = steps.find(
@@ -1005,7 +1033,7 @@ test("restart from qBittorrent checking completes checksum bind with approval an
     qbControl.set("stoppedUP", files);
     assert.equal(await acquisition.transfer(job, active), "bound");
     assert.equal(activeCalls, 2);
-    assert.deepEqual(qbControl.calls, ["managed", "managed", "stop"]);
+    assert.deepEqual(qbControl.calls, ["managed", "managed", "stop", "managed"]);
     assert.deepEqual(publications, [
       {
         name: published,
@@ -1127,7 +1155,7 @@ test("completed torrent checksum mismatch never binds or mutates the durable ass
 
     await withSyntheticRuntime(virtualFiles, async (inspectCalls) => {
       await assert.rejects(acquisition.transfer(job, async () => true), /CHECKSUM/);
-      assert.deepEqual(qbControl.calls, ["managed", "stop"]);
+      assert.deepEqual(qbControl.calls, ["managed", "stop", "managed"]);
       assert.equal(published.length, 1);
       assert.equal(durable.bindSelects, 0);
       assert.equal(durable.txCount, 0);
@@ -1193,6 +1221,13 @@ function seasonPackAcquisition(
   const selections = options.selections ?? new Map<string, Set<number>>();
   const query = async (sql: string, params: unknown[] = []) => {
     const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? { rows: [], rowCount: 0 } : { rows: [], rowCount: 1 };
     if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
@@ -1285,6 +1320,13 @@ function seasonPackHarness(
   const starts: number[][] = [];
   const query = async (sql: string, params: unknown[] = []) => {
     const low = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (low.includes("pg_advisory_xact_lock(887711)")) return { rows: [], rowCount: 0 };
+    if (
+      low.includes("admitted_at") ||
+      low.includes("reserved_bytes") ||
+      low.includes("admission_bypasses")
+    )
+      return low.startsWith("select") ? { rows: [], rowCount: 0 } : { rows: [], rowCount: 1 };
     if (low.startsWith("select pg_advisory_xact_lock")) return { rows: [], rowCount: 0 };
     if (low.startsWith("select file_index from season_pack_selections where hash=$1")) {
       const indexes = [...(selections.get(String(params[0])) ?? [])].sort((a, b) => a - b);
@@ -1707,6 +1749,7 @@ test("episode completion after another failure preserves recorded selections", a
   assert.deepEqual(harness.starts.at(-1), [0, 1, 2, 3]);
   assert.deepEqual([...selections.get(hash)!].sort((a, b) => a - b), [0, 1, 2, 3]);
   harness.setState("stoppedUP");
+  harness.files[1].progress = 1;
   harness.files[3].progress = 1;
   await assert.rejects(
     acquisition.transfer(seasonPackJob(fourth), async () => true),
@@ -1753,4 +1796,157 @@ test("completed torrent rejects unconfirmed selection or wrong manifest before s
       assert.deepEqual(durable.steps.map((step) => step.state), ["downloading"]);
     });
   }
+});
+
+function movingSyntheticStorage(fixture: ReturnType<typeof syntheticMovieFixture>) {
+  const base = syntheticStorage(fixture);
+  const storage = base.storage as unknown as {
+    publishLarge: (
+      parts: string[],
+      name: string,
+      source: string,
+      bytes: number,
+      hash: string,
+      subfolder?: string[],
+    ) => Promise<string>;
+    staged: (parts: string[], name: string) => Promise<{ path: string; bytes: number }>;
+  };
+  storage.publishLarge = async (parts, name, source, bytes, hash, subfolder = []) => {
+    const from = "virtual/Downloads/Incomplete/" + [...subfolder, source].join("/");
+    const data = fixture.virtualFiles.get(from);
+    if (!data) throw Error("ENOENT");
+    if (data.length !== bytes || sha256(data) !== hash) throw Error("CHECKSUM");
+    const target = "virtual/" + name;
+    if (fixture.virtualFiles.has(target)) throw Error("MOVE_BOTH_EXIST");
+    fixture.virtualFiles.set(target, data);
+    fixture.virtualFiles.delete(from);
+    base.published.push({ name, source, bytes, hash, parts: [...parts, ...subfolder] });
+    return target;
+  };
+  storage.staged = async (parts, name) => {
+    const path = "virtual/" + [...parts, name].join("/");
+    const data = fixture.virtualFiles.get(path);
+    if (!data) throw Object.assign(Error("ENOENT"), { code: "ENOENT" });
+    return { path, bytes: data.length };
+  };
+  return { ...base, storage: base.storage };
+}
+
+test("finished torrent waits while still seeding, then moves and forgets the entry without deleting files", async () => {
+  const fixture = syntheticMovieFixture();
+  const { job, title, movie, published, virtualFiles } = fixture;
+  virtualFiles.delete("virtual/" + published);
+  const incomplete = "virtual/Downloads/Incomplete/pack/02.mkv";
+  virtualFiles.set(incomplete, movie);
+  const files: TorrentFile[] = [
+    { name: "pack/02.mkv", index: 1, size: movie.length, priority: 1, progress: 1 },
+  ];
+  const { state, durable } = syntheticDurableState(job, title);
+  const { storage, published: publications } = movingSyntheticStorage(fixture);
+  const qbControl = syntheticQb("uploading", files);
+  const forgetCalls: string[] = [];
+  const qb = {
+    ...(qbControl.qb as unknown as Record<string, unknown>),
+    forget: async (_storage: unknown, value: string) => {
+      forgetCalls.push(value);
+      throw Error("TORRENT_MISSING");
+    },
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  await withSyntheticRuntime(virtualFiles, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.equal(
+      (durable.steps[0] as unknown as { error?: string }).error,
+      "TORRENT_SEEDING",
+    );
+    assert.equal(publications.length, 0);
+    assert.equal(virtualFiles.has(incomplete), true);
+    assert.equal(virtualFiles.has("virtual/" + published), false);
+    assert.deepEqual(forgetCalls, []);
+    qbControl.set("stoppedUP", files);
+    assert.equal(await acquisition.transfer(job, async () => true), "bound");
+    assert.equal(publications.length, 1);
+    assert.equal(virtualFiles.has(incomplete), false);
+    assert.equal(virtualFiles.has("virtual/" + published), true);
+    assert.deepEqual(forgetCalls, ["b".repeat(40)]);
+    assert.equal(durable.sources.length, 1);
+  });
+});
+
+test("multi-file torrent waits for other selected files, moves only the wanted file and keeps others", async () => {
+  const fixture = syntheticMovieFixture();
+  const { movie, hash, published, virtualFiles } = fixture;
+  const rawTitle = catalog.find((entry) => entry.id === "demo-tv");
+  assert.ok(rawTitle);
+  const { generated: _generated, ...title } = rawTitle;
+  const wantedPath = "Season 01/Harbor.Lights.S01E01.1080p.mkv";
+  const otherPath = "Season 01/Harbor.Lights.S01E02.1080p.mkv";
+  const rule = manifest([
+    {
+      title: title.id,
+      year: title.year,
+      kind: "tv",
+      season: 1,
+      unit: 1,
+      issuer: "Synthetic Studio",
+      authorized: true,
+      name: "Harbor Lights S01 1080p",
+      bytes: movie.length,
+      sha256: hash,
+      sidecar: "proof.json",
+      via: { type: "torrent", hash: "b".repeat(40), index: 0, path: wantedPath },
+    },
+  ])[0];
+  const job: Job = { ...fixture.job, rule };
+  virtualFiles.delete("virtual/" + published);
+  const wanted = "virtual/Downloads/Incomplete/" + wantedPath;
+  const other = "virtual/Downloads/Incomplete/" + otherPath;
+  const otherBytes = Buffer.from("other selected episode bytes");
+  virtualFiles.set(wanted, movie);
+  virtualFiles.set(other, otherBytes);
+  const files: TorrentFile[] = [
+    { name: wantedPath, index: 0, size: movie.length, priority: 1, progress: 1 },
+    { name: otherPath, index: 1, size: otherBytes.length, priority: 1, progress: 0 },
+  ];
+  const { state, durable } = syntheticDurableState(job, title);
+  const { storage, published: publications } = movingSyntheticStorage(fixture);
+  const qbControl = syntheticQb("downloading", files);
+  const forgetCalls: string[] = [];
+  const qb = {
+    ...(qbControl.qb as unknown as Record<string, unknown>),
+    forget: async (_storage: unknown, value: string) => {
+      forgetCalls.push(value);
+    },
+  } as unknown as QBittorrent;
+  const acquisition = new Acquisition(state, storage, qb);
+  await withSyntheticRuntime(virtualFiles, async () => {
+    assert.equal(await acquisition.transfer(job, async () => true), "pending");
+    assert.equal(
+      (durable.steps[0] as unknown as { error?: string }).error,
+      "TORRENT_PACK_PENDING",
+    );
+    assert.equal(publications.length, 0);
+    assert.equal(virtualFiles.has(wanted), true);
+    assert.equal(virtualFiles.has(other), true);
+    qbControl.set("stoppedDL", [
+      files[0],
+      { ...files[1], progress: 0 },
+    ]);
+    await assert.rejects(acquisition.transfer(job, async () => true), /STALLED/);
+    qbControl.set("stalledDL", [
+      files[0],
+      { ...files[1], progress: 0 },
+    ]);
+    await assert.rejects(acquisition.transfer(job, async () => true), /STALLED/);
+    qbControl.set("stoppedUP", [
+      files[0],
+      { ...files[1], progress: 1 },
+    ]);
+    assert.equal(await acquisition.transfer(job, async () => true), "bound");
+    assert.equal(publications.length, 1);
+    assert.equal(virtualFiles.has(wanted), false);
+    assert.deepEqual(virtualFiles.get(other), otherBytes);
+    assert.equal(virtualFiles.has("virtual/" + published), true);
+    assert.deepEqual(forgetCalls, [], "the torrent entry stays while another selected file remains");
+  });
 });

@@ -122,6 +122,12 @@ export type ScheduledUnits = {
 };
 const holdReasons: Record<string, string> = {
   LOW_SPACE: "not enough free disk space",
+  CROSS_VOLUME: "source and library are on different volumes",
+  MOVE_BOTH_EXIST: "both source and target files exist",
+  MOVE_MISSING: "source and target files are both missing",
+  MOVE_TARGET_MISMATCH: "target file does not match the verified source",
+  TORRENT_SEEDING: "torrent is still seeding",
+  TORRENT_PACK_PENDING: "another selected file in the torrent pack is still downloading",
   VOLUME_OFFLINE: "the storage drive is offline",
   CHECKSUM: "the file checksum did not match",
   CONFLICT: "a conflicting file already exists",

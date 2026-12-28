@@ -16,6 +16,12 @@ const ACTIONS: Record<string, string> = {
   CHECKSUM: "restore the staged bytes or re-stage, then retry.",
   VOLUME_OFFLINE: "reconnect the verified storage volume, then retry.",
   LOW_SPACE: "free verified storage space, then retry.",
+  CROSS_VOLUME: "source and library are on different volumes; no copy was made.",
+  MOVE_BOTH_EXIST: "both the source and target files exist; resolve them manually before retry.",
+  MOVE_MISSING: "neither the source nor target file exists; restore the staged file before retry.",
+  MOVE_TARGET_MISMATCH: "the target file does not match the verified source; resolve it manually.",
+  TORRENT_SEEDING: "the torrent is still seeding; waiting for it to stop before moving.",
+  TORRENT_PACK_PENDING: "another selected file in this torrent pack is still downloading.",
 };
 
 function safeRequest(request: string) {

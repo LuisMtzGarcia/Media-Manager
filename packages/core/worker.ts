@@ -23,6 +23,7 @@ import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
+import { DbMoveJournal } from "./import-move";
 import { Komga, type Library } from "./komga";
 import { ensureSeriesPoster, FileSeriesArtLedger, type SeriesArtDeps } from "./series-art";
 import {
@@ -37,6 +38,8 @@ export const RETRYABLE_ASSET_ERRORS = [
   "KOMGA_HTTP",
   "JELLY_HTTP",
   "LOW_SPACE",
+  "TORRENT_SEEDING",
+  "TORRENT_PACK_PENDING",
   "PROCESS_FAILED",
   "ENOSPC",
   "EACCES",
@@ -144,13 +147,13 @@ export class Pipeline {
 
       const source = (
         await db.query<Authorized>(
-          "select hash,source_name,size_bytes,evidence,volume_number from sources where asset=$1",
+          "select hash,source_name,size_bytes,evidence,volume_number,moved_to from sources where asset=$1",
           [id],
         )
       ).rows[0];
       if (!t.generated && !source && !isXkcd(t)) throw Error("NEEDS_SOURCE");
       const published = a.filename && a.hash && a.report;
-      const needed = published ? 0 : source ? Number(source.size_bytes) * 2 + reserve : reserve;
+      const needed = published ? 0 : reserve;
       const space = await this.storage.verify();
       if (!published)
         await this.state.tx(async (c) => {
@@ -182,6 +185,44 @@ export class Pipeline {
         if (expected !== a.filename || (await verifiedFileHash(expected)) !== a.hash)
           throw Error("CHECKSUM");
       }
+      if (source && !source.moved_to) {
+        const dest = video
+          ? videoPath(t, a.season, a.unit)
+          : bookPath({ ...t, volumesOnly: !!source.volume_number }, source.volume_number ?? a.unit);
+        const expected = join(
+          await this.storage.dir(dest.parts),
+          "name" in dest ? String(dest.name) : dest.stem + ".mkv",
+        );
+        let moved: string | undefined;
+        if (
+          await verifiedFileHash(expected)
+            .then((value) => value === source.hash)
+            .catch(() => false)
+        )
+          moved = expected;
+        else {
+          const row = (
+            await db.query(
+              "select filename from assets where hash=$1 and state='available' and filename is not null limit 1",
+              [source.hash],
+            )
+          ).rows[0] as { filename?: string } | undefined;
+          if (
+            row?.filename &&
+            (await verifiedFileHash(row.filename)
+              .then((value) => value === source.hash)
+              .catch(() => false))
+          )
+            moved = row.filename;
+        }
+        if (moved) {
+          await db.query("update sources set moved_to=$2,moved_at=now() where asset=$1", [
+            id,
+            moved,
+          ]);
+          source.moved_to = moved;
+        }
+      }
       const { filename, hash, report, bytes } = published
         ? {
             filename: String(a.filename),
@@ -190,7 +231,10 @@ export class Pipeline {
             bytes: Number(a.bytes),
           }
         : source
-          ? await prepare(this.storage, a, source, true)
+          ? await prepare(this.storage, a, source, true, {
+              journal: new DbMoveJournal(this.state),
+              asset: id,
+            })
           : video
             ? await generateVideo(this.storage, a.season, a.unit)
             : await (async () => {
@@ -290,6 +334,10 @@ export class Pipeline {
         "STALE_EVIDENCE",
         "NEEDS_SOURCE",
         "RETIRED",
+        "CROSS_VOLUME",
+        "MOVE_BOTH_EXIST",
+        "MOVE_MISSING",
+        "MOVE_TARGET_MISMATCH",
       ].includes(code);
       if (locked) {
         await db.query(
