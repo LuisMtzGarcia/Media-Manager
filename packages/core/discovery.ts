@@ -4,6 +4,7 @@ import { digest, type State } from "./state";
 import { bounded } from "./providers";
 import { rss, html, details, page, plain, releases, magnetHash, pixeldrainButtons } from "./listings";
 import { packChapters } from "./book-feed-match";
+import { extractMangaClaims } from "./manga-quality";
 import {
   COMIC_UNIT_QUERY_LIMIT,
   MANGA_UNIT_QUERY_LIMIT,
@@ -17,7 +18,7 @@ import {
   type Target,
   type Verdict,
 } from "./selection";
-import type { Title } from "./catalog";
+import { normalize, type Title } from "./catalog";
 import { log } from "./log";
 
 export const GETCOMICS_DAILY_BUDGET = 90;
@@ -205,6 +206,74 @@ export function searchUrl(
     })
   );
 }
+function claimCoveredUnits(target: Target, name: string) {
+  const claims = extractMangaClaims({ name, provider: "nyaa" });
+  if (claims.language === "non-english") return [] as number[];
+  const aliases = new Set(
+    [target.data.name, ...target.data.aliases].map((value) => normalize(value)).filter(Boolean),
+  );
+  if (!claims.claimedSeries || !aliases.has(normalize(claims.claimedSeries))) return [] as number[];
+  const covered = new Set<number>();
+  const add = (value: number) => {
+    if (Number.isSafeInteger(value) && value > 0 && value <= 100_000 && covered.size < 5000)
+      covered.add(value);
+  };
+  const addRange = (first: number, last: number) => {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) return;
+    for (let unit = first; unit <= last && covered.size < 5000; unit++) add(unit);
+  };
+  if (target.data.volumesOnly) {
+    for (const unit of claims.volumeNumbers) add(unit);
+    for (const range of claims.volumeRanges) addRange(range.first, range.last);
+  } else {
+    for (const unit of claims.chapterNumbers) add(unit);
+    for (const range of claims.chapterRanges) addRange(range.first, range.last);
+    const editions = target.editions ?? [];
+    const addVolume = (volume: number) => {
+      const mapping = editions
+        .filter(
+          (edition) =>
+            edition.format === "volume" &&
+            /^en(-|$)/i.test(edition.language) &&
+            edition.volume === volume,
+        )
+        .sort((a, b) => b.quality - a.quality)[0];
+      if (mapping) addRange(mapping.start, mapping.end);
+    };
+    for (const volume of claims.volumeNumbers) addVolume(volume);
+    for (const range of claims.volumeRanges)
+      for (let volume = range.first; volume <= range.last && covered.size < 5000; volume++)
+        addVolume(volume);
+  }
+  return [...covered];
+}
+
+function coveredChapterUnits(target: Target, hits: Hit[]) {
+  const covered = new Set<number>();
+  for (const hit of hits) {
+    if (!hit || typeof hit.name !== "string") continue;
+    for (const unit of claimCoveredUnits(target, hit.name)) covered.add(unit);
+  }
+  return covered;
+}
+
+function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
+  if (kind !== "manga" || target.data.finished === true) return false;
+  const missing = missingUnitNumbers(target, "manga");
+  if (!missing.length) return false;
+  const covered = coveredChapterUnits(target, hits);
+  const uncovered = missing.filter((unit) => !covered.has(unit));
+  if (!uncovered.length) return false;
+  const publication = target.data.publication;
+  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
+    const newest = publication.through;
+    return uncovered.some((unit) => unit <= newest && newest - unit <= 2);
+  }
+  // Recency unknown: anthology queries run last, after title and number
+  // searches failed to cover the remaining missing chapters.
+  return true;
+}
+
 export function archiveQueries(t: Target) {
   const { name, year, kind, aliases } = t.data;
   const names = [...new Set([name, ...aliases])].slice(0, 4);
@@ -886,20 +955,27 @@ export class Discovery {
           let unitListingCount = 0;
           let anthologyListingCount = 0;
           const queryListingCounts = new Map<string, number>();
-          let plainTitleCutOff = false;
           listing: for (const q of listingNames) {
             await check();
             const anthology = anthologySet.has(q);
             const unit = !anthology && unitSet.has(q);
-            if (unit && plainTitleCutOff) continue;
+            if (anthology && !anthologyNeeded(target, hits, kind)) continue;
             if (unit) {
+              const unitNumber = Number(q.split(/\s+/).at(-1));
+              if (
+                Number.isSafeInteger(unitNumber) &&
+                unitNumber > 0 &&
+                coveredChapterUnits(target, hits).has(unitNumber)
+              ) {
+                searchedThisPass.add(unitNumber);
+                continue;
+              }
               if (unitListingCount >= unitListingLimit) continue;
             } else if (anthology) {
               if (anthologyListingCount >= anthologyListingLimit) continue;
             } else if (generalListingCount >= generalListingLimit) continue;
             let first: Hit[] | undefined;
             let cutOff = false;
-            const plainTitle = kind === "manga" && q === target.data.name;
             for (const feed of unit ? [true] : [true, false]) {
               const method = site + (feed ? "-rss" : "-html");
               try {
@@ -945,7 +1021,6 @@ export class Discovery {
                     rows.length >= 75
                   ) {
                     cutOff = true;
-                    if (plainTitle) plainTitleCutOff = true;
                     break;
                   }
                   if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
@@ -964,8 +1039,8 @@ export class Discovery {
             }
             if (cutOff) {
               // Nyaa RSS ignores sorting and stops at 75 rows. Follow a cut-off
-              // page with one seeder-sorted HTML query instead of numbered
-              // pagination/unit queries.
+              // page with one seeder-sorted HTML query; missing chapters are
+              // still searched later by title + number within the unit limits.
               await check();
               try {
                 const method = site + "-html";
