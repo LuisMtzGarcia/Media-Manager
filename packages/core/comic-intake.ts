@@ -234,6 +234,7 @@ export type ParsedListing = {
   volume?: number;
   volumeFrom?: number;
   volumeTo?: number;
+  seriesVolume?: number;
   listings?: ParsedListing[];
   titlePartial?: boolean;
   creatorMatched?: boolean;
@@ -418,7 +419,7 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
   let format: string;
   if (hasIssue && mainLabels.length === 0) {
     const extra = extrasLabels.length ? " + " + extrasLabels.join(" + ") : "";
-    format = "issues" + extra;
+    format = (seriesVolume !== undefined ? `Vol. ${seriesVolume} ` : "") + "issues" + extra;
   } else if (mainLabels.length > 0) {
     const all = [...new Set([...mainLabels, ...extrasLabels])];
     format = all.join(" + ");
@@ -440,6 +441,7 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
     ...(volume !== undefined ? { volume } : {}),
     ...(volumeFrom !== undefined ? { volumeFrom } : {}),
     ...(volumeTo !== undefined ? { volumeTo } : {}),
+    ...(seriesVolume !== undefined ? { seriesVolume } : {}),
     publisherStripped: false,
   };
   if (range) {
@@ -668,6 +670,7 @@ function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>)
     const key = [
       normalize(p.series),
       p.year ?? "",
+      p.seriesVolume ?? "",
       p.format ?? "issues",
       coverageKey(p),
     ].join("|");
@@ -857,12 +860,15 @@ export function classifyIntake(
   );
   const titleOnly =
     typeof scope.issueFrom !== "number" && typeof scope.issue !== "number";
-  const exactCoverage = new Set(exactCandidates.map(coverageKey));
+  const runKey = (p: ParsedListing) =>
+    [coverageKey(p), p.seriesVolume ?? "", p.format ?? "issues"].join("|");
+  const exactRuns = new Set(exactCandidates.map(runKey));
   if (
     yearUniqueOk &&
     completeOk &&
     exactCandidates.length &&
-    (!titleOnly || exactCoverage.size === 1)
+    exactRuns.size === 1 &&
+    (!titleOnly || exactRuns.size === 1)
   ) {
     const exact = exactCandidates[0]!;
     return { kind: "exact", listing: exact, units: listingUnits(exact) };
@@ -878,7 +884,7 @@ export function classifyIntake(
   if (relevant.some((p) => !issuesExact(p, scope))) reasons.push("coverage");
   if (relevant.some((p) => !formatCompatible(p, req.format))) reasons.push("format");
   if (relevant.some((p) => p.collected)) reasons.push("edition");
-  if (titleOnly && exactCoverage.size > 1) reasons.push("ranges");
+  if (exactRuns.size > 1) reasons.push("ranges");
   for (const hint of unconfirmed) reasons.push("unconfirmed-" + hint);
   if (!completeOk) reasons.push("incomplete");
   if (!reasons.length) reasons.push("match");

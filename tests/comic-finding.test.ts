@@ -510,3 +510,30 @@ test("unconfirmed hints and incomplete results ask instead of auto-starting", ()
   );
   assert.equal(statedYearRange.kind, "exact");
 });
+
+test("series volume numbers are kept, shown and never merged", () => {
+  const dash = "\u2013";
+  const v2Name = `Batman Vol. 2 #1 ${dash} 5 (2011)`;
+  const v3Name = `Batman Vol. 3 #1 ${dash} 5 (2011)`;
+  const v2 = parseListingName(hit(v2Name));
+  const v3 = parseListingName(hit(v3Name));
+  assert.equal(v2?.series, "Batman");
+  assert.equal((v2 as { seriesVolume?: number } | undefined)?.seriesVolume, 2);
+  assert.match(v2?.format ?? "", /Vol\. 2/);
+  assert.equal(v3?.series, "Batman");
+  assert.equal((v3 as { seriesVolume?: number } | undefined)?.seriesVolume, 3);
+  assert.match(v3?.format ?? "", /Vol\. 3/);
+
+  const scope = { kind: "comic", year: 2011, issueFrom: 1, issueTo: 5 };
+  const two = classifyIntake([hit(v2Name), hit(v3Name)], "Batman", scope);
+  assert.equal(two.kind, "unsure");
+  if (two.kind === "unsure") {
+    assert.equal(two.choices.length, 2);
+    assert.match(two.choices[0]?.format ?? "", /Vol\. 2/);
+    assert.match(two.choices[1]?.format ?? "", /Vol\. 3/);
+  }
+  const one = classifyIntake([hit(v2Name)], "Batman", scope);
+  assert.equal(one.kind, "exact");
+  if (one.kind === "exact") assert.match(one.listing.format ?? "", /Vol\. 2/);
+  assert.equal(classifyIntake([hit(v2Name), hit(v3Name)], "Batman", { kind: "comic" }).kind, "unsure");
+});

@@ -2094,7 +2094,10 @@ test("chosen run survives restart and auto-approves the chosen listing without a
       await state.pool.query("select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'", [actor])
     ).rows[0].body as string;
     const lines = question.split("\n");
-    assert.ok(lines.some((line) => /1\. Mister Miracle \(2017\) #1\u201312 \(issues\)/.test(line)), question);
+    assert.ok(
+      lines.some((line) => /1\. Mister Miracle \(2017\) #1\u201312 \(Vol\. 4 issues\)/.test(line)),
+      question,
+    );
     assert.equal(new Set(lines.filter((line) => /^\d+\./.test(line))).size, lines.filter((line) => /^\d+\./.test(line)).length);
     const answered = await r.handle(actor, "mm3", "1");
     assert.match(answered.text, /Mister Miracle \(2017\) #1\u201312/);
@@ -2468,5 +2471,51 @@ test("chosen listing with one issue already available approves only the missing 
       { unit: 1, state: "available" },
       { unit: 2, state: "needs_source" },
     ]);
+  });
+});
+
+test("volume choices stay distinct and the chosen volume is compared at approval", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Batman comic #1-5 (2011)")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Batman Vol. 2 #1 \u2013 5 (2011)", "/dc/batman-vol2/"),
+      hit("Batman Vol. 3 #1 \u2013 5 (2011)", "/dc/batman-vol3/"),
+    ]);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor='telegram:42' and mid like 'intake:%:choices'",
+      )
+    ).rows[0].body as string;
+    assert.match(question, /1\. Batman \(2011\) #1\u20135 \(Vol\. 2 issues\)/);
+    assert.match(question, /2\. Batman \(2011\) #1\u20135 \(Vol\. 3 issues\)/);
+    const pick = botFor([msg(2, 42, "1")]);
+    await consume(state, pick.bot, new Set(["42"]));
+    assert.match(pick.sends[0]!.body, /Batman \(2011\) #1\u20135/);
+    const id = await requestId(state);
+    assert.ok(id);
+    const chosen = (
+      await state.pool.query(
+        "select l.name,l.format from comic_intake_listings l join comic_intakes i on i.id=l.intake_id where i.request=$1",
+        [id],
+      )
+    ).rows;
+    assert.equal(chosen.length, 1);
+    assert.equal(chosen[0].name, "Batman Vol. 2 #1 \u2013 5 (2011)");
+    assert.match(chosen[0].format, /Vol\. 2/);
+    const { searches, jobs } = searchFixture(state, [
+      hit("Batman Vol. 3 #1 \u2013 5 (2011)", "/dc/batman-vol3/"),
+    ]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
+    assert.equal(row.phase, "review");
+    assert.match(row.summary, /does not match the chosen listing/);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      0,
+    );
   });
 });
