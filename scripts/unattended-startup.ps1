@@ -304,6 +304,31 @@ function Invoke-UnattendedStartup {
             Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
         }catch{}
     }).GetNewClosure()
+    $testPause=Get-RecoveryAdapter $Adapters 'TestPause' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
+    $testStopped=Get-RecoveryAdapter $Adapters 'TestStopped' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
+    $testPeriodicTask=Get-RecoveryAdapter $Adapters 'TestPeriodicSupervisionTask' {
+        try{
+            $task=Get-ScheduledTask -TaskName 'MediaManager.ServiceSupervision' -ErrorAction Stop
+            if($null -eq $task){return $false}
+            if([string]$task.State -ieq 'Disabled'){return $false}
+            return $true
+        }catch{return $false}
+    }
+    $runtimeDirectory=Join-Path $root '.runtime'
+    $pauseMarker=Join-Path $runtimeDirectory 'service-supervision.pause'
+    $stoppedMarker=Join-Path $runtimeDirectory 'service-supervision.stopped'
+    if(& $testPause $pauseMarker){
+        & $log 'Service supervision is paused (service-supervision.pause); skipping unattended startup without starting services.'
+        return [pscustomobject]@{ Status='Paused'; Attempts=0; VolumeAttempts=0; IncludeKomgaRelay=$IncludeKomgaRelay.IsPresent; WebChatConfigured=$false; Error=$null }
+    }
+    if(& $testStopped $stoppedMarker){
+        & $log 'Service supervision was manually stopped (service-supervision.stopped); skipping unattended startup without starting services.'
+        return [pscustomobject]@{ Status='Stopped'; Attempts=0; VolumeAttempts=0; IncludeKomgaRelay=$IncludeKomgaRelay.IsPresent; WebChatConfigured=$false; Error=$null }
+    }
+    if(& $testPeriodicTask){
+        & $log 'Periodic supervision task MediaManager.ServiceSupervision is installed; skipping unattended startup to avoid a double start.'
+        return [pscustomobject]@{ Status='Skipped'; Attempts=0; VolumeAttempts=0; IncludeKomgaRelay=$IncludeKomgaRelay.IsPresent; WebChatConfigured=$false; Error=$null }
+    }
     $lock=& $enterLock 'UnattendedStartup'
     if($null -eq $lock){throw 'Unattended startup is already in progress'}
     try{

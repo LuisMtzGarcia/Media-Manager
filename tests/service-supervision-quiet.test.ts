@@ -2046,6 +2046,81 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   }
 });
 
+test("unattended startup respects pause and manual stop and defers to the periodic task", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 1);
+  try {
+    const root = pinDeployment(fixture);
+    const script = `${driverPrefix()}
+. ${psQuote(resolve(scriptsRoot, "unattended-startup.ps1"))}
+$root=${psQuote(root)}
+$runtime=Join-Path $root '.runtime'
+$state=@{ starts=0; verifyCalls=0; periodic=$false; logs=(New-Object System.Collections.ArrayList) }
+$adapters=@{
+  ResolveDeploymentRoot={ param($path) return $root }.GetNewClosure()
+  EnterLock={ param($name) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
+  VerifyVolume={ param($path) $state.verifyCalls++; return $true }.GetNewClosure()
+  StartServices={ param($path,$options) $state.starts++; return $true }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+  Log={ param($message) [void]$state.logs.Add([string]$message) }.GetNewClosure()
+  TestPeriodicSupervisionTask={ return [bool]$state.periodic }.GetNewClosure()
+}
+function Reset-Case {
+  $state.starts=0; $state.verifyCalls=0; $state.logs.Clear()
+  Remove-Item -LiteralPath (Join-Path $runtime 'service-supervision.pause') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $runtime 'service-supervision.stopped') -Force -ErrorAction SilentlyContinue
+}
+function Invoke-Case {
+  $r=Invoke-UnattendedStartup -RepositoryRoot $root -WaitForVolumeSeconds 0 -StartupAttempts 1 -RetryDelaySeconds 0 -Adapters $adapters
+  return [ordered]@{ status=[string]$r.Status; attempts=[int]$r.Attempts; starts=[int]$state.starts; verifyCalls=[int]$state.verifyCalls; logs=@($state.logs) }
+}
+Reset-Case
+[IO.File]::WriteAllText((Join-Path $runtime 'service-supervision.pause'),'{}')
+$paused=Invoke-Case
+Reset-Case
+[IO.File]::WriteAllText((Join-Path $runtime 'service-supervision.stopped'),'{}')
+$stopped=Invoke-Case
+Reset-Case
+$state.periodic=$true
+$periodic=Invoke-Case
+Reset-Case
+$state.periodic=$false
+$normal=Invoke-Case
+$out=[ordered]@{ paused=$paused; stopped=$stopped; periodic=$periodic; normal=$normal }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const raw = runPowerShellJson<{
+      paused: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      stopped: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      periodic: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      normal: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+    }>(script);
+    assert.equal(raw.paused.starts, 0, "paused unattended startup must not start services");
+    assert.equal(raw.paused.verifyCalls, 0, "paused unattended startup must skip volume verification");
+    assert.ok(["Paused", "Skipped"].includes(raw.paused.status), raw.paused.status);
+    assert.ok(raw.paused.logs.some((line) => /paused/i.test(line)), JSON.stringify(raw.paused.logs));
+    assert.equal(raw.stopped.starts, 0, "stopped unattended startup must not start services");
+    assert.equal(raw.stopped.verifyCalls, 0, "stopped unattended startup must skip volume verification");
+    assert.ok(["Stopped", "Skipped"].includes(raw.stopped.status), raw.stopped.status);
+    assert.ok(raw.stopped.logs.some((line) => /stopped|manual stop/i.test(line)), JSON.stringify(raw.stopped.logs));
+    assert.equal(raw.periodic.starts, 0, "periodic task must prevent double start");
+    assert.equal(raw.periodic.verifyCalls, 0, "periodic task must skip volume verification");
+    assert.equal(raw.periodic.status, "Skipped");
+    assert.ok(raw.periodic.logs.some((line) => /periodic|double|ServiceSupervision/i.test(line)), JSON.stringify(raw.periodic.logs));
+    assert.equal(raw.normal.starts, 1, "normal unattended startup still starts services");
+    assert.equal(raw.normal.verifyCalls, 1);
+    assert.equal(raw.normal.status, "Ready");
+    assert.ok(raw.normal.logs.some((line) => /starting services/i.test(line)), JSON.stringify(raw.normal.logs));
+    const startSource = readFileSync(resolve(scriptsRoot, "start.ps1"), "utf8");
+    assert.match(startSource, /service-supervision\.stopped/);
+    assert.equal(startSource.includes("service-supervision.pause"), false, "manual start.ps1 must not be blocked by the pause marker");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("changed pinned file is fully re-verified and a dead service is not started", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");

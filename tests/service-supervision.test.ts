@@ -3067,6 +3067,7 @@ $captured=[ordered]@{ verifyRoots=@(); startPaths=@(); options=@() }
 $unattendedAdapters=@{
   EnterLock={ param($name) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
   ExitLock={ param($mutex) }.GetNewClosure()
+  TestPeriodicSupervisionTask={ return $false }.GetNewClosure()
   VerifyVolume={ param($path) $captured.verifyRoots += [string]$path; return $true }.GetNewClosure()
   StartServices={ param($path,$options) $captured.startPaths += [string]$path; $relay=[bool]($options.ContainsKey('IncludeKomgaRelay') -and $options['IncludeKomgaRelay']); $captured.options += [ordered]@{ includeRelay=$relay }; return $true }.GetNewClosure()
   Sleep={ param($ms) }.GetNewClosure()
