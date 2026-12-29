@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
-import { legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
+import { catalog, legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
 import { cleanComicTitle, comicSignals, extractCreator } from "./comic-requests";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
@@ -473,6 +473,321 @@ export function listingUnits(p: ParsedListing): number[] {
   if (p.kind === "single" && p.issue !== undefined) return [p.issue];
   if (p.kind === "edition") return [1];
   return [];
+}
+
+const COMIC_EDITION_WORD =
+  /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[\s-]?made(?:\s+tpb)?|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|collects?|complete|extras?|bonus|edition|gn|graphic novels?|one-shot)\b/i;
+const COMIC_WHOLE_WORK_WORD =
+  /\b(?:omnibus|compendium|complete collection|complete|collection|deluxe edition|hardcover|hc|gn|graphic novels?|one-shot)\b/i;
+function multipleComicRuns(title: Title) {
+  const names = new Set([title.name, ...title.aliases].map(normalize).filter(Boolean));
+  return catalog.some(
+    (other) =>
+      other.kind === title.kind &&
+      other.year !== title.year &&
+      [other.name, ...other.aliases].some((name) => names.has(normalize(name))),
+  );
+}
+function ongoingComicTitle(title: Title, year: number) {
+  if (title.kind !== "comic" || title.retired || year <= title.year || multipleComicRuns(title)) return false;
+  const meta = title as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (typeof meta.finished === "boolean") return meta.finished === false;
+  if (meta.ongoing !== undefined) return meta.ongoing === true;
+  if (typeof meta.status === "string")
+    return /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim());
+  return (
+    year - title.year <= 2 &&
+    catalog.some((other) => other.id === title.id && other.year === title.year && other.kind === title.kind)
+  );
+}
+function canonicalComicSeries(raw: string, keepEdition = false) {
+  let s = raw
+    .normalize("NFKC")
+    .replace(/\u00e2\u20ac\u201c/g, "–")
+    .replace(/[–—−]/g, "-")
+    .replace(/[._]/g, " ")
+    .trim()
+    .replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "")
+    .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "");
+  s = (s.split(/\s+\+\s+/)[0] ?? s).replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
+  const issueIndex = s.search(/#\s*\d|\b(?:issues?|no\.?)\s*#?\s*\d/i);
+  if (issueIndex >= 0) s = s.slice(0, issueIndex);
+  if (!keepEdition)
+    s = s
+      .replace(/\b(?:book|vol(?:ume)?)\s*#?\d+(?:\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\s*#?\d+)?\b/gi, " ")
+      .replace(
+        /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[\s-]?made(?:\s+tpb)?|trade paperback|tpbs?|omnibus|compendium|deluxe edition|hardcover|hc|collection|collects?|complete|extras?|bonus|edition|digital|scan|scanned|cbz|cbr|zip|rar|repack|master edition|webrip)\b/gi,
+        " ",
+      );
+  s = s
+    .replace(/\b(?:18|19|20)\d{2}\b/g, " ")
+    .replace(/\b(?:cbz|cbr|zip|rar|7z)\b/gi, " ")
+    .replace(/[\s,;:–—-]+$/g, " ")
+    .trim();
+  return normalize(s);
+}
+export type ComicListingFitContext = {
+  otherListings?: ReadonlyArray<string | { name: string }>;
+  otherRunYears?: number[];
+};
+export type ComicListingFit = {
+  parsed: ParsedListing;
+  seriesKey: string;
+  workMatch: boolean;
+  year?: number;
+  yearOk: boolean;
+  verifyYear: boolean;
+  collected: boolean;
+  editionLike: boolean;
+  whole: boolean;
+  bookSet?: { first: number; last: number; kind: string };
+  singleVolume: boolean;
+  range?: [number, number];
+  single?: number;
+  covered: number[];
+  full: boolean;
+  ambiguousRun: boolean;
+  datedRightRun: boolean;
+  autoSafe: boolean;
+};
+// ONE answer for a comic listing: is it this work, is its year this run, and
+// what requested issues does it cover? Used by selection, offers, workConflict
+// and automatic approval so they never disagree.
+export function comicListingFit(
+  title: Title,
+  hit: IntakeHit,
+  requestedUnits: number[],
+  context?: ComicListingFitContext,
+): ComicListingFit {
+  const parsed = parseListingName(hit);
+  const raw = cleanText(hit.name);
+  const normalized = raw
+    .replace(/\u00e2\u20ac\u201c/g, "–")
+    .replace(/[–—−]/g, "-")
+    .replace(/[._]/g, " ")
+    .trim();
+  const main = normalized.split(/\s+\+\s+/)[0] ?? normalized;
+  const mainNoParens = main
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/\b(?:cbz|cbr|zip|rar|7z)\b\s*$/i, "")
+    .trim();
+  const aliases = [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]
+    .map(normalize)
+    .filter(Boolean);
+  const yearMatch = normalized.match(/\b((?:18|19|20)\d{2})\b/);
+  const year = yearMatch ? Number(yearMatch[1]) : undefined;
+  const rangeMatch =
+    main.match(/#\s*(\d+)\s*(?:-|~|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
+    main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)\s*(?:-|~|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i);
+  const singleMatch = rangeMatch
+    ? undefined
+    : (main.match(/#\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
+      main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
+  const volumeRange = main.match(
+    /\b(book|vol(?:ume)?)\s*#?0*(\d+)\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\s*#?0*(\d+)\b/i,
+  );
+  const volumeMarker = /\b(?:book|vol(?:ume)?)\s*#?\d/i.test(main) || !!volumeRange;
+  const editionWord = COMIC_EDITION_WORD.test(normalized) || !!parsed?.collected;
+  const rawSeriesKey = canonicalComicSeries(raw, true);
+  const fullSeriesKey = aliases.includes(rawSeriesKey)
+    ? rawSeriesKey
+    : canonicalComicSeries(raw);
+  let seriesKey = fullSeriesKey;
+  let single: number | undefined;
+  let range: [number, number] | undefined;
+  if (rangeMatch) {
+    const first = Number(rangeMatch[1]);
+    const last = Number(rangeMatch[2]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first >= 1 && last >= first)
+      range = [first, last];
+  }
+  if (!range && singleMatch) {
+    const issue = Number(singleMatch[1]);
+    if (Number.isSafeInteger(issue) && issue >= 1) single = issue;
+  }
+  let bareNumber: number | undefined;
+  if (!range && single === undefined && !editionWord && !volumeMarker) {
+    const bare = mainNoParens.match(/^(.*?)\s+0*([1-9]\d{0,4})\s*$/);
+    if (bare) {
+      const prefixKey = canonicalComicSeries(bare[1] ?? "");
+      const issue = Number(bare[2]);
+      if (
+        Number.isSafeInteger(issue) &&
+        issue > 0 &&
+        !(String(bare[2]).length === 4 && /^(?:18|19|20)\d{2}$/.test(String(bare[2]))) &&
+        !aliases.includes(fullSeriesKey) &&
+        aliases.includes(prefixKey)
+      ) {
+        bareNumber = issue;
+        seriesKey = prefixKey;
+        single = issue;
+      }
+    }
+  }
+  if (editionWord && !volumeMarker && !range && single === undefined && !bareNumber) {
+    // A stray issue-like number after an edition marker (e.g. "Omnibus 1") is
+    // not a whole-work edition or a known single issue.
+    if (/\s\d{1,4}\s*$/.test(mainNoParens)) seriesKey = "";
+  }
+  const requested = [...new Set(requestedUnits)]
+    .map(Number)
+    .filter((unit) => Number.isSafeInteger(unit) && unit > 0)
+    .sort((a, b) => a - b);
+  const comicsHeading =
+    !!range &&
+    aliases.some((alias) => seriesKey === alias + "comics") &&
+    year === title.year &&
+    requested.length > 0 &&
+    requested.every((unit) => unit >= range![0] && unit <= range![1]);
+  if (
+    !range &&
+    single === undefined &&
+    !editionWord &&
+    !volumeMarker &&
+    /\b(?:18|19|20)\d{2}\s*$/.test(mainNoParens)
+  )
+    seriesKey = "";
+  const workMatch = aliases.includes(seriesKey) || comicsHeading;
+  const collected = editionWord || volumeMarker || !!range && /\b(?:collection|complete|extras?|tpbs?|omnibus|compendium)\b/i.test(main);
+  const editionLike =
+    collected ||
+    /\b(?:book|vol(?:ume)?)\s*#?\d/i.test(main) ||
+    COMIC_EDITION_WORD.test(main);
+  let yearOk = true;
+  if (year !== undefined && year !== title.year) {
+    const mainEditionWord = COMIC_EDITION_WORD.test(main);
+    const issueListing = !!range || single !== undefined;
+    if (issueListing) {
+      yearOk =
+        ongoingComicTitle(title, year) ||
+        (year >= title.year &&
+          !multipleComicRuns(title) &&
+          mainEditionWord) ||
+        (year === title.year + 1 &&
+          !multipleComicRuns(title) &&
+          editionWord &&
+          parsed?.seriesVolume === undefined);
+    } else {
+      const hasEditionYear =
+        editionWord || volumeMarker || COMIC_WHOLE_WORK_WORD.test(normalized);
+      yearOk = hasEditionYear
+        ? year < title.year
+          ? false
+          : multipleComicRuns(title)
+            ? year === title.year
+            : true
+        : ongoingComicTitle(title, year);
+    }
+  }
+  const verifyYear = year === undefined;
+  let covered: number[] = [];
+  let full = false;
+  let whole = false;
+  let bookSet: ComicListingFit["bookSet"];
+  let singleVolume = false;
+  if (range) {
+    covered = requested.filter((unit) => unit >= range![0] && unit <= range![1]);
+    full = requested.length > 0 && requested.every((unit) => unit >= range![0] && unit <= range![1]);
+    // A listing-only single collected volume cannot claim a longer run.
+    if (volumeMarker && !full) covered = [];
+  } else if (single !== undefined) {
+    covered = requested.filter((unit) => unit === single);
+    full = requested.length === 1 && requested[0] === single;
+  } else if (volumeRange) {
+    const first = Number(volumeRange[2]);
+    const last = Number(volumeRange[3]);
+    const kind = normalize(volumeRange[1] ?? "edition");
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first === 1 && last >= 2 && last <= 500) {
+      bookSet = { first: 1, last, kind };
+      const expected =
+        Number.isSafeInteger(title.released) && (title.released as number) >= 12
+          ? Math.ceil((title.released as number) / 12)
+          : 2;
+      const fullSet = title.finished !== false && last >= Math.max(2, expected);
+      if (fullSet) {
+        whole = true;
+        full = true;
+        covered = requested.slice();
+      }
+    }
+  } else if (volumeMarker) {
+    singleVolume = true;
+  } else if (
+    COMIC_WHOLE_WORK_WORD.test(normalized) ||
+    (title.finished === true && title.released === 1)
+  ) {
+    whole = true;
+    const oneShot =
+      /\b(?:gn|graphic novels?|one-shot)\b/i.test(normalized) ||
+      (title.finished === true && title.released === 1);
+    if (oneShot) {
+      covered = requested.filter((unit) => unit === 1);
+      full = requested.length > 0 && requested.every((unit) => unit === 1);
+    } else {
+      full = requested.length > 0;
+      covered = requested.slice();
+    }
+  }
+  let ambiguousRun = multipleComicRuns(title);
+  if (!ambiguousRun && context?.otherRunYears?.some((otherYear) => otherYear !== title.year))
+    ambiguousRun = true;
+  if (!ambiguousRun && context?.otherListings?.length) {
+    for (const entry of context.otherListings) {
+      const otherName = typeof entry === "string" ? entry : entry?.name;
+      if (typeof otherName !== "string" || !otherName.trim() || otherName === raw) continue;
+      const otherFit = comicListingFit(
+        title,
+        { provider: hit.provider, ref: hit.ref, name: otherName },
+        requested,
+      );
+      if (
+        otherFit.workMatch &&
+        otherFit.seriesKey === seriesKey &&
+        (otherFit.range || otherFit.single !== undefined) &&
+        otherFit.year !== undefined &&
+        otherFit.year !== title.year &&
+        !otherFit.yearOk
+      ) {
+        ambiguousRun = true;
+        break;
+      }
+    }
+  }
+  const datedRightRun =
+    year !== undefined && (year === title.year || ongoingComicTitle(title, year));
+  const autoSafe =
+    workMatch &&
+    yearOk &&
+    full &&
+    (!ambiguousRun || (datedRightRun && !(editionLike && year !== title.year)));
+  return {
+    parsed: parsed ?? {
+      provider: hit.provider,
+      name: raw,
+      ref: sanitizeRef(hit.ref),
+      series: raw,
+      yearStated: year !== undefined,
+      kind: "invalid",
+      publisherStripped: false,
+    },
+    seriesKey,
+    workMatch,
+    year,
+    yearOk,
+    verifyYear,
+    collected,
+    editionLike,
+    whole,
+    ...(bookSet ? { bookSet } : {}),
+    singleVolume,
+    ...(range ? { range } : {}),
+    ...(single !== undefined ? { single } : {}),
+    covered,
+    full,
+    ambiguousRun,
+    datedRightRun,
+    autoSafe,
+  };
 }
 export function formatIssues(units: number[]) {
   if (!units.length) return "";
@@ -1524,6 +1839,16 @@ export async function answerIntakeQuestion(
   await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
   if (intake.request) {
     const existingRequest = intake.request;
+    const openSearch = (
+      await db.query("select phase from searches where request=$1 for update", [existingRequest])
+    ).rows[0] as { phase?: string } | undefined;
+    if (!openSearch || ["cancelled", "expired", "complete", "processing"].includes(String(openSearch.phase))) {
+      await promoteIntakeQuestion(db, actor);
+      return {
+        text: "That request is no longer open, so this answer changed nothing. Start a new search if you still want it.",
+        request: existingRequest,
+      };
+    }
     const chosenListings = selectedListings.length ? selectedListings : [listing];
     await db.query("delete from comic_intake_listings where intake_id=$1", [intakeId]);
     let listingIndex = 1;

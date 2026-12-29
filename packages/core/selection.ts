@@ -36,6 +36,7 @@ import {
   type RankingExplanation,
 } from "./ranking";
 import { bookOffer, type BookOffer } from "./book-acquisition";
+import { comicListingFit } from "./comic-intake";
 import type { VerifiedEditionCatalog } from "./verified-editions";
 
 export type Target = {
@@ -660,6 +661,10 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
     episodic = !!(t.kind === "anime" || t.kind === "tv");
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
+  const comicFit =
+    t.kind === "comic" && !h.grant
+      ? comicListingFit(t, h, units, { otherListings: siblingNames ?? [] })
+      : undefined;
   const whole =
     t.kind === "manga" && target.mangaCollection && title
       ? wholeMangaEdition(t, h, {
@@ -714,6 +719,15 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
       if (!title && !check.matched) bad("different title");
       if (check.issue) bad(check.issue);
       if (check.verifyYear) reasons.push("verify year");
+    } else if (comicFit) {
+      if (!comicFit.workMatch)
+        bad(
+          aliases.some((alias) => comicFit.seriesKey.startsWith(alias))
+            ? "spin-off or different title"
+            : "different title",
+        );
+      if (!comicFit.yearOk) bad("wrong year or run");
+      if (comicFit.verifyYear) reasons.push("verify year");
     } else {
       if (!title) bad("different title");
       const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
@@ -798,6 +812,18 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
           bad("no requested episodes");
       } else match = units;
       reasons.push("verify audio, video and both subtitles");
+    } else if (comicFit) {
+      if (comicFit.full) match = units.slice();
+      else if (comicFit.covered.length)
+        match = units.filter((unit) => comicFit.covered.includes(unit));
+      else if (comicFit.singleVolume || comicFit.editionLike) bad("collection instead of issues");
+      else if (
+        (comicFit.range || comicFit.single !== undefined) &&
+        comicFit.workMatch &&
+        comicFit.yearOk
+      )
+        bad("no requested units");
+      else reasons.push("unknown coverage");
     } else {
       const vol = name.match(/\bv(?:ol(?:ume)?)?\.?\s*(\d+)(?:\s*-\s*v?(\d+))?/i);
       let ranges: [number, number][] = [];

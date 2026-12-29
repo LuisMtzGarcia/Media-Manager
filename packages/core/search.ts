@@ -35,7 +35,13 @@ import {
 } from "./book-acquisition";
 import { storedMangaQualityByHash } from "./manga-quality-store";
 import { normalize } from "./catalog";
-import { askSearchListingChoice, listingUnits, parseListingName } from "./comic-intake";
+import {
+  askSearchListingChoice,
+  comicListingFit,
+  listingUnits,
+  parseListingName,
+  type ComicListingFitContext,
+} from "./comic-intake";
 import { queueHeldNotice } from "./item-notices";
 
 type Search = Target & {
@@ -111,14 +117,12 @@ function sharedReleaseSql(alias: string, base: number) {
 // quiet for 30 minutes is treated as dead; cancelled or expired requests still
 // free the next request immediately.
 const SHARED_WAIT_STALE_SQL = "a.changed <= now() - interval '30 minutes'";
-function listingIdentity(release: Hit) {
-  const parsed = parseListingName({ provider: release.provider, ref: release.ref, name: release.name });
-  if (!parsed || parsed.kind === "invalid") return undefined;
-  return {
-    series: normalize(parsed.series),
-    year: parsed.year,
-    coverage: sortedUnits(listingUnits(parsed)),
-  };
+function fitCoverage(fit: ReturnType<typeof comicListingFit>, requested: number[]) {
+  if (fit.range)
+    return Array.from({ length: fit.range[1] - fit.range[0] + 1 }, (_, i) => fit.range![0] + i);
+  if (fit.single !== undefined) return [fit.single];
+  if (fit.full) return requested.slice();
+  return fit.covered.slice();
 }
 function exactComicAutoApproval(
   s: Search,
@@ -131,14 +135,13 @@ function exactComicAutoApproval(
   if (!offer) return false;
   const requested = sortedUnits(s.requested ?? s.units);
   const remaining = sortedUnits(s.units);
-  const identity = listingIdentity(release);
+  const fit = comicListingFit(s.data, release, requested);
   const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
   return (
-    !!identity &&
-    identity.year !== undefined &&
-    identity.year === s.data.year &&
-    identity.series === normalize(s.data.name) &&
-    sameUnits(identity.coverage, requested) &&
+    fit.workMatch &&
+    fit.yearOk &&
+    fit.full &&
+    sameUnits(fitCoverage(fit, requested), requested) &&
     sameUnits(planCoverage, remaining) &&
     offer.plan.title === s.data.id &&
     offer.plan.year === s.data.year
@@ -557,6 +560,29 @@ export class Searches {
       }
     });
   }
+  private async otherComicRunYears(title: Search["data"]) {
+    if (title.kind !== "comic") return [];
+    try {
+      const rows = (
+        await this.state.pool.query(
+          `select data->>'year' as year from titles
+           where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
+             and (lower(data->>'name')=lower($1)
+               or exists(
+                 select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                 where lower(a)=lower($1)
+               ))
+           limit 100`,
+          [title.name, title.id],
+        )
+      ).rows as { year?: unknown }[];
+      return rows
+        .map((row) => Number(row.year))
+        .filter((year) => Number.isSafeInteger(year) && year > 0);
+    } catch {
+      return [];
+    }
+  }
   private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
     return this.state.tx(async (db) => {
       const found = await db.query(
@@ -638,21 +664,13 @@ export class Searches {
       if (chosen.length)
         rows = rows.map((row) => {
           if (row.outcome !== "reject") return row;
-          const parsed = parseListingName({
-            provider: row.hit.provider,
-            ref: row.hit.ref,
-            name: row.hit.name,
-          });
-          if (!parsed || parsed.kind === "invalid") return row;
-          if (
-            parsed.year !== s.data.year ||
-            normalize(parsed.series) !== normalize(s.data.name)
-          )
-            return row;
+          const requested = sortedUnits(s.requested ?? s.units);
+          const fit = comicListingFit(s.data, row.hit, requested);
+          if (!fit.workMatch || !fit.yearOk) return row;
           return {
             ...row,
             outcome: "review",
-            units: listingUnits(parsed),
+            units: sortedUnits(fitCoverage(fit, requested)),
             reasons: row.reasons.filter(
               (reason) => !["spin-off or different title", "collection instead of issues", "alternate edition"].includes(reason),
             ),
@@ -746,7 +764,11 @@ export class Searches {
     if (done) s.attempt++;
     return done;
   }
-  private async autoApprove(s: Search, discoveryKey: string) {
+  private async autoApprove(
+    s: Search,
+    discoveryKey: string,
+    fitContext?: ComicListingFitContext,
+  ) {
     return this.state.tx(async (db) => {
       const found = await db.query(
         "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.enabled and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s",
@@ -769,8 +791,51 @@ export class Searches {
       if (!current) return false;
       const requested = sortedUnits(s.requested ?? s.units);
       const remaining = sortedUnits(s.units);
-      const requestSeries = normalize(s.data.name);
-      const requestYear = s.data.year;
+      let evidenceNames: string[] = [];
+      try {
+        const evidenceRows = (
+          await db.query(
+            `select release->>'name' as name from discoveries
+             where request=$1 and attempt=$2 and release->>'name' is not null
+             order by priority,key limit 500`,
+            [s.request, attempt],
+          )
+        ).rows as { name?: unknown }[];
+        evidenceNames = evidenceRows
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean);
+      } catch {
+        evidenceNames = [];
+      }
+      let evidenceTitleYears: number[] = [];
+      try {
+        const titleRows = (
+          await db.query(
+            `select data->>'year' as year from titles
+             where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
+               and (lower(data->>'name')=lower($1)
+                 or exists(
+                   select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                   where lower(a)=lower($1)
+                 ))
+             limit 100`,
+            [s.data.name, s.data.id],
+          )
+        ).rows as { year?: unknown }[];
+        evidenceTitleYears = titleRows
+          .map((row) => Number(row.year))
+          .filter((year) => Number.isSafeInteger(year) && year > 0);
+      } catch {
+        evidenceTitleYears = [];
+      }
+      const effectiveContext: ComicListingFitContext = {
+        otherListings: evidenceNames.length
+          ? evidenceNames
+          : (fitContext?.otherListings ?? []),
+        otherRunYears: evidenceTitleYears.length
+          ? evidenceTitleYears
+          : (fitContext?.otherRunYears ?? []),
+      };
       const chosen = await this.chosenListings(s.request, db);
       let approvedKeys: string[] = [];
       if (chosen.length) {
@@ -786,14 +851,17 @@ export class Searches {
             chosenPlan(s, row.release) ??
             bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return false;
-          const parsed = parseListingName({
-            provider: row.release.provider,
-            ref: row.release.ref,
-            name: row.release.name,
-          });
-          if (!parsed || parsed.kind === "invalid") return false;
-          if (parsed.year !== requestYear || normalize(parsed.series) !== requestSeries) return false;
-          const listingCoverage = sortedUnits(listingUnits(parsed));
+          const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
+          if (!fit.workMatch || !fit.yearOk) return false;
+          let listingCoverage = sortedUnits(fitCoverage(fit, requested));
+          if (!listingCoverage.length) {
+            const parsedListing = parseListingName({
+              provider: row.release.provider,
+              ref: row.release.ref,
+              name: row.release.name,
+            });
+            listingCoverage = parsedListing ? sortedUnits(listingUnits(parsedListing)) : [];
+          }
           if (
             !listingCoverage.length ||
             (!listingCoverage.every((unit) => requested.includes(unit)) &&
@@ -814,7 +882,7 @@ export class Searches {
           coveredListings.push(...entry.listingCoverage);
           coveredPlan.push(...entry.planCoverage);
         }
-        if (!sameUnits(sortedUnits(coveredListings), requested)) return false;
+        if (!requested.every((unit) => coveredListings.includes(unit))) return false;
         if (!sameUnits(sortedUnits(coveredPlan), remaining)) return false;
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
       } else if (s.data.kind === "manga") {
@@ -830,18 +898,14 @@ export class Searches {
           if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
           const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return;
-          const identity = listingIdentity(row.release);
-          if (!identity || identity.year === undefined) return;
-          if (identity.year !== requestYear && !offer.plan.complete) return;
-          if (identity.series !== requestSeries) return;
+          const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
+          if (!fit.workMatch || !fit.yearOk || !fit.autoSafe) return;
           if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
           const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
           if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return;
-          if (!offer.plan.complete && !sameUnits(identity.coverage, coverage)) return;
-          if (
-            offer.plan.complete &&
-            !requested.every((unit) => identity.coverage.includes(unit))
-          )
+          const listingCoverage = sortedUnits(fitCoverage(fit, requested));
+          if (!offer.plan.complete && !sameUnits(listingCoverage, coverage)) return;
+          if (offer.plan.complete && !requested.every((unit) => listingCoverage.includes(unit)))
             return;
           return { row, offer, coverage };
         };
@@ -853,27 +917,22 @@ export class Searches {
         );
         const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
         if (completeOffer?.plan.complete) {
-          const identity = listingIdentity(current.release);
-          const requested = sortedUnits(s.requested ?? s.units);
-          if (
-            !identity ||
-            identity.series !== normalize(s.data.name) ||
-            !requested.every((unit) => identity.coverage.includes(unit))
-          )
-            return false;
+          const fit = comicListingFit(s.data, current.release, requested, effectiveContext);
+          if (!fit.workMatch || !fit.yearOk || !fit.full || !fit.autoSafe) return false;
           approvedKeys = [discoveryKey];
         } else if (single) {
+          const currentFit = comicListingFit(s.data, current.release, requested, effectiveContext);
+          if (!currentFit.workMatch || !currentFit.yearOk || !currentFit.autoSafe) return false;
           for (const other of rows) {
             if (other.key === discoveryKey) continue;
             if (!storedSeedsConfirmed(other.release)) continue;
             const otherOffer = bookOfferForUnits(s, other.release, other.decision, !!other.pack);
             if (!otherOffer) continue;
-            const identity = listingIdentity(other.release);
+            const fit = comicListingFit(s.data, other.release, requested, effectiveContext);
             if (
-              !identity ||
-              identity.year !== requestYear ||
-              identity.series !== requestSeries ||
-              !sameUnits(identity.coverage, requested)
+              !fit.workMatch ||
+              !fit.yearOk ||
+              !sameUnits(sortedUnits(fitCoverage(fit, requested)), requested)
             )
               return false;
           }
@@ -906,12 +965,11 @@ export class Searches {
             if (!storedSeedsConfirmed(row.release)) continue;
             const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
             if (!offer) continue;
-            const identity = listingIdentity(row.release);
+            const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
             if (
-              !identity ||
-              identity.year !== requestYear ||
-              identity.series !== requestSeries ||
-              identity.coverage.some((unit) => requested.includes(unit))
+              !fit.workMatch ||
+              !fit.yearOk ||
+              fitCoverage(fit, requested).some((unit) => requested.includes(unit))
             )
               return false;
           }
@@ -1083,7 +1141,7 @@ export class Searches {
           return this.set(
             s,
             "waiting",
-            `Nothing downloaded for "${s.data.name}": no available file passed the content check.`,
+            `Nothing downloaded for "${s.data.name}": no available file passed the content check. Will look again in 24 hours.`,
             86400,
             true,
           );
@@ -1164,6 +1222,34 @@ export class Searches {
         if (offer) offers.set(r.key, offer);
       }
     }
+    const fitRequestUnits = sortedUnits(s.requested ?? s.units);
+    let allDiscoveryNames: string[] = [];
+    if (s.data.kind === "comic") {
+      try {
+        const evidenceRows = (
+          await this.state.pool.query(
+            `select release->>'name' as name from discoveries
+             where request=$1 and attempt=$2 and release->>'name' is not null
+             order by priority,key limit 500`,
+            [s.request, s.attempt],
+          )
+        ).rows as { name?: unknown }[];
+        allDiscoveryNames = evidenceRows
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean);
+      } catch {
+        allDiscoveryNames = [];
+      }
+    }
+    const fitContext: ComicListingFitContext | undefined =
+      s.data.kind === "comic"
+        ? {
+            otherListings: allDiscoveryNames.length
+              ? allDiscoveryNames
+              : choices.map((r) => ({ name: r.release.name })),
+            otherRunYears: await this.otherComicRunYears(s.data),
+          }
+        : undefined;
     if (s.data.kind === "comic") {
       const requested = [...new Set(s.units)].filter((unit) => unit > 0);
       const collections = choices.filter((r) => {
@@ -1198,6 +1284,15 @@ export class Searches {
       }
     }
     const bookEligible = choices.filter((r) => offers.has(r.key));
+    if (s.data.kind === "comic" && fitContext) {
+      const safe = new Map(
+        bookEligible.map((r) => [
+          r.key,
+          comicListingFit(s.data, r.release as Hit, fitRequestUnits, fitContext).autoSafe,
+        ]),
+      );
+      bookEligible.sort((a, b) => Number(!!safe.get(b.key)) - Number(!!safe.get(a.key)));
+    }
     const grantOption =
       eligible.find(
         (r) =>
@@ -1336,26 +1431,23 @@ export class Searches {
       option.decision as { audioPreference?: { label?: string } } | null | undefined
     )?.audioPreference?.label;
     let autoNote = "";
-    const requestUnits = sortedUnits(s.requested ?? s.units);
+    const requestUnits = fitRequestUnits;
     const remainingUnits = sortedUnits(s.units);
-    const requestSeries = normalize(s.data.name);
     const requestYear = s.data.year;
-    const editionLike = (release: Hit) =>
-      /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|collects?|compendium|hardcover|extras?|edition)\b/i.test(
-        release.name ?? "",
-      );
+    const selectedFit =
+      s.data.kind === "comic"
+        ? comicListingFit(s.data, h, requestUnits, fitContext)
+        : undefined;
     const workConflict = async () => {
       for (const r of choices) {
+        if (r.key === option.key) continue;
         const other = offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack);
         if (!other) continue;
-        const identity = listingIdentity(r.release as Hit);
-        if (!identity || identity.series !== requestSeries) return true;
-        if (
-          identity.year !== undefined &&
-          identity.year !== requestYear &&
-          !editionLike(r.release as Hit)
-        )
-          return true;
+        const fit = comicListingFit(s.data, r.release as Hit, requestUnits, fitContext);
+        // Unrelated or unreadable neighbours never cause a question.
+        if (!fit.workMatch || !fit.yearOk) continue;
+        if (!selectedFit?.workMatch || fit.seriesKey !== selectedFit.seriesKey) return true;
+        if (fit.year !== undefined && fit.year !== requestYear && !fit.editionLike) return true;
       }
       return false;
     };
@@ -1363,8 +1455,10 @@ export class Searches {
     const confidentComplete =
       !!offer?.plan.complete && !revoked && s.phase !== "cancelled" && !s.expired;
     if ((s.auto_approve || confidentComplete) && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
-      if (chosenListings.length) {
-        const approved = await this.autoApprove(s, option.key);
+      if (s.data.kind === "comic" && !chosenListings.length && selectedFit && !selectedFit.autoSafe) {
+        autoNote = "Automatic approval skipped: another run of this series may exist. ";
+      } else if (chosenListings.length) {
+        const approved = await this.autoApprove(s, option.key, fitContext);
         if (approved) return;
         autoNote =
           "Automatic approval skipped: found content does not match the chosen listing. ";
@@ -1378,46 +1472,29 @@ export class Searches {
           if (!offer.plan.wholeEdition && (await workConflict())) {
             autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
           } else {
-            const approved = await this.autoApprove(s, option.key);
+            const approved = await this.autoApprove(s, option.key, fitContext);
             if (approved) return;
             autoNote = "Automatic approval skipped: discovery changed before approval. ";
           }
         } else {
-        const chosenIdentity = listingIdentity(h);
         const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
         const chosenExact =
-          !!chosenIdentity &&
-          chosenIdentity.year !== undefined &&
-          chosenIdentity.year === requestYear &&
-          chosenIdentity.series === requestSeries &&
-          sameUnits(chosenIdentity.coverage, requestUnits) &&
+          !!selectedFit &&
+          selectedFit.workMatch &&
+          selectedFit.yearOk &&
+          sameUnits(sortedUnits(fitCoverage(selectedFit, requestUnits)), requestUnits) &&
           sameUnits(planCoverage, remainingUnits) &&
           offer.plan.title === s.data.id &&
           offer.plan.year === requestYear &&
           !h.extra &&
           !option.pack &&
           !h.grant;
-        let conflict = false;
-        for (const r of choices) {
-          const other = offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack);
-          if (!other) continue;
-          const identity = listingIdentity(r.release as Hit);
-          if (
-            !identity ||
-            identity.year !== requestYear ||
-            identity.series !== requestSeries ||
-            !sameUnits(identity.coverage, requestUnits)
-          ) {
-            conflict = true;
-            break;
-          }
-        }
         if (!chosenExact) {
           autoNote = "Automatic approval skipped: discovery does not exactly match the request. ";
-        } else if (conflict) {
+        } else if (await workConflict()) {
           autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
         } else {
-          const approved = await this.autoApprove(s, option.key);
+          const approved = await this.autoApprove(s, option.key, fitContext);
           if (approved) return;
           autoNote = "Automatic approval skipped: discovery changed before approval. ";
         }

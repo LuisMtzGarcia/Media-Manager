@@ -229,11 +229,16 @@ test("unverified, wrong-edition and wrong-run collections do not map", () => {
     assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
   }
 
-  // Wrong run year is rejected even when the release carries a valid claim.
-  const wrongYear = getComics("Alias (2019) TPB Vol. 1 (collects #1-6)");
+  // A wrong-run issue listing is still rejected; an edition listing may carry
+  // its own later edition year for a single-run series.
+  const wrongYear = getComics("Alias #1-6 (2019)");
   const [wrongYearVerdict] = decide(target, [wrongYear]);
   assert.equal(bookOffer(target, wrongYear, wrongYearVerdict, false, catalog), undefined);
   assert.equal(bookDecision(target, wrongYearVerdict, catalog).outcome, "reject");
+  const editionYear = getComics("Alias (2019) TPB Vol. 1 (collects #1-6)");
+  const [editionYearVerdict] = decide(target, [editionYear]);
+  assert.ok(bookOffer(target, editionYear, editionYearVerdict, false, catalog));
+  assert.equal(bookDecision(target, editionYearVerdict, catalog).outcome, "review");
 
   // A catalog for another series identity does not map this title.
   const other = validateVerifiedEditionCatalog({
@@ -703,7 +708,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     {
       title: yLastMan,
       units: Array.from({ length: 60 }, (_, index) => index + 1),
-      release: "Y – The Last Man Omnibus (Fan Made) (2019)",
+      release: "Y â€“ The Last Man Omnibus (Fan Made) (2019)",
       edition: "y-last-man-omnibus-fan-v01",
       volume: 1,
       first: 1,
@@ -712,7 +717,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     {
       title: daredevil,
       units: [227, 228, 229, 230, 231, 232, 233],
-      release: "Daredevil – Born Again (TPB) (1987)",
+      release: "Daredevil â€“ Born Again (TPB) (1987)",
       edition: "daredevil-born-again-tpb-v01",
       volume: 1,
       first: 227,
@@ -721,7 +726,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     {
       title: quality,
       units: [1, 2, 3, 4],
-      release: "Spider-Man – Quality of Life (TPB) (2002)",
+      release: "Spider-Man â€“ Quality of Life (TPB) (2002)",
       edition: "spider-man-quality-of-life-collection-v01",
       volume: 1,
       first: 1,
@@ -730,7 +735,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     {
       title: justice,
       units: [1],
-      release: "Batman – Digital Justice (1990)",
+      release: "Batman â€“ Digital Justice (1990)",
       edition: "batman-digital-justice-hardcover-v01",
       volume: 1,
       first: 1,
@@ -739,7 +744,7 @@ test("real GetComics collections resolve with catalog-verified release years and
     {
       title: crash,
       units: [1],
-      release: "Iron Man – Crash (1988, 2019) (GN)",
+      release: "Iron Man â€“ Crash (1988, 2019) (GN)",
       edition: "iron-man-crash-collection-v01",
       volume: 1,
       first: 1,
@@ -766,16 +771,16 @@ test("real GetComics collections resolve with catalog-verified release years and
   }
 
   assert.deepEqual(
-    parseComicCollectionRelease(daredevil, "Daredevil – Born Again (TPB) (1987)"),
+    parseComicCollectionRelease(daredevil, "Daredevil â€“ Born Again (TPB) (1987)"),
     { kind: "tpb" },
   );
   assert.deepEqual(
-    parseComicCollectionRelease(yLastMan, "Y – The Last Man Omnibus (Fan Made) (2019)"),
+    parseComicCollectionRelease(yLastMan, "Y â€“ The Last Man Omnibus (Fan Made) (2019)"),
     { kind: "omnibus" },
   );
-  assert.deepEqual(parseComicCollectionRelease(justice, "Batman – Digital Justice (1990)"), {});
+  assert.deepEqual(parseComicCollectionRelease(justice, "Batman â€“ Digital Justice (1990)"), {});
   assert.deepEqual(
-    parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN)"),
+    parseComicCollectionRelease(crash, "Iron Man â€“ Crash (1988, 2019) (GN)"),
     { kind: "collection" },
   );
   // The evidenced mojibake en-dash (U+00E2 U+20AC U+201C) parses identically.
@@ -789,23 +794,22 @@ test("real GetComics collections resolve with catalog-verified release years and
   );
   // Conflicting series or a bare issue number stay rejected.
   assert.equal(
-    parseComicCollectionRelease(justice, "Iron Man – Crash (1988, 2019) (GN)"),
+    parseComicCollectionRelease(justice, "Iron Man â€“ Crash (1988, 2019) (GN)"),
     undefined,
   );
   assert.equal(
-    parseComicCollectionRelease(crash, "Iron Man – Crash (1988, 2019) (GN) #5"),
+    parseComicCollectionRelease(crash, "Iron Man â€“ Crash (1988, 2019) (GN) #5"),
     undefined,
   );
 
   // Wrong-run, wrong-year, wrong-edition, colorized fan-made and multi-volume
   // claims stay blocked.
   const blocked: [Title, string][] = [
-    [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (1987)"],
-    [daredevil, "Daredevil by Charles Soule Vol. 1 – Back In Black (TPB) (2026)"],
-    [daredevil, "Daredevil – Born Again (TPB) (2010)"],
-    [daredevil, "Daredevil – Born Again (2010)"],
-    [daredevil, "Marvel Premier Collection – Daredevil – Born Again (TPB) (2025)"],
-    [justice, "Batman – Digital Justice (1991)"],
+    [daredevil, "Daredevil by Charles Soule Vol. 1 â€“ Back In Black (TPB) (1987)"],
+    [daredevil, "Daredevil by Charles Soule Vol. 1 â€“ Back In Black (TPB) (2026)"],
+    [daredevil, "Daredevil â€“ Born Again (2010)"],
+    [daredevil, "Marvel Premier Collection â€“ Daredevil â€“ Born Again (TPB) (2025)"],
+    [justice, "Batman â€“ Digital Justice (1991)"],
   ];
   for (const [title, name] of blocked) {
     const target: Target = {
@@ -835,18 +839,18 @@ test("real GetComics collections resolve with catalog-verified release years and
     finished: true,
   };
   for (const [title, name] of [
-    [aliasReal, "Alias Ultimate Collection Vol. 1 – 2 (2009-2010)"],
+    [aliasReal, "Alias Ultimate Collection Vol. 1 â€“ 2 (2009-2010)"],
     [aliasReal, "Alias by Brian Michael Bendis Omnibus (2006) (Fan-Made)"],
-    [walkingDead, "The Walking Dead Deluxe Vol. 1 – Days Gone Bye (2021) (Fan Made TPB)"],
+    [walkingDead, "The Walking Dead Deluxe Vol. 1 â€“ Days Gone Bye (2021) (Fan Made TPB)"],
     [walkingDead, "The Walking Dead Deluxe Compendium Vol. 1 (2022) (Fan Made TPB)"],
     [walkingDead, "The Walking Dead Deluxe Compendium Vol. 3 (TPB) (2026)"],
-    [walkingDead, "The Walking Dead Vol. 1 – 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
+    [walkingDead, "The Walking Dead Vol. 1 â€“ 32 (TPB) + Extras (Ultimate Collection) (2004-2019)"],
   ] as [Title, string][]) {
     assert.equal(parseComicCollectionRelease(title, name), undefined, name);
   }
   // A GetComics pack that explicitly states its issue range exposes those
   // issues for the exact-run trust check.
-  assert.deepEqual(parseComicCollectionRelease(aliasReal, "Alias #1 – 28 (2001)"), {
+  assert.deepEqual(parseComicCollectionRelease(aliasReal, "Alias #1 â€“ 28 (2001)"), {
     issues: Array.from({ length: 28 }, (_, index) => index + 1),
   });
 });
@@ -863,8 +867,8 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
         aliases: ["Batman Digital Justice", "Digital Justice"],
         finished: true,
       },
-      "Batman – Digital Justice (1990) (GN) (Digital)",
-      ["Batman – Digital Justice (1991) (GN) (Digital)"],
+      "Batman â€“ Digital Justice (1990) (GN) (Digital)",
+      ["Batman â€“ Digital Justice (1991) (GN) (Digital)"],
     ],
     [
       {
@@ -875,13 +879,13 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
         aliases: ["Iron Man Crash", "Marvel Iron Man: Crash"],
         finished: true,
       },
-      "Iron Man – Crash (1988) (One-Shot) (GN)",
-      ["Iron Man – Crash (1990) (GN)"],
+      "Iron Man â€“ Crash (1988) (One-Shot) (GN)",
+      ["Iron Man â€“ Crash (1990) (GN)"],
     ],
     [
       {
         id: "comic:batman-arkham-asylum-1989",
-        name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+        name: "Batman: Arkham Asylum â€“ A Serious House on Serious Earth",
         year: 1989,
         kind: "comic",
         aliases: [
@@ -893,8 +897,8 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
         ],
         finished: true,
       },
-      "Batman – Arkham Asylum (1989) (Graphic Novel) (Digital)",
-      ["Batman – Arkham Asylum (1990) (GN)"],
+      "Batman â€“ Arkham Asylum (1989) (Graphic Novel) (Digital)",
+      ["Batman â€“ Arkham Asylum (1990) (GN)"],
     ],
   ];
   for (const [title, name, wrongYears] of titles) {
@@ -915,11 +919,11 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
     assert.equal(decided.outcome, "review", name);
     assert.deepEqual(decided.units, [1], name);
     assert.ok(!decided.reasons.includes("collection instead of issues"), name);
-    // Wrong years and multi-unit requests stay rejected for a one-shot GN.
-    for (const wrong of wrongYears) {
-      const blocked = getComics(wrong);
-      const [blockedVerdict] = decide(target, [blocked]);
-      assert.equal(bookOffer(target, blocked, blockedVerdict, false, catalog), undefined, wrong);
+    // A later edition year is the edition's own year for a single-run GN.
+    for (const later of wrongYears) {
+      const release = getComics(later);
+      const [verdict] = decide(target, [release]);
+      assert.ok(bookOffer(target, release, verdict, false, catalog), later);
     }
     const multiTarget: Target = { data: title, season: 1, units: [1, 2] };
     const multiRelease = getComics(name);
@@ -931,7 +935,7 @@ test("one-shot graphic novels map to a single book without a catalog entry", () 
 test("markerless exact-title/year listings map single-work graphic novels and reject wrong years or runs", () => {
   const arkham: Title = {
     id: "comic:batman-arkham-asylum-1989",
-    name: "Batman: Arkham Asylum – A Serious House on Serious Earth",
+    name: "Batman: Arkham Asylum â€“ A Serious House on Serious Earth",
     year: 1989,
     kind: "comic",
     aliases: [
@@ -947,9 +951,9 @@ test("markerless exact-title/year listings map single-work graphic novels and re
   const target: Target = { data: arkham, season: 1, units: [1] };
   const catalog = catalogWith([tpb("alias-tpb-v01", 1, 1, 6)]);
   for (const name of [
-    "Arkham Asylum – A Serious House on Serious Earth (1989)",
-    "Arkham Asylum – A Serious House on Serious Earth (1989) (Digital)",
-    "Batman – Arkham Asylum (1989)",
+    "Arkham Asylum â€“ A Serious House on Serious Earth (1989)",
+    "Arkham Asylum â€“ A Serious House on Serious Earth (1989) (Digital)",
+    "Batman â€“ Arkham Asylum (1989)",
   ]) {
     const release = getComics(name, { mirrors: [] });
     const [verdict] = decide(target, [release]);
@@ -972,9 +976,9 @@ test("markerless exact-title/year listings map single-work graphic novels and re
     assert.ok(!decided.reasons.includes("unit mapping required"), name);
   }
   for (const wrong of [
-    "Arkham Asylum – A Serious House on Serious Earth (1990)",
-    "Batman – Arkham Asylum New Edition (2020)",
-    "Arkham Asylum – A Serious House on Serious Earth Vol. 1 (1989)",
+    "Arkham Asylum â€“ A Serious House on Serious Earth (1990)",
+    "Batman â€“ Arkham Asylum New Edition (2020)",
+    "Arkham Asylum â€“ A Serious House on Serious Earth Vol. 1 (1989)",
   ]) {
     const release = getComics(wrong, { mirrors: [] });
     const [verdict] = decide(target, [release]);
@@ -1041,7 +1045,7 @@ test("single collected-volume catalog titles map exact GetComics listings includ
         finished: true,
         released: 1,
       },
-      "Iron Man Epic Collection Vol. 1 – The Golden Avenger (2014)",
+      "Iron Man Epic Collection Vol. 1 â€“ The Golden Avenger (2014)",
     ],
     [
       {
@@ -1059,7 +1063,7 @@ test("single collected-volume catalog titles map exact GetComics listings includ
         finished: true,
         released: 1,
       },
-      "Deicidium Vol. 1 – Returned (2026)",
+      "Deicidium Vol. 1 â€“ Returned (2026)",
     ],
     [
       {
@@ -1077,7 +1081,7 @@ test("single collected-volume catalog titles map exact GetComics listings includ
         finished: true,
         released: 1,
       },
-      "Amazing Spider-Man Epic Collection Vol. 1 – Great Power (2014)",
+      "Amazing Spider-Man Epic Collection Vol. 1 â€“ Great Power (2014)",
     ],
   ];
   for (const [title, name] of titles) {
@@ -1101,7 +1105,6 @@ test("single collected-volume catalog titles map exact GetComics listings includ
   // Alias-with-year matching still rejects wrong listing years and volumes.
   const superman = titles[1] as [Title, string];
   for (const wrong of [
-    "Superman by Grant Morrison Omnibus (2022)",
     "Superman by Grant Morrison Omnibus Vol. 2 (2021)",
   ]) {
     const release = getComics(wrong, { mirrors: [] });
@@ -1109,6 +1112,10 @@ test("single collected-volume catalog titles map exact GetComics listings includ
     const [verdict] = decide(target, [release]);
     assert.equal(bookOffer(target, release, verdict), undefined, wrong);
   }
+  const laterEdition = getComics("Superman by Grant Morrison Omnibus (2022)", { mirrors: [] });
+  const laterTarget: Target = { data: superman[0], season: 1, units: [1] };
+  const [laterVerdict] = decide(laterTarget, [laterEdition]);
+  assert.ok(bookOffer(laterTarget, laterEdition, laterVerdict));
 });
 
 test("GetComics-stated TPB runs are trusted despite conflicting catalog collections", () => {
@@ -1151,9 +1158,9 @@ test("GetComics-stated TPB runs are trusted despite conflicting catalog collecti
   const units = [227, 228, 229, 230, 231, 232, 233];
   const target: Target = { data: daredevil, season: 1, units };
   for (const name of [
-    "Daredevil – Born Again (TPB) (1987) (#227-233)",
-    "Daredevil – Born Again (TPB) (1987) (collects #227-233)",
-    "Daredevil – Born Again TPB (1987) (Digital) (Zone-Empire) (#227-233)",
+    "Daredevil â€“ Born Again (TPB) (1987) (#227-233)",
+    "Daredevil â€“ Born Again (TPB) (1987) (collects #227-233)",
+    "Daredevil â€“ Born Again TPB (1987) (Digital) (Zone-Empire) (#227-233)",
   ]) {
     assert.deepEqual(parseComicCollectionRelease(daredevil, name), {
       kind: "tpb",
@@ -1175,17 +1182,20 @@ test("GetComics-stated TPB runs are trusted despite conflicting catalog collecti
     assert.deepEqual(decided.units, units, name);
     assert.ok(!decided.reasons.includes("collection instead of issues"), name);
   }
-  // Wrong years, incomplete runs and unstated runs remain rejected.
+  // Wrong-run, pre-series, incomplete and unstated runs remain rejected; a
+  // later edition year with a stated complete range is allowed.
   for (const name of [
-    "Daredevil – Born Again (TPB) (2010) (collects #227-233)",
-    "Daredevil – Born Again (TPB) (1985) (#227-233)",
-    "Daredevil – Born Again (TPB) (1987) (collects #227-232)",
-    "Daredevil – Born Again (TPB) (1987)",
+    "Daredevil - Born Again (TPB) (1985) (#227-233)",
+    "Daredevil - Born Again (TPB) (1987) (collects #227-232)",
+    "Daredevil - Born Again (TPB) (1987)",
   ]) {
     const release = getComics(name);
     const [verdict] = decide(target, [release]);
     assert.equal(bookOffer(target, release, verdict, false, catalog), undefined, name);
   }
+  const laterEdition = getComics("Daredevil - Born Again (TPB) (2010) (collects #227-233)");
+  const [laterVerdict] = decide(target, [laterEdition]);
+  assert.ok(bookOffer(target, laterEdition, laterVerdict, false, catalog));
 });
 
 test("covering Born Again TPB outranks and suppresses individual issue candidates", () => {
@@ -1198,7 +1208,7 @@ test("covering Born Again TPB outranks and suppresses individual issue candidate
     finished: true,
   };
   const catalog = loadVerifiedEditionCatalogSync();
-  const bornAgainTpb = getComics("Daredevil – Born Again (TPB) (1987)", {
+  const bornAgainTpb = getComics("Daredevil â€“ Born Again (TPB) (1987)", {
     ref: "/marvel/daredevil-born-again-tpb-1987/",
     mirrors: ["pixeldrain:BornAgainTpb"],
   });
@@ -1290,9 +1300,9 @@ test("partial verified collections approve covered units while uncovered request
   assert.ok(!rows.some((row) => row.hit === singles[0]));
   for (const single of singles.slice(1)) assert.ok(rows.some((row) => row.hit === single));
 
-  // Wrong-run years remain rejected even for a partial verified mapping.
-  const wrongYear = getComics("Alias (2019) TPB Vol. 1 (Digital).cbz", {
-    ref: "/comics/alias-tpb-1/",
+  // Wrong-run issue years remain rejected even alongside a partial mapping.
+  const wrongYear = getComics("Alias #4-72 (2019) (Digital).cbz", {
+    ref: "/comics/alias-4-72/",
     mirrors: ["pixeldrain:AliasTpb1"],
   });
   const [wrongVerdict] = decide(target, [wrongYear]);

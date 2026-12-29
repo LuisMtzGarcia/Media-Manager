@@ -5,6 +5,7 @@ import { digest, State } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { consume, deliverReplies, type Messenger, type Update } from "../packages/core/telegram";
 import {
+  answerIntakeQuestion,
   classifyIntake,
   ComicIntakeWorker,
   intakeKey,
@@ -303,12 +304,12 @@ test("cancel, reject and revoke still win before and during automatic approval",
   await withSchema(async (state) => {
     const id = await exactIntake(state, "Download Harbor Signal comic #1-5", 42, "Harbor Signal #1-5 (2026)");
     await state.pool.query(
-      "update titles set data=jsonb_set(data,'{ongoing}','true') where id=(select title from requests where id=$1)",
+      "update titles set data=jsonb_set(jsonb_set(data,'{ongoing}','true'),'{aliases}','[\"Signal Harbor\"]') where id=(select title from requests where id=$1)",
       [id],
     );
     const { searches } = searchFixture(state, [
       hit("Harbor Signal #1-5 (2026)", "/other-comics/harbor-signal-a/"),
-      hit("Harbor Signal #1-5 (2027)", "/other-comics/harbor-signal-b/"),
+      hit("Signal Harbor #1-5 (2026)", "/other-comics/harbor-signal-b/"),
     ]);
     await searches.run(id);
     const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
@@ -2520,5 +2521,108 @@ test("volume choices stay distinct and the chosen volume is compared at approval
       await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
       0,
     );
+  });
+});
+
+test("an old numbered answer cannot reopen a cancelled request and #1-60 is accepted for #1-3", async () => {
+  await withSchema(async (state) => {
+    const seedQuestion = async (
+      titleId: string,
+      phase: string,
+      choiceName: string,
+      issueFrom: number,
+      issueTo: number,
+    ) => {
+      await state.pool.query("insert into titles(id,data) values($1,$2::jsonb)", [
+        titleId,
+        JSON.stringify({
+          id: titleId,
+          name: "Y: The Last Man",
+          year: 2002,
+          kind: "comic",
+          aliases: [],
+          finished: true,
+          released: 60,
+        }),
+      ]);
+      const request = (
+        await state.pool.query(
+          "insert into requests(actor,title,season,units) values('local',$1,1,array[1,2,3]) returning id",
+          [titleId],
+        )
+      ).rows[0].id as string;
+      await state.pool.query(
+        "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest(array[1,2,3]) n",
+        [titleId],
+      );
+      await state.pool.query(
+        "insert into searches(request,enabled,phase,revision,summary) values($1,true,$2,1,'seed')",
+        [request, phase],
+      );
+      const intakeId = (
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,last_error,request,attempts,next_attempt,expires) values('local','Y: The Last Man','ythelastman','{\"kind\":\"comic\",\"year\":2002}'::jsonb,$1,'ambiguous','unsure','choice',$2,2,now(),now()+interval '30 days') returning id",
+          ["scope-" + titleId, request],
+        )
+      ).rows[0].id as number;
+      await state.pool.query(
+        "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue_from,issue_to) values($1,1,'getcomics',$2,'Y - The Last Man',2003,'/other-comics/y-the-last-man/', 'range',$3,$4)",
+        [intakeId, choiceName, issueFrom, issueTo],
+      );
+      const mid = "intake:" + intakeId + ":choices";
+      await state.pool.query(
+        "insert into comic_intake_questions(intake_id,actor,created,asked_at,ask_count,mid) values($1,'local',now(),now(),1,$2)",
+        [intakeId, mid],
+      );
+      await state.pool.query(
+        "insert into actor_notices(actor,mid,body,delivered) values('local',$1,'question',now())",
+        [mid],
+      );
+      return request;
+    };
+    const cancelled = await seedQuestion(
+      "comic:y-answer-cancelled",
+      "cancelled",
+      "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)",
+      1,
+      60,
+    );
+    await state.tx((db) => answerIntakeQuestion(db, "local", "1"));
+    const cancelledRow = (
+      await state.pool.query("select phase,revision from searches where request=$1", [cancelled])
+    ).rows[0];
+    assert.equal(cancelledRow.phase, "cancelled");
+    assert.equal(Number(cancelledRow.revision), 1);
+
+    const open = await seedQuestion(
+      "comic:y-answer-open",
+      "searching",
+      "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)",
+      1,
+      60,
+    );
+    const answered = await state.tx((db) => answerIntakeQuestion(db, "local", "1"));
+    assert.match(answered?.text ?? "", /Using Y/);
+    assert.equal(
+      await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [open]),
+      1,
+    );
+    const { searches, jobs } = searchFixture(state, [
+      hit(
+        "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)",
+        "/other-comics/y-the-last-man/",
+      ),
+    ]);
+    await searches.run(open);
+    assert.equal(jobs.length, 0);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [open])
+    ).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [open]),
+      1,
+    );
+    assert.doesNotMatch(row.summary, /Automatic approval skipped|does not match the chosen listing/);
   });
 });
