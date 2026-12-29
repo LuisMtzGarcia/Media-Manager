@@ -201,6 +201,11 @@ interface ScenarioFixture {
   webChatSupported: boolean;
   webChatProbeReady: boolean;
   webChatStartMode: "listen" | "exit" | "neverListen" | "exposed";
+  oldRoot: string | null;
+  oldDeploymentFiles: Record<string, DeploymentFileState> | null;
+  oldCompiledFiles: string[] | null;
+  oldManifestText: string | null;
+  oldWebChatSupported: boolean | null;
   gracefulStopSucceeds: boolean;
   dependencyFailures: string[];
 }
@@ -331,6 +336,11 @@ function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> 
     webChatSupported: false,
     webChatProbeReady: true,
     webChatStartMode: "listen",
+    oldRoot: null,
+    oldDeploymentFiles: null,
+    oldCompiledFiles: null,
+    oldManifestText: null,
+    oldWebChatSupported: null,
     gracefulStopSucceeds: true,
     dependencyFailures: [],
     ...overrides,
@@ -390,7 +400,13 @@ $state=@{
   manifestText=$fixture.manifestText
   manifestWrites=0
   rootAvailable=[bool]$fixture.rootAvailable
+  oldRoot=if($null -ne $fixture.oldRoot){[string]$fixture.oldRoot}else{''}
+  oldDeploymentFiles=@{}
+  oldCompiledFiles=@()
+  oldManifestText=$fixture.oldManifestText
+  oldWebChatSupported=($null -ne $fixture.oldWebChatSupported -and [bool]$fixture.oldWebChatSupported)
 }
+if($null -ne $fixture.oldCompiledFiles){ $state.oldCompiledFiles=@($fixture.oldCompiledFiles) }
 foreach($property in $fixture.deploymentFiles.PSObject.Properties){
   $value=$property.Value
   $state.deploymentFiles[$property.Name]=@{
@@ -399,6 +415,18 @@ foreach($property in $fixture.deploymentFiles.PSObject.Properties){
     safe=[bool]$value.safe
     bytes=[int64]$value.bytes
     sha256=[string]$value.sha256
+  }
+}
+if($null -ne $fixture.oldDeploymentFiles){
+  foreach($property in $fixture.oldDeploymentFiles.PSObject.Properties){
+    $value=$property.Value
+    $state.oldDeploymentFiles[$property.Name]=@{
+      exists=[bool]$value.exists
+      container=[bool]$value.container
+      safe=[bool]$value.safe
+      bytes=[int64]$value.bytes
+      sha256=[string]$value.sha256
+    }
   }
 }
 foreach($p in @($fixture.initialProcesses)){
@@ -414,19 +442,37 @@ foreach($l in @($fixture.initialListeners)){
   if($null -ne $l){ $state.listeners += @{ LocalAddress=[string]$l.localAddress; OwningProcess=[int]$l.owningProcess; LocalPort=[int]$l.localPort } }
 }
 $adapters=@{
-  ResolveDeploymentRoot=({ param($path) if(-not $state.rootAvailable){ throw 'deployment root unavailable' }; return $root }).GetNewClosure()
+  ResolveDeploymentRoot=({ param($path)
+    if(-not $state.rootAvailable){ throw 'deployment root unavailable' }
+    if($state.oldRoot -ne '' -and (Test-RecoveryPathEqual ([string]$path) ([string]$state.oldRoot))){ return [string]$state.oldRoot }
+    return $root
+  }).GetNewClosure()
   GetDeploymentPathState=({ param($rootPath,$relativePath,$isFile,$hash)
     $key=([string]$relativePath).Replace('\\','/')
     if($key -eq ''){ $key='__root__' }
-    if(-not $state.deploymentFiles.ContainsKey($key)){
+    $isOld=($state.oldRoot -ne '' -and (Test-RecoveryPathEqual ([string]$rootPath) ([string]$state.oldRoot)))
+    $map=if($isOld){$state.oldDeploymentFiles}else{$state.deploymentFiles}
+    if(-not $map.ContainsKey($key)){
       return [pscustomobject]@{ Exists=$false; Container=$false; Safe=$false; Bytes=[int64]0; Sha256='' }
     }
-    $entry=$state.deploymentFiles[$key]
+    $entry=$map[$key]
     return [pscustomobject]@{ Exists=[bool]$entry.exists; Container=[bool]$entry.container; Safe=[bool]$entry.safe; Bytes=[int64]$entry.bytes; Sha256=[string]$entry.sha256 }
   }).GetNewClosure()
-  EnumerateCompiledFiles=({ param($rootPath) return @($state.compiledFiles) }).GetNewClosure()
-  ReadDeploymentManifest=({ param($path) return $state.manifestText }).GetNewClosure()
-  WriteDeploymentManifest=({ param($path,$content) $state.manifestWrites++; $state.manifestText=[string]$content }).GetNewClosure()
+  EnumerateCompiledFiles=({ param($rootPath)
+    $isOld=($state.oldRoot -ne '' -and (Test-RecoveryPathEqual ([string]$rootPath) ([string]$state.oldRoot)))
+    if($isOld){ return @($state.oldCompiledFiles) }
+    return @($state.compiledFiles)
+  }).GetNewClosure()
+  ReadDeploymentManifest=({ param($path)
+    $isOld=($state.oldRoot -ne '' -and ([string]$path).StartsWith([string]$state.oldRoot,[StringComparison]::OrdinalIgnoreCase))
+    if($isOld){ return $state.oldManifestText }
+    return $state.manifestText
+  }).GetNewClosure()
+  WriteDeploymentManifest=({ param($path,$content)
+    $state.manifestWrites++
+    $isOld=($state.oldRoot -ne '' -and ([string]$path).StartsWith([string]$state.oldRoot,[StringComparison]::OrdinalIgnoreCase))
+    if($isOld){ $state.oldManifestText=[string]$content }else{ $state.manifestText=[string]$content }
+  }).GetNewClosure()
   CurrentUserId=({ return 'TEST\\owner' }).GetNewClosure()
   EnterLock=({ param($name,$timeout) [void]$state.lockCalls.Add([string]$name+':'+[int]$timeout); if([string]$name -eq 'ServiceSupervision' -and $state.supervisorLockBusy){ return $null }; if([string]$name -eq 'startup' -and $state.startupLockBusy){ return $null }; if($state.lockHeld.ContainsKey([string]$name) -and [bool]$state.lockHeld[[string]$name]){ return $null }; $state.lockHeld[[string]$name]=$true; return [pscustomobject]@{ Name=[string]$name } }).GetNewClosure()
   ExitLock=({ param($mutex) if($null -ne $mutex){ $state.lockHeld[[string]$mutex.Name]=$false }; $state.lockExits++ }).GetNewClosure()
@@ -438,7 +484,11 @@ $adapters=@{
   NowUnixSeconds=({ return [int64]$state.now }).GetNewClosure()
   Log=({ param($message) [void]$state.log.Add([string]$message) }).GetNewClosure()
   TestApi=({ param($url) if(([string]$url).EndsWith('/healthz')){ return [bool]$state.webChatProbeReady }; return [bool]$state.apiProbeReady }).GetNewClosure()
-  TestWebChatSupported=({ param($rootPath) return [bool]$state.webChatSupported }).GetNewClosure()
+  TestWebChatSupported=({ param($rootPath)
+    $isOld=($state.oldRoot -ne '' -and (Test-RecoveryPathEqual ([string]$rootPath) ([string]$state.oldRoot)))
+    if($isOld){ return [bool]$state.oldWebChatSupported }
+    return [bool]$state.webChatSupported
+  }).GetNewClosure()
   GetProcessStartIdentity=({ param($processId)
     foreach($p in @($state.processes)){ if([int]$p.Id -eq [int]$processId){ return [string]$p.Start } }
     return $null
@@ -447,10 +497,14 @@ $adapters=@{
     $state.nextPid++
     $newId=[int]$state.nextPid
     $startIdentity='2026-01-01T00:00:00.0000000Z'
+    $processNode=$nodePath
+    if($state.oldRoot -ne '' -and ([string]$service.LaunchArguments).Contains([string]$state.oldRoot)){
+      $processNode=Join-Path (Join-Path ([string]$state.oldRoot) '.tools') 'node-v24.24.0-win-x64\node.exe'
+    }
     [void]$state.actions.Add('start:'+[string]$service.Name+':'+[string]$newId)
     if([string]$service.Name -eq 'api'){
       if($state.apiStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
-      $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
+      $state.processes += @{ Id=$newId; Path=$processNode; CommandLine=($processNode+' '+[string]$service.LaunchArguments); Start=$startIdentity }
       if($state.apiStartMode -eq 'listen'){
         $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=$newId; LocalPort=3210 }
         $state.apiProbeReady=$true
@@ -459,7 +513,7 @@ $adapters=@{
     }
     if([string]$service.Name -eq 'web-chat'){
       if($state.webChatStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
-      $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
+      $state.processes += @{ Id=$newId; Path=$processNode; CommandLine=($processNode+' '+[string]$service.LaunchArguments); Start=$startIdentity }
       if($state.webChatStartMode -eq 'listen'){
         $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=$newId; LocalPort=3220 }
         $state.webChatProbeReady=$true
@@ -471,7 +525,7 @@ $adapters=@{
       return [pscustomobject]@{ Id=$newId }
     }
     if($state.workerStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
-    $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
+    $state.processes += @{ Id=$newId; Path=$processNode; CommandLine=($processNode+' '+[string]$service.LaunchArguments); Start=$startIdentity }
     return [pscustomobject]@{ Id=$newId }
   }).GetNewClosure()
   GetListeners=({ param($port)
@@ -4083,6 +4137,115 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   } finally {
     fixture.cleanup();
   }
+});
+
+test("rollback order stops web chat with the new supervisor before pinning and running a snapshot without web chat", () => {
+  const oldRoot = `${memoryRoot}-old`;
+  const newFiles = defaultDeploymentFiles();
+  newFiles["dist/apps/manager/web-chat-server.js"] = {
+    exists: true,
+    container: false,
+    safe: true,
+    bytes: 256,
+    sha256: hashFor("dist/apps/manager/web-chat-server.js"),
+  };
+  const oldFiles = defaultDeploymentFiles();
+  const oldManifest = { ...buildManifest(oldFiles), deploymentRoot: oldRoot };
+  const fixture = defaultFixture({
+    root: memoryRoot,
+    files: {
+      "dist/apps/manager/web-chat-server.js":
+        newFiles["dist/apps/manager/web-chat-server.js"],
+    },
+    manifestText: JSON.stringify({ ...buildManifest(newFiles), deploymentRoot: memoryRoot }),
+    oldRoot,
+    oldDeploymentFiles: oldFiles,
+    oldCompiledFiles: compiledFromFiles(oldFiles),
+    oldManifestText: JSON.stringify(oldManifest),
+    oldWebChatSupported: false,
+    webChatConfigured: true,
+    webChatSupported: true,
+    initialProcesses: [apiProcess(100), workerProcess(200), webChatProcess(300)],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+  });
+  const body = `
+$oldRoot=[string]$fixture.oldRoot
+$state.paused=$true
+$stop=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$afterStopProcesses=@($state.processes | ForEach-Object { [int]$_.Id })
+$afterStop3220=@($state.listeners | Where-Object { [int]$_.LocalPort -eq 3220 }).Count
+$state.paused=$false
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $oldRoot -Adapters $adapters
+$oldConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $oldRoot
+$oldStart='2026-01-01T00:00:00.0000000Z'
+$state.processes += @{ Id=901; Path=$oldConfig.NodePath; CommandLine=($oldConfig.NodePath+' '+$oldConfig.ApiArguments); Start=$oldStart }
+$state.processes += @{ Id=902; Path=$oldConfig.NodePath; CommandLine=($oldConfig.NodePath+' '+$oldConfig.WorkerArguments); Start=$oldStart }
+$state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=901; LocalPort=3210 }
+$oldApiPidPath=Join-Path (Join-Path $oldRoot '.runtime') 'api.pid'
+$oldWorkerPidPath=Join-Path (Join-Path $oldRoot '.runtime') 'worker.pid'
+$global:__mmPidStore[$oldApiPidPath]='901'+[Environment]::NewLine+$oldStart
+$global:__mmPidStore[$oldWorkerPidPath]='902'+[Environment]::NewLine+$oldStart
+$check=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $oldRoot -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$runResult=Invoke-ServiceSupervision -DeploymentRoot $oldRoot -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$runServices=@($runResult.Services | ForEach-Object { [ordered]@{ name=[string]$_.Name; status=[string]$_.Status } })
+$out=[ordered]@{
+  stopStatus=[string]$stop.Status
+  stopRoles=@($stop.Stopped | ForEach-Object { [string]$_.Role })
+  afterStopProcesses=$afterStopProcesses
+  afterStop3220=$afterStop3220
+  pinStatus=[string]$pin.Status
+  checkStatus=[string]$check.Status
+  checkFailures=@($check.Failures)
+  runStatus=[string]$runResult.Status
+  runServices=$runServices
+  finalProcesses=@($state.processes | ForEach-Object { [int]$_.Id })
+  final3220=@($state.listeners | Where-Object { [int]$_.LocalPort -eq 3220 }).Count
+  actions=@($state.actions)
+  log=@($state.log)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    stopStatus: string;
+    stopRoles: string[];
+    afterStopProcesses: number[];
+    afterStop3220: number;
+    pinStatus: string;
+    checkStatus: string;
+    checkFailures: string[];
+    runStatus: string;
+    runServices: { name: string; status: string }[];
+    finalProcesses: number[];
+    final3220: number;
+    actions: string[];
+    log: string[];
+  };
+  assert.equal(raw.stopStatus, "Stopped");
+  assert.deepEqual(raw.stopRoles, ["api", "worker", "web-chat"]);
+  assert.deepEqual(raw.afterStopProcesses, []);
+  assert.equal(raw.afterStop3220, 0);
+  assert.equal(raw.pinStatus, "Pinned");
+  assert.equal(raw.checkStatus, "Ready", JSON.stringify(raw.checkFailures));
+  assert.equal(raw.runStatus, "Ready", JSON.stringify(raw));
+  assert.deepEqual(raw.runServices, [
+    { name: "api", status: "Adopted" },
+    { name: "worker", status: "Adopted" },
+  ]);
+  assert.equal(raw.final3220, 0);
+  assert.deepEqual(raw.finalProcesses.sort((a, b) => a - b), [901, 902]);
+  assert.ok(raw.log.some((line) => line.includes("no web chat support; skipping")));
+  const stopIndex = raw.actions.indexOf("graceful:300");
+  assert.ok(stopIndex >= 0, JSON.stringify(raw.actions));
+  assert.equal(
+    raw.actions.some((action) => action.startsWith("start:web-chat:")),
+    false,
+  );
 });
 
 test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {

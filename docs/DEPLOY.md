@@ -905,6 +905,12 @@ require `Service supervision start check: Ready` before `-Run`.
 
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
 script lacks `-StopManaged` and cannot update a task owned by another snapshot.
+The old `2f1b209` scripts predate web chat and **cannot stop a web-chat
+process**; you must stop it with the NEW snapshot's `$Supervisor -StopManaged`
+while supervision is paused, before pinning the old deployment. That command
+includes the verified web-chat role, then the check below proves nothing of
+ours still listens on port 3220 before `-PinDeployment -DeploymentRoot
+$OldDeploy` runs. Anything foreign on 3220 is preserved, never killed.
 Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
 `Paused` without starting anything. The periodic supervision task is **not
 required** for rollback. If the optional task was installed in 5.6, update it
@@ -939,15 +945,17 @@ $newRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
 if($newRemaining.Count -ne 0){ throw 'New deployment API/worker/web-chat still running' }
 $apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
 if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
-$newWebChatPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+web-chat\s+start' } |
-  Select-Object -ExpandProperty ProcessId)
-$webChatListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3220 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in $newWebChatPids })
-if($webChatListeners.Count -ne 0){ throw 'Web chat port 3220 is still owned by the new deployment' }
+$oursOn3220 = @(Get-NetTCPConnection -State Listen -LocalPort 3220 -ErrorAction SilentlyContinue | Where-Object {
+  $owner = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$_.OwningProcess) -ErrorAction SilentlyContinue
+  $owner -and $owner.CommandLine -match 'main\.js"?\s+web-chat\s+start'
+})
+if($oursOn3220.Count -ne 0){ throw 'A Media Manager web chat process still listens on 3220' }
 ```
 Pass condition: exit `0` with no output; every recorded new PID is gone, no
-`$NewDeploy` API/worker/web-chat process remains, and ports `3210`/`3220` have
-no listener from the new deployment.
+`$NewDeploy` API/worker/web-chat process remains, no Media Manager web-chat
+process of any snapshot listens on port `3220`, and port `3210` has no
+listener from the new deployment. Only after this check passes, pin the old
+deployment (the old scripts cannot stop web chat):
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy

@@ -149,6 +149,20 @@ test("rollback runbook neutralizes new pause markers and processing searches bef
   assert.match(markdown, /WHERE phase='processing' AND enabled/);
 });
 
+test("rollback runbook stops web chat with the new supervisor before pinning the old deployment and checks port 3220", () => {
+  const markdown = readFileSync(deployPath, "utf8");
+  const rollback = markdown.slice(markdown.indexOf("### 7.1 Code rollback"));
+  assert.match(rollback, /old `2f1b209` scripts[\s\S]{0,120}cannot stop a web-chat/i);
+  assert.match(rollback, /NEW snapshot's `\$Supervisor -StopManaged`/);
+  const stopManaged = rollback.indexOf("-StopManaged -DeploymentRoot $NewDeploy");
+  const pinOld = rollback.indexOf("-PinDeployment -DeploymentRoot $OldDeploy");
+  const portCheck = rollback.indexOf("$oursOn3220");
+  assert.ok(stopManaged >= 0, "rollback must stop the new deployment with -StopManaged");
+  assert.ok(portCheck > stopManaged, "rollback must check port 3220 after -StopManaged");
+  assert.ok(pinOld > portCheck, "rollback must check port 3220 before pinning the old deployment");
+  assert.match(rollback, /web-chat\\s\+start/);
+});
+
 test("runbook scripts reject unknown arguments and conflicting actions with nonzero exits", () => {
   const shell = findPowerShell();
   const scripts = [
