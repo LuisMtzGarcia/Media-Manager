@@ -7354,3 +7354,93 @@ test("whole-run omnibus split into chapter folders imports in natural order with
   const inspected = await inspectBook(normalized);
   assert.equal(inspected.pages, 45);
 });
+
+test("one real comic book with extras imports through check, normalize and bind keeping exact pages", async () => {
+  const title: Title = {
+    id: "comic:y-with-extras",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const a = await jpeg("#111111");
+  const b = await jpeg("#222222");
+  const c = await jpeg("#333333");
+  const extra = await jpeg("#abcdef");
+  const expected = [...Array(15).fill(a), ...Array(15).fill(b), ...Array(15).fill(c)];
+  const infoBytes = strToU8(
+    "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>45</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+  );
+  const flatFiles: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 45; index++)
+    flatFiles[String(index + 1).padStart(4, "0") + ".jpg"] = expected[index]!;
+  flatFiles["ComicInfo.xml"] = infoBytes;
+  flatFiles["Extras/001.jpg"] = extra;
+  flatFiles["Extras/002.jpg"] = extra;
+  const nestedInner = cbz({
+    ...Object.fromEntries(
+      expected.map((page, index) => [String(index + 1).padStart(4, "0") + ".jpg", page]),
+    ),
+    "ComicInfo.xml": infoBytes,
+  });
+  const cases: Array<{ name: string; archive: Buffer }> = [
+    { name: "flat root plus Extras folder", archive: cbz(flatFiles) },
+    {
+      name: "nested omnibus plus Extras and Covers",
+      archive: cbz({
+        "Y The Last Man.cbz": nestedInner,
+        "Extras/001.jpg": extra,
+        "Covers/001.jpg": extra,
+      }),
+    },
+  ];
+  for (const item of cases) {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/dc/y-omnibus-extras/",
+      name: "Y: The Last Man #1-3 Omnibus (2002)",
+      issuer: "getcomics-uploader",
+      mirrors: ["direct:https://files.example.test/y-extras.cbz"],
+      bytes: item.archive.length,
+    };
+    const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+    const [decision] = decide(target, [release]);
+    const offer = bookOffer(target, release, decision);
+    assert.ok(offer, item.name);
+    const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+      unit: 1,
+      units: [1, 2, 3],
+    });
+    const stored = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(stored);
+    const http = async () =>
+      new Response(item.archive as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(item.archive.length) },
+      });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    await withVirtualFs(stored, async () => {
+      assert.equal(
+        await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        "bound",
+        item.name,
+      );
+    });
+    assert.equal(quarantine.length, 0, item.name);
+    assert.equal(published.length, 1, item.name);
+    const normalized = stored.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+    const entries = unzipSync(normalized);
+    const pageNames = Object.keys(entries)
+      .filter((name) => /\.jpg$/i.test(name))
+      .sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
+    assert.equal(pageNames.length, 45, item.name);
+    for (let index = 0; index < 45; index++)
+      assert.equal(
+        Buffer.from(entries[pageNames[index]!]!).equals(Buffer.from(expected[index]!)),
+        true,
+        `${item.name} page ${index + 1}`,
+      );
+  }
+});

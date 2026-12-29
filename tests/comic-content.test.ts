@@ -666,3 +666,111 @@ test("bare numbered parts with small pages and a gap are refused as missing issu
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /missing issues 51/);
 });
+
+test("single real book with extras or side folder is judged as one book", async () => {
+  const rootPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 900; page++)
+    rootPages[`${String(page).padStart(4, "0")}.jpg`] = strToU8("p" + page);
+  const withInfo = zip({
+    ...rootPages,
+    "ComicInfo.xml": info("Y: The Last Man", 1, 900),
+    "Extras/001.jpg": strToU8("e1"),
+    "Extras/002.jpg": strToU8("e2"),
+  });
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(withInfo, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.pages, 900);
+  assert.deepEqual(report.candidates.map((entry) => entry.path), [""]);
+
+  const withoutInfo = zip({ ...rootPages, "Covers/001.jpg": strToU8("cover") });
+  const bare = await inspectComicContent(withoutInfo, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(bare.ok, true, bare.reason);
+  assert.equal(bare.pages, 900);
+  assert.deepEqual(bare.candidates.map((entry) => entry.path), [""]);
+
+  const nested = pack({
+    "Y The Last Man.cbz": zip({
+      ...rootPages,
+      "ComicInfo.xml": info("Y: The Last Man", 1, 900),
+    }),
+    "Extras/001.jpg": strToU8("e1"),
+    "Covers/001.jpg": strToU8("c1"),
+  });
+  const nestedReport = await inspectComicContent(nested, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(nestedReport.ok, true, nestedReport.reason);
+  assert.equal(nestedReport.pages, 900);
+  assert.deepEqual(nestedReport.candidates.map((entry) => entry.path), ["Y The Last Man.cbz"]);
+
+  const sideFolder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 900; page++)
+    sideFolder[`${String(page).padStart(4, "0")}.jpg`] = strToU8("p" + page);
+  sideFolder["Pinup/001.jpg"] = strToU8("pin");
+  sideFolder["Pinup/002.jpg"] = strToU8("pin2");
+  const sideReport = await inspectComicContent(zip(sideFolder), title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(sideReport.ok, true, sideReport.reason);
+  assert.equal(sideReport.pages, 900);
+  assert.deepEqual(sideReport.candidates.map((entry) => entry.path), [""]);
+});
+
+test("ComicInfo Number 1 is an edition number only on a big enough whole-run book", async () => {
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const bigBook = issueCbz(1, 900);
+  const named = pack({ "Y The Last Man 001.cbz": bigBook });
+  const accepted = await inspectComicContent(named, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  assert.equal(accepted.mode, "edition");
+  assert.equal(accepted.pages, 900);
+  const small = pack({ "Y The Last Man 001.cbz": issueCbz(1, 24) });
+  const refused = await inspectComicContent(small, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(refused.ok, false);
+  const volumeLess = pack({ "Y The Last Man 001.cbz": bigBook });
+  const acceptedVolumeLess = await inspectComicContent(volumeLess, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man (2002)",
+  });
+  assert.equal(acceptedVolumeLess.ok, true, acceptedVolumeLess.reason);
+});
+
+test("one issue plus extras works and a wrong issue is still refused", async () => {
+  const right = pack({
+    "Y The Last Man 001.cbz": issueCbz(1, 4),
+    "Extras/001.jpg": strToU8("e1"),
+  });
+  const ok = await inspectComicContent(right, title, {
+    units: [1],
+    releaseName: "Y: The Last Man #1 (2002)",
+  });
+  assert.equal(ok.ok, true, ok.reason);
+  assert.equal(ok.mode, "single");
+  assert.equal(ok.pages, 4);
+  const wrong = pack({
+    "Y The Last Man 002.cbz": issueCbz(2, 4),
+    "Extras/001.jpg": strToU8("e1"),
+  });
+  const refused = await inspectComicContent(wrong, title, {
+    units: [1],
+    releaseName: "Y: The Last Man #1 (2002)",
+  });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason ?? "", /wrong issue/);
+});
