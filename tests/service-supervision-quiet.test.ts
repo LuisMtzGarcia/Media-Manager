@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -681,6 +682,88 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     // Resume after probation state exists falls back to full handling, not the fast path.
     assert.equal(raw.resumed.ok, true, String(raw.resumed.error ?? ""));
     assert.equal(raw.resumed.fast, false);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a pass resolves the currently pinned snapshot and hands over only after verifying it", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 4);
+  try {
+    const rootA = pinDeployment(fixture);
+    const deployB = join(fixture.repo, ".data", "deploy-next");
+    mkdirSync(deployB, { recursive: true });
+    cpSync(join(fixture.deploy, "scripts"), join(deployB, "scripts"), { recursive: true });
+    cpSync(join(fixture.deploy, "dist"), join(deployB, "dist"), { recursive: true });
+    mkdirSync(join(deployB, "migrations"), { recursive: true });
+    linkSync(join(fixture.repo, ".env"), join(deployB, ".env"));
+    symlinkSync(toolsRoot, join(deployB, ".tools"), "junction");
+    symlinkSync(join(fixture.repo, ".runtime"), join(deployB, ".runtime"), "junction");
+    const atomics = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(atomics, 0, 0, 1100);
+    const rootB = pinDeployment({ ...fixture, deploy: deployB });
+    assert.notEqual(rootA.toLowerCase(), rootB.toLowerCase());
+    const script = `${driverPrefix()}
+$rootA=${psQuote(rootA)}
+$rootB=${psQuote(rootB)}
+$resolved=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $rootA
+$captured=[ordered]@{ called=$false; pwsh=$null; script=$null; target=$null; args=@() }
+$handover=Invoke-ServiceSupervisionHandover -RequestedRoot $rootA -PinnedRoot $rootB -Options @{ IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 } -Adapters @{
+  InvokePinnedSupervisor={ param($pwshPath,$scriptPath,$targetRoot,$argumentList)
+    $captured.called=$true; $captured.pwsh=$pwshPath; $captured.script=$scriptPath; $captured.target=$targetRoot; $captured.args=@($argumentList)
+    return 0
+  }.GetNewClosure()
+}
+$refused=$null; $refusedCalled=$false; $resolverRefused=$null
+[IO.File]::AppendAllText((Join-Path $rootB 'dist\\packages\\core\\f0.js'), "// tampered\`n")
+try{
+  $null=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $rootA
+}catch{ $resolverRefused=[string]$_.Exception.Message }
+try{
+  $null=Invoke-ServiceSupervisionHandover -RequestedRoot $rootA -PinnedRoot $rootB -Adapters @{
+    InvokePinnedSupervisor={ param($pwshPath,$scriptPath,$targetRoot,$argumentList) $script:refusedCalled=$true; return 0 }.GetNewClosure()
+  }
+}catch{ $refused=[string]$_.Exception.Message }
+$out=[ordered]@{
+  resolved=$resolved
+  handed=[bool]$handover.HandedOver
+  exitCode=[int]$handover.ExitCode
+  target=[string]$handover.TargetRoot
+  script=[string]$handover.ScriptPath
+  called=[bool]$captured.called
+  args=@($captured.args)
+  refused=$refused
+  refusedCalled=$refusedCalled
+  resolverRefused=$resolverRefused
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const raw = runPowerShellJson<{
+      resolved: string;
+      handed: boolean;
+      exitCode: number;
+      target: string;
+      script: string;
+      called: boolean;
+      args: string[];
+      refused: string | null;
+      refusedCalled: boolean;
+      resolverRefused: string | null;
+    }>(script);
+    assert.equal(raw.resolved.toLowerCase(), rootB.toLowerCase());
+    assert.equal(raw.handed, true);
+    assert.equal(raw.exitCode, 0);
+    assert.equal(raw.target.toLowerCase(), rootB.toLowerCase());
+    assert.equal(raw.script.toLowerCase(), join(rootB, "scripts", "service-supervisor.ps1").toLowerCase());
+    assert.equal(raw.called, true);
+    assert.ok(raw.args.includes("-DeploymentRoot"));
+    assert.ok(raw.args.includes(rootB));
+    assert.ok(raw.args.includes("-Run"));
+    assert.match(String(raw.refused ?? ""), /checksum changed|size changed/i);
+    assert.equal(raw.refusedCalled, false);
+    assert.match(String(raw.resolverRefused ?? ""), /not verified/i);
   } finally {
     fixture.cleanup();
   }

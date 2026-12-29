@@ -3083,6 +3083,133 @@ function Invoke-ServiceSupervisionCheckStart {
     return [pscustomobject]@{ Status=$status; Checks=@($checks.ToArray()); Failures=@($failures.ToArray()); Ignored=@($ignored.ToArray()); DeploymentRoot=$root }
 }
 
+function Resolve-ServiceSupervisionPinnedRoot {
+    param(
+        [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
+        [hashtable]$Adapters=@{}
+    )
+    $resolve=Get-RecoveryAdapter $Adapters 'ResolvePinnedSnapshot' {
+        param($rootPath)
+        $requested=Get-RecoveryCanonicalPathOrFull $rootPath
+        $resourceRoot=$requested
+        try{$resourceRoot=Get-ServiceSupervisionResourceRoot -DeploymentRoot $requested}catch{$resourceRoot=$requested}
+        $runtimeRoot=$null
+        try{$runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $resourceRoot}catch{$runtimeRoot=$null}
+        if([string]::IsNullOrWhiteSpace([string]$runtimeRoot) -or -not (Test-Path -LiteralPath $runtimeRoot -PathType Container)){return $requested}
+        $manifestFiles=@(Get-ChildItem -LiteralPath $runtimeRoot -Filter 'service-supervision.deployment.*.json' -File -Force -ErrorAction SilentlyContinue)
+        $entries=@()
+        foreach($manifestFile in $manifestFiles){
+            $raw=$null
+            try{$raw=[IO.File]::ReadAllText($manifestFile.FullName)}catch{continue}
+            $parsed=$null
+            try{$parsed=ConvertFrom-Json -InputObject $raw -ErrorAction Stop}catch{continue}
+            if($null -eq $parsed){continue}
+            if([string](Get-RecoveryField $parsed 'schema') -cne 'media-manager-service-supervision-deployment-v1'){continue}
+            $candidateRaw=[string](Get-RecoveryField $parsed 'deploymentRoot')
+            if([string]::IsNullOrWhiteSpace($candidateRaw)){continue}
+            try{$candidateCanonical=Get-RecoveryCanonicalPath -Path $candidateRaw}catch{continue}
+            $isSnapshot=$false
+            $isRoot=$false
+            if(Test-RecoveryPathEqual $candidateCanonical $resourceRoot){$isRoot=$true}
+            elseif($candidateCanonical.StartsWith(($resourceRoot+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase) -or $candidateCanonical.StartsWith(($resourceRoot+'/'),[StringComparison]::OrdinalIgnoreCase)){
+                $relative=$candidateCanonical.Substring($resourceRoot.Length).TrimStart([char[]]@('\','/'))
+                $segments=$relative.Replace('\','/').Split('/')
+                if($segments.Length -eq 2 -and $segments[0] -ieq '.data' -and $segments[1] -match '^deploy-'){$isSnapshot=$true}
+            }
+            if(-not ($isSnapshot -or $isRoot)){continue}
+            $pinnedAt=[int64]0
+            $pinnedRaw=Get-RecoveryField $parsed 'pinnedAtEpochSeconds'
+            if($null -ne $pinnedRaw){try{$pinnedAt=[int64]$pinnedRaw}catch{$pinnedAt=0}}
+            $validated=$null
+            $validationError=$null
+            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
+            $entries+=[pscustomobject]@{ Root=$candidateCanonical; PinnedAt=$pinnedAt; IsSnapshot=$isSnapshot; Valid=($null -ne $validated -and -not [string]::IsNullOrWhiteSpace([string]$validated)); Error=$validationError }
+        }
+        $snapshots=@($entries | Where-Object { $_.IsSnapshot })
+        if($snapshots.Count -gt 0){
+            $maxPinned=($snapshots | Measure-Object -Property PinnedAt -Maximum).Maximum
+            $newest=@($snapshots | Where-Object { [int64]$_.PinnedAt -eq [int64]$maxPinned })
+            $invalid=@($newest | Where-Object { -not $_.Valid })
+            if($invalid.Count -gt 0){
+                $reason=[string]$invalid[0].Error
+                if([string]::IsNullOrWhiteSpace($reason)){$reason='deployment verification failed'}
+                throw ("Currently pinned snapshot is not verified: "+$invalid[0].Root+" ("+$reason+")")
+            }
+            $chosen=$newest | Sort-Object Root | Select-Object -First 1
+            return [string]$chosen.Root
+        }
+        $rootEntries=@($entries | Where-Object { $_.IsRoot })
+        if($rootEntries.Count -gt 0){
+            $invalid=@($rootEntries | Where-Object { -not $_.Valid })
+            if($invalid.Count -gt 0){
+                $reason=[string]$invalid[0].Error
+                if([string]::IsNullOrWhiteSpace($reason)){$reason='deployment verification failed'}
+                throw ("Pinned root deployment is not verified: "+$invalid[0].Root+" ("+$reason+")")
+            }
+            return [string]$rootEntries[0].Root
+        }
+        return $requested
+    }
+    $resolved=[string](& $resolve $DeploymentRoot)
+    if([string]::IsNullOrWhiteSpace($resolved)){throw 'Currently pinned deployment root is unavailable'}
+    return $resolved
+}
+
+function Invoke-ServiceSupervisionHandover {
+    param(
+        [Parameter(Mandatory=$true)][string]$RequestedRoot,
+        [Parameter(Mandatory=$true)][string]$PinnedRoot,
+        [hashtable]$Options=@{},
+        [hashtable]$Adapters=@{}
+    )
+    $target=Assert-ServiceSupervisionDeployment -DeploymentRoot $PinnedRoot -Adapters $Adapters
+    $targetRoot=[string]$target.DeploymentRoot
+    $targetConfig=$target.Configuration
+    if(-not (Test-Path -LiteralPath $targetConfig.PowerShellPath -PathType Leaf)){throw "Pinned snapshot bundled PowerShell is missing: $($targetConfig.PowerShellPath)"}
+    if(-not (Test-Path -LiteralPath $targetConfig.ScriptPath -PathType Leaf)){throw "Pinned snapshot supervisor script is missing: $($targetConfig.ScriptPath)"}
+    $interval=Get-RecoveryField $Options 'IntervalMinutes'
+    if($null -eq $interval){$interval=5}
+    $waitVolume=Get-RecoveryField $Options 'WaitForVolumeSeconds'
+    if($null -eq $waitVolume){$waitVolume=0}
+    $cooldown=Get-RecoveryField $Options 'CooldownSeconds'
+    if($null -eq $cooldown){$cooldown=120}
+    $maxCooldown=Get-RecoveryField $Options 'MaxCooldownSeconds'
+    if($null -eq $maxCooldown){$maxCooldown=1800}
+    $lockTimeout=Get-RecoveryField $Options 'StartupLockTimeoutMilliseconds'
+    if($null -eq $lockTimeout){$lockTimeout=1000}
+    $probation=Get-RecoveryField $Options 'ProbationSeconds'
+    if($null -eq $probation){$probation=60}
+    $arguments=@(
+        '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+        '-File',$targetConfig.ScriptPath,
+        '-DeploymentRoot',$targetRoot,
+        '-Run',
+        '-IntervalMinutes',[string][int]$interval,
+        '-WaitForVolumeSeconds',[string][int]$waitVolume,
+        '-CooldownSeconds',[string][int]$cooldown,
+        '-MaxCooldownSeconds',[string][int]$maxCooldown,
+        '-StartupLockTimeoutMilliseconds',[string][int]$lockTimeout,
+        '-ProbationSeconds',[string][int]$probation
+    )
+    $invoke=Get-RecoveryAdapter $Adapters 'InvokePinnedSupervisor' {
+        param($pwshPath,$scriptPath,$targetRootPath,$argumentList)
+        & $pwshPath @argumentList
+        $code=0
+        if($null -ne $LASTEXITCODE){$code=[int]$LASTEXITCODE}
+        return $code
+    }
+    $exitCode=[int](& $invoke $targetConfig.PowerShellPath $targetConfig.ScriptPath $targetRoot $arguments)
+    return [pscustomobject]@{
+        HandedOver=$true
+        RequestedRoot=$RequestedRoot
+        TargetRoot=$targetRoot
+        PowerShellPath=$targetConfig.PowerShellPath
+        ScriptPath=$targetConfig.ScriptPath
+        Arguments=$arguments
+        ExitCode=$exitCode
+    }
+}
+
 function Invoke-ServiceSupervisionMain {
     param(
         [switch]$Install,
@@ -3201,6 +3328,22 @@ function Invoke-ServiceSupervisionMain {
         try{
             Set-Location $DeploymentRoot
             $null=Set-ServiceSupervisionLowPriority
+            if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
+                if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
+                    $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
+                        IntervalMinutes=$IntervalMinutes
+                        WaitForVolumeSeconds=$WaitForVolumeSeconds
+                        CooldownSeconds=$CooldownSeconds
+                        MaxCooldownSeconds=$MaxCooldownSeconds
+                        StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
+                        ProbationSeconds=$ProbationSeconds
+                    }
+                    $runStopwatch.Stop()
+                    if([int]$handover.ExitCode -eq 0){return}
+                    exit ([int]$handover.ExitCode)
+                }
+            }
             $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
             $runStatus=[string]$result.Status
             if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}

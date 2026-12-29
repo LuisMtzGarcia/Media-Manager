@@ -583,13 +583,19 @@ start services and does not need `PROWLARR_KEY`.
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+# If the owner approved periodic supervision, update the one task to the new
+# snapshot NOW, while supervision is still paused and BEFORE -Resume:
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
 ```
 Pass condition after each command: pin exits `0` and prints `Service
 supervision deployment pinned: <NewDeploy> (<N> files, <M> compiled; <manifest
-path>)`; `-Status` exits `0` and shows `Paused: True` (the task may be absent or
-not registered; that is expected because the periodic task is optional);
-resolver exits `0` and prints `$NewDeploy`. Do not run `-Install` here unless
-the owner approves the optional task in 5.6.
+path>)`; `-Status` exits `0` and shows `Paused: True`; resolver exits `0` and
+prints `$NewDeploy`; when approved, `-Install` exits `0` and prints `Installed`
+or `Updated` (existing task from the old snapshot is recognized as owned and
+re-pointed to `$NewDeploy` while paused). Do not resume until the task points
+at `$NewDeploy`; a task still pointing at an old snapshot hands over only to
+the verified currently pinned snapshot or refuses and records why, never
+starting the old version.
 
 ### 5.5 Resume and start the new API and worker
 
@@ -690,11 +696,15 @@ Never write a PID file from an unverified PID.
 ### 5.6 Optional: install periodic supervision task (only after owner agrees)
 
 The cutover above does not require the scheduled task. Without it, API/worker
-(and configured web chat) are not restarted automatically after a crash; the
-sign-in task only runs at logon. The supervisor manages web chat only when
-`WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web chat
-server; a web-chat crash loop backs off without blocking API/worker. Install
-the periodic task only after the owner explicitly agrees. The task action is
+(and configured web chat) are not restarted automatically after a crash.
+Owner design decision: the one periodic task does everything, including the
+start after sign-in; the separate sign-in task `MediaManager.UnattendedStartup`
+is not installed (leave `scripts/unattended-startup.ps1` working for manual
+use only). The supervisor manages web chat only when `WEB_CHAT_ORIGIN` is
+configured and the pinned snapshot includes the web chat server; a web-chat
+crash loop backs off without blocking API/worker. The periodic task must be
+installed/updated in 5.4 before `-Resume`; do not resume cutover with a task
+pointing at the old snapshot. The task action is
 windowless (`conhost.exe --headless "<pwsh>" ... -File "<script>" -Run`), runs
 every 5 minutes with a 10-minute execution limit, per-user `Interactive`/
 `Limited` principal (not elevated), `MultipleInstances: IgnoreNew` and Task
