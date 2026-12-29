@@ -537,3 +537,57 @@ test("series volume numbers are kept, shown and never merged", () => {
   if (one.kind === "exact") assert.match(one.listing.format ?? "", /Vol\. 2/);
   assert.equal(classifyIntake([hit(v2Name), hit(v3Name)], "Batman", { kind: "comic" }).kind, "unsure");
 });
+
+test("odd listing names, one-word and numeric titles stay safe", () => {
+  const dash = "\u2013";
+  assert.equal(
+    classifyIntake([hit(`S #1 ${dash} 3 (2020)`)], "S", { kind: "comic" }).kind,
+    "exact",
+  );
+  assert.equal(
+    classifyIntake([hit(`Marvel 1602 #1 ${dash} 5 (2004)`)], "Marvel 1602", { kind: "comic" }).kind,
+    "exact",
+  );
+  const strippedNumber = classifyIntake(
+    [hit(`Marvel 1602 #1 ${dash} 5 (2004)`)],
+    "1602",
+    { kind: "comic" },
+  );
+  assert.notEqual(strippedNumber.kind, "exact");
+  assert.equal(strippedNumber.kind, "unsure");
+  assert.equal(
+    classifyIntake([hit(`300 #1 ${dash} 5 (1998)`)], "300", { kind: "comic" }).kind,
+    "exact",
+  );
+
+  const scope = { kind: "comic", year: 2011, issueFrom: 1, issueTo: 5 };
+  const numericVolumes = classifyIntake(
+    [
+      hit(`Batman Vol. 2 #1 ${dash} 5 (2011)`),
+      hit(`Batman Vol. 20 #1 ${dash} 5 (2011)`),
+    ],
+    "Batman",
+    scope,
+  );
+  assert.equal(numericVolumes.kind, "unsure");
+  if (numericVolumes.kind === "unsure") {
+    assert.equal(numericVolumes.choices.length, 2);
+    assert.match(numericVolumes.choices[0]?.format ?? "", /Vol\. 2 /);
+    assert.match(numericVolumes.choices[1]?.format ?? "", /Vol\. 20 /);
+  }
+
+  const hostileName = "Batman Vol. 2 #1 \u2013 5 \u0000 <script>alert(1)</script>";
+  const hostile = parseListingName(hit(hostileName));
+  assert.ok(hostile);
+  assert.equal(hostile?.yearStated, false);
+  assert.equal(hostile?.series, "Batman");
+  assert.equal(hostile?.seriesVolume, 2);
+  const hostileResult = classifyIntake([hit(hostileName)], "Batman", { kind: "comic" });
+  assert.notEqual(hostileResult.kind, "exact");
+  assert.equal(hostileResult.kind, "unsure");
+
+  const longName = parseListingName(hit(`Batman Vol. 2 #1 ${dash} 5 (2011) ` + "x".repeat(500)));
+  assert.ok(longName);
+  assert.equal(longName?.series, "Batman");
+  assert.equal(longName?.seriesVolume, 2);
+});
