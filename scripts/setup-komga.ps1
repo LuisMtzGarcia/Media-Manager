@@ -8,9 +8,9 @@ Assert-RecoveryRehearsalUnsupported -Script 'setup-komga.ps1' -Reason 'it uses l
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $javaPath=Join-Path $PWD '.tools\java\bin\java.exe'
 if(!(Test-Path -LiteralPath $javaPath -PathType Leaf)){throw 'Unexpected server'}
-$javaPath=(Resolve-Path -LiteralPath $javaPath).Path
+$javaPath=Get-RecoveryCanonicalPathOrFull $javaPath
 $relayNode=Join-Path $PWD '.tools\node-v24.24.0-win-x64\node.exe'
-if(Test-Path -LiteralPath $relayNode -PathType Leaf){$relayNode=(Resolve-Path -LiteralPath $relayNode).Path}
+if(Test-Path -LiteralPath $relayNode -PathType Leaf){$relayNode=Get-RecoveryCanonicalPathOrFull $relayNode}
 $adapters=New-KomgaListenerAdapters -GetAllListeners ${function:Get-RecoveryNativeListeners} -GetProcess ${function:Get-RecoveryNativeProcessInfo} -ExpectedNodePath $relayNode
 try{
     $null=Assert-RecoveryServiceListener -Name 'Komga' -Port 25601 -PidFile (Join-Path $PWD '.runtime\komga.pid') -ExpectedPath $javaPath -RequiredTokens @('komga.jar','--server.port=25601') -Adapters $adapters -RequirePidMatch

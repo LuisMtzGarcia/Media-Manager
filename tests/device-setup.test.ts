@@ -1,14 +1,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const deviceSetupPath = resolve(projectRoot, "scripts/device-setup.ps1");
 const recoveryPath = resolve(projectRoot, "scripts/service-recovery.ps1");
+const detachedLaunchPath = resolve(projectRoot, "scripts/detached-launch.ps1");
 const komgaPath = resolve(projectRoot, "scripts/komga.ps1");
 const setupKomgaPath = resolve(projectRoot, "scripts/setup-komga.ps1");
+const setupJellyfinPath = resolve(projectRoot, "scripts/setup-jellyfin.ps1");
+const jellyfinPath = resolve(projectRoot, "scripts/jellyfin.ps1");
 const startPath = resolve(projectRoot, "scripts/start.ps1");
 const cmdPath = resolve(projectRoot, "Device Setup.cmd");
 
@@ -137,6 +151,45 @@ const syntheticPidPath =
   process.platform === "win32"
     ? "C:\\__mm_device_setup_memory__\\komga.pid"
     : "/__mm_device_setup_memory__/komga.pid";
+
+test("setup scripts canonicalize tool paths through a junction", () => {
+  const setupKomga = readFileSync(setupKomgaPath, "utf8");
+  const setupJellyfin = readFileSync(setupJellyfinPath, "utf8");
+  assert.match(setupKomga, /Get-RecoveryCanonicalPathOrFull \$javaPath/);
+  assert.match(setupKomga, /Get-RecoveryCanonicalPathOrFull \$relayNode/);
+  assert.match(setupJellyfin, /Get-RecoveryCanonicalPathOrFull \$jellyfinPath/);
+  assert.doesNotMatch(setupKomga, /Resolve-Path/);
+  assert.doesNotMatch(setupJellyfin, /Resolve-Path/);
+
+  const base = mkdtempSync(join(tmpdir(), "mm-setup-junction-"));
+  try {
+    const realTools = join(base, "real-tools");
+    const realJava = join(realTools, "java", "bin", "java.exe");
+    mkdirSync(join(realTools, "java", "bin"), { recursive: true });
+    writeFileSync(realJava, "");
+    const repo = join(base, "repo");
+    mkdirSync(repo, { recursive: true });
+    symlinkSync(realTools, join(repo, ".tools"), "junction");
+    const junctionJava = join(repo, ".tools", "java", "bin", "java.exe");
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      `. ${psQuote(recoveryPath)}`,
+      `$junctionJava=${psQuote(junctionJava)}`,
+      "$canonical=Get-RecoveryCanonicalPathOrFull $junctionJava",
+      "$resolved=(Resolve-Path -LiteralPath $junctionJava).Path",
+      "$out=[ordered]@{ canonical=$canonical; resolved=$resolved }",
+      "Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))",
+    ].join("\n");
+    const output = JSON.parse(runPowerShell(shells[0], script)) as {
+      canonical: string;
+      resolved: string;
+    };
+    assert.equal(output.canonical.toLowerCase(), realpathSync.native(realJava).toLowerCase());
+    assert.notEqual(output.resolved.toLowerCase(), output.canonical.toLowerCase());
+  } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
 
 test("launcher files exist and production scripts stay wired to the shared relay filter", () => {
   assert.equal(existsSync(cmdPath), true);
