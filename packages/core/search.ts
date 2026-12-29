@@ -791,6 +791,51 @@ export class Searches {
       if (!current) return false;
       const requested = sortedUnits(s.requested ?? s.units);
       const remaining = sortedUnits(s.units);
+      let evidenceNames: string[] = [];
+      try {
+        const evidenceRows = (
+          await db.query(
+            `select release->>'name' as name from discoveries
+             where request=$1 and attempt=$2 and release->>'name' is not null
+             order by priority,key limit 500`,
+            [s.request, attempt],
+          )
+        ).rows as { name?: unknown }[];
+        evidenceNames = evidenceRows
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean);
+      } catch {
+        evidenceNames = [];
+      }
+      let evidenceTitleYears: number[] = [];
+      try {
+        const titleRows = (
+          await db.query(
+            `select data->>'year' as year from titles
+             where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
+               and (lower(data->>'name')=lower($1)
+                 or exists(
+                   select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                   where lower(a)=lower($1)
+                 ))
+             limit 100`,
+            [s.data.name, s.data.id],
+          )
+        ).rows as { year?: unknown }[];
+        evidenceTitleYears = titleRows
+          .map((row) => Number(row.year))
+          .filter((year) => Number.isSafeInteger(year) && year > 0);
+      } catch {
+        evidenceTitleYears = [];
+      }
+      const effectiveContext: ComicListingFitContext = {
+        otherListings: evidenceNames.length
+          ? evidenceNames
+          : (fitContext?.otherListings ?? []),
+        otherRunYears: evidenceTitleYears.length
+          ? evidenceTitleYears
+          : (fitContext?.otherRunYears ?? []),
+      };
       const chosen = await this.chosenListings(s.request, db);
       let approvedKeys: string[] = [];
       if (chosen.length) {
@@ -806,7 +851,7 @@ export class Searches {
             chosenPlan(s, row.release) ??
             bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return false;
-          const fit = comicListingFit(s.data, row.release, requested, fitContext);
+          const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           if (!fit.workMatch || !fit.yearOk) return false;
           let listingCoverage = sortedUnits(fitCoverage(fit, requested));
           if (!listingCoverage.length) {
@@ -853,7 +898,7 @@ export class Searches {
           if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
           const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return;
-          const fit = comicListingFit(s.data, row.release, requested, fitContext);
+          const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           if (!fit.workMatch || !fit.yearOk || !fit.autoSafe) return;
           if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
           const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
@@ -872,18 +917,18 @@ export class Searches {
         );
         const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
         if (completeOffer?.plan.complete) {
-          const fit = comicListingFit(s.data, current.release, requested, fitContext);
+          const fit = comicListingFit(s.data, current.release, requested, effectiveContext);
           if (!fit.workMatch || !fit.yearOk || !fit.full || !fit.autoSafe) return false;
           approvedKeys = [discoveryKey];
         } else if (single) {
-          const currentFit = comicListingFit(s.data, current.release, requested, fitContext);
+          const currentFit = comicListingFit(s.data, current.release, requested, effectiveContext);
           if (!currentFit.workMatch || !currentFit.yearOk || !currentFit.autoSafe) return false;
           for (const other of rows) {
             if (other.key === discoveryKey) continue;
             if (!storedSeedsConfirmed(other.release)) continue;
             const otherOffer = bookOfferForUnits(s, other.release, other.decision, !!other.pack);
             if (!otherOffer) continue;
-            const fit = comicListingFit(s.data, other.release, requested, fitContext);
+            const fit = comicListingFit(s.data, other.release, requested, effectiveContext);
             if (
               !fit.workMatch ||
               !fit.yearOk ||
@@ -920,7 +965,7 @@ export class Searches {
             if (!storedSeedsConfirmed(row.release)) continue;
             const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
             if (!offer) continue;
-            const fit = comicListingFit(s.data, row.release, requested, fitContext);
+            const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
             if (
               !fit.workMatch ||
               !fit.yearOk ||
@@ -1178,10 +1223,30 @@ export class Searches {
       }
     }
     const fitRequestUnits = sortedUnits(s.requested ?? s.units);
+    let allDiscoveryNames: string[] = [];
+    if (s.data.kind === "comic") {
+      try {
+        const evidenceRows = (
+          await this.state.pool.query(
+            `select release->>'name' as name from discoveries
+             where request=$1 and attempt=$2 and release->>'name' is not null
+             order by priority,key limit 500`,
+            [s.request, s.attempt],
+          )
+        ).rows as { name?: unknown }[];
+        allDiscoveryNames = evidenceRows
+          .map((row) => (typeof row.name === "string" ? row.name : ""))
+          .filter(Boolean);
+      } catch {
+        allDiscoveryNames = [];
+      }
+    }
     const fitContext: ComicListingFitContext | undefined =
       s.data.kind === "comic"
         ? {
-            otherListings: choices.map((r) => ({ name: r.release.name })),
+            otherListings: allDiscoveryNames.length
+              ? allDiscoveryNames
+              : choices.map((r) => ({ name: r.release.name })),
             otherRunYears: await this.otherComicRunYears(s.data),
           }
         : undefined;

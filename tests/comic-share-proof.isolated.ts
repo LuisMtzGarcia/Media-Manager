@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -843,7 +843,7 @@ test("another run evidence blocks yearless or later edition auto-start and prefe
         [request],
       )
     ).rows as { name: string }[];
-    return { row, accepted, jobs };
+    return { request, row, accepted, jobs };
   };
   const hawkeye = {
     id: "comic:hawkeye-2012",
@@ -854,8 +854,9 @@ test("another run evidence blocks yearless or later edition auto-start and prefe
     finished: true,
     released: 22,
   };
+  const hawkeyeUnits = Array.from({ length: 22 }, (_, i) => i + 1);
   await withSchema(async (state) => {
-    const result = await run(state, hawkeye, [1, 2, 3], [
+    const result = await run(state, hawkeye, hawkeyeUnits, [
       listing("Hawkeye #1-22 (2012-2015)", "/other-comics/hawkeye-2012/"),
       listing("Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"),
       listing("Hawkeye #1-22", "/other-comics/hawkeye-yearless/"),
@@ -863,15 +864,48 @@ test("another run evidence blocks yearless or later edition auto-start and prefe
     assert.equal(result.row.phase, "transferring");
     assert.equal(result.accepted.length, 1);
     assert.equal(result.accepted[0]?.name, "Hawkeye #1-22 (2012-2015)");
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discoveries where request=$1 and decision->>'outcome'='reject' and release->>'name' like '%2016%'",
+        [result.request],
+      ),
+      1,
+    );
   });
   await withSchema(async (state) => {
-    const result = await run(state, hawkeye, [1, 2, 3], [
+    const result = await run(state, hawkeye, hawkeyeUnits, [
       listing("Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"),
       listing("Hawkeye #1-22", "/other-comics/hawkeye-yearless/"),
     ]);
     assert.equal(result.row.phase, "review");
     assert.equal(result.accepted.length, 0);
     assert.match(result.row.summary, /Automatic approval skipped/);
+  });
+  await withSchema(async (state) => {
+    await insertTitle(state, {
+      id: "comic:hawkeye-2016-db",
+      name: "Hawkeye",
+      year: 2016,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 16,
+    });
+    const result = await run(state, hawkeye, hawkeyeUnits, [
+      listing("Hawkeye #1-22", "/other-comics/hawkeye-yearless/"),
+    ]);
+    assert.equal(result.row.phase, "review");
+    assert.equal(result.accepted.length, 0);
+  });
+  await withSchema(async (state) => {
+    const result = await run(state, hawkeye, hawkeyeUnits, [
+      listing("Hawkeye #1-21 (2012)", "/other-comics/hawkeye-1-21/"),
+      listing("Hawkeye #1-22 (2012-2015)", "/other-comics/hawkeye-2012/"),
+    ]);
+    assert.equal(result.row.phase, "transferring");
+    assert.equal(result.accepted.length, 1);
+    assert.equal(result.accepted[0]?.name, "Hawkeye #1-22 (2012-2015)");
   });
   await withSchema(async (state) => {
     const vader = {
