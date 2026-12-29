@@ -238,8 +238,9 @@ test("title-only comic consume records intake and announces discovery, no downlo
     assert.ok(
       sends.some(
         (s) =>
-          /No reliable match/.test(s.body) &&
-          /Discovery started; no download authorized yet\./.test(s.body),
+          /^Looking for "Harbor Signal"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/.test(
+            s.body,
+          ) && !/No reliable match/.test(s.body),
       ),
       JSON.stringify(sends),
     );

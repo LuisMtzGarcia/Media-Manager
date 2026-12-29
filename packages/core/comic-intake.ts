@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { legacyNormalize, normalize, parse, type Title } from "./catalog";
+import { cleanComicTitle, extractCreator } from "./comic-requests";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
 import { assetSummary, nextStep, scheduleUnits } from "./releases";
@@ -48,12 +49,14 @@ export function parseComicRequest(text: string): { title: string; scope: Record<
         text.match(/#\s*(\d+(?:\.\d+)?)(?!\d|\.\d|[A-Za-z])/));
   const single = singleToken?.[1];
   const season = text.match(/\bseason\s+(\d+)\b/i)?.[1];
-  const title = (p.query || "")
-    .replace(/#\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]*)?/gi, "")
-    .replace(/\b(?:issues?|season)\s*#?\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+)?/gi, "")
-    .replace(/\s+((?:18|19|20)\d{2})\s*$/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const title = cleanComicTitle(
+    (p.query || "")
+      .replace(/#\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]*)?/gi, "")
+      .replace(/\b(?:issues?|season)\s*#?\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+)?/gi, "")
+      .replace(/\s+((?:18|19|20)\d{2})\s*$/g, "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
   // One title with one issue or range. Anything left after that token (#2, #3,
   // #2-4 and #7, #1-5 plus Annual 2001) would be dropped silently, so ask instead.
   const token = range ?? singleToken;
@@ -73,11 +76,13 @@ export function parseComicRequest(text: string): { title: string; scope: Record<
         : /[\p{L}\p{N}#]/u.test(rest)
           ? "extra"
           : undefined;
+  const creator = extractCreator(text);
   return {
     title,
     scope: {
       kind: "comic",
       ...(p.year !== undefined ? { year: p.year } : {}),
+      ...(creator ? { creator } : {}),
       ...(invalid ? { invalid } : {}),
       ...(range && !invalid ? { issueFrom: Number(range[1]), issueTo: Number(range[2]) } : {}),
       ...(single && !invalid ? { issue: Number(single) } : {}),
@@ -117,10 +122,21 @@ export async function recordComicIntake(
     `comic-intake:${actor}:${normalized}:${scopeHash}`,
   ]);
   const current = await db.query(
-    "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+    "select id,state,expires<=now() expired from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 for update",
     [actor, normalized, scopeHash],
   );
-  if (current.rowCount) return false;
+  if (current.rowCount) {
+    const row = current.rows[0] as { id: number | string; state?: string; expired?: boolean };
+    if (row.state === "failed" || row.expired === true) {
+      await db.query(
+        "update comic_intakes set title_text=$2,scope=$3::jsonb,state='pending',classification=null,request=null,attempts=0,next_attempt=now(),last_error=null,lease_token=null,lease_until=null,expires=now()+interval '30 days',created=now(),updated=now() where id=$1",
+        [row.id, title, scopeJson],
+      );
+      await db.query("delete from comic_intake_questions where intake_id=$1", [row.id]);
+      return true;
+    }
+    return false;
+  }
   const legacy = await db.query(
     "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 and scope=$4::jsonb for update",
     [actor, legacyNormalize(title), legacyIntakeKey(title, scope), scopeJson],

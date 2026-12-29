@@ -303,6 +303,7 @@ class ResolverState {
     normalized: string;
     scope: Record<string, unknown>;
     scope_hash: string;
+    state: string;
   }[] = [];
   private next = 0;
   readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
@@ -370,7 +371,27 @@ class ResolverState {
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 1);
     if (
       sql.startsWith(
-        "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+        "select id,title_text,scope,state,normalized from comic_intakes where actor=$1 and state in",
+      )
+    ) {
+      const rows = this.intakes
+        .filter(
+          (r) =>
+            r.actor === String(params[0]) &&
+            ["pending", "running", "ambiguous"].includes(r.state),
+        )
+        .map((r) => ({
+          id: r.id,
+          title_text: r.title_text,
+          scope: r.scope,
+          state: r.state,
+          normalized: r.normalized,
+        }));
+      return ok(rows);
+    }
+    if (
+      sql.startsWith(
+        "select id,state,expires<=now() expired from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
       )
     ) {
       const row = this.intakes.find(
@@ -379,7 +400,22 @@ class ResolverState {
           r.normalized === String(params[1]) &&
           r.scope_hash === String(params[2]),
       );
-      return row ? ok([{ id: row.id }], 1) : ok([], 0);
+      return row ? ok([{ id: row.id, state: row.state, expired: false }], 1) : ok([], 0);
+    }
+    if (
+      sql.startsWith(
+        "select id,title_text,scope,state from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+      )
+    ) {
+      const row = this.intakes.find(
+        (r) =>
+          r.actor === String(params[0]) &&
+          r.normalized === String(params[1]) &&
+          r.scope_hash === String(params[2]),
+      );
+      return row
+        ? ok([{ id: row.id, title_text: row.title_text, scope: row.scope, state: row.state }], 1)
+        : ok([], 0);
     }
     if (
       sql.startsWith(
@@ -413,6 +449,7 @@ class ResolverState {
         normalized: String(params[2]),
         scope: JSON.parse(String(params[3])),
         scope_hash: String(params[4]),
+        state: "pending",
       });
       return ok([{ id: this.intakes.length }], 1);
     }
@@ -602,14 +639,12 @@ test("unresolved input keeps a usable clarification or retry path on every infer
   const offline = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => null,
   });
-  for (const [mid, text] of [
-    ["offline-1", "download zorblax movie"],
-    ["offline-2", "download zorblax comic"],
-  ]) {
-    const reply = await ask(offline, mid, text);
-    assert.match(reply.text, /No reliable match/);
-    assert.match(reply.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
-  }
+  const offlineMovie = await ask(offline, "offline-1", "download zorblax movie");
+  assert.match(offlineMovie.text, /No reliable match/);
+  assert.match(offlineMovie.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
+  const offlineComic = await ask(offline, "offline-2", "download zorblax comic");
+  assert.match(offlineComic.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(offlineComic.text, /No reliable match/);
 
   const throws = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => {
@@ -631,7 +666,7 @@ test("unresolved input keeps a usable clarification or retry path on every infer
     const invalid = new Requests(state as unknown as State, provider, undefined, {
       suggest: async () => bad as unknown as string,
     });
-    const reply = await ask(invalid, `bad-${index}`, "download zorblax manga");
+    const reply = await ask(invalid, `bad-${index}`, `download zorblax${index} manga`);
     assert.match(reply.text, /No reliable match/);
     assert.match(reply.text, /\/lookup/);
     assert.ok(!reply.text.includes("Did you mean"), `bad output leaked: ${String(bad)}`);
@@ -640,9 +675,10 @@ test("unresolved input keeps a usable clarification or retry path on every infer
   const unmatched = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => "Unknown Garbage",
   });
-  const clarified = await ask(unmatched, "unmatched-1", "download zorblax comic");
-  assert.match(clarified.text, /No reliable match\. Did you mean "Unknown Garbage"\?/);
-  assert.match(clarified.text, /\/lookup/);
+  const clarified = await ask(unmatched, "unmatched-1", "download zorblax unmatched comic");
+  assert.match(clarified.text, /^Looking for "zorblax unmatched"\. I'll start it/);
+  assert.doesNotMatch(clarified.text, /No reliable match/);
+  assert.doesNotMatch(clarified.text, /Unknown Garbage/);
 
   for (const [index, failure] of ["TMDB_CONFIG", "PROVIDER_DOWN"].entries()) {
     const outage = new Requests(
@@ -663,8 +699,9 @@ test("unresolved input keeps a usable clarification or retry path on every infer
       recovered.text,
       failure === "TMDB_CONFIG" ? /TMDB_CONFIG/ : /Metadata provider unavailable/,
     );
-    const fallback = await ask(outage, `outage-${index}-miss`, "download zorblax comic");
-    assert.match(fallback.text, /No reliable match/);
+    const fallback = await ask(outage, `outage-${index}-miss`, `download zorblax outage ${index} comic`);
+    assert.match(fallback.text, new RegExp(`^Looking for "zorblax outage ${index}"\\. I'll start it`));
+    assert.doesNotMatch(fallback.text, /No reliable match/);
   }
 });
 
@@ -681,8 +718,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
     "comic-miss-1",
     "download Harbor Signal comic #2-4",
   );
-  assert.match(first.text, /No reliable match/);
-  assert.match(first.text, /Discovery started; no download authorized yet\./);
+  assert.match(first.text, /^Looking for "Harbor Signal" #2-4\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(first.text, /No reliable match/);
   assert.equal(state.intakes.length, 1);
   assert.equal(state.intakes[0].title_text, "Harbor Signal");
   assert.equal(state.intakes[0].normalized, "harborsignal");
@@ -692,7 +729,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
     "comic-miss-2",
     "download Harbor Signal comic #2-4",
   );
-  assert.match(replay.text, /No reliable match/);
+  assert.match(replay.text, /Already looking for Harbor Signal #2-4/);
+  assert.doesNotMatch(replay.text, /No reliable match/);
   assert.doesNotMatch(replay.text, /Discovery started/);
   assert.equal(state.intakes.length, 1);
   const invalid = await requests.handle(
@@ -704,9 +742,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
   assert.doesNotMatch(invalid.text, /Discovery started/);
   assert.equal(state.intakes.length, 1);
   const plain = await requests.handle("telegram:42", "comic-plain-1", "download zorblax comic");
-  assert.match(plain.text, /No reliable match/);
-  assert.match(plain.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
-  assert.match(plain.text, /Discovery started; no download authorized yet\./);
+  assert.match(plain.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(plain.text, /No reliable match/);
   assert.equal(state.intakes.length, 2);
   assert.equal(state.intakes[1].title_text, "zorblax");
   assert.deepEqual(state.intakes[1].scope, { kind: "comic" });
