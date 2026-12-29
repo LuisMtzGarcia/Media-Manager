@@ -14,6 +14,7 @@ import { Storage } from "../packages/core/storage";
 import { bookPath } from "../packages/core/books";
 import { control } from "../packages/core/controls";
 import type { Title } from "../packages/core/catalog";
+import { parseListingName } from "../packages/core/comic-intake";
 
 async function withSchema<T>(
   fn: (state: State, reopen: () => Promise<State>) => Promise<T>,
@@ -937,4 +938,161 @@ test("another run evidence blocks yearless or later edition auto-start and prefe
     assert.equal(result.accepted.length, 1);
     assert.match(result.accepted[0]?.name ?? "", /Omnibus \(Fan Made\)/);
   });
+});
+
+test("single issue starts, volume-less finished TPB starts, and five queued chosen editions still start", async () => {
+  const bound = (jobs: Job[]): Transport => ({
+    async transfer(job) {
+      jobs.push(job);
+      return "bound";
+    },
+    async stop() {},
+  });
+  const one = async (
+    state: State,
+    title: Title,
+    units: number[],
+    hits: ReturnType<typeof listing>[],
+    chosen?: { name: string; year: number },
+  ) => {
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, units);
+    if (chosen) {
+      await state.pool.query(
+        "update requests set auto_approve=true,auto_approve_basis='comic_choice' where id=$1",
+        [request],
+      );
+      const parsed = parseListingName({
+        provider: "getcomics",
+        ref: hits[0]!.ref,
+        name: chosen.name,
+      });
+      const intake = (
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,last_error,request,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'ready','exact',null,$4,1,now(),now()+interval '30 days') returning id",
+          [title.name, title.name.toLowerCase().replace(/[^a-z0-9]/g, ""), "queued-" + crypto.randomUUID(), request],
+        )
+      ).rows[0].id as number;
+      await state.pool.query(
+        "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to,chosen) values($1,1,'getcomics',$2,$3,$4,$5,$6,null,null,null,null,true)",
+        [
+          intake,
+          chosen.name,
+          parsed?.series ?? title.name,
+          chosen.year,
+          hits[0]!.ref,
+          parsed?.kind === "range" || parsed?.kind === "single" ? parsed.kind : "edition",
+        ],
+      );
+    }
+    const jobs: Job[] = [];
+    const engine = new Searches(state, bound(jobs), discoveryFor(hits), async () => []);
+    await engine.run(request);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0] as { phase: string; summary: string };
+    const accepted = (
+      await state.pool.query(
+        "select release->>'name' as name from discoveries where request=$1 and accepted",
+        [request],
+      )
+    ).rows as { name: string }[];
+    return { row, accepted };
+  };
+  const hawkeye = {
+    id: "comic:hawkeye-single-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic" as const,
+    aliases: [],
+    finished: true,
+    released: 22,
+  };
+  await withSchema(async (state) => {
+    const result = await one(state, hawkeye, [1], [
+      listing("Hawkeye #1 (2012)", "/other-comics/hawkeye-1/"),
+    ]);
+    assert.equal(result.row.phase, "transferring");
+    assert.equal(result.accepted[0]?.name, "Hawkeye #1 (2012)");
+  });
+  await withSchema(async (state) => {
+    const result = await one(state, hawkeye, [1], [
+      listing("Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"),
+      listing("Hawkeye #1", "/other-comics/hawkeye-yearless/"),
+    ]);
+    assert.equal(result.row.phase, "review");
+    assert.equal(result.accepted.length, 0);
+  });
+  const miracle = {
+    id: "comic:mister-miracle-2017",
+    name: "Mister Miracle",
+    year: 2017,
+    kind: "comic" as const,
+    aliases: [],
+    finished: true,
+    released: 12,
+  };
+  await withSchema(async (state) => {
+    const result = await one(state, miracle, Array.from({ length: 12 }, (_, i) => i + 1), [
+      listing("Mister Miracle (TPB) (2019)", "/other-comics/miracle-tpb/"),
+    ]);
+    assert.equal(result.row.phase, "transferring");
+    assert.equal(result.accepted[0]?.name, "Mister Miracle (TPB) (2019)");
+  });
+  await withSchema(async (state) => {
+    const result = await one(state, miracle, Array.from({ length: 12 }, (_, i) => i + 1), [
+      listing("Mister Miracle (TPB) (2019)", "/other-comics/miracle-tpb/"),
+      listing("Mister Miracle Vol. 2 (TPB) (2020)", "/other-comics/miracle-v2/"),
+    ]);
+    assert.equal(result.row.phase, "review");
+    assert.equal(result.accepted.length, 0);
+  });
+  await withSchema(async (state) => {
+    const result = await one(state, miracle, Array.from({ length: 12 }, (_, i) => i + 1), [
+      listing("Mister Miracle Vol. 1 (TPB) (2019)", "/other-comics/miracle-v1/"),
+    ]);
+    assert.notEqual(result.row.phase, "transferring");
+    assert.equal(result.accepted.length, 0);
+  });
+  const queued: Array<[string, number, string]> = [
+    [
+      "Ultimate Fantastic Four Vol. 1 \u2013 11 (TPB)",
+      2005,
+      "Ultimate Fantastic Four Vol. 1 \u2013 11 (TPB) (2005-2009)",
+    ],
+    ["30 Days of Night (TPB)", 2002, "30 Days of Night (TPB) (2002)"],
+    [
+      "Young Avengers Ultimate Collection (TPB)",
+      2010,
+      "Young Avengers Ultimate Collection (TPB) (2010)",
+    ],
+    [
+      "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+      2021,
+      "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+    ],
+    ["Mister Miracle (TPB)", 2019, "Mister Miracle (TPB) (2019)"],
+  ];
+  for (const [name, year, listingName] of queued) {
+    await withSchema(async (state) => {
+      const title: Title = {
+        id: "comic:queued-" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        name,
+        year,
+        kind: "comic",
+        aliases: [],
+        finished: true,
+        released: 12,
+      };
+      const result = await one(
+        state,
+        title,
+        [1],
+        [listing(listingName, "/other-comics/queued/")],
+        { name: listingName, year },
+      );
+      assert.equal(result.row.phase, "transferring", name);
+      assert.equal(result.accepted[0]?.name, listingName, name);
+    });
+  }
 });

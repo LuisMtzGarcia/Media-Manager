@@ -43,7 +43,7 @@ const rows: Array<[Title, string, number[], Expect]> = [
   [T.zombies, "Marvel Zombies #1 (2015)", [1], "wrong-year"],
   [T.zombies2, "Marvel Zombies 2 #1 – 5 (2007)", [1, 2, 3], "accept"],
   [T.zombies2, "Marvel Zombies #1 – 5 (2006)", [1, 2, 3], "other-work"],
-  [T.thirty, "30 Days of Night (TPB) (2002)", [1, 2, 3], "no-cover"],
+  [T.thirty, "30 Days of Night (TPB) (2002)", [1, 2, 3], "accept"],
   [T.thirty, "30 Days of Night #1 – 12 (2002-2003)", [1, 2, 3], "accept"],
   [T.thirty, "30 Days of Night #1 (2013)", [1], "wrong-year"],
   [T.thirty, "30 Days of Night: Dark Days #1 (2003)", [1], "other-work"],

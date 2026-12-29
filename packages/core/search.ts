@@ -852,7 +852,6 @@ export class Searches {
             bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return false;
           const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
-          if (!fit.workMatch || !fit.yearOk) return false;
           let listingCoverage = sortedUnits(fitCoverage(fit, requested));
           if (!listingCoverage.length) {
             const parsedListing = parseListingName({

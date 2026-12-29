@@ -479,6 +479,8 @@ const COMIC_EDITION_WORD =
   /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[\s-]?made(?:\s+tpb)?|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|collects?|complete|extras?|bonus|edition|gn|graphic novels?|one-shot)\b/i;
 const COMIC_WHOLE_WORK_WORD =
   /\b(?:omnibus|compendium|complete collection|complete|collection|deluxe edition|hardcover|hc|gn|graphic novels?|one-shot)\b/i;
+const COMIC_VOLUME_LESS_WHOLE_WORD =
+  /\b(?:tpb|trade paperback|hardcover|hc|collection)\b/i;
 function multipleComicRuns(title: Title) {
   const names = new Set([title.name, ...title.aliases].map(normalize).filter(Boolean));
   return catalog.some(
@@ -514,7 +516,7 @@ function canonicalComicSeries(raw: string, keepEdition = false) {
   if (issueIndex >= 0) s = s.slice(0, issueIndex);
   if (!keepEdition)
     s = s
-      .replace(/\b(?:book|vol(?:ume)?)\s*#?\d+(?:\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\s*#?\d+)?\b/gi, " ")
+      .replace(/\b(?:book|vol(?:ume)?)\.?\s*#?\d+(?:\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\.?\s*#?\d+)?\b/gi, " ")
       .replace(
         /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[\s-]?made(?:\s+tpb)?|trade paperback|tpbs?|omnibus|compendium|deluxe edition|hardcover|hc|collection|collects?|complete|extras?|bonus|edition|digital|scan|scanned|cbz|cbr|zip|rar|repack|master edition|webrip)\b/gi,
         " ",
@@ -546,6 +548,7 @@ export type ComicListingFit = {
   single?: number;
   covered: number[];
   full: boolean;
+  volumeLessEdition: boolean;
   ambiguousRun: boolean;
   datedRightRun: boolean;
   autoSafe: boolean;
@@ -571,9 +574,11 @@ export function comicListingFit(
     .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
     .replace(/\b(?:cbz|cbr|zip|rar|7z)\b\s*$/i, "")
     .trim();
-  const aliases = [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]
-    .map(normalize)
-    .filter(Boolean);
+  const aliases = [
+    ...[title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])].map(normalize),
+    canonicalComicSeries(title.name, true),
+    canonicalComicSeries(title.name),
+  ].filter((alias, index, all) => !!alias && all.indexOf(alias) === index);
   const yearMatch = normalized.match(/\b((?:18|19|20)\d{2})\b/);
   const year = yearMatch ? Number(yearMatch[1]) : undefined;
   const rangeMatch =
@@ -584,9 +589,9 @@ export function comicListingFit(
     : (main.match(/#\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
       main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
   const volumeRange = main.match(
-    /\b(book|vol(?:ume)?)\s*#?0*(\d+)\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\s*#?0*(\d+)\b/i,
+    /\b(book|vol(?:ume)?)\.?\s*#?0*(\d+)\s*(?:-|~|to)\s*(?:book|vol(?:ume)?)?\.?\s*#?0*(\d+)\b/i,
   );
-  const volumeMarker = /\b(?:book|vol(?:ume)?)\s*#?\d/i.test(main) || !!volumeRange;
+  const volumeMarker = /\b(?:book|vol(?:ume)?)\.?\s*#?\d/i.test(main) || !!volumeRange;
   const editionWord = COMIC_EDITION_WORD.test(normalized) || !!parsed?.collected;
   const rawSeriesKey = canonicalComicSeries(raw, true);
   const fullSeriesKey = aliases.includes(rawSeriesKey)
@@ -651,7 +656,7 @@ export function comicListingFit(
   const collected = editionWord || volumeMarker || !!range && /\b(?:collection|complete|extras?|tpbs?|omnibus|compendium)\b/i.test(main);
   const editionLike =
     collected ||
-    /\b(?:book|vol(?:ume)?)\s*#?\d/i.test(main) ||
+    /\b(?:book|vol(?:ume)?)\.?\s*#?\d/i.test(main) ||
     COMIC_EDITION_WORD.test(main);
   let yearOk = true;
   if (year !== undefined && year !== title.year) {
@@ -685,6 +690,12 @@ export function comicListingFit(
   let whole = false;
   let bookSet: ComicListingFit["bookSet"];
   let singleVolume = false;
+  const volumeLessEdition =
+    !range &&
+    single === undefined &&
+    !volumeRange &&
+    !volumeMarker &&
+    COMIC_VOLUME_LESS_WHOLE_WORD.test(normalized);
   if (range) {
     covered = requested.filter((unit) => unit >= range![0] && unit <= range![1]);
     full = requested.length > 0 && requested.every((unit) => unit >= range![0] && unit <= range![1]);
@@ -712,6 +723,22 @@ export function comicListingFit(
     }
   } else if (volumeMarker) {
     singleVolume = true;
+  } else if (
+    COMIC_VOLUME_LESS_WHOLE_WORD.test(normalized) &&
+    title.finished === true &&
+    Number.isSafeInteger(title.released) &&
+    (title.released as number) > 1 &&
+    !context?.otherListings?.some((entry) => {
+      const otherName = typeof entry === "string" ? entry : entry?.name;
+      if (typeof otherName !== "string" || !otherName.trim() || otherName === raw) return false;
+      const otherKey = canonicalComicSeries(otherName);
+      if (otherKey !== seriesKey) return false;
+      return /\b(?:book|vol(?:ume)?)\.?\s*#?\d/i.test(otherName);
+    })
+  ) {
+    whole = true;
+    full = requested.length > 0;
+    covered = requested.slice();
   } else if (
     COMIC_WHOLE_WORK_WORD.test(normalized) ||
     (title.finished === true && title.released === 1)
@@ -784,6 +811,7 @@ export function comicListingFit(
     ...(single !== undefined ? { single } : {}),
     covered,
     full,
+    volumeLessEdition,
     ambiguousRun,
     datedRightRun,
     autoSafe,
