@@ -1692,6 +1692,61 @@ function Get-ServiceSupervisionDependencyEndpoint {
     }
 }
 
+function Get-ServiceSupervisionOptionalServiceDefinitions {
+    param([Parameter(Mandatory=$true)]$Config)
+    $definitions=@()
+    $root=[string]$Config.DeploymentRoot
+    $runtime=[string]$Config.RuntimeDirectory
+    $studiesIndex=Join-Path (Join-Path $root 'dist\studies') 'index.html'
+    if(Test-Path -LiteralPath $studiesIndex -PathType Leaf){
+        $studiesArguments='node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort'
+        $definitions+=[pscustomobject]@{
+            Name='studies'
+            Role='studies'
+            Port=4173
+            ExpectedPath=[string]$Config.NodePath
+            WorkingDirectory=$root
+            LaunchArguments=$studiesArguments
+            LegacyArguments=$studiesArguments
+            PidFile=(Join-Path $runtime 'studies.pid')
+            OutputLog=(Join-Path $runtime 'studies.log')
+            ErrorLog=(Join-Path $runtime 'studies-error.log')
+            ProbeUrl='http://127.0.0.1:4173/'
+            AllowedListenerAddresses=@('127.0.0.1','::1')
+            StartupAttempts=45
+            StartupDelayMilliseconds=750
+            ConsecutiveSuccesses=1
+            UseProbe=$true
+            Optional=$true
+        }
+    }
+    $jellyfinExe=Join-Path (Join-Path $root '.tools\jellyfin') 'jellyfin.exe'
+    $jellyfinConfig=Join-Path (Join-Path $runtime 'jellyfin\config') 'network.xml'
+    if((Test-Path -LiteralPath $jellyfinExe -PathType Leaf) -and (Test-Path -LiteralPath $jellyfinConfig -PathType Leaf)){
+        $jellyfinArguments='--datadir "../../.runtime/jellyfin" --configdir "../../.runtime/jellyfin/config" --cachedir "D:\MediaManager\Processing\JellyfinCache" --webdir "jellyfin-web" --ffmpeg "ffmpeg.exe" --nonetchange'
+        $definitions+=[pscustomobject]@{
+            Name='jellyfin'
+            Role='jellyfin'
+            Port=18096
+            ExpectedPath=$jellyfinExe
+            WorkingDirectory=(Split-Path -Parent $jellyfinExe)
+            LaunchArguments=$jellyfinArguments
+            LegacyArguments=$jellyfinArguments
+            PidFile=(Join-Path $runtime 'jellyfin.pid')
+            OutputLog=(Join-Path $runtime 'jellyfin.log')
+            ErrorLog=(Join-Path $runtime 'jellyfin-error.log')
+            ProbeUrl='http://127.0.0.1:18096/health'
+            AllowedListenerAddresses=@('127.0.0.1','192.168.1.108')
+            StartupAttempts=30
+            StartupDelayMilliseconds=1000
+            ConsecutiveSuccesses=1
+            UseProbe=$true
+            Optional=$true
+        }
+    }
+    return @($definitions)
+}
+
 function Write-ServiceSupervisionFastState {
     param(
         [Parameter(Mandatory=$true)][string]$DeploymentRoot,
@@ -1729,6 +1784,8 @@ function Write-ServiceSupervisionFastState {
             $probe='none'
             if($name -eq 'api'){$port=[int]$Config.ApiPort; $addresses=@('127.0.0.1','::1'); $probe='api'}
             elseif($name -eq 'web-chat'){$port=[int]$Config.WebChatPort; $addresses=@('127.0.0.1'); $probe='webchat'}
+            elseif($name -eq 'studies'){$port=4173; $addresses=@('127.0.0.1','::1'); $probe='studies'}
+            elseif($name -eq 'jellyfin'){$port=18096; $addresses=@('127.0.0.1','192.168.1.108'); $probe='jellyfin'}
             elseif($name -ne 'worker'){return $false}
             $services+=[pscustomobject][ordered]@{
                 name=$name
@@ -1894,6 +1951,9 @@ function Invoke-ServiceSupervisionFastHealthy {
         $webChatEnabled=([bool]$Config.WebChatConfigured -and [bool](& $testWebChatSupported $Config.DeploymentRoot))
         $expectedServices=@('api','worker')
         if($webChatEnabled){$expectedServices+='web-chat'}
+        foreach($optionalDefinition in @(Get-ServiceSupervisionOptionalServiceDefinitions -Config $Config)){
+            $expectedServices+=[string]$optionalDefinition.Name
+        }
         $fastServices=@((Get-RecoveryField $fast 'services') | Where-Object { $null -ne $_ })
         if($fastServices.Count -ne $expectedServices.Count){return $null}
         foreach($name in $expectedServices){
@@ -1927,6 +1987,8 @@ function Invoke-ServiceSupervisionFastHealthy {
                 if($name -eq 'api'){$pidFile=$Config.ApiPidFile}
                 elseif($name -eq 'worker'){$pidFile=$Config.WorkerPidFile}
                 elseif($name -eq 'web-chat'){$pidFile=$Config.WebChatPidFile}
+                elseif($name -eq 'studies'){$pidFile=Join-Path $Config.RuntimeDirectory 'studies.pid'}
+                elseif($name -eq 'jellyfin'){$pidFile=Join-Path $Config.RuntimeDirectory 'jellyfin.pid'}
                 if($null -eq $pidFile){return $null}
                 $pidInfo=Read-RecoveryPidFile -Path $pidFile
                 if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $processId){return $null}
@@ -1959,6 +2021,10 @@ function Invoke-ServiceSupervisionFastHealthy {
                 if(-not (& $testApi $Config.ApiProbeUrl)){return $null}
             }elseif($probe -eq 'webchat'){
                 if(-not (& $testApi $Config.WebChatProbeUrl)){return $null}
+            }elseif($probe -eq 'studies'){
+                if(-not (& $testApi 'http://127.0.0.1:4173/')){return $null}
+            }elseif($probe -eq 'jellyfin'){
+                if(-not (& $testApi 'http://127.0.0.1:18096/health')){return $null}
             }elseif($probe -ne 'none' -and $probe -ne 'listener'){
                 return $null
             }
@@ -2107,7 +2173,11 @@ function Invoke-ServiceSupervision {
             $nodePathLocal=$config.NodePath
             $startProcess=Get-RecoveryAdapter $Adapters 'StartProcess' ({
                 param($service)
-                Start-RecoveryDetachedProcess -FilePath $nodePathLocal -Arguments $service.LaunchArguments -WorkingDirectory $deploymentRootLocal -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
+                $servicePath=[string](Get-RecoveryField $service 'ExpectedPath')
+                if([string]::IsNullOrWhiteSpace($servicePath)){$servicePath=$nodePathLocal}
+                $serviceWorking=[string](Get-RecoveryField $service 'WorkingDirectory')
+                if([string]::IsNullOrWhiteSpace($serviceWorking)){$serviceWorking=$deploymentRootLocal}
+                Start-RecoveryDetachedProcess -FilePath $servicePath -Arguments $service.LaunchArguments -WorkingDirectory $serviceWorking -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
             }.GetNewClosure())
             $testApi=Get-RecoveryAdapter $Adapters 'TestApi' {
                 param($url)
@@ -2175,6 +2245,8 @@ function Invoke-ServiceSupervision {
                     ConsecutiveSuccesses=1
                 }
             }
+            $optionalDefinitions=@(Get-ServiceSupervisionOptionalServiceDefinitions -Config $config)
+            $definitions=@($definitions)+@($optionalDefinitions)
             $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
             $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
             $results=New-Object System.Collections.ArrayList
@@ -2188,6 +2260,7 @@ function Invoke-ServiceSupervision {
             foreach($definition in $dependencyDefinitions){
                 $dependencyName=[string](Get-RecoveryField $definition 'Name')
                 if([string]::IsNullOrWhiteSpace($dependencyName)){continue}
+                $dependencyOptional=($dependencyName -eq 'komga-relay')
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
                     $dependenciesHealthy=$false
@@ -2208,8 +2281,7 @@ function Invoke-ServiceSupervision {
                 $dependencyState=Get-ServiceSupervisionServiceState -State $state -Name $dependencyName
                 $nextAttempt=[int64]$dependencyState.nextAttemptEpochSeconds
                 if($nowSeconds -lt $nextAttempt){
-                    $anyFailure=$true
-                    $dependenciesHealthy=$false
+                    if(-not $dependencyOptional){$anyFailure=$true; $dependenciesHealthy=$false}
                     [void]$results.Add([pscustomobject]@{
                         Name=$dependencyName
                         Status='Cooldown'
@@ -2281,8 +2353,7 @@ function Invoke-ServiceSupervision {
                     $dependencyState.probation=$null
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $dependencyState -Service $dependencyName -NowSeconds $nowSeconds -Reason $errorMessage
                     $stateChanged=$true
-                    $anyFailure=$true
-                    $dependenciesHealthy=$false
+                    if(-not $dependencyOptional){$anyFailure=$true; $dependenciesHealthy=$false}
                     & $log ($dependencyName+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{
                         Name=$dependencyName
@@ -2356,6 +2427,9 @@ function Invoke-ServiceSupervision {
                 }
             }
             foreach($service in $definitions){
+                $serviceOptional=[bool](Get-RecoveryField $service 'Optional')
+                $serviceExpectedPath=[string](Get-RecoveryField $service 'ExpectedPath')
+                if([string]::IsNullOrWhiteSpace($serviceExpectedPath)){$serviceExpectedPath=$config.NodePath}
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
                     [void]$results.Add([pscustomobject]@{
@@ -2387,10 +2461,10 @@ function Invoke-ServiceSupervision {
                     })
                     continue
                 }
-                $serviceState=$state.services[$service.Name]
+                $serviceState=Get-ServiceSupervisionServiceState -State $state -Name ([string]$service.Name)
                 $nextAttempt=[int64]$serviceState.nextAttemptEpochSeconds
                 if($nowSeconds -lt $nextAttempt){
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     [void]$results.Add([pscustomobject]@{
                         Name=$service.Name
                         Status='Cooldown'
@@ -2409,7 +2483,7 @@ function Invoke-ServiceSupervision {
                     $probation=$serviceState.probation
                     $probationHealth=$null
                     try{
-                        $probationHealth=Test-ServiceSupervisionProbationHealth -Service $service -ExpectedPath $config.NodePath -Probation $probation -ApiProbeUrl $config.ApiProbeUrl -Adapters $Adapters
+                        $probationHealth=Test-ServiceSupervisionProbationHealth -Service $service -ExpectedPath $serviceExpectedPath -Probation $probation -ApiProbeUrl $config.ApiProbeUrl -Adapters $Adapters
                     }catch{
                         $probationHealth=[pscustomobject]@{ Healthy=$false; Detail=[string]$_.Exception.Message }
                     }
@@ -2443,7 +2517,7 @@ function Invoke-ServiceSupervision {
                                 CooldownUntilEpochSeconds=$null
                             })
                         }else{
-                            $anyProbation=$true
+                            if(-not $serviceOptional){$anyProbation=$true}
                             [void]$results.Add([pscustomobject]@{
                                 Name=$service.Name
                                 Status='Probation'
@@ -2466,7 +2540,7 @@ function Invoke-ServiceSupervision {
                     $serviceState.nextAttemptEpochSeconds=$until
                     $serviceState.probation=$null
                     $stateChanged=$true
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     $errorMessage='probation failed: '+[string]$probationHealth.Detail
                     $boundedError=ConvertTo-ServiceSupervisionBoundedReason -Reason $errorMessage
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $boundedError
@@ -2492,7 +2566,7 @@ function Invoke-ServiceSupervision {
                 $serviceParams=@{
                     Name=$service.Name
                     Port=[int]$service.Port
-                    ExpectedPath=$config.NodePath
+                    ExpectedPath=$serviceExpectedPath
                     RequiredTokens=@($launchArguments)
                     PidFile=$service.PidFile
                     Start=$start
@@ -2508,10 +2582,12 @@ function Invoke-ServiceSupervision {
                     $serviceParams['Probe']=({ param() & $testApi $probeUrl }).GetNewClosure()
                 }
                 try{
-                    $ignoredConflicts=New-Object System.Collections.ArrayList
-                    $conflict=Get-ServiceSupervisionProcessConflict -Service $service -ExpectedPath $config.NodePath -FindProcesses $findProcesses -DeploymentRoot $config.DeploymentRoot -Ignored $ignoredConflicts
-                    foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
-                    if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
+                    if(-not $serviceOptional){
+                        $ignoredConflicts=New-Object System.Collections.ArrayList
+                        $conflict=Get-ServiceSupervisionProcessConflict -Service $service -ExpectedPath $serviceExpectedPath -FindProcesses $findProcesses -DeploymentRoot $config.DeploymentRoot -Ignored $ignoredConflicts
+                        foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
+                        if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
+                    }
                     $outcome=Start-RecoveryService @serviceParams
                     $hadFailure=([int]$serviceState.failures -gt 0 -or [int64]$serviceState.nextAttemptEpochSeconds -gt 0)
                     $launched=($outcome.Status -eq 'Started' -or $outcome.Status -eq 'Recovered')
@@ -2524,7 +2600,7 @@ function Invoke-ServiceSupervision {
                         }
                         $serviceState.nextAttemptEpochSeconds=[int64]0
                         $stateChanged=$true
-                        $anyProbation=$true
+                        if(-not $serviceOptional){$anyProbation=$true}
                         if($launched){
                             & $log ($service.Name+' launched (PID '+[int]$outcome.ProcessId+'); probation '+$ProbationSeconds+'s.')
                         }else{
@@ -2584,7 +2660,7 @@ function Invoke-ServiceSupervision {
                     $serviceState.nextAttemptEpochSeconds=$until
                     $serviceState.probation=$null
                     $stateChanged=$true
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $errorMessage
                     & $log ($service.Name+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{

@@ -608,7 +608,8 @@ supervision resume: Resumed` (or `NotPaused` if already resumed); `-Run` exits
 `0` and prints `Service supervision Probation: postgres=Adopted, redis=Adopted,
 flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
 komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
-(relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
+(relay appears only when opted in; studies/Jellyfin appear as optional
+`studies=...`/`jellyfin=...` entries when present and never block core).
 When `WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web
 chat server, `web-chat=Probation (PID <new>)` also appears and the process
 listens only on `127.0.0.1:3220` with health `http://127.0.0.1:3220/healthz`

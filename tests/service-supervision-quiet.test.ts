@@ -215,10 +215,13 @@ $state=@{
   volumeFastCalls=0
   stateWrites=0
   nextPid=9100
+  now=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   volumeFail=$false
   volumeFast=$true
   apiProbe=$true
   webChatSupported=$false
+  failDependencies=@()
+  failStarts=@()
 }
 function Add-FakeProcess {
   param($state,[int]$id,[string]$path,[string]$commandLine,[string]$tick)
@@ -269,6 +272,7 @@ $adapters=@{
     Write-ServiceSupervisionTextFile -Path $path -Text $content
   }.GetNewClosure())
   Log=({ param($message) [void]$state.logs.Add([string]$message) }.GetNewClosure())
+  NowUnixSeconds=({ return [int64]$state.now }.GetNewClosure())
   Sleep=({ param($milliseconds) }.GetNewClosure())
   TestApi=({ param($url) return [bool]$state.apiProbe }.GetNewClosure())
   TestWebChatSupported=({ param($path) return [bool]$state.webChatSupported }.GetNewClosure())
@@ -309,13 +313,17 @@ $adapters=@{
   StartProcess=({ param($service)
     [void]$state.hashCountAtStart.Add([int]$state.hashCalls.Count)
     $state.startCalls++
+    if(@($state.failStarts) -contains [string]$service.Name){throw ("simulated start failure: "+[string]$service.Name)}
     $state.nextPid++
     $newId=[int]$state.nextPid
     [void]$state.actions.Add('start:'+[string]$service.Name)
     $launch=[string]$service.LaunchArguments
-    Add-FakeProcess $state $newId $nodePath ($nodePath+' '+$launch) ([string]$newId)
-    if([string]$service.Name -eq 'api'){Add-FakeListener $state ([int]$config.ApiPort) $newId}
-    if([string]$service.Name -eq 'web-chat'){Add-FakeListener $state ([int]$config.WebChatPort) $newId}
+    $expectedPath=[string](Get-RecoveryField $service 'ExpectedPath')
+    if([string]::IsNullOrWhiteSpace($expectedPath)){$expectedPath=$nodePath}
+    Add-FakeProcess $state $newId $expectedPath ($expectedPath+' '+$launch) ([string]$newId)
+    $servicePort=0
+    if($null -ne (Get-RecoveryField $service 'Port')){$servicePort=[int](Get-RecoveryField $service 'Port')}
+    if($servicePort -gt 0){Add-FakeListener $state $servicePort $newId}
     return [pscustomobject]@{ Id=$newId }
   }.GetNewClosure())
   GetDependencies=({ param($rootPath)
@@ -332,6 +340,7 @@ $adapters=@{
     $name=[string]$definition.Name
     [void]$state.depCalls.Add($name)
     [void]$state.actions.Add('dependency:'+$name)
+    if(@($state.failDependencies) -contains $name){throw ("simulated dependency failure: "+$name)}
     return [pscustomobject]@{ Name=$name; Status='Adopted'; ProcessId=[int]$state.depPids[$name]; Started=$false; Healthy=$true; PidRepaired=$false; Recovered=$false; Attempts=0 }
   }.GetNewClosure())
 }
@@ -764,6 +773,98 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.match(String(raw.refused ?? ""), /checksum changed|size changed/i);
     assert.equal(raw.refusedCalled, false);
     assert.match(String(raw.resolverRefused ?? ""), /not verified/i);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("relay, studies and Jellyfin are optional and recorded/retried without blocking the core app", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 4);
+  try {
+    mkdirSync(join(fixture.deploy, "dist", "studies"), { recursive: true });
+    writeFileSync(join(fixture.deploy, "dist", "studies", "index.html"), "<html>studies</html>\n");
+    mkdirSync(join(fixture.repo, ".runtime", "jellyfin", "config"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "jellyfin", "config", "network.xml"), "<NetworkConfiguration />\n");
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$adapters['GetDependencies']={ param($rootPath)
+  return @(
+    [pscustomobject]@{Name='postgres';Order=10;Required=$true},
+    [pscustomobject]@{Name='redis';Order=20;Required=$true},
+    [pscustomobject]@{Name='flaresolverr';Order=30;Required=$true},
+    [pscustomobject]@{Name='prowlarr';Order=40;Required=$true},
+    [pscustomobject]@{Name='komga';Order=50;Required=$true},
+    [pscustomobject]@{Name='qbittorrent';Order=60;Required=$true},
+    [pscustomobject]@{Name='komga-relay';Order=70;Required=$true}
+  )
+}.GetNewClosure()
+$state.depPids['komga-relay']=2007
+$state.failDependencies=@('komga-relay')
+$state.failStarts=@('studies','jellyfin')
+$first=Run-Cycle
+$summary1=Get-StateSummary
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$second=Run-Cycle
+$summary2=Get-StateSummary
+$state.now=[int64]$state.now+130
+$state.failDependencies=@()
+$state.failStarts=@()
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$third=Run-Cycle
+$summary3=Get-StateSummary
+$out=[ordered]@{ first=$first; summary1=$summary1; second=$second; summary2=$summary2; third=$third; summary3=$summary3 }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      first: { ok: boolean; status: string | null; services: { name: string; status: string; started: boolean; error: string | null }[] };
+      summary1: { logs: string[]; actions: string[] };
+      second: { ok: boolean; status: string | null; services: { name: string; status: string }[] };
+      summary2: { startCalls: number };
+      third: { ok: boolean; status: string | null; services: { name: string; status: string; started: boolean }[] };
+      summary3: { actions: string[]; startCalls: number };
+    }>(script);
+    assert.equal(raw.first.ok, true, JSON.stringify(raw.first));
+    assert.equal(raw.first.status, "Ready");
+    const byName1 = new Map(raw.first.services.map((service) => [service.name, service]));
+    assert.equal(byName1.get("api")?.status, "Adopted");
+    assert.equal(byName1.get("worker")?.status, "Adopted");
+    assert.equal(byName1.get("komga-relay")?.status, "Failed");
+    assert.equal(byName1.get("studies")?.status, "Failed");
+    assert.equal(byName1.get("jellyfin")?.status, "Failed");
+    assert.ok(raw.summary1.logs.some((line) => line.includes("komga-relay supervision failed")));
+    assert.ok(raw.summary1.logs.some((line) => line.includes("studies supervision failed")));
+    assert.ok(raw.summary1.logs.some((line) => line.includes("jellyfin supervision failed")));
+    assert.equal(raw.second.ok, true);
+    assert.equal(raw.second.status, "Ready");
+    assert.equal(raw.summary2.startCalls, 0, "cooldown must skip retries until the interval elapses");
+    const byName2 = new Map(raw.second.services.map((service) => [service.name, service]));
+    assert.equal(byName2.get("api")?.status, "Adopted");
+    assert.equal(byName2.get("komga-relay")?.status, "Cooldown");
+    assert.equal(byName2.get("studies")?.status, "Cooldown");
+    assert.equal(byName2.get("jellyfin")?.status, "Cooldown");
+    assert.equal(raw.third.ok, true, JSON.stringify(raw.third));
+    const byName3 = new Map(raw.third.services.map((service) => [service.name, service]));
+    assert.equal(byName3.get("api")?.status, "Adopted");
+    assert.equal(byName3.get("worker")?.status, "Adopted");
+    assert.equal(byName3.get("komga-relay")?.status, "Recovered");
+    assert.equal(byName3.get("studies")?.status, "Probation");
+    assert.equal(byName3.get("studies")?.started, true);
+    assert.equal(byName3.get("jellyfin")?.status, "Probation");
+    assert.equal(byName3.get("jellyfin")?.started, true);
+    assert.ok(raw.summary3.actions.includes("start:studies"));
+    assert.ok(raw.summary3.actions.includes("start:jellyfin"));
+    assert.equal(raw.summary3.actions.includes("start:api"), false);
+    assert.equal(raw.summary3.actions.includes("start:worker"), false);
   } finally {
     fixture.cleanup();
   }
