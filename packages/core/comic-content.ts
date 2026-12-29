@@ -75,7 +75,7 @@ function benignEntry(parts: string[]) {
     base === "thumbs.db" ||
     base === "zwater.jpg" ||
     base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv)$/.test(base)
+    /\.(?:nfo|txt|url|ion|sfv|xml)$/.test(base)
   );
 }
 
@@ -124,7 +124,8 @@ async function scanZip(
             const isDirectory = name.endsWith("/");
             const clean = isDirectory ? name.slice(0, -1) : name;
             const parts = clean.split("/");
-            const benign = benignEntry(parts);
+            const base = parts[parts.length - 1] ?? "";
+            const benign = benignEntry(parts) && base.toLowerCase() !== "comicinfo.xml";
             if (!parts.length || parts.some((part) => !validPart(part, benign)))
               throw Error("UNSAFE_ARCHIVE");
             if (isDirectory) {
@@ -137,7 +138,6 @@ async function scanZip(
             }
             if (((e.externalFileAttributes >>> 16) & 0xf000) === 0x4000)
               throw Error("UNSAFE_ARCHIVE");
-            const base = parts[parts.length - 1]!;
             const parent = parts.slice(0, -1).join("/");
             const key = clean.toLowerCase();
             if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
@@ -463,6 +463,7 @@ async function collectCandidateImages(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
   targetPath: string,
+  processingDir?: string,
   prefix = "",
   depth = 0,
 ): Promise<{ name: string; bytes: Buffer }[]> {
@@ -483,10 +484,31 @@ async function collectCandidateImages(
               result.push({ name: page.name, bytes: page.bytes });
           }
         } else {
-          throw Error("UNSUPPORTED_PACK_MEMBER");
+          if (!processingDir) throw Error("UNSAFE_PATH");
+          const pages = await readRarPages(entry.bytes, {
+            maxEntries: limits.maxEntries,
+            maxEntryBytes: limits.maxEntryBytes,
+            maxExpandedBytes: limits.maxExpandedBytes,
+            maxRatio: limits.maxRatio,
+            maxXmlBytes: limits.maxXmlBytes,
+            workDir: processingDir,
+          });
+          for (const page of pages) {
+            if (/\.(?:jpe?g|png|webp)$/i.test(page.base))
+              result.push({ name: page.path, bytes: page.bytes });
+          }
         }
       } else if (targetPath.startsWith(path + "/") && entry.nestedType === "cbz") {
-        result.push(...(await collectCandidateImages(entry.bytes, limits, targetPath, path, depth + 1)));
+        result.push(
+          ...(await collectCandidateImages(
+            entry.bytes,
+            limits,
+            targetPath,
+            processingDir,
+            path,
+            depth + 1,
+          )),
+        );
       }
     }
   }
@@ -784,7 +806,7 @@ export async function inspectComicContent(
 export async function extractComicContentPages(
   data: Buffer,
   report: ComicContentReport,
-  _options: { processingDir?: string } = {},
+  options: { processingDir?: string } = {},
 ): Promise<{ unit: number; pages: { name: string; bytes: Buffer }[] }[]> {
   if (
     !report.ok ||
@@ -795,7 +817,12 @@ export async function extractComicContentPages(
   const limits = bookLimits(data.length);
   const result: { unit: number; pages: { name: string; bytes: Buffer }[] }[] = [];
   for (const candidate of report.candidates) {
-    const pages = await collectCandidateImages(data, limits, candidate.path);
+    const pages = await collectCandidateImages(
+      data,
+      limits,
+      candidate.path,
+      options.processingDir,
+    );
     if (!pages.length) throw Error("BAD_MANIFEST");
     result.push({ unit: candidate.unit, pages });
   }

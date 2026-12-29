@@ -7023,3 +7023,125 @@ test("comic run pack content check imports only wanted issues and rejects a miss
     assert.equal(fixture.asset.state, "needs_source");
   }
 });
+
+test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ignores side files", async () => {
+  const title: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const innerCbz = (number: number) =>
+    cbz({
+      "001.jpg": pageA,
+      "002.jpg": pageB,
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+      ),
+    });
+  const innerCbr = rar4({
+    "001.jpg": pageA,
+    "002.jpg": pageB,
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    ),
+  });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-the-last-man-1-3/",
+    name: "Y: The Last Man #1-3 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-1-3-cbr.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const archive = cbz({
+    "Y #1.cbr": innerCbr,
+    "Y #2.cbz": innerCbz(2),
+    "Y #3.cbz": innerCbz(3),
+    "readme.txt": strToU8("read me"),
+    "info.nfo": strToU8("nfo"),
+    "link.url": strToU8("[InternetShortcut]"),
+    "Thumbs.db": strToU8("thumbs"),
+    "release.xml": strToU8("<release/>"),
+  });
+  const fixture = fakeBookState(
+    title,
+    release as unknown as Record<string, unknown>,
+    { unit: 1, units: [1, 2, 3] },
+  );
+  const files = new Map<string, Buffer>();
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-pack-")));
+  try {
+    const { storage, published, quarantine } = virtualStorage(files, root);
+    const http = async () =>
+      new Response(archive, { status: 200, headers: { "content-type": "application/zip", "content-length": String(archive.length) } });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "bound");
+    assert.equal(quarantine.length, 0);
+    assert.equal(published.length, 1);
+    const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
+    const inspected = await inspectBook(normalized);
+    assert.equal(inspected.pages, 6);
+    assert.equal(fixture.sources.length, 1);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("comic pack with an executable is refused as unsafe and quarantined", async () => {
+  const title: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const inner = cbz({
+    "001.jpg": pageA,
+    "002.jpg": pageB,
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    ),
+  });
+  const archive = cbz({ "Y #1.cbz": inner, "tool.exe": Buffer.from("MZ") });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-the-last-man-1/",
+    name: "Y: The Last Man #1 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-1-exe.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published, quarantine } = virtualStorage(files);
+  const http = async () =>
+    new Response(archive, { status: 200, headers: { "content-type": "application/zip", "content-length": String(archive.length) } });
+  const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+  await withVirtualFs(files, async () => {
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /UNSAFE_ARCHIVE|CONTENT_MISMATCH/,
+    );
+  });
+  assert.equal(published.length, 0);
+  assert.equal(fixture.sources.length, 0);
+  assert.equal(quarantine.length, 1);
+});
