@@ -597,6 +597,7 @@ function fakeDiscoveryState(
     intakeAttempts?: number;
     pendingFirstAttempts?: number;
     pendingIntakes?: number;
+    pendingOlder?: number;
   } = {},
 ) {
   const calls: { sql: string; params?: unknown[] }[] = [];
@@ -615,6 +616,12 @@ function fakeDiscoveryState(
     if (sql.startsWith("select pg_advisory_xact_lock")) return { rowCount: 1, rows: [{}] };
     if (sql.startsWith("select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0"))
       return { rowCount: 1, rows: [{ n: options.pendingFirstAttempts ?? 0 }] };
+    if (sql.startsWith("select count(*)::int as n from searches s join requests"))
+      return { rowCount: 1, rows: [{ n: options.pendingOlder ?? 0 }] };
+    if (sql.startsWith("select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1 and (created,id)"))
+      return { rowCount: 1, rows: [{ n: options.pendingOlder ?? 0 }] };
+    if (sql.startsWith("select count(*)::int as n from comic_intakes where (state='pending'"))
+      return { rowCount: 1, rows: [{ n: options.pendingIntakes ?? 0 }] };
     if (sql.startsWith("select count(*)::int as n from comic_intakes"))
       return { rowCount: 1, rows: [{ n: options.pendingIntakes ?? 0 }] };
     if (sql.startsWith("select count(*)::int as n from searches"))
@@ -1959,10 +1966,15 @@ test("manga title queries run before anthology queries under a tight budget", as
   }
 });
 
-test("background comic intakes cannot spend the reserve for user requests", async () => {
-  const mock = fakeDiscoveryState({ activeTitles: 1, pendingFirstAttempts: 1 });
+test("typed comic intakes share the daily budget fairly with first searches, oldest first", async () => {
+  const mock = fakeDiscoveryState({
+    activeTitles: 1,
+    pendingFirstAttempts: 3,
+    pendingIntakes: 12,
+    pendingOlder: 2,
+  });
   const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
-  for (let index = 0; index < 8; index++)
+  for (let index = 0; index < 6; index++)
     await d.fetchPage(
       { comicIntake: 77 },
       "getcomics-rss",
@@ -1982,10 +1994,11 @@ test("background comic intakes cannot spend the reserve for user requests", asyn
     call.sql.startsWith("insert into comic_intake_budget"),
   );
   assert.ok(intakeBudgets.length > 0);
-  assert.ok(intakeBudgets.every((call) => call.params?.[2] === 8));
+  assert.ok(intakeBudgets.every((call) => call.params?.[2] === 6));
   const shared = mock.calls.filter((call) =>
     call.sql.startsWith("insert into discovery_shared_budget"),
   );
   assert.ok(shared.length > 0);
-  assert.ok(shared.every((call) => call.params?.[1] === 60));
+  // 15 new-work items share 90 as 6 each; two older items keep their 12 slots.
+  assert.ok(shared.every((call) => call.params?.[1] === 78));
 });

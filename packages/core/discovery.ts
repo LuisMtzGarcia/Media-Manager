@@ -302,7 +302,6 @@ export class Discovery {
           ])
         ).rows[0] as { attempts?: number } | undefined;
         firstAttempt = !row || Number(row.attempts ?? 1) <= 1;
-        limit = Math.min(daily, COMIC_INTAKE_LOOKUP_LIMIT);
       } else {
         const active = await client.query(
           "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now()",
@@ -315,6 +314,33 @@ export class Discovery {
         firstAttempt = !row || Number(row.attempt ?? 0) === 0;
         limit = firstAttempt ? Math.max(SEARCH_FIRST_ATTEMPT_BUDGET, share) : share;
       }
+      // Typed comic requests (intakes) and first-attempt searches are the
+      // user's new work: they share the daily budget fairly, oldest first, and
+      // come before repeat searches and background feed monitors.
+      const pendingSearch = Number(
+        (
+          await client.query(
+            "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0",
+          )
+        ).rows[0]?.n ?? 0,
+      );
+      const pendingIntake = Number(
+        (
+          await client.query(
+            "select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1",
+          )
+        ).rows[0]?.n ?? 0,
+      );
+      const pendingNew = Math.max(1, pendingSearch + pendingIntake);
+      const fairShare = Math.max(1, Math.floor(daily / pendingNew));
+      if (firstAttempt) {
+        limit =
+          typeof request === "object"
+            ? Math.min(limit, COMIC_INTAKE_LOOKUP_LIMIT, fairShare)
+            : Math.min(limit, fairShare);
+      } else if (typeof request === "object") {
+        limit = Math.min(limit, COMIC_INTAKE_LOOKUP_LIMIT);
+      }
       const quota =
         typeof request === "object"
           ? await client.query(
@@ -326,26 +352,38 @@ export class Discovery {
               [host, request, limit],
             );
       if (!quota.rowCount) throw Error("BUDGET");
-      // Leave room for user requests' full first attempts. Background comic
-      // intakes (including test fixtures) are capped below the reserve so they
-      // can never starve a new or retried user request.
-      const pendingSearch = Number(
-        (
-          await client.query(
-            "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0",
-          )
-        ).rows[0]?.n ?? 0,
-      );
-      const userReserve = Math.min(
+      const reserveForNew = Math.min(
         daily,
-        Math.max(FIRST_ATTEMPT_RESERVE, pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET),
+        Math.max(
+          FIRST_ATTEMPT_RESERVE,
+          pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET +
+            pendingIntake * COMIC_INTAKE_LOOKUP_LIMIT,
+        ),
       );
-      const sharedLimit =
-        typeof request === "object"
-          ? Math.max(0, daily - userReserve)
-          : firstAttempt
-            ? daily
-            : Math.max(0, daily - userReserve);
+      let sharedLimit: number;
+      if (firstAttempt) {
+        const older =
+          typeof request === "object"
+            ? Number(
+                (
+                  await client.query(
+                    "select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1 and (created,id) < (select created,id from comic_intakes where id=$1)",
+                    [request.comicIntake],
+                  )
+                ).rows[0]?.n ?? 0,
+              )
+            : Number(
+                (
+                  await client.query(
+                    "select count(*)::int as n from searches s join requests r on r.id=s.request where s.phase in ('waiting','searching') and s.expires>now() and s.attempt=0 and (r.created,r.id) < (select created,id from requests where id=$1)",
+                    [request],
+                  )
+                ).rows[0]?.n ?? 0,
+              );
+        sharedLimit = Math.max(0, daily - older * fairShare);
+      } else {
+        sharedLimit = Math.max(0, daily - reserveForNew);
+      }
       const shared = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
         [host, sharedLimit],
