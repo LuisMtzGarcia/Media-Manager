@@ -1972,6 +1972,80 @@ Write-Output ('RESULT:' + (ConvertTo-Json ([ordered]@{ cases=@($cases) }) -Compr
   }
 });
 
+test("install and scheduled handover refuse older supervisors without -Scheduled while manual handover stays available", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const oldScript = "param([switch]$Run)\n# older supervisor without -Scheduled or manual-stop support\n";
+  const manualStopOnlyScript = "param([switch]$Run)\n# older supervisor with service-supervision.stopped manual-stop support but no -Scheduled parameter\n";
+  const makeDeploy = (fixture: QuietFixture, name: string, scriptText: string): string => {
+    const deploy = join(fixture.repo, ".data", name);
+    mkdirSync(deploy, { recursive: true });
+    cpSync(join(fixture.deploy, "scripts"), join(deploy, "scripts"), { recursive: true });
+    cpSync(join(fixture.deploy, "dist"), join(deploy, "dist"), { recursive: true });
+    mkdirSync(join(deploy, "migrations"), { recursive: true });
+    linkSync(join(fixture.repo, ".env"), join(deploy, ".env"));
+    symlinkSync(fixture.toolsRoot, join(deploy, ".tools"), "junction");
+    fixture.junctions.push(join(deploy, ".tools"));
+    symlinkSync(join(fixture.repo, ".runtime"), join(deploy, ".runtime"), "junction");
+    fixture.junctions.push(join(deploy, ".runtime"));
+    writeFileSync(join(deploy, "scripts", "service-supervisor.ps1"), scriptText);
+    return pinDeployment({ ...fixture, deploy });
+  };
+  const fixture = createQuietFixture(toolsRoot, 2);
+  try {
+    const rootNew = pinDeployment(fixture);
+    const rootOld = makeDeploy(fixture, "deploy-old", oldScript);
+    const rootManualStop = makeDeploy(fixture, "deploy-manual-stop", manualStopOnlyScript);
+    const script = `${driverPrefix()}
+$options=@{ Scheduled=$true; IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 }
+$installError='none'
+try{ $null=Get-ServiceSupervisionTaskDefinition -DeploymentRoot ${psQuote(rootOld)} -UserId 'TEST\\owner' }catch{ $installError=[string]$_.Exception.Message }
+function Invoke-HandoverCase {
+  param([string]$Target,[bool]$Scheduled)
+  $captured=@{ called=$false; args=@() }; $errorText='none'
+  $localOptions=@{ Scheduled=$Scheduled; IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 }
+  try{
+    $null=Invoke-ServiceSupervisionHandover -RequestedRoot ${psQuote(rootNew)} -PinnedRoot $Target -Options $localOptions -Adapters @{
+      InvokePinnedSupervisor={ param($pwshPath,$scriptPath,$targetRoot,$argumentList) $captured.called=$true; $captured.args=@($argumentList); return 0 }.GetNewClosure()
+    }
+  }catch{ $errorText=[string]$_.Exception.Message }
+  return [ordered]@{ called=[bool]$captured.called; args=@($captured.args); errorText=[string]$errorText }
+}
+$scheduledOld=Invoke-HandoverCase -Target ${psQuote(rootOld)} -Scheduled $true
+$manualOld=Invoke-HandoverCase -Target ${psQuote(rootOld)} -Scheduled $false
+$scheduledManualStop=Invoke-HandoverCase -Target ${psQuote(rootManualStop)} -Scheduled $true
+$out=[ordered]@{
+  installError=$installError
+  scheduledOld=$scheduledOld
+  manualOld=$manualOld
+  scheduledManualStop=$scheduledManualStop
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const raw = runPowerShellJson<{
+      installError: string;
+      scheduledOld: { called: boolean; args: string[]; errorText: string };
+      manualOld: { called: boolean; args: string[]; errorText: string };
+      scheduledManualStop: { called: boolean; args: string[]; errorText: string };
+    }>(script);
+    assert.notEqual(raw.installError, "none");
+    assert.match(raw.installError, /Scheduled|scheduled|older|support/i);
+    assert.equal(raw.scheduledOld.called, false);
+    assert.notEqual(raw.scheduledOld.errorText, "none");
+    assert.match(raw.scheduledOld.errorText, /Scheduled|scheduled|older|manual.stop|support/i);
+    assert.equal(raw.manualOld.called, true, raw.manualOld.errorText);
+    assert.equal(raw.manualOld.errorText, "none");
+    assert.equal(raw.manualOld.args.includes("-Run"), true);
+    assert.equal(raw.manualOld.args.includes("-Scheduled"), false, "manual handover must omit -Scheduled");
+    assert.equal(raw.scheduledManualStop.called, true, raw.scheduledManualStop.errorText);
+    assert.equal(raw.scheduledManualStop.errorText, "none");
+    assert.equal(raw.scheduledManualStop.args.includes("-Run"), true);
+    assert.equal(raw.scheduledManualStop.args.includes("-Scheduled"), false, "target without -Scheduled must not receive it");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("changed pinned file is fully re-verified and a dead service is not started", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");

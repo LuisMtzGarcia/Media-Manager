@@ -926,6 +926,32 @@ function Unregister-ServiceSupervisionNativeTask {
     Unregister-ScheduledTask -TaskName $Name -Confirm:$false
 }
 
+function Test-ServiceSupervisionScriptSupportsScheduled {
+    param([Parameter(Mandatory=$true)][string]$ScriptPath,[hashtable]$Adapters=@{})
+    $read=Get-RecoveryAdapter $Adapters 'ReadSupervisorScript' {
+        param($path)
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{return [IO.File]::ReadAllText($path)}catch{return $null}
+    }
+    $text=$null
+    try{$text=& $read $ScriptPath}catch{$text=$null}
+    if([string]::IsNullOrEmpty([string]$text)){return $false}
+    return ([string]$text -match '(?m)\[switch\]\s*\$Scheduled\b')
+}
+
+function Test-ServiceSupervisionScriptSupportsManualStop {
+    param([Parameter(Mandatory=$true)][string]$ScriptPath,[hashtable]$Adapters=@{})
+    $read=Get-RecoveryAdapter $Adapters 'ReadSupervisorScript' {
+        param($path)
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{return [IO.File]::ReadAllText($path)}catch{return $null}
+    }
+    $text=$null
+    try{$text=& $read $ScriptPath}catch{$text=$null}
+    if([string]::IsNullOrEmpty([string]$text)){return $false}
+    return ([string]$text -match 'service-supervision\.stopped')
+}
+
 function Get-ServiceSupervisionTaskDefinition {
     param(
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
@@ -946,6 +972,12 @@ function Get-ServiceSupervisionTaskDefinition {
     $deployment=Assert-ServiceSupervisionDeployment -DeploymentRoot $DeploymentRoot -Adapters $Adapters
     $root=$deployment.DeploymentRoot
     $config=$deployment.Configuration
+    if(-not (Test-ServiceSupervisionScriptSupportsScheduled -ScriptPath $config.ScriptPath -Adapters $Adapters)){
+        throw "Deployment supervisor does not support -Scheduled (older snapshot): $($config.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+    }
+    if(-not (Test-ServiceSupervisionScriptSupportsManualStop -ScriptPath $config.ScriptPath -Adapters $Adapters)){
+        throw "Deployment supervisor does not support the manual-stop marker (older snapshot): $($config.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+    }
     if([string]::IsNullOrWhiteSpace($UserId)){$UserId=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters}
     if([string]::IsNullOrWhiteSpace($UserId)){throw 'UserId is required'}
     $triggerDays=3650
@@ -3836,6 +3868,13 @@ function Invoke-ServiceSupervisionHandover {
     $scheduled=$false
     $scheduledRaw=Get-RecoveryField $Options 'Scheduled'
     if($null -ne $scheduledRaw){$scheduled=[bool]$scheduledRaw}
+    if($scheduled -and -not (Test-ServiceSupervisionScriptSupportsScheduled -ScriptPath $targetConfig.ScriptPath -Adapters $Adapters)){
+        if(Test-ServiceSupervisionScriptSupportsManualStop -ScriptPath $targetConfig.ScriptPath -Adapters $Adapters){
+            $scheduled=$false
+        }else{
+            throw "Pinned snapshot supervisor does not support -Scheduled or the manual-stop marker (older snapshot): $($targetConfig.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+        }
+    }
     $arguments=@(
         '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
         '-File',$targetConfig.ScriptPath,
