@@ -30,7 +30,12 @@ import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
-import { selectMangaCollection, type MangaWholeEdition } from "./manga";
+import {
+  isMangaEditionAssetUnit,
+  mangaEditionAssetUnit,
+  selectMangaCollection,
+  type MangaWholeEdition,
+} from "./manga";
 import { bounded } from "./providers";
 import { component, Storage } from "./storage";
 import { admitDownload, releaseAdmission } from "./space";
@@ -1912,6 +1917,345 @@ export class BookAcquisition {
     if (stalled(Math.floor(progress * file.size), job.progress, job.started)) throw Error("STALLED");
   }
 
+  private async nyaaWhole(
+    job: Job,
+    plan: BookPlan,
+    active: () => Promise<boolean>,
+  ): Promise<Download[] | undefined> {
+    const whole = plan.wholeEdition;
+    if (!whole || !plan.infoHash || !HEX40.test(plan.infoHash)) throw Error("BAD_MANIFEST");
+    if (!Array.isArray(whole.files) || whole.files.length !== whole.volumes || whole.volumes < 1)
+      throw Error("BAD_MANIFEST");
+    const expected = whole.files.map((entry, index) => {
+      if (entry.volume !== index + 1) throw Error("BAD_MANIFEST");
+      const file = canonicalBookFile(entry.file);
+      if (!file || !bookPath(file)) throw Error("BAD_MANIFEST");
+      return { volume: entry.volume, file };
+    });
+    const hash = plan.infoHash;
+    return serialPack(hash, async () => {
+      if (!(await this.claimNyaa(job, hash))) return undefined;
+      return this.nyaaWholeManaged(job, hash, expected, active);
+    });
+  }
+
+  private async nyaaWholeManaged(
+    job: Job,
+    hash: string,
+    expected: { volume: number; file: string }[],
+    active: () => Promise<boolean>,
+  ): Promise<Download[] | undefined> {
+    const existing = await this.qb.managed(this.storage, hash).catch((e) => {
+      if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
+      throw e;
+    });
+    if (!existing) {
+      if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
+      await this.mark(job, "staging", 0);
+      return;
+    }
+    const { files, t } = existing;
+    if ((t as { hash?: unknown } | undefined)?.hash !== hash) throw Error("BAD_MANIFEST");
+    const torrentRoot = managedTorrentRoot(t);
+    const state = String((t as { state?: unknown } | undefined)?.state ?? "");
+    if (/^(?:checking|moving)/i.test(state)) {
+      let observed = 0;
+      try {
+        observed = expected.reduce((sum, entry) => {
+          const file = managedPackFile(files, entry.file, torrentRoot) as unknown as {
+            progress?: unknown;
+            size?: unknown;
+          };
+          return (
+            sum +
+            Math.floor(Number(file.progress ?? 0) * Number(file.size ?? 0))
+          );
+        }, 0);
+      } catch {
+        observed = 0;
+      }
+      const started = new Date(job.started).getTime();
+      const changed = job.changed ? new Date(job.changed).getTime() : started;
+      const now = Date.now();
+      if (observed > job.progress) {
+        await this.wait(job, observed, true);
+        return;
+      }
+      if (now - changed >= LONG_STALL_MS) {
+        await this.wait(job, job.progress, true);
+        return;
+      }
+      if (now - started >= LONG_STALL_MS) throw Error("CHECKING_TIMEOUT");
+      await this.wait(job, job.progress, false);
+      return;
+    }
+    if (WAITING.test(state)) {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
+      if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
+      return;
+    }
+    if (ERROR_STATE.test(state)) throw Error("TORRENT_INVALID");
+    if (!Array.isArray(files) || !files.length) {
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, job.progress, true);
+        if (job.state === "planned") await this.mark(job, "staging", job.progress);
+        return;
+      }
+      if (stalled(0, job.progress, job.started)) throw Error("STALLED");
+      await this.wait(job, job.progress, false);
+      return;
+    }
+    let targets: ManagedFile[];
+    try {
+      targets = expected.map((entry) => managedPackFile(files, entry.file, torrentRoot));
+    } catch {
+      throw Error("BAD_MANIFEST");
+    }
+    const indexes = targets.map((file) => file.index);
+    if (new Set(indexes).size !== indexes.length) throw Error("BAD_MANIFEST");
+    selectPack(files as { name: string; index: number; size: number }[], indexes);
+    const confirmed = files.every(
+      (file) =>
+        indexes.includes(file.index) === (((file as { priority?: number }).priority ?? 0) > 0),
+    );
+    const progressBytes = targets.reduce(
+      (sum, file) => sum + Math.floor((file.progress ?? 0) * file.size),
+      0,
+    );
+    const totalBytes = targets.reduce((sum, file) => sum + file.size, 0);
+    const allDone = targets.every((file) => (file.progress ?? 0) === 1);
+    if (allDone && confirmed) {
+      if (job.state === "planned") await this.mark(job, "downloading", progressBytes);
+      const otherSelectedIncomplete = files.some((item) => {
+        const file = item as unknown as { index: number; priority?: number; progress?: number };
+        return (
+          !indexes.includes(file.index) &&
+          (file.priority ?? 0) > 0 &&
+          (file.progress ?? 0) < 1
+        );
+      });
+      if (otherSelectedIncomplete) {
+        if (
+          ["stoppedDL", "stoppedUP", "pausedDL", "pausedUP", "stalledDL"].includes(state) ||
+          qbitStoppedByClient(t)
+        )
+          throw Error("STALLED");
+        await this.markError(job, "TORRENT_PACK_PENDING");
+        return;
+      }
+      await this.stopHash(hash);
+      const stopped = await this.qb
+        .managed(this.storage, hash)
+        .catch((e) => {
+          if (e instanceof Error && e.message === "TORRENT_MISSING") return null;
+          throw e;
+        });
+      if (stopped) {
+        const stoppedState = String(stopped.t?.state ?? "");
+        if (
+          !["stoppedDL", "stoppedUP", "pausedDL", "pausedUP"].includes(stoppedState) ||
+          /^(?:uploading|stalledUP|queuedUP|forcedUP)$/i.test(stoppedState)
+        ) {
+          await this.markError(job, "TORRENT_SEEDING");
+          return;
+        }
+      }
+      const dir = await this.storage.dir(["Downloads", "Incomplete"]);
+      const downloads: Download[] = [];
+      for (const target of targets) {
+        const parts = bookPath(target.name);
+        if (!parts) throw Error("BAD_MANIFEST");
+        const path = join(dir, ...parts);
+        const stat = await lstat(path);
+        if (
+          !stat.isFile() ||
+          stat.isSymbolicLink() ||
+          stat.nlink !== 1 ||
+          stat.size !== target.size
+        )
+          throw Error("BAD_MANIFEST");
+        const data = await readFile(path);
+        if (data.length !== target.size) throw Error("BAD_MANIFEST");
+        downloads.push({ data, bytes: data.length, path, torrentHash: hash });
+      }
+      const otherSelectedPaths: string[] = [];
+      for (const item of files) {
+        const file = item as unknown as {
+          name?: unknown;
+          index: number;
+          priority?: number;
+          progress?: number;
+        };
+        if (indexes.includes(file.index)) continue;
+        if ((file.priority ?? 0) <= 0) continue;
+        if (typeof file.name !== "string") continue;
+        const otherParts = bookPath(file.name);
+        if (otherParts) otherSelectedPaths.push(join(dir, ...otherParts));
+      }
+      for (const download of downloads) download.otherSelectedPaths = otherSelectedPaths;
+      return downloads;
+    }
+    if (STOPPED.has(state)) {
+      if (qbitStoppedByClient(t)) throw Error("STALLED");
+      const appStartable =
+        job.error === APP_STOPPED ||
+        job.state === "planned" ||
+        (job.state === "staging" && files.length > 0);
+      if (!appStartable) {
+        if (job.error !== OWNER_PAUSED) await this.markError(job, OWNER_PAUSED);
+        return;
+      }
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.space(job, Math.max(0, totalBytes - progressBytes), totalBytes, progressBytes);
+      if (job.state === "planned") await this.mark(job, "staging", progressBytes);
+      if ((await this.qb.start(this.storage, hash, indexes, active)) === "pending") return;
+      await this.mark(job, "downloading", progressBytes);
+      return;
+    }
+    if (RUNNING.test(state)) {
+      if (!confirmed) throw Error("SELECTION_NOT_CONFIRMED");
+      const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
+      if (
+        job.state === "planned" ||
+        (Number.isFinite(changed) && Date.now() - changed >= 30 * 60 * 1000)
+      ) {
+        await this.wait(job, progressBytes, true);
+        await this.mark(job, "downloading", progressBytes);
+        return;
+      }
+      if (job.error !== OWNER_PAUSED && stalled(progressBytes, job.progress, job.started))
+        throw Error("STALLED");
+      await this.mark(job, "downloading", progressBytes);
+      return;
+    }
+    if (stalled(progressBytes, job.progress, job.started)) throw Error("STALLED");
+  }
+
+  private async transferWholeEdition(
+    job: Job,
+    plan: BookPlan,
+    active: () => Promise<boolean>,
+  ): Promise<"pending" | "bound"> {
+    const whole = plan.wholeEdition;
+    if (!whole || plan.source !== "nyaa" || !plan.infoHash || !HEX40.test(plan.infoHash))
+      throw Error("BAD_MANIFEST");
+    if (!Array.isArray(whole.files) || whole.files.length !== whole.volumes || whole.volumes < 1)
+      throw Error("BAD_MANIFEST");
+    const entries = whole.files.map((entry, index) => {
+      if (entry.volume !== index + 1) throw Error("BAD_MANIFEST");
+      const unit = mangaEditionAssetUnit(plan.infoHash as string, entry.volume);
+      const file = canonicalBookFile(entry.file);
+      if (!unit || !isMangaEditionAssetUnit(unit) || !file || !bookPath(file))
+        throw Error("BAD_MANIFEST");
+      return { volume: entry.volume, unit, file };
+    });
+    await this.state.tx(async (db) => {
+      for (const entry of entries)
+        await db.query(
+          "insert into assets(title,season,unit,state) values($1,$2,$3,'needs_source') on conflict(title,season,unit) do nothing",
+          [plan.title, plan.season, entry.unit],
+        );
+    });
+    const rows = (
+      await this.state.pool.query(
+        "select a.id,a.unit,a.state,s.hash as source_hash,s.volume_number from assets a left join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3::int[])",
+        [plan.title, plan.season, entries.map((entry) => entry.unit)],
+      )
+    ).rows as {
+      id: string;
+      unit: number;
+      state: string;
+      source_hash: string | null;
+      volume_number: number | null;
+    }[];
+    const bound = new Map<number, (typeof rows)[number]>();
+    for (const entry of entries) {
+      const row = rows.find((candidate) => candidate.unit === entry.unit);
+      if (
+        row &&
+        ["queued", "running", "published", "available"].includes(row.state) &&
+        row.source_hash &&
+        Number(row.volume_number) === entry.volume
+      )
+        bound.set(entry.volume, row);
+    }
+    if (bound.size === entries.length) return "bound";
+    const downloads = await this.nyaaWhole(job, plan, active);
+    if (!downloads) return "pending";
+    if (downloads.length !== entries.length) throw Error("BAD_MANIFEST");
+    const prepared = new Map<number, { data: Buffer; hash: string }>();
+    for (const entry of entries) {
+      if (bound.has(entry.volume)) continue;
+      const download = downloads[entry.volume - 1] as Download;
+      const originalHash = digest(download.data);
+      const result = await this.normalizeDownload(plan, download, originalHash, entry.volume);
+      if (!result.data.length) throw Error("BAD_MANIFEST");
+      prepared.set(entry.volume, result);
+    }
+    for (const result of prepared.values())
+      await this.storage.publish(["Downloads", "Complete"], result.hash + ".cbz", result.data);
+    for (const entry of entries) {
+      if (bound.has(entry.volume)) continue;
+      const result = prepared.get(entry.volume);
+      if (!result) throw Error("BAD_MANIFEST");
+      const name = result.hash + ".cbz";
+      const row = (
+        await this.state.pool.query(
+          "select id,state from assets where title=$1 and season=$2 and unit=$3 for update",
+          [plan.title, plan.season, entry.unit],
+        )
+      ).rows[0] as { id: string; state: string } | undefined;
+      if (!row) throw Error("BAD_MANIFEST");
+      if (["queued", "running", "published", "available"].includes(row.state)) {
+        const source = (
+          await this.state.pool.query(
+            "select volume_number from sources where asset=$1 and hash=$2",
+            [row.id, result.hash],
+          )
+        ).rows[0] as { volume_number?: number } | undefined;
+        if (source && Number(source.volume_number) === entry.volume) continue;
+        throw Error("BAD_MANIFEST");
+      }
+      await bind(this.state, this.storage, row.id, name, result.hash, undefined, {
+        request: job.request,
+        key: job.key,
+        revision: job.revision,
+        actor: job.actor,
+        kind: plan.kind,
+        identity: plan.identity,
+        hash: plan.infoHash,
+        file: entry.file,
+        wholeEdition: { id: whole.id, volume: entry.volume, volumes: whole.volumes },
+      });
+    }
+    for (const download of downloads)
+      if (download.path) await unlink(download.path).catch(() => undefined);
+    if (typeof this.qb.forget === "function") {
+      try {
+        await this.qb.forget(this.storage, plan.infoHash);
+      } catch (error) {
+        if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
+      }
+    }
+    await releaseAdmission(this.state, job.asset);
+    return "bound";
+  }
+
   private async pixelInfo(id: string): Promise<PixelInfo> {
     const response = await pixelDrainFetch(
       this.http,
@@ -2348,7 +2692,12 @@ export class BookAcquisition {
     return title;
   }
 
-  private async normalizeDownload(plan: BookPlan, downloaded: Download, originalHash: string) {
+  private async normalizeDownload(
+    plan: BookPlan,
+    downloaded: Download,
+    originalHash: string,
+    wholeVolume?: number,
+  ) {
     const data = downloaded.data;
     const title = await this.titleFor(plan, originalHash, data);
     let english = plan.english === true;
@@ -2368,9 +2717,10 @@ export class BookAcquisition {
     } else if (title.kind === "comic") {
       english = true;
     }
-    const number = plan.volume?.number ?? plan.unit;
-    const collection = plan.volume !== undefined;
+    const number = wholeVolume ?? plan.volume?.number ?? plan.unit;
+    const collection = plan.volume !== undefined || wholeVolume !== undefined;
     const oneShot =
+      wholeVolume === undefined &&
       plan.volume !== undefined &&
       plan.volume.first === plan.volume.last &&
       plan.volume.number === 1;
@@ -2429,7 +2779,9 @@ export class BookAcquisition {
       throw Error("BAD_MANIFEST");
     }
     try {
-      const { info } = await inspectBook(normalized, { mangaVolume: !!plan.volume });
+      const { info } = await inspectBook(normalized, {
+        mangaVolume: !!plan.volume || wholeVolume !== undefined,
+      });
       validateIdentity(title, number, info);
     } catch {
       await this.quarantine(originalHash, data);
@@ -2453,6 +2805,8 @@ export class BookAcquisition {
       throw Error("BAD_MANIFEST");
     await this.storage.verify();
     if (!(await active())) throw Error("SEARCH_CHANGED");
+    if (plan.source === "nyaa" && plan.wholeEdition)
+      return await this.transferWholeEdition(job, plan, active);
     let downloaded: Download | undefined;
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);

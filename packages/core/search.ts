@@ -1371,6 +1371,7 @@ export class Searches {
       ).rows[0] as
         | { state: string; error: string | null; request: string; key: string; revision: number | string }
         | undefined;
+      if (step && step.state === "bound" && offer?.plan.wholeEdition) return "handled";
       if (step && isActiveStagingState(step.state)) return;
       if (
         step &&
@@ -1426,6 +1427,14 @@ export class Searches {
         error: row.error ?? null,
       };
     });
+    if (job === "handled")
+      return this.set(
+        s,
+        "transferring",
+        "Complete edition queued for publication.",
+        30,
+        false,
+      );
     if (job === "stopped")
       return this.set(
         s,
@@ -1493,8 +1502,8 @@ export class Searches {
         );
       }
       await this.state.pool.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
-        [job.asset],
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and (exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1) or $2::boolean)",
+        [job.asset, !!offer?.plan.wholeEdition],
       );
       await this.state.pool.query(
         "update discoveries set priority=greatest(0,priority-1000) where request=$1 and key=$2 and priority>=1000",

@@ -1,7 +1,8 @@
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { Title } from "./catalog";
+import { titleBookStatus, type Title } from "./catalog";
+import { isMangaEditionAssetUnit, mangaEditionAssetUnit } from "./manga";
 import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
 import {
@@ -418,6 +419,7 @@ export async function bind(
     hash?: string;
     file?: string;
     volume?: { number: number; first: number; last: number; edition: string };
+    wholeEdition?: { id: string; volume: number; volumes: number };
     subtitlePreference?: unknown;
   },
 ) {
@@ -430,6 +432,23 @@ export async function bind(
     )
   ).rows[0];
   if (!a || a.data.generated || a.data.retired) throw Error("NOT_REQUESTED");
+  const whole = approval?.wholeEdition;
+  if (whole) {
+    const expectedUnit =
+      a.data.kind === "manga" && titleBookStatus(a.data) === "finished"
+        ? mangaEditionAssetUnit(String(approval?.hash ?? ""), whole.volume)
+        : undefined;
+    if (
+      !expectedUnit ||
+      !isMangaEditionAssetUnit(a.unit) ||
+      a.unit !== expectedUnit ||
+      !Number.isSafeInteger(whole.volumes) ||
+      whole.volumes < 1 ||
+      whole.volume < 1 ||
+      whole.volume > whole.volumes
+    )
+      throw Error("BAD_MANIFEST");
+  }
   const { bytes } = await storage.intake(name);
   let proof: Evidence | null = null;
   if (sidecar && !sidecar.startsWith("volume-")) {
@@ -487,10 +506,10 @@ export async function bind(
       last_unit: listed.last,
     };
   }
-  if ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume))
+  if (!whole && ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume)))
     throw Error("VOLUME_REQUIRED");
   const source = {
-    volume_number: volume?.volume_number,
+    volume_number: whole?.volume ?? volume?.volume_number,
     source_name: name,
     size_bytes: String(bytes),
     hash: expected,
@@ -511,7 +530,7 @@ export async function bind(
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(
-        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision>=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
+        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt,d.decision from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision>=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
         [
           approval.request,
           approval.revision,
@@ -527,11 +546,36 @@ export async function bind(
         !consent ||
         consent.title !== a.data.id ||
         consent.season !== a.season ||
-        !consent.units.includes(a.unit) ||
+        (!consent.units.includes(a.unit) && !whole) ||
         (consent.release.extra && !consent.pack)
       )
         throw Error("SEARCH_CHANGED");
-      if (volume) {
+      if (whole) {
+        const planned = consent.decision?.wholeEdition as
+          | {
+              id?: unknown;
+              volumes?: unknown;
+              files?: { volume?: unknown; file?: unknown }[];
+            }
+          | undefined;
+        const matched = planned?.files?.find(
+          (entry) =>
+            entry.volume === whole.volume &&
+            typeof entry.file === "string" &&
+            entry.file.toLowerCase() === String(approval.file ?? "").toLowerCase(),
+        );
+        if (
+          !planned ||
+          planned.id !== whole.id ||
+          planned.volumes !== whole.volumes ||
+          !matched ||
+          (consent.release.infoHash &&
+            approval.hash &&
+            String(consent.release.infoHash).toLowerCase() !== approval.hash.toLowerCase())
+        )
+          throw Error("SEARCH_CHANGED");
+      }
+      if (volume && !whole) {
         const decision = (
           await db.query("select decision from discoveries where request=$1 and key=$2", [
             approval.request,
@@ -608,7 +652,7 @@ export async function bind(
         }
       }
     }
-    if (volume) {
+    if (volume && !whole) {
       const rows = await db.query(
         "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4 order by unit for update",
         [a.data.id, a.season, volume.first_unit, volume.last_unit],
@@ -635,9 +679,19 @@ export async function bind(
         expected,
         name,
         bytes,
-        prepared.subtitleEvidence ?? proof ?? {},
-        volume?.volume_number,
-        edition,
+        whole
+          ? {
+              wholeEdition: {
+                id: whole.id,
+                volume: whole.volume,
+                volumes: whole.volumes,
+                request: approval?.request,
+                key: approval?.key,
+              },
+            }
+          : (prepared.subtitleEvidence ?? proof ?? {}),
+        whole?.volume ?? volume?.volume_number,
+        whole?.id ?? edition,
       ],
     );
     if (approval)
