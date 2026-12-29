@@ -1,7 +1,7 @@
 # Deployment runbook for this PC
 
 This is the exact, owner-approved runbook for updating the live Media Manager
-installation on `DESKTOP-J9JA7C3` from `deploy-2f1b209` to a new snapshot
+installation on `desktop` (`desktop.tail98308c.ts.net`) from `deploy-2f1b209` to a new snapshot
 `deploy-<shortsha>` without touching media, Plex, or the shared data services.
 
 **Nothing in this runbook was executed against the live system while it was
@@ -603,6 +603,16 @@ supervision resume: Resumed` (or `NotPaused` if already resumed); `-Run` exits
 flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
 komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
+When `WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web
+chat server, `web-chat=Probation (PID <new>)` also appears and the process
+listens only on `127.0.0.1:3220` with health `http://127.0.0.1:3220/healthz`
+and `.runtime\web-chat.pid`; if it is unconfigured or fails to start, the API
+and worker still start and the output/log says why web chat was skipped. The
+page address is `https://desktop.tail98308c.ts.net`. After the app is up, the
+Tailscale Serve mapping is a one-time step that publishes HTTPS port 443 to
+loopback 3220: `tailscale serve --bg 3220`. Never use `tailscale funnel` and
+never run `tailscale serve reset`; another project owns Tailscale ports 8080
+and 8090 through 8099 on this PC.
 `-Run` calls `Set-ServiceSupervisionProviderEnvironment` before starting
 dependencies/services, so the new worker inherits `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never substitute a direct `node` launch.
@@ -664,8 +674,11 @@ Never write a PID file from an unverified PID.
 ### 5.6 Optional: install periodic supervision task (only after owner agrees)
 
 The cutover above does not require the scheduled task. Without it, API/worker
-are not restarted automatically after a crash; the sign-in task only runs at
-logon. Install the periodic task only after the owner explicitly agrees:
+(and configured web chat) are not restarted automatically after a crash; the
+sign-in task only runs at logon. The supervisor manages web chat only when
+`WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web chat
+server; a web-chat crash loop backs off without blocking API/worker. Install
+the periodic task only after the owner explicitly agrees:
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
@@ -688,6 +701,7 @@ Set-Location $Live
 . .\scripts\env.ps1
 .\mm.ps1 diag health
 curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:3210/v1/diagnostics
+curl.exe -s http://127.0.0.1:3220/healthz
 Invoke-RestMethod http://127.0.0.1:18096/health
 Invoke-RestMethod http://127.0.0.1:25601/api/v1/claim
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
@@ -700,7 +714,11 @@ Expected: `diag health` has `db:true`, non-null queues, `disk` object,
 `komga:"up"`, `jellyfin:"up"`; API returns `401`; Jellyfin `Healthy`; Komga
 `isClaimed:true`; API/worker command lines point at
 `$NewDeploy\dist\apps\manager\main.js api|worker`; PID files match the running
-API/worker PIDs; relay and dependencies still running.
+API/worker PIDs; relay and dependencies still running. When web chat is
+configured, `/healthz` returns `{"ok":true}`, the process command line ends
+`main.js web-chat start`, it listens only on `127.0.0.1:3220`, and
+`.runtime\web-chat.pid` matches it; otherwise web chat is clearly reported as
+not configured/skipped without affecting API/worker.
 
 ### 6.2 Migration version
 
@@ -876,7 +894,8 @@ A plain `-Run -DeploymentRoot $OldDeploy` immediately afterwards would report
 `Cooldown` and refuse to start API/worker until the backoff expires. The
 rollback below avoids that: `-StopManaged -DeploymentRoot $NewDeploy` clears
 the managed cooldown, outage and probation state for every service (API,
-worker and dependencies) even when no new process is running, so the old
+worker, configured web chat and dependencies) even when no new process is
+running, so the old
 snapshot can start immediately. Run `-StopManaged` before `-Resume`/`-Run`
 even when the new start failed before launching anything. After
 `-StopManaged`, run `-CheckStart -DeploymentRoot $OldDeploy` (read-only) and
@@ -907,19 +926,28 @@ if($newPids.Count -ne 2){ throw "Expected 2 new API/worker processes, found $($n
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $NewDeploy
 ```
 Pass condition: exit `0` and output `Service supervision stop: Stopped
-(api:<pid>, worker:<pid>)` or `Service supervision stop: NotRunning ()`.
+(api:<pid>, worker:<pid>)` (with `web-chat:<pid>` appended when configured web
+chat was running) or `Service supervision stop: NotRunning ()`. `-StopManaged`
+always includes the verified web-chat role, so rolling back to an older
+snapshot without web chat cannot leave an orphan page process.
 
 ```powershell
 $aliveNew = @($newPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 if($aliveNew.Count -ne 0){ throw "New PIDs still alive: $($aliveNew -join ', ')" }
 $newRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' })
-if($newRemaining.Count -ne 0){ throw 'New deployment API/worker still running' }
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker|web-chat)\s*' })
+if($newRemaining.Count -ne 0){ throw 'New deployment API/worker/web-chat still running' }
 $apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
 if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
+$newWebChatPids = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like "*$NewDeploy*" -and $_.CommandLine -match 'main\.js"?\s+web-chat\s+start' } |
+  Select-Object -ExpandProperty ProcessId)
+$webChatListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3220 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in $newWebChatPids })
+if($webChatListeners.Count -ne 0){ throw 'Web chat port 3220 is still owned by the new deployment' }
 ```
 Pass condition: exit `0` with no output; every recorded new PID is gone, no
-`$NewDeploy` API/worker process remains, and port `3210` has no listener.
+`$NewDeploy` API/worker/web-chat process remains, and ports `3210`/`3220` have
+no listener from the new deployment.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $OldDeploy
@@ -968,7 +996,10 @@ active steps so old `2f1b209` cannot restart a stopped torrent, and returns
 Pass condition: exit `0` with dependencies `Adopted` and old api/worker
 `Probation` (PID values printed). `-Run` uses the new supervisor script with
 `-DeploymentRoot $OldDeploy`, so it loads `PROWLARR_KEY` from the shared
-`.runtime\indexer\config.xml` before starting the old worker.
+`.runtime\indexer\config.xml` before starting the old worker. Because the old
+snapshot has no web chat server, the new supervisor skips web chat even if
+`WEB_CHAT_ORIGIN` remains in the shared `.env`, and reports the skip; no
+orphan web-chat process is left behind.
 
 **PID record format after rollback.** Old `2f1b209` scripts read the new
 two-line PID files as invalid. After the rollback `-Run` above (which uses the
@@ -1046,7 +1077,8 @@ touches media, requests, follows or monitors.
 Old `2f1b209` ignores `import_moves` and `moved_to` and expects a
 pre-publication source in `Downloads/Complete`; a moved-but-unpublished item
 therefore fails with `ENOENT`. Before starting old code, stop the new API/worker
-(7.1) and drain or finish moves first. Check for any still-open intents:
+(and configured web chat; `-StopManaged` covers all of them) in 7.1 and drain
+or finish moves first. Check for any still-open intents:
 
 ```powershell
 $openSql = @"

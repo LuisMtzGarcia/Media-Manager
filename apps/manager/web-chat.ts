@@ -33,7 +33,7 @@ export async function webChatCommand(state: State, args: string[]): Promise<unkn
     } catch (error) {
       if (error instanceof Error && error.message.includes("WEB_CHAT_ORIGIN")) {
         console.error(
-          "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://<pc-tailnet-name> (for example https://pc.tailnet.ts.net) in .env or the environment.",
+          "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://desktop.tail98308c.ts.net in .env or the environment.",
         );
         process.exitCode = 1;
         return undefined;

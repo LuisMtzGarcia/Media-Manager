@@ -99,7 +99,7 @@ export async function createWebChatServer(options: WebChatServerOptions) {
     configuredOrigin = normalizeConfiguredOrigin(options.configuredOrigin ?? process.env.WEB_CHAT_ORIGIN);
   } catch {
     throw Error(
-      "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://<pc-tailnet-name> (for example https://pc.tailnet.ts.net)",
+      "WEB_CHAT_ORIGIN is required: set WEB_CHAT_ORIGIN=https://desktop.tail98308c.ts.net in .env or the environment.",
     );
   }
   const vapid = options.vapid ?? (await loadOrCreateVapidKeys(runtimeDir));

@@ -2,19 +2,20 @@
 
 Media Manager can run a small private chat page on this PC. It listens only on
 loopback (`127.0.0.1:3220` by default), is published only through Tailscale
-Serve with HTTPS, and is off by default. Telegram is unchanged and keeps
-working. Never use Tailscale Funnel and never bind the page to a LAN or public
-address; the server refuses to start on a non-loopback address.
+Serve with HTTPS, and is off by default until `WEB_CHAT_ORIGIN` is set. Telegram
+is unchanged and keeps working. Never use Tailscale Funnel and never bind the
+page to a LAN or public address; the server refuses to start on a non-loopback
+address. The page's address is `https://desktop.tail98308c.ts.net`.
 
 ## 1. Tailscale on the PC and iPhone
 
 1. Install Tailscale on the PC and sign in to your tailnet.
 2. Install Tailscale from the App Store on the iPhone and sign in to the same
    tailnet. Confirm both devices show up with `tailscale status` on the PC.
-3. Note the PC's Tailscale name or address from `tailscale status` (for example
-   `pc.tailnet.ts.net`). The phone reaches the page only while Tailscale is on.
+3. The PC's Tailscale name is `desktop.tail98308c.ts.net`. The phone reaches the
+   page only while Tailscale is on.
 
-## 2. Start the page and publish it
+## 2. Configure the page and publish it once
 
 Set the explicit public origin in `.env` (or the environment) before starting.
 The server refuses to start without it and rejects foreign `Host` values.
@@ -22,25 +23,34 @@ Loopback origins (`http://127.0.0.1:3220`, `http://localhost:3220`) remain
 allowed for local use only.
 
 ```dotenv
-WEB_CHAT_ORIGIN=https://<pc-tailnet-name>
+WEB_CHAT_ORIGIN=https://desktop.tail98308c.ts.net
 ```
 
-From PowerShell 7 in the Media Manager checkout (or deployed snapshot):
+When `WEB_CHAT_ORIGIN` is set, `scripts/start.ps1`, sign-in unattended startup
+and the periodic supervisor start the web chat process together with the API
+and worker: detached and hidden, loopback-only on `127.0.0.1:3220`,
+health-checked at `http://127.0.0.1:3220/healthz`, with
+`.runtime\web-chat.pid` (PID plus start time) and `.runtime\web-chat.log`. An
+already healthy process is adopted. If the page is not configured, or if it
+fails to start (for example port 3220 belongs to another program), the rest of
+the app still starts and reports why the page was skipped; a foreign listener is
+preserved, never killed. No manual `web-chat start` window is needed.
+
+Run the migration once, then make the one-time Tailscale Serve mapping. This
+publishes HTTPS port **443** to loopback port **3220**:
 
 ```powershell
 .\mm.ps1 migrate
-.\mm.ps1 web-chat start
-```
-
-Leave that window open, or run it as the optional supervised service described
-below. In a second PowerShell 7 window, publish the loopback port with HTTPS:
-
-```powershell
 tailscale serve --bg 3220
 tailscale serve status
 ```
 
-Open `https://<pc-tailnet-name>/` on the iPhone. Do not use `tailscale funnel`.
+`tailscale serve --bg 3220` is a one-time step per PC/tailnet login. Never use
+`tailscale funnel`, and never run `tailscale serve reset`: another project owns
+Tailscale ports 8080 and 8090 through 8099 on this PC. If you need to check the
+mapping, `tailscale serve status` is read-only.
+
+Open `https://desktop.tail98308c.ts.net/` on the iPhone.
 
 ## 3. Pair the iPhone
 
@@ -99,27 +109,33 @@ server reconnects its listener with bounded backoff.
 
 ## 6. Turn it off
 
-Stop the `web-chat start` window (Ctrl+C), or stop the supervised service, then
-remove the Tailscale Serve mapping:
+Remove `WEB_CHAT_ORIGIN` from `.env` (or the environment) and restart the app
+so web chat is skipped, or stop the supervised service. To remove only this
+page's Tailscale Serve mapping, use the HTTPS-port-specific command:
 
 ```powershell
 tailscale serve --https=443 off
-# or remove every Serve mapping on this PC:
-tailscale serve reset
 ```
+
+Never run `tailscale serve reset`; another project owns Tailscale ports 8080 and
+8090 through 8099. Never use `tailscale funnel`.
 
 Revoke devices with `.\mm.ps1 web-chat revoke --all` if you are retiring the
 page. The additive migration `0128_web_chat.sql` can stay in place; older
 snapshots keep working. VAPID keys live in `.runtime/web-push.json` (never in
 Git); delete that file only if you intend to invalidate all push subscriptions.
 
-## Optional service supervision
+## Service supervision and rollback
 
-The page is not started by `scripts/start.ps1` and is off by default. This
-branch does not modify `scripts/service-supervisor.ps1` (owned by another
-workstream), so supervision currently manages only the API and worker. To run
-the page continuously today, keep `.\mm.ps1 web-chat start` open in its own
-window or start it from a separate user task. If the supervisor owner adds an
-optional web-chat service later, it should be gated behind an explicit opt-in
-flag and use the same loopback-only `web-chat` command and `/healthz` probe;
-without that flag supervision must remain unchanged.
+`scripts/start.ps1`, unattended sign-in startup and
+`scripts/service-supervisor.ps1` manage web chat like the API and worker only
+when `WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web
+chat server. The supervisor keeps per-service cooldown and probation for
+web-chat; a crash loop backs off without blocking or restarting the API and
+worker. `-StopManaged` and `-Transition` include the verified web-chat process,
+`-CheckStart` reports its port and health (or that it is not configured or not
+supported by the snapshot), and `-PinDeployment` pins the compiled
+`dist/apps/manager/web-chat-server.js` with the rest of the snapshot. Rolling
+back to an older snapshot without web chat stops the new snapshot's web-chat
+process and skips starting web chat from the old snapshot even if
+`WEB_CHAT_ORIGIN` remains in the shared `.env`.

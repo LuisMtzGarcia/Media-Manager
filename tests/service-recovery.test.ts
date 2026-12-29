@@ -1374,8 +1374,8 @@ $entry='C:\\repo\\dist\\apps\\manager\\main.js'
 $launch='--env-file="C:\\repo\\.env" "C:\\repo\\dist\\apps\\manager\\main.js" worker'
 $legacy='--env-file=.env dist/apps/manager/main.js worker'
 $out=[ordered]@{}
-$out.userShort=(Test-RecoveryUserIdEqual 'Luis Martinez' 'DESKTOP-J9JA7C3\\Luis Martinez')
-$out.userOther=(Test-RecoveryUserIdEqual 'OTHER\\Luis Martinez' 'DESKTOP-J9JA7C3\\Luis Martinez')
+$out.userShort=(Test-RecoveryUserIdEqual 'Luis Martinez' 'desktop\\Luis Martinez')
+$out.userOther=(Test-RecoveryUserIdEqual 'OTHER\\Luis Martinez' 'desktop\\Luis Martinez')
 $out.userExact=(Test-RecoveryUserIdEqual 'TEST\\owner' 'test\\OWNER')
 $out.scriptOk=(Test-RecoveryScriptInvocation -Arguments '-NoLogo -File "C:\\repo\\scripts\\service-supervisor.ps1" -Run' -ScriptPath 'C:\\repo\\scripts\\service-supervisor.ps1')
 $out.scriptEcho=(Test-RecoveryScriptInvocation -Arguments 'cmd /c echo "C:\\repo\\scripts\\service-supervisor.ps1"' -ScriptPath 'C:\\repo\\scripts\\service-supervisor.ps1')
