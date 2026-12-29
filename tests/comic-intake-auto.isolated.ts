@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { State } from "../packages/core/state";
+import { digest, State } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { consume, deliverReplies, type Messenger, type Update } from "../packages/core/telegram";
 import {
   classifyIntake,
   ComicIntakeWorker,
+  intakeKey,
   parseListingName,
+  recordComicIntake,
   type IntakeHit,
 } from "../packages/core/comic-intake";
+import { legacyNormalize, normalize } from "../packages/core/catalog";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { control } from "../packages/core/controls";
 import { Requests } from "../packages/core/requests";
-import { say } from "../apps/manager/chat";
+import { say, unseenAlerts } from "../apps/manager/chat";
 
 async function withSchema<T>(
   fn: (state: State, reopen: () => Promise<State>) => Promise<T>,
