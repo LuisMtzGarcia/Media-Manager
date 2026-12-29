@@ -910,7 +910,8 @@ export async function inspectComicContent(
     const median = medianOf(issueEntries.map((entry) => entry.candidate.pages)) ?? 0;
     if (parts < requiredIssues.length && median <= 40)
       return reject(missingIssues, "issues");
-  }  if (wholeRun) {
+  }
+  if (wholeRun) {
     const primary = classified.filter((entry) => entry.kind !== "extra");
     if (primary.length) {
       const explicitUnits = new Set<number>();
