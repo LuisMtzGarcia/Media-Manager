@@ -34,6 +34,8 @@ try{
         & "$PSScriptRoot\volume.ps1" | Out-Null
     }
     $deploymentRoot=Get-RecoveryCanonicalPath -Path (Join-Path $PSScriptRoot '..')
+    $stoppedMarker=Join-Path $deploymentRoot '.runtime\service-supervision.stopped'
+    if(Test-Path -LiteralPath $stoppedMarker -PathType Leaf){Remove-Item -LiteralPath $stoppedMarker -Force}
     $apiLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'api'
     $workerLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'worker'
     $node=$apiLaunchIdentity.NodePath

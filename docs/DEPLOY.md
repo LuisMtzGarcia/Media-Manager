@@ -583,13 +583,19 @@ start services and does not need `PROWLARR_KEY`.
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -PinDeployment -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
 & $Pwsh -NoLogo -NoProfile -Command ". '$Recovery'; Resolve-RecoveryPinnedSnapshotRoot -RepositoryRoot '$Live'"
+# If the owner approved periodic supervision, update the one task to the new
+# snapshot NOW, while supervision is still paused and BEFORE -Resume:
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
 ```
 Pass condition after each command: pin exits `0` and prints `Service
 supervision deployment pinned: <NewDeploy> (<N> files, <M> compiled; <manifest
-path>)`; `-Status` exits `0` and shows `Paused: True` (the task may be absent or
-not registered; that is expected because the periodic task is optional);
-resolver exits `0` and prints `$NewDeploy`. Do not run `-Install` here unless
-the owner approves the optional task in 5.6.
+path>)`; `-Status` exits `0` and shows `Paused: True`; resolver exits `0` and
+prints `$NewDeploy`; when approved, `-Install` exits `0` and prints `Installed`
+or `Updated` (existing task from the old snapshot is recognized as owned and
+re-pointed to `$NewDeploy` while paused). Do not resume until the task points
+at `$NewDeploy`; a task still pointing at an old snapshot hands over only to
+the verified currently pinned snapshot or refuses and records why, never
+starting the old version.
 
 ### 5.5 Resume and start the new API and worker
 
@@ -602,7 +608,8 @@ supervision resume: Resumed` (or `NotPaused` if already resumed); `-Run` exits
 `0` and prints `Service supervision Probation: postgres=Adopted, redis=Adopted,
 flaresolverr=Adopted, prowlarr=Adopted, komga=Adopted, qbittorrent=Adopted,
 komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
-(relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
+(relay appears only when opted in; studies/Jellyfin appear as optional
+`studies=...`/`jellyfin=...` entries when present and never block core).
 When `WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web
 chat server, `web-chat=Probation (PID <new>)` also appears and the process
 listens only on `127.0.0.1:3220` with health `http://127.0.0.1:3220/healthz`
@@ -690,23 +697,58 @@ Never write a PID file from an unverified PID.
 ### 5.6 Optional: install periodic supervision task (only after owner agrees)
 
 The cutover above does not require the scheduled task. Without it, API/worker
-(and configured web chat) are not restarted automatically after a crash; the
-sign-in task only runs at logon. The supervisor manages web chat only when
-`WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web chat
-server; a web-chat crash loop backs off without blocking API/worker. Install
-the periodic task only after the owner explicitly agrees:
+(and configured web chat) are not restarted automatically after a crash.
+Owner design decision: the one periodic task does everything, including the
+start after sign-in; the separate sign-in task `MediaManager.UnattendedStartup`
+is not installed (leave `scripts/unattended-startup.ps1` working for manual
+use only). The supervisor manages web chat only when `WEB_CHAT_ORIGIN` is
+configured and the pinned snapshot includes the web chat server; a web-chat
+crash loop backs off without blocking API/worker. The periodic task must be
+installed/updated in 5.4 before `-Resume`; do not resume cutover with a task
+pointing at the old snapshot. The task action is
+windowless (`conhost.exe --headless "<pwsh>" ... -File "<script>" -Run`), runs
+every 5 minutes with a 10-minute execution limit, per-user `Interactive`/
+`Limited` principal (not elevated), `MultipleInstances: IgnoreNew` and Task
+Scheduler priority 8 (below normal). A healthy cycle uses a cheap read-only
+fast path (metadata/identity + live process/listener/HTTP checks, no re-hash,
+no actions); any dead service, changed pinned file, missing/wrong ExtHDD,
+pause or pending state falls back to full verification of every pinned file
+and the volume before any start/stop. `conhost --headless` returns `0` to Task
+Scheduler even on failure, so each `-Run` records bounded
+`.runtime\service-supervision.last-run.json` and `-Status` prints `LastRun`.
+
+Single commands (no elevation if host policy allows; use the candidate snapshot
+script `$Supervisor`):
 
 ```powershell
+# Install (or update an owned old task) once the owner approves:
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Install -DeploymentRoot $NewDeploy
+# Read-only status, including durable Paused flag and last-run result:
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
+# Rollback/uninstall: removes only the owned task; running app is untouched:
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Uninstall -DeploymentRoot $NewDeploy
 ```
+
 Pass condition after each command: `-Install` exits `0` and prints `Service
 supervision task 'MediaManager.ServiceSupervision': Installed` (first time) or
 `Updated` (existing task from another snapshot is recognized as owned by this
-repository); `-Status` exits `0` and shows `Ready`, `Owned: True`, bundled
-`pwsh.exe`, arguments with `-DeploymentRoot "$NewDeploy" -Run`, working
-directory `$NewDeploy`, `Paused: False`. Task registration may require an
-elevated shell depending on host policy `[OWNER]`.
+repository); `-Status` exits `0` and shows `Ready`, `Owned: True`, windowless
+`conhost.exe` action with `--headless "<NewDeploy>\.tools\pwsh\pwsh.exe"` and
+`-DeploymentRoot "$NewDeploy" -Run -IntervalMinutes 5`, working directory
+`$NewDeploy`, `Paused: False`, and any `LastRun` record; `-Uninstall` exits `0`
+and prints `Removed` (or `Absent`) without stopping API/worker/dependencies.
+Task registration may require an elevated shell depending on host policy
+`[OWNER]`.
+
+Pause/resume for the owner are the two root files `Pause Service Supervision.cmd`
+and `Resume Service Supervision.cmd`; they write/remove the durable shared
+`.runtime\service-supervision.pause` marker and are serialized with a running
+pass by the `ServiceSupervision` mutex. To quiet the existing sign-in task too,
+refresh it only with the same relay consent it already has (the live task uses
+`-IncludeKomgaRelay`): `pwsh.exe -NoLogo -NoProfile -File .\scripts\unattended-startup.ps1 -Install -IncludeKomgaRelay`
+(add `-WaitForVolumeSeconds`/`-StartupAttempts`/`-RetryDelaySeconds` if they
+differ from defaults). Re-installing without `-IncludeKomgaRelay` drops relay
+consent.
 
 ## 6. Proof it works `[LIVE-ONLY]`
 
@@ -884,13 +926,18 @@ the sign-in task only runs at logon. If the owner approved 5.6, run:
 ```powershell
 Get-ScheduledTaskInfo -TaskName 'MediaManager.ServiceSupervision' |
   Select-Object LastRunTime,LastTaskResult,NextRunTime,NumberOfMissedRuns
+Get-Content -LiteralPath "$Live\.runtime\service-supervision.last-run.json" -Raw
 Get-Content -LiteralPath "$Live\.runtime\service-supervision.json" -Raw
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Status -DeploymentRoot $NewDeploy
 ```
 
-Pass condition after at least one scheduled cycle: `LastTaskResult` is `0`,
-`LastRunTime` is recent, `NextRunTime` is within ~2 minutes; state shows
-api/worker `Stable` after probation (or `Probation` briefly), no active outage
-or cooldown. This is the live proof that periodic supervision runs after
+Pass condition after at least one scheduled cycle: `LastTaskResult` is `0`
+(headless `conhost` always reports `0`; the real result is in
+`service-supervision.last-run.json`, expected `status: Ready`, `exitCode: 0`,
+no `error`), `LastRunTime` is recent, `NextRunTime` is within ~5 minutes;
+state shows api/worker `Stable` after probation (or `Probation` briefly), no
+active outage or cooldown. Verify no console window/focus change is observed
+during a cycle. This is the live proof that periodic supervision runs after
 sign-in.
 
 ## 7. Rollback `[OWNER]`
@@ -931,8 +978,12 @@ Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
 `Paused` without starting anything. The periodic supervision task is **not
 required** for rollback. If the optional task was installed in 5.6, update it
 to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
-`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees; the
-required rollback below does not depend on it.
+`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees, while
+supervision is still paused and before `-Resume`; the required rollback below
+does not depend on it. `-StopManaged` records the durable manual-stop marker,
+so any scheduled pass that runs between `-Resume` and the manual `-Run` stays
+`Stopped` (a scheduled handover preserves `-Scheduled`) and cannot start old or
+new code; only the explicit manual `-Run` below clears the stop marker.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 2f1b209"
@@ -1191,9 +1242,14 @@ The following were **not** verified live in this change and must be observed
 during/after the deployment:
 
 - If the optional task was installed in 5.6: Task Scheduler actually runs
-  `MediaManager.ServiceSupervision` every 2 minutes under the
-  `Interactive`/`Limited` principal, and registration works without elevation
-  (or needs an elevated shell).
+  `MediaManager.ServiceSupervision` every 5 minutes under the
+  `Interactive`/`Limited` principal with the windowless
+  `conhost.exe --headless` action, 10-minute execution limit, below-normal
+  priority, no visible window/focus change, and registration works without
+  elevation (or needs an elevated shell). Because headless conhost reports
+  `LastTaskResult` `0`, verify the real outcome in
+  `.runtime\service-supervision.last-run.json`/`-Status`; a healthy cycle must
+  leave `.runtime\service-supervision.fast.json` and not re-hash pinned files.
 - WMI/CIM detached launch works under the Task Scheduler principal.
 - If the optional task was installed: killing the API, worker, PostgreSQL,
   Memurai, Komga, qBittorrent, Prowlarr, FlareSolverr, or the relay is detected

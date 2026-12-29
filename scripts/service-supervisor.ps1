@@ -1,4 +1,4 @@
-# Opt-in periodic Windows supervision for the managed Media Manager API, worker
+﻿# Opt-in periodic Windows supervision for the managed Media Manager API, worker
 # and (only when WEB_CHAT_ORIGIN is configured and the pinned snapshot supports
 # it) loopback web chat.
 # Dot-sourcing defines functions only and changes nothing.
@@ -19,6 +19,7 @@ param(
     [switch]$Uninstall,
     [switch]$Status,
     [switch]$Run,
+    [switch]$Scheduled,
     [switch]$Pause,
     [switch]$Resume,
     [switch]$PinDeployment,
@@ -27,7 +28,7 @@ param(
     [switch]$CheckStart,
     [string]$DeploymentRoot=$null,
     [string]$StoppingDeploymentRoot='',
-    [int]$IntervalMinutes=2,
+    [int]$IntervalMinutes=5,
     [int]$WaitForVolumeSeconds=0,
     [int]$CooldownSeconds=120,
     [int]$MaxCooldownSeconds=1800,
@@ -310,7 +311,10 @@ function Get-ServiceSupervisionConfiguration {
         ScriptPath=(Join-Path $scripts 'service-supervisor.ps1')
         DeploymentManifestFile=(Join-Path $runtime ('service-supervision.deployment.'+$deploymentKey+'.json'))
         PauseFile=(Join-Path $runtime 'service-supervision.pause')
+        StoppedFile=(Join-Path $runtime 'service-supervision.stopped')
         StateFile=(Join-Path $runtime 'service-supervision.json')
+        FastStateFile=(Join-Path $runtime 'service-supervision.fast.json')
+        LastRunFile=(Join-Path $runtime 'service-supervision.last-run.json')
         LogFile=(Join-Path $runtime 'service-supervision.log')
         NodeRelativePath='.tools/node-v24.24.0-win-x64/node.exe'
         PowerShellRelativePath='.tools/pwsh/pwsh.exe'
@@ -453,6 +457,18 @@ function Write-ServiceSupervisionTextFile {
 
 function Get-ServiceSupervisionUtcUnixSeconds {
     return [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+}
+
+function Get-ServiceSupervisionBootUptimeMilliseconds {
+    try{
+        $ticks64=[Environment]::TickCount64
+        if($null -ne $ticks64 -and [int64]$ticks64 -ge 0){return [int64]$ticks64}
+    }catch{}
+    try{
+        $ticks=[int64][Environment]::TickCount
+        if($ticks -lt 0){$ticks=$ticks+[int64]4294967296}
+        return $ticks
+    }catch{return [int64]0}
 }
 
 function Get-ServiceSupervisionEnsureRuntimeAdapter {
@@ -681,6 +697,23 @@ function Assert-ServiceSupervisionDeployment {
     }
 }
 
+function Get-ServiceSupervisionHeadlessHostPath {
+    $systemRoot=$env:SystemRoot
+    if([string]::IsNullOrWhiteSpace($systemRoot)){$systemRoot='C:\Windows'}
+    return (Join-Path (Join-Path $systemRoot 'System32') 'conhost.exe')
+}
+
+function Set-ServiceSupervisionLowPriority {
+    param([hashtable]$Adapters=@{})
+    $set=Get-RecoveryAdapter $Adapters 'SetLowPriority' {
+        try{
+            [Diagnostics.Process]::GetCurrentProcess().PriorityClass=[Diagnostics.ProcessPriorityClass]::BelowNormal
+            return $true
+        }catch{return $false}
+    }
+    return [bool](& $set)
+}
+
 function Get-ServiceSupervisionCurrentUserId {
     param([hashtable]$Adapters=@{})
     $current=Get-RecoveryAdapter $Adapters 'CurrentUserId' {
@@ -825,12 +858,23 @@ function Get-ServiceSupervisionNativeTask {
     $startWhenAvailable=$false
     $allowStartIfOnBatteries=$false
     $dontStopIfGoingOnBatteries=$false
+    $executionTimeLimitSeconds=$null
+    $priority=$null
     if($null -ne $task.Settings){
         if($null -ne $task.Settings.PSObject.Properties['Enabled'] -and $null -ne $task.Settings.Enabled){$settingsEnabled=[bool]$task.Settings.Enabled}
         $multipleInstances=[string]$task.Settings.MultipleInstances
         $startWhenAvailable=[bool]$task.Settings.StartWhenAvailable
         $allowStartIfOnBatteries=[bool]$task.Settings.AllowStartIfOnBatteries
         $dontStopIfGoingOnBatteries=[bool]$task.Settings.DontStopIfGoingOnBatteries
+        if($null -ne $task.Settings.PSObject.Properties['ExecutionTimeLimit'] -and $null -ne $task.Settings.ExecutionTimeLimit){
+            $limitRaw=$task.Settings.ExecutionTimeLimit
+            if($limitRaw -is [TimeSpan]){$executionTimeLimitSeconds=[int64]$limitRaw.TotalSeconds}
+            else{$executionTimeLimitSeconds=ConvertFrom-ServiceSupervisionIsoDurationSeconds -Text ([string]$limitRaw)}
+        }
+        if($null -ne $task.Settings.PSObject.Properties['Priority'] -and $null -ne $task.Settings.Priority){
+            $priorityValue=0
+            if([int]::TryParse([string]$task.Settings.Priority,[ref]$priorityValue)){$priority=$priorityValue}
+        }
     }
     $settings=[pscustomobject]@{
         Enabled=$settingsEnabled
@@ -838,6 +882,8 @@ function Get-ServiceSupervisionNativeTask {
         StartWhenAvailable=$startWhenAvailable
         AllowStartIfOnBatteries=$allowStartIfOnBatteries
         DontStopIfGoingOnBatteries=$dontStopIfGoingOnBatteries
+        ExecutionTimeLimitSeconds=$executionTimeLimitSeconds
+        Priority=$priority
     }
     $state=[string]$task.State
     $enabled=($settingsEnabled -and $state -ne 'Disabled')
@@ -870,7 +916,7 @@ function Register-ServiceSupervisionNativeTask {
     $startAt=(Get-Date).AddMinutes(1)
     $trigger=New-ScheduledTaskTrigger -Once -At $startAt -RepetitionInterval (New-TimeSpan -Seconds $Definition.ExpectedTrigger.RepetitionIntervalSeconds) -RepetitionDuration (New-TimeSpan -Days $Definition.RepetitionDurationDays)
     $principal=New-ScheduledTaskPrincipal -UserId $Definition.Principal.UserId -LogonType Interactive -RunLevel Limited
-    $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+    $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds ([int]$Definition.ExecutionTimeLimitSeconds)) -Priority ([int]$Definition.Priority)
     Register-ScheduledTask -TaskName $Definition.TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $Definition.Description -Force | Out-Null
     Enable-ScheduledTask -TaskName $Definition.TaskName -ErrorAction Stop | Out-Null
 }
@@ -885,7 +931,7 @@ function Get-ServiceSupervisionTaskDefinition {
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
         [string]$TaskName='MediaManager.ServiceSupervision',
         [string]$UserId=$null,
-        [int]$IntervalMinutes=2,
+        [int]$IntervalMinutes=5,
         [int]$WaitForVolumeSeconds=0,
         [int]$CooldownSeconds=120,
         [int]$MaxCooldownSeconds=1800,
@@ -904,7 +950,11 @@ function Get-ServiceSupervisionTaskDefinition {
     if([string]::IsNullOrWhiteSpace($UserId)){throw 'UserId is required'}
     $triggerDays=3650
     $scriptPath=$config.ScriptPath
-    $arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$scriptPath+'" -DeploymentRoot "'+$root+'" -Run -IntervalMinutes '+$IntervalMinutes+' -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -CooldownSeconds '+$CooldownSeconds+' -MaxCooldownSeconds '+$MaxCooldownSeconds+' -StartupLockTimeoutMilliseconds '+$StartupLockTimeoutMilliseconds+' -ProbationSeconds '+$ProbationSeconds
+    $executionTimeLimitSeconds=600
+    $priority=8
+    $headlessHost=Get-ServiceSupervisionHeadlessHostPath
+    $pwshArguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$scriptPath+'" -DeploymentRoot "'+$root+'" -Run -IntervalMinutes '+$IntervalMinutes+' -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -CooldownSeconds '+$CooldownSeconds+' -MaxCooldownSeconds '+$MaxCooldownSeconds+' -StartupLockTimeoutMilliseconds '+$StartupLockTimeoutMilliseconds+' -ProbationSeconds '+$ProbationSeconds+' -Scheduled'
+    $arguments='--headless "'+$config.PowerShellPath+'" '+$pwshArguments
     $principal=[pscustomobject]@{ UserId=$UserId; LogonType='Interactive'; RunLevel='Limited' }
     $settings=[pscustomobject]@{
         Enabled=$true
@@ -912,6 +962,8 @@ function Get-ServiceSupervisionTaskDefinition {
         StartWhenAvailable=$true
         AllowStartIfOnBatteries=$true
         DontStopIfGoingOnBatteries=$true
+        ExecutionTimeLimitSeconds=$executionTimeLimitSeconds
+        Priority=$priority
     }
     $expectedTrigger=[pscustomobject]@{
         Kind='Once'
@@ -924,16 +976,19 @@ function Get-ServiceSupervisionTaskDefinition {
         DeploymentRoot=$root
         DeploymentManifestFile=$config.DeploymentManifestFile
         UserId=$UserId
-        Executable=$config.PowerShellPath
+        Executable=$headlessHost
         Arguments=$arguments
         WorkingDirectory=$root
         ScriptPath=$scriptPath
+        PowerShellPath=$config.PowerShellPath
         IntervalMinutes=$IntervalMinutes
         WaitForVolumeSeconds=$WaitForVolumeSeconds
         CooldownSeconds=$CooldownSeconds
         MaxCooldownSeconds=$MaxCooldownSeconds
         StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
         ProbationSeconds=$ProbationSeconds
+        ExecutionTimeLimitSeconds=$executionTimeLimitSeconds
+        Priority=$priority
         Trigger='Once'
         RepetitionIntervalMinutes=$IntervalMinutes
         RepetitionIntervalSeconds=([int64]$IntervalMinutes*60)
@@ -944,7 +999,7 @@ function Get-ServiceSupervisionTaskDefinition {
         Settings=$settings
         RunLevel='Limited'
         MultipleInstances='IgnoreNew'
-        Description='Media Manager opt-in periodic supervision of the managed API and worker only (verified deployment manifest and ExtHDD; locks, cooldown, probation and durable pause).'
+        Description='Media Manager opt-in periodic supervision of the managed API and worker only (windowless headless host, below-normal priority, 10-minute limit, verified deployment manifest and ExtHDD; locks, cooldown, probation and durable pause).'
     }
 }
 
@@ -991,6 +1046,28 @@ function Test-ServiceSupervisionTaskScriptOwned {
     return ($segments[3] -ieq 'service-supervisor.ps1')
 }
 
+function Test-ServiceSupervisionTaskActionOwned {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Execute,
+        [AllowNull()][AllowEmptyString()][string]$Arguments,
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)][string]$PowerShellPath
+    )
+    if([string]::IsNullOrWhiteSpace($Execute) -or [string]::IsNullOrWhiteSpace($Arguments)){return $false}
+    $headlessHost=Get-ServiceSupervisionHeadlessHostPath
+    if(Test-RecoveryPathEqual $Execute $headlessHost){
+        $tokens=@(ConvertFrom-ServiceSupervisionCommandLine -Text $Arguments)
+        if($tokens.Count -lt 3){return $false}
+        if([string]$tokens[0] -ine '--headless'){return $false}
+        if(-not (Test-RecoveryPathEqual ([string]$tokens[1]) $PowerShellPath)){return $false}
+    }elseif(-not (Test-RecoveryPathEqual $Execute $PowerShellPath)){
+        return $false
+    }
+    $invoked=Get-ServiceSupervisionInvokedScriptPath -Arguments $Arguments
+    if($null -eq $invoked){return $false}
+    return (Test-ServiceSupervisionTaskScriptOwned -ScriptPath $invoked -DeploymentRoot $DeploymentRoot)
+}
+
 function Test-ServiceSupervisionTaskOwned {
     param(
         $Existing,
@@ -1005,11 +1082,8 @@ function Test-ServiceSupervisionTaskOwned {
     if($actions.Count -ne 1){return $false}
     $action=$actions[0]
     $execute=[string](Get-RecoveryField $action 'Execute')
-    if(-not (Test-RecoveryPathEqual $execute $config.PowerShellPath)){return $false}
     $arguments=[string](Get-RecoveryField $action 'Arguments')
-    $invoked=Get-ServiceSupervisionInvokedScriptPath -Arguments $arguments
-    if($null -eq $invoked){return $false}
-    if(-not (Test-ServiceSupervisionTaskScriptOwned -ScriptPath $invoked -DeploymentRoot $DeploymentRoot)){return $false}
+    if(-not (Test-ServiceSupervisionTaskActionOwned -Execute $execute -Arguments $arguments -DeploymentRoot $DeploymentRoot -PowerShellPath $config.PowerShellPath)){return $false}
     $principal=Get-RecoveryField $Existing 'Principal'
     if($null -eq $principal){return $false}
     $userId=$ExpectedUserId
@@ -1055,6 +1129,10 @@ function Test-ServiceSupervisionTaskMatch {
     if((Get-RecoveryField $settings 'StartWhenAvailable') -ne $true){return $false}
     if((Get-RecoveryField $settings 'AllowStartIfOnBatteries') -ne $true){return $false}
     if((Get-RecoveryField $settings 'DontStopIfGoingOnBatteries') -ne $true){return $false}
+    $limitRaw=Get-RecoveryField $settings 'ExecutionTimeLimitSeconds'
+    if($null -eq $limitRaw -or [int64]$limitRaw -ne [int64]$Definition.ExecutionTimeLimitSeconds){return $false}
+    $priorityRaw=Get-RecoveryField $settings 'Priority'
+    if($null -eq $priorityRaw -or [int]$priorityRaw -ne [int]$Definition.Priority){return $false}
     return $true
 }
 
@@ -1199,7 +1277,7 @@ function Register-ServiceSupervisionTask {
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
         [string]$TaskName='MediaManager.ServiceSupervision',
         [string]$UserId=$null,
-        [int]$IntervalMinutes=2,
+        [int]$IntervalMinutes=5,
         [int]$WaitForVolumeSeconds=0,
         [int]$CooldownSeconds=120,
         [int]$MaxCooldownSeconds=1800,
@@ -1580,6 +1658,830 @@ function Test-ServiceSupervisionProbationHealth {
     return [pscustomobject]@{ Healthy=$true; Detail=$null }
 }
 
+function Get-ServiceSupervisionFileSha256Hex {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{
+        $bytes=[IO.File]::ReadAllBytes($Path)
+        $digest=$sha.ComputeHash($bytes)
+    }finally{$sha.Dispose()}
+    return (([BitConverter]::ToString($digest)).Replace('-','').ToLowerInvariant())
+}
+
+function Get-ServiceSupervisionFastProcessStartTicks {
+    param([int]$ProcessId)
+    try{
+        $process=[Diagnostics.Process]::GetProcessById([int]$ProcessId)
+        return [string]$process.StartTime.ToUniversalTime().Ticks
+    }catch{return $null}
+}
+
+function Test-ServiceSupervisionFastVolume {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    try{
+        $stateFile=Join-Path (Join-Path $DeploymentRoot '.runtime') 'volume.json'
+        if(-not (Test-Path -LiteralPath $stateFile -PathType Leaf)){return $false}
+        $expected=Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
+        if($null -eq $expected -or [string]::IsNullOrWhiteSpace([string]$expected.marker)){return $false}
+        $markerPath='D:\MediaManager\.volume'
+        if(-not (Test-Path -LiteralPath $markerPath -PathType Leaf)){return $false}
+        $item=Get-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        if($null -eq $item -or $item.PSIsContainer -or (Test-ServiceSupervisionReparseItem $item) -or -not [string]::IsNullOrEmpty((Get-ServiceSupervisionItemLinkType $item))){return $false}
+        $marker=[IO.File]::ReadAllText($markerPath)
+        return [string]::Equals($marker,[string]$expected.marker,[StringComparison]::Ordinal)
+    }catch{return $false}
+}
+
+function Get-ServiceSupervisionDependencyEndpoint {
+    param([Parameter(Mandatory=$true)][string]$Name)
+    switch($Name){
+        'postgres' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432); Probe='postgres' } }
+        'redis' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379); Probe='redis' } }
+        'flaresolverr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191); Probe='flaresolverr' } }
+        'prowlarr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696); Probe='prowlarr' } }
+        'komga' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601); Probe='komga' } }
+        'qbittorrent' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081); Probe='qbittorrent' } }
+        'komga-relay' { return [pscustomobject]@{ Addresses=@('192.168.1.108'); Port=25601; Probe='komga-relay' } }
+        default { return $null }
+    }
+}
+
+function Invoke-ServiceSupervisionBoundedCapture {
+    param(
+        [Parameter(Mandatory=$true)][string]$FilePath,
+        [AllowNull()][AllowEmptyString()][string]$Arguments='',
+        [int]$TimeoutMilliseconds=4000,
+        [hashtable]$Environment=@{}
+    )
+    try{
+        if(-not (Test-Path -LiteralPath $FilePath -PathType Leaf)){return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+        $psi=New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName=$FilePath
+        $psi.Arguments=[string]$Arguments
+        $psi.UseShellExecute=$false
+        $psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$true
+        $psi.RedirectStandardError=$true
+        foreach($key in $Environment.Keys){$psi.EnvironmentVariables[[string]$key]=[string]$Environment[$key]}
+        $process=New-Object System.Diagnostics.Process
+        $process.StartInfo=$psi
+        if(-not $process.Start()){return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+        $outTask=$process.StandardOutput.ReadToEndAsync()
+        $errTask=$process.StandardError.ReadToEndAsync()
+        if(-not $process.WaitForExit($TimeoutMilliseconds)){
+            try{$process.Kill()}catch{}
+            try{[void]$process.WaitForExit(1000)}catch{}
+            return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$true; Output='' }
+        }
+        $output=''
+        try{$output=[string]$outTask.GetAwaiter().GetResult()}catch{}
+        return [pscustomobject]@{ Ok=($process.ExitCode -eq 0); ExitCode=[int]$process.ExitCode; TimedOut=$false; Output=$output.Trim() }
+    }catch{return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+}
+
+function Invoke-ServiceSupervisionHttpRequest {
+    param(
+        [string]$Method='GET',
+        [Parameter(Mandatory=$true)][string]$Url,
+        [hashtable]$Headers=@{},
+        [AllowNull()][AllowEmptyString()][string]$Body='',
+        [string]$ContentType='application/json',
+        [int]$TimeoutSeconds=2,
+        [bool]$UseCookies=$false
+    )
+    try{
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        $handler=New-Object System.Net.Http.HttpClientHandler
+        $handler.UseProxy=$false
+        $handler.UseCookies=$UseCookies
+        $client=New-Object System.Net.Http.HttpClient -ArgumentList $handler
+        try{
+            $client.Timeout=[TimeSpan]::FromSeconds([Math]::Max(1,$TimeoutSeconds))
+            $httpMethod=[System.Net.Http.HttpMethod]::Get
+            if($Method -ieq 'POST'){$httpMethod=[System.Net.Http.HttpMethod]::Post}
+            $request=New-Object System.Net.Http.HttpRequestMessage -ArgumentList $httpMethod, $Url
+            try{
+                foreach($key in $Headers.Keys){[void]$request.Headers.TryAddWithoutValidation([string]$key,[string]$Headers[$key])}
+                if($Method -ieq 'POST'){
+                    $content=New-Object System.Net.Http.StringContent -ArgumentList @([string]$Body,[System.Text.Encoding]::UTF8,[string]$ContentType)
+                    $request.Content=$content
+                }
+                $response=$client.SendAsync($request).GetAwaiter().GetResult()
+                try{
+                    $text=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    return [pscustomobject]@{ Ok=$true; StatusCode=[int]$response.StatusCode; Body=[string]$text; TimedOut=$false }
+                }finally{$response.Dispose()}
+            }finally{$request.Dispose()}
+        }finally{$client.Dispose(); $handler.Dispose()}
+    }catch{return [pscustomobject]@{ Ok=$false; StatusCode=0; Body=''; TimedOut=$false }}
+}
+
+function Test-ServiceSupervisionFastDependencyProbe {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)]$Config,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $root=[string]$Config.DeploymentRoot
+        switch($Name){
+            'postgres' {
+                $psql=Join-Path (Join-Path (Join-Path $root '.tools\pgsql') 'bin') 'psql.exe'
+                $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'PGPASSWORD'
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
+                $result=Invoke-ServiceSupervisionBoundedCapture -FilePath $psql -Arguments ("-h 127.0.0.1 -p $port -U manager -d postgres -w -tAc `"SELECT 1`"") -TimeoutMilliseconds 4000 -Environment @{ PGPASSWORD=$password; PGCONNECT_TIMEOUT='3'; PGOPTIONS='-c statement_timeout=3000' }
+                return ([bool]$result.Ok -and ([string]$result.Output).Trim() -eq '1')
+            }
+            'redis' {
+                $cli=Join-Path (Join-Path (Join-Path $root '.tools\redis') 'Memurai') 'memurai-cli.exe'
+                $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'REDIS_PASSWORD'
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379
+                $result=Invoke-ServiceSupervisionBoundedCapture -FilePath $cli -Arguments ("-p $port ping") -TimeoutMilliseconds 3000 -Environment @{ REDISCLI_AUTH=$password }
+                return ([bool]$result.Ok -and ([string]$result.Output).Trim() -eq 'PONG')
+            }
+            'flaresolverr' {
+                $port=Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'POST' -Url "http://127.0.0.1:$port/v1" -Body '{"cmd":"sessions.list"}' -ContentType 'application/json' -TimeoutSeconds 2
+                if(-not $result.Ok -or $result.StatusCode -ne 200){return $false}
+                try{$parsed=ConvertFrom-Json -InputObject $result.Body -ErrorAction Stop; return ([string]$parsed.status -eq 'ok')}catch{return $false}
+            }
+            'prowlarr' {
+                $configPath=Join-Path (Join-Path $root '.runtime') 'indexer\config.xml'
+                if(-not (Test-Path -LiteralPath $configPath -PathType Leaf)){return $false}
+                try{$xml=([xml](Get-Content -Raw -LiteralPath $configPath)).Config}catch{return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'GET' -Url "http://127.0.0.1:$port/api/v1/system/status" -Headers @{'X-Api-Key'=[string]$xml.ApiKey} -TimeoutSeconds 2
+                if(-not $result.Ok -or $result.StatusCode -ne 200){return $false}
+                try{
+                    $parsed=ConvertFrom-Json -InputObject $result.Body -ErrorAction Stop
+                    if([string]::IsNullOrWhiteSpace([string]$parsed.version)){return $false}
+                    return ([string]$parsed.appData -match '[\\/]\.runtime[\\/]indexer$')
+                }catch{return $false}
+            }
+            'komga' {
+                $port=Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'GET' -Url "http://127.0.0.1:$port/api/v1/claim" -TimeoutSeconds 2
+                return ([bool]$result.Ok -and $result.StatusCode -eq 200)
+            }
+            'qbittorrent' {
+                $passwordFile=Join-Path (Join-Path (Join-Path $root '.runtime') 'qbittorrent') 'password'
+                if(-not (Test-Path -LiteralPath $passwordFile -PathType Leaf)){return $false}
+                $password=(Get-Content -Raw -LiteralPath $passwordFile).Trim()
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081
+                $origin="http://127.0.0.1:$port"
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'POST' -Url "$origin/api/v2/auth/login" -Headers @{Origin=$origin;Referer="$origin/"} -Body ("username=media-manager&password="+[Uri]::EscapeDataString($password)) -ContentType 'application/x-www-form-urlencoded' -TimeoutSeconds 2 -UseCookies $true
+                return ([bool]$result.Ok -and $result.StatusCode -eq 200 -and ([string]$result.Body).Trim() -eq 'Ok.')
+            }
+            'komga-relay' { return $true }
+            default { return $false }
+        }
+    }catch{return $false}
+}
+
+function Get-ServiceSupervisionOptionalServiceDefinitions {
+    param([Parameter(Mandatory=$true)]$Config)
+    $definitions=@()
+    $root=[string]$Config.DeploymentRoot
+    $runtime=[string]$Config.RuntimeDirectory
+    $studiesIndex=Join-Path (Join-Path $root 'dist\studies') 'index.html'
+    if(Test-Path -LiteralPath $studiesIndex -PathType Leaf){
+        $studiesArguments='node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort'
+        $definitions+=[pscustomobject]@{
+            Name='studies'
+            Role='studies'
+            Port=4173
+            ExpectedPath=[string]$Config.NodePath
+            WorkingDirectory=$root
+            LaunchArguments=$studiesArguments
+            LegacyArguments=$studiesArguments
+            PidFile=(Join-Path $runtime 'studies.pid')
+            OutputLog=(Join-Path $runtime 'studies.log')
+            ErrorLog=(Join-Path $runtime 'studies-error.log')
+            ProbeUrl='http://127.0.0.1:4173/'
+            AllowedListenerAddresses=@('127.0.0.1','::1')
+            StartupAttempts=45
+            StartupDelayMilliseconds=750
+            ConsecutiveSuccesses=1
+            UseProbe=$true
+            Optional=$true
+        }
+    }
+    $jellyfinExe=Join-Path (Join-Path $root '.tools\jellyfin') 'jellyfin.exe'
+    $jellyfinConfig=Join-Path (Join-Path $runtime 'jellyfin\config') 'network.xml'
+    if((Test-Path -LiteralPath $jellyfinExe -PathType Leaf) -and (Test-Path -LiteralPath $jellyfinConfig -PathType Leaf)){
+        $jellyfinArguments='--datadir "../../.runtime/jellyfin" --configdir "../../.runtime/jellyfin/config" --cachedir "D:\MediaManager\Processing\JellyfinCache" --webdir "jellyfin-web" --ffmpeg "ffmpeg.exe" --nonetchange'
+        $definitions+=[pscustomobject]@{
+            Name='jellyfin'
+            Role='jellyfin'
+            Port=18096
+            ExpectedPath=$jellyfinExe
+            WorkingDirectory=(Split-Path -Parent $jellyfinExe)
+            LaunchArguments=$jellyfinArguments
+            LegacyArguments=$jellyfinArguments
+            PidFile=(Join-Path $runtime 'jellyfin.pid')
+            OutputLog=(Join-Path $runtime 'jellyfin.log')
+            ErrorLog=(Join-Path $runtime 'jellyfin-error.log')
+            ProbeUrl='http://127.0.0.1:18096/health'
+            AllowedListenerAddresses=@('127.0.0.1','192.168.1.108')
+            StartupAttempts=30
+            StartupDelayMilliseconds=1000
+            ConsecutiveSuccesses=1
+            UseProbe=$true
+            Optional=$true
+        }
+    }
+    return @($definitions)
+}
+
+function Write-ServiceSupervisionFastState {
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)]$Config,
+        $Manifest,
+        $DependencyDefinitions,
+        $ServiceDefinitions,
+        $Results,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $root=$DeploymentRoot
+        $resultByName=@{}
+        foreach($item in @($Results)){
+            if($null -eq $item){continue}
+            $resultByName[[string](Get-RecoveryField $item 'Name')]=$item
+        }
+        $getStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-ServiceSupervisionNativeProcessStartIdentity}
+        $getFastTicks=Get-RecoveryAdapter $Adapters 'GetFastProcessStartTicks' ${function:Get-ServiceSupervisionFastProcessStartTicks}
+        $services=@()
+        foreach($service in @($ServiceDefinitions)){
+            $name=[string](Get-RecoveryField $service 'Name')
+            if(-not $resultByName.ContainsKey($name)){return $false}
+            $result=$resultByName[$name]
+            if(-not [bool](Get-RecoveryField $result 'Healthy')){return $false}
+            $processIdRaw=Get-RecoveryField $result 'ProcessId'
+            if($null -eq $processIdRaw){return $false}
+            $processId=0
+            if(-not [int]::TryParse([string]$processIdRaw,[ref]$processId) -or $processId -lt 1){return $false}
+            $startIdentity=[string](& $getStartIdentity $processId)
+            $startTicks=[string](& $getFastTicks $processId)
+            if([string]::IsNullOrWhiteSpace($startIdentity) -or [string]::IsNullOrWhiteSpace($startTicks)){return $false}
+            $port=0
+            $addresses=@()
+            $probe='none'
+            if($name -eq 'api'){$port=[int]$Config.ApiPort; $addresses=@('127.0.0.1','::1'); $probe='api'}
+            elseif($name -eq 'web-chat'){$port=[int]$Config.WebChatPort; $addresses=@('127.0.0.1'); $probe='webchat'}
+            elseif($name -eq 'studies'){$port=4173; $addresses=@('127.0.0.1','::1'); $probe='studies'}
+            elseif($name -eq 'jellyfin'){$port=18096; $addresses=@('127.0.0.1','192.168.1.108'); $probe='jellyfin'}
+            elseif($name -ne 'worker'){return $false}
+            $services+=[pscustomobject][ordered]@{
+                name=$name
+                processId=[int]$processId
+                startIdentity=$startIdentity
+                startTicks=$startTicks
+                port=[int]$port
+                addresses=@($addresses)
+                probe=$probe
+            }
+        }
+        $dependencies=@()
+        foreach($definition in @($DependencyDefinitions)){
+            $name=[string](Get-RecoveryField $definition 'Name')
+            if([string]::IsNullOrWhiteSpace($name)){continue}
+            if(-not $resultByName.ContainsKey($name)){return $false}
+            $result=$resultByName[$name]
+            if(-not [bool](Get-RecoveryField $result 'Healthy')){return $false}
+            $processIdRaw=Get-RecoveryField $result 'ProcessId'
+            if($null -eq $processIdRaw){return $false}
+            $processId=0
+            if(-not [int]::TryParse([string]$processIdRaw,[ref]$processId) -or $processId -lt 1){return $false}
+            $endpoint=Get-ServiceSupervisionDependencyEndpoint -Name $name
+            if($null -eq $endpoint){return $false}
+            $startIdentity=[string](& $getStartIdentity $processId)
+            $startTicks=[string](& $getFastTicks $processId)
+            if([string]::IsNullOrWhiteSpace($startIdentity) -or [string]::IsNullOrWhiteSpace($startTicks)){return $false}
+            $dependencies+=[pscustomobject][ordered]@{
+                name=$name
+                processId=[int]$processId
+                startIdentity=$startIdentity
+                startTicks=$startTicks
+                port=[int]$endpoint.Port
+                addresses=@($endpoint.Addresses)
+                probe=[string]$endpoint.Probe
+            }
+        }
+        $files=@()
+        $manifestFiles=@((Get-RecoveryField $Manifest 'files') | Where-Object { $null -ne $_ })
+        if($manifestFiles.Count -lt 1){return $false}
+        foreach($manifestFile in $manifestFiles){
+            $relativePath=ConvertTo-ServiceSupervisionRelativePath ([string](Get-RecoveryField $manifestFile 'relativePath'))
+            $expectedBytes=[int64](Get-RecoveryField $manifestFile 'bytes')
+            $full=Join-Path $root ($relativePath.Replace('/','\'))
+            $item=Get-Item -LiteralPath $full -Force -ErrorAction Stop
+            if($null -eq $item -or $item.PSIsContainer -or (Test-ServiceSupervisionReparseItem $item) -or -not [string]::IsNullOrEmpty((Get-ServiceSupervisionItemLinkType $item))){return $false}
+            if([int64]$item.Length -ne $expectedBytes){return $false}
+            $identity=Get-RecoveryFileIdentity -Path $full
+            $files+=[pscustomobject][ordered]@{
+                relativePath=$relativePath
+                bytes=[int64]$expectedBytes
+                lastWriteTimeUtcTicks=[string]$item.LastWriteTimeUtc.Ticks
+                identity=[string]$identity
+            }
+        }
+        $envRelativePath=[string](Get-RecoveryField $Manifest 'envRelativePath')
+        if([string]::IsNullOrWhiteSpace($envRelativePath)){$envRelativePath='.env'}
+        $envRelativePath=ConvertTo-ServiceSupervisionRelativePath $envRelativePath
+        $envFull=Join-Path $root ($envRelativePath.Replace('/','\'))
+        $envItem=Get-Item -LiteralPath $envFull -Force -ErrorAction Stop
+        if($null -eq $envItem -or $envItem.PSIsContainer -or (Test-ServiceSupervisionReparseItem $envItem)){return $false}
+        $envLinkType=Get-ServiceSupervisionItemLinkType $envItem
+        if(-not [string]::IsNullOrEmpty($envLinkType)){
+            if($envLinkType -ine 'HardLink'){return $false}
+            if(-not (Test-ServiceSupervisionTrustedEnvHardlink -DeploymentRoot $root -Path $envFull)){return $false}
+        }
+        $envIdentity=Get-RecoveryFileIdentity -Path $envFull
+        $manifestSha=Get-ServiceSupervisionFileSha256Hex -Path $Config.DeploymentManifestFile
+        $nowSeconds=Get-ServiceSupervisionUtcUnixSeconds
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-fast-v1'
+            deploymentRoot=$root
+            manifestFile=$Config.DeploymentManifestFile
+            manifestSha256=$manifestSha
+            verifiedAtEpochSeconds=[int64]$nowSeconds
+            checkedAtEpochSeconds=[int64]$nowSeconds
+            files=@($files)
+            env=[pscustomobject][ordered]@{
+                relativePath=$envRelativePath
+                bytes=[int64]$envItem.Length
+                lastWriteTimeUtcTicks=[string]$envItem.LastWriteTimeUtc.Ticks
+                identity=[string]$envIdentity
+            }
+            services=@($services)
+            dependencies=@($dependencies)
+        }
+        $json=ConvertTo-Json -InputObject $document -Depth 8 -Compress
+        $writeFast=Get-RecoveryAdapter $Adapters 'WriteFastState' { param($path,$content) Write-ServiceSupervisionTextFile -Path $path -Text $content }
+        & $writeFast $Config.FastStateFile $json
+        return $true
+    }catch{return $false}
+}
+
+function Invoke-ServiceSupervisionFastHealthy {
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)]$Config,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $readFast=Get-RecoveryAdapter $Adapters 'ReadFastState' {
+            param($path)
+            if(!(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+            try{return [IO.File]::ReadAllText($path)}catch{return $null}
+        }
+        $rawFast=& $readFast $Config.FastStateFile
+        if([string]::IsNullOrWhiteSpace([string]$rawFast)){return $null}
+        $fast=$null
+        try{$fast=ConvertFrom-Json -InputObject ([string]$rawFast) -ErrorAction Stop}catch{return $null}
+        if($null -eq $fast){return $null}
+        if([string](Get-RecoveryField $fast 'schema') -cne 'media-manager-service-supervision-fast-v1'){return $null}
+        if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $fast 'deploymentRoot')) $DeploymentRoot)){return $null}
+        if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $fast 'manifestFile')) $Config.DeploymentManifestFile)){return $null}
+        $manifestSha=''
+        try{$manifestSha=Get-ServiceSupervisionFileSha256Hex -Path $Config.DeploymentManifestFile}catch{return $null}
+        if([string](Get-RecoveryField $fast 'manifestSha256') -cne $manifestSha){return $null}
+        $verifiedAtRaw=Get-RecoveryField $fast 'verifiedAtEpochSeconds'
+        if($null -eq $verifiedAtRaw){return $null}
+        $verifiedAt=0
+        if(-not [int64]::TryParse([string]$verifiedAtRaw,[ref]$verifiedAt) -or $verifiedAt -le 0){return $null}
+        $fastNow=Get-ServiceSupervisionUtcUnixSeconds
+        if($fastNow -lt $verifiedAt -or ($fastNow-$verifiedAt) -ge 3600){return $null}
+        $readState=Get-RecoveryAdapter $Adapters 'ReadState' {
+            param($path)
+            if(!(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+            try{return [IO.File]::ReadAllText($path)}catch{return $null}
+        }
+        $rawState=& $readState $Config.StateFile
+        $state=ConvertFrom-ServiceSupervisionState -Json ([string]$rawState)
+        foreach($stateEntry in @($state.services.Values)){
+            if($null -eq $stateEntry){continue}
+            if([int]$stateEntry.failures -gt 0 -or [int64]$stateEntry.nextAttemptEpochSeconds -ne 0 -or $null -ne $stateEntry.probation -or $null -ne $stateEntry.outage){return $null}
+        }
+        if(-not (Test-ServiceSupervisionNativeRootLinks -DeploymentRoot $Config.DeploymentRoot)){return $null}
+        $files=@((Get-RecoveryField $fast 'files') | Where-Object { $null -ne $_ })
+        if($files.Count -lt 1){return $null}
+        foreach($fileEntry in $files){
+            $relativePath=ConvertTo-ServiceSupervisionRelativePath ([string](Get-RecoveryField $fileEntry 'relativePath'))
+            $full=Join-Path $Config.DeploymentRoot ($relativePath.Replace('/','\'))
+            $item=$null
+            try{$item=Get-Item -LiteralPath $full -Force -ErrorAction Stop}catch{return $null}
+            if($null -eq $item -or $item.PSIsContainer -or (Test-ServiceSupervisionReparseItem $item) -or -not [string]::IsNullOrEmpty((Get-ServiceSupervisionItemLinkType $item))){return $null}
+            if([string]$item.Length -ne [string](Get-RecoveryField $fileEntry 'bytes')){return $null}
+            if([string]$item.LastWriteTimeUtc.Ticks -ne [string](Get-RecoveryField $fileEntry 'lastWriteTimeUtcTicks')){return $null}
+            $identity=''
+            try{$identity=Get-RecoveryFileIdentity -Path $full}catch{return $null}
+            if([string]$identity -cne [string](Get-RecoveryField $fileEntry 'identity')){return $null}
+        }
+        $envInfo=Get-RecoveryField $fast 'env'
+        if($null -eq $envInfo){return $null}
+        $envRelativePath=ConvertTo-ServiceSupervisionRelativePath ([string](Get-RecoveryField $envInfo 'relativePath'))
+        $envFull=Join-Path $Config.DeploymentRoot ($envRelativePath.Replace('/','\'))
+        $envItem=$null
+        try{$envItem=Get-Item -LiteralPath $envFull -Force -ErrorAction Stop}catch{return $null}
+        if($null -eq $envItem -or $envItem.PSIsContainer -or (Test-ServiceSupervisionReparseItem $envItem)){return $null}
+        $envLinkType=Get-ServiceSupervisionItemLinkType $envItem
+        if(-not [string]::IsNullOrEmpty($envLinkType)){
+            if($envLinkType -ine 'HardLink'){return $null}
+            if(-not (Test-ServiceSupervisionTrustedEnvHardlink -DeploymentRoot $Config.DeploymentRoot -Path $envFull)){return $null}
+        }
+        if([string]$envItem.Length -ne [string](Get-RecoveryField $envInfo 'bytes')){return $null}
+        if([string]$envItem.LastWriteTimeUtc.Ticks -ne [string](Get-RecoveryField $envInfo 'lastWriteTimeUtcTicks')){return $null}
+        $envIdentity=''
+        try{$envIdentity=Get-RecoveryFileIdentity -Path $envFull}catch{return $null}
+        if([string]$envIdentity -cne [string](Get-RecoveryField $envInfo 'identity')){return $null}
+        $verifyFastVolume=Get-RecoveryAdapter $Adapters 'VerifyVolumeFast' { param($rootPath) Test-ServiceSupervisionFastVolume -DeploymentRoot $rootPath }
+        if(-not (& $verifyFastVolume $Config.DeploymentRoot)){return $null}
+        $testWebChatSupported=Get-RecoveryAdapter $Adapters 'TestWebChatSupported' { param($rootPath) Test-RecoveryWebChatSupported -DeploymentRoot $rootPath }
+        $webChatEnabled=([bool]$Config.WebChatConfigured -and [bool](& $testWebChatSupported $Config.DeploymentRoot))
+        $expectedServices=@('api','worker')
+        if($webChatEnabled){$expectedServices+='web-chat'}
+        foreach($optionalDefinition in @(Get-ServiceSupervisionOptionalServiceDefinitions -Config $Config)){
+            $expectedServices+=[string]$optionalDefinition.Name
+        }
+        $fastServices=@((Get-RecoveryField $fast 'services') | Where-Object { $null -ne $_ })
+        if($fastServices.Count -ne $expectedServices.Count){return $null}
+        foreach($name in $expectedServices){
+            if(@($fastServices | Where-Object { [string]$_.name -ceq [string]$name }).Count -ne 1){return $null}
+        }
+        $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
+        $dependencyDefinitions=@(& $getDependencies $Config.DeploymentRoot | Where-Object { $null -ne $_ })
+        $expectedDependencies=@($dependencyDefinitions | ForEach-Object { [string](Get-RecoveryField $_ 'Name') } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object)
+        $fastDependencies=@((Get-RecoveryField $fast 'dependencies') | Where-Object { $null -ne $_ })
+        if($fastDependencies.Count -ne $expectedDependencies.Count){return $null}
+        $fastDependencyNames=@($fastDependencies | ForEach-Object { [string]$_.name } | Sort-Object)
+        for($index=0;$index -lt $expectedDependencies.Count;$index++){
+            if([string]$fastDependencyNames[$index] -cne [string]$expectedDependencies[$index]){return $null}
+        }
+        $getFastTicks=Get-RecoveryAdapter $Adapters 'GetFastProcessStartTicks' ${function:Get-ServiceSupervisionFastProcessStartTicks}
+        $getFastListeners=Get-RecoveryAdapter $Adapters 'GetFastListeners' { @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue) }
+        $testFastProbe=Get-RecoveryAdapter $Adapters 'TestFastProbe' { param($probeName,$probeConfig) return (Test-ServiceSupervisionFastDependencyProbe -Name $probeName -Config $probeConfig -Adapters $Adapters) }
+        $testApi=Get-RecoveryAdapter $Adapters 'TestApi' { param($url) return (Test-RecoveryHttpStatus -Url $url -AllowedStatusCodes @(200,401) -TimeoutSeconds 3) }
+        $listeners=@(& $getFastListeners | Where-Object { $null -ne $_ })
+        $results=New-Object System.Collections.ArrayList
+        $allEntries=@($fastDependencies)+@($fastServices)
+        foreach($entry in $allEntries){
+            $name=[string]$entry.name
+            $processId=0
+            if(-not [int]::TryParse([string]$entry.processId,[ref]$processId) -or $processId -lt 1){return $null}
+            $storedTicks=[string]$entry.startTicks
+            if([string]::IsNullOrWhiteSpace($storedTicks)){return $null}
+            $actualTicks=[string](& $getFastTicks $processId)
+            if([string]::IsNullOrWhiteSpace($actualTicks) -or $actualTicks -cne $storedTicks){return $null}
+            if($expectedServices -contains $name){
+                $pidFile=$null
+                if($name -eq 'api'){$pidFile=$Config.ApiPidFile}
+                elseif($name -eq 'worker'){$pidFile=$Config.WorkerPidFile}
+                elseif($name -eq 'web-chat'){$pidFile=$Config.WebChatPidFile}
+                elseif($name -eq 'studies'){$pidFile=Join-Path $Config.RuntimeDirectory 'studies.pid'}
+                elseif($name -eq 'jellyfin'){$pidFile=Join-Path $Config.RuntimeDirectory 'jellyfin.pid'}
+                if($null -eq $pidFile){return $null}
+                $pidInfo=Read-RecoveryPidFile -Path $pidFile
+                if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $processId){return $null}
+                $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
+                if([string]::IsNullOrWhiteSpace($recordedStart)){return $null}
+                $storedStartIdentity=$entry.startIdentity
+                if($storedStartIdentity -is [DateTime]){$storedStartIdentity=$storedStartIdentity.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture)}else{$storedStartIdentity=[string]$storedStartIdentity}
+                if(-not (Test-RecoveryStartIdentityEqual $recordedStart $storedStartIdentity)){return $null}
+            }
+            $port=0
+            if($null -ne (Get-RecoveryField $entry 'port')){$port=[int](Get-RecoveryField $entry 'port')}
+            if($port -gt 0){
+                $addresses=@((Get-RecoveryField $entry 'addresses') | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                if($addresses.Count -eq 0){return $null}
+                $owned=$false
+                foreach($listener in $listeners){
+                    $listenerPort=0
+                    $ownerId=0
+                    if(-not [int]::TryParse([string](Get-RecoveryField $listener 'LocalPort'),[ref]$listenerPort)){continue}
+                    if($listenerPort -ne $port){continue}
+                    if(-not [int]::TryParse([string](Get-RecoveryField $listener 'OwningProcess'),[ref]$ownerId)){continue}
+                    if($ownerId -ne $processId){continue}
+                    $address=[string](Get-RecoveryField $listener 'LocalAddress')
+                    if($addresses -contains $address){$owned=$true;break}
+                }
+                if(-not $owned){return $null}
+            }
+            $probe=[string](Get-RecoveryField $entry 'probe')
+            if($probe -eq 'api'){
+                if(-not (& $testApi $Config.ApiProbeUrl)){return $null}
+            }elseif($probe -eq 'webchat'){
+                if(-not (& $testApi $Config.WebChatProbeUrl)){return $null}
+            }elseif($probe -eq 'studies'){
+                if(-not (& $testApi 'http://127.0.0.1:4173/')){return $null}
+            }elseif($probe -eq 'jellyfin'){
+                if(-not (& $testApi 'http://127.0.0.1:18096/health')){return $null}
+            }elseif(@('postgres','redis','flaresolverr','prowlarr','komga','qbittorrent','komga-relay') -contains $probe){
+                if(-not (& $testFastProbe $probe $Config)){return $null}
+            }elseif($probe -ne 'none' -and $probe -ne 'listener'){
+                return $null
+            }
+            [void]$results.Add([pscustomobject]@{
+                Name=$name
+                Status='Healthy'
+                ProcessId=$processId
+                Started=$false
+                Healthy=$true
+                PidRepaired=$false
+                Recovered=$false
+                Attempts=0
+                Error=$null
+                CooldownUntilEpochSeconds=$null
+            })
+        }
+        return [pscustomobject]@{ Status='Ready'; Paused=$false; Services=@($results.ToArray()); VolumeAttempts=0; Fast=$true }
+    }catch{return $null}
+}
+
+function Write-ServiceSupervisionLastRunResult {
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)][string]$Status,
+        [int]$ExitCode=0,
+        [AllowNull()][AllowEmptyString()][string]$Error='',
+        [int64]$StartedAtEpochSeconds=0,
+        [int64]$DurationMilliseconds=0,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $config=Get-ServiceSupervisionConfiguration -DeploymentRoot $DeploymentRoot
+        $runtime=[IO.Path]::GetDirectoryName($config.LastRunFile)
+        if(!(Test-Path -LiteralPath $runtime -PathType Container)){New-Item -ItemType Directory -Path $runtime -Force | Out-Null}
+        $boundedError=$null
+        if(-not [string]::IsNullOrWhiteSpace($Error)){$boundedError=ConvertTo-ServiceSupervisionBoundedReason -Reason $Error}
+        $nowSeconds=Get-ServiceSupervisionUtcUnixSeconds
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-last-run-v1'
+            status=[string]$Status
+            exitCode=[int]$ExitCode
+            error=$boundedError
+            startedAtEpochSeconds=[int64]$StartedAtEpochSeconds
+            finishedAtEpochSeconds=[int64]$nowSeconds
+            durationMilliseconds=[int64]$DurationMilliseconds
+        }
+        $json=ConvertTo-Json -InputObject $document -Compress
+        $write=Get-RecoveryAdapter $Adapters 'WriteLastRun' { param($path,$content) Write-ServiceSupervisionTextFile -Path $path -Text $content }
+        & $write $config.LastRunFile $json
+        return $true
+    }catch{return $false}
+}
+
+function Get-ServiceSupervisionNativeProcessOwner {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    try{
+        $item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$ProcessId) -ErrorAction Stop
+        if($null -eq $item){return $null}
+        $owner=Invoke-CimMethod -InputObject $item -MethodName GetOwner -ErrorAction Stop
+        if($null -eq $owner -or [int]$owner.ReturnValue -ne 0){return $null}
+        $user=[string]$owner.User
+        if([string]::IsNullOrWhiteSpace($user)){return $null}
+        $domain=[string]$owner.Domain
+        if([string]::IsNullOrWhiteSpace($domain)){return $user}
+        return ($domain+'\'+$user)
+    }catch{return $null}
+}
+
+function Get-ServiceSupervisionDependencyLaunchMetadata {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)]$Config,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $root=[string]$Config.DeploymentRoot
+        $runtime=[string]$Config.RuntimeDirectory
+        $tools=Join-Path $root '.tools'
+        switch($Name){
+            'postgres' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'pgsql\bin') 'postgres.exe')
+                $dataDirectory=Get-RecoveryCanonicalPathOrFull (Join-Path $runtime 'pg')
+                $matcher=({ param($Process)
+                    $cmd=[string](Get-RecoveryField $Process 'CommandLine')
+                    if($cmd -match '(?i)(^|\s)postgres:'){return $false}
+                    $parsed=Get-RecoveryPostgresCommandDataDirectory -CommandLine $cmd
+                    if([string]::IsNullOrWhiteSpace($parsed)){return $false}
+                    try{$canonical=Get-RecoveryCanonicalPathOrFull $parsed}catch{return $false}
+                    return (Test-RecoveryPathEqual $canonical $dataDirectory)
+                }.GetNewClosure())
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=('-D "'+$dataDirectory+'"'); RequiredTokens=@('-D',$dataDirectory); Matcher=$matcher; PidFile=$null; Adoptable=$false; RefuseReason=('PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid; inspect Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and '+$dataDirectory+'\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.') }
+            }
+            'redis' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'redis\Memurai') 'memurai.exe')
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments='local.conf'; RequiredTokens=@('local.conf'); Matcher=$null; PidFile=(Join-Path $runtime 'redis.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'flaresolverr' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'FlareSolverr\flaresolverr') 'flaresolverr.exe')
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=''; RequiredTokens=@(); Matcher=$null; PidFile=(Join-Path (Join-Path $runtime 'flaresolverr') 'flaresolverr.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'prowlarr' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'Prowlarr') 'Prowlarr.Console.exe')
+                $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+                $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
+                $arguments='-nobrowser -data="'+$folder+'"'
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('-nobrowser',$folder); Matcher=$null; PidFile=(Join-Path $folder 'profile.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'komga' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'java\bin') 'java.exe')
+                $port=Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601
+                $arguments="-Xmx768m -jar ../../.tools/komga.jar --server.address=127.0.0.1 --server.port=$port --komga.config-dir=. --komga.libraries-scan-cron=- --komga.check-new-version=false"
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('komga.jar',"--server.port=$port",'--server.address=127.0.0.1'); Matcher=$null; PidFile=(Join-Path $runtime 'komga.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'qbittorrent' {
+                $resolveExe=Get-RecoveryAdapter $Adapters 'ResolveQbittorrentExecutable' {
+                    if((Test-RecoveryRehearsalMode) -and -not [string]::IsNullOrWhiteSpace([string]$env:MM_REHEARSAL_QBITTORRENT_EXE)){
+                        $rehearsalExe=[string]$env:MM_REHEARSAL_QBITTORRENT_EXE
+                        if(Test-Path -LiteralPath $rehearsalExe -PathType Leaf){return (Get-RecoveryCanonicalPath -Path $rehearsalExe)}
+                    }
+                    $candidate='C:\Program Files\qBittorrent\qbittorrent.exe'
+                    if(Test-Path -LiteralPath $candidate -PathType Leaf){return (Get-RecoveryCanonicalPath -Path $candidate)}
+                    return $null
+                }
+                $exe=[string](& $resolveExe)
+                if([string]::IsNullOrWhiteSpace($exe)){return $null}
+                $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+                $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
+                $arguments='--profile="'+$folder+'" --no-splash --confirm-legal-notice'
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('--profile=',$folder,'--confirm-legal-notice'); Matcher=$null; PidFile=(Join-Path $folder 'qbittorrent.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'komga-relay' {
+                $node=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'node-v24.24.0-win-x64') 'node.exe')
+                $scriptPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs')
+                $matcher=({ param($Process) Test-RecoveryKomgaRelayProcess -Process $Process -ExpectedNodePath $node }.GetNewClosure())
+                return [pscustomobject]@{ ExpectedPath=$node; LaunchArguments=('"'+$scriptPath+'"'); RequiredTokens=@('komga-relay.mjs'); Matcher=$matcher; PidFile=(Join-Path $runtime 'komga-relay.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            default { return $null }
+        }
+    }catch{return $null}
+}
+
+function Get-ServiceSupervisionLaunchAttemptFile {
+    param([Parameter(Mandatory=$true)]$Config,[Parameter(Mandatory=$true)][string]$Name)
+    return (Join-Path $Config.RuntimeDirectory ('service-supervision.attempt.'+$Name+'.json'))
+}
+
+function Get-ServiceSupervisionAttemptStatusLines {
+    param([Parameter(Mandatory=$true)]$Config)
+    $lines=@()
+    try{
+        $runtime=[string]$Config.RuntimeDirectory
+        if(-not (Test-Path -LiteralPath $runtime -PathType Container)){return @()}
+        $files=@(Get-ChildItem -LiteralPath $runtime -Filter 'service-supervision.attempt.*.json' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach($file in $files){
+            $attempt=$null
+            try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file.FullName)) -ErrorAction Stop}catch{$attempt=$null}
+            $name=[string](Get-RecoveryField $attempt 'name')
+            if([string]::IsNullOrWhiteSpace($name)){$name='unknown'}
+            $expected=[string](Get-RecoveryField $attempt 'expectedPath')
+            $lines+='  LaunchAttempt: '+$name+' (expected '+$expected+')'
+            if($name -eq 'postgres'){
+                $lines+='    PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid. Check Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and .runtime\pg\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.'
+            }else{
+                $lines+='    An interrupted launch is adopted only when exactly one process matches the exact executable, arguments, deployment root, current user and attempt start-time window. Check matching processes; if one is ours, run supervisor -Run to record it; if none remain, the next -Run clears the stale attempt.'
+            }
+        }
+    }catch{}
+    return @($lines)
+}
+
+function Write-ServiceSupervisionLaunchAttempt {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [AllowNull()][AllowEmptyString()][string]$LaunchArguments='',
+        [AllowNull()][AllowEmptyString()][string]$LegacyArguments=''
+    )
+    try{
+        $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $Name
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-attempt-v1'
+            deploymentRoot=[string]$Config.DeploymentRoot
+            name=$Name
+            expectedPath=$ExpectedPath
+            launchArguments=[string]$LaunchArguments
+            legacyArguments=[string]$LegacyArguments
+            attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks
+        }
+        Write-ServiceSupervisionTextFile -Path $path -Text (ConvertTo-Json -InputObject $document -Compress)
+        return $true
+    }catch{return $false}
+}
+
+function Remove-ServiceSupervisionLaunchAttempt {
+    param([Parameter(Mandatory=$true)]$Config,[Parameter(Mandatory=$true)][string]$Name)
+    try{
+        $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $Name
+        if(Test-Path -LiteralPath $path -PathType Leaf){Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue}
+    }catch{}
+}
+
+function Invoke-ServiceSupervisionAttemptRecovery {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [Parameter(Mandatory=$true)]$Service,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [Parameter(Mandatory=$true)][AllowNull()][AllowEmptyString()][string]$LaunchArguments,
+        [string[]]$RequiredTokens=$null,
+        [scriptblock]$Matcher=$null,
+        [bool]$Adoptable=$true,
+        [AllowNull()][AllowEmptyString()][string]$RefuseReason='',
+        [bool]$IgnoreOutOfWindowMatches=$false,
+        [scriptblock]$FindProcesses,
+        [scriptblock]$GetProcessStartIdentity,
+        [scriptblock]$Log,
+        [hashtable]$Adapters=@{}
+    )
+    $name=[string]$Service.Name
+    $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $name
+    if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return}
+    $attempt=$null
+    try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop}catch{throw "Unreadable launch attempt record for $name; preserving existing processes"}
+    if($null -eq $attempt -or [string](Get-RecoveryField $attempt 'schema') -cne 'media-manager-service-supervision-attempt-v1'){throw "Invalid launch attempt record for $name; preserving existing processes"}
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'deploymentRoot')) ([string]$Config.DeploymentRoot))){throw "Launch attempt record for $name belongs to another deployment root; preserving existing processes"}
+    if([string](Get-RecoveryField $attempt 'name') -cne $name){throw "Launch attempt record name mismatch for $name; preserving existing processes"}
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'expectedPath')) $ExpectedPath)){throw "Launch attempt record executable mismatch for $name; preserving existing processes"}
+    if([string](Get-RecoveryField $attempt 'launchArguments') -cne $LaunchArguments){throw "Launch attempt record arguments mismatch for $name; preserving existing processes"}
+    $attemptTicks=0
+    if(-not [int64]::TryParse([string](Get-RecoveryField $attempt 'attemptedAtUtcTicks'),[ref]$attemptTicks) -or $attemptTicks -le 0){throw "Launch attempt record has no valid timestamp for $name; preserving existing processes"}
+    if($null -eq $RequiredTokens){$RequiredTokens=@($LaunchArguments)}
+    $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
+    $matcher=$Matcher
+    if($null -eq $matcher -and -not [string]::IsNullOrWhiteSpace($LaunchArguments)){
+        $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $LaunchArguments }).GetNewClosure()
+    }
+    $candidates=@(& $FindProcesses $ExpectedPath | Where-Object { $null -ne $_ })
+    $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $matcher)
+    if($matched.Count -eq 0){
+        & $Log ($name+' cleared stale launch attempt record (no matching process)')
+        Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+        return
+    }
+    $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
+    $currentUser=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters
+    $skewTicks=[TimeSpan]::FromSeconds(2).Ticks
+    $windowTicks=[TimeSpan]::FromMinutes(10).Ticks
+    $verified=@()
+    $outOfWindow=0
+    foreach($candidate in $matched){
+        $processId=[int](Get-RecoveryField $candidate 'Id')
+        $startIdentity=''
+        try{$startIdentity=[string](& $GetProcessStartIdentity $processId)}catch{$startIdentity=''}
+        $startTime=ConvertTo-RecoveryStartTime $startIdentity
+        if($null -eq $startTime){
+            throw "Unrecorded $name process $processId matches the interrupted launch but its start time cannot be verified; preserving existing process"
+        }
+        $startTicks=[int64]$startTime.UtcTicks
+        if($startTicks -lt ($attemptTicks-$skewTicks) -or $startTicks -gt ($attemptTicks+$windowTicks)){
+            if($IgnoreOutOfWindowMatches){$outOfWindow++; continue}
+            throw "Unrecorded $name process $processId matches arguments but its start time is outside the interrupted launch attempt window; preserving existing process"
+        }
+        $owner=''
+        try{$owner=[string](& $getProcessOwner $processId)}catch{$owner=''}
+        if([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($currentUser) -or -not (Test-RecoveryUserIdEqual $owner $currentUser)){
+            $ownerText=$owner
+            if([string]::IsNullOrWhiteSpace($ownerText)){$ownerText='unknown'}
+            throw "Unrecorded $name process $processId belongs to another user ($ownerText) or ownership cannot be verified; preserving existing process"
+        }
+        $verified+=[pscustomobject]@{ ProcessId=$processId; StartIdentity=$startIdentity }
+    }
+    if($verified.Count -eq 0){
+        if($outOfWindow -gt 0){
+            & $Log ($name+' cleared launch attempt record; matching process predates the attempt')
+            Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+            return
+        }
+        throw "No verified process matches the interrupted $name launch attempt; preserving existing processes"
+    }
+    if(-not $Adoptable){
+        $reason=$RefuseReason
+        if([string]::IsNullOrWhiteSpace($reason)){$reason='launch cannot be adopted automatically'}
+        throw "Unresolved $name launch attempt: $reason"
+    }
+    if($verified.Count -ne 1){
+        $ids=@($verified | ForEach-Object { [string]$_.ProcessId })
+        throw "Multiple unrecorded $name processes match the interrupted launch attempt ($($ids -join ', ')); preserving existing processes"
+    }
+    $chosen=$verified[0]
+    $pidInfo=Read-RecoveryPidFile -Path $Service.PidFile
+    if(-not ($pidInfo.Valid -and [int]$pidInfo.Value -eq [int]$chosen.ProcessId -and (Test-RecoveryStartIdentityEqual ([string]$pidInfo.StartIdentity) ([string]$chosen.StartIdentity)))){
+        Write-RecoveryPidFile -Path $Service.PidFile -ProcessId ([int]$chosen.ProcessId) -StartIdentity ([string]$chosen.StartIdentity)
+        & $Log ($name+' recovered unrecorded launch attempt (PID '+[int]$chosen.ProcessId+'); wrote verified PID record')
+    }else{
+        & $Log ($name+' cleared launch attempt record for already recorded PID '+[int]$chosen.ProcessId)
+    }
+    Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+}
+
 function Invoke-ServiceSupervision {
     [CmdletBinding()]
     param(
@@ -1598,11 +2500,15 @@ function Invoke-ServiceSupervision {
     $enterLock=Get-RecoveryAdapter $Adapters 'EnterLock' { param($name,$timeout) Enter-RecoveryLock -Name $name -TimeoutMilliseconds $timeout }
     $exitLock=Get-RecoveryAdapter $Adapters 'ExitLock' { param($mutex) Exit-RecoveryLock -Mutex $mutex }
     $testPause=Get-RecoveryAdapter $Adapters 'TestPause' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
+    $testStopped=Get-RecoveryAdapter $Adapters 'TestStopped' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
     $supervisorLock=& $enterLock 'ServiceSupervision' 0
     if($null -eq $supervisorLock){
         return [pscustomobject]@{ Status='Busy'; Paused=$false; Services=@(); VolumeAttempts=0 }
     }
     try{
+        if(& $testStopped $config.StoppedFile){
+            return [pscustomobject]@{ Status='Stopped'; Paused=$false; Services=@(); VolumeAttempts=0 }
+        }
         if(& $testPause $config.PauseFile){
             return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
         }
@@ -1613,6 +2519,13 @@ function Invoke-ServiceSupervision {
         try{
             if(& $testPause $config.PauseFile){
                 return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
+            }
+            $fastResult=Invoke-ServiceSupervisionFastHealthy -DeploymentRoot $root -Config $config -Adapters $Adapters
+            if($null -ne $fastResult){
+                if(& $testPause $config.PauseFile){
+                    return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
+                }
+                return $fastResult
             }
             $deployment=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $Adapters
             $root=$deployment.DeploymentRoot
@@ -1668,7 +2581,12 @@ function Invoke-ServiceSupervision {
             $nodePathLocal=$config.NodePath
             $startProcess=Get-RecoveryAdapter $Adapters 'StartProcess' ({
                 param($service)
-                Start-RecoveryDetachedProcess -FilePath $nodePathLocal -Arguments $service.LaunchArguments -WorkingDirectory $deploymentRootLocal -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
+                $servicePath=[string](Get-RecoveryField $service 'ExpectedPath')
+                if([string]::IsNullOrWhiteSpace($servicePath)){$servicePath=$nodePathLocal}
+                $serviceWorking=[string](Get-RecoveryField $service 'WorkingDirectory')
+                if([string]::IsNullOrWhiteSpace($serviceWorking)){$serviceWorking=$deploymentRootLocal}
+                $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name) -ExpectedPath $servicePath -LaunchArguments ([string]$service.LaunchArguments) -LegacyArguments ([string]$service.LegacyArguments)
+                Start-RecoveryDetachedProcess -FilePath $servicePath -Arguments $service.LaunchArguments -WorkingDirectory $serviceWorking -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
             }.GetNewClosure())
             $testApi=Get-RecoveryAdapter $Adapters 'TestApi' {
                 param($url)
@@ -1736,8 +2654,13 @@ function Invoke-ServiceSupervision {
                     ConsecutiveSuccesses=1
                 }
             }
+            $optionalDefinitions=@(Get-ServiceSupervisionOptionalServiceDefinitions -Config $config)
+            $definitions=@($definitions)+@($optionalDefinitions)
             $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
-            $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
+            $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath,[bool]$checkOnly=$false) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters -CheckOnly:$checkOnly) }
+            $getBootUptime=Get-RecoveryAdapter $Adapters 'GetBootUptimeMilliseconds' ${function:Get-ServiceSupervisionBootUptimeMilliseconds}
+            $earlyBoot=$false
+            try{$earlyBoot=([int64](& $getBootUptime) -lt 600000)}catch{$earlyBoot=$false}
             $results=New-Object System.Collections.ArrayList
             $stateChanged=$false
             $anyFailure=$false
@@ -1749,6 +2672,7 @@ function Invoke-ServiceSupervision {
             foreach($definition in $dependencyDefinitions){
                 $dependencyName=[string](Get-RecoveryField $definition 'Name')
                 if([string]::IsNullOrWhiteSpace($dependencyName)){continue}
+                $dependencyOptional=($dependencyName -eq 'komga-relay')
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
                     $dependenciesHealthy=$false
@@ -1769,8 +2693,7 @@ function Invoke-ServiceSupervision {
                 $dependencyState=Get-ServiceSupervisionServiceState -State $state -Name $dependencyName
                 $nextAttempt=[int64]$dependencyState.nextAttemptEpochSeconds
                 if($nowSeconds -lt $nextAttempt){
-                    $anyFailure=$true
-                    $dependenciesHealthy=$false
+                    if(-not $dependencyOptional){$anyFailure=$true; $dependenciesHealthy=$false}
                     [void]$results.Add([pscustomobject]@{
                         Name=$dependencyName
                         Status='Cooldown'
@@ -1786,7 +2709,60 @@ function Invoke-ServiceSupervision {
                     continue
                 }
                 try{
-                    $outcome=& $invokeDependency $definition $config.DeploymentRoot
+                    $dependencyLaunch=Get-ServiceSupervisionDependencyLaunchMetadata -Name $dependencyName -Config $config -Adapters $Adapters
+                    $precheckedOutcome=$null
+                    if($null -ne $dependencyLaunch){
+                        $dependencyAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name $dependencyName
+                        $dependencyAttemptExists=Test-Path -LiteralPath $dependencyAttemptPath -PathType Leaf
+                        if($dependencyAttemptExists -and -not [bool]$dependencyLaunch.Adoptable){
+                            $checkError=$null
+                            try{
+                                $checkOutcome=& $invokeDependency $definition $config.DeploymentRoot $true
+                                if($null -ne $checkOutcome){
+                                    $checkStatus=[string](Get-RecoveryField $checkOutcome 'Status')
+                                    if([string]::IsNullOrWhiteSpace($checkStatus)){$checkStatus='Adopted'}
+                                    $checkHealthyRaw=Get-RecoveryField $checkOutcome 'Healthy'
+                                    $checkHealthy=$true
+                                    if($null -ne $checkHealthyRaw){$checkHealthy=[bool]$checkHealthyRaw}
+                                    if($checkHealthy -and @('Failed','Blocked','Cooldown','Paused') -notcontains $checkStatus){
+                                        $ownerOk=$true
+                                        $checkedPidRaw=Get-RecoveryField $checkOutcome 'ProcessId'
+                                        if($null -ne $checkedPidRaw){
+                                            $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
+                                            $currentUser=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters
+                                            $owner=''
+                                            try{$owner=[string](& $getProcessOwner ([int]$checkedPidRaw))}catch{$owner=''}
+                                            if([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($currentUser) -or -not (Test-RecoveryUserIdEqual $owner $currentUser)){
+                                                $ownerOk=$false
+                                                $checkError=("$dependencyName listener owner $([int]$checkedPidRaw) belongs to another user or ownership cannot be verified; preserving existing process")
+                                            }
+                                        }
+                                        if($ownerOk){
+                                            $precheckedOutcome=$checkOutcome
+                                            Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
+                                            & $log ($dependencyName+' verified healthy after interrupted launch attempt; cleared attempt record')
+                                        }
+                                    }else{
+                                        $checkError='dependency check not healthy: '+$checkStatus
+                                    }
+                                }else{
+                                    $checkError='dependency check returned no result'
+                                }
+                            }catch{$checkError=[string]$_.Exception.Message}
+                        }
+                        if($null -eq $precheckedOutcome -and $dependencyAttemptExists){
+                            Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service ([pscustomobject]@{ Name=$dependencyName; PidFile=$dependencyLaunch.PidFile }) -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -RequiredTokens @($dependencyLaunch.RequiredTokens) -Matcher $dependencyLaunch.Matcher -Adoptable ([bool]$dependencyLaunch.Adoptable) -RefuseReason ([string]$dependencyLaunch.RefuseReason) -IgnoreOutOfWindowMatches $true -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
+                        }
+                        if($null -eq $precheckedOutcome){
+                            $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -LegacyArguments ''
+                        }
+                    }
+                    if($null -ne $precheckedOutcome){
+                        $outcome=$precheckedOutcome
+                    }else{
+                        $outcome=& $invokeDependency $definition $config.DeploymentRoot
+                        Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
+                    }
                     if($null -eq $outcome){throw 'dependency returned no result'}
                     $outcomeStatus=[string](Get-RecoveryField $outcome 'Status')
                     if([string]::IsNullOrWhiteSpace($outcomeStatus)){$outcomeStatus='Adopted'}
@@ -1836,14 +2812,14 @@ function Invoke-ServiceSupervision {
                     $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
                     $failures=[int]$dependencyState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $dependencyState.failures=$failures
                     $dependencyState.nextAttemptEpochSeconds=$until
                     $dependencyState.probation=$null
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $dependencyState -Service $dependencyName -NowSeconds $nowSeconds -Reason $errorMessage
                     $stateChanged=$true
-                    $anyFailure=$true
-                    $dependenciesHealthy=$false
+                    if(-not $dependencyOptional){$anyFailure=$true; $dependenciesHealthy=$false}
                     & $log ($dependencyName+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{
                         Name=$dependencyName
@@ -1917,6 +2893,9 @@ function Invoke-ServiceSupervision {
                 }
             }
             foreach($service in $definitions){
+                $serviceOptional=[bool](Get-RecoveryField $service 'Optional')
+                $serviceExpectedPath=[string](Get-RecoveryField $service 'ExpectedPath')
+                if([string]::IsNullOrWhiteSpace($serviceExpectedPath)){$serviceExpectedPath=$config.NodePath}
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
                     [void]$results.Add([pscustomobject]@{
@@ -1948,10 +2927,10 @@ function Invoke-ServiceSupervision {
                     })
                     continue
                 }
-                $serviceState=$state.services[$service.Name]
+                $serviceState=Get-ServiceSupervisionServiceState -State $state -Name ([string]$service.Name)
                 $nextAttempt=[int64]$serviceState.nextAttemptEpochSeconds
                 if($nowSeconds -lt $nextAttempt){
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     [void]$results.Add([pscustomobject]@{
                         Name=$service.Name
                         Status='Cooldown'
@@ -1970,7 +2949,7 @@ function Invoke-ServiceSupervision {
                     $probation=$serviceState.probation
                     $probationHealth=$null
                     try{
-                        $probationHealth=Test-ServiceSupervisionProbationHealth -Service $service -ExpectedPath $config.NodePath -Probation $probation -ApiProbeUrl $config.ApiProbeUrl -Adapters $Adapters
+                        $probationHealth=Test-ServiceSupervisionProbationHealth -Service $service -ExpectedPath $serviceExpectedPath -Probation $probation -ApiProbeUrl $config.ApiProbeUrl -Adapters $Adapters
                     }catch{
                         $probationHealth=[pscustomobject]@{ Healthy=$false; Detail=[string]$_.Exception.Message }
                     }
@@ -2004,7 +2983,7 @@ function Invoke-ServiceSupervision {
                                 CooldownUntilEpochSeconds=$null
                             })
                         }else{
-                            $anyProbation=$true
+                            if(-not $serviceOptional){$anyProbation=$true}
                             [void]$results.Add([pscustomobject]@{
                                 Name=$service.Name
                                 Status='Probation'
@@ -2022,12 +3001,13 @@ function Invoke-ServiceSupervision {
                     }
                     $failures=[int]$serviceState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $serviceState.failures=$failures
                     $serviceState.nextAttemptEpochSeconds=$until
                     $serviceState.probation=$null
                     $stateChanged=$true
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     $errorMessage='probation failed: '+[string]$probationHealth.Detail
                     $boundedError=ConvertTo-ServiceSupervisionBoundedReason -Reason $errorMessage
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $boundedError
@@ -2053,7 +3033,7 @@ function Invoke-ServiceSupervision {
                 $serviceParams=@{
                     Name=$service.Name
                     Port=[int]$service.Port
-                    ExpectedPath=$config.NodePath
+                    ExpectedPath=$serviceExpectedPath
                     RequiredTokens=@($launchArguments)
                     PidFile=$service.PidFile
                     Start=$start
@@ -2069,11 +3049,15 @@ function Invoke-ServiceSupervision {
                     $serviceParams['Probe']=({ param() & $testApi $probeUrl }).GetNewClosure()
                 }
                 try{
-                    $ignoredConflicts=New-Object System.Collections.ArrayList
-                    $conflict=Get-ServiceSupervisionProcessConflict -Service $service -ExpectedPath $config.NodePath -FindProcesses $findProcesses -DeploymentRoot $config.DeploymentRoot -Ignored $ignoredConflicts
-                    foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
-                    if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
+                    if(-not $serviceOptional){
+                        $ignoredConflicts=New-Object System.Collections.ArrayList
+                        $conflict=Get-ServiceSupervisionProcessConflict -Service $service -ExpectedPath $serviceExpectedPath -FindProcesses $findProcesses -DeploymentRoot $config.DeploymentRoot -Ignored $ignoredConflicts
+                        foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
+                        if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
+                    }
+                    Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service $service -ExpectedPath $serviceExpectedPath -LaunchArguments $launchArguments -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
                     $outcome=Start-RecoveryService @serviceParams
+                    Remove-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name)
                     $hadFailure=([int]$serviceState.failures -gt 0 -or [int64]$serviceState.nextAttemptEpochSeconds -gt 0)
                     $launched=($outcome.Status -eq 'Started' -or $outcome.Status -eq 'Recovered')
                     if($launched -or ($outcome.Status -eq 'Adopted' -and $hadFailure)){
@@ -2085,7 +3069,7 @@ function Invoke-ServiceSupervision {
                         }
                         $serviceState.nextAttemptEpochSeconds=[int64]0
                         $stateChanged=$true
-                        $anyProbation=$true
+                        if(-not $serviceOptional){$anyProbation=$true}
                         if($launched){
                             & $log ($service.Name+' launched (PID '+[int]$outcome.ProcessId+'); probation '+$ProbationSeconds+'s.')
                         }else{
@@ -2140,12 +3124,13 @@ function Invoke-ServiceSupervision {
                     $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
                     $failures=[int]$serviceState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $serviceState.failures=$failures
                     $serviceState.nextAttemptEpochSeconds=$until
                     $serviceState.probation=$null
                     $stateChanged=$true
-                    $anyFailure=$true
+                    if(-not $serviceOptional){$anyFailure=$true}
                     $null=Set-ServiceSupervisionOutage -State $state -Entry $serviceState -Service $service.Name -NowSeconds $nowSeconds -Reason $errorMessage
                     & $log ($service.Name+' supervision failed: '+$errorMessage+'; backoff '+$backoff+'s.')
                     [void]$results.Add([pscustomobject]@{
@@ -2172,6 +3157,24 @@ function Invoke-ServiceSupervision {
             elseif($anyPaused){$status='Paused'}
             elseif($anyProbation){$status='Probation'}
             elseif($anyRecovery){$status='Recovered'}
+            if($status -eq 'Ready' -and -not $anyFailure -and -not $anyPaused -and -not $anyProbation){
+                $fastEligible=$true
+                foreach($resultItem in @($results)){
+                    if($null -eq $resultItem -or -not [bool](Get-RecoveryField $resultItem 'Healthy')){$fastEligible=$false;break}
+                    if([bool](Get-RecoveryField $resultItem 'Started') -or [bool](Get-RecoveryField $resultItem 'Recovered') -or [bool](Get-RecoveryField $resultItem 'PidRepaired')){$fastEligible=$false;break}
+                    $resultStatus=[string](Get-RecoveryField $resultItem 'Status')
+                    if(@('Adopted','Stable','Healthy') -notcontains $resultStatus){$fastEligible=$false;break}
+                }
+                if($fastEligible){
+                    foreach($stateEntry in @($state.services.Values)){
+                        if($null -eq $stateEntry){continue}
+                        if([int]$stateEntry.failures -gt 0 -or [int64]$stateEntry.nextAttemptEpochSeconds -ne 0 -or $null -ne $stateEntry.probation -or $null -ne $stateEntry.outage){$fastEligible=$false;break}
+                    }
+                }
+                if($fastEligible){
+                    $null=Write-ServiceSupervisionFastState -DeploymentRoot $config.DeploymentRoot -Config $config -Manifest $deployment.Manifest -DependencyDefinitions $dependencyDefinitions -ServiceDefinitions $definitions -Results $results -Adapters $Adapters
+                }
+            }
             return [pscustomobject]@{
                 Status=$status
                 Paused=[bool]$anyPaused
@@ -2347,6 +3350,25 @@ function Clear-ServiceSupervisionManagedState {
     return $true
 }
 
+function Set-ServiceSupervisionStoppedMarker {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [string]$Reason='manual stop',
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-stopped-v1'
+            stoppedAtEpochSeconds=(Get-ServiceSupervisionUtcUnixSeconds)
+            reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason $Reason)
+        }
+        $json=ConvertTo-Json -InputObject $document -Compress
+        $write=Get-RecoveryAdapter $Adapters 'WriteStopped' { param($path,$content) Write-ServiceSupervisionTextFile -Path $path -Text $content }
+        & $write $Config.StoppedFile $json
+        return $true
+    }catch{return $false}
+}
+
 function Invoke-ServiceSupervisionStopManaged {
     [CmdletBinding()]
     param(
@@ -2414,6 +3436,7 @@ function Invoke-ServiceSupervisionStopManaged {
                 }
             }
             $stateCleared=Clear-ServiceSupervisionManagedState -StateFile $config.StateFile -Adapters $Adapters
+            $null=Set-ServiceSupervisionStoppedMarker -Config $config -Reason 'manual stop' -Adapters $Adapters
             $status='NotRunning'
             if($stopped.Count -gt 0){$status='Stopped'}
             return [pscustomobject]@{
@@ -2626,12 +3649,144 @@ function Invoke-ServiceSupervisionCheckStart {
     return [pscustomobject]@{ Status=$status; Checks=@($checks.ToArray()); Failures=@($failures.ToArray()); Ignored=@($ignored.ToArray()); DeploymentRoot=$root }
 }
 
+function Resolve-ServiceSupervisionPinnedRoot {
+    param(
+        [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
+        [hashtable]$Adapters=@{}
+    )
+    $resolve=Get-RecoveryAdapter $Adapters 'ResolvePinnedSnapshot' {
+        param($rootPath)
+        $requested=Get-RecoveryCanonicalPathOrFull $rootPath
+        $resourceRoot=$requested
+        try{$resourceRoot=Get-ServiceSupervisionResourceRoot -DeploymentRoot $requested}catch{$resourceRoot=$requested}
+        $runtimeRoot=$null
+        try{$runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $resourceRoot}catch{$runtimeRoot=$null}
+        if([string]::IsNullOrWhiteSpace([string]$runtimeRoot) -or -not (Test-Path -LiteralPath $runtimeRoot -PathType Container)){return $requested}
+        $manifestFiles=@(Get-ChildItem -LiteralPath $runtimeRoot -Filter 'service-supervision.deployment.*.json' -File -Force -ErrorAction SilentlyContinue)
+        $entries=@()
+        foreach($manifestFile in $manifestFiles){
+            $raw=$null
+            try{$raw=[IO.File]::ReadAllText($manifestFile.FullName)}catch{continue}
+            $parsed=$null
+            try{$parsed=ConvertFrom-Json -InputObject $raw -ErrorAction Stop}catch{continue}
+            if($null -eq $parsed){continue}
+            if([string](Get-RecoveryField $parsed 'schema') -cne 'media-manager-service-supervision-deployment-v1'){continue}
+            $candidateRaw=[string](Get-RecoveryField $parsed 'deploymentRoot')
+            if([string]::IsNullOrWhiteSpace($candidateRaw)){continue}
+            try{$candidateCanonical=Get-RecoveryCanonicalPath -Path $candidateRaw}catch{continue}
+            $isSnapshot=$false
+            $isRoot=$false
+            if(Test-RecoveryPathEqual $candidateCanonical $resourceRoot){$isRoot=$true}
+            elseif($candidateCanonical.StartsWith(($resourceRoot+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase) -or $candidateCanonical.StartsWith(($resourceRoot+'/'),[StringComparison]::OrdinalIgnoreCase)){
+                $relative=$candidateCanonical.Substring($resourceRoot.Length).TrimStart([char[]]@('\','/'))
+                $segments=$relative.Replace('\','/').Split('/')
+                if($segments.Length -eq 2 -and $segments[0] -ieq '.data' -and $segments[1] -match '^deploy-'){$isSnapshot=$true}
+            }
+            if(-not ($isSnapshot -or $isRoot)){continue}
+            $pinnedAt=[int64]0
+            $pinnedRaw=Get-RecoveryField $parsed 'pinnedAtEpochSeconds'
+            if($null -ne $pinnedRaw){try{$pinnedAt=[int64]$pinnedRaw}catch{$pinnedAt=0}}
+            $validated=$null
+            $validationError=$null
+            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
+            $entries+=[pscustomobject]@{ Root=$candidateCanonical; PinnedAt=$pinnedAt; IsSnapshot=$isSnapshot; Valid=($null -ne $validated -and -not [string]::IsNullOrWhiteSpace([string]$validated)); Error=$validationError }
+        }
+        $snapshots=@($entries | Where-Object { $_.IsSnapshot })
+        if($snapshots.Count -gt 0){
+            $maxPinned=($snapshots | Measure-Object -Property PinnedAt -Maximum).Maximum
+            $newest=@($snapshots | Where-Object { [int64]$_.PinnedAt -eq [int64]$maxPinned })
+            $invalid=@($newest | Where-Object { -not $_.Valid })
+            if($invalid.Count -gt 0){
+                $reason=[string]$invalid[0].Error
+                if([string]::IsNullOrWhiteSpace($reason)){$reason='deployment verification failed'}
+                throw ("Currently pinned snapshot is not verified: "+$invalid[0].Root+" ("+$reason+")")
+            }
+            $chosen=$newest | Sort-Object Root | Select-Object -First 1
+            return [string]$chosen.Root
+        }
+        $rootEntries=@($entries | Where-Object { $_.IsRoot })
+        if($rootEntries.Count -gt 0){
+            $invalid=@($rootEntries | Where-Object { -not $_.Valid })
+            if($invalid.Count -gt 0){
+                $reason=[string]$invalid[0].Error
+                if([string]::IsNullOrWhiteSpace($reason)){$reason='deployment verification failed'}
+                throw ("Pinned root deployment is not verified: "+$invalid[0].Root+" ("+$reason+")")
+            }
+            return [string]$rootEntries[0].Root
+        }
+        return $requested
+    }
+    $resolved=[string](& $resolve $DeploymentRoot)
+    if([string]::IsNullOrWhiteSpace($resolved)){throw 'Currently pinned deployment root is unavailable'}
+    return $resolved
+}
+
+function Invoke-ServiceSupervisionHandover {
+    param(
+        [Parameter(Mandatory=$true)][string]$RequestedRoot,
+        [Parameter(Mandatory=$true)][string]$PinnedRoot,
+        [hashtable]$Options=@{},
+        [hashtable]$Adapters=@{}
+    )
+    $target=Assert-ServiceSupervisionDeployment -DeploymentRoot $PinnedRoot -Adapters $Adapters
+    $targetRoot=[string]$target.DeploymentRoot
+    $targetConfig=$target.Configuration
+    if(-not (Test-Path -LiteralPath $targetConfig.PowerShellPath -PathType Leaf)){throw "Pinned snapshot bundled PowerShell is missing: $($targetConfig.PowerShellPath)"}
+    if(-not (Test-Path -LiteralPath $targetConfig.ScriptPath -PathType Leaf)){throw "Pinned snapshot supervisor script is missing: $($targetConfig.ScriptPath)"}
+    $interval=Get-RecoveryField $Options 'IntervalMinutes'
+    if($null -eq $interval){$interval=5}
+    $waitVolume=Get-RecoveryField $Options 'WaitForVolumeSeconds'
+    if($null -eq $waitVolume){$waitVolume=0}
+    $cooldown=Get-RecoveryField $Options 'CooldownSeconds'
+    if($null -eq $cooldown){$cooldown=120}
+    $maxCooldown=Get-RecoveryField $Options 'MaxCooldownSeconds'
+    if($null -eq $maxCooldown){$maxCooldown=1800}
+    $lockTimeout=Get-RecoveryField $Options 'StartupLockTimeoutMilliseconds'
+    if($null -eq $lockTimeout){$lockTimeout=1000}
+    $probation=Get-RecoveryField $Options 'ProbationSeconds'
+    if($null -eq $probation){$probation=60}
+    $scheduled=$false
+    $scheduledRaw=Get-RecoveryField $Options 'Scheduled'
+    if($null -ne $scheduledRaw){$scheduled=[bool]$scheduledRaw}
+    $arguments=@(
+        '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
+        '-File',$targetConfig.ScriptPath,
+        '-DeploymentRoot',$targetRoot,
+        '-Run',
+        '-IntervalMinutes',[string][int]$interval,
+        '-WaitForVolumeSeconds',[string][int]$waitVolume,
+        '-CooldownSeconds',[string][int]$cooldown,
+        '-MaxCooldownSeconds',[string][int]$maxCooldown,
+        '-StartupLockTimeoutMilliseconds',[string][int]$lockTimeout,
+        '-ProbationSeconds',[string][int]$probation
+    )
+    if($scheduled){$arguments+='-Scheduled'}
+    $invoke=Get-RecoveryAdapter $Adapters 'InvokePinnedSupervisor' {
+        param($pwshPath,$scriptPath,$targetRootPath,$argumentList)
+        & $pwshPath @argumentList
+        $code=0
+        if($null -ne $LASTEXITCODE){$code=[int]$LASTEXITCODE}
+        return $code
+    }
+    $exitCode=[int](& $invoke $targetConfig.PowerShellPath $targetConfig.ScriptPath $targetRoot $arguments)
+    return [pscustomobject]@{
+        HandedOver=$true
+        RequestedRoot=$RequestedRoot
+        TargetRoot=$targetRoot
+        PowerShellPath=$targetConfig.PowerShellPath
+        ScriptPath=$targetConfig.ScriptPath
+        Arguments=$arguments
+        ExitCode=$exitCode
+    }
+}
+
 function Invoke-ServiceSupervisionMain {
     param(
         [switch]$Install,
         [switch]$Uninstall,
         [switch]$Status,
         [switch]$Run,
+        [switch]$Scheduled,
         [switch]$Pause,
         [switch]$Resume,
         [switch]$PinDeployment,
@@ -2640,7 +3795,7 @@ function Invoke-ServiceSupervisionMain {
         [switch]$CheckStart,
         [string]$DeploymentRoot=$null,
         [string]$StoppingDeploymentRoot='',
-        [int]$IntervalMinutes=2,
+        [int]$IntervalMinutes=5,
         [int]$WaitForVolumeSeconds=0,
         [int]$CooldownSeconds=120,
         [int]$MaxCooldownSeconds=1800,
@@ -2670,6 +3825,21 @@ function Invoke-ServiceSupervisionMain {
         }
         Write-Output ("  DeploymentRoot: "+$info.DeploymentRoot)
         Write-Output ("  Paused: "+([string]$info.Paused)+" ("+$info.PauseFile+")")
+        try{
+            $stoppedConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
+            Write-Output ("  Stopped: "+([string](Test-Path -LiteralPath $stoppedConfig.StoppedFile -PathType Leaf))+" ("+$stoppedConfig.StoppedFile+")")
+            foreach($attemptLine in @(Get-ServiceSupervisionAttemptStatusLines -Config $stoppedConfig)){Write-Output $attemptLine}
+        }catch{}
+        try{
+            $statusConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
+            if(Test-Path -LiteralPath $statusConfig.LastRunFile -PathType Leaf){
+                $lastRun=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($statusConfig.LastRunFile)) -ErrorAction Stop
+                if($null -ne $lastRun){
+                    Write-Output ("  LastRun: "+[string]$lastRun.status+" (exit "+[int]$lastRun.exitCode+", "+[int64]$lastRun.durationMilliseconds+" ms, "+[string]$lastRun.finishedAtEpochSeconds+")")
+                    if(-not [string]::IsNullOrWhiteSpace([string]$lastRun.error)){Write-Output ("  LastRunError: "+[string]$lastRun.error)}
+                }
+            }
+        }catch{}
         return
     }
     if($PinDeployment){
@@ -2724,21 +3894,69 @@ function Invoke-ServiceSupervisionMain {
         return
     }
     if($Run){
-        Set-Location $DeploymentRoot
-        $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
-        $parts=@()
-        foreach($service in @($result.Services)){
-            $detail=[string]$service.Status
-            if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
-            if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
-            $parts+=([string]$service.Name+'='+$detail)
+        $runStartedAt=Get-ServiceSupervisionUtcUnixSeconds
+        $runStopwatch=[Diagnostics.Stopwatch]::StartNew()
+        $runRoot=$null
+        try{$runRoot=Resolve-ServiceSupervisionDeploymentRoot -DeploymentRoot $DeploymentRoot}catch{$runRoot=$null}
+        $runStatus='Error'
+        $runExitCode=1
+        $runError=$null
+        try{
+            Set-Location $DeploymentRoot
+            $null=Set-ServiceSupervisionLowPriority
+            if(-not $Scheduled -and -not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                try{
+                    $runConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $runRoot
+                    if(Test-Path -LiteralPath $runConfig.StoppedFile -PathType Leaf){Remove-Item -LiteralPath $runConfig.StoppedFile -Force}
+                }catch{}
+            }
+            if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
+                if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
+                    $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
+                        IntervalMinutes=$IntervalMinutes
+                        WaitForVolumeSeconds=$WaitForVolumeSeconds
+                        CooldownSeconds=$CooldownSeconds
+                        MaxCooldownSeconds=$MaxCooldownSeconds
+                        StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
+                        ProbationSeconds=$ProbationSeconds
+                        Scheduled=$Scheduled.IsPresent
+                    }
+                    $runStopwatch.Stop()
+                    if([int]$handover.ExitCode -eq 0){return}
+                    exit ([int]$handover.ExitCode)
+                }
+            }
+            $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
+            $runStatus=[string]$result.Status
+            if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}
+            $parts=@()
+            foreach($service in @($result.Services)){
+                $detail=[string]$service.Status
+                if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
+                if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
+                $parts+=([string]$service.Name+'='+$detail)
+            }
+            Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
+        }catch{
+            $runStatus='Error'
+            $runExitCode=1
+            $runError=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
+            $runStopwatch.Stop()
+            if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                $null=Write-ServiceSupervisionLastRunResult -DeploymentRoot $runRoot -Status $runStatus -ExitCode $runExitCode -Error $runError -StartedAtEpochSeconds $runStartedAt -DurationMilliseconds ([int64]$runStopwatch.ElapsedMilliseconds)
+            }
+            throw
         }
-        Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
-        if($result.Status -eq 'Degraded'){exit 1}
+        $runStopwatch.Stop()
+        if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+            $null=Write-ServiceSupervisionLastRunResult -DeploymentRoot $runRoot -Status $runStatus -ExitCode $runExitCode -Error $runError -StartedAtEpochSeconds $runStartedAt -DurationMilliseconds ([int64]$runStopwatch.ElapsedMilliseconds)
+        }
+        if($runExitCode -ne 0){exit 1}
         return
     }
 }
 
 if($MyInvocation.InvocationName -ne '.'){
-    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -StopManaged:$StopManaged -CheckStart:$CheckStart -DeploymentRoot $DeploymentRoot -StoppingDeploymentRoot $StoppingDeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
+    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Scheduled:$Scheduled -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -StopManaged:$StopManaged -CheckStart:$CheckStart -DeploymentRoot $DeploymentRoot -StoppingDeploymentRoot $StoppingDeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
 }

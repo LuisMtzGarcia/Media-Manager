@@ -2083,7 +2083,7 @@ function New-MockTaskFromDefinition {
     Actions=@([pscustomobject]@{ Execute=[string]$definition.Executable; Arguments=[string]$definition.Arguments; WorkingDirectory=[string]$definition.WorkingDirectory })
     Principal=[pscustomobject]@{ UserId=[string]$definition.Principal.UserId; LogonType='Interactive'; RunLevel='Limited' }
     Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=[int64]$definition.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=[int64]$definition.ExpectedTrigger.RepetitionDurationSeconds })
-    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true; ExecutionTimeLimitSeconds=[int64]$definition.ExecutionTimeLimitSeconds; Priority=[int]$definition.Priority }
     State='Ready'
     Enabled=$true
     Execute=[string]$definition.Executable
@@ -2279,11 +2279,11 @@ $out=[ordered]@{
   };
   assert.equal(raw.base.TaskName, "MediaManager.TestSupervision");
   assert.equal(raw.base.DeploymentRoot, memoryRoot);
-  assert.equal(raw.base.Executable, memoryPwsh);
+  assert.equal(raw.base.Executable, `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\conhost.exe`);
   assert.equal(raw.base.WorkingDirectory, memoryRoot);
   assert.equal(raw.base.ScriptPath, `${memoryRoot}\\scripts\\service-supervisor.ps1`);
   assert.equal(raw.base.Trigger, "Once");
-  assert.equal(raw.base.RepetitionIntervalSeconds, 120);
+  assert.equal(raw.base.RepetitionIntervalSeconds, 300);
   assert.equal(raw.base.RepetitionDurationSeconds, 3650 * 86400);
   assert.equal(raw.base.ProbationSeconds, 60);
   assert.equal(raw.base.RunLevel, "Limited");
@@ -2295,10 +2295,10 @@ $out=[ordered]@{
   assert.equal(raw.base.StartWhenAvailable, true);
   assert.equal(raw.base.AllowStartIfOnBatteries, true);
   assert.equal(raw.base.DontStopIfGoingOnBatteries, true);
-  assert.ok(raw.base.Arguments.includes("-NoLogo -NoProfile -NonInteractive"));
+  assert.ok(raw.base.Arguments.startsWith(`--headless "${memoryPwsh}" -NoLogo -NoProfile -NonInteractive`));
   assert.ok(raw.base.Arguments.includes("-File "));
   assert.ok(raw.base.Arguments.includes(`-DeploymentRoot "${memoryRoot}"`));
-  assert.ok(raw.base.Arguments.includes("-Run -IntervalMinutes 2 -WaitForVolumeSeconds 0"));
+  assert.ok(raw.base.Arguments.includes("-Run -IntervalMinutes 5 -WaitForVolumeSeconds 0"));
   assert.ok(raw.base.Arguments.includes("-CooldownSeconds 120 -MaxCooldownSeconds 1800"));
   assert.ok(raw.base.Arguments.includes("-StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60"));
   assert.equal(raw.changed.IntervalMinutes, 5);
@@ -2322,7 +2322,7 @@ $out=[ordered]@{
   assert.equal(raw.registered.taskName, "MediaManager.ServiceSupervision");
   assert.equal(raw.registered.enabled, true);
   assert.equal(raw.registered.state, "Ready");
-  assert.equal(raw.registered.execute, memoryPwsh);
+  assert.equal(raw.registered.execute, `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\conhost.exe`);
   assert.equal(raw.registered.userId, "TEST\\owner");
   assert.equal(raw.registered.logonType, "Interactive");
   assert.equal(raw.registered.runLevel, "Limited");
@@ -2359,7 +2359,7 @@ $out=[ordered]@{
 test("task ownership rejects spoofed command actions and foreign principals and repairs only owned disabled or drifted tasks", () => {
   const fixture = defaultFixture();
   const body = `
-$definition=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.ServiceSupervision' -UserId 'TEST\\owner' -IntervalMinutes 2 -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60 -Adapters $adapters
+$definition=Get-ServiceSupervisionTaskDefinition -DeploymentRoot $root -TaskName 'MediaManager.ServiceSupervision' -UserId 'TEST\\owner' -IntervalMinutes 5 -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60 -Adapters $adapters
 function New-MockTaskFromDefinition {
   param($def)
   return [pscustomobject]@{
@@ -2367,7 +2367,7 @@ function New-MockTaskFromDefinition {
     Actions=@([pscustomobject]@{ Execute=[string]$def.Executable; Arguments=[string]$def.Arguments; WorkingDirectory=[string]$def.WorkingDirectory })
     Principal=[pscustomobject]@{ UserId=[string]$def.Principal.UserId; LogonType='Interactive'; RunLevel='Limited' }
     Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=[int64]$def.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=[int64]$def.ExpectedTrigger.RepetitionDurationSeconds })
-    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true; ExecutionTimeLimitSeconds=[int64]$def.ExecutionTimeLimitSeconds; Priority=[int]$def.Priority }
     State='Ready'
     Enabled=$true
     Execute=[string]$def.Executable
@@ -2637,7 +2637,7 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   assert.match(source, /& \$enterLock 'startup'/);
   assert.match(
     source,
-    /Start-RecoveryDetachedProcess -FilePath \$nodePathLocal -Arguments \$service\.LaunchArguments -WorkingDirectory \$deploymentRootLocal -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
+    /Start-RecoveryDetachedProcess -FilePath \$servicePath -Arguments \$service\.LaunchArguments -WorkingDirectory \$serviceWorking -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
   );
   assert.match(source, /Push-Location -LiteralPath \$rootPath/);
   assert.equal(source.includes("Get-Command node.exe"), false);
@@ -2654,7 +2654,6 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
     "flaresolverr.ps1",
     "infra.ps1",
     "unattended-startup.ps1",
-    "studies",
   ]) {
     assert.equal(source.includes(forbidden), false, `Unexpected reference: ${forbidden}`);
   }
@@ -3579,7 +3578,7 @@ function New-Task([string]$arguments,[string]$userId,[string]$execute){
     Actions=@([pscustomobject]@{ Execute=$execute; Arguments=$arguments; WorkingDirectory=$definition.WorkingDirectory })
     Principal=[pscustomobject]@{ UserId=$userId; LogonType='Interactive'; RunLevel='Limited' }
     Triggers=@([pscustomobject]@{ Kind='Once'; Enabled=$true; RepetitionIntervalSeconds=$definition.ExpectedTrigger.RepetitionIntervalSeconds; RepetitionDurationSeconds=$definition.ExpectedTrigger.RepetitionDurationSeconds })
-    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true }
+    Settings=[pscustomobject]@{ Enabled=$true; MultipleInstances='IgnoreNew'; StartWhenAvailable=$true; AllowStartIfOnBatteries=$true; DontStopIfGoingOnBatteries=$true; ExecutionTimeLimitSeconds=[int64]$definition.ExecutionTimeLimitSeconds; Priority=[int]$definition.Priority }
     Enabled=$true
     State='Ready'
   }
