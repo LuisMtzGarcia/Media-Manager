@@ -68,7 +68,7 @@ function Get-UnattendedStartupDefinition {
         $PowerShellPath=Resolve-UnattendedPowerShellPath -RepositoryRoot $root -Adapters $Adapters
     }
     $scriptPath=Join-Path (Join-Path $root 'scripts') 'unattended-startup.ps1'
-    $arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$scriptPath+'" -Run -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -StartupAttempts '+$StartupAttempts+' -RetryDelaySeconds '+$RetryDelaySeconds
+    $arguments='-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'+$scriptPath+'" -Run -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -StartupAttempts '+$StartupAttempts+' -RetryDelaySeconds '+$RetryDelaySeconds
     if($IncludeKomgaRelay.IsPresent){$arguments+=' -IncludeKomgaRelay'}
     return [pscustomobject]@{
         TaskName=$TaskName
