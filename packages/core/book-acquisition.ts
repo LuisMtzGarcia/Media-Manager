@@ -2230,24 +2230,33 @@ export class BookAcquisition {
       return data;
     };
     // Validate every pending volume before binding the first one so a damaged
-    // later volume cannot leave a mix of two editions.
+    // later volume cannot leave a mix of two editions. Only the raw archive is
+    // held here; no normalized copy is allocated until the sequential bind.
     for (const entry of pendingEntries) {
       const target = targets.get(entry.volume);
       if (!target) throw Error("BAD_MANIFEST");
-      const raw = await readTarget(target);
-      const probe = await this.normalizeDownload(
-        plan,
-        { data: raw, bytes: raw.length, path: target.path },
-        digest(raw),
-        entry.volume,
-      );
-      if (!probe.data.length) throw Error("BAD_MANIFEST");
+      let raw: Buffer | undefined = await readTarget(target);
+      const originalHash = digest(raw);
+      try {
+        const title = await this.titleFor(plan, originalHash, raw);
+        const { info } = await inspectBook(raw, { mangaVolume: true });
+        validateIdentity(title, entry.volume, info);
+      } catch (error) {
+        const code =
+          (error instanceof Error ? error.message : "") ||
+          String((error as { code?: unknown } | null)?.code ?? "");
+        if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw error;
+        if (raw) await this.quarantine(originalHash, raw);
+        throw Error(NORMALIZE_ERRORS.has(code) || code === "BAD_METADATA" ? code : "QUARANTINED");
+      } finally {
+        raw = undefined;
+      }
     }
     const completeDir = await this.storage.dir(["Downloads", "Complete"]);
     for (const entry of pendingEntries) {
       const target = targets.get(entry.volume);
       if (!target) throw Error("BAD_MANIFEST");
-      const raw = await readTarget(target);
+      let raw: Buffer | undefined = await readTarget(target);
       const originalHash = digest(raw);
       const result = await this.normalizeDownload(
         plan,
@@ -2255,6 +2264,7 @@ export class BookAcquisition {
         originalHash,
         entry.volume,
       );
+      raw = undefined;
       if (!result.data.length) throw Error("BAD_MANIFEST");
       const name = result.hash + ".cbz";
       await this.storage.publish(["Downloads", "Complete"], name, result.data);
