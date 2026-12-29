@@ -301,9 +301,9 @@
                                            "issuer":  "danke",
                                            "expect":  {
                                                           "outcome":  "review",
-                                                          "full":  false,
-                                                          "offer":  false,
-                                                          "reason":  "uncertain"
+                                                          "full":  true,
+                                                          "offer":  true,
+                                                          "reason":  "complete by edition"
                                                       }
                                        },
                                        {
@@ -329,9 +329,9 @@
                                            "issuer":  "Anonymous",
                                            "expect":  {
                                                           "outcome":  "review",
-                                                          "full":  false,
-                                                          "offer":  false,
-                                                          "reason":  "uncertain"
+                                                          "full":  true,
+                                                          "offer":  true,
+                                                          "reason":  "complete by edition"
                                                       }
                                        }
                                    ]

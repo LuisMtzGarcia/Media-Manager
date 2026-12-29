@@ -1,4 +1,10 @@
-import type { Title } from "./catalog";
+import { titleBookStatus, type Title } from "./catalog";
+import {
+  canonicalBookFile,
+  parseMangaFile,
+  stripLeadingTags,
+  wrongLanguage,
+} from "./book-feed-match";
 
 // Reusable manga coverage planning. Publication metadata is kept separate from
 // edition/discovery feed units so a seen or discovered chapter can never
@@ -540,6 +546,236 @@ export function selectMangaCollection(input: MangaCollectionInput): MangaCollect
     bonus,
     needs,
     limited,
+  };
+}
+
+export type MangaWholeEditionBasis =
+  | "catalogue"
+  | "sibling"
+  | "listing"
+  | "complete-by-edition";
+
+export type MangaWholeEdition = {
+  id: string;
+  volumes: number;
+  files: { volume: number; file: string }[];
+  label: string;
+  basis: MangaWholeEditionBasis;
+  quality: number;
+  measuredQuality?: number;
+  note: string;
+};
+
+export type MangaWholeEditionRelease = {
+  name: string;
+  files?: unknown;
+  language?: string;
+  seeds?: number;
+  infoHash?: string;
+  provider?: string;
+  origin?: string;
+  english?: boolean;
+  measured?: { status?: string; score?: number };
+};
+
+// Whole-edition volume assets live in a disjoint positive namespace so a
+// volume number can never be mistaken for a chapter unit.
+export const MANGA_EDITION_ASSET_BASE = 100_000_000;
+export function mangaEditionAssetUnit(infoHash: string, volume: number) {
+  if (!/^[a-f0-9]{40}$/i.test(infoHash) || !positiveInteger(volume, 1000)) return;
+  const slot = Number.parseInt(infoHash.slice(0, 8), 16) % 1_000_000;
+  return MANGA_EDITION_ASSET_BASE + slot * 1000 + volume;
+}
+export function isMangaEditionAssetUnit(unit: number) {
+  return Number.isSafeInteger(unit) && unit >= MANGA_EDITION_ASSET_BASE;
+}
+
+const WHOLE_EDITION_REJECT =
+  /\b(?:movie|film|live[- ]action|academy|gaiden|side[- ]?story|spin[- ]?off|prequel|sequel|anthology|one[- ]?shot|artbook|databook|guidebook|novel|novels|light\s+novel|audiobook|audio\s+book|soundtrack|magazine)\b/i;
+const EDITION_WORD =
+  /^(?:master|deluxe|omnibus|complete|completed|full|edition|official|perfect|ultimate|collector|collectors|collector's|library|hardcover|paperback|revised|remastered|kanzenban|digital|scan|scanlation|ver|version|by)$/i;
+const COMPLETE_MARKER = /\b(?:complete|completed|full|entire|all[-\s]?in[-\s]?one)\b|\[\s*full\s*\]|\[\s*complete\s*\]/i;
+const YEAR_RANGE = /\b(?:19|20)\d{2}\s*[-–—~]\s*(?:19|20)\d{2}\b/;
+
+function editionLabel(raw: string) {
+  const text = stripLeadingTags(raw);
+  if (/\bmaster\b/i.test(text)) return { label: "Master Edition", quality: 100 };
+  if (/\b(?:deluxe|perfect|kanzenban|ultimate|collector'?s?|library)\b/i.test(text))
+    return { label: "Deluxe Edition", quality: 90 };
+  if (/\bomnibus\b/i.test(text)) return { label: "Omnibus Edition", quality: 80 };
+  if (/\b(?:complete|completed|full|collection)\b/i.test(text))
+    return { label: "Complete Edition", quality: 70 };
+  if (/\btokyopop\b/i.test(text)) return { label: "Tokyopop Edition", quality: 20 };
+  return { label: "Edition", quality: 50 };
+}
+
+function editionTitleResidual(raw: string) {
+  return stripLeadingTags(raw)
+    .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ")
+    .replace(/\b(?:19|20)\d{2}\b/g, " ")
+    .replace(/[._/\\:;+,-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function editionSeriesMatches(t: Title, raw: string) {
+  const aliases = [...new Set([t.name, ...t.aliases].map((value) => normalizeText(value)).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  const residual = editionTitleResidual(raw);
+  const tokens = residual.split(" ").filter(Boolean);
+  for (const alias of aliases) {
+    let joined = "";
+    let matched = -1;
+    for (let index = 0; index < tokens.length; index++) {
+      joined = normalizeText(joined + " " + tokens[index]);
+      if (!joined || !alias.startsWith(joined)) break;
+      if (joined === alias) matched = index + 1;
+    }
+    if (matched < 0) continue;
+    const rest = tokens.slice(matched).map((token) => token.replace(/^[()[\]]+|[()[\]]+$/g, ""));
+    if (
+      rest.every(
+        (token) =>
+          !token ||
+          EDITION_WORD.test(token) ||
+          /^(?:v|vol(?:ume)?|c|ch|chapter)\.?\d+(?:[-~]\d+)?$/i.test(token) ||
+          /^\d+[-~]\d+$/.test(token),
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+function normalizeText(value: string) {
+  return value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .replace(/\u00d7/g, "x")
+    .replace(/&/g, "and")
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+function titleVolumeCount(t: Title) {
+  const raw = t as Title & { volumeCount?: unknown; totalVolumes?: unknown; volumes?: unknown };
+  for (const value of [raw.volumeCount, raw.totalVolumes, raw.volumes]) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 1000)
+      return value;
+  }
+  return undefined;
+}
+
+function explicitRange(raw: string) {
+  const match = stripLeadingTags(raw).match(
+    /\b(?:vol(?:ume)?|v)\.?\s*0*(\d{1,4})\s*[-–~]\s*(?:vol(?:ume)?|v)?\.?\s*0*(\d{1,4})\b/i,
+  );
+  if (!match) return;
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  if (!positiveInteger(first, 1000) || !positiveInteger(last, 1000) || last < first) return;
+  return { first, last };
+}
+
+function siblingVolumeCount(t: Title, raw: string, siblingNames: readonly string[]) {
+  const own = editionLabel(raw);
+  let found: number | undefined;
+  for (const name of siblingNames) {
+    if (typeof name !== "string" || name === raw) continue;
+    if (WHOLE_EDITION_REJECT.test(name) || wrongLanguage(name)) continue;
+    if (!editionSeriesMatches(t, name)) continue;
+    const label = editionLabel(name);
+    if (label.label !== own.label) continue;
+    const range = explicitRange(name);
+    if (range && range.first === 1 && (!found || range.last > found)) found = range.last;
+  }
+  return found;
+}
+
+export function wholeMangaEdition(
+  t: Title,
+  release: MangaWholeEditionRelease,
+  options: { siblingNames?: readonly string[] } = {},
+): MangaWholeEdition | undefined {
+  if (!t || t.kind !== "manga" || titleBookStatus(t) !== "finished") return;
+  if (t.finished === false || t.publication?.finished === false) return;
+  if (!release || typeof release.name !== "string" || !release.name.trim()) return;
+  if (release.language !== undefined && release.language !== "en" && release.english !== true) return;
+  if (typeof release.seeds !== "number" || !Number.isSafeInteger(release.seeds) || release.seeds <= 0)
+    return;
+  if (!Array.isArray(release.files) || !release.files.length) return;
+  const infoHash = release.infoHash ?? "";
+  if (!/^[a-f0-9]{40}$/i.test(infoHash)) return;
+  const name = release.name;
+  if (wrongLanguage(name) || WHOLE_EDITION_REJECT.test(name)) return;
+  if (!editionSeriesMatches(t, name)) return;
+  const files: { volume: number; file: string }[] = [];
+  const seen = new Set<number>();
+  for (const raw of release.files) {
+    const canonical = canonicalBookFile(raw);
+    if (!canonical) return;
+    if (wrongLanguage(canonical) || WHOLE_EDITION_REJECT.test(canonical)) return;
+    const parsed = parseMangaFile(t, canonical);
+    if (!parsed) continue;
+    if (parsed.kind !== "volume") return;
+    if (seen.has(parsed.number)) return;
+    seen.add(parsed.number);
+    files.push({ volume: parsed.number, file: canonical });
+  }
+  if (!files.length) return;
+  files.sort((a, b) => a.volume - b.volume);
+  const volumes = files.at(-1)?.volume as number;
+  if (volumes > 500 || files.length !== volumes) return;
+  for (let index = 0; index < files.length; index++)
+    if (files[index].volume !== index + 1) return;
+  const range = explicitRange(name);
+  const completeMarker = COMPLETE_MARKER.test(name);
+  const yearRange = YEAR_RANGE.test(name);
+  const label = editionLabel(name);
+  // An explicit partial volume range is never a whole edition unless the
+  // listing also states it is complete.
+  if (range && range.first !== 1) return;
+  if (range && range.last !== volumes) return;
+  if (range && !completeMarker && !yearRange && range.last === volumes && label.label === "Edition")
+    return;
+  if (range && !completeMarker && !yearRange && label.label === "Tokyopop Edition") return;
+  const catalogue = titleVolumeCount(t);
+  const sibling = siblingVolumeCount(t, name, options.siblingNames ?? []);
+  const confirmed = catalogue ?? sibling;
+  let basis: MangaWholeEditionBasis;
+  if (confirmed !== undefined) {
+    if (confirmed !== volumes) return;
+    basis = catalogue !== undefined ? "catalogue" : "sibling";
+  } else if (completeMarker || yearRange) {
+    basis = "listing";
+  } else {
+    // No independent total: accept only an edition explicitly presented as a
+    // whole edition, never a bare partial range, and record the weaker basis.
+    if (range || label.label === "Edition") return;
+    basis = "complete-by-edition";
+  }
+  const measured =
+    release.measured?.status === "measured" &&
+    typeof release.measured.score === "number" &&
+    Number.isFinite(release.measured.score)
+      ? release.measured.score
+      : undefined;
+  return {
+    id: "whole-" + infoHash.slice(0, 12).toLowerCase(),
+    volumes,
+    files,
+    label: label.label,
+    basis,
+    quality: label.quality,
+    ...(measured !== undefined ? { measuredQuality: measured } : {}),
+    note:
+      "complete by edition: " +
+      label.label +
+      " (" +
+      volumes +
+      " volumes, " +
+      basis +
+      ")",
   };
 }
 

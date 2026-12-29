@@ -9,10 +9,12 @@ import {
 } from "./book-feed-match";
 import {
   eligibleMangaEditions,
+  wholeMangaEdition,
   type MangaCollectionBonus,
   type MangaCollectionCandidate,
   type MangaCollectionNeed,
   type MangaEditionMapping,
+  type MangaWholeEdition,
   verifiedMangaVolume,
 } from "./manga";
 import {
@@ -98,6 +100,7 @@ export type Verdict = {
   quality: number;
   ranking: RankingExplanation;
   audioPreference?: AudioPreferenceResult;
+  wholeEdition?: MangaWholeEdition;
 };
 const torrentProviders = new Set(["nyaa", "prowlarr"]);
 export function isTorrentProvider(provider: string | undefined) {
@@ -362,9 +365,14 @@ export type MangaHitEvidence = {
   candidates: MangaCollectionCandidate[];
   unresolved: MangaCollectionNeed[];
   bonus: MangaCollectionBonus[];
+  whole?: MangaWholeEdition;
 };
 
-export function mangaFileEvidence(target: Target, h: Hit): MangaHitEvidence {
+export function mangaFileEvidence(
+  target: Target,
+  h: Hit,
+  siblingNames?: readonly string[],
+): MangaHitEvidence {
   const t = target.data;
   const candidates: MangaCollectionCandidate[] = [];
   const unresolved: MangaCollectionNeed[] = [];
@@ -383,6 +391,10 @@ export function mangaFileEvidence(target: Target, h: Hit): MangaHitEvidence {
     return { candidates, unresolved, bonus };
   }
   const editions = eligibleMangaEditions(target.editions, mangaDay());
+  if (target.mangaCollection && files.length && !editions.size) {
+    const whole = wholeMangaEdition(t, h, { siblingNames: siblingNames ?? [] });
+    if (whole) return { candidates, unresolved, bonus, whole };
+  }
   const hitKey = fingerprint(h);
   const parsedFiles = files.length
     ? files.flatMap((file) => {
@@ -529,9 +541,10 @@ export function collectMangaEvidence(target: Target, hits: Hit[]) {
   const candidates: MangaCollectionCandidate[] = [];
   const unresolved: MangaCollectionNeed[] = [];
   const bonus: MangaCollectionBonus[] = [];
+  const siblingNames = hits.map((hit) => hit.name);
   for (const hit of hits) {
     if (hit.grant) continue;
-    const evidence = mangaFileEvidence(target, hit);
+    const evidence = mangaFileEvidence(target, hit, siblingNames);
     candidates.push(...evidence.candidates);
     unresolved.push(...evidence.unresolved);
     bonus.push(...evidence.bonus);
@@ -604,7 +617,7 @@ function comicComicsHeading(
   const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
   return Number.isSafeInteger(year) && year === t.year;
 }
-function inspect(target: Target, h: Hit): Verdict {
+function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
     .replace(/\u00e2\u20ac\u201c/g, "–")
@@ -624,6 +637,10 @@ function inspect(target: Target, h: Hit): Verdict {
     episodic = !!(t.kind === "anime" || t.kind === "tv");
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
+  const whole =
+    t.kind === "manga" && target.mangaCollection && title
+      ? wholeMangaEdition(t, h, { siblingNames: siblingNames ?? [] })
+      : undefined;
   const qualityInfo = qualityDetails(h, t, target.edition);
   const audioPreference =
     t.kind === "movie" && target.preferences?.audio
@@ -723,6 +740,7 @@ function inspect(target: Target, h: Hit): Verdict {
     )
       bad("special or unrelated edition");
     if (
+      !whole &&
       /colored|colour|director.s cut|extended|alternate cut|omnibus|tpb/i.test(name) &&
       !(t.kind === "movie" && cut?.state === "match")
     )
@@ -774,23 +792,28 @@ function inspect(target: Target, h: Hit): Verdict {
         ranges = ranges.filter(([first, last]) => first >= 1 && last >= first && last <= 100000);
       }
       if (t.kind === "manga" && target.mangaCollection) {
-        const evidence = mangaFileEvidence(target, h);
-        const coverage = new Set(evidence.candidates.flatMap((candidate) => candidate.coverage));
-        match = units.filter((unit) => coverage.has(unit));
-        for (const need of evidence.unresolved) reasons.push(need.reason);
-        if (!coverage.size && evidence.unresolved.some((need) => need.kind === "volume" || need.kind === "release"))
-          reasons.push("volume mapping uncertain; confirmation required before download");
-        for (const item of evidence.bonus)
-          reasons.push(
-            "bonus " +
-              item.kind +
-              " " +
-              item.whole +
-              "." +
-              item.decimal +
-              " kept separate from numbered coverage",
-          );
-        if (!coverage.size) reasons.push("verify chapter coverage");
+        const evidence = mangaFileEvidence(target, h, siblingNames);
+        if (evidence.whole) {
+          match = units.slice();
+          reasons.push(evidence.whole.note);
+        } else {
+          const coverage = new Set(evidence.candidates.flatMap((candidate) => candidate.coverage));
+          match = units.filter((unit) => coverage.has(unit));
+          for (const need of evidence.unresolved) reasons.push(need.reason);
+          if (!coverage.size && evidence.unresolved.some((need) => need.kind === "volume" || need.kind === "release"))
+            reasons.push("volume mapping uncertain; confirmation required before download");
+          for (const item of evidence.bonus)
+            reasons.push(
+              "bonus " +
+                item.kind +
+                " " +
+                item.whole +
+                "." +
+                item.decimal +
+                " kept separate from numbered coverage",
+            );
+          if (!coverage.size) reasons.push("verify chapter coverage");
+        }
       } else if (t.kind === "manga" && vol) {
         // Volume/chapter packs are only navigable through explicit individual
         // chapter files. Never claim coverage from the volume or title ranges.
@@ -841,22 +864,32 @@ function inspect(target: Target, h: Hit): Verdict {
   }
   if (audioPreference && audioPreference.state !== "none")
     reasons.push("audio preference: " + audioPreference.label);
-  reasons.push("ranking: " + qualityInfo.ranking.summary);
+  const wholeQuality = whole ? (whole.measuredQuality ?? whole.quality) : undefined;
+  const ranking = wholeQuality !== undefined
+    ? {
+        ...qualityInfo.ranking,
+        score: wholeQuality,
+        summary: qualityInfo.ranking.summary + " · " + (whole as MangaWholeEdition).note,
+      }
+    : qualityInfo.ranking;
+  reasons.push("ranking: " + ranking.summary);
   return {
     hit: h,
     key: fingerprint(h),
     units: match,
     outcome: reject ? "reject" : h.grant ? "eligible" : "review",
-    quality: qualityInfo.quality,
-    ranking: qualityInfo.ranking,
+    quality: wholeQuality ?? qualityInfo.quality,
+    ranking,
     reasons,
     ...(audioPreference && audioPreference.state !== "none" ? { audioPreference } : {}),
+    ...(whole ? { wholeEdition: whole } : {}),
   };
 }
 export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEditionCatalog) {
   const weight = { eligible: 0, review: 1, reject: 2 };
   const movie = t.data.kind === "movie";
-  const inspected = hits.map((h) => inspect(t, h));
+  const siblingNames = hits.map((h) => h.name);
+  const inspected = hits.map((h) => inspect(t, h, siblingNames));
   // Owner directive: for comic runs, verified collections (TPB/omnibus/etc.)
   // outrank individual issues, and once a collection covers the requested
   // units, individual issue candidates for those units are not pursued.

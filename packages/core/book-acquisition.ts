@@ -30,7 +30,7 @@ import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
-import { selectMangaCollection } from "./manga";
+import { selectMangaCollection, type MangaWholeEdition } from "./manga";
 import { bounded } from "./providers";
 import { component, Storage } from "./storage";
 import { admitDownload, releaseAdmission } from "./space";
@@ -91,6 +91,9 @@ export type BookPlan = {
   // A complete release of the right work can be selected without asking.
   complete?: boolean;
   collectionRank?: number;
+  // A finished manga edition whose complete volume file list fulfils the whole
+  // request without inventing a volume-to-chapter mapping.
+  wholeEdition?: MangaWholeEdition;
 };
 
 export type BookPlanFile = {
@@ -112,6 +115,7 @@ type BookDecision = {
   reasons?: unknown;
   outcome?: unknown;
   planFiles?: unknown;
+  wholeEdition?: MangaWholeEdition;
 };
 
 type BookHit = Hit & { english?: unknown };
@@ -1025,6 +1029,49 @@ export function bookOffer(
   )
     return;
   if (!decision) return;
+  if (target.data.kind === "manga" && decision.wholeEdition) {
+    const whole = decision.wholeEdition;
+    if (!isNyaa(release)) return;
+    if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;
+    if (whole.id !== "whole-" + release.infoHash.slice(0, 12).toLowerCase()) return;
+    if (!bookEnglishEvidence(release)) return;
+    const canonical = canonicalReleaseFiles(release);
+    if (
+      whole.files.length !== whole.volumes ||
+      whole.files.some(
+        (entry) =>
+          !canonical.some((file) => file.toLowerCase() === entry.file.toLowerCase()),
+      )
+    )
+      return;
+    const requested = [...new Set(target.units)].filter(
+      (unit) => Number.isSafeInteger(unit) && unit > 0,
+    );
+    if (!requested.length) return;
+    const available = new Set(target.availableUnits ?? []);
+    const unit = requested.find((value) => !available.has(value)) ?? requested[0];
+    const quality = whole.measuredQuality ?? whole.quality;
+    const plan: BookPlan = {
+      book: true,
+      title: target.data.id,
+      year: target.data.year,
+      kind: "manga",
+      season: target.season,
+      unit,
+      name: release.name,
+      ...(release.issuer ? { issuer: release.issuer } : {}),
+      quality,
+      source: "nyaa",
+      provider: release.provider,
+      ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
+      infoHash: release.infoHash,
+      english: true,
+      coverage: requested,
+      complete: true,
+      wholeEdition: whole,
+    };
+    return { plan, unit };
+  }
   const reasons = Array.isArray(decision.reasons) ? decision.reasons.map(String) : [];
   // A verified comic collection (TPB/omnibus/etc.) binds its exact verified
   // issue range. Uploader collection claims are ignored; unverified or
@@ -1239,6 +1286,7 @@ export function bookDecision(
       ...verdict,
       outcome: "review",
       units: verdict.units.length ? verdict.units : [offer.unit],
+      ...(offer.plan.wholeEdition ? { wholeEdition: offer.plan.wholeEdition } : {}),
       reasons: verdict.reasons.filter(
         (reason) =>
           reason !== "wrong year or run" &&
