@@ -89,9 +89,27 @@ test("process cleanup runs on pass, failure, timeout and interruption", { skip: 
       `const fs=require("node:fs");fs.writeFileSync(process.argv[2],String(process.pid));const deadline=Date.now()+60000;setInterval(()=>{if(Date.now()>=deadline)process.exit(0);},100);\n`,
     );
     const launcher = `const {spawn}=require("node:child_process");const child=spawn(process.execPath,[process.argv[1],process.argv[2]],{detached:true,stdio:"ignore",windowsHide:true});child.unref();setTimeout(()=>{},5000);`;
-    const timedOut = spawnSync(process.execPath, ["-e", launcher, timeoutScript, timeoutPid], { timeout: 200, windowsHide: true });
-    assert.ok(timedOut.error, "launcher should time out");
+    const launcherProcess = spawn(process.execPath, ["-e", launcher, timeoutScript, timeoutPid], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    let launcherExited = false;
+    const launcherExit = new Promise<void>((resolve) => {
+      launcherProcess.once("exit", () => {
+        launcherExited = true;
+        resolve();
+      });
+    });
     waitForFile(timeoutPid);
+    assert.equal(launcherExited, false, "launcher should still be running before the timeout");
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      launcherProcess.kill();
+    }, 200);
+    await launcherExit;
+    clearTimeout(timeoutTimer);
+    assert.equal(timedOut, true, "launcher should be stopped by the timeout");
     assert.ok(findProcessesByMarker(timeoutMarker).length >= 1);
     assert.deepEqual(cleanupProcessesByMarker(timeoutMarker), []);
 
