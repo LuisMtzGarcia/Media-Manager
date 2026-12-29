@@ -3,14 +3,15 @@ import test from "node:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { strToU8, unzipSync, zipSync } from "fflate";
+import { strToU8, zipSync } from "fflate";
+import sharp from "sharp";
 import { State, digest } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { Searches, type Job, type Transport } from "../packages/core/search";
 import { Acquisition } from "../packages/core/acquire";
 import { Pipeline } from "../packages/core/worker";
 import { Storage } from "../packages/core/storage";
-import { bookPath, generateBook } from "../packages/core/books";
+import { bookPath } from "../packages/core/books";
 import { control } from "../packages/core/controls";
 import type { Title } from "../packages/core/catalog";
 
@@ -72,13 +73,21 @@ const yTitle: Title = {
   released: 60,
 };
 
-async function makePack(series: string, year: number, pages = 120) {
-  const sample = unzipSync(
-    await generateBook({ ...yTitle, id: "demo", generated: true } as never, 1),
+async function makePack(series: string, year: number, pages = 900) {
+  const samplePages = await Promise.all(
+    [0, 1, 2].map((index) =>
+      sharp({
+        create: {
+          width: 120,
+          height: 180,
+          channels: 3,
+          background: { r: 20 + index * 30, g: 50, b: 80 + index * 20 },
+        },
+      })
+        .jpeg({ quality: 80 })
+        .toBuffer(),
+    ),
   );
-  const samplePages = Object.entries(sample)
-    .filter(([name]) => /\.(?:jpe?g|png|webp)$/i.test(name))
-    .map(([, bytes]) => bytes);
   const files: Record<string, Uint8Array> = {};
   for (let page = 0; page < pages; page++)
     files[String(page + 1).padStart(4, "0") + ".jpg"] = samplePages[page % samplePages.length]!;
@@ -506,6 +515,79 @@ test("cancelled first request or dead worker never holds the second request fore
         assert.equal(
           await count(state, "select count(*)::int n from acquisition_steps where request=$1 and state='failed'", [first]),
           1,
+        );
+      }
+    });
+  }
+});
+
+test("a live quiet step or planned retry keeps the shared wait while expired or truly dead steps free it", async () => {
+  for (const mode of ["live-checking", "planned-retry", "expired", "stale-dead"] as const) {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const first = await createRequest(state, yTitle, [1, 2, 3]);
+      const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+      const jobs: Job[] = [];
+      const transport: Transport = {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      };
+      const engine = new Searches(state, transport, discoveryFor([yListing()]), async () => []);
+      await engine.run(first);
+      await engine.run(first);
+      await engine.run(second);
+      assert.equal(
+        await count(state, "select count(*)::int n from acquisition_steps where request=$1", [second]),
+        0,
+      );
+      if (mode === "live-checking") {
+        await state.pool.query(
+          "update acquisition_steps set state='checking',changed=now()-interval '10 minutes' where request=$1",
+          [first],
+        );
+      } else if (mode === "planned-retry") {
+        await state.pool.query(
+          "update acquisition_steps set state='planned',failures=1,error='PROVIDER_TIMEOUT',changed=now()+interval '10 minutes' where request=$1",
+          [first],
+        );
+      } else if (mode === "expired") {
+        await state.pool.query(
+          "update searches set phase='expired',expires=now()-interval '1 minute' where request=$1",
+          [first],
+        );
+      } else {
+        await state.pool.query(
+          "update acquisition_steps set changed=now()-interval '31 minutes' where request=$1",
+          [first],
+        );
+      }
+      await state.pool.query("update searches set due=now() where request=$1", [second]);
+      await engine.run(second);
+      if (mode === "live-checking" || mode === "planned-retry") {
+        assert.equal(
+          await count(state, "select count(*)::int n from acquisition_steps where request=$1", [second]),
+          0,
+          mode + " took over a live shared step",
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from acquisition_steps where request=$1 and state='failed'", [first]),
+          0,
+          mode + " failed a live shared step",
+        );
+      } else {
+        assert.equal(
+          await count(state, "select count(*)::int n from acquisition_steps where request=$1", [second]),
+          1,
+          mode + " did not free the second request",
+        );
+        assert.ok(jobs.some((job) => job.request === second), mode);
+        assert.equal(
+          await count(state, "select count(*)::int n from acquisition_steps where request=$1 and state='failed'", [first]),
+          1,
+          mode + " did not fail the dead step",
         );
       }
     });

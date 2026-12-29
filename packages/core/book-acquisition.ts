@@ -1,6 +1,8 @@
 import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
@@ -61,6 +63,18 @@ import {
 } from "./transfer";
 import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
 
+let collectGarbage: (() => void) | undefined;
+function releaseDiscardedVolume() {
+  if (!collectGarbage) {
+    try {
+      setFlagsFromString("--expose_gc");
+      collectGarbage = runInNewContext("gc") as () => void;
+    } catch {
+      return;
+    }
+  }
+  collectGarbage();
+}
 const BOOK_ACTIVE_TRANSFER_STATES = ACTIVE_TRANSFER_STATES.filter((state) => state !== "planned");
 const BOOK_ACTIVE_TRANSFER_SQL = BOOK_ACTIVE_TRANSFER_STATES.map((state) => `'${state}'`).join(",");
 import { finalizePixelDrainBudget, reservePixelDrainBudget } from "./pixeldrain-budget";
@@ -1692,6 +1706,35 @@ export class BookAcquisition {
     );
   }
 
+  private async refreshActivity(job: Job) {
+    await this.state.pool
+      .query(
+        "update acquisition_steps set changed=now() where asset=$1 and request=$2 and key=$3 and revision=$4 and state not in ('stopped','failed','bound')",
+        [job.asset, job.request, job.key, job.revision],
+      )
+      .catch(() => undefined);
+  }
+
+  // Checking a large archive or importing it can outlast a single heartbeat.
+  // Keep changed fresh while the worker is alive so another request never
+  // mistakes quiet disk work for a dead step.
+  private async withActivityHeartbeat<T>(job: Job, work: () => Promise<T>): Promise<T> {
+    let running = false;
+    const timer = setInterval(() => {
+      if (running) return;
+      running = true;
+      void this.refreshActivity(job).finally(() => {
+        running = false;
+      });
+    }, 30_000);
+    timer.unref?.();
+    try {
+      return await work();
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
   private async markError(job: Job, code: string) {
     await this.state.pool.query(
       "update acquisition_steps set error=$2,changed=now() where asset=$1 and request=$3 and key=$4 and revision=$5 and state not in ('stopped','failed','bound')",
@@ -2270,80 +2313,97 @@ export class BookAcquisition {
       if (data.length !== target.size) throw Error("BAD_MANIFEST");
       return data;
     };
-    // Validate every pending volume before binding the first one so a damaged
-    // later volume cannot leave a mix of two editions. Only the raw archive is
-    // held here; no normalized copy is allocated until the sequential bind.
+    // Validate every pending volume through the same normalizing step used to
+    // bind it so raw archive layouts are accepted exactly when they can become
+    // good volumes, while a damaged later volume still cannot leave a mix of
+    // two editions. Only the raw archive and one discarded result are held;
+    // no normalized copy is allocated until the sequential bind.
     for (const entry of pendingEntries) {
       const target = targets.get(entry.volume);
       if (!target) throw Error("BAD_MANIFEST");
       let raw: Buffer | undefined = await readTarget(target);
       const originalHash = digest(raw);
+      let probe: { data: Buffer } | undefined;
       try {
-        const title = await this.titleFor(plan, originalHash, raw);
-        const { info } = await inspectBook(raw, { mangaVolume: true });
-        validateIdentity(title, entry.volume, info);
+        probe = await this.normalizeDownload(
+          plan,
+          { data: raw, bytes: raw.length, path: target.path },
+          originalHash,
+          job,
+          entry.volume,
+        );
+        if (!probe.data.length) throw Error("BAD_MANIFEST");
       } catch (error) {
         const code =
           (error instanceof Error ? error.message : "") ||
           String((error as { code?: unknown } | null)?.code ?? "");
         if (code === "VOLUME_OFFLINE" || code === "LOW_SPACE") throw error;
-        if (raw) await this.quarantine(originalHash, raw);
         throw Error(NORMALIZE_ERRORS.has(code) || code === "BAD_METADATA" ? code : "QUARANTINED");
       } finally {
         raw = undefined;
+        probe = undefined;
+        releaseDiscardedVolume();
       }
     }
     const completeDir = await this.storage.dir(["Downloads", "Complete"]);
     for (const entry of pendingEntries) {
       const target = targets.get(entry.volume);
       if (!target) throw Error("BAD_MANIFEST");
-      let raw: Buffer | undefined = await readTarget(target);
-      const originalHash = digest(raw);
-      const result = await this.normalizeDownload(
-        plan,
-        { data: raw, bytes: raw.length, path: target.path },
-        originalHash,
-        job,
-        entry.volume,
-      );
-      raw = undefined;
-      if (!result.data.length) throw Error("BAD_MANIFEST");
-      const name = result.hash + ".cbz";
-      await this.storage.publish(["Downloads", "Complete"], name, result.data);
-      const row = (
-        await this.state.pool.query(
-          "select id,state from assets where title=$1 and season=$2 and unit=$3 for update",
-          [plan.title, plan.season, entry.unit],
-        )
-      ).rows[0] as { id: string; state: string } | undefined;
-      if (!row) throw Error("BAD_MANIFEST");
-      if (["queued", "running", "published", "available"].includes(row.state)) {
-        const source = (
+      let raw: Buffer | undefined;
+      let result: { data: Buffer; hash: string } | undefined;
+      try {
+        raw = await readTarget(target);
+        const originalHash = digest(raw);
+        result = await this.normalizeDownload(
+          plan,
+          { data: raw, bytes: raw.length, path: target.path },
+          originalHash,
+          job,
+          entry.volume,
+        );
+        raw = undefined;
+        if (!result.data.length) throw Error("BAD_MANIFEST");
+        const name = result.hash + ".cbz";
+        await this.storage.publish(["Downloads", "Complete"], name, result.data);
+        const row = (
           await this.state.pool.query(
-            "select volume_number from sources where asset=$1 and hash=$2",
-            [row.id, result.hash],
+            "select id,state from assets where title=$1 and season=$2 and unit=$3 for update",
+            [plan.title, plan.season, entry.unit],
           )
-        ).rows[0] as { volume_number?: number } | undefined;
-        if (source && Number(source.volume_number) === entry.volume) {
-          await unlink(target.path).catch(() => undefined);
-          continue;
+        ).rows[0] as { id: string; state: string } | undefined;
+        if (!row) throw Error("BAD_MANIFEST");
+        if (["queued", "running", "published", "available"].includes(row.state)) {
+          const source = (
+            await this.state.pool.query(
+              "select volume_number from sources where asset=$1 and hash=$2",
+              [row.id, result.hash],
+            )
+          ).rows[0] as { volume_number?: number } | undefined;
+          if (source && Number(source.volume_number) === entry.volume) {
+            await unlink(target.path).catch(() => undefined);
+            continue;
+          }
+          throw Error("BAD_MANIFEST");
         }
-        throw Error("BAD_MANIFEST");
+        await bind(this.state, this.storage, row.id, name, result.hash, undefined, {
+          request: job.request,
+          key: job.key,
+          revision: job.revision,
+          actor: job.actor,
+          kind: plan.kind,
+          identity: plan.identity,
+          hash: plan.infoHash,
+          file: entry.file,
+          wholeEdition: { id: whole.id, volume: entry.volume, volumes: whole.volumes },
+        });
+        if ((await verifiedFileHash(join(completeDir, name))) !== result.hash)
+          throw Error("CHECKSUM");
+        await unlink(target.path).catch(() => undefined);
+      } finally {
+        raw = undefined;
+        result = undefined;
+        releaseDiscardedVolume();
       }
-      await bind(this.state, this.storage, row.id, name, result.hash, undefined, {
-        request: job.request,
-        key: job.key,
-        revision: job.revision,
-        actor: job.actor,
-        kind: plan.kind,
-        identity: plan.identity,
-        hash: plan.infoHash,
-        file: entry.file,
-        wholeEdition: { id: whole.id, volume: entry.volume, volumes: whole.volumes },
-      });
-      if ((await verifiedFileHash(join(completeDir, name))) !== result.hash)
-        throw Error("CHECKSUM");
-      await unlink(target.path).catch(() => undefined);
     }
     if (typeof this.qb.forget === "function") {
       try {
@@ -2969,7 +3029,9 @@ export class BookAcquisition {
     await this.storage.verify();
     if (!(await active())) throw Error("SEARCH_CHANGED");
     if (plan.source === "nyaa" && plan.wholeEdition)
-      return await this.transferWholeEdition(job, plan, active);
+      return await this.withActivityHeartbeat(job, () =>
+        this.transferWholeEdition(job, plan, active),
+      );
     let downloaded: Download | undefined;
     if (plan.source === "nyaa") {
       downloaded = await this.nyaa(job, plan, active);
@@ -3054,7 +3116,9 @@ export class BookAcquisition {
     const originalHash = digest(downloaded.data);
     let prepared: { data: Buffer; hash: string; completeByEdition?: boolean };
     try {
-      prepared = await this.normalizeDownload(plan, downloaded, originalHash, job);
+      prepared = await this.withActivityHeartbeat(job, () =>
+        this.normalizeDownload(plan, downloaded, originalHash, job),
+      );
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("CONTENT_") && downloaded.path && plan.source !== "nyaa") {
         await unlink(downloaded.path).catch(() => undefined);
@@ -3074,36 +3138,39 @@ export class BookAcquisition {
     }
     const name = prepared.hash + ".cbz";
     let stagedPath = downloaded.path;
-    if (
-      stagedPath &&
-      prepared.hash === originalHash &&
-      prepared.data.length === downloaded.data.length &&
-      typeof this.storage.moveFileTo === "function"
-    ) {
-      await this.storage.moveFileTo(
-        ["Downloads", "Complete"],
-        name,
-        stagedPath,
-        prepared.data.length,
-        prepared.hash,
-        { journal: new DbMoveJournal(this.state), asset: job.asset },
-      );
-      stagedPath = undefined;
-    } else {
-      await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
-    }
-    if (!(await active())) throw Error("SEARCH_CHANGED");
-    const sidecar = plan.volume ? "volume-" + plan.volume.edition : undefined;
-    await bind(this.state, this.storage, job.asset, name, prepared.hash, sidecar, {
-      request: job.request,
-      key: job.key,
-      revision: job.revision,
-      actor: job.actor,
-      kind: plan.kind,
-      identity: plan.identity,
-      hash: plan.source === "nyaa" ? plan.infoHash : undefined,
-      ...(plan.file ? { file: plan.file } : {}),
-      ...(plan.volume ? { volume: plan.volume } : {}),
+    await this.refreshActivity(job);
+    await this.withActivityHeartbeat(job, async () => {
+      if (
+        stagedPath &&
+        prepared.hash === originalHash &&
+        prepared.data.length === downloaded.data.length &&
+        typeof this.storage.moveFileTo === "function"
+      ) {
+        await this.storage.moveFileTo(
+          ["Downloads", "Complete"],
+          name,
+          stagedPath,
+          prepared.data.length,
+          prepared.hash,
+          { journal: new DbMoveJournal(this.state), asset: job.asset },
+        );
+        stagedPath = undefined;
+      } else {
+        await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
+      }
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      const sidecar = plan.volume ? "volume-" + plan.volume.edition : undefined;
+      await bind(this.state, this.storage, job.asset, name, prepared.hash, sidecar, {
+        request: job.request,
+        key: job.key,
+        revision: job.revision,
+        actor: job.actor,
+        kind: plan.kind,
+        identity: plan.identity,
+        hash: plan.source === "nyaa" ? plan.infoHash : undefined,
+        ...(plan.file ? { file: plan.file } : {}),
+        ...(plan.volume ? { volume: plan.volume } : {}),
+      });
     });
     if (stagedPath) await unlink(stagedPath).catch(() => undefined);
     if (downloaded.torrentHash) {

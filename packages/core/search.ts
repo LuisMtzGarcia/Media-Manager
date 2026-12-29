@@ -106,7 +106,11 @@ function sharedReleaseSql(alias: string, base: number) {
     `(case when jsonb_typeof(${alias}.release->'mirrors')='array' then ${alias}.release->'mirrors' else '[]'::jsonb end)=$${base + 5}::jsonb`
   );
 }
-const SHARED_WAIT_STALE_SQL = "a.changed <= now() - interval '5 minutes'";
+// A live shared step can be quiet while checking a large archive or importing
+// it, and a planned retry stores its future due time in changed. Only a step
+// quiet for 30 minutes is treated as dead; cancelled or expired requests still
+// free the next request immediately.
+const SHARED_WAIT_STALE_SQL = "a.changed <= now() - interval '30 minutes'";
 function listingIdentity(release: Hit) {
   const parsed = parseListingName({ provider: release.provider, ref: release.ref, name: release.name });
   if (!parsed || parsed.kind === "invalid") return undefined;
@@ -1371,7 +1375,7 @@ export class Searches {
           // A complete form of the right work is selected without asking even
           // when another complete form (e.g. #1-6 vs #1-5) is also offered.
           // Ask only when another offer points at a different work/run.
-          if (await workConflict()) {
+          if (!offer.plan.wholeEdition && (await workConflict())) {
             autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
           } else {
             const approved = await this.autoApprove(s, option.key);
