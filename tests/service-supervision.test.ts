@@ -585,6 +585,15 @@ $adapters=@{
   }).GetNewClosure()
   Sleep=({ param($ms) $state.sleepCalls++; [void]$state.actions.Add('sleep:'+[int]$ms) }).GetNewClosure()
 }
+function ConvertTo-ScenarioProbation {
+  param($Value)
+  if($null -eq $Value){ return $null }
+  $startValue=$Value.startIdentity
+  $start=[string]$startValue
+  if($startValue -is [DateTime]){ $start=$startValue.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+  elseif($start -match '^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})\\.0+Z$'){ $start=$Matches[1]+'Z' }
+  return [pscustomobject]@{ processId=[int]$Value.processId; startIdentity=$start; startedAtEpochSeconds=[int64]$Value.startedAtEpochSeconds }
+}
 ${body}
 Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 14))
 `;
@@ -1536,7 +1545,7 @@ foreach($cycle in @($cycles)){
   if($null -ne $parsedState){
     $apiFailures=[int]$parsedState.services.api.failures
     $apiNext=[int64]$parsedState.services.api.nextAttemptEpochSeconds
-    $apiProbation=$parsedState.services.api.probation
+    $apiProbation=ConvertTo-ScenarioProbation $parsedState.services.api.probation
     $workerFailures=[int]$parsedState.services.worker.failures
   }
   $parsedCycles += [ordered]@{
@@ -1719,7 +1728,7 @@ foreach($cycle in @($cycles)){
   if($null -ne $parsedState){
     $apiFailures=[int]$parsedState.services.api.failures
     $apiNext=[int64]$parsedState.services.api.nextAttemptEpochSeconds
-    $apiProbation=$parsedState.services.api.probation
+    $apiProbation=ConvertTo-ScenarioProbation $parsedState.services.api.probation
   }
   $parsedCycles += [ordered]@{
     status=[string]$cycle.status
