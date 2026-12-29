@@ -183,6 +183,7 @@ interface ScenarioFixture {
   initialListeners: ListenerFixture[];
   initialApiPidText: string | null;
   initialWorkerPidText: string | null;
+  initialWebChatPidText: string | null;
   initialStateRaw: string | null;
   deploymentFiles: Record<string, DeploymentFileState>;
   compiledFiles: string[];
@@ -196,6 +197,10 @@ interface ScenarioFixture {
   apiProbeReady: boolean;
   apiStartMode: "listen" | "exit" | "neverListen";
   workerStartMode: "process" | "exit";
+  webChatConfigured: boolean;
+  webChatSupported: boolean;
+  webChatProbeReady: boolean;
+  webChatStartMode: "listen" | "exit" | "neverListen" | "exposed";
   gracefulStopSucceeds: boolean;
   dependencyFailures: string[];
 }
@@ -308,6 +313,7 @@ function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> 
     initialListeners: [],
     initialApiPidText: null,
     initialWorkerPidText: null,
+    initialWebChatPidText: null,
     initialStateRaw: null,
     deploymentFiles: files,
     compiledFiles,
@@ -321,6 +327,10 @@ function defaultFixture(overrides: ScenarioOverrides & Partial<ScenarioFixture> 
     apiProbeReady: true,
     apiStartMode: "listen",
     workerStartMode: "process",
+    webChatConfigured: false,
+    webChatSupported: false,
+    webChatProbeReady: true,
+    webChatStartMode: "listen",
     gracefulStopSucceeds: true,
     dependencyFailures: [],
     ...overrides,
@@ -338,8 +348,11 @@ $root=[string]$fixture.root
 $nodePath=[string]$fixture.nodePath
 $apiPidPath=Join-Path (Join-Path $root '.runtime') 'api.pid'
 $workerPidPath=Join-Path (Join-Path $root '.runtime') 'worker.pid'
+$webChatPidPath=Join-Path (Join-Path $root '.runtime') 'web-chat.pid'
 if($null -ne $fixture.initialApiPidText){ $global:__mmPidStore[$apiPidPath]=[string]$fixture.initialApiPidText }
 if($null -ne $fixture.initialWorkerPidText){ $global:__mmPidStore[$workerPidPath]=[string]$fixture.initialWorkerPidText }
+if($null -ne $fixture.initialWebChatPidText){ $global:__mmPidStore[$webChatPidPath]=[string]$fixture.initialWebChatPidText }
+if([bool]$fixture.webChatConfigured){ $env:WEB_CHAT_ORIGIN='https://desktop.tail98308c.ts.net' }else{ Remove-Item Env:WEB_CHAT_ORIGIN -ErrorAction SilentlyContinue }
 $state=@{
   processes=@()
   listeners=@()
@@ -365,6 +378,10 @@ $state=@{
   apiProbeReady=[bool]$fixture.apiProbeReady
   apiStartMode=[string]$fixture.apiStartMode
   workerStartMode=[string]$fixture.workerStartMode
+  webChatConfigured=[bool]$fixture.webChatConfigured
+  webChatSupported=[bool]$fixture.webChatSupported
+  webChatProbeReady=[bool]$fixture.webChatProbeReady
+  webChatStartMode=[string]$fixture.webChatStartMode
   gracefulStopSucceeds=[bool]$fixture.gracefulStopSucceeds
   dependencyFailures=@($fixture.dependencyFailures)
   sleepCalls=0
@@ -420,7 +437,8 @@ $adapters=@{
   WriteState=({ param($path,$content) $state.stateWrites++; $state.stateText=[string]$content }).GetNewClosure()
   NowUnixSeconds=({ return [int64]$state.now }).GetNewClosure()
   Log=({ param($message) [void]$state.log.Add([string]$message) }).GetNewClosure()
-  TestApi=({ param($url) return [bool]$state.apiProbeReady }).GetNewClosure()
+  TestApi=({ param($url) if(([string]$url).EndsWith('/healthz')){ return [bool]$state.webChatProbeReady }; return [bool]$state.apiProbeReady }).GetNewClosure()
+  TestWebChatSupported=({ param($rootPath) return [bool]$state.webChatSupported }).GetNewClosure()
   GetProcessStartIdentity=({ param($processId)
     foreach($p in @($state.processes)){ if([int]$p.Id -eq [int]$processId){ return [string]$p.Start } }
     return $null
@@ -436,6 +454,19 @@ $adapters=@{
       if($state.apiStartMode -eq 'listen'){
         $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=$newId; LocalPort=3210 }
         $state.apiProbeReady=$true
+      }
+      return [pscustomobject]@{ Id=$newId }
+    }
+    if([string]$service.Name -eq 'web-chat'){
+      if($state.webChatStartMode -eq 'exit'){ return [pscustomobject]@{ Id=$newId } }
+      $state.processes += @{ Id=$newId; Path=$nodePath; CommandLine=($nodePath+' '+[string]$service.LaunchArguments); Start=$startIdentity }
+      if($state.webChatStartMode -eq 'listen'){
+        $state.listeners += @{ LocalAddress='127.0.0.1'; OwningProcess=$newId; LocalPort=3220 }
+        $state.webChatProbeReady=$true
+      }
+      if($state.webChatStartMode -eq 'exposed'){
+        $state.listeners += @{ LocalAddress='0.0.0.0'; OwningProcess=$newId; LocalPort=3220 }
+        $state.webChatProbeReady=$true
       }
       return [pscustomobject]@{ Id=$newId }
     }
@@ -519,7 +550,10 @@ interface ScenarioOutput {
   actions: string[];
   processes: { id: number; path: string; commandLine: string }[];
   listeners: { localAddress: string; localPort: number; owningProcess: number }[];
-  pidFiles: Record<string, { exists: boolean; valid: boolean; value: number | null }>;
+  pidFiles: Record<
+    string,
+    { exists: boolean; valid: boolean; value: number | null; startIdentity?: string | null }
+  >;
   stateWrites: number;
   stateRaw: string | null;
   log: string[];
@@ -575,6 +609,7 @@ $listeners=@()
 foreach($l in @($state.listeners)){ $listeners += [ordered]@{ localAddress=[string]$l.LocalAddress; localPort=[int]$l.LocalPort; owningProcess=[int]$l.OwningProcess } }
 $apiPid=Read-RecoveryPidFile -Path $apiPidPath
 $workerPid=Read-RecoveryPidFile -Path $workerPidPath
+$webChatPid=Read-RecoveryPidFile -Path $webChatPidPath
 $stateRaw=$null
 if($null -ne $state.stateText){ $stateRaw=[string]$state.stateText }
 $out=[ordered]@{
@@ -590,6 +625,7 @@ $out=[ordered]@{
   pidFiles=[ordered]@{
     api=[ordered]@{ exists=$apiPid.Exists; valid=$apiPid.Valid; value=$apiPid.Value }
     worker=[ordered]@{ exists=$workerPid.Exists; valid=$workerPid.Valid; value=$workerPid.Value }
+    webChat=[ordered]@{ exists=$webChatPid.Exists; valid=$webChatPid.Valid; value=$webChatPid.Value; startIdentity=$webChatPid.StartIdentity }
   }
   stateWrites=[int]$state.stateWrites
   stateRaw=$stateRaw
@@ -629,6 +665,16 @@ function workerProcess(
   id = 200,
   path = memoryNode,
   commandLine = `${memoryNode} ${workerArgs}`,
+): ProcessFixture {
+  return { id, path, commandLine };
+}
+
+const webChatArgs = `--env-file=${memoryEnv} ${memoryEntry} web-chat start`;
+
+function webChatProcess(
+  id = 300,
+  path = memoryNode,
+  commandLine = `${memoryNode} ${webChatArgs}`,
 ): ProcessFixture {
   return { id, path, commandLine };
 }
@@ -2542,10 +2588,24 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   }
   const startSource = readFileSync(startPath, "utf8");
   const recoverySource = readFileSync(recoveryPath, "utf8");
+  assert.match(source, /Name='web-chat'/);
+  assert.match(source, /WebChatArguments/);
   assert.match(startSource, /Get-RecoveryDeploymentLaunchIdentity/);
   assert.match(startSource, /Assert-RecoveryDeploymentRoleAvailable/);
   assert.match(startSource, /Refusing to build into a pinned snapshot/);
   assert.match(startSource, /-ProcessMatcher \$Matcher/);
+  assert.match(startSource, /Test-RecoveryWebChatConfigured/);
+  assert.match(startSource, /Test-RecoveryWebChatSupported/);
+  assert.match(startSource, /-Name 'web-chat'/);
+  assert.match(startSource, /-Port 3220/);
+  assert.match(startSource, /http:\/\/127\.0\.0\.1:3220\/healthz/);
+  assert.match(startSource, /AllowedListenerAddresses @\('127\.0\.0\.1'\)/);
+  assert.match(startSource, /Web chat did not start:/);
+  assert.match(startSource, /Web chat not started: WEB_CHAT_ORIGIN is not configured\./);
+  assert.match(recoverySource, /function Test-RecoveryWebChatConfigured/);
+  assert.match(recoverySource, /function Test-RecoveryWebChatSupported/);
+  assert.match(recoverySource, /web-chat start/);
+  assert.match(recoverySource, /3220/);
   assert.match(recoverySource, /-Transition/);
   assert.match(startSource, /-Arguments \$apiLaunchIdentity\.LaunchArguments/);
   assert.match(startSource, /-Arguments \$workerLaunchIdentity\.LaunchArguments/);
@@ -3480,6 +3540,399 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   assert.equal(raw.foreignOwned, false);
 });
 
+test("configured web chat starts after API and worker on loopback, is adopted when healthy, and is skipped when unconfigured or unsupported", () => {
+  const started = runScenario({ webChatConfigured: true, webChatSupported: true });
+  assert.equal(started.ok, true, started.error ?? "");
+  assert.equal(started.status, "Probation");
+  assert.deepEqual(actionsExceptNoise(started), [
+    "start:api:9001",
+    "start:worker:9002",
+    "start:web-chat:9003",
+  ]);
+  assert.equal(serviceByName(started, "api").status, "Probation");
+  assert.equal(serviceByName(started, "worker").status, "Probation");
+  assert.equal(serviceByName(started, "web-chat").status, "Probation");
+  assert.equal(serviceByName(started, "web-chat").processId, 9003);
+  assert.equal(started.pidFiles.webChat.valid, true);
+  assert.equal(started.pidFiles.webChat.value, 9003);
+  assert.ok(started.pidFiles.webChat.startIdentity);
+  assert.deepEqual(
+    started.listeners.filter((listener) => listener.localPort === 3220),
+    [{ localAddress: "127.0.0.1", localPort: 3220, owningProcess: 9003 }],
+  );
+
+  const adopted = runScenario({
+    webChatConfigured: true,
+    webChatSupported: true,
+    initialProcesses: [apiProcess(100), workerProcess(200), webChatProcess(300)],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(adopted.ok, true, adopted.error ?? "");
+  assert.equal(adopted.status, "Ready");
+  assert.equal(serviceByName(adopted, "web-chat").status, "Adopted");
+  assert.equal(serviceByName(adopted, "web-chat").processId, 300);
+  assert.equal(serviceByName(adopted, "web-chat").pidRepaired, false);
+  assert.deepEqual(actionsExceptNoise(adopted), []);
+  assert.equal(adopted.pidFiles.webChat.value, 300);
+  assert.equal(adopted.pidFiles.webChat.startIdentity, "2026-01-01T00:00:00.0000000Z");
+
+  const unconfigured = runScenario({ webChatConfigured: false, webChatSupported: true });
+  assert.equal(unconfigured.ok, true, unconfigured.error ?? "");
+  assert.equal(
+    unconfigured.services.some((service) => service.name === "web-chat"),
+    false,
+  );
+  assert.deepEqual(actionsExceptNoise(unconfigured), ["start:api:9001", "start:worker:9002"]);
+  assert.equal(unconfigured.listeners.some((listener) => listener.localPort === 3220), false);
+  assert.equal(unconfigured.pidFiles.webChat.exists, false);
+
+  const unsupported = runScenario({ webChatConfigured: true, webChatSupported: false });
+  assert.equal(unsupported.ok, true, unsupported.error ?? "");
+  assert.equal(
+    unsupported.services.some((service) => service.name === "web-chat"),
+    false,
+  );
+  assert.deepEqual(actionsExceptNoise(unsupported), ["start:api:9001", "start:worker:9002"]);
+  assert.equal(unsupported.listeners.some((listener) => listener.localPort === 3220), false);
+  assert.ok(
+    unsupported.log.some((line) => line.includes("no web chat support; skipping")),
+    JSON.stringify(unsupported.log),
+  );
+});
+
+test("web chat startup failure or crash loop stays isolated from API and worker and backs off", () => {
+  const failed = runScenario({
+    webChatConfigured: true,
+    webChatSupported: true,
+    webChatStartMode: "neverListen",
+  });
+  assert.equal(failed.ok, true, failed.error ?? "");
+  assert.equal(failed.status, "Degraded");
+  assert.equal(serviceByName(failed, "api").status, "Probation");
+  assert.equal(serviceByName(failed, "worker").status, "Probation");
+  const webChat = serviceByName(failed, "web-chat");
+  assert.equal(webChat.status, "Failed");
+  assert.match(webChat.error ?? "", /failed health check|timeout|listening/i);
+  assert.equal(failed.pidFiles.webChat.exists, false);
+  assert.equal(
+    failed.processes.some((process) => process.commandLine.includes("web-chat start")),
+    false,
+  );
+  assert.ok(failed.actions.includes("start:web-chat:9003"));
+  assert.ok(failed.actions.includes("stop:9003"));
+  const failedState = JSON.parse(failed.stateRaw ?? "{}") as {
+    services: Record<string, { failures: number; nextAttemptEpochSeconds: number }>;
+  };
+  assert.equal(failedState.services["web-chat"].failures, 1);
+  assert.equal(failedState.services["web-chat"].nextAttemptEpochSeconds, 1_000_000 + 120);
+  assert.equal(failedState.services.api.failures, 0);
+  assert.equal(failedState.services.worker.failures, 0);
+
+  const crashFixture = defaultFixture({
+    webChatConfigured: true,
+    webChatSupported: true,
+    webChatStartMode: "exit",
+  });
+  const crashBody = `
+$first=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+$second=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 0 -ProbationSeconds 30 -Adapters $adapters
+function Svc($result,$name){ @($result.Services | Where-Object { $_.Name -eq $name })[0] }
+$out=[ordered]@{
+  firstStatus=[string]$first.Status
+  firstApi=[string](Svc $first 'api').Status
+  firstWorker=[string](Svc $first 'worker').Status
+  firstWebChat=[string](Svc $first 'web-chat').Status
+  secondStatus=[string]$second.Status
+  secondApi=[string](Svc $second 'api').Status
+  secondWorker=[string](Svc $second 'worker').Status
+  secondWebChat=[string](Svc $second 'web-chat').Status
+  actions=@($state.actions)
+  processes=@($state.processes | ForEach-Object { [int]$_.Id })
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const crash = JSON.parse(runPowerShell(scenarioScript(crashFixture, crashBody))) as {
+    firstStatus: string;
+    firstApi: string;
+    firstWorker: string;
+    firstWebChat: string;
+    secondStatus: string;
+    secondApi: string;
+    secondWorker: string;
+    secondWebChat: string;
+    actions: string[];
+    processes: number[];
+  };
+  assert.equal(crash.firstStatus, "Degraded");
+  assert.equal(crash.firstApi, "Probation");
+  assert.equal(crash.firstWorker, "Probation");
+  assert.equal(crash.firstWebChat, "Failed");
+  assert.equal(crash.secondStatus, "Degraded");
+  assert.equal(crash.secondApi, "Probation");
+  assert.equal(crash.secondWorker, "Probation");
+  assert.equal(crash.secondWebChat, "Cooldown");
+  assert.equal(
+    crash.actions.filter((action) => action.startsWith("start:web-chat:")).length,
+    1,
+  );
+  assert.deepEqual(crash.processes.sort((a, b) => a - b), [9001, 9002]);
+});
+
+test("web chat refuses foreign, exposed and duplicate listeners or processes without killing them", () => {
+  const foreign = runScenario({
+    webChatConfigured: true,
+    webChatSupported: true,
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200),
+      { id: 777, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+    ],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 777 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(foreign.ok, true, foreign.error ?? "");
+  assert.equal(foreign.status, "Degraded");
+  assert.equal(serviceByName(foreign, "api").status, "Adopted");
+  assert.equal(serviceByName(foreign, "worker").status, "Adopted");
+  assert.equal(serviceByName(foreign, "web-chat").status, "Failed");
+  assert.match(serviceByName(foreign, "web-chat").error ?? "", /owned by another process|preserving existing listener/i);
+  assert.equal(foreign.actions.some((action) => action.startsWith("stop:")), false);
+  assert.ok(foreign.processes.some((process) => process.id === 777));
+  assert.deepEqual(
+    foreign.listeners.filter((listener) => listener.localPort === 3220),
+    [{ localAddress: "127.0.0.1", localPort: 3220, owningProcess: 777 }],
+  );
+
+  const exposed = runScenario({
+    webChatConfigured: true,
+    webChatSupported: true,
+    initialProcesses: [apiProcess(100), workerProcess(200), webChatProcess(300)],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "0.0.0.0", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(exposed.ok, true, exposed.error ?? "");
+  assert.equal(exposed.status, "Degraded");
+  assert.equal(serviceByName(exposed, "web-chat").status, "Failed");
+  assert.match(serviceByName(exposed, "web-chat").error ?? "", /not loopback/i);
+  assert.equal(exposed.actions.some((action) => action.startsWith("stop:")), false);
+  assert.ok(exposed.processes.some((process) => process.id === 300));
+
+  const duplicate = runScenario({
+    webChatConfigured: true,
+    webChatSupported: true,
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200),
+      webChatProcess(300),
+      webChatProcess(301),
+    ],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(duplicate.ok, true, duplicate.error ?? "");
+  assert.equal(duplicate.status, "Degraded");
+  assert.equal(serviceByName(duplicate, "web-chat").status, "Failed");
+  assert.match(serviceByName(duplicate, "web-chat").error ?? "", /duplicate managed processes/i);
+  assert.equal(duplicate.actions.some((action) => action.startsWith("stop:")), false);
+  assert.ok(duplicate.processes.some((process) => process.id === 300));
+  assert.ok(duplicate.processes.some((process) => process.id === 301));
+});
+
+test("stop-managed stops web chat for the pinned deployment even when unconfigured or unsupported, and start check reports it", () => {
+  const stopFixture = defaultFixture({
+    pauseInitially: true,
+    webChatConfigured: false,
+    webChatSupported: false,
+    initialProcesses: [
+      { id: 101, path: memoryNode, commandLine: `"${memoryNode}" ${apiArgs}` },
+      { id: 102, path: memoryNode, commandLine: `"${memoryNode}" ${workerArgs}` },
+      { id: 103, path: memoryNode, commandLine: `"${memoryNode}" ${webChatArgs}` },
+    ],
+  });
+  const stopBody = `
+$result=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{
+  status=[string]$result.Status
+  stopped=@($result.Stopped | ForEach-Object { [ordered]@{ role=[string]$_.Role; pid=[int]$_.ProcessId } })
+  actions=@($state.actions)
+  processes=@($state.processes | ForEach-Object { [int]$_.Id })
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const stopped = JSON.parse(runPowerShell(scenarioScript(stopFixture, stopBody))) as {
+    status: string;
+    stopped: { role: string; pid: number }[];
+    actions: string[];
+    processes: number[];
+  };
+  assert.equal(stopped.status, "Stopped");
+  assert.deepEqual(stopped.stopped, [
+    { role: "api", pid: 101 },
+    { role: "worker", pid: 102 },
+    { role: "web-chat", pid: 103 },
+  ]);
+  assert.deepEqual(stopped.actions, ["graceful:101", "graceful:102", "graceful:103"]);
+  assert.deepEqual(stopped.processes, []);
+
+  const checkBody = `
+$result=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; failures=@($result.Failures); checks=@($result.Checks | ForEach-Object { [ordered]@{ name=[string]$_.Name; ok=[bool]$_.Ok; detail=[string]$_.Detail } }); actions=@($state.actions) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const checkConfigured = JSON.parse(
+    runPowerShell(
+      scenarioScript(
+        defaultFixture({ webChatConfigured: true, webChatSupported: true }),
+        checkBody,
+      ),
+    ),
+  ) as {
+    status: string;
+    failures: string[];
+    checks: { name: string; ok: boolean; detail: string }[];
+    actions: string[];
+  };
+  assert.equal(checkConfigured.status, "Ready", JSON.stringify(checkConfigured.failures));
+  assert.ok(
+    checkConfigured.checks.some(
+      (check) => check.name === "service:web-chat" && check.ok && check.detail.includes("free"),
+    ),
+    JSON.stringify(checkConfigured.checks),
+  );
+  assert.equal(
+    checkConfigured.actions.some(
+      (action) => action.startsWith("start:") || action.startsWith("stop:"),
+    ),
+    false,
+  );
+
+  const checkAdopted = JSON.parse(
+    runPowerShell(
+      scenarioScript(
+        defaultFixture({
+          webChatConfigured: true,
+          webChatSupported: true,
+          initialProcesses: [webChatProcess(300)],
+          initialListeners: [{ localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 }],
+          initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+        }),
+        checkBody,
+      ),
+    ),
+  ) as {
+    status: string;
+    failures: string[];
+    checks: { name: string; ok: boolean; detail: string }[];
+  };
+  assert.equal(checkAdopted.status, "Ready", JSON.stringify(checkAdopted.failures));
+  assert.ok(
+    checkAdopted.checks.some(
+      (check) => check.name === "service:web-chat" && check.ok && check.detail.includes("adopted"),
+    ),
+    JSON.stringify(checkAdopted.checks),
+  );
+
+  const checkForeign = JSON.parse(
+    runPowerShell(
+      scenarioScript(
+        defaultFixture({
+          webChatConfigured: true,
+          webChatSupported: true,
+          initialProcesses: [
+            { id: 777, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+          ],
+          initialListeners: [
+            { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 777 },
+          ],
+        }),
+        checkBody,
+      ),
+    ),
+  ) as { status: string; failures: string[] };
+  assert.equal(checkForeign.status, "Blocked");
+  assert.ok(
+    checkForeign.failures.some(
+      (line) => line.includes("service:web-chat") && line.includes("owned by another process"),
+    ),
+    JSON.stringify(checkForeign.failures),
+  );
+
+  const checkUnsupported = JSON.parse(
+    runPowerShell(
+      scenarioScript(
+        defaultFixture({ webChatConfigured: true, webChatSupported: false }),
+        checkBody,
+      ),
+    ),
+  ) as {
+    status: string;
+    failures: string[];
+    checks: { name: string; ok: boolean; detail: string }[];
+  };
+  assert.equal(checkUnsupported.status, "Ready", JSON.stringify(checkUnsupported.failures));
+  assert.ok(
+    checkUnsupported.checks.some(
+      (check) =>
+        check.name === "service:web-chat" && check.ok && check.detail.includes("no web chat support"),
+    ),
+    JSON.stringify(checkUnsupported.checks),
+  );
+});
+
+test("pinning records the compiled web chat server so rollback manifests validate it", () => {
+  const fixture = defaultFixture({
+    files: {
+      "dist/apps/manager/web-chat-server.js": {
+        exists: true,
+        container: false,
+        safe: true,
+        bytes: 256,
+        sha256: hashFor("dist/apps/manager/web-chat-server.js"),
+      },
+    },
+  });
+  const body = `
+$pin=Register-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters
+$manifest=ConvertFrom-Json -InputObject ([string]$state.manifestText)
+$paths=@($manifest.files | ForEach-Object { [string]$_.relativePath })
+$valid=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters
+$state.deploymentFiles['dist/apps/manager/web-chat-server.js'].sha256=('f'*64)
+$changed=$null
+try{ $null=Assert-ServiceSupervisionDeployment -DeploymentRoot $root -Adapters $adapters; $changed='none' }catch{ $changed=[string]$_.Exception.Message }
+$out=[ordered]@{ compiledCount=[int]$pin.CompiledFileCount; paths=$paths; validRoot=[string]$valid.DeploymentRoot; changed=$changed }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const raw = JSON.parse(runPowerShell(scenarioScript(fixture, body))) as {
+    compiledCount: number;
+    paths: string[];
+    validRoot: string;
+    changed: string;
+  };
+  assert.ok(raw.paths.includes("dist/apps/manager/web-chat-server.js"));
+  assert.equal(raw.validRoot, memoryRoot);
+  assert.match(raw.changed, /checksum changed/);
+});
+
 test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {
   const fixture = defaultFixture({
     pauseInitially: true,
@@ -3604,6 +4057,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.deepEqual(raw.firstOwnership, [
     { role: "api", status: "Stale" },
     { role: "worker", status: "Missing" },
+    { role: "web-chat", status: "Missing" },
   ]);
   assert.equal(raw.secondStatus, "NotRunning");
   assert.equal(raw.secondStopped, 0);

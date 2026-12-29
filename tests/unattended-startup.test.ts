@@ -763,7 +763,17 @@ test("start.ps1 verifies the volume first, serializes startup and gates the LAN 
     assert.ok(index > volumeIndex, `${marker} must appear after volume verification`);
   }
   assert.match(start, /if\(\$IncludeKomgaRelay\)\{&\s*"\$PSScriptRoot\\komga-relay\.ps1"\}/);
+  assert.match(start, /Test-RecoveryWebChatConfigured/);
+  assert.match(start, /Test-RecoveryWebChatSupported/);
+  assert.match(start, /-Name 'web-chat'/);
+  assert.match(start, /-Port 3220/);
+  assert.match(start, /http:\/\/127\.0\.0\.1:3220\/healthz/);
+  assert.match(start, /AllowedListenerAddresses @\('127\.0\.0\.1'\)/);
+  assert.match(start, /Web chat did not start:/);
+  assert.match(start, /Web chat not started: WEB_CHAT_ORIGIN is not configured\./);
   const unattended = readFileSync(unattendedPath, "utf8");
+  assert.match(unattended, /Test-RecoveryWebChatConfigured/);
+  assert.match(unattended, /webChatConfigured/);
   assert.match(unattended, /MultipleInstances IgnoreNew/);
   assert.match(unattended, /-AtLogOn -User \$definition\.UserId/);
   assert.match(unattended, /-RunLevel Limited/);

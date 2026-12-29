@@ -1,16 +1,18 @@
-# Opt-in periodic Windows supervision for the managed Media Manager API and worker only.
+# Opt-in periodic Windows supervision for the managed Media Manager API, worker
+# and (only when WEB_CHAT_ORIGIN is configured and the pinned snapshot supports
+# it) loopback web chat.
 # Dot-sourcing defines functions only and changes nothing.
 # The deployment root and manifest of compiled files, scripts and tools are pinned
 # explicitly and validated before every supervision cycle or transition.
 # -Install registers a separate per-user Scheduled Task for this repository.
 # -Status is read-only. -Uninstall removes only a task owned by this repository.
 # -Pause/-Resume manage a durable marker checked before every supervision action.
-# -Transition explicitly retires verified legacy relative-entry API/worker processes.
-# -StopManaged stops only verified API/worker processes for one pinned deployment
+# -Transition explicitly retires verified legacy relative-entry API/worker/web-chat processes.
+# -StopManaged stops only verified API/worker/web-chat processes for one pinned deployment
 # while supervision is paused (graceful request, bounded wait, verified tree only).
 # -Run performs one bounded supervision cycle: verified deployment and volume,
-# startup lock, identity-checked adopt/start for API and worker only, with
-# persistent cooldown and cross-run probation for launched/recovered processes.
+# startup lock, identity-checked adopt/start for API and worker (plus configured
+# web chat), with persistent cooldown and cross-run probation for launched/recovered processes.
 [CmdletBinding()]
 param(
     [switch]$Install,
@@ -287,9 +289,17 @@ function Get-ServiceSupervisionConfiguration {
     $scripts=Join-Path $root 'scripts'
     $apiIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'api'
     $workerIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'worker'
+    $webChatIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $root -Role 'web-chat'
     $deploymentKey=Get-ServiceSupervisionDeploymentKey -DeploymentRoot $root
     $powerShellPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'pwsh\pwsh.exe')
     $apiPort=Get-RecoveryRehearsalPort -Name 'API_PORT' -Default 3210
+    $webChatPort=3220
+    if(Test-RecoveryRehearsalMode){
+        $webChatRaw=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_WEB_CHAT_PORT')
+        if(-not [string]::IsNullOrWhiteSpace($webChatRaw)){
+            $webChatPort=Get-RecoveryRehearsalPort -Name 'WEB_CHAT_PORT' -Default 3220
+        }
+    }
     return [pscustomobject]@{
         DeploymentRoot=$root
         DeploymentKey=$deploymentKey
@@ -314,10 +324,18 @@ function Get-ServiceSupervisionConfiguration {
         WorkerErrorLog=(Join-Path $runtime 'worker-error.log')
         ApiArguments=$apiIdentity.LaunchArguments
         WorkerArguments=$workerIdentity.LaunchArguments
+        WebChatArguments=$webChatIdentity.LaunchArguments
         ApiLegacyArguments=$apiIdentity.LegacyArguments
         WorkerLegacyArguments=$workerIdentity.LegacyArguments
+        WebChatLegacyArguments=$webChatIdentity.LegacyArguments
         ApiPort=$apiPort
         ApiProbeUrl="http://127.0.0.1:$apiPort/v1/diagnostics"
+        WebChatPidFile=(Join-Path $runtime 'web-chat.pid')
+        WebChatOutputLog=(Join-Path $runtime 'web-chat.log')
+        WebChatErrorLog=(Join-Path $runtime 'web-chat-error.log')
+        WebChatPort=$webChatPort
+        WebChatProbeUrl="http://127.0.0.1:$webChatPort/healthz"
+        WebChatConfigured=(Test-RecoveryWebChatConfigured -DeploymentRoot $root)
     }
 }
 
@@ -1298,6 +1316,7 @@ function New-ServiceSupervisionState {
         services=@{
             api=New-ServiceSupervisionServiceStateEntry
             worker=New-ServiceSupervisionServiceStateEntry
+            'web-chat'=New-ServiceSupervisionServiceStateEntry
         }
         events=@()
     }
@@ -1318,7 +1337,7 @@ function ConvertFrom-ServiceSupervisionState {
     }
     $services=Get-RecoveryField $parsed 'services'
     if($null -ne $services){
-        $names=@('api','worker')
+        $names=@('api','worker','web-chat')
         foreach($property in $services.PSObject.Properties){
             if($names -notcontains [string]$property.Name){$names+=[string]$property.Name}
         }
@@ -1415,7 +1434,7 @@ function ConvertFrom-ServiceSupervisionState {
 function ConvertTo-ServiceSupervisionStateJson {
     param([Parameter(Mandatory=$true)]$State)
     $servicesOrdered=[ordered]@{}
-    $orderedNames=@('api','worker')
+    $orderedNames=@('api','worker','web-chat')
     foreach($name in @($State.services.Keys | Sort-Object)){
         if($orderedNames -notcontains [string]$name){$orderedNames+=[string]$name}
     }
@@ -1542,8 +1561,13 @@ function Test-ServiceSupervisionProbationHealth {
             return (Test-RecoveryHttpStatus -Url $url -AllowedStatusCodes @(200,401) -TimeoutSeconds 3)
         }
         $probeUrl=$ApiProbeUrl
+        $serviceProbe=Get-RecoveryField $Service 'ProbeUrl'
+        if(-not [string]::IsNullOrWhiteSpace([string]$serviceProbe)){$probeUrl=[string]$serviceProbe}
+        $allowedAddresses=@('127.0.0.1','::1')
+        $serviceAllowed=Get-RecoveryField $Service 'AllowedListenerAddresses'
+        if($null -ne $serviceAllowed){$allowedAddresses=@($serviceAllowed | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })}
         $probe=({ param() & $testApi $probeUrl }).GetNewClosure()
-        $readiness=Test-RecoveryServiceReadiness -ExpectedProcessId ([int]$Probation.processId) -ExpectedPath $ExpectedPath -RequiredTokens @($launchArguments) -Port ([int]$Service.Port) -Probe $probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $true -AllowedListenerAddresses @('127.0.0.1','::1') -Matcher $processMatcher
+        $readiness=Test-RecoveryServiceReadiness -ExpectedProcessId ([int]$Probation.processId) -ExpectedPath $ExpectedPath -RequiredTokens @($launchArguments) -Port ([int]$Service.Port) -Probe $probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $true -AllowedListenerAddresses $allowedAddresses -Matcher $processMatcher
         if($readiness.Status -ne 'Ready'){
             $detail=[string]$readiness.Detail
             if([string]::IsNullOrWhiteSpace($detail)){$detail=[string]$readiness.Status}
@@ -1649,6 +1673,11 @@ function Invoke-ServiceSupervision {
             }
             $getProcessStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-ServiceSupervisionNativeProcessStartIdentity}
             $findProcesses=Get-RecoveryAdapter $Adapters 'FindProcesses' ${function:Get-RecoveryNativeCandidateProcesses}
+            $testWebChatSupported=Get-RecoveryAdapter $Adapters 'TestWebChatSupported' { param($rootPath) Test-RecoveryWebChatSupported -DeploymentRoot $rootPath }
+            $webChatConfigured=[bool]$config.WebChatConfigured
+            $webChatSupported=[bool](& $testWebChatSupported $config.DeploymentRoot)
+            $webChatEnabled=($webChatConfigured -and $webChatSupported)
+            if($webChatConfigured -and -not $webChatSupported){& $log 'web-chat configured but this snapshot has no web chat support; skipping web-chat.'}
             $definitions=@(
                 [pscustomobject]@{
                     Name='api'
@@ -1662,6 +1691,7 @@ function Invoke-ServiceSupervision {
                     ErrorLog=$config.ApiErrorLog
                     UseProbe=$true
                     ProbeUrl=$config.ApiProbeUrl
+                    AllowedListenerAddresses=@('127.0.0.1','::1')
                     StartupAttempts=40
                     StartupDelayMilliseconds=500
                     ConsecutiveSuccesses=1
@@ -1678,11 +1708,31 @@ function Invoke-ServiceSupervision {
                     ErrorLog=$config.WorkerErrorLog
                     UseProbe=$false
                     ProbeUrl=$null
+                    AllowedListenerAddresses=@('127.0.0.1','::1')
                     StartupAttempts=5
                     StartupDelayMilliseconds=600
                     ConsecutiveSuccesses=3
                 }
             )
+            if($webChatEnabled){
+                $definitions+=,[pscustomobject]@{
+                    Name='web-chat'
+                    Role='web-chat'
+                    Port=$config.WebChatPort
+                    LaunchArguments=$config.WebChatArguments
+                    LegacyArguments=$config.WebChatLegacyArguments
+                    EntryPath=$config.EntryPath
+                    PidFile=$config.WebChatPidFile
+                    OutputLog=$config.WebChatOutputLog
+                    ErrorLog=$config.WebChatErrorLog
+                    UseProbe=$true
+                    ProbeUrl=$config.WebChatProbeUrl
+                    AllowedListenerAddresses=@('127.0.0.1')
+                    StartupAttempts=30
+                    StartupDelayMilliseconds=500
+                    ConsecutiveSuccesses=1
+                }
+            }
             $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
             $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
             $results=New-Object System.Collections.ArrayList
@@ -1952,6 +2002,7 @@ function Invoke-ServiceSupervision {
                     ConsecutiveSuccesses=[int]$service.ConsecutiveSuccesses
                     Adapters=$Adapters
                     ProcessMatcher=$processMatcher
+                    AllowedListenerAddresses=@($service.AllowedListenerAddresses)
                 }
                 if($service.UseProbe){
                     $probeUrl=$service.ProbeUrl
@@ -2100,7 +2151,8 @@ function Invoke-ServiceSupervisionTransition {
             $retired=@()
             $roles=@(
                 [pscustomobject]@{ Name='api'; LegacyArguments=$config.ApiLegacyArguments; PidFile=$config.ApiPidFile },
-                [pscustomobject]@{ Name='worker'; LegacyArguments=$config.WorkerLegacyArguments; PidFile=$config.WorkerPidFile }
+                [pscustomobject]@{ Name='worker'; LegacyArguments=$config.WorkerLegacyArguments; PidFile=$config.WorkerPidFile },
+                [pscustomobject]@{ Name='web-chat'; LegacyArguments=$config.WebChatLegacyArguments; PidFile=$config.WebChatPidFile }
             )
             foreach($role in $roles){
                 $legacyArguments=[string]$role.LegacyArguments
@@ -2268,7 +2320,8 @@ function Invoke-ServiceSupervisionStopManaged {
             $ownership=@()
             $roles=@(
                 [pscustomobject]@{ Name='api'; LaunchArguments=$config.ApiArguments; LegacyArguments=$config.ApiLegacyArguments; PidFile=$config.ApiPidFile },
-                [pscustomobject]@{ Name='worker'; LaunchArguments=$config.WorkerArguments; LegacyArguments=$config.WorkerLegacyArguments; PidFile=$config.WorkerPidFile }
+                [pscustomobject]@{ Name='worker'; LaunchArguments=$config.WorkerArguments; LegacyArguments=$config.WorkerLegacyArguments; PidFile=$config.WorkerPidFile },
+                [pscustomobject]@{ Name='web-chat'; LaunchArguments=$config.WebChatArguments; LegacyArguments=$config.WebChatLegacyArguments; PidFile=$config.WebChatPidFile }
             )
             $plans=@()
             foreach($role in $roles){
@@ -2383,7 +2436,7 @@ function Invoke-ServiceSupervisionCheckStart {
                 $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
                 $checkDependency=Get-RecoveryAdapter $Adapters 'CheckDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters -CheckOnly) }
                 $dependencyDefinitions=@(& $getDependencies $config.DeploymentRoot | Where-Object { $null -ne $_ })
-                $stateNames=@($dependencyDefinitions | ForEach-Object { [string](Get-RecoveryField $_ 'Name') }) + @('api','worker')
+                $stateNames=@($dependencyDefinitions | ForEach-Object { [string](Get-RecoveryField $_ 'Name') }) + @('api','worker','web-chat')
                 $stateGetProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
                 $stateGetStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-ServiceSupervisionNativeProcessStartIdentity}
                 if(-not [string]::IsNullOrWhiteSpace($StoppingDeploymentRoot)){
@@ -2418,27 +2471,47 @@ function Invoke-ServiceSupervisionCheckStart {
                 $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
                 $getListeners=Get-RecoveryAdapter $Adapters 'GetListeners' ${function:Get-RecoveryNativeListeners}
                 $testApi=Get-RecoveryAdapter $Adapters 'TestApi' { param($url) return (Test-RecoveryHttpStatus -Url $url -AllowedStatusCodes @(200,401) -TimeoutSeconds 3) }
-                $stoppingApiPids=@()
+                $testWebChatSupported=Get-RecoveryAdapter $Adapters 'TestWebChatSupported' { param($rootPath) Test-RecoveryWebChatSupported -DeploymentRoot $rootPath }
+                $webChatConfigured=[bool]$config.WebChatConfigured
+                $webChatSupported=[bool](& $testWebChatSupported $config.DeploymentRoot)
+                $stoppingRolePids=@{ api=@(); 'web-chat'=@() }
                 if(-not [string]::IsNullOrWhiteSpace($StoppingDeploymentRoot)){
                     try{
                         $stoppingRoot=Get-RecoveryCanonicalPathOrFull $StoppingDeploymentRoot
                         $stoppingConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $stoppingRoot
                         $stoppingCandidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
-                        foreach($stoppingCandidate in $stoppingCandidates){
-                            $stoppingCommand=[string](Get-RecoveryField $stoppingCandidate 'CommandLine')
-                            $stoppingInfo=Get-RecoveryCommandLineDeploymentInfo -CommandLine $stoppingCommand -Role 'api' -EntryPath ([string]$stoppingConfig.EntryPath)
-                            if($stoppingInfo.HasRole -and $stoppingInfo.HasAnyEntry -and -not [string]::IsNullOrWhiteSpace([string]$stoppingInfo.Root) -and (Test-RecoveryPathEqual ([string]$stoppingInfo.Root) $stoppingRoot) -and (Test-RecoveryCommandLineSuffix -CommandLine $stoppingCommand -Suffix ([string]$stoppingConfig.ApiArguments))){
-                                $stoppingApiPids+=[int](Get-RecoveryField $stoppingCandidate 'Id')
+                        foreach($stoppingRole in @(
+                            [pscustomobject]@{ Name='api'; Arguments=[string]$stoppingConfig.ApiArguments },
+                            [pscustomobject]@{ Name='web-chat'; Arguments=[string]$stoppingConfig.WebChatArguments }
+                        )){
+                            $stoppingPids=@()
+                            foreach($stoppingCandidate in $stoppingCandidates){
+                                $stoppingCommand=[string](Get-RecoveryField $stoppingCandidate 'CommandLine')
+                                $stoppingInfo=Get-RecoveryCommandLineDeploymentInfo -CommandLine $stoppingCommand -Role $stoppingRole.Name -EntryPath ([string]$stoppingConfig.EntryPath)
+                                if($stoppingInfo.HasRole -and $stoppingInfo.HasAnyEntry -and -not [string]::IsNullOrWhiteSpace([string]$stoppingInfo.Root) -and (Test-RecoveryPathEqual ([string]$stoppingInfo.Root) $stoppingRoot) -and (Test-RecoveryCommandLineSuffix -CommandLine $stoppingCommand -Suffix $stoppingRole.Arguments)){
+                                    $stoppingPids+=[int](Get-RecoveryField $stoppingCandidate 'Id')
+                                }
                             }
+                            $stoppingRolePids[[string]$stoppingRole.Name]=$stoppingPids
                         }
-                    }catch{ $stoppingApiPids=@() }
+                    }catch{
+                        $stoppingRolePids=@{ api=@(); 'web-chat'=@() }
+                    }
                 }
                 $services=@(
-                    [pscustomobject]@{ Name='api'; Role='api'; Port=[int]$config.ApiPort; LaunchArguments=[string]$config.ApiArguments; LegacyArguments=[string]$config.ApiLegacyArguments; EntryPath=[string]$config.EntryPath; ProbeUrl=[string]$config.ApiProbeUrl },
-                    [pscustomobject]@{ Name='worker'; Role='worker'; Port=0; LaunchArguments=[string]$config.WorkerArguments; LegacyArguments=[string]$config.WorkerLegacyArguments; EntryPath=[string]$config.EntryPath; ProbeUrl=$null }
+                    [pscustomobject]@{ Name='api'; Role='api'; Port=[int]$config.ApiPort; LaunchArguments=[string]$config.ApiArguments; LegacyArguments=[string]$config.ApiLegacyArguments; EntryPath=[string]$config.EntryPath; ProbeUrl=[string]$config.ApiProbeUrl; AllowedListenerAddresses=@('127.0.0.1','::1'); Label='API' },
+                    [pscustomobject]@{ Name='worker'; Role='worker'; Port=0; LaunchArguments=[string]$config.WorkerArguments; LegacyArguments=[string]$config.WorkerLegacyArguments; EntryPath=[string]$config.EntryPath; ProbeUrl=$null; AllowedListenerAddresses=@('127.0.0.1','::1'); Label='worker' }
                 )
+                if($webChatConfigured -and $webChatSupported){
+                    $services+=,[pscustomobject]@{ Name='web-chat'; Role='web-chat'; Port=[int]$config.WebChatPort; LaunchArguments=[string]$config.WebChatArguments; LegacyArguments=[string]$config.WebChatLegacyArguments; EntryPath=[string]$config.EntryPath; ProbeUrl=[string]$config.WebChatProbeUrl; AllowedListenerAddresses=@('127.0.0.1'); Label='web chat' }
+                }elseif($webChatConfigured){
+                    & $addCheck 'service:web-chat' $true 'snapshot has no web chat support; skipped'
+                }else{
+                    & $addCheck 'service:web-chat' $true 'not configured (WEB_CHAT_ORIGIN unset); skipped'
+                }
                 foreach($service in $services){
                     $serviceName=[string]$service.Name
+                    $serviceLabel=[string]$service.Label
                     $candidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
                     $conflict=Get-RecoveryDeploymentRoleConflict -Candidates $candidates -ExpectedPath $config.NodePath -EntryPath $service.EntryPath -Role $service.Role -LaunchArguments $service.LaunchArguments -LegacyArguments $service.LegacyArguments -DeploymentRoot $config.DeploymentRoot -StoppingDeploymentRoot $StoppingDeploymentRoot -Ignored $ignored
                     if($null -ne $conflict){ & $addCheck ('service:'+$serviceName) $false ([string]$conflict.Message); continue }
@@ -2446,32 +2519,34 @@ function Invoke-ServiceSupervisionCheckStart {
                     $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $launchArguments }).GetNewClosure()
                     $own=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher)
                     if($own.Count -gt 1){ & $addCheck ('service:'+$serviceName) $false ("duplicate managed processes ("+(@($own | ForEach-Object { [int](Get-RecoveryField $_ 'Id') }) -join ', ')+")"); continue }
-                    if($serviceName -eq 'api'){
+                    if([int]$service.Port -gt 0){
+                        $allowedAddresses=@($service.AllowedListenerAddresses | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+                        $stoppingPids=@($stoppingRolePids[$serviceName])
                         $listeners=@(& $getListeners $service.Port | Where-Object { $null -ne $_ })
-                        $activeListeners=@($listeners | Where-Object { $stoppingApiPids -notcontains [int](Get-RecoveryField $_ 'OwningProcess') })
+                        $activeListeners=@($listeners | Where-Object { $stoppingPids -notcontains [int](Get-RecoveryField $_ 'OwningProcess') })
                         if($activeListeners.Count -gt 0){
-                            $listenerStatus=Get-RecoveryListenerStatus -Listeners $activeListeners -AllowedAddresses @('127.0.0.1','::1')
-                            if(-not $listenerStatus.ValidLoopback -or $listenerStatus.OwnerIds.Count -ne 1){ & $addCheck 'service:api' $false ("API port $($service.Port) has an unverified or duplicate listener"); continue }
+                            $listenerStatus=Get-RecoveryListenerStatus -Listeners $activeListeners -AllowedAddresses $allowedAddresses
+                            if(-not $listenerStatus.ValidLoopback -or $listenerStatus.OwnerIds.Count -ne 1){ & $addCheck ('service:'+$serviceName) $false ("$serviceLabel port $($service.Port) has an unverified or duplicate listener"); continue }
                             $ownerId=[int]$listenerStatus.OwnerIds[0]
                             $owner=& $getProcess $ownerId
                             $ownerMatches=($null -ne $owner -and (Test-RecoveryProcessIdentity -Process $owner -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher))
-                            if(-not $ownerMatches){ & $addCheck 'service:api' $false ("API port $($service.Port) is owned by another process ($ownerId)"); continue }
+                            if(-not $ownerMatches){ & $addCheck ('service:'+$serviceName) $false ("$serviceLabel port $($service.Port) is owned by another process ($ownerId)"); continue }
                             $probe={ param() & $testApi $service.ProbeUrl }.GetNewClosure()
-                            $readiness=Test-RecoveryServiceReadiness -ExpectedProcessId $ownerId -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Port $service.Port -Probe $probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $true -AllowedListenerAddresses @('127.0.0.1','::1') -Matcher $matcher
-                            if($readiness.Status -ne 'Ready'){ & $addCheck 'service:api' $false ("existing API process $ownerId failed health check: "+[string]$readiness.Detail); continue }
-                            & $addCheck 'service:api' $true ("adopted existing API process $ownerId")
+                            $readiness=Test-RecoveryServiceReadiness -ExpectedProcessId $ownerId -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Port $service.Port -Probe $probe -GetListeners $getListeners -GetProcess $getProcess -RequireListener $true -AllowedListenerAddresses $allowedAddresses -Matcher $matcher
+                            if($readiness.Status -ne 'Ready'){ & $addCheck ('service:'+$serviceName) $false ("existing $serviceLabel process $ownerId failed health check: "+[string]$readiness.Detail); continue }
+                            & $addCheck ('service:'+$serviceName) $true ("adopted existing $serviceLabel process $ownerId")
                         }elseif($own.Count -eq 1){
-                            & $addCheck 'service:api' $false ("API process "+[int](Get-RecoveryField $own[0] 'Id')+" exists but is not listening on port $($service.Port)")
+                            & $addCheck ('service:'+$serviceName) $false ("$serviceLabel process "+[int](Get-RecoveryField $own[0] 'Id')+" exists but is not listening on port $($service.Port)")
                         }else{
-                            & $addCheck 'service:api' $true ("API port $($service.Port) is free; API would start")
+                            & $addCheck ('service:'+$serviceName) $true ("$serviceLabel port $($service.Port) is free; $serviceLabel would start")
                         }
                     }else{
                         if($own.Count -eq 1){
                             $existingId=[int](Get-RecoveryField $own[0] 'Id')
                             $current=& $getProcess $existingId
-                            if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher)){ & $addCheck 'service:worker' $false ("existing worker process $existingId failed identity check") }
-                            else{ & $addCheck 'service:worker' $true ("adopted existing worker process $existingId") }
-                        }else{ & $addCheck 'service:worker' $true 'worker would start' }
+                            if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $config.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher)){ & $addCheck ('service:'+$serviceName) $false ("existing $serviceLabel process $existingId failed identity check") }
+                            else{ & $addCheck ('service:'+$serviceName) $true ("adopted existing $serviceLabel process $existingId") }
+                        }else{ & $addCheck ('service:'+$serviceName) $true "$serviceLabel would start" }
                     }
                 }
             }finally{ & $exitLock $startupLock }

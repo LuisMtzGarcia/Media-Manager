@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\env.ps1"
 . "$PSScriptRoot\service-recovery.ps1"
-Assert-RecoveryRehearsalUnsupported -Script 'start.ps1' -Reason 'it uses live ports 3210, 4173, 18096, 25601 and 8081; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
+Assert-RecoveryRehearsalUnsupported -Script 'start.ps1' -Reason 'it uses live ports 3210, 3220, 4173, 18096, 25601 and 8081; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
 if($WaitForVolumeSeconds -lt 0 -or $WaitForVolumeSeconds -gt 86400){throw 'WaitForVolumeSeconds must be between 0 and 86400'}
 if($StartupLockTimeoutSeconds -lt 0 -or $StartupLockTimeoutSeconds -gt 3600){throw 'StartupLockTimeoutSeconds must be between 0 and 3600'}
 $currentDeploymentRoot=Get-RecoveryCanonicalPath -Path (Join-Path $PSScriptRoot '..')
@@ -53,7 +53,7 @@ try{
     node --env-file=.env dist/apps/manager/main.js migrate
     if($LASTEXITCODE){throw 'Migration failed'}
     New-Item -ItemType Directory -Force .runtime | Out-Null
-    function Start-ManagerProcess([string]$Name,[string]$Arguments,[scriptblock]$Probe=$null,[int]$Port=0,[int]$Attempts=30,[int]$DelayMilliseconds=500,[int]$ConsecutiveSuccesses=1,[scriptblock]$Matcher=$null){
+    function Start-ManagerProcess([string]$Name,[string]$Arguments,[scriptblock]$Probe=$null,[int]$Port=0,[int]$Attempts=30,[int]$DelayMilliseconds=500,[int]$ConsecutiveSuccesses=1,[scriptblock]$Matcher=$null,[string[]]$AllowedListenerAddresses=@('127.0.0.1','::1')){
         $nodeSource=$node
         $argumentsCopy=$Arguments
         $workingDirectory=$PWD.Path
@@ -61,7 +61,7 @@ try{
         $outputLog=Join-Path $PWD ".runtime\$Name.log"
         $errorLog=Join-Path $PWD ".runtime\$Name-error.log"
         $start={ Start-RecoveryDetachedProcess -FilePath $nodeSource -Arguments $argumentsCopy -WorkingDirectory $workingDirectory -StandardOutputPath $outputLog -StandardErrorPath $errorLog }.GetNewClosure()
-        return Start-RecoveryService -Name $Name -Port $Port -ExpectedPath $nodeSource -RequiredTokens @($argumentsCopy) -PidFile $pidFile -Start $start -Probe $Probe -StartupAttempts $Attempts -StartupDelayMilliseconds $DelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -ProcessMatcher $Matcher
+        return Start-RecoveryService -Name $Name -Port $Port -ExpectedPath $nodeSource -RequiredTokens @($argumentsCopy) -PidFile $pidFile -Start $start -Probe $Probe -StartupAttempts $Attempts -StartupDelayMilliseconds $DelayMilliseconds -ConsecutiveSuccesses $ConsecutiveSuccesses -ProcessMatcher $Matcher -AllowedListenerAddresses $AllowedListenerAddresses
     }
     $studiesArguments='node_modules/vite/bin/vite.js preview web --outDir ../dist/studies --host 127.0.0.1 --port 4173 --strictPort'
     $studiesMatcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $studiesArguments }).GetNewClosure()
@@ -85,6 +85,24 @@ try{
     $candidateProcesses=@(Get-RecoveryNativeCandidateProcesses -ExpectedPath $node)
     Assert-RecoveryDeploymentRoleAvailable -Candidates $candidateProcesses -ExpectedPath $node -EntryPath $workerLaunchIdentity.EntryPath -Role 'worker' -LaunchArguments $workerLaunchIdentity.LaunchArguments -LegacyArguments $workerLaunchIdentity.LegacyArguments -DeploymentRoot $deploymentRoot
     $null=Start-ManagerProcess -Name 'worker' -Arguments $workerLaunchIdentity.LaunchArguments -Probe $null -Port 0 -Attempts 5 -DelayMilliseconds 600 -ConsecutiveSuccesses 3 -Matcher $workerMatcher
+    if(Test-RecoveryWebChatConfigured -DeploymentRoot $deploymentRoot){
+        try{
+            if(-not (Test-RecoveryWebChatSupported -DeploymentRoot $deploymentRoot)){throw 'This snapshot does not include the web chat server'}
+            $webChatLaunchIdentity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $deploymentRoot -Role 'web-chat'
+            $candidateProcesses=@(Get-RecoveryNativeCandidateProcesses -ExpectedPath $node)
+            Assert-RecoveryDeploymentRoleAvailable -Candidates $candidateProcesses -ExpectedPath $node -EntryPath $webChatLaunchIdentity.EntryPath -Role 'web-chat' -LaunchArguments $webChatLaunchIdentity.LaunchArguments -LegacyArguments $webChatLaunchIdentity.LegacyArguments -DeploymentRoot $deploymentRoot
+            $webChatMatcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $webChatLaunchIdentity.LaunchArguments }).GetNewClosure()
+            $webChatProbe={ Test-RecoveryHttpStatus -Url 'http://127.0.0.1:3220/healthz' -AllowedStatusCodes @(200) -TimeoutSeconds 3 }
+            $null=Start-ManagerProcess -Name 'web-chat' -Arguments $webChatLaunchIdentity.LaunchArguments -Probe $webChatProbe -Port 3220 -Attempts 30 -DelayMilliseconds 500 -Matcher $webChatMatcher -AllowedListenerAddresses @('127.0.0.1')
+            Write-Output 'Web chat loopback http://127.0.0.1:3220'
+        }catch{
+            $webChatError=[string]$_.Exception.Message
+            Write-Warning ("Web chat did not start: "+$webChatError+" API and worker continue without it.")
+            Write-Output ("Web chat not started: "+$webChatError+" (API and worker continue).")
+        }
+    }else{
+        Write-Output 'Web chat not started: WEB_CHAT_ORIGIN is not configured.'
+    }
     node --env-file=.env dist/apps/manager/main.js diag health
     if($LASTEXITCODE){throw 'Health check failed'}
     Write-Output 'Start a local conversation with .\mm.ps1'

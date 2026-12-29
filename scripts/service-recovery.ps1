@@ -94,7 +94,7 @@ function Get-RecoveryRehearsalPort {
     if([string]::IsNullOrWhiteSpace($raw)){throw "Rehearsal port MM_REHEARSAL_$Name is required in rehearsal mode"}
     $value=0
     if(-not [int]::TryParse($raw,[ref]$value) -or $value -lt 20000 -or $value -gt 65535){throw "Invalid rehearsal port for $Name"}
-    if(@(3210,8080,8081,8191,9696,15432,16379,18096,25601) -contains $value){throw "Rehearsal port for $Name must not use a live port"}
+    if(@(3210,3220,8080,8081,8191,9696,15432,16379,18096,25601) -contains $value){throw "Rehearsal port for $Name must not use a live port"}
     return $value
 }
 
@@ -1235,7 +1235,7 @@ function Get-RecoveryNativeProcessListeners {
 }
 
 function Get-RecoveryLivePorts {
-    return @(3210,8080,8081,8191,9696,15432,16379,18096,25601)
+    return @(3210,3220,8080,8081,8191,9696,15432,16379,18096,25601)
 }
 
 function Test-RecoveryProcessOwnsLivePort {
@@ -2130,8 +2130,10 @@ function Get-RecoveryDeploymentLaunchIdentity {
     $envFile=Join-Path $root '.env'
     $entryPath=Join-Path $root ($EntryRelativePath.Replace('/','\'))
     $nodePath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'node-v24.24.0-win-x64\node.exe')
-    $legacyArguments='--env-file=.env '+$EntryRelativePath+' '+$Role
-    $launchArguments='--env-file='+(ConvertTo-RecoveryWindowsArgument $envFile)+' '+(ConvertTo-RecoveryWindowsArgument $entryPath)+' '+$Role
+    $roleCommand=$Role
+    if($Role -ieq 'web-chat'){$roleCommand='web-chat start'}
+    $legacyArguments='--env-file=.env '+$EntryRelativePath+' '+$roleCommand
+    $launchArguments='--env-file='+(ConvertTo-RecoveryWindowsArgument $envFile)+' '+(ConvertTo-RecoveryWindowsArgument $entryPath)+' '+$roleCommand
     return [pscustomobject]@{
         RepositoryRoot=$root
         Role=$Role
@@ -2165,6 +2167,21 @@ function Get-RecoveryDotEnvValue {
         }
     }catch{return $null}
     return $null
+}
+
+function Test-RecoveryWebChatConfigured {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $value=[Environment]::GetEnvironmentVariable('WEB_CHAT_ORIGIN')
+    if(-not [string]::IsNullOrWhiteSpace($value)){return $true}
+    $dotEnv=Get-RecoveryDotEnvValue -Path (Join-Path $DeploymentRoot '.env') -Name 'WEB_CHAT_ORIGIN'
+    return (-not [string]::IsNullOrWhiteSpace($dotEnv))
+}
+
+function Test-RecoveryWebChatSupported {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    $serverPath=Join-Path (Join-Path (Join-Path $DeploymentRoot 'dist') 'apps') 'manager'
+    $serverPath=Join-Path $serverPath 'web-chat-server.js'
+    return (Test-Path -LiteralPath $serverPath -PathType Leaf)
 }
 
 function Test-RecoveryKomgaRelayProcess {

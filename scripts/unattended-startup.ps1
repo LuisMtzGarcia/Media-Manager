@@ -3,7 +3,8 @@
 # -Install registers one per-user Scheduled Task (AtLogOn) for this repository.
 # -Status is read-only. -Uninstall removes only a task owned by this repository.
 # -Run is the non-interactive launcher: bounded volume verification, then idempotent
-# service startup with bounded retries. The Komga LAN relay stays off unless
+# service startup with bounded retries. start.ps1 starts web chat automatically
+# when WEB_CHAT_ORIGIN is configured. The Komga LAN relay stays off unless
 # -IncludeKomgaRelay is explicitly passed (and stored in the task arguments).
 [CmdletBinding()]
 param(
@@ -314,7 +315,8 @@ function Invoke-UnattendedStartup {
             [Console]::Error.WriteLine($message)
             throw $message
         }
-        & $log "Volume verified after $($volumeWait.Attempts) attempt(s); starting services."
+        $webChatConfigured=Test-RecoveryWebChatConfigured -DeploymentRoot $root
+        & $log ("Volume verified after $($volumeWait.Attempts) attempt(s); starting services (webChatConfigured=$webChatConfigured).")
         $lastError=$null
         for($attempt=1;$attempt -le $StartupAttempts;$attempt++){
             try{
@@ -328,6 +330,7 @@ function Invoke-UnattendedStartup {
                     Attempts=$attempt
                     VolumeAttempts=$volumeWait.Attempts
                     IncludeKomgaRelay=$IncludeKomgaRelay.IsPresent
+                    WebChatConfigured=$webChatConfigured
                     Error=$null
                 }
             }catch{
