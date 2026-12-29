@@ -514,6 +514,108 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
   }
 });
 
+test("cut-off plain title page is followed by one seeder-sorted HTML query and skips numbered unit queries", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:monster-cutoff",
+      name: "Monster",
+      year: 1994,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 10,
+      publication: { through: 10, finished: true, source: "test" },
+    };
+    await state.tx((db) => state.put(db, title));
+    const requestId = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3)",
+      [requestId, title.id, Array.from({ length: 10 }, (_, index) => index + 1)],
+    );
+    await state.pool.query("insert into searches(request) values($1)", [requestId]);
+    const requests: string[] = [];
+    const rssRows = Array.from({ length: 75 }, (_, index) => ({
+      id: 7000 + index,
+      title: `Monster Side Story ${index + 1} (2020) (Digital) (Oak)`,
+      hash: (index + 1).toString(16).padStart(40, "0"),
+      seeds: index,
+    }));
+    const sortedRow = {
+      id: 7999,
+      title: "Monster Master Edition (2019-2020) (Digital) (Oak)",
+      hash: "f".repeat(40),
+      seeds: 197,
+    };
+    const http = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.origin !== "https://nyaa.si" || url.pathname !== "/")
+        throw Error("UNEXPECTED_HTTP " + url.href);
+      const q = url.searchParams.get("q");
+      if (q !== "Monster") {
+        if (url.searchParams.get("page") === "rss")
+          return new Response(nyaaFeed([]), { status: 200 });
+        return new Response("<html><body>No results</body></html>", { status: 200 });
+      }
+      if (url.searchParams.get("page") === "rss")
+        return new Response(nyaaFeed(rssRows), { status: 200 });
+      assert.equal(url.searchParams.get("s"), "seeders");
+      assert.equal(url.searchParams.get("o"), "desc");
+      assert.equal(url.searchParams.get("p"), null);
+      return new Response(
+        `<html><body><table>${`<tr><td><a href="/view/7999" title="${xml(sortedRow.title)}">${xml(sortedRow.title)}</a></td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td><td>${sortedRow.seeds}</td><td>0</td><td>2020</td></tr>`}</table></body></html>`,
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const discovery = new Discovery(state, http);
+    const result = await discovery.collect(
+      requestId,
+      {
+        data: title,
+        season: 1,
+        units: Array.from({ length: 10 }, (_, index) => index + 1),
+        mangaCollection: true,
+      },
+      async () => true,
+    );
+    const listings = requests.map((href) => new URL(href));
+    assert.equal(listings[0].searchParams.get("q"), "Monster");
+    assert.equal(listings[0].searchParams.get("page"), "rss");
+    assert.equal(listings[1].searchParams.get("q"), "Monster");
+    assert.equal(listings[1].searchParams.get("page"), null);
+    assert.equal(listings[1].searchParams.get("s"), "seeders");
+    assert.equal(listings[1].searchParams.get("o"), "desc");
+    assert.ok(
+      !listings.some(
+        (url) =>
+          url.searchParams.get("q") === "Monster" &&
+          url.searchParams.get("p") !== null,
+      ),
+    );
+    assert.ok(
+      !listings.some((url) => /^Monster\s+\d+$/.test(url.searchParams.get("q") ?? "")),
+      "numbered unit queries should not follow a cut-off plain title page",
+    );
+    assert.equal(
+      result.hits.filter((hit) => hit.provider === "nyaa" && hit.ref.startsWith("/view/70")).length,
+      75,
+    );
+    assert.ok(result.hits.some((hit) => hit.ref === "/view/7999"));
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
 for (const mode of ["gap", "download-dies", "check-fails"] as const) {
   test(`finished manga falls to the next complete edition by itself when the best edition has a ${mode}`, async (t) => {
     const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;

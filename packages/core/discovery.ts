@@ -176,7 +176,14 @@ export function isMangaAnthology(raw: string) {
   );
 }
 
-export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, feed = true, p = 1) {
+export function searchUrl(
+  site: "getcomics" | "nyaa",
+  q: string,
+  cat: string,
+  feed = true,
+  p = 1,
+  sort?: "seeders",
+) {
   if (site === "getcomics")
     return (
       "https://getcomics.org/?" +
@@ -194,6 +201,7 @@ export function searchUrl(site: "getcomics" | "nyaa", q: string, cat: string, fe
       f: "0",
       ...(feed ? { page: "rss" } : {}),
       ...(p > 1 ? { p: String(p) } : {}),
+      ...(sort === "seeders" ? { s: "seeders", o: "desc" } : {}),
     })
   );
 }
@@ -878,16 +886,20 @@ export class Discovery {
           let unitListingCount = 0;
           let anthologyListingCount = 0;
           const queryListingCounts = new Map<string, number>();
+          let plainTitleCutOff = false;
           listing: for (const q of listingNames) {
             await check();
             const anthology = anthologySet.has(q);
             const unit = !anthology && unitSet.has(q);
+            if (unit && plainTitleCutOff) continue;
             if (unit) {
               if (unitListingCount >= unitListingLimit) continue;
             } else if (anthology) {
               if (anthologyListingCount >= anthologyListingLimit) continue;
             } else if (generalListingCount >= generalListingLimit) continue;
             let first: Hit[] | undefined;
+            let cutOff = false;
+            const plainTitle = kind === "manga" && q === target.data.name;
             for (const feed of unit ? [true] : [true, false]) {
               const method = site + (feed ? "-rss" : "-html");
               try {
@@ -925,6 +937,17 @@ export class Discovery {
                   hits.push(...fresh);
                   first = rows;
                   empty = false;
+                  if (
+                    site === "nyaa" &&
+                    feed &&
+                    !unit &&
+                    !anthology &&
+                    rows.length >= 75
+                  ) {
+                    cutOff = true;
+                    if (plainTitle) plainTitleCutOff = true;
+                    break;
+                  }
                   if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
                   await check();
                 }
@@ -937,7 +960,39 @@ export class Discovery {
                 )
                   break listing;
               }
-              if (first?.length) break;
+              if (cutOff || first?.length) break;
+            }
+            if (cutOff) {
+              // Nyaa RSS ignores sorting and stops at 75 rows. Follow a cut-off
+              // page with one seeder-sorted HTML query instead of numbered
+              // pagination/unit queries.
+              await check();
+              try {
+                const method = site + "-html";
+                const rows = await this.fetchPage(
+                  request,
+                  method,
+                  searchUrl(site, q, cat, false, 1, "seeders"),
+                  (s) => html(site, s),
+                );
+                if (!anthology) generalSucceeded = true;
+                record(method, q, String(rows.length));
+                if (rows.length) {
+                  const fresh = rows.filter(
+                    (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+                  );
+                  hits.push(...fresh);
+                  empty = false;
+                }
+              } catch (e) {
+                record(site + "-html", q, failure(e));
+                if (
+                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
+                    failure(e),
+                  )
+                )
+                  break listing;
+              }
             }
           }
           if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
