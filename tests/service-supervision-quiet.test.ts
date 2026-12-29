@@ -1335,7 +1335,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.equal(raw.rejected.status, "Degraded");
     const rejectedApi = raw.rejected.services.find((service) => service.name === "api");
     assert.equal(rejectedApi?.status, "Failed");
-    assert.match(String(rejectedApi?.error ?? ""), /outside the interrupted launch attempt window|preserving existing process/i);
+    assert.match(String(rejectedApi?.error ?? ""), /not owned|preserving existing/i);
     assert.equal(raw.rejectedPidExists, false);
     assert.equal(raw.rejectedSummary.startCalls, 0);
     assert.equal(raw.rejectedSummary.stopCalls, 0);
@@ -1756,6 +1756,423 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.match(String(raw.mismatch.error ?? ""), /pg_ctl|postmaster\.pid/i);
     assert.equal(raw.mismatch.attemptExists, true);
     assert.equal(raw.mismatch.startPostgresCalls, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("leftover app attempts never block recovery, bad or old records are set aside, and verified processes are adopted", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 2, { jellyfin: true });
+  const previousOrigin = process.env.WEB_CHAT_ORIGIN;
+  process.env.WEB_CHAT_ORIGIN = "https://chat.example.invalid";
+  try {
+    mkdirSync(join(fixture.deploy, "dist", "studies"), { recursive: true });
+    writeFileSync(join(fixture.deploy, "dist", "studies", "index.html"), "<html>studies</html>\n");
+    mkdirSync(join(fixture.repo, ".runtime", "jellyfin", "config"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "jellyfin", "config", "network.xml"), "<NetworkConfiguration />\n");
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$state.webChatSupported=$true
+$opt=@(Get-ServiceSupervisionOptionalServiceDefinitions -Config $config)
+$studiesDef=@($opt | Where-Object { $_.Name -eq 'studies' })[0]
+$jellyDef=@($opt | Where-Object { $_.Name -eq 'jellyfin' })[0]
+$services=@(
+  [pscustomobject]@{ Name='api'; Id=9001; Port=[int]$config.ApiPort; Launch=[string]$config.ApiArguments; Expected=$nodePath; PidFile=[string]$config.ApiPidFile }
+  [pscustomobject]@{ Name='worker'; Id=9002; Port=0; Launch=[string]$config.WorkerArguments; Expected=$nodePath; PidFile=[string]$config.WorkerPidFile }
+  [pscustomobject]@{ Name='web-chat'; Id=9003; Port=[int]$config.WebChatPort; Launch=[string]$config.WebChatArguments; Expected=$nodePath; PidFile=[string]$config.WebChatPidFile }
+  [pscustomobject]@{ Name='studies'; Id=9004; Port=4173; Launch=[string]$studiesDef.LaunchArguments; Expected=[string]$studiesDef.ExpectedPath; PidFile=[string]$studiesDef.PidFile }
+  [pscustomobject]@{ Name='jellyfin'; Id=9005; Port=18096; Launch=[string]$jellyDef.LaunchArguments; Expected=[string]$jellyDef.ExpectedPath; PidFile=[string]$jellyDef.PidFile }
+)
+function Reset-Case {
+  foreach($file in @($config.StateFile,$config.FastStateFile,$config.LogFile)){ Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+  Get-ChildItem -LiteralPath $config.RuntimeDirectory -Filter 'service-supervision.attempt.*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  foreach($svc in $services){ Remove-Item -LiteralPath $svc.PidFile -Force -ErrorAction SilentlyContinue }
+  $state.processes=New-Object System.Collections.ArrayList
+  $state.listeners=New-Object System.Collections.ArrayList
+  $state.ticks=@{}
+  $state.identityOverrides=@{}
+  $state.processOwners=@{}
+  $state.actions.Clear(); $state.depCalls.Clear(); $state.logs.Clear()
+  $state.startCalls=0; $state.stopCalls=0; $state.failStarts=@(); $state.apiProbe=$true
+  foreach($svc in $services){
+    Add-FakeProcess $state ([int]$svc.Id) ([string]$svc.Expected) ([string]$svc.Expected+' '+[string]$svc.Launch) ([string]$svc.Id)
+    if([int]$svc.Port -gt 0){ Add-FakeListener $state ([int]$svc.Port) ([int]$svc.Id) }
+    [IO.File]::WriteAllText([string]$svc.PidFile,([string]$svc.Id+[Environment]::NewLine+$startId+[Environment]::NewLine))
+  }
+  foreach($depName in @($state.depPids.Keys)){
+    $depId=[int]$state.depPids[$depName]
+    $endpoint=Get-ServiceSupervisionDependencyEndpoint -Name $depName
+    Add-FakeProcess $state $depId 'C:\\fake\\dependency.exe' ('dependency '+$depName) ([string]$depId)
+    Add-FakeListener $state ([int]$endpoint.Port) $depId
+  }
+}
+function Write-Attempt {
+  param([string]$Name,[string]$ExpectedPath,[string]$LaunchArguments,[int64]$Ticks,[string]$Text=$null)
+  $path=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name $Name
+  if(-not [string]::IsNullOrWhiteSpace($Text)){ Write-ServiceSupervisionTextFile -Path $path -Text $Text; return $path }
+  $doc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name=$Name; expectedPath=$ExpectedPath; launchArguments=$LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string]$Ticks }
+  Write-ServiceSupervisionTextFile -Path $path -Text (ConvertTo-Json -InputObject $doc -Compress)
+  return $path
+}
+function Get-ServiceResult {
+  param($Outcome,[string]$Name)
+  return @($Outcome.services | Where-Object { [string]$_.name -eq $Name })[0]
+}
+function Run-Case {
+  param([string]$Name,[string]$Mode)
+  $svc=@($services | Where-Object { $_.Name -eq $Name })[0]
+  $id=[int]$svc.Id
+  $recent=[int64][DateTime]::UtcNow.Ticks
+  $old=[int64][DateTime]::UtcNow.AddHours(-2).Ticks
+  $attempt=$null
+  if($Mode -eq 'unreadableHealthy'){
+    $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $recent '{not json'
+  }elseif($Mode -eq 'oldHealthy'){
+    $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $old $null
+  }elseif($Mode -eq 'oldNoProcess' -or $Mode -eq 'unreadableNoProcess'){
+    $state.processes=[System.Collections.ArrayList]@($state.processes | Where-Object { [int]$_.Id -ne $id })
+    $state.listeners=[System.Collections.ArrayList]@($state.listeners | Where-Object { [int]$_.OwningProcess -ne $id })
+    $state.ticks.Remove([string]$id)
+    Remove-Item -LiteralPath ([string]$svc.PidFile) -Force -ErrorAction SilentlyContinue
+    if($Mode -eq 'unreadableNoProcess'){
+      $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $recent '{not json'
+    }else{
+      $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $old $null
+    }
+  }elseif($Mode -eq 'unverifiable'){
+    Remove-Item -LiteralPath ([string]$svc.PidFile) -Force -ErrorAction SilentlyContinue
+    $state.processOwners[[string]$id]='OTHER\\user'
+    $state.identityOverrides[[string]$id]=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+    $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $recent $null
+  }elseif($Mode -eq 'multipleMatches'){
+    Remove-Item -LiteralPath ([string]$svc.PidFile) -Force -ErrorAction SilentlyContinue
+    $dupId=$id+1000
+    Add-FakeProcess $state $dupId ([string]$svc.Expected) ([string]$svc.Expected+' '+[string]$svc.Launch) ([string]$dupId)
+    if([int]$svc.Port -gt 0){ Add-FakeListener $state ([int]$svc.Port) $dupId }
+    $attempt=Write-Attempt $Name ([string]$svc.Expected) ([string]$svc.Launch) $recent $null
+  }
+  $r=Run-Cycle
+  $svcResult=Get-ServiceResult $r $Name
+  return [ordered]@{
+    name=$Name; mode=$Mode; ok=[bool]$r.ok; status=[string]$r.status; fast=[bool]$r.fast
+    svcStatus=$(if($null -eq $svcResult){$null}else{[string]$svcResult.status})
+    error=$(if($null -eq $svcResult){$null}else{[string]$svcResult.error})
+    cycleError=$r.error
+    startCalls=[int]$state.startCalls; stopCalls=[int]$state.stopCalls
+    startActions=@($state.actions | Where-Object { [string]$_ -like 'start:*' })
+    attemptActive=(Test-Path -LiteralPath $attempt -PathType Leaf)
+    attemptStale=(Test-Path -LiteralPath ($attempt+'.stale') -PathType Leaf)
+    pidExists=(Test-Path -LiteralPath ([string]$svc.PidFile) -PathType Leaf)
+    processCount=@($state.processes | Where-Object { [int]$_.Id -eq $id }).Count
+    serviceProcessCount=@($state.processes | Where-Object { ([string]$_.CommandLine).EndsWith([string]$svc.Launch) }).Count
+    dupExists=@($state.processes | Where-Object { [int]$_.Id -eq ($id+1000) }).Count
+    logs=@($state.logs | Where-Object { $_ -match 'attempt|set aside|adopted|recovered' })
+  }
+}
+$modes=@('unreadableHealthy','oldHealthy','oldNoProcess','unreadableNoProcess','unverifiable','multipleMatches')
+$cases=@()
+foreach($svc in $services){
+  foreach($mode in $modes){
+    Reset-Case
+    $cases+=,(Run-Case ([string]$svc.Name) $mode)
+  }
+}
+Write-Output ('RESULT:' + (ConvertTo-Json ([ordered]@{ cases=@($cases) }) -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      cases: {
+        name: string;
+        mode: string;
+        ok: boolean;
+        status: string | null;
+        fast: boolean;
+        svcStatus: string | null;
+        error: string | null;
+        cycleError: string | null;
+        startCalls: number;
+        stopCalls: number;
+        startActions: string[];
+        attemptActive: boolean;
+        attemptStale: boolean;
+        pidExists: boolean;
+        processCount: number;
+        serviceProcessCount: number;
+        dupExists: number;
+        logs: string[];
+      }[];
+    }>(script);
+    const names = ["api", "worker", "web-chat", "studies", "jellyfin"];
+    for (const name of names) {
+      for (const mode of ["unreadableHealthy", "oldHealthy"] as const) {
+        const item = raw.cases.find((entry) => entry.name === name && entry.mode === mode);
+        assert.ok(item, `missing case ${name}/${mode}`);
+        assert.equal(item.ok, true, `${name}/${mode}: ${item.cycleError}`);
+        assert.equal(item.status, "Ready", `${name}/${mode} status`);
+        assert.equal(item.svcStatus, "Adopted", `${name}/${mode} service status ${item.error}`);
+        assert.equal(item.startCalls, 0, `${name}/${mode} must not start`);
+        assert.equal(item.stopCalls, 0, `${name}/${mode} must not stop`);
+        assert.deepEqual(item.startActions, [], `${name}/${mode} start actions`);
+        assert.equal(item.attemptActive, false, `${name}/${mode} attempt must not stay active`);
+        assert.equal(item.attemptStale, true, `${name}/${mode} attempt must be set aside`);
+        assert.equal(item.pidExists, true, `${name}/${mode} verified pid record must remain`);
+        assert.equal(item.processCount, 1, `${name}/${mode} original process must remain`);
+        assert.ok(item.logs.some((line) => /set aside|attempt/i.test(line)), `${name}/${mode} log ${JSON.stringify(item.logs)}`);
+      }
+      for (const mode of ["oldNoProcess", "unreadableNoProcess"] as const) {
+        const item = raw.cases.find((entry) => entry.name === name && entry.mode === mode);
+        assert.ok(item, `missing case ${name}/${mode}`);
+        assert.equal(item.ok, true, `${name}/${mode}: ${item.cycleError}`);
+        assert.ok(["Ready", "Probation"].includes(String(item.status)), `${name}/${mode} status ${item.status}`);
+        assert.equal(item.svcStatus, "Probation", `${name}/${mode} service status ${item.error}`);
+        assert.equal(item.startCalls, 1, `${name}/${mode} must start exactly once`);
+        assert.equal(item.stopCalls, 0, `${name}/${mode} must not stop`);
+        assert.deepEqual(item.startActions, [`start:${name}`], `${name}/${mode} start actions`);
+        assert.equal(item.attemptActive, false, `${name}/${mode} attempt must not stay active`);
+        assert.equal(item.attemptStale, true, `${name}/${mode} attempt must be set aside`);
+        assert.equal(item.pidExists, true, `${name}/${mode} new pid record`);
+        assert.equal(item.serviceProcessCount, 1, `${name}/${mode} one process after start`);
+        assert.ok(item.logs.some((line) => /set aside|attempt/i.test(line)), `${name}/${mode} log ${JSON.stringify(item.logs)}`);
+      }
+      const unverifiable = raw.cases.find((entry) => entry.name === name && entry.mode === "unverifiable");
+      assert.ok(unverifiable, `missing case ${name}/unverifiable`);
+      assert.equal(unverifiable.ok, true, `${name}/unverifiable: ${unverifiable.cycleError}`);
+      assert.equal(unverifiable.svcStatus, "Failed", `${name}/unverifiable status`);
+      assert.match(String(unverifiable.error ?? ""), /another user|ownership cannot be verified|preserving/i);
+      assert.equal(unverifiable.startCalls, 0, `${name}/unverifiable must not start a second process`);
+      assert.equal(unverifiable.stopCalls, 0, `${name}/unverifiable must not kill the process`);
+      assert.deepEqual(unverifiable.startActions, []);
+      assert.equal(unverifiable.attemptActive, true, `${name}/unverifiable attempt must remain for diagnosis`);
+      assert.equal(unverifiable.pidExists, false, `${name}/unverifiable must not write a pid record`);
+      assert.equal(unverifiable.processCount, 1, `${name}/unverifiable original process must remain`);
+      const multiple = raw.cases.find((entry) => entry.name === name && entry.mode === "multipleMatches");
+      assert.ok(multiple, `missing case ${name}/multipleMatches`);
+      assert.equal(multiple.ok, true, `${name}/multipleMatches: ${multiple.cycleError}`);
+      assert.equal(multiple.svcStatus, "Failed", `${name}/multipleMatches status`);
+      assert.match(String(multiple.error ?? ""), /duplicate managed processes|multiple|preserving/i);
+      assert.equal(multiple.startCalls, 0, `${name}/multipleMatches must not start a second process`);
+      assert.equal(multiple.stopCalls, 0, `${name}/multipleMatches must not kill processes`);
+      assert.deepEqual(multiple.startActions, []);
+      assert.equal(multiple.attemptActive, false, `${name}/multipleMatches attempt must be set aside`);
+      assert.equal(multiple.attemptStale, true, `${name}/multipleMatches attempt must be set aside`);
+      assert.ok(multiple.logs.some((line) => /set aside|attempt/i.test(line)), `${name}/multipleMatches log ${JSON.stringify(multiple.logs)}`);
+      assert.equal(multiple.pidExists, false, `${name}/multipleMatches must not write a pid record`);
+      assert.equal(multiple.processCount, 1, `${name}/multipleMatches first process must remain`);
+      assert.equal(multiple.dupExists, 1, `${name}/multipleMatches duplicate process must remain`);
+    }
+  } finally {
+    if (previousOrigin === undefined) delete process.env.WEB_CHAT_ORIGIN;
+    else process.env.WEB_CHAT_ORIGIN = previousOrigin;
+    fixture.cleanup();
+  }
+});
+
+test("install and scheduled handover refuse older supervisors without -Scheduled while manual handover stays available", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const oldScript = "param([switch]$Run)\n# older supervisor without -Scheduled or manual-stop support\n";
+  const manualStopOnlyScript = "param([switch]$Run)\n# older supervisor with service-supervision.stopped manual-stop support but no -Scheduled parameter\n";
+  const makeDeploy = (fixture: QuietFixture, name: string, scriptText: string): string => {
+    const deploy = join(fixture.repo, ".data", name);
+    mkdirSync(deploy, { recursive: true });
+    cpSync(join(fixture.deploy, "scripts"), join(deploy, "scripts"), { recursive: true });
+    cpSync(join(fixture.deploy, "dist"), join(deploy, "dist"), { recursive: true });
+    mkdirSync(join(deploy, "migrations"), { recursive: true });
+    linkSync(join(fixture.repo, ".env"), join(deploy, ".env"));
+    symlinkSync(fixture.toolsRoot, join(deploy, ".tools"), "junction");
+    fixture.junctions.push(join(deploy, ".tools"));
+    symlinkSync(join(fixture.repo, ".runtime"), join(deploy, ".runtime"), "junction");
+    fixture.junctions.push(join(deploy, ".runtime"));
+    writeFileSync(join(deploy, "scripts", "service-supervisor.ps1"), scriptText);
+    return pinDeployment({ ...fixture, deploy });
+  };
+  const fixture = createQuietFixture(toolsRoot, 2);
+  try {
+    const rootNew = pinDeployment(fixture);
+    const rootOld = makeDeploy(fixture, "deploy-old", oldScript);
+    const rootManualStop = makeDeploy(fixture, "deploy-manual-stop", manualStopOnlyScript);
+    const script = `${driverPrefix()}
+$options=@{ Scheduled=$true; IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 }
+$installError='none'
+try{ $null=Get-ServiceSupervisionTaskDefinition -DeploymentRoot ${psQuote(rootOld)} -UserId 'TEST\\owner' }catch{ $installError=[string]$_.Exception.Message }
+function Invoke-HandoverCase {
+  param([string]$Target,[bool]$Scheduled)
+  $captured=@{ called=$false; args=@() }; $errorText='none'
+  $localOptions=@{ Scheduled=$Scheduled; IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 }
+  try{
+    $null=Invoke-ServiceSupervisionHandover -RequestedRoot ${psQuote(rootNew)} -PinnedRoot $Target -Options $localOptions -Adapters @{
+      InvokePinnedSupervisor={ param($pwshPath,$scriptPath,$targetRoot,$argumentList) $captured.called=$true; $captured.args=@($argumentList); return 0 }.GetNewClosure()
+    }
+  }catch{ $errorText=[string]$_.Exception.Message }
+  return [ordered]@{ called=[bool]$captured.called; args=@($captured.args); errorText=[string]$errorText }
+}
+$scheduledOld=Invoke-HandoverCase -Target ${psQuote(rootOld)} -Scheduled $true
+$manualOld=Invoke-HandoverCase -Target ${psQuote(rootOld)} -Scheduled $false
+$scheduledManualStop=Invoke-HandoverCase -Target ${psQuote(rootManualStop)} -Scheduled $true
+$out=[ordered]@{
+  installError=$installError
+  scheduledOld=$scheduledOld
+  manualOld=$manualOld
+  scheduledManualStop=$scheduledManualStop
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const raw = runPowerShellJson<{
+      installError: string;
+      scheduledOld: { called: boolean; args: string[]; errorText: string };
+      manualOld: { called: boolean; args: string[]; errorText: string };
+      scheduledManualStop: { called: boolean; args: string[]; errorText: string };
+    }>(script);
+    assert.notEqual(raw.installError, "none");
+    assert.match(raw.installError, /Scheduled|scheduled|older|support/i);
+    assert.equal(raw.scheduledOld.called, false);
+    assert.notEqual(raw.scheduledOld.errorText, "none");
+    assert.match(raw.scheduledOld.errorText, /Scheduled|scheduled|older|manual.stop|support/i);
+    assert.equal(raw.manualOld.called, true, raw.manualOld.errorText);
+    assert.equal(raw.manualOld.errorText, "none");
+    assert.equal(raw.manualOld.args.includes("-Run"), true);
+    assert.equal(raw.manualOld.args.includes("-Scheduled"), false, "manual handover must omit -Scheduled");
+    assert.equal(raw.scheduledManualStop.called, true, raw.scheduledManualStop.errorText);
+    assert.equal(raw.scheduledManualStop.errorText, "none");
+    assert.equal(raw.scheduledManualStop.args.includes("-Run"), true);
+    assert.equal(raw.scheduledManualStop.args.includes("-Scheduled"), false, "target without -Scheduled must not receive it");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("unattended startup respects pause and manual stop and defers to the periodic task", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 1);
+  try {
+    const root = pinDeployment(fixture);
+    const script = `${driverPrefix()}
+. ${psQuote(resolve(scriptsRoot, "unattended-startup.ps1"))}
+$root=${psQuote(root)}
+$runtime=Join-Path $root '.runtime'
+$state=@{ starts=0; verifyCalls=0; periodic=$false; logs=(New-Object System.Collections.ArrayList) }
+$adapters=@{
+  ResolveDeploymentRoot={ param($path) return $root }.GetNewClosure()
+  EnterLock={ param($name) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
+  VerifyVolume={ param($path) $state.verifyCalls++; return $true }.GetNewClosure()
+  StartServices={ param($path,$options) $state.starts++; return $true }.GetNewClosure()
+  Sleep={ param($ms) }.GetNewClosure()
+  Log={ param($message) [void]$state.logs.Add([string]$message) }.GetNewClosure()
+  TestPeriodicSupervisionTask={ return [bool]$state.periodic }.GetNewClosure()
+}
+function Reset-Case {
+  $state.starts=0; $state.verifyCalls=0; $state.logs.Clear()
+  Remove-Item -LiteralPath (Join-Path $runtime 'service-supervision.pause') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $runtime 'service-supervision.stopped') -Force -ErrorAction SilentlyContinue
+}
+function Invoke-Case {
+  $r=Invoke-UnattendedStartup -RepositoryRoot $root -WaitForVolumeSeconds 0 -StartupAttempts 1 -RetryDelaySeconds 0 -Adapters $adapters
+  return [ordered]@{ status=[string]$r.Status; attempts=[int]$r.Attempts; starts=[int]$state.starts; verifyCalls=[int]$state.verifyCalls; logs=@($state.logs) }
+}
+Reset-Case
+[IO.File]::WriteAllText((Join-Path $runtime 'service-supervision.pause'),'{}')
+$paused=Invoke-Case
+Reset-Case
+[IO.File]::WriteAllText((Join-Path $runtime 'service-supervision.stopped'),'{}')
+$stopped=Invoke-Case
+Reset-Case
+$state.periodic=$true
+$periodic=Invoke-Case
+Reset-Case
+$state.periodic=$false
+$normal=Invoke-Case
+$out=[ordered]@{ paused=$paused; stopped=$stopped; periodic=$periodic; normal=$normal }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const raw = runPowerShellJson<{
+      paused: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      stopped: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      periodic: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+      normal: { status: string; attempts: number; starts: number; verifyCalls: number; logs: string[] };
+    }>(script);
+    assert.equal(raw.paused.starts, 0, "paused unattended startup must not start services");
+    assert.equal(raw.paused.verifyCalls, 0, "paused unattended startup must skip volume verification");
+    assert.ok(["Paused", "Skipped"].includes(raw.paused.status), raw.paused.status);
+    assert.ok(raw.paused.logs.some((line) => /paused/i.test(line)), JSON.stringify(raw.paused.logs));
+    assert.equal(raw.stopped.starts, 0, "stopped unattended startup must not start services");
+    assert.equal(raw.stopped.verifyCalls, 0, "stopped unattended startup must skip volume verification");
+    assert.ok(["Stopped", "Skipped"].includes(raw.stopped.status), raw.stopped.status);
+    assert.ok(raw.stopped.logs.some((line) => /stopped|manual stop/i.test(line)), JSON.stringify(raw.stopped.logs));
+    assert.equal(raw.periodic.starts, 0, "periodic task must prevent double start");
+    assert.equal(raw.periodic.verifyCalls, 0, "periodic task must skip volume verification");
+    assert.equal(raw.periodic.status, "Skipped");
+    assert.ok(raw.periodic.logs.some((line) => /periodic|double|ServiceSupervision/i.test(line)), JSON.stringify(raw.periodic.logs));
+    assert.equal(raw.normal.starts, 1, "normal unattended startup still starts services");
+    assert.equal(raw.normal.verifyCalls, 1);
+    assert.equal(raw.normal.status, "Ready");
+    assert.ok(raw.normal.logs.some((line) => /starting services/i.test(line)), JSON.stringify(raw.normal.logs));
+    const startSource = readFileSync(resolve(scriptsRoot, "start.ps1"), "utf8");
+    assert.match(startSource, /service-supervision\.stopped/);
+    assert.equal(startSource.includes("service-supervision.pause"), false, "manual start.ps1 must not be blocked by the pause marker");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("pause is checked before pinned resolution and the resolver hashes nothing", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 4);
+  try {
+    const root = pinDeployment(fixture);
+    const resolverScript = `${driverPrefix()}
+$hashed=$false
+$adapters=@{ GetDeploymentPathState={ param($rootPath,$relativePath,$isFile,$hash)
+  if($hash){ $script:hashed=$true; throw 'hashed pinned file' }
+  return (Get-ServiceSupervisionNativePathState -DeploymentRoot $rootPath -RelativePath $relativePath -IsFile ([bool]$isFile) -Hash ([bool]$hash))
+}.GetNewClosure() }
+$resolved=''; $errorText='none'
+try{ $resolved=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot ${psQuote(root)} -Adapters $adapters }catch{ $errorText=[string]$_.Exception.Message }
+$out=[ordered]@{ resolved=$resolved; errorText=$errorText; hashed=[bool]$script:hashed }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+    const resolver = runPowerShellJson<{ resolved: string; errorText: string; hashed: boolean }>(resolverScript);
+    assert.equal(resolver.errorText, "none", resolver.errorText);
+    assert.equal(resolver.resolved.toLowerCase(), root.toLowerCase());
+    assert.equal(resolver.hashed, false, "pinned root resolution must not hash pinned files");
+
+    writeFileSync(join(fixture.repo, ".runtime", "service-supervision.pause"), "{}");
+    writeFileSync(
+      join(fixture.deploy, "dist", "packages", "core", "f0.js"),
+      "module.exports = 'tampered after pin';\n",
+    );
+    const pwsh = join(toolsRoot, "pwsh", "pwsh.exe");
+    const run = spawnSync(
+      pwsh,
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        supervisorPath,
+        "-Run",
+        "-DeploymentRoot",
+        fixture.deploy,
+      ],
+      { encoding: "utf8", timeout: 60000, windowsHide: true },
+    );
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /Service supervision Paused:/);
+    const lastRun = JSON.parse(readFileSync(join(fixture.repo, ".runtime", "service-supervision.last-run.json"), "utf8")) as {
+      status: string;
+      exitCode: number;
+    };
+    assert.equal(lastRun.status, "Paused");
+    assert.equal(lastRun.exitCode, 0);
   } finally {
     fixture.cleanup();
   }

@@ -366,6 +366,7 @@ $adapters=@{
     return [pscustomobject]@{Name=[string]$name}
   }.GetNewClosure()
   ExitLock={ param($mutex) $state.lockExits++ }.GetNewClosure()
+  TestPeriodicSupervisionTask={ return $false }.GetNewClosure()
   Log={ param($message) [void]$state.log.Add([string]$message) }.GetNewClosure()
   Sleep={ param($ms) [void]$state.sleeps.Add([int]$ms) }.GetNewClosure()
   VerifyVolume={

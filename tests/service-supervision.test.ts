@@ -473,6 +473,7 @@ $adapters=@{
     $isOld=($state.oldRoot -ne '' -and ([string]$path).StartsWith([string]$state.oldRoot,[StringComparison]::OrdinalIgnoreCase))
     if($isOld){ $state.oldManifestText=[string]$content }else{ $state.manifestText=[string]$content }
   }).GetNewClosure()
+  ReadSupervisorScript=({ param($path) return ('param([switch]$Scheduled)'+[Environment]::NewLine+'# service-supervision.stopped'+[Environment]::NewLine) }).GetNewClosure()
   CurrentUserId=({ return 'TEST\\owner' }).GetNewClosure()
   EnterLock=({ param($name,$timeout) [void]$state.lockCalls.Add([string]$name+':'+[int]$timeout); if([string]$name -eq 'ServiceSupervision' -and $state.supervisorLockBusy){ return $null }; if([string]$name -eq 'startup' -and $state.startupLockBusy){ return $null }; if($state.lockHeld.ContainsKey([string]$name) -and [bool]$state.lockHeld[[string]$name]){ return $null }; $state.lockHeld[[string]$name]=$true; return [pscustomobject]@{ Name=[string]$name } }).GetNewClosure()
   ExitLock=({ param($mutex) if($null -ne $mutex){ $state.lockHeld[[string]$mutex.Name]=$false }; $state.lockExits++ }).GetNewClosure()
@@ -3066,6 +3067,7 @@ $captured=[ordered]@{ verifyRoots=@(); startPaths=@(); options=@() }
 $unattendedAdapters=@{
   EnterLock={ param($name) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
   ExitLock={ param($mutex) }.GetNewClosure()
+  TestPeriodicSupervisionTask={ return $false }.GetNewClosure()
   VerifyVolume={ param($path) $captured.verifyRoots += [string]$path; return $true }.GetNewClosure()
   StartServices={ param($path,$options) $captured.startPaths += [string]$path; $relay=[bool]($options.ContainsKey('IncludeKomgaRelay') -and $options['IncludeKomgaRelay']); $captured.options += [ordered]@{ includeRelay=$relay }; return $true }.GetNewClosure()
   Sleep={ param($ms) }.GetNewClosure()

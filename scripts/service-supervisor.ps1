@@ -571,7 +571,8 @@ function Assert-ServiceSupervisionDeployment {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
-        [hashtable]$Adapters=@{}
+        [hashtable]$Adapters=@{},
+        [switch]$MetadataOnly
     )
     $root=Resolve-ServiceSupervisionDeploymentRoot -DeploymentRoot $DeploymentRoot -Adapters $Adapters
     $config=Get-ServiceSupervisionConfiguration -DeploymentRoot $root
@@ -671,7 +672,8 @@ function Assert-ServiceSupervisionDeployment {
         }
     }
     foreach($entry in $orderedEntries){
-        $state=& $getPath $root $entry.RelativePath $true $true
+        $hashFile=(-not $MetadataOnly)
+        $state=& $getPath $root $entry.RelativePath $true $hashFile
         if($null -eq $state -or -not $state.Exists -or $state.Container -or -not $state.Safe){
             throw "Deployment file unavailable or unsafe: $($entry.RelativePath)"
         }
@@ -680,9 +682,11 @@ function Assert-ServiceSupervisionDeployment {
         if($actualBytes -ne [int64]$entry.Bytes){
             throw "Deployment file size changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
         }
-        $actualSha=[string]$state.Sha256
-        if($actualSha -notmatch '^[0-9A-Fa-f]{64}$' -or $actualSha.ToLowerInvariant() -cne $entry.Sha256){
-            throw "Deployment file checksum changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
+        if(-not $MetadataOnly){
+            $actualSha=[string]$state.Sha256
+            if($actualSha -notmatch '^[0-9A-Fa-f]{64}$' -or $actualSha.ToLowerInvariant() -cne $entry.Sha256){
+                throw "Deployment file checksum changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
+            }
         }
     }
     $envState=& $getPath $root $requirements.EnvRelativePath $true $false
@@ -926,6 +930,32 @@ function Unregister-ServiceSupervisionNativeTask {
     Unregister-ScheduledTask -TaskName $Name -Confirm:$false
 }
 
+function Test-ServiceSupervisionScriptSupportsScheduled {
+    param([Parameter(Mandatory=$true)][string]$ScriptPath,[hashtable]$Adapters=@{})
+    $read=Get-RecoveryAdapter $Adapters 'ReadSupervisorScript' {
+        param($path)
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{return [IO.File]::ReadAllText($path)}catch{return $null}
+    }
+    $text=$null
+    try{$text=& $read $ScriptPath}catch{$text=$null}
+    if([string]::IsNullOrEmpty([string]$text)){return $false}
+    return ([string]$text -match '(?m)\[switch\]\s*\$Scheduled\b')
+}
+
+function Test-ServiceSupervisionScriptSupportsManualStop {
+    param([Parameter(Mandatory=$true)][string]$ScriptPath,[hashtable]$Adapters=@{})
+    $read=Get-RecoveryAdapter $Adapters 'ReadSupervisorScript' {
+        param($path)
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $null}
+        try{return [IO.File]::ReadAllText($path)}catch{return $null}
+    }
+    $text=$null
+    try{$text=& $read $ScriptPath}catch{$text=$null}
+    if([string]::IsNullOrEmpty([string]$text)){return $false}
+    return ([string]$text -match 'service-supervision\.stopped')
+}
+
 function Get-ServiceSupervisionTaskDefinition {
     param(
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
@@ -946,6 +976,12 @@ function Get-ServiceSupervisionTaskDefinition {
     $deployment=Assert-ServiceSupervisionDeployment -DeploymentRoot $DeploymentRoot -Adapters $Adapters
     $root=$deployment.DeploymentRoot
     $config=$deployment.Configuration
+    if(-not (Test-ServiceSupervisionScriptSupportsScheduled -ScriptPath $config.ScriptPath -Adapters $Adapters)){
+        throw "Deployment supervisor does not support -Scheduled (older snapshot): $($config.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+    }
+    if(-not (Test-ServiceSupervisionScriptSupportsManualStop -ScriptPath $config.ScriptPath -Adapters $Adapters)){
+        throw "Deployment supervisor does not support the manual-stop marker (older snapshot): $($config.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+    }
     if([string]::IsNullOrWhiteSpace($UserId)){$UserId=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters}
     if([string]::IsNullOrWhiteSpace($UserId)){throw 'UserId is required'}
     $triggerDays=3650
@@ -2385,6 +2421,25 @@ function Remove-ServiceSupervisionLaunchAttempt {
     }catch{}
 }
 
+function Set-ServiceSupervisionLaunchAttemptAside {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [Parameter(Mandatory=$true)][string]$Name
+    )
+    try{
+        $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $Name
+        if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return $false}
+        $stale=$path+'.stale'
+        try{
+            [IO.File]::Copy($path,$stale,$true)
+            [IO.File]::Delete($path)
+        }catch{
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
+        return $true
+    }catch{return $false}
+}
+
 function Invoke-ServiceSupervisionAttemptRecovery {
     param(
         [Parameter(Mandatory=$true)]$Config,
@@ -2396,6 +2451,7 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         [bool]$Adoptable=$true,
         [AllowNull()][AllowEmptyString()][string]$RefuseReason='',
         [bool]$IgnoreOutOfWindowMatches=$false,
+        [switch]$NeverBlock,
         [scriptblock]$FindProcesses,
         [scriptblock]$GetProcessStartIdentity,
         [scriptblock]$Log,
@@ -2404,15 +2460,41 @@ function Invoke-ServiceSupervisionAttemptRecovery {
     $name=[string]$Service.Name
     $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $name
     if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return}
+    $setAsideAndLog={
+        param([string]$reason)
+        $null=Set-ServiceSupervisionLaunchAttemptAside -Config $Config -Name $name
+        & $Log ($name+' launch attempt record set aside: '+$reason)
+    }.GetNewClosure()
     $attempt=$null
-    try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop}catch{throw "Unreadable launch attempt record for $name; preserving existing processes"}
-    if($null -eq $attempt -or [string](Get-RecoveryField $attempt 'schema') -cne 'media-manager-service-supervision-attempt-v1'){throw "Invalid launch attempt record for $name; preserving existing processes"}
-    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'deploymentRoot')) ([string]$Config.DeploymentRoot))){throw "Launch attempt record for $name belongs to another deployment root; preserving existing processes"}
-    if([string](Get-RecoveryField $attempt 'name') -cne $name){throw "Launch attempt record name mismatch for $name; preserving existing processes"}
-    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'expectedPath')) $ExpectedPath)){throw "Launch attempt record executable mismatch for $name; preserving existing processes"}
-    if([string](Get-RecoveryField $attempt 'launchArguments') -cne $LaunchArguments){throw "Launch attempt record arguments mismatch for $name; preserving existing processes"}
+    try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop}catch{
+        if($NeverBlock){& $setAsideAndLog 'unreadable launch attempt record'; return}
+        throw "Unreadable launch attempt record for $name; preserving existing processes"
+    }
+    if($null -eq $attempt -or [string](Get-RecoveryField $attempt 'schema') -cne 'media-manager-service-supervision-attempt-v1'){
+        if($NeverBlock){& $setAsideAndLog 'invalid launch attempt record'; return}
+        throw "Invalid launch attempt record for $name; preserving existing processes"
+    }
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'deploymentRoot')) ([string]$Config.DeploymentRoot))){
+        if($NeverBlock){& $setAsideAndLog 'attempt record belongs to another deployment root'; return}
+        throw "Launch attempt record for $name belongs to another deployment root; preserving existing processes"
+    }
+    if([string](Get-RecoveryField $attempt 'name') -cne $name){
+        if($NeverBlock){& $setAsideAndLog 'attempt record name mismatch'; return}
+        throw "Launch attempt record name mismatch for $name; preserving existing processes"
+    }
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'expectedPath')) $ExpectedPath)){
+        if($NeverBlock){& $setAsideAndLog 'attempt record executable mismatch'; return}
+        throw "Launch attempt record executable mismatch for $name; preserving existing processes"
+    }
+    if([string](Get-RecoveryField $attempt 'launchArguments') -cne $LaunchArguments){
+        if($NeverBlock){& $setAsideAndLog 'attempt record arguments mismatch'; return}
+        throw "Launch attempt record arguments mismatch for $name; preserving existing processes"
+    }
     $attemptTicks=0
-    if(-not [int64]::TryParse([string](Get-RecoveryField $attempt 'attemptedAtUtcTicks'),[ref]$attemptTicks) -or $attemptTicks -le 0){throw "Launch attempt record has no valid timestamp for $name; preserving existing processes"}
+    if(-not [int64]::TryParse([string](Get-RecoveryField $attempt 'attemptedAtUtcTicks'),[ref]$attemptTicks) -or $attemptTicks -le 0){
+        if($NeverBlock){& $setAsideAndLog 'attempt record has no valid timestamp'; return}
+        throw "Launch attempt record has no valid timestamp for $name; preserving existing processes"
+    }
     if($null -eq $RequiredTokens){$RequiredTokens=@($LaunchArguments)}
     $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
     $matcher=$Matcher
@@ -2422,8 +2504,11 @@ function Invoke-ServiceSupervisionAttemptRecovery {
     $candidates=@(& $FindProcesses $ExpectedPath | Where-Object { $null -ne $_ })
     $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $matcher)
     if($matched.Count -eq 0){
-        & $Log ($name+' cleared stale launch attempt record (no matching process)')
-        Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+        if($NeverBlock){& $setAsideAndLog 'no matching process'}
+        else{
+            & $Log ($name+' cleared stale launch attempt record (no matching process)')
+            Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+        }
         return
     }
     $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
@@ -2438,11 +2523,13 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         try{$startIdentity=[string](& $GetProcessStartIdentity $processId)}catch{$startIdentity=''}
         $startTime=ConvertTo-RecoveryStartTime $startIdentity
         if($null -eq $startTime){
+            if($NeverBlock){& $setAsideAndLog 'matching process start time cannot be verified'; return}
             throw "Unrecorded $name process $processId matches the interrupted launch but its start time cannot be verified; preserving existing process"
         }
         $startTicks=[int64]$startTime.UtcTicks
         if($startTicks -lt ($attemptTicks-$skewTicks) -or $startTicks -gt ($attemptTicks+$windowTicks)){
             if($IgnoreOutOfWindowMatches){$outOfWindow++; continue}
+            if($NeverBlock){& $setAsideAndLog 'matching process started outside the attempt window'; return}
             throw "Unrecorded $name process $processId matches arguments but its start time is outside the interrupted launch attempt window; preserving existing process"
         }
         $owner=''
@@ -2456,10 +2543,14 @@ function Invoke-ServiceSupervisionAttemptRecovery {
     }
     if($verified.Count -eq 0){
         if($outOfWindow -gt 0){
-            & $Log ($name+' cleared launch attempt record; matching process predates the attempt')
-            Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+            if($NeverBlock){& $setAsideAndLog 'matching process predates the attempt window'}
+            else{
+                & $Log ($name+' cleared launch attempt record; matching process predates the attempt')
+                Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+            }
             return
         }
+        if($NeverBlock){& $setAsideAndLog 'no verified matching process'; return}
         throw "No verified process matches the interrupted $name launch attempt; preserving existing processes"
     }
     if(-not $Adoptable){
@@ -2468,6 +2559,7 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         throw "Unresolved $name launch attempt: $reason"
     }
     if($verified.Count -ne 1){
+        if($NeverBlock){& $setAsideAndLog 'multiple matching processes; normal rules decide'; return}
         $ids=@($verified | ForEach-Object { [string]$_.ProcessId })
         throw "Multiple unrecorded $name processes match the interrupted launch attempt ($($ids -join ', ')); preserving existing processes"
     }
@@ -3055,9 +3147,41 @@ function Invoke-ServiceSupervision {
                         foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
                         if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
                     }
-                    Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service $service -ExpectedPath $serviceExpectedPath -LaunchArguments $launchArguments -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
-                    $outcome=Start-RecoveryService @serviceParams
-                    Remove-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name)
+                    $serviceAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name ([string]$service.Name)
+                    $serviceAttemptExists=Test-Path -LiteralPath $serviceAttemptPath -PathType Leaf
+                    $precheckedOutcome=$null
+                    if($serviceAttemptExists){
+                        $checkParams=$serviceParams.Clone()
+                        $checkParams['CheckOnly']=$true
+                        $checkOutcome=$null
+                        try{$checkOutcome=Start-RecoveryService @checkParams}catch{$checkOutcome=$null}
+                        if($null -ne $checkOutcome){
+                            $ownerOk=$true
+                            $checkedPidRaw=Get-RecoveryField $checkOutcome 'ProcessId'
+                            if($null -ne $checkedPidRaw){
+                                $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
+                                $currentUser=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters
+                                $owner=''
+                                try{$owner=[string](& $getProcessOwner ([int]$checkedPidRaw))}catch{$owner=''}
+                                if([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($currentUser) -or -not (Test-RecoveryUserIdEqual $owner $currentUser)){$ownerOk=$false}
+                            }
+                            if(-not $ownerOk){
+                                throw "$($service.Name) process $([int]$checkedPidRaw) belongs to another user or ownership cannot be verified; preserving existing process"
+                            }
+                            $null=Set-ServiceSupervisionLaunchAttemptAside -Config $config -Name ([string]$service.Name)
+                            & $log ([string]$service.Name+' verified healthy process adopted; launch attempt record set aside')
+                            $precheckedOutcome=$checkOutcome
+                        }
+                    }
+                    if($null -ne $precheckedOutcome){
+                        $outcome=$precheckedOutcome
+                    }else{
+                        if($serviceAttemptExists){
+                            Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service $service -ExpectedPath $serviceExpectedPath -LaunchArguments $launchArguments -NeverBlock -IgnoreOutOfWindowMatches $true -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
+                        }
+                        $outcome=Start-RecoveryService @serviceParams
+                        Remove-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name)
+                    }
                     $hadFailure=([int]$serviceState.failures -gt 0 -or [int64]$serviceState.nextAttemptEpochSeconds -gt 0)
                     $launched=($outcome.Status -eq 'Started' -or $outcome.Status -eq 'Recovered')
                     if($launched -or ($outcome.Status -eq 'Adopted' -and $hadFailure)){
@@ -3688,7 +3812,7 @@ function Resolve-ServiceSupervisionPinnedRoot {
             if($null -ne $pinnedRaw){try{$pinnedAt=[int64]$pinnedRaw}catch{$pinnedAt=0}}
             $validated=$null
             $validationError=$null
-            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
+            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters -MetadataOnly).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
             $entries+=[pscustomobject]@{ Root=$candidateCanonical; PinnedAt=$pinnedAt; IsSnapshot=$isSnapshot; Valid=($null -ne $validated -and -not [string]::IsNullOrWhiteSpace([string]$validated)); Error=$validationError }
         }
         $snapshots=@($entries | Where-Object { $_.IsSnapshot })
@@ -3748,6 +3872,13 @@ function Invoke-ServiceSupervisionHandover {
     $scheduled=$false
     $scheduledRaw=Get-RecoveryField $Options 'Scheduled'
     if($null -ne $scheduledRaw){$scheduled=[bool]$scheduledRaw}
+    if($scheduled -and -not (Test-ServiceSupervisionScriptSupportsScheduled -ScriptPath $targetConfig.ScriptPath -Adapters $Adapters)){
+        if(Test-ServiceSupervisionScriptSupportsManualStop -ScriptPath $targetConfig.ScriptPath -Adapters $Adapters){
+            $scheduled=$false
+        }else{
+            throw "Pinned snapshot supervisor does not support -Scheduled or the manual-stop marker (older snapshot): $($targetConfig.ScriptPath). Uninstall the periodic supervision task with the new snapshot before rolling back to this snapshot."
+        }
+    }
     $arguments=@(
         '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
         '-File',$targetConfig.ScriptPath,
@@ -3904,40 +4035,56 @@ function Invoke-ServiceSupervisionMain {
         try{
             Set-Location $DeploymentRoot
             $null=Set-ServiceSupervisionLowPriority
-            if(-not $Scheduled -and -not [string]::IsNullOrWhiteSpace([string]$runRoot)){
-                try{
-                    $runConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $runRoot
-                    if(Test-Path -LiteralPath $runConfig.StoppedFile -PathType Leaf){Remove-Item -LiteralPath $runConfig.StoppedFile -Force}
-                }catch{}
-            }
+            $runHandled=$false
             if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
-                $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
-                if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
-                    $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
-                        IntervalMinutes=$IntervalMinutes
-                        WaitForVolumeSeconds=$WaitForVolumeSeconds
-                        CooldownSeconds=$CooldownSeconds
-                        MaxCooldownSeconds=$MaxCooldownSeconds
-                        StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
-                        ProbationSeconds=$ProbationSeconds
-                        Scheduled=$Scheduled.IsPresent
-                    }
-                    $runStopwatch.Stop()
-                    if([int]$handover.ExitCode -eq 0){return}
-                    exit ([int]$handover.ExitCode)
+                $runRuntime=Join-Path $runRoot '.runtime'
+                $runPauseFile=Join-Path $runRuntime 'service-supervision.pause'
+                $runStoppedFile=Join-Path $runRuntime 'service-supervision.stopped'
+                if(-not $Scheduled -and (Test-Path -LiteralPath $runStoppedFile -PathType Leaf)){
+                    Remove-Item -LiteralPath $runStoppedFile -Force
+                }
+                if(Test-Path -LiteralPath $runPauseFile -PathType Leaf){
+                    $runStatus='Paused'
+                    $runExitCode=0
+                    $runHandled=$true
+                    Write-Output 'Service supervision Paused: supervision pause marker is set'
+                }elseif($Scheduled -and (Test-Path -LiteralPath $runStoppedFile -PathType Leaf)){
+                    $runStatus='Stopped'
+                    $runExitCode=0
+                    $runHandled=$true
+                    Write-Output 'Service supervision Stopped: manual stop marker is set'
                 }
             }
-            $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
-            $runStatus=[string]$result.Status
-            if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}
-            $parts=@()
-            foreach($service in @($result.Services)){
-                $detail=[string]$service.Status
-                if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
-                if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
-                $parts+=([string]$service.Name+'='+$detail)
+            if(-not $runHandled){
+                if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                    $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
+                    if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
+                        $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
+                            IntervalMinutes=$IntervalMinutes
+                            WaitForVolumeSeconds=$WaitForVolumeSeconds
+                            CooldownSeconds=$CooldownSeconds
+                            MaxCooldownSeconds=$MaxCooldownSeconds
+                            StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
+                            ProbationSeconds=$ProbationSeconds
+                            Scheduled=$Scheduled.IsPresent
+                        }
+                        $runStopwatch.Stop()
+                        if([int]$handover.ExitCode -eq 0){return}
+                        exit ([int]$handover.ExitCode)
+                    }
+                }
+                $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
+                $runStatus=[string]$result.Status
+                if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}
+                $parts=@()
+                foreach($service in @($result.Services)){
+                    $detail=[string]$service.Status
+                    if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
+                    if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
+                    $parts+=([string]$service.Name+'='+$detail)
+                }
+                Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
             }
-            Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
         }catch{
             $runStatus='Error'
             $runExitCode=1

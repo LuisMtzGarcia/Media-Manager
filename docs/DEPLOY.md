@@ -1,7 +1,7 @@
 # Deployment runbook for this PC
 
 This is the exact, owner-approved runbook for updating the live Media Manager
-installation on `desktop` (`desktop.tail98308c.ts.net`) from `deploy-2f1b209` to a new snapshot
+installation on `desktop` (`desktop.tail98308c.ts.net`) from `deploy-f6caf1a` to a new snapshot
 `deploy-<shortsha>` without touching media, Plex, or the shared data services.
 
 **Nothing in this runbook was executed against the live system while it was
@@ -13,21 +13,22 @@ deployment.
 ## Current state observed read-only (2026-12-28)
 
 - Live root: `C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager` (`$Live`).
-- Running API and worker: `$Live\.data\deploy-2f1b209\dist\apps\manager\main.js api|worker`.
+- Running API and worker: `$Live\.data\deploy-f6caf1a\dist\apps\manager\main.js api|worker`.
 - Running Komga relay: `$Live\scripts\komga-relay.mjs` (bundled Node).
 - Sign-in task `MediaManager.UnattendedStartup`: `Ready`, last run 2026-12-21
   result `0`, action runs `$Live\scripts\unattended-startup.ps1 -Run ...
   -IncludeKomgaRelay`, principal `Luis Martinez`, `Interactive`, `Limited`.
 - Periodic supervision task `MediaManager.ServiceSupervision`: **absent**.
 - Deployment manifest / supervisor pin in `$Live\.runtime`: **absent**.
-- `deploy-2f1b209` has regular `scripts`, `dist`, `migrations`, `node_modules`;
+- `deploy-f6caf1a` has regular `scripts`, `dist`, `migrations`, `node_modules`;
   `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
   `$Live\.env`.
 - The live snapshot already has additive migrations through
   `0129_book_feed_budget.sql` (36 rows; it does not include `0122` or `0124`).
   This candidate adds only additive `0128_web_chat.sql` and
-  `0130_import_moves.sql` (38 rows total). Rollback target is `deploy-2f1b209`.
-  Re-check the candidate diff before deploying.
+  `0130_import_moves.sql` (38 rows total). Rollback target is `deploy-f6caf1a`;
+  `deploy-fc7d810` and `deploy-2f1b209` are older fallback snapshots covered
+  by the notes in 7.1. Re-check the candidate diff before deploying.
 
 ## Variables and safety rules
 
@@ -35,7 +36,7 @@ Run every command in PowerShell 7 (`$Pwsh`). Set these variables once per shell:
 
 ```powershell
 $Live = 'C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager'
-$OldDeploy = Join-Path $Live '.data\deploy-2f1b209'
+$OldDeploy = Join-Path $Live '.data\deploy-f6caf1a'
 $CandidateWorktree = 'C:\path\to\candidate\worktree'   # set to the tested candidate checkout
 $CandidateSha = (git -C $CandidateWorktree rev-parse HEAD).Trim()
 $Short = $CandidateSha.Substring(0,7)
@@ -63,8 +64,9 @@ Safety rules:
 - Do not push, merge, or deploy from this document; the deployment worker runs
   the approved steps.
 - Run one heavy command at a time; other workers may be testing on this PC.
-- Keep the old snapshot `deploy-2f1b209` intact until the owner accepts the new
-  deployment.
+- Keep the old snapshot `deploy-f6caf1a` intact until the owner accepts the new
+  deployment (and keep `deploy-fc7d810`/`deploy-2f1b209` intact as older
+  fallback snapshots).
 
 ## Start paths and settings (names only)
 
@@ -108,8 +110,8 @@ The current live worker was started by `reload-838f032.ps1` with only
 ```powershell
 git -C $CandidateWorktree status --porcelain
 git -C $CandidateWorktree rev-parse HEAD
-git -C $CandidateWorktree merge-base --is-ancestor 2f1b209 HEAD; $LASTEXITCODE
-git -C $CandidateWorktree diff --name-status 2f1b209 $CandidateSha -- migrations/
+git -C $CandidateWorktree merge-base --is-ancestor f6caf1a HEAD; $LASTEXITCODE
+git -C $CandidateWorktree diff --name-status f6caf1a $CandidateSha -- migrations/
 ```
 
 Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
@@ -240,7 +242,7 @@ $record | ConvertTo-Json -Depth 6
 Expected: `oldDeployExists: true`; sign-in task `Ready`, bundled `pwsh.exe`,
 arguments include `-IncludeKomgaRelay`, `Interactive`, `Limited`; supervisor
 task `null` (current state); API/worker command lines point at
-`deploy-2f1b209`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
+`deploy-f6caf1a`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
 sign-in task resolves the live root because no snapshot is pinned; after this
 runbook it resolves the newest pinned snapshot. Record the baseline counts:
 
@@ -701,7 +703,12 @@ The cutover above does not require the scheduled task. Without it, API/worker
 Owner design decision: the one periodic task does everything, including the
 start after sign-in; the separate sign-in task `MediaManager.UnattendedStartup`
 is not installed (leave `scripts/unattended-startup.ps1` working for manual
-use only). The supervisor manages web chat only when `WEB_CHAT_ORIGIN` is
+use only). If that legacy sign-in task still exists, remove it with
+`pwsh.exe -NoLogo -NoProfile -File .\scripts\unattended-startup.ps1 -Uninstall`
+or leave it: `unattended-startup.ps1` skips with a clear log line when the
+pause or manual-stop marker is set, and when the periodic
+`MediaManager.ServiceSupervision` task is installed, so the two tasks do not
+double-start. Manual `start.ps1` still starts services. The supervisor manages web chat only when `WEB_CHAT_ORIGIN` is
 configured and the pinned snapshot includes the web chat server; a web-chat
 crash loop backs off without blocking API/worker. The periodic task must be
 installed/updated in 5.4 before `-Resume`; do not resume cutover with a task
@@ -743,12 +750,12 @@ Task registration may require an elevated shell depending on host policy
 Pause/resume for the owner are the two root files `Pause Service Supervision.cmd`
 and `Resume Service Supervision.cmd`; they write/remove the durable shared
 `.runtime\service-supervision.pause` marker and are serialized with a running
-pass by the `ServiceSupervision` mutex. To quiet the existing sign-in task too,
-refresh it only with the same relay consent it already has (the live task uses
-`-IncludeKomgaRelay`): `pwsh.exe -NoLogo -NoProfile -File .\scripts\unattended-startup.ps1 -Install -IncludeKomgaRelay`
-(add `-WaitForVolumeSeconds`/`-StartupAttempts`/`-RetryDelaySeconds` if they
-differ from defaults). Re-installing without `-IncludeKomgaRelay` drops relay
-consent.
+pass by the `ServiceSupervision` mutex. Unattended sign-in startup respects the
+same pause marker and the durable manual-stop marker, and it defers when the
+periodic supervision task is installed. Remove the legacy sign-in task with
+`pwsh.exe -NoLogo -NoProfile -File .\scripts\unattended-startup.ps1 -Uninstall`
+if it is no longer wanted; do not refresh it with `-IncludeKomgaRelay` while the
+periodic task is active.
 
 ## 6. Proof it works `[LIVE-ONLY]`
 
@@ -964,29 +971,42 @@ even when the new start failed before launching anything. After
 `-StopManaged`, run `-CheckStart -DeploymentRoot $OldDeploy` (read-only) and
 require `Service supervision start check: Ready` before `-Run`.
 
-### 7.1 Code rollback to `deploy-2f1b209` (no database restore; 0122 needs 7.1.1)
+### 7.1 Code rollback to `deploy-f6caf1a` (no database restore; 0122 needs 7.1.1)
 
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
 script lacks `-StopManaged` and cannot update a task owned by another snapshot.
-The old `2f1b209` scripts predate web chat and **cannot stop a web-chat
-process**; you must stop it with the NEW snapshot's `$Supervisor -StopManaged`
-while supervision is paused, before pinning the old deployment. That command
-includes the verified web-chat role, then the check below proves nothing of
-ours still listens on port 3220 before `-PinDeployment -DeploymentRoot
-$OldDeploy` runs. Anything foreign on 3220 is preserved, never killed.
+The rollback target is `deploy-f6caf1a`; `deploy-fc7d810` and `deploy-2f1b209`
+are older fallback snapshots covered by the same steps below. Older rollback
+snapshots (`f6caf1a`, `fc7d810`, `2f1b209`) lack `-Scheduled` and the
+manual-stop marker, so `-Install -DeploymentRoot $OldDeploy` and scheduled
+handover refuse clearly: uninstall the periodic task with the NEW snapshot's
+`$Supervisor -Uninstall -DeploymentRoot $NewDeploy` while supervision is
+paused and before `-Resume` (do not leave a task pointing at the old
+snapshot). Older rollback snapshot notes: old `2f1b209` scripts predate web
+chat and **cannot stop a web-chat process**; you must stop it with the NEW snapshot's `$Supervisor -StopManaged`
+while supervision is paused, before
+pinning the old deployment. That command includes the verified web-chat role
+for every target, then the check below proves nothing of ours still listens
+on port 3220 before pinning `$OldDeploy` with `-PinDeployment` runs. Anything
+foreign on 3220 is preserved, never killed.
 Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
 `Paused` without starting anything. The periodic supervision task is **not
-required** for rollback. If the optional task was installed in 5.6, update it
-to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
-`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees, while
-supervision is still paused and before `-Resume`; the required rollback below
-does not depend on it. `-StopManaged` records the durable manual-stop marker,
+required** for rollback. If the optional task was installed in 5.6, remove it
+with the NEW snapshot's `$Supervisor -Uninstall -DeploymentRoot $NewDeploy`
+only after the owner agrees, while supervision is still paused and before
+`-Resume`; do not update it to an older snapshot (install refuses targets
+without `-Scheduled`/manual-stop support). The required rollback below does
+not depend on the task. `-StopManaged` records the durable manual-stop marker,
 so any scheduled pass that runs between `-Resume` and the manual `-Run` stays
 `Stopped` (a scheduled handover preserves `-Scheduled`) and cannot start old or
-new code; only the explicit manual `-Run` below clears the stop marker.
+new code; only the explicit manual `-Run` below clears the stop marker. When
+supervision is removed, the old snapshot runs only through the explicit manual
+`-Run` (using the new `$Supervisor` with `-DeploymentRoot $OldDeploy`) and the
+old snapshot's own `start.ps1`; do not re-register the periodic task until a
+newer snapshot with `-Scheduled` and manual-stop support is pinned.
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 2f1b209"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to f6caf1a"
 ```
 Pass condition: exit `0` and output `Service supervision pause: Paused` or
 `AlreadyPaused`.
