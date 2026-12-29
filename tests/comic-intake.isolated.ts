@@ -14,6 +14,7 @@ import { digest } from "../packages/core/state";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { strToU8, unzipSync, zipSync } from "fflate";
 
 const withTimeout = async <T>(p: Promise<T>, ms = 8000): Promise<T> =>
   Promise.race([
@@ -1327,7 +1328,17 @@ test("Y: The Last Man complete pack is selected automatically, downloads and imp
       await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [request]),
       1,
     );
-    const book = await generateBook({ ...title, id: "demo", generated: true }, 1);
+    const sample = unzipSync(await generateBook({ ...title, id: "demo", generated: true }, 1));
+    const samplePages = Object.entries(sample)
+      .filter(([name]) => /\.(?:jpe?g|png|webp)$/i.test(name))
+      .map(([, bytes]) => bytes);
+    const packFiles: Record<string, Uint8Array> = {};
+    for (let page = 0; page < 120; page++)
+      packFiles[String(page + 1).padStart(4, "0") + ".jpg"] = samplePages[page % samplePages.length]!;
+    packFiles["ComicInfo.xml"] = strToU8(
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>120</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+    );
+    const book = Buffer.from(zipSync(packFiles, { level: 0, mtime: new Date(2020, 0, 1) }));
     const sha = digest(book);
     const base = await realpath(await mkdtemp(join(tmpdir(), "mm-y-last-man-")));
     for (const dir of ["Downloads/Complete", "Downloads/Incomplete", "Processing", "Quarantine", "Library"])

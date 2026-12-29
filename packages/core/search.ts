@@ -1634,7 +1634,7 @@ export class Searches {
             "\": " +
             (droppedReason[code] ?? code) +
             (contentDetail ? " (" + contentDetail + ")" : "") +
-            ". Evaluating alternatives. Use /results " +
+            ". File held. Evaluating alternatives. Use /results " +
             s.request.slice(0, 8) +
             " or /retry " +
             s.request.slice(0, 8) +
