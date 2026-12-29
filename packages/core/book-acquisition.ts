@@ -786,6 +786,23 @@ function completeComicOffer(target: Target, release: Hit): BookOffer | undefined
     .filter(Boolean)
     .sort((a, b) => b.length - a.length);
   if (!aliases.some((alias) => series.startsWith(alias))) return;
+  const issueStart = cleaned.search(/#\s*\d/);
+  const residualSource = issueStart >= 0 ? cleaned.slice(0, issueStart) : cleaned;
+  const residual = normalize(
+    residualSource
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+      .replace(
+        /\b(?:tpb\s+)?(?:book|vol(?:ume)?|deluxe|tpb)\s*#?\d+\s*[-\u2013~\u2014]\s*(?:book|vol(?:ume)?)?\s*#?\d+.*$/i,
+        " ",
+      )
+      .replace(
+        /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|collects?|compendium|hardcover|extras?|bonus|edition|fan[- ]?made|digital|scan|scanned|cbz|cbr|zip|rar)\b/gi,
+        " ",
+      )
+      .replace(/\b(?:19|20)\d{2}\b/g, " ")
+      .replace(/\+.*$/, " "),
+  );
+  if (!aliases.includes(residual)) return;
   const requested = [...new Set(target.units)].filter(
     (unit) => Number.isSafeInteger(unit) && unit > 0,
   );
@@ -881,13 +898,14 @@ function completeComicOffer(target: Target, release: Hit): BookOffer | undefined
       return {
         plan: {
           ...base,
+          complete: false,
           volume: {
             number: 1,
             first: 1,
             last: workEnd,
             edition: "listing-edition-" + kind + "-1-" + last,
           },
-          collectionRank: 2,
+          collectionRank: 3,
         },
         unit: requested[0] as number,
       };

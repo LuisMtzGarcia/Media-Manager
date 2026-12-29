@@ -674,6 +674,14 @@ export class Searches {
         );
         const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
         if (completeOffer?.plan.complete) {
+          const identity = listingIdentity(current.release);
+          const requested = sortedUnits(s.requested ?? s.units);
+          if (
+            !identity ||
+            identity.series !== normalize(s.data.name) ||
+            !requested.every((unit) => identity.coverage.includes(unit))
+          )
+            return false;
           approvedKeys = [discoveryKey];
         } else if (single) {
           for (const other of rows) {

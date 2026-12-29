@@ -28,6 +28,55 @@ const fixture = JSON.parse(
 };
 const catalog = loadVerifiedEditionCatalogSync();
 
+test("wrong work with extra title words and incomplete part sets never auto-complete", () => {
+  const cases: Array<[string, number, string[]]> = [
+    ["The Boys", 2006, ["The Boys: Dear Becky #1-12 (2020) (Omnibus)"]],
+    ["Civil War", 2006, ["Civil War II #1-8 (2016) (Collection)"]],
+    ["Young Avengers", 2005, ["Young Avengers Presents #1-6 (2008) (TPB)"]],
+    ["Hawkeye", 2012, ["Hawkeye: Freefall #1-5 (2020) (TPB)"]],
+    ["Wolverine", 1982, ["Wolverine: Weapon X #1-16 (2009) (Omnibus)"]],
+  ];
+  for (const [name, year, listings] of cases) {
+    const title: Title = {
+      id: "comic:wrong-" + name,
+      name,
+      year,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+    };
+    const target: Target = { data: title, season: 1, units: [1] };
+    const hits: Hit[] = listings.map((listing, index) => ({
+      provider: "getcomics",
+      ref: "/other-comics/wrong-" + index + "/",
+      name: listing,
+      bytes: 1_000_000,
+    }));
+    const verdicts = decide(target, hits, catalog).map((v) => bookDecision(target, v, catalog));
+    const offer = bookOffer(target, hits[0]!, verdicts[0], false, catalog);
+    assert.equal(offer?.plan.complete === true, false, name);
+  }
+  const y: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const target: Target = { data: y, season: 1, units: [1, 2, 3] };
+  const partial: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-book-1-2/",
+    name: "Y \u2013 The Last Man \u2013 Book 1 \u2013 2 (2014-2015)",
+    bytes: 1_000_000,
+  };
+  const [verdict] = decide(target, [partial], catalog);
+  const offer = bookOffer(target, partial, verdict, false, catalog);
+  assert.notEqual(offer?.plan.complete, true);
+});
+
 for (const item of fixture.cases) {
   test(`saved listing replay: ${item.name}`, () => {
     const target: Target = {
