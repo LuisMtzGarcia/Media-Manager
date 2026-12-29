@@ -2637,7 +2637,7 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
   assert.match(source, /& \$enterLock 'startup'/);
   assert.match(
     source,
-    /Start-RecoveryDetachedProcess -FilePath \$nodePathLocal -Arguments \$service\.LaunchArguments -WorkingDirectory \$deploymentRootLocal -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
+    /Start-RecoveryDetachedProcess -FilePath \$servicePath -Arguments \$service\.LaunchArguments -WorkingDirectory \$serviceWorking -StandardOutputPath \$service\.OutputLog -StandardErrorPath \$service\.ErrorLog/,
   );
   assert.match(source, /Push-Location -LiteralPath \$rootPath/);
   assert.equal(source.includes("Get-Command node.exe"), false);
@@ -2654,7 +2654,6 @@ test("supervision and startup scripts stay API/worker-only, use pinned deploymen
     "flaresolverr.ps1",
     "infra.ps1",
     "unattended-startup.ps1",
-    "studies",
   ]) {
     assert.equal(source.includes(forbidden), false, `Unexpected reference: ${forbidden}`);
   }

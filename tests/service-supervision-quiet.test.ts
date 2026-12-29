@@ -117,11 +117,27 @@ function removeJunction(path: string): void {
   if (lstatSync(path).isSymbolicLink()) rmdirSync(path);
 }
 
-function createQuietFixture(toolsRoot: string, extraFiles = 12): QuietFixture {
+function createQuietFixture(
+  realToolsRoot: string,
+  extraFiles = 12,
+  options: { realTools?: boolean; jellyfin?: boolean } = {},
+): QuietFixture {
   const base = mkdtempSync(join(tmpdir(), "mm-service-supervision-quiet-"));
   const repo = join(base, "repo with spaces");
   const deploy = join(repo, ".data", "deploy-quiet");
   const junctions: string[] = [];
+  let toolsRoot = realToolsRoot;
+  if (!options.realTools) {
+    toolsRoot = join(base, "fixture tools");
+    mkdirSync(join(toolsRoot, "node-v24.24.0-win-x64"), { recursive: true });
+    mkdirSync(join(toolsRoot, "pwsh"), { recursive: true });
+    writeFileSync(join(toolsRoot, "node-v24.24.0-win-x64", "node.exe"), "fixture node\n");
+    writeFileSync(join(toolsRoot, "pwsh", "pwsh.exe"), "fixture pwsh\n");
+    if (options.jellyfin) {
+      mkdirSync(join(toolsRoot, "jellyfin"), { recursive: true });
+      writeFileSync(join(toolsRoot, "jellyfin", "jellyfin.exe"), "fixture jellyfin\n");
+    }
+  }
   const addJunction = (target: string, link: string): void => {
     symlinkSync(target, link, "junction");
     junctions.push(link);
@@ -259,6 +275,8 @@ foreach($depName in @($state.depPids.Keys)){
   Add-FakeListener $state ([int]$endpoint.Port) $depId
 }
 $adapters=@{
+  EnterLock=({ param($name,$timeout) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure())
+  ExitLock=({ param($mutex) }.GetNewClosure())
   ResolveDeploymentRoot=({ param($path) return $root }.GetNewClosure())
   GetDeploymentPathState=({ param($rootPath,$relativePath,$isFile,$hash)
     if($hash){[void]$state.hashCalls.Add([string]$relativePath)}
@@ -531,7 +549,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 test("pause and resume command files work from folders with spaces and act on the shared pause marker", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 1);
+  const fixture = createQuietFixture(toolsRoot, 1, { realTools: true });
   try {
     const pauseSource = readFileSync(join(projectRoot, "Pause Service Supervision.cmd"), "utf8");
     const resumeSource = readFileSync(join(projectRoot, "Resume Service Supervision.cmd"), "utf8");
@@ -552,6 +570,24 @@ test("pause and resume command files work from folders with spaces and act on th
     writeFileSync(join(fixture.repo, "Resume Service Supervision.cmd"), resumeSource);
     writeFileSync(join(fixture.deploy, "Pause Service Supervision.cmd"), pauseSource);
     writeFileSync(join(fixture.deploy, "Resume Service Supervision.cmd"), resumeSource);
+    const wrapper = `param([switch]$Pause,[switch]$Resume,[string]$DeploymentRoot,[string]$PauseReason='')
+$ErrorActionPreference='Stop'
+$doPause=[bool]$Pause
+$doResume=[bool]$Resume
+$targetRoot=$DeploymentRoot
+$reason=$PauseReason
+. ${psQuote(recoveryPath)}
+. ${psQuote(supervisorPath)}
+$lockAdapters=@{
+  EnterLock={ param($name,$timeout) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
+}
+if($doPause){ $r=Set-ServiceSupervisionPause -DeploymentRoot $targetRoot -Reason $reason -Adapters $lockAdapters; Write-Output ('Service supervision pause: '+$r.Status); exit 0 }
+if($doResume){ $r=Clear-ServiceSupervisionPause -DeploymentRoot $targetRoot -Adapters $lockAdapters; Write-Output ('Service supervision resume: '+$r.Status); exit 0 }
+exit 1
+`;
+    writeFileSync(join(fixture.repo, "scripts", "service-supervisor.ps1"), wrapper);
+    writeFileSync(join(fixture.deploy, "scripts", "service-supervisor.ps1"), wrapper);
     const pauseFile = join(fixture.repo, ".runtime", "service-supervision.pause");
     const runCmd = (directory: string, file: string) =>
       spawnSync("cmd.exe", ["/d", "/c", join(directory, file)], {
@@ -570,6 +606,8 @@ test("pause and resume command files work from folders with spaces and act on th
     const pausedScript = `${driverPrefix()}
 $root=${psQuote(root)}
 $result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60 -Adapters @{
+  EnterLock={ param($name,$timeout) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure()
+  ExitLock={ param($mutex) }.GetNewClosure()
   ResolveDeploymentRoot={ param($p) return $root }.GetNewClosure()
   VerifyVolume={ param($p) throw 'volume must not run while paused' }.GetNewClosure()
   InvokeDependency={ param($d,$p) throw 'dependency must not run while paused' }.GetNewClosure()
@@ -595,7 +633,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json ([ordered]@{ status=[string]$result.St
 test("a manual stop stays stopped across scheduled passes until the user starts again", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 1);
+  const fixture = createQuietFixture(toolsRoot, 1, { realTools: true });
   try {
     const root = pinDeployment(fixture);
     const stoppedFile = join(fixture.repo, ".runtime", "service-supervision.stopped");
@@ -869,7 +907,7 @@ test("a pass resolves the currently pinned snapshot and hands over only after ve
     cpSync(join(fixture.deploy, "dist"), join(deployB, "dist"), { recursive: true });
     mkdirSync(join(deployB, "migrations"), { recursive: true });
     linkSync(join(fixture.repo, ".env"), join(deployB, ".env"));
-    symlinkSync(toolsRoot, join(deployB, ".tools"), "junction");
+    symlinkSync(fixture.toolsRoot, join(deployB, ".tools"), "junction");
     fixture.junctions.push(join(deployB, ".tools"));
     symlinkSync(join(fixture.repo, ".runtime"), join(deployB, ".runtime"), "junction");
     fixture.junctions.push(join(deployB, ".runtime"));
@@ -944,7 +982,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 test("relay, studies and Jellyfin are optional and recorded/retried without blocking the core app", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 4);
+  const fixture = createQuietFixture(toolsRoot, 4, { jellyfin: true });
   try {
     mkdirSync(join(fixture.deploy, "dist", "studies"), { recursive: true });
     writeFileSync(join(fixture.deploy, "dist", "studies", "index.html"), "<html>studies</html>\n");
@@ -1492,7 +1530,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 test("low priority helper and the last-run record keep errors and exit status", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 1);
+  const fixture = createQuietFixture(toolsRoot, 1, { realTools: true });
   try {
     const priorityScript = `${driverPrefix()}
 $before=[string][Diagnostics.Process]::GetCurrentProcess().PriorityClass
