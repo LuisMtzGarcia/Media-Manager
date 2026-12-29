@@ -242,6 +242,25 @@ function markStructuralSide(candidates: Candidate[]) {
   }
 }
 
+function declaredVolumeNumber(releaseName: string | undefined) {
+  const text = releaseName ?? "";
+  if (declaredRanges(text).volumeRange) return undefined;
+  const match = text.match(
+    /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function leafVolumeNumber(path: string) {
+  const leaf = stripExt(leafSegment(path));
+  const match = leaf.match(/\b(?:vol(?:ume)?|book)\b\.?\s*#?0*(\d{1,4})(?!\d)/i);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 function releaseNameAllowsEditionNumber(
   releaseName: string | undefined,
   wholeRun: boolean,
@@ -777,7 +796,14 @@ export async function inspectComicContent(
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
-      const issue = parseIssueNumber(candidate.path);
+      const parsedIssue = parseIssueNumber(candidate.path);
+      const withoutBrackets = leaf.replace(/[\(\[][^)\]]*[\)\]]/g, " ").trim();
+      const issue =
+        parsedIssue !== undefined &&
+        (EXPLICIT_ISSUE_RE.test(leaf) ||
+          /(?:^|[\s._-])0*\d{1,4}$/.test(withoutBrackets))
+          ? parsedIssue
+          : undefined;
       const minimumForRun =
         COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
       const editionNumber =
@@ -789,14 +815,31 @@ export async function inspectComicContent(
         const missing = wanted.filter((unit) => unit !== issue);
         return reject("missing issues " + missing.join(", "), "issues");
       }
-      if ((VOLUME_RE.test(leaf) || /\btpb\b/i.test(leaf)) && !editionNumber) {
-        const missing = declared.volumeRange
-          ? Array.from(
-              { length: declared.volumeRange[1] - declared.volumeRange[0] + 1 },
-              (_, index) => declared.volumeRange![0] + index,
-            ).filter((volume) => volume !== 1)
-          : wanted.slice(1);
-        return reject("missing volume " + (missing.join(", ") || "2"), "edition");
+      if (!editionNumber) {
+        const leafVolume = leafVolumeNumber(candidate.path);
+        const declaredRange = declaredRanges(options.releaseName).volumeRange;
+        const declaredSingle = declaredVolumeNumber(options.releaseName);
+        if (declaredRange) {
+          const present = leafVolume ?? declaredRange[0];
+          const missing: number[] = [];
+          for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
+            if (volume !== present) missing.push(volume);
+          if (missing.length)
+            return reject("missing volume " + missing.join(", "), "edition");
+          if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
+            return reject("missing volume 2", "edition");
+        }
+        if (declaredSingle !== undefined && wanted.length > 1) {
+          const missing = wanted
+            .slice(1)
+            .slice(0, 20)
+            .map((_, index) => index + 2);
+          return reject("missing volume " + missing.join(", "), "edition");
+        }
+        if (leafVolume !== undefined && leafVolume >= 2)
+          return reject("missing volume 1", "edition");
+        // A wrapper folder/file name decides nothing beyond the release name;
+        // the page floor below still rejects a short book.
       }
     }
     const minimum = COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;

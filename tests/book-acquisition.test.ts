@@ -7444,3 +7444,114 @@ test("one real comic book with extras imports through check, normalize and bind 
       );
   }
 });
+
+test("wrapper folder and nested TPB/collection editions import through check, normalize and bind", async () => {
+  const page = await jpeg("#445566");
+  const shapes: Array<{ name: string; title: Title; units: number[]; releaseName: string; wrapper: string; pages: number }> = [
+    { name: "Mister Miracle TPB", title: { id: "comic:mm-wrap", name: "Mister Miracle", year: 2017, kind: "comic", aliases: [], finished: true, released: 12 }, units: Array.from({ length: 12 }, (_, i) => i + 1), releaseName: "Mister Miracle (TPB) (2017) #1-12", wrapper: "Mister Miracle (TPB) (2019)", pages: 320 },
+    { name: "Young Avengers Ultimate Collection", title: { id: "comic:ya-wrap", name: "Young Avengers", year: 2005, kind: "comic", aliases: ["Young Avengers Ultimate"], finished: true, released: 12 }, units: Array.from({ length: 12 }, (_, i) => i + 1), releaseName: "Young Avengers Ultimate Collection #1-12 (2005)", wrapper: "Young Avengers Ultimate Collection", pages: 350 },
+    { name: "30 Days of Night", title: { id: "comic:30-wrap", name: "30 Days of Night", year: 2002, kind: "comic", aliases: [], finished: true, released: 3 }, units: [1, 2, 3], releaseName: "30 Days of Night #1-3 (2002)", wrapper: "30 Days of Night", pages: 100 },
+    { name: "Hawkeye Saga Edition", title: { id: "comic:hawk-wrap", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true, released: 22 }, units: Array.from({ length: 22 }, (_, i) => i + 1), releaseName: "Hawkeye #1-22 (2012)", wrapper: "Hawkeye Saga Edition", pages: 500 },
+  ];
+  const pageFiles = (prefix: string, count: number) =>
+    Object.fromEntries(Array.from({ length: count }, (_, index) => [`${prefix}${String(index + 1).padStart(4, "0")}.jpg`, page])) as Record<string, Uint8Array>;
+  for (const shape of shapes) {
+    for (const kind of ["wrapper", "nested"] as const) {
+      const archive =
+        kind === "wrapper"
+          ? cbz(pageFiles(shape.wrapper + "/", shape.pages))
+          : cbz({ [shape.wrapper + ".cbz"]: cbz(pageFiles("", shape.pages)) });
+      const release: Hit = {
+        provider: "getcomics",
+        ref: `/dc/wrap-${shape.title.id.split(":")[1]}/`,
+        name: shape.releaseName,
+        issuer: "getcomics-uploader",
+        mirrors: ["direct:https://files.example.test/wrap.cbz"],
+        bytes: archive.length,
+      };
+      const target: Target = { data: shape.title, season: 1, units: shape.units };
+      const [decision] = decide(target, [release]);
+      const offer = bookOffer(target, release, decision);
+      assert.ok(offer, `${shape.name} ${kind} offer`);
+      const fixture = fakeBookState(shape.title, release as unknown as Record<string, unknown>, {
+        unit: shape.units[0]!,
+        units: shape.units,
+      });
+      const stored = new Map<string, Buffer>();
+      const { storage, published, quarantine } = virtualStorage(stored);
+      const http = async () =>
+        new Response(archive as unknown as BodyInit, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+        });
+      const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+      await withVirtualFs(stored, async () => {
+        assert.equal(
+          await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          "bound",
+          `${shape.name} ${kind}`,
+        );
+      });
+      assert.equal(quarantine.length, 0, `${shape.name} ${kind}`);
+      assert.equal(published.length, 1, `${shape.name} ${kind}`);
+      const normalized = stored.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+      const inspected = await inspectBook(normalized);
+      assert.equal(inspected.pages, shape.pages, `${shape.name} ${kind}`);
+    }
+  }
+  const uff: Title = { id: "comic:uff-wrap", name: "Ultimate Fantastic Four", year: 2004, kind: "comic", aliases: [], finished: true, released: 60 };
+  const uffUnits = Array.from({ length: 60 }, (_, i) => i + 1);
+  const volumeMembers = (skip?: number) => {
+    const members: Record<string, Buffer> = {};
+    for (let volume = 1; volume <= 11; volume++) {
+      if (volume === skip) continue;
+      members[`Ultimate Fantastic Four Vol. ${volume}.cbz`] = cbz(pageFiles("", 140));
+    }
+    return cbz(members);
+  };
+  const runUff = async (archive: Buffer, ok: boolean) => {
+    const release: Hit = {
+      provider: "getcomics",
+      ref: "/dc/uff-wrap/",
+      name: "Ultimate Fantastic Four Vol. 1-11 (2004)",
+      issuer: "getcomics-uploader",
+      mirrors: ["direct:https://files.example.test/uff.cbz"],
+      bytes: archive.length,
+    };
+    const target: Target = { data: uff, season: 1, units: uffUnits };
+    const [decision] = decide(target, [release]);
+    const offer = bookOffer(target, release, decision);
+    assert.ok(offer);
+    const fixture = fakeBookState(uff, release as unknown as Record<string, unknown>, {
+      unit: 1,
+      units: uffUnits,
+      volume: { edition: "listing-edition-vol-1-11", volume_number: 1, first_unit: 1, last_unit: 60 },
+    });
+    const stored = new Map<string, Buffer>();
+    const { storage, published } = virtualStorage(stored);
+    const http = async () =>
+      new Response(archive as unknown as BodyInit, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+      });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    await withVirtualFs(stored, async () => {
+      if (ok) {
+        assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "bound");
+      } else {
+        await assert.rejects(
+          acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          /CONTENT_INCOMPLETE/,
+        );
+      }
+    });
+    if (ok) {
+      const normalized = stored.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+      assert.equal((await inspectBook(normalized)).pages, 1540);
+    } else {
+      assert.equal(published.length, 0);
+    }
+  };
+  await runUff(volumeMembers(), true);
+  await runUff(volumeMembers(5), false);
+});
