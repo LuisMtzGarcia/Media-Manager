@@ -587,18 +587,23 @@ export class Searches {
       const current = rows.find((row) => row.key === discoveryKey);
       if (!current) return false;
       const requested = sortedUnits(s.requested ?? s.units);
+      const remaining = sortedUnits(s.units);
       const requestSeries = normalize(s.data.name);
       const requestYear = s.data.year;
       const chosen = await this.chosenListings(s.request, db);
       let approvedKeys: string[] = [];
       if (chosen.length) {
-        const matched: Array<{ key: string; coverage: number[] }> = [];
+        const matched: Array<{
+          key: string;
+          listingCoverage: number[];
+          planCoverage: number[];
+        }> = [];
         for (const entry of chosen) {
           const row = rows.find((candidate) => chosenListingMatches(candidate.release, entry));
           if (!row) return false;
           const offer =
-            bookOfferForUnits(s, row.release, row.decision, !!row.pack) ??
-            chosenPlan(s, row.release);
+            chosenPlan(s, row.release) ??
+            bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return false;
           const parsed = parseListingName({
             provider: row.release.provider,
@@ -607,18 +612,25 @@ export class Searches {
           });
           if (!parsed || parsed.kind === "invalid") return false;
           if (parsed.year !== requestYear || normalize(parsed.series) !== requestSeries) return false;
-          const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
-          if (!sameUnits(coverage, sortedUnits(listingUnits(parsed)))) return false;
-          if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return false;
+          const listingCoverage = sortedUnits(listingUnits(parsed));
+          if (!listingCoverage.length || !listingCoverage.every((unit) => requested.includes(unit)))
+            return false;
+          const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+          if (!planCoverage.length || !planCoverage.every((unit) => remaining.includes(unit)))
+            return false;
           if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
-          matched.push({ key: row.key, coverage });
+          matched.push({ key: row.key, listingCoverage, planCoverage });
         }
-        const covered: number[] = [];
+        const coveredListings: number[] = [];
+        const coveredPlan: number[] = [];
         for (const entry of matched) {
-          if (entry.coverage.some((unit) => covered.includes(unit))) return false;
-          covered.push(...entry.coverage);
+          if (entry.listingCoverage.some((unit) => coveredListings.includes(unit))) return false;
+          if (entry.planCoverage.some((unit) => coveredPlan.includes(unit))) return false;
+          coveredListings.push(...entry.listingCoverage);
+          coveredPlan.push(...entry.planCoverage);
         }
-        if (!sameUnits(sortedUnits(covered), requested)) return false;
+        if (!sameUnits(sortedUnits(coveredListings), requested)) return false;
+        if (!sameUnits(sortedUnits(coveredPlan), remaining)) return false;
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
       } else {
         const candidate = (row: (typeof rows)[number]) => {

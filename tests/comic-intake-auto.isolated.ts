@@ -2412,3 +2412,61 @@ test("budget-truncated title results ask instead of starting one visible run", a
     assert.match(question, /incomplete within the lookup budget/i);
   });
 });
+
+test("chosen listing with one issue already available approves only the missing issue", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1-2")]);
+    await consume(state, bot, new Set(["42"]));
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "existing-harbor",
+      { id: "existing-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values('existing-harbor',1,1,'available')",
+    );
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Harbor Signal #1 \u2013 2 (2024)", "/other-comics/harbor-signal-2024/"),
+      hit("Harbor Signal #1 \u2013 2 (2026)", "/other-comics/harbor-signal-2026/"),
+    ]);
+    await deliverReplies(state, bot);
+    const pick = botFor([msg(2, 42, "1")]);
+    await consume(state, pick.bot, new Set(["42"]));
+    assert.match(pick.sends[0]!.body, /Harbor Signal \(2026\) #1\u20132/);
+    const id = await requestId(state);
+    assert.ok(id);
+    const { searches, jobs } = searchFixture(state, [
+      hit("Harbor Signal #1 \u2013 2 (2026)", "/other-comics/harbor-signal-2026/"),
+    ]);
+    await searches.run(id);
+    assert.equal(jobs.length, 0);
+    const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.doesNotMatch(row.summary, /does not match the chosen listing|Automatic approval skipped/);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      1,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [id]),
+      1,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from acquisition_steps a join assets x on x.id=a.asset where a.request=$1 and x.unit=1",
+        [id],
+      ),
+      0,
+    );
+    const assets = (
+      await state.pool.query(
+        "select x.unit,x.state from assets x join requests r on r.title=x.title and r.season=x.season and x.unit=any(r.units) where r.id=$1 order by x.unit",
+        [id],
+      )
+    ).rows;
+    assert.deepEqual(assets, [
+      { unit: 1, state: "available" },
+      { unit: 2, state: "needs_source" },
+    ]);
+  });
+});
