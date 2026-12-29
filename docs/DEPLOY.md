@@ -605,7 +605,12 @@ komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
 `-Run` calls `Set-ServiceSupervisionProviderEnvironment` before starting
 dependencies/services, so the new worker inherits `PROWLARR_KEY` from
-`.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
+`.runtime\indexer\config.xml`; never substitute a direct `node` launch.
+Prowlarr and qBittorrent processes started from an older snapshot are adopted
+when their executable and command-line profile/data paths resolve to the same
+real files as the new snapshot's `.tools` and `.runtime` targets (path tokens
+are compared by fully resolved real path, not text); a different, missing or
+unresolvable profile/data folder is still refused. If any
 dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
 roll back using 7.0/7.1 (including `-StopManaged` to clear cooldown state so

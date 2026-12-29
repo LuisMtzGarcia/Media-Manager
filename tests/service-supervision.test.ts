@@ -2912,12 +2912,19 @@ test("real layout fixture aligns sign-in startup and supervisor on pinned snapsh
       "[Preferences]\n",
     );
     writeFileSync(join(fixture.repo, ".runtime", "qbittorrent", "password"), "fixture-secret-not-real\n");
+    const oldSnapshot = join(fixture.repo, ".data", "deploy-838f032");
+    mkdirSync(oldSnapshot, { recursive: true });
+    symlinkSync(join(fixture.repo, ".runtime"), join(oldSnapshot, ".runtime"), "junction");
+    fixture.junctions.push(join(oldSnapshot, ".runtime"));
+    symlinkSync(join(fixture.repo, ".tools"), join(oldSnapshot, ".tools"), "junction");
+    fixture.junctions.push(join(oldSnapshot, ".tools"));
 
     const unattendedPath = resolve(projectRoot, "scripts/unattended-startup.ps1");
     const probe = `${driverPrefix()}
 . ${psQuote(unattendedPath)}
 $repo=${psQuote(fixture.repo)}
 $deploy=${psQuote(fixture.deploy)}
+$oldSnapshot=${psQuote(oldSnapshot)}
 $canonicalRepo=Get-RecoveryCanonicalPath -Path $repo
 $canonicalDeploy=Get-RecoveryCanonicalPath -Path $deploy
 $canonicalRuntime=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.runtime')
@@ -2946,7 +2953,9 @@ $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $canonicalDeploy
 $prowlarrFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
 $qbitFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
 $prowlarrExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\Prowlarr\\Prowlarr.Console.exe')
-$prowlarrProcess=[pscustomobject]@{ Id=701; Path=$prowlarrExe; CommandLine=('"'+$prowlarrExe+'" -nobrowser -data="'+$prowlarrFolder+'"') }
+$oldProwlarrExe=Join-Path $oldSnapshot '.tools\\Prowlarr\\Prowlarr.Console.exe'
+$oldProwlarrFolder=Join-Path $oldSnapshot '.runtime\\indexer'
+$prowlarrProcess=[pscustomobject]@{ Id=701; Path=$oldProwlarrExe; CommandLine=('"'+$oldProwlarrExe+'" -nobrowser -data="'+$oldProwlarrFolder+'"') }
 [IO.File]::WriteAllText((Join-Path $prowlarrFolder 'profile.pid'),'701'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $prowlarrAdapters=@{
   GetListeners={ param($port) if([int]$port -eq 9696){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=9696; OwningProcess=701 }) }; return @() }.GetNewClosure()
@@ -2958,7 +2967,9 @@ $prowlarrAdapters=@{
 }
 $prowlarrResult=Invoke-RecoveryProwlarrDependency -RepositoryRoot $canonicalDeploy -Adapters $prowlarrAdapters
 $qbitExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\qbittorrent.exe')
-$qbitProcess=[pscustomobject]@{ Id=702; Path=$qbitExe; CommandLine=('"'+$qbitExe+'" --profile="'+$qbitFolder+'" --no-splash --confirm-legal-notice') }
+$oldQbitExe=Join-Path $oldSnapshot '.tools\\qbittorrent.exe'
+$oldQbitFolder=Join-Path $oldSnapshot '.runtime\\qbittorrent'
+$qbitProcess=[pscustomobject]@{ Id=702; Path=$oldQbitExe; CommandLine=('"'+$oldQbitExe+'" --profile="'+$oldQbitFolder+'" --no-splash --confirm-legal-notice') }
 [IO.File]::WriteAllText((Join-Path $qbitFolder 'qbittorrent.pid'),'702'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $qbitAdapters=@{
   ResolveQbittorrentExecutable={ return $qbitExe }.GetNewClosure()
