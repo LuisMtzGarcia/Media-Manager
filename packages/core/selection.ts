@@ -2,7 +2,7 @@ import { digest } from "./state";
 import { catalog, normalize, type Title } from "./catalog";
 import {
   canonicalBookFile,
-  isMangaNonComic,
+  isMangaNonComicForTitle,
   packChapters,
   parseMangaFile,
   parseMangaRelease,
@@ -369,6 +369,25 @@ export type MangaHitEvidence = {
   whole?: MangaWholeEdition;
 };
 
+function ownedMangaUnits(target: Target) {
+  const owned = new Set<number>(
+    (target.availableUnits ?? []).filter(
+      (unit) => Number.isSafeInteger(unit) && unit > 0 && unit <= 100000,
+    ),
+  );
+  if (Array.isArray(target.requested)) {
+    for (const unit of target.requested)
+      if (
+        Number.isSafeInteger(unit) &&
+        unit > 0 &&
+        unit <= 100000 &&
+        !target.units.includes(unit)
+      )
+        owned.add(unit);
+  }
+  return [...owned];
+}
+
 export function mangaFileEvidence(
   target: Target,
   h: Hit,
@@ -393,7 +412,10 @@ export function mangaFileEvidence(
   }
   const editions = eligibleMangaEditions(target.editions, mangaDay());
   if (target.mangaCollection && files.length && !editions.size) {
-    const whole = wholeMangaEdition(t, h, { siblingNames: siblingNames ?? [] });
+    const whole = wholeMangaEdition(t, h, {
+      siblingNames: siblingNames ?? [],
+      ownedUnits: ownedMangaUnits(target),
+    });
     if (whole) return { candidates, unresolved, bonus, whole };
   }
   const hitKey = fingerprint(h);
@@ -640,7 +662,10 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
   const whole =
     t.kind === "manga" && target.mangaCollection && title
-      ? wholeMangaEdition(t, h, { siblingNames: siblingNames ?? [] })
+      ? wholeMangaEdition(t, h, {
+          siblingNames: siblingNames ?? [],
+          ownedUnits: ownedMangaUnits(target),
+        })
       : undefined;
   const qualityInfo = qualityDetails(h, t, target.edition);
   const audioPreference =
@@ -727,7 +752,8 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
         }
       }
     }
-    if (t.kind === "manga" && isMangaNonComic(name)) bad("special or unrelated edition");
+    if (t.kind === "manga" && isMangaNonComicForTitle(t, name))
+      bad("special or unrelated edition");
     if (
       /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
         name,
