@@ -108,6 +108,7 @@ interface QuietFixture {
   repo: string;
   deploy: string;
   toolsRoot: string;
+  junctions: string[];
   cleanup(): void;
 }
 
@@ -162,18 +163,20 @@ function createQuietFixture(toolsRoot: string, extraFiles = 12): QuietFixture {
   addJunction(toolsRoot, join(repo, ".tools"));
   addJunction(toolsRoot, join(deploy, ".tools"));
   addJunction(join(repo, ".runtime"), join(deploy, ".runtime"));
-  return {
+  const fixture: QuietFixture = {
     base,
     repo,
     deploy,
     toolsRoot,
+    junctions,
     cleanup(): void {
-      for (const junction of [...junctions].reverse()) removeJunction(junction);
+      for (const junction of [...fixture.junctions].reverse()) removeJunction(junction);
       try {
         rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       } catch {}
     },
   };
+  return fixture;
 }
 
 function pinDeployment(fixture: QuietFixture): string {
@@ -225,6 +228,7 @@ $state=@{
   failFastProbes=@()
   fastProbeCalls=(New-Object System.Collections.ArrayList)
   identityOverrides=@{}
+  bootUptimeMs=[int64][Environment]::TickCount64
 }
 function Add-FakeProcess {
   param($state,[int]$id,[string]$path,[string]$commandLine,[string]$tick)
@@ -276,6 +280,7 @@ $adapters=@{
   }.GetNewClosure())
   Log=({ param($message) [void]$state.logs.Add([string]$message) }.GetNewClosure())
   NowUnixSeconds=({ return [int64]$state.now }.GetNewClosure())
+  GetBootUptimeMilliseconds=({ return [int64]$state.bootUptimeMs }.GetNewClosure())
   Sleep=({ param($milliseconds) }.GetNewClosure())
   TestApi=({ param($url) return [bool]$state.apiProbe }.GetNewClosure())
   TestFastProbe=({ param($probeName,$probeConfig)
@@ -367,7 +372,7 @@ function Run-Cycle {
     $outcome.fast=[bool](Get-RecoveryField $result 'Fast')
     $services=@()
     foreach($svc in @($result.Services)){
-      $services+=[ordered]@{ name=[string]$svc.Name; status=[string]$svc.Status; pid=$svc.ProcessId; started=[bool]$svc.Started; healthy=[bool]$svc.Healthy; error=$(if($null -eq $svc.Error){$null}else{[string]$svc.Error}) }
+      $services+=[ordered]@{ name=[string]$svc.Name; status=[string]$svc.Status; pid=$svc.ProcessId; started=[bool]$svc.Started; healthy=[bool]$svc.Healthy; cooldownUntil=$svc.CooldownUntilEpochSeconds; error=$(if($null -eq $svc.Error){$null}else{[string]$svc.Error}) }
     }
     $outcome.services=$services
   }catch{
@@ -865,7 +870,9 @@ test("a pass resolves the currently pinned snapshot and hands over only after ve
     mkdirSync(join(deployB, "migrations"), { recursive: true });
     linkSync(join(fixture.repo, ".env"), join(deployB, ".env"));
     symlinkSync(toolsRoot, join(deployB, ".tools"), "junction");
+    fixture.junctions.push(join(deployB, ".tools"));
     symlinkSync(join(fixture.repo, ".runtime"), join(deployB, ".runtime"), "junction");
+    fixture.junctions.push(join(deployB, ".runtime"));
     const atomics = new Int32Array(new SharedArrayBuffer(4));
     Atomics.wait(atomics, 0, 0, 1100);
     const rootB = pinDeployment({ ...fixture, deploy: deployB });
@@ -1252,6 +1259,55 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
       raw.rejectedSummary.actions.some((action) => action.startsWith("stop:") || action.startsWith("start:")),
       false,
     );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("early-boot failures keep the base retry interval instead of backing off to 30 minutes", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 2);
+  try {
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$adapters['GetDependencies']={ param($rootPath) return @([pscustomobject]@{Name='postgres';Order=10;Required=$true}) }.GetNewClosure()
+$state.failDependencies=@('postgres')
+$state.bootUptimeMs=60000
+$state.now=1000
+$first=Run-Cycle
+$state.now=1120
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$second=Run-Cycle
+$state.now=1240
+$state.bootUptimeMs=700000
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$third=Run-Cycle
+$out=[ordered]@{ first=$first; second=$second; third=$third }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      first: { ok: boolean; status: string | null; services: { name: string; status: string; cooldownUntil: number | null }[] };
+      second: { ok: boolean; services: { name: string; status: string; cooldownUntil: number | null }[] };
+      third: { ok: boolean; services: { name: string; status: string; cooldownUntil: number | null }[] };
+    }>(script);
+    const firstPg = raw.first.services.find((service) => service.name === "postgres");
+    assert.equal(firstPg?.status, "Failed");
+    assert.equal(firstPg?.cooldownUntil, 1120, "first failure at boot waits one base interval");
+    const secondPg = raw.second.services.find((service) => service.name === "postgres");
+    assert.equal(secondPg?.status, "Failed");
+    assert.equal(secondPg?.cooldownUntil, 1240, "second early-boot retry still waits one base interval");
+    const thirdPg = raw.third.services.find((service) => service.name === "postgres");
+    assert.equal(thirdPg?.status, "Failed");
+    assert.equal(thirdPg?.cooldownUntil, 1720, "after the 10-minute boot window normal backoff resumes");
   } finally {
     fixture.cleanup();
   }

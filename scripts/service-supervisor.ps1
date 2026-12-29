@@ -459,6 +459,10 @@ function Get-ServiceSupervisionUtcUnixSeconds {
     return [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 }
 
+function Get-ServiceSupervisionBootUptimeMilliseconds {
+    try{return [int64][Environment]::TickCount64}catch{return [int64]0}
+}
+
 function Get-ServiceSupervisionEnsureRuntimeAdapter {
     param([hashtable]$Adapters)
     return Get-RecoveryAdapter $Adapters 'EnsureRuntime' {
@@ -2500,6 +2504,9 @@ function Invoke-ServiceSupervision {
             $definitions=@($definitions)+@($optionalDefinitions)
             $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
             $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
+            $getBootUptime=Get-RecoveryAdapter $Adapters 'GetBootUptimeMilliseconds' ${function:Get-ServiceSupervisionBootUptimeMilliseconds}
+            $earlyBoot=$false
+            try{$earlyBoot=([int64](& $getBootUptime) -lt 600000)}catch{$earlyBoot=$false}
             $results=New-Object System.Collections.ArrayList
             $stateChanged=$false
             $anyFailure=$false
@@ -2598,6 +2605,7 @@ function Invoke-ServiceSupervision {
                     $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
                     $failures=[int]$dependencyState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $dependencyState.failures=$failures
                     $dependencyState.nextAttemptEpochSeconds=$until
@@ -2786,6 +2794,7 @@ function Invoke-ServiceSupervision {
                     }
                     $failures=[int]$serviceState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $serviceState.failures=$failures
                     $serviceState.nextAttemptEpochSeconds=$until
@@ -2908,6 +2917,7 @@ function Invoke-ServiceSupervision {
                     $errorMessage=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
                     $failures=[int]$serviceState.failures+1
                     $backoff=Get-ServiceSupervisionBackoffSeconds -Failures $failures -BaseCooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds
+                    if($earlyBoot){$backoff=[int]$CooldownSeconds}
                     $until=[int64]$nowSeconds+[int64]$backoff
                     $serviceState.failures=$failures
                     $serviceState.nextAttemptEpochSeconds=$until
