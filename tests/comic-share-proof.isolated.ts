@@ -814,3 +814,93 @@ test("all three real Y: The Last Man releases start in order and stop with a pla
     );
   });
 });
+
+test("another run evidence blocks yearless or later edition auto-start and prefers the dated right run", async () => {
+  const bound = (jobs: Job[]): Transport => ({
+    async transfer(job) {
+      jobs.push(job);
+      return "bound";
+    },
+    async stop() {},
+  });
+  const run = async (
+    state: State,
+    title: Title,
+    units: number[],
+    hits: ReturnType<typeof listing>[],
+  ) => {
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, units);
+    const jobs: Job[] = [];
+    const engine = new Searches(state, bound(jobs), discoveryFor(hits), async () => []);
+    await engine.run(request);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0] as { phase: string; summary: string };
+    const accepted = (
+      await state.pool.query(
+        "select release->>'name' as name from discoveries where request=$1 and accepted",
+        [request],
+      )
+    ).rows as { name: string }[];
+    return { row, accepted, jobs };
+  };
+  const hawkeye = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic" as const,
+    aliases: [],
+    finished: true,
+    released: 22,
+  };
+  await withSchema(async (state) => {
+    const result = await run(state, hawkeye, [1, 2, 3], [
+      listing("Hawkeye #1-22 (2012-2015)", "/other-comics/hawkeye-2012/"),
+      listing("Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"),
+      listing("Hawkeye #1-22", "/other-comics/hawkeye-yearless/"),
+    ]);
+    assert.equal(result.row.phase, "transferring");
+    assert.equal(result.accepted.length, 1);
+    assert.equal(result.accepted[0]?.name, "Hawkeye #1-22 (2012-2015)");
+  });
+  await withSchema(async (state) => {
+    const result = await run(state, hawkeye, [1, 2, 3], [
+      listing("Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"),
+      listing("Hawkeye #1-22", "/other-comics/hawkeye-yearless/"),
+    ]);
+    assert.equal(result.row.phase, "review");
+    assert.equal(result.accepted.length, 0);
+    assert.match(result.row.summary, /Automatic approval skipped/);
+  });
+  await withSchema(async (state) => {
+    const vader = {
+      id: "comic:darth-vader-2015",
+      name: "Darth Vader",
+      year: 2015,
+      kind: "comic" as const,
+      aliases: [],
+      finished: true,
+      released: 25,
+    };
+    const result = await run(state, vader, [1, 2, 3], [
+      listing("Darth Vader Omnibus (2025)", "/other-comics/vader-omnibus/"),
+      listing("Darth Vader #1-25 (2020)", "/other-comics/vader-2020/"),
+    ]);
+    assert.equal(result.row.phase, "review");
+    assert.equal(result.accepted.length, 0);
+  });
+  await withSchema(async (state) => {
+    const result = await run(state, yTitle, [1, 2, 3], [
+      listing("Y – The Last Man Omnibus (Fan Made)", "/other-comics/y-omnibus-noyear/"),
+      listing("Y – The Last Man – Book 1 – 5 (2014-2015)", "/other-comics/y-books/"),
+      listing(
+        "Y – The Last Man #1 – 60 + TPB Vol. 1 – 10 + Extras (2003-2008)",
+        "/other-comics/y-pack/",
+      ),
+    ]);
+    assert.equal(result.row.phase, "transferring");
+    assert.equal(result.accepted.length, 1);
+    assert.match(result.accepted[0]?.name ?? "", /Omnibus \(Fan Made\)/);
+  });
+});

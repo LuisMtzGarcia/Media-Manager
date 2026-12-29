@@ -661,7 +661,10 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
     episodic = !!(t.kind === "anime" || t.kind === "tv");
   const series = normalize(name);
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
-  const comicFit = t.kind === "comic" && !h.grant ? comicListingFit(t, h, units) : undefined;
+  const comicFit =
+    t.kind === "comic" && !h.grant
+      ? comicListingFit(t, h, units, { otherListings: siblingNames ?? [] })
+      : undefined;
   const whole =
     t.kind === "manga" && target.mangaCollection && title
       ? wholeMangaEdition(t, h, {

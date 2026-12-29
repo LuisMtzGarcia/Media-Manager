@@ -526,6 +526,10 @@ function canonicalComicSeries(raw: string, keepEdition = false) {
     .trim();
   return normalize(s);
 }
+export type ComicListingFitContext = {
+  otherListings?: ReadonlyArray<string | { name: string }>;
+  otherRunYears?: number[];
+};
 export type ComicListingFit = {
   parsed: ParsedListing;
   seriesKey: string;
@@ -542,6 +546,9 @@ export type ComicListingFit = {
   single?: number;
   covered: number[];
   full: boolean;
+  ambiguousRun: boolean;
+  datedRightRun: boolean;
+  autoSafe: boolean;
 };
 // ONE answer for a comic listing: is it this work, is its year this run, and
 // what requested issues does it cover? Used by selection, offers, workConflict
@@ -550,6 +557,7 @@ export function comicListingFit(
   title: Title,
   hit: IntakeHit,
   requestedUnits: number[],
+  context?: ComicListingFitContext,
 ): ComicListingFit {
   const parsed = parseListingName(hit);
   const raw = cleanText(hit.name);
@@ -720,6 +728,38 @@ export function comicListingFit(
       covered = requested.slice();
     }
   }
+  let ambiguousRun = multipleComicRuns(title);
+  if (!ambiguousRun && context?.otherRunYears?.some((otherYear) => otherYear !== title.year))
+    ambiguousRun = true;
+  if (!ambiguousRun && context?.otherListings?.length) {
+    for (const entry of context.otherListings) {
+      const otherName = typeof entry === "string" ? entry : entry?.name;
+      if (typeof otherName !== "string" || !otherName.trim() || otherName === raw) continue;
+      const otherFit = comicListingFit(
+        title,
+        { provider: hit.provider, ref: hit.ref, name: otherName },
+        requested,
+      );
+      if (
+        otherFit.workMatch &&
+        otherFit.seriesKey === seriesKey &&
+        (otherFit.range || otherFit.single !== undefined) &&
+        otherFit.year !== undefined &&
+        otherFit.year !== title.year &&
+        !otherFit.yearOk
+      ) {
+        ambiguousRun = true;
+        break;
+      }
+    }
+  }
+  const datedRightRun =
+    year !== undefined && (year === title.year || ongoingComicTitle(title, year));
+  const autoSafe =
+    workMatch &&
+    yearOk &&
+    full &&
+    (!ambiguousRun || (datedRightRun && !(editionLike && year !== title.year)));
   return {
     parsed: parsed ?? {
       provider: hit.provider,
@@ -744,6 +784,9 @@ export function comicListingFit(
     ...(single !== undefined ? { single } : {}),
     covered,
     full,
+    ambiguousRun,
+    datedRightRun,
+    autoSafe,
   };
 }
 export function formatIssues(units: number[]) {
