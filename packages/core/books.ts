@@ -11,7 +11,7 @@ export const BOOK_MIB = 1024 ** 2;
 // bound memory while inspecting archives; total expansion is capped at 50x the
 // compressed size with a 64 MiB floor, so multi-GB ordinary books still pass.
 export const BOOK_LIMIT = {
-  maxEntries: 2000,
+  maxEntries: 6000,
   maxEntryBytes: 16 * BOOK_MIB,
   maxXmlChars: 65536,
   maxXmlBytes: 256 * 1024,

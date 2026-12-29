@@ -1083,3 +1083,16 @@ test(
     assert.equal((await inspectBook(normalized)).pages, 4);
   },
 );
+
+test("a 2,200-page long run normalizes and inspects through the raised entry limit", async () => {
+  const page = await jpeg("#102030");
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 2200; index++)
+    files[String(index).padStart(4, "0") + ".jpg"] = page;
+  files["ComicInfo.xml"] = comicInfo(absolute.name, 25, absolute.year, 2200, "en");
+  const source = cbz(files);
+  const normalized = await normalizeBook(source, absolute, 25, true);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.pages, 2200);
+  assert.equal(inspected.info.Number, 25);
+});

@@ -107,7 +107,7 @@ function benignEntry(parts: string[]) {
     base === "thumbs.db" ||
     base === "zwater.jpg" ||
     base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv)$/.test(base)
+    /\.(?:nfo|txt|url|ion|sfv|pdf|epub|html?|docx?)$/.test(base)
   );
 }
 
@@ -129,7 +129,7 @@ function validEntryPart(part: string, benign: boolean) {
   );
 }
 
-const MAX_NESTED_ARCHIVE_BYTES = 512 * 1024 ** 2;
+const MAX_NESTED_ARCHIVE_BYTES = 2 * 1024 ** 3;
 
 async function readArchive(
   data: Buffer,

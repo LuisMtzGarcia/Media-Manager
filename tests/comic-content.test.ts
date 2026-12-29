@@ -344,3 +344,51 @@ test("oddly named unknown members are guessed by order only when the count match
   assert.equal(accepted.ok, true, accepted.reason);
   assert.deepEqual(accepted.issues, [1, 2, 3]);
 });
+
+test("one top folder named with an issue range is read as a range", async () => {
+  const folderPages: Record<string, Uint8Array> = {};
+  for (let pageNumber = 1; pageNumber <= 900; pageNumber++)
+    folderPages[`Y - The Last Man #1-60 (2002-2008)/${String(pageNumber).padStart(4, "0")}.jpg`] = strToU8("p" + pageNumber);
+  const archive = zip(folderPages);
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(archive, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man #1-60 (2002-2008)",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.completeByEdition, true);
+
+  const bareFolder: Record<string, Uint8Array> = {};
+  for (let pageNumber = 1; pageNumber <= 900; pageNumber++)
+    bareFolder[`Y The Last Man 001-060/${String(pageNumber).padStart(4, "0")}.jpg`] = strToU8("p" + pageNumber);
+  const bare = await inspectComicContent(zip(bareFolder), title, { units: wanted });
+  assert.equal(bare.ok, true, bare.reason);
+});
+
+test("a top folder stating a range too short for the wanted run is refused", async () => {
+  const folderPages: Record<string, Uint8Array> = {};
+  for (let pageNumber = 1; pageNumber <= 400; pageNumber++)
+    folderPages[`Y - The Last Man #1-20 (2002)/${String(pageNumber).padStart(4, "0")}.jpg`] = strToU8("p" + pageNumber);
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(zip(folderPages), title, { units: wanted });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing issues 21/);
+});
+
+test("document side files in Extras are ignored while executables remain refused", async () => {
+  const archive = pack({
+    "Y #1.cbz": issueCbz(1),
+    "Y #2.cbz": issueCbz(2),
+    "Y #3.cbz": issueCbz(3),
+    "Extras/notes.pdf": strToU8("%PDF-1.4"),
+    "Extras/bonus.epub": strToU8("epub"),
+    "Extras/page.html": strToU8("<html></html>"),
+    "Extras/readme.doc": strToU8("doc"),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "issues");
+  const unsafe = pack({ "Y #1.cbz": issueCbz(1), "Extras/run.exe": strToU8("MZ") });
+  await assert.rejects(inspectComicContent(unsafe, title, { units: [1] }), /UNSAFE_ARCHIVE/);
+});

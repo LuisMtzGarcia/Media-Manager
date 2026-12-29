@@ -20,7 +20,7 @@ export const COMIC_CONTENT_MIN_ISSUE_PAGES = 2;
 // #1-60 is about 1,300-1,500 pages, well above the 900-page floor.
 export const COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE = 15;
 
-const MAX_NESTED_ARCHIVE_BYTES = 512 * 1024 ** 2;
+const MAX_NESTED_ARCHIVE_BYTES = 2 * 1024 ** 3;
 const MAX_DEPTH = 2;
 
 export type ComicContentIssue = {
@@ -75,7 +75,7 @@ function benignEntry(parts: string[]) {
     base === "thumbs.db" ||
     base === "zwater.jpg" ||
     base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv|xml)$/.test(base)
+    /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?)$/.test(base)
   );
 }
 
@@ -325,6 +325,31 @@ function parseIssueNumber(name: string): number | undefined {
   return undefined;
 }
 
+function parseIssueRange(name: string): [number, number] | undefined {
+  const leaf = stripExt(leafSegment(name));
+  const explicit =
+    leaf.match(/#\s*0*(\d{1,4})\s*[-\u2013\u2014~]\s*#?0*(\d{1,4})(?!\d)/) ??
+    leaf.match(/\b(?:issues?|chapters?)\s*#?0*(\d{1,4})\s*[-\u2013\u2014~]\s*#?0*(\d{1,4})(?!\d)/i);
+  if (explicit) {
+    const first = Number(explicit[1]);
+    const last = Number(explicit[2]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first)
+      return [first, last];
+  }
+  for (const match of leaf.matchAll(
+    /(?<![\p{L}\p{N}#])0*(\d{1,3})\s*[-\u2013\u2014~]\s*0*(\d{1,3})(?![\p{L}\p{N}])/gu,
+  )) {
+    const before = leaf.slice(0, match.index ?? 0);
+    if (/\b(?:book|vol(?:ume)?|tpb|trade\s*paperbacks?|deluxe|omnibus|compendium)\b[^\d]{0,14}$/i.test(before))
+      continue;
+    const first = Number(match[1]);
+    const last = Number(match[2]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first)
+      return [first, last];
+  }
+  return undefined;
+}
+
 function parseVolumeFromText(name: string): number | undefined {
   const text = stripExt(name);
   const match = text.match(VOLUME_RE);
@@ -522,6 +547,25 @@ export async function inspectComicContent(
     const info = candidate.info;
     const titleOk = infoMatchesTitle(title, info);
     if (titleOk === false) return reject("different work", wanted.length > 1 ? "edition" : "single");
+    const folderRange = candidate.path ? parseIssueRange(candidate.path) : undefined;
+    if (folderRange) {
+      const [first, last] = folderRange;
+      const missing = wanted.filter((unit) => unit < first || unit > last);
+      if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
+      const span = last - first + 1;
+      const minimum =
+        COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * Math.max(wanted.length, span);
+      if (candidate.pages < minimum) return reject("tiny page count", "edition");
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: candidate.pages,
+        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        volumes: [1],
+      };
+    }
     if (wanted.length === 1) {
       if (info && Number.isSafeInteger(info.Number) && info.Number !== wanted[0])
         return reject("wrong issue", "single");
@@ -575,6 +619,7 @@ export async function inspectComicContent(
   type Classified =
     | { kind: "extra"; candidate: Candidate }
     | { kind: "issue"; candidate: Candidate; unit: number; path: string }
+    | { kind: "range"; candidate: Candidate; first: number; last: number }
     | { kind: "volume"; candidate: Candidate; volume: number }
     | { kind: "unknown"; candidate: Candidate };
 
@@ -589,6 +634,16 @@ export async function inspectComicContent(
     const infoTitle = infoMatchesTitle(title, info);
     if (infoTitle === false) return reject("different work", "issues");
     const leaf = stripExt(leafSegment(name));
+    const issueRange = parseIssueRange(leaf);
+    if (issueRange) {
+      classified.push({
+        kind: "range",
+        candidate,
+        first: issueRange[0],
+        last: issueRange[1],
+      });
+      continue;
+    }
     const collectedMarker = COLLECTED_RE.test(leaf);
     const numberedVolume = VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf);
     if (collectedMarker || numberedVolume) {
@@ -646,6 +701,37 @@ export async function inspectComicContent(
       };
     }
     missingIssues = "missing issues " + missing.join(", ");
+  }
+
+  const rangeEntries = classified.filter(
+    (entry): entry is Extract<Classified, { kind: "range" }> => entry.kind === "range",
+  );
+  let missingRange: string | undefined;
+  if (rangeEntries.length) {
+    const covered = new Set<number>();
+    for (const entry of rangeEntries)
+      for (let unit = entry.first; unit <= entry.last; unit++) covered.add(unit);
+    const missing = requiredIssues.filter((unit) => !covered.has(unit));
+    if (!missing.length) {
+      const totalPages = rangeEntries.reduce((sum, entry) => sum + entry.candidate.pages, 0);
+      const minimum =
+        COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * Math.max(wanted.length, covered.size);
+      if (totalPages < minimum) return reject("tiny page count", "edition");
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: totalPages,
+        candidates: rangeEntries.map((entry, index) => ({
+          unit: index + 1,
+          path: entry.candidate.path,
+          pages: entry.candidate.pages,
+        })),
+        volumes: [1],
+      };
+    }
+    missingRange = "missing issues " + missing.join(", ");
   }
 
   const volumeEntries = classified.filter(
@@ -737,6 +823,7 @@ export async function inspectComicContent(
     };
   }
 
+  if (missingRange) return reject(missingRange, "issues");
   if (missingIssues) return reject(missingIssues, "issues");
 
   const unknowns = classified.filter(
