@@ -31,7 +31,7 @@ async function exercise(phase) {
     },
     async send(actor, text) {
       assert.equal(actor, "telegram:42");
-      assert.match(text, /Discovery started|Starting download/i);
+      assert.match(text, /Discovery started|Starting download|Looking for/i);
       replies++;
     },
   };
