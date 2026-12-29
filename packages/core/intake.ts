@@ -530,7 +530,7 @@ export async function bind(
   await state.tx(async (db) => {
     if (approval) {
       const gate = await db.query(
-        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt,d.decision from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision>=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
+        "select s.request,r.title,r.season,r.units,d.pack,d.release,d.attempt from searches s join discoveries d on s.request=d.request join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.revision>=$2 and (s.enabled or d.accepted) and s.phase not in ('cancelled','expired','complete','processing') and s.expires>now() and r.actor=$4 and d.key=$3 and d.attempt=s.attempt and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6)) and t.data->>'kind'=$5 and ($7::text is null or d.release->>'infoHash'=$7) for update of s,d",
         [
           approval.request,
           approval.revision,
@@ -551,13 +551,21 @@ export async function bind(
       )
         throw Error("SEARCH_CHANGED");
       if (whole) {
-        const planned = consent.decision?.wholeEdition as
+        const decision = (
+          await db.query("select decision from discoveries where request=$1 and key=$2", [
+            approval.request,
+            approval.key,
+          ])
+        ).rows[0]?.decision as
           | {
-              id?: unknown;
-              volumes?: unknown;
-              files?: { volume?: unknown; file?: unknown }[];
+              wholeEdition?: {
+                id?: unknown;
+                volumes?: unknown;
+                files?: { volume?: unknown; file?: unknown }[];
+              };
             }
           | undefined;
+        const planned = decision?.wholeEdition;
         const matched = planned?.files?.find(
           (entry) =>
             entry.volume === whole.volume &&
