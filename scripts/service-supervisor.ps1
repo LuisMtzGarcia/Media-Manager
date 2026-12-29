@@ -19,6 +19,7 @@ param(
     [switch]$Uninstall,
     [switch]$Status,
     [switch]$Run,
+    [switch]$Scheduled,
     [switch]$Pause,
     [switch]$Resume,
     [switch]$PinDeployment,
@@ -310,6 +311,7 @@ function Get-ServiceSupervisionConfiguration {
         ScriptPath=(Join-Path $scripts 'service-supervisor.ps1')
         DeploymentManifestFile=(Join-Path $runtime ('service-supervision.deployment.'+$deploymentKey+'.json'))
         PauseFile=(Join-Path $runtime 'service-supervision.pause')
+        StoppedFile=(Join-Path $runtime 'service-supervision.stopped')
         StateFile=(Join-Path $runtime 'service-supervision.json')
         FastStateFile=(Join-Path $runtime 'service-supervision.fast.json')
         LastRunFile=(Join-Path $runtime 'service-supervision.last-run.json')
@@ -939,7 +941,7 @@ function Get-ServiceSupervisionTaskDefinition {
     $executionTimeLimitSeconds=600
     $priority=8
     $headlessHost=Get-ServiceSupervisionHeadlessHostPath
-    $pwshArguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$scriptPath+'" -DeploymentRoot "'+$root+'" -Run -IntervalMinutes '+$IntervalMinutes+' -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -CooldownSeconds '+$CooldownSeconds+' -MaxCooldownSeconds '+$MaxCooldownSeconds+' -StartupLockTimeoutMilliseconds '+$StartupLockTimeoutMilliseconds+' -ProbationSeconds '+$ProbationSeconds
+    $pwshArguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$scriptPath+'" -DeploymentRoot "'+$root+'" -Run -IntervalMinutes '+$IntervalMinutes+' -WaitForVolumeSeconds '+$WaitForVolumeSeconds+' -CooldownSeconds '+$CooldownSeconds+' -MaxCooldownSeconds '+$MaxCooldownSeconds+' -StartupLockTimeoutMilliseconds '+$StartupLockTimeoutMilliseconds+' -ProbationSeconds '+$ProbationSeconds+' -Scheduled'
     $arguments='--headless "'+$config.PowerShellPath+'" '+$pwshArguments
     $principal=[pscustomobject]@{ UserId=$UserId; LogonType='Interactive'; RunLevel='Limited' }
     $settings=[pscustomobject]@{
@@ -2096,11 +2098,15 @@ function Invoke-ServiceSupervision {
     $enterLock=Get-RecoveryAdapter $Adapters 'EnterLock' { param($name,$timeout) Enter-RecoveryLock -Name $name -TimeoutMilliseconds $timeout }
     $exitLock=Get-RecoveryAdapter $Adapters 'ExitLock' { param($mutex) Exit-RecoveryLock -Mutex $mutex }
     $testPause=Get-RecoveryAdapter $Adapters 'TestPause' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
+    $testStopped=Get-RecoveryAdapter $Adapters 'TestStopped' { param($path) Test-Path -LiteralPath $path -PathType Leaf }
     $supervisorLock=& $enterLock 'ServiceSupervision' 0
     if($null -eq $supervisorLock){
         return [pscustomobject]@{ Status='Busy'; Paused=$false; Services=@(); VolumeAttempts=0 }
     }
     try{
+        if(& $testStopped $config.StoppedFile){
+            return [pscustomobject]@{ Status='Stopped'; Paused=$false; Services=@(); VolumeAttempts=0 }
+        }
         if(& $testPause $config.PauseFile){
             return [pscustomobject]@{ Status='Paused'; Paused=$true; Services=@(); VolumeAttempts=0 }
         }
@@ -2880,6 +2886,25 @@ function Clear-ServiceSupervisionManagedState {
     return $true
 }
 
+function Set-ServiceSupervisionStoppedMarker {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [string]$Reason='manual stop',
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-stopped-v1'
+            stoppedAtEpochSeconds=(Get-ServiceSupervisionUtcUnixSeconds)
+            reason=(ConvertTo-ServiceSupervisionBoundedReason -Reason $Reason)
+        }
+        $json=ConvertTo-Json -InputObject $document -Compress
+        $write=Get-RecoveryAdapter $Adapters 'WriteStopped' { param($path,$content) Write-ServiceSupervisionTextFile -Path $path -Text $content }
+        & $write $Config.StoppedFile $json
+        return $true
+    }catch{return $false}
+}
+
 function Invoke-ServiceSupervisionStopManaged {
     [CmdletBinding()]
     param(
@@ -2947,6 +2972,7 @@ function Invoke-ServiceSupervisionStopManaged {
                 }
             }
             $stateCleared=Clear-ServiceSupervisionManagedState -StateFile $config.StateFile -Adapters $Adapters
+            $null=Set-ServiceSupervisionStoppedMarker -Config $config -Reason 'manual stop' -Adapters $Adapters
             $status='NotRunning'
             if($stopped.Count -gt 0){$status='Stopped'}
             return [pscustomobject]@{
@@ -3292,6 +3318,7 @@ function Invoke-ServiceSupervisionMain {
         [switch]$Uninstall,
         [switch]$Status,
         [switch]$Run,
+        [switch]$Scheduled,
         [switch]$Pause,
         [switch]$Resume,
         [switch]$PinDeployment,
@@ -3330,6 +3357,10 @@ function Invoke-ServiceSupervisionMain {
         }
         Write-Output ("  DeploymentRoot: "+$info.DeploymentRoot)
         Write-Output ("  Paused: "+([string]$info.Paused)+" ("+$info.PauseFile+")")
+        try{
+            $stoppedConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
+            Write-Output ("  Stopped: "+([string](Test-Path -LiteralPath $stoppedConfig.StoppedFile -PathType Leaf))+" ("+$stoppedConfig.StoppedFile+")")
+        }catch{}
         try{
             $statusConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
             if(Test-Path -LiteralPath $statusConfig.LastRunFile -PathType Leaf){
@@ -3404,6 +3435,12 @@ function Invoke-ServiceSupervisionMain {
         try{
             Set-Location $DeploymentRoot
             $null=Set-ServiceSupervisionLowPriority
+            if(-not $Scheduled -and -not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                try{
+                    $runConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $runRoot
+                    if(Test-Path -LiteralPath $runConfig.StoppedFile -PathType Leaf){Remove-Item -LiteralPath $runConfig.StoppedFile -Force}
+                }catch{}
+            }
             if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
                 $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
                 if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
@@ -3451,5 +3488,5 @@ function Invoke-ServiceSupervisionMain {
 }
 
 if($MyInvocation.InvocationName -ne '.'){
-    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -StopManaged:$StopManaged -CheckStart:$CheckStart -DeploymentRoot $DeploymentRoot -StoppingDeploymentRoot $StoppingDeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
+    Invoke-ServiceSupervisionMain -Install:$Install -Uninstall:$Uninstall -Status:$Status -Run:$Run -Scheduled:$Scheduled -Pause:$Pause -Resume:$Resume -PinDeployment:$PinDeployment -Transition:$Transition -StopManaged:$StopManaged -CheckStart:$CheckStart -DeploymentRoot $DeploymentRoot -StoppingDeploymentRoot $StoppingDeploymentRoot -IntervalMinutes $IntervalMinutes -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds -TaskName $TaskName -PauseReason $PauseReason
 }

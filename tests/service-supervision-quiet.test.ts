@@ -510,21 +510,160 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   }
 });
 
-test("pause and resume command files are simple quoted wrappers around the supervisor", { skip: !isWindows }, () => {
-  const pause = readFileSync(join(projectRoot, "Pause Service Supervision.cmd"), "utf8");
-  const resume = readFileSync(join(projectRoot, "Resume Service Supervision.cmd"), "utf8");
-  for (const [name, content, flag] of [
-    ["pause", pause, "-Pause"],
-    ["resume", resume, "-Resume"],
-  ] as const) {
-    assert.match(content, /%~dp0\.tools\\pwsh\\pwsh\.exe/);
-    assert.match(content, /-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass/);
-    assert.match(content, /scripts\\service-supervisor\.ps1/);
-    assert.ok(content.includes(`${flag} -DeploymentRoot "%~dp0"`), name);
-    assert.match(content, /"%~dp0/);
+test("pause and resume command files work from folders with spaces and act on the shared pause marker", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 1);
+  try {
+    const pauseSource = readFileSync(join(projectRoot, "Pause Service Supervision.cmd"), "utf8");
+    const resumeSource = readFileSync(join(projectRoot, "Resume Service Supervision.cmd"), "utf8");
+    for (const [name, content, flag] of [
+      ["pause", pauseSource, "-Pause"],
+      ["resume", resumeSource, "-Resume"],
+    ] as const) {
+      assert.match(content, /%~dp0\.tools\\pwsh\\pwsh\.exe/);
+      assert.match(content, /-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass/);
+      assert.match(content, /scripts\\service-supervisor\.ps1/);
+      assert.ok(content.includes(`${flag} -DeploymentRoot "%~dp0."`), name);
+      assert.match(content, /"%~dp0/);
+    }
+    assert.ok(pauseSource.includes("-PauseReason"));
+    assert.match(resumeSource, /Service supervision is resumed/);
+    const root = pinDeployment(fixture);
+    writeFileSync(join(fixture.repo, "Pause Service Supervision.cmd"), pauseSource);
+    writeFileSync(join(fixture.repo, "Resume Service Supervision.cmd"), resumeSource);
+    writeFileSync(join(fixture.deploy, "Pause Service Supervision.cmd"), pauseSource);
+    writeFileSync(join(fixture.deploy, "Resume Service Supervision.cmd"), resumeSource);
+    const pauseFile = join(fixture.repo, ".runtime", "service-supervision.pause");
+    const runCmd = (directory: string, file: string) =>
+      spawnSync("cmd.exe", ["/d", "/c", join(directory, file)], {
+        cwd: directory,
+        input: "\r\n",
+        encoding: "utf8",
+        timeout: 60000,
+        windowsHide: true,
+      });
+    const firstPause = runCmd(fixture.repo, "Pause Service Supervision.cmd");
+    assert.equal(firstPause.status, 0, firstPause.stdout + firstPause.stderr);
+    assert.equal(existsSync(pauseFile), true, "pause cmd must create the shared pause marker");
+    const secondPause = runCmd(fixture.deploy, "Pause Service Supervision.cmd");
+    assert.equal(secondPause.status, 0, secondPause.stdout + secondPause.stderr);
+    assert.equal(existsSync(pauseFile), true);
+    const pausedScript = `${driverPrefix()}
+$root=${psQuote(root)}
+$result=Invoke-ServiceSupervision -DeploymentRoot $root -WaitForVolumeSeconds 0 -CooldownSeconds 120 -MaxCooldownSeconds 1800 -StartupLockTimeoutMilliseconds 1000 -ProbationSeconds 60 -Adapters @{
+  ResolveDeploymentRoot={ param($p) return $root }.GetNewClosure()
+  VerifyVolume={ param($p) throw 'volume must not run while paused' }.GetNewClosure()
+  InvokeDependency={ param($d,$p) throw 'dependency must not run while paused' }.GetNewClosure()
+  StartProcess={ param($s) throw 'start must not run while paused' }.GetNewClosure()
+}
+Write-Output ('RESULT:' + (ConvertTo-Json ([ordered]@{ status=[string]$result.Status; paused=[bool]$result.Paused; services=@($result.Services).Count }) -Compress))
+`;
+    const paused = runPowerShellJson<{ status: string; paused: boolean; services: number }>(pausedScript);
+    assert.equal(paused.status, "Paused");
+    assert.equal(paused.paused, true);
+    assert.equal(paused.services, 0);
+    const firstResume = runCmd(fixture.repo, "Resume Service Supervision.cmd");
+    assert.equal(firstResume.status, 0, firstResume.stdout + firstResume.stderr);
+    assert.equal(existsSync(pauseFile), false, "resume cmd must remove the shared pause marker");
+    const secondResume = runCmd(fixture.deploy, "Resume Service Supervision.cmd");
+    assert.equal(secondResume.status, 0, secondResume.stdout + secondResume.stderr);
+    assert.equal(existsSync(pauseFile), false);
+  } finally {
+    fixture.cleanup();
   }
-  assert.ok(pause.includes("-PauseReason"));
-  assert.match(resume, /Service supervision is resumed/);
+});
+
+test("a manual stop stays stopped across scheduled passes until the user starts again", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 1);
+  try {
+    const root = pinDeployment(fixture);
+    const stoppedFile = join(fixture.repo, ".runtime", "service-supervision.stopped");
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$null=Set-ServiceSupervisionPause -DeploymentRoot $root -Reason 'manual stop test'
+$stopResult=Invoke-ServiceSupervisionStopManaged -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$null=Clear-ServiceSupervisionPause -DeploymentRoot $root
+$stoppedExistsAfterStop=(Test-Path -LiteralPath $config.StoppedFile -PathType Leaf)
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$state.hashCalls.Clear()
+$scheduledRun=Run-Cycle
+$scheduledSummary=Get-StateSummary
+$out=[ordered]@{ stopStatus=[string]$stopResult.Status; stoppedExistsAfterStop=$stoppedExistsAfterStop; scheduled=$scheduledRun; scheduledSummary=$scheduledSummary }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      stopStatus: string;
+      stoppedExistsAfterStop: boolean;
+      scheduled: { ok: boolean; status: string | null; fast: boolean; services: { name: string; status: string }[] };
+      scheduledSummary: { actions: string[]; depCalls: string[]; startCalls: number; hashCalls: string[]; pauseExists: boolean };
+    }>(script);
+    assert.equal(raw.stoppedExistsAfterStop, true);
+    assert.equal(raw.scheduled.ok, true);
+    assert.equal(raw.scheduled.status, "Stopped");
+    assert.equal(raw.scheduled.fast, false);
+    assert.deepEqual(raw.scheduled.services, []);
+    assert.deepEqual(raw.scheduledSummary.actions, []);
+    assert.deepEqual(raw.scheduledSummary.depCalls, []);
+    assert.equal(raw.scheduledSummary.startCalls, 0);
+    assert.equal(raw.scheduledSummary.hashCalls.length, 0);
+    assert.equal(raw.scheduledSummary.pauseExists, false);
+    assert.equal(existsSync(stoppedFile), true);
+    // A scheduled pass on a stopped deployment returns Stopped without reading or acting.
+    const probeDeploy = join(fixture.base, "stopped probe deploy");
+    mkdirSync(join(probeDeploy, ".runtime"), { recursive: true });
+    const probeStopped = join(probeDeploy, ".runtime", "service-supervision.stopped");
+    writeFileSync(probeStopped, "{}");
+    const pwsh = join(toolsRoot, "pwsh", "pwsh.exe");
+    const scheduled = spawnSync(
+      pwsh,
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        supervisorPath,
+        "-Run",
+        "-Scheduled",
+        "-DeploymentRoot",
+        probeDeploy,
+      ],
+      { encoding: "utf8", timeout: 60000, windowsHide: true },
+    );
+    assert.equal(scheduled.status, 0, scheduled.stdout + scheduled.stderr);
+    assert.match(scheduled.stdout, /Service supervision Stopped:/);
+    assert.equal(existsSync(probeStopped), true, "scheduled pass must honor the stop marker");
+    // Manual (non-scheduled) -Run is the user starting the app again and clears the stop marker.
+    const manual = spawnSync(
+      pwsh,
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        supervisorPath,
+        "-Run",
+        "-DeploymentRoot",
+        probeDeploy,
+      ],
+      { encoding: "utf8", timeout: 60000, windowsHide: true },
+    );
+    assert.equal(manual.status, 1, "invalid deployment still fails after clearing the stop marker");
+    assert.equal(existsSync(probeStopped), false, "manual start must clear the durable stop marker");
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 test("healthy full pass verifies every pinned file and seeds a cheap fast healthy pass with no hashing or actions", { skip: !isWindows }, () => {
