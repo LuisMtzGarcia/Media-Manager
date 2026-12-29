@@ -3,6 +3,8 @@ import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
+import { parseMangaFile, parseMangaRelease } from "../packages/core/book-feed-match";
+import { extractMangaClaims, rankMangaListing } from "../packages/core/manga-quality";
 
 const title: Title = {
   id: "mangabaka:12030",
@@ -126,6 +128,67 @@ test("whole edition choice prefers quality before seeders and falls to the next 
   assert.ok(next);
   const nextOffer = bookOffer(target, tokyopop, bookDecision(target, next));
   assert.equal(nextOffer?.plan.wholeEdition?.volumes, 10);
+});
+
+test("manga listing claims read mixed names, bare chapter ranges and compilations; audiobooks and light novels are not manga", () => {
+  const listing = (name: string) => ({ name, provider: "nyaa", id: name, language: "English" });
+  const sakamoto = extractMangaClaims(
+    listing("Sakamoto Days v01-21 + 191-251 (2022-2026) (Digital) (1r0n)"),
+  );
+  assert.equal(sakamoto.claimedSeries, "Sakamoto Days");
+  assert.deepEqual(sakamoto.volumeRanges, [{ first: 1, last: 21 }]);
+  assert.deepEqual(sakamoto.chapterRanges, [{ first: 191, last: 251 }]);
+  assert.ok(sakamoto.claimedUnits.includes(191) && sakamoto.claimedUnits.includes(251));
+  assert.ok(!sakamoto.claimedUnits.includes(1));
+  const kagura = extractMangaClaims(
+    listing("Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)"),
+  );
+  assert.equal(kagura.claimedSeries, "Kagurabachi");
+  assert.deepEqual(kagura.volumeRanges, [{ first: 1, last: 7 }]);
+  assert.deepEqual(kagura.chapterRanges, [{ first: 66, last: 120 }]);
+  assert.deepEqual(kagura.claimedUnits, Array.from({ length: 55 }, (_, index) => index + 66));
+  const blue = extractMangaClaims(listing("Blue Period 062-067 (2023-2024) (Digital) (Rillant)"));
+  assert.equal(blue.claimedSeries, "Blue Period");
+  assert.equal(blue.volume, false);
+  assert.deepEqual(blue.chapterRanges, [{ first: 62, last: 67 }]);
+  assert.deepEqual(blue.claimedUnits, [62, 63, 64, 65, 66, 67]);
+  const bare = extractMangaClaims(listing("Coverage Ledger 001-051 (2024) (Digital) (Oak)"));
+  assert.equal(bare.volume, false);
+  assert.deepEqual(bare.chapterRanges, [{ first: 1, last: 51 }]);
+  assert.equal(bare.claimedUnits.length, 51);
+  const compilation = extractMangaClaims(
+    listing(
+      "The After-School Bullying Trial is Now in Session! 001-025 as v01-05 (Digital-Compilation) (Oak) [Complete]",
+    ),
+  );
+  assert.deepEqual(compilation.chapterRanges, [{ first: 1, last: 25 }]);
+  assert.deepEqual(compilation.volumeRanges, [{ first: 1, last: 5 }]);
+  assert.equal(compilation.claimedUnits.length, 25);
+  for (const nonComic of [
+    "Monster v01-07 [Audiobook] [Seven Seas Siren]",
+    "Monster v01 [Light Novel]",
+    "Monster (Novel) v01",
+  ]) {
+    assert.equal(parseMangaRelease(title, nonComic), undefined, nonComic);
+    assert.equal(
+      parseMangaFile(title, nonComic.replace(" ", " v01 ").replace(" v01  v01", " v01") + ".cbz"),
+      undefined,
+      nonComic,
+    );
+    assert.equal(rankMangaListing(listing(nonComic)).disposition, "reject", nonComic);
+    const [verdict] = decide({ ...target, data: { ...title, name: "Monster", aliases: [] } }, [
+      {
+        provider: "nyaa",
+        ref: "/view/" + nonComic.length,
+        name: nonComic,
+        infoHash: "1".repeat(40),
+        seeds: 50,
+        language: "en",
+        files: [`Monster v01 (2020) (Digital) (Oak).cbz (10.0 MiB)`],
+      },
+    ]);
+    assert.equal(verdict.outcome, "reject", nonComic);
+  }
 });
 
 test("ongoing manga never counts as a whole finished edition", () => {

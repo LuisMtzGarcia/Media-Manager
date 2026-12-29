@@ -27,6 +27,13 @@ export function wrongLanguage(value: string) {
   return WRONG_LANGUAGE.test(value);
 }
 
+export function isMangaNonComic(value: string) {
+  return (
+    /\b(?:audiobook|audio\s+book|light\s+novel|novels?|ebook|e-book)\b/i.test(value) ||
+    /\[(?:audiobook|novel|novels|light\s+novel)\]/i.test(value)
+  );
+}
+
 function titleKeys(title: Title) {
   const keys = new Set<string>();
   for (const value of [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]) {
@@ -193,6 +200,7 @@ export type ParsedMangaFile =
   | { kind: "range"; target: "volume" | "chapter"; canonical: string };
 
 function mangaFileLabel(t: Title, value: string, canonical: string): ParsedMangaFile | undefined {
+  if (isMangaNonComic(value) || isMangaNonComic(canonical)) return;
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );

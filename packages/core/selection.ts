@@ -2,6 +2,7 @@ import { digest } from "./state";
 import { catalog, normalize, type Title } from "./catalog";
 import {
   canonicalBookFile,
+  isMangaNonComic,
   packChapters,
   parseMangaFile,
   parseMangaRelease,
@@ -726,6 +727,7 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
         }
       }
     }
+    if (t.kind === "manga" && isMangaNonComic(name)) bad("special or unrelated edition");
     if (
       /\b(trailer|teaser|featurette|sample|recap|creditless|ncop|nced|ova|oad|bonus only|annual|variant|team[- ]up|raws? only)\b/i.test(
         name,

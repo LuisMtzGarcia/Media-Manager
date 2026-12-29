@@ -15,6 +15,7 @@ import {
 import {
   bookFileParts,
   canonicalBookFile,
+  isMangaNonComic,
   isMultiUnitTail,
   matchSeriesPrefix,
   nyaaMixedPack,
@@ -1019,6 +1020,7 @@ export function bookOffer(
     (!Number.isSafeInteger(release.bytes) || release.bytes < 1)
   )
     return;
+  if (target.data.kind === "manga" && isMangaNonComic(release.name)) return;
   if (
     target.data.kind === "manga" &&
     ((release.language !== undefined && release.language !== "en") ||
