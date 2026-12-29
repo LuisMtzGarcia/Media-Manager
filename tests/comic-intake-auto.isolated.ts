@@ -2171,7 +2171,7 @@ test("manga lookup miss offers comic search and cancel leaves no intake", async 
     assert.match(started.text, /^Looking for "wolverine snikt"/);
     const row = (await state.pool.query("select title_text,scope from comic_intakes where actor=$1", [actor])).rows[0];
     assert.equal(row.title_text, "wolverine snikt");
-    assert.deepEqual(row.scope, { kind: "comic" });
+    assert.deepEqual(row.scope, { kind: "comic", language: "japanese" });
     const queries: string[] = [];
     const orig = globalThis.fetch;
     globalThis.fetch = (async (input: unknown) => {
@@ -2190,6 +2190,18 @@ test("manga lookup miss offers comic search and cancel leaves no intake", async 
       globalThis.fetch = orig;
     }
     assert.deepEqual(queries, ["wolverine snikt"]);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /1\. Wolverine \u2013 Snikt! \(2003\) #1\u20135 \(issues\)/);
+    assert.match(question, /could not confirm the language \(japanese\)/i);
+    const answered = await r.handle(actor, "sn5", "1");
+    assert.match(answered.text, /Wolverine \u2013 Snikt! \(2003\) #1\u20135/);
     const request = (
       await state.pool.query(
         "select r.units,r.auto_approve,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
@@ -2311,5 +2323,92 @@ test("release candidate migrations stay ordered and re-apply safely", async () =
       await count(state, "select count(*)::int n from information_schema.tables where table_schema=current_schema() and table_name='import_moves'"),
       1,
     );
+  });
+});
+
+test("unconfirmed creator keeps a single run as a question and says what was not confirmed", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:80";
+    assert.match((await r.handle(actor, "mm1", "mister miracle tom king")).text, /Reply comic/);
+    assert.match((await r.handle(actor, "mm2", "comic")).text, /^Looking for "mister miracle"/);
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (
+        url.searchParams.get("s")?.toLowerCase() === "mister miracle" &&
+        url.searchParams.get("feed") === "rss2"
+      )
+        return new Response(
+          rssFeed([["Mister Miracle Vol. 2 #1 \u2013 28 (1988-1991)", "/dc/mm-vol2/"]]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /Mister Miracle \(1988\) #1\u201328/);
+    assert.match(question, /could not confirm the creator \(Tom King\)/i);
+  });
+});
+
+test("budget-truncated title results ask instead of starting one visible run", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:81";
+    assert.match((await r.handle(actor, "hs1", "Download Harbor Signal comic #1-5")).text, /^Looking for "Harbor Signal" #1-5/);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      const page = Number(url.searchParams.get("paged") ?? "1");
+      if (
+        url.searchParams.get("s")?.toLowerCase() === "harbor signal" &&
+        url.searchParams.get("feed") === "rss2"
+      ) {
+        const rows: Array<[string, string]> = [
+          [
+            page === 1 ? "Harbor Signal #1 \u2013 5 (2026)" : `Harbor Signal Filler ${page} #1 (2020)`,
+            `/other-comics/hs-${page}/`,
+          ],
+          ...Array.from({ length: 9 }, (_, i) => [
+            `Filler ${page}-${i} #1 (2020)`,
+            `/other-comics/filler-${page}-${i}/`,
+          ]) as Array<[string, string]>,
+        ];
+        return new Response(rssFeed(rows), {
+          headers: { "content-type": "application/rss+xml" },
+        });
+      }
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.ok(urls.length <= 8, String(urls.length));
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /Harbor Signal \(2026\) #1\u20135/);
+    assert.match(question, /incomplete within the lookup budget/i);
   });
 });

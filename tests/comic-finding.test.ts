@@ -443,3 +443,70 @@ test("publisher words match only as whole words and publisher-adjusted matches a
   assert.notEqual(zombiesRemoved.kind, "exact");
   assert.equal(zombiesRemoved.kind, "unsure");
 });
+
+test("unconfirmed hints and incomplete results ask instead of auto-starting", () => {
+  const dash = "\u2013";
+  const vol2 = hit(`Mister Miracle Vol. 2 #1 ${dash} 28 (1988-1991)`);
+  const creator = classifyIntake([vol2], "mister miracle", {
+    kind: "comic",
+    creator: "Tom King",
+  });
+  assert.equal(creator.kind, "unsure");
+  if (creator.kind === "unsure") {
+    assert.match(creator.reason, /unconfirmed-creator/);
+    assert.ok(creator.choices.some((c) => c.year === 1988));
+  }
+  const incomplete = classifyIntake([vol2], "mister miracle", { kind: "comic" }, { complete: false });
+  assert.equal(incomplete.kind, "unsure");
+  if (incomplete.kind === "unsure") assert.match(incomplete.reason, /incomplete/);
+  const complete = classifyIntake([vol2], "mister miracle", { kind: "comic" }, { complete: true });
+  assert.equal(complete.kind, "exact");
+
+  const era = classifyIntake(
+    [hit(`Mister Miracle #1 ${dash} 12 (2017-2018)`)],
+    "mister miracle",
+    { kind: "comic", era: "old" },
+  );
+  assert.equal(era.kind, "unsure");
+  if (era.kind === "unsure") assert.match(era.reason, /unconfirmed-era/);
+
+  const language = classifyIntake(
+    [hit(`Wolverine ${dash} Snikt! #1 ${dash} 5 (2003)`)],
+    "wolverine snikt",
+    { kind: "comic", language: "japanese" },
+  );
+  assert.equal(language.kind, "unsure");
+  if (language.kind === "unsure") assert.match(language.reason, /unconfirmed-language/);
+
+  const publisherConfirmed = classifyIntake(
+    [hit(`Marvel Zombies #1 ${dash} 5 (2005)`)],
+    "marvel zombies",
+    { kind: "comic", publisher: "Marvel" },
+  );
+  assert.equal(publisherConfirmed.kind, "exact");
+  const publisherUnconfirmed = classifyIntake(
+    [hit(`Omega Men #1 ${dash} 12 (2015-2016)`)],
+    "omega men",
+    { kind: "comic", publisher: "DC Comics" },
+  );
+  assert.equal(publisherUnconfirmed.kind, "unsure");
+  if (publisherUnconfirmed.kind === "unsure")
+    assert.match(publisherUnconfirmed.reason, /unconfirmed-publisher/);
+
+  const statedYearCreator = classifyIntake(
+    [hit(`Hawkeye #1 ${dash} 22 (2003-2004)`)],
+    "hawkeye",
+    { kind: "comic", year: 2003, creator: "Matt Fraction" },
+  );
+  assert.equal(statedYearCreator.kind, "unsure");
+  if (statedYearCreator.kind === "unsure")
+    assert.match(statedYearCreator.reason, /unconfirmed-creator/);
+
+  const statedYearRange = classifyIntake(
+    [hit(`NYX #1 ${dash} 7 (2003-2005)`)],
+    "NYX",
+    { kind: "comic", year: 2003, issueFrom: 1, issueTo: 7 },
+    { complete: false },
+  );
+  assert.equal(statedYearRange.kind, "exact");
+});

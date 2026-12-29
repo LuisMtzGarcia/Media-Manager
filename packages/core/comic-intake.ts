@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
-import { cleanComicTitle, extractCreator } from "./comic-requests";
+import { cleanComicTitle, comicSignals, extractCreator } from "./comic-requests";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
 import { assetSummary, nextStep, scheduleUnits } from "./releases";
@@ -92,12 +92,35 @@ export function parseComicRequest(text: string): { title: string; scope: Record<
           ? "extra"
           : undefined;
   const creator = extractCreator(text);
+  const raw = cleanText(text);
+  const firstAppearance = /\bthe\s+first\s+appearance\s+of\b/i.test(raw);
+  const commaEra = raw.match(
+    /,\s*the\s+(old|original|first|best|new|latest|classic)\b[^,]*$/i,
+  );
+  const oneEra = raw.match(
+    /\s+the\s+(old|original|first|best|new|latest|classic)\b[^,]*\bone\s*$/i,
+  );
+  const era = firstAppearance
+    ? "first appearance"
+    : commaEra
+      ? commaEra[1]!.toLowerCase()
+      : oneEra
+        ? oneEra[1]!.toLowerCase()
+        : undefined;
+  const languageMatch = raw.match(
+    /\bthe\s+(japanese|english|spanish|french|german|italian|original|uncensored|colored|coloured)\b(?:\s+(?:manga|comic|edition))?\s*$/i,
+  );
+  const language = languageMatch ? languageMatch[1]!.toLowerCase() : undefined;
+  const signals = comicSignals(text);
   return {
     title,
     scope: {
       kind: "comic",
       ...(p.year !== undefined ? { year: p.year } : {}),
       ...(creator ? { creator } : {}),
+      ...(era ? { era } : {}),
+      ...(language ? { language } : {}),
+      ...(signals.publisher ? { publisher: signals.publisher } : {}),
       ...(invalid ? { invalid } : {}),
       ...(range && !invalid ? { issueFrom: Number(range[1]), issueTo: Number(range[2]) } : {}),
       ...(single && !invalid ? { issue: Number(single) } : {}),
@@ -603,6 +626,41 @@ function creatorMatches(text: string, creator?: string) {
     ),
   );
 }
+function listingWords(p: ParsedListing) {
+  return new Set(textWords(`${p.name} ${p.series}`));
+}
+function listingConfirmsPhrase(p: ParsedListing, phrase: string) {
+  const parts = phrase
+    .split(/\s+/)
+    .map(wordKey)
+    .filter((word) => word.length >= 2);
+  if (!parts.length) return true;
+  const words = listingWords(p);
+  return parts.every((word) => words.has(word));
+}
+function unconfirmedHints(p: ParsedListing, scope: Record<string, unknown>) {
+  const hints: string[] = [];
+  const creator = typeof scope.creator === "string" ? scope.creator : undefined;
+  if (creator && !creatorMatches(`${p.name} ${p.series}`, creator)) hints.push("creator");
+  const era = typeof scope.era === "string" ? scope.era : undefined;
+  if (era && !listingConfirmsPhrase(p, era)) hints.push("era");
+  const language = typeof scope.language === "string" ? scope.language : undefined;
+  if (language && !listingConfirmsPhrase(p, language)) hints.push("language");
+  const publisher = typeof scope.publisher === "string" ? scope.publisher : undefined;
+  if (publisher) {
+    const parts = publisher
+      .split(/\s+/)
+      .map(wordKey)
+      .filter(
+        (word) =>
+          word.length >= 2 &&
+          !["comics", "publishing", "entertainment", "studios", "press"].includes(word),
+      );
+    const words = listingWords(p);
+    if (parts.length && !parts.some((word) => words.has(word))) hints.push("publisher");
+  }
+  return hints;
+}
 function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>) {
   const singles: ParsedListing[] = [];
   const seen = new Set<string>();
@@ -715,6 +773,7 @@ export function classifyIntake(
   hits: IntakeHit[],
   titleText: string,
   scope: Record<string, unknown>,
+  options: { complete?: boolean } = {},
 ): IntakeClassification {
   const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
   const reqNorm = normalize(req.title);
@@ -777,6 +836,14 @@ export function classifyIntake(
     relevant.filter((p) => p.yearStated && p.year !== undefined).map((p) => p.year as number),
   );
   const yearUniqueOk = reqYear !== undefined || statedYears.size <= 1;
+  const hintsByListing = new Map<ParsedListing, string[]>();
+  const unconfirmed = new Set<string>();
+  for (const p of relevant) {
+    const hints = unconfirmedHints(p, scope);
+    hintsByListing.set(p, hints);
+    for (const hint of hints) unconfirmed.add(hint);
+  }
+  const completeOk = reqYear !== undefined || options.complete !== false;
   const exactCandidates = relevant.filter(
     (p) =>
       !p.publisherStripped &&
@@ -785,12 +852,18 @@ export function classifyIntake(
       p.yearStated &&
       (reqYear === undefined || p.year === reqYear) &&
       formatCompatible(p, req.format) &&
-      issuesExact(p, scope),
+      issuesExact(p, scope) &&
+      (hintsByListing.get(p)?.length ?? 0) === 0,
   );
   const titleOnly =
     typeof scope.issueFrom !== "number" && typeof scope.issue !== "number";
   const exactCoverage = new Set(exactCandidates.map(coverageKey));
-  if (yearUniqueOk && exactCandidates.length && (!titleOnly || exactCoverage.size === 1)) {
+  if (
+    yearUniqueOk &&
+    completeOk &&
+    exactCandidates.length &&
+    (!titleOnly || exactCoverage.size === 1)
+  ) {
     const exact = exactCandidates[0]!;
     return { kind: "exact", listing: exact, units: listingUnits(exact) };
   }
@@ -806,6 +879,8 @@ export function classifyIntake(
   if (relevant.some((p) => !formatCompatible(p, req.format))) reasons.push("format");
   if (relevant.some((p) => p.collected)) reasons.push("edition");
   if (titleOnly && exactCoverage.size > 1) reasons.push("ranges");
+  for (const hint of unconfirmed) reasons.push("unconfirmed-" + hint);
+  if (!completeOk) reasons.push("incomplete");
   if (!reasons.length) reasons.push("match");
   const choices = buildChoices(relevant, scope);
   if (!choices.length) return { kind: "none" };
@@ -904,13 +979,21 @@ export async function promoteIntakeQuestion(
   if (active.rowCount) return false;
   const next = (
     await db.query(
-      `select q.intake_id,q.ask_count,i.title_text from comic_intake_questions q
+      `select q.intake_id,q.ask_count,i.title_text,i.scope,i.last_error from comic_intake_questions q
        join comic_intakes i on i.id=q.intake_id
        where q.actor=$1 and q.asked_at is null and i.state='ambiguous' and i.expires>now()
        order by q.created,q.intake_id limit 1 for update of q`,
       [actor],
     )
-  ).rows[0] as { intake_id: number | string; ask_count: number; title_text: string } | undefined;
+  ).rows[0] as
+    | {
+        intake_id: number | string;
+        ask_count: number;
+        title_text: string;
+        scope?: Record<string, unknown>;
+        last_error?: string | null;
+      }
+    | undefined;
   if (!next) return false;
   const intakeId = Number(next.intake_id);
   const choices = (
@@ -926,7 +1009,20 @@ export async function promoteIntakeQuestion(
     choices.length === 1
       ? `I found a possible match for "${next.title_text}".`
       : `I found more than one possible match for "${next.title_text}".`;
-  const body = `${header} Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
+  const scope = next.scope && typeof next.scope === "object" ? next.scope : {};
+  const reason = String(next.last_error ?? "");
+  const notes: string[] = [];
+  if (reason.includes("incomplete"))
+    notes.push("The search results were incomplete within the lookup budget, so please choose.");
+  if (reason.includes("unconfirmed-creator") && typeof scope.creator === "string")
+    notes.push(`I could not confirm the creator (${scope.creator}) from the listings.`);
+  if (reason.includes("unconfirmed-era") && typeof scope.era === "string")
+    notes.push(`I could not confirm the era (${scope.era}) from the listings.`);
+  if (reason.includes("unconfirmed-language") && typeof scope.language === "string")
+    notes.push(`I could not confirm the language (${scope.language}) from the listings.`);
+  if (reason.includes("unconfirmed-publisher") && typeof scope.publisher === "string")
+    notes.push(`I could not confirm the publisher (${scope.publisher}) from the listings.`);
+  const body = `${header}${notes.length ? " " + notes.join(" ") : ""} Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
   await db.query(
     "update comic_intake_questions set asked_at=now(),ask_count=$2,mid=$3 where intake_id=$1",
     [intakeId, askCount, mid],
@@ -1391,7 +1487,7 @@ async function lookupComicHits(
   intakeId: number,
   titleText: string,
   scope: Record<string, unknown>,
-): Promise<IntakeHit[]> {
+): Promise<{ hits: IntakeHit[]; complete: boolean }> {
   const disc = new Discovery(state);
   const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
   const year = typeof scope.year === "number" ? scope.year : 0;
@@ -1459,43 +1555,62 @@ async function lookupComicHits(
   };
   const states = new Map<string, { feed: "rss" | "html" | "none"; full: boolean }>();
   let primaryRows = 0;
+  let budgetCut = false;
   for (const q of variants) {
-    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
+      budgetCut = true;
+      break;
+    }
     const rows = await fetchRows(q, true, 1);
-    if (!rows) break;
+    if (!rows) {
+      budgetCut = true;
+      break;
+    }
     if (q === primary) primaryRows = rows.length;
     if (!rows.length) {
       if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
+        budgetCut = true;
         states.set(q, { feed: "none", full: false });
         break;
       }
       const htmlRows = await fetchRows(q, false, 1);
-      if (!htmlRows) break;
+      if (!htmlRows) {
+        budgetCut = true;
+        break;
+      }
       states.set(q, { feed: htmlRows.length ? "html" : "none", full: htmlRows.length >= 12 });
     } else {
       states.set(q, { feed: "rss", full: rows.length >= 10 });
     }
   }
-  if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+  if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+    return { hits, complete: true };
   // A singular/plural miss can hide the listing: only retry the other form
   // when the first query returned nothing at all.
   if (primaryRows === 0 && /^[a-z]{4,}$/i.test(title) && variants.length < 4) {
     const otherForm = /s$/i.test(title) ? title.slice(0, -1) : title + "s";
     if (otherForm.length >= 4 && !seenQueries.has(otherForm.toLowerCase())) {
       addQuery(otherForm);
-      if (used < COMIC_INTAKE_LOOKUP_LIMIT) {
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+      else {
         const rows = await fetchRows(otherForm, true, 1);
+        if (!rows) budgetCut = true;
         if (rows)
           states.set(otherForm, { feed: rows.length ? "rss" : "none", full: rows.length >= 10 });
-        if (rows && !rows.length && used < COMIC_INTAKE_LOOKUP_LIMIT) {
-          const htmlRows = await fetchRows(otherForm, false, 1);
-          if (htmlRows)
-            states.set(otherForm, {
-              feed: htmlRows.length ? "html" : "none",
-              full: htmlRows.length >= 12,
-            });
+        if (rows && !rows.length) {
+          if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+          else {
+            const htmlRows = await fetchRows(otherForm, false, 1);
+            if (!htmlRows) budgetCut = true;
+            if (htmlRows)
+              states.set(otherForm, {
+                feed: htmlRows.length ? "html" : "none",
+                full: htmlRows.length >= 12,
+              });
+          }
         }
-        if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+        if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+          return { hits, complete: true };
       }
     }
   }
@@ -1509,75 +1624,96 @@ async function lookupComicHits(
   ) {
     const strippedTitle = titleCaseName(shortStripped);
     addQuery(strippedTitle);
-    if (used < COMIC_INTAKE_LOOKUP_LIMIT) {
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+    else {
       const rows = await fetchRows(strippedTitle, true, 1);
+      if (!rows) budgetCut = true;
       if (rows)
         states.set(strippedTitle, {
           feed: rows.length ? "rss" : "none",
           full: rows.length >= 10,
         });
-      if (rows && !rows.length && used < COMIC_INTAKE_LOOKUP_LIMIT) {
-        const htmlRows = await fetchRows(strippedTitle, false, 1);
-        if (htmlRows)
-          states.set(strippedTitle, {
-            feed: htmlRows.length ? "html" : "none",
-            full: htmlRows.length >= 12,
-          });
+      if (rows && !rows.length) {
+        if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+        else {
+          const htmlRows = await fetchRows(strippedTitle, false, 1);
+          if (!htmlRows) budgetCut = true;
+          if (htmlRows)
+            states.set(strippedTitle, {
+              feed: htmlRows.length ? "html" : "none",
+              full: htmlRows.length >= 12,
+            });
+        }
       }
-      if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+      if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+        return { hits, complete: true };
     }
   }
   // WordPress phrase search narrows noisy multi-word titles.
   if (
     !year &&
     primaryRows >= 10 &&
-    classifyIntake(hits, titleText, scope).kind === "none" &&
+    classifyIntake(hits, titleText, scope, { complete: false }).kind === "none" &&
     primary.split(/\s+/).length >= 2 &&
-    !primary.startsWith('"') &&
-    used < COMIC_INTAKE_LOOKUP_LIMIT
+    !primary.startsWith('"')
   ) {
     const quoted = `"${primary}"`;
     if (!seenQueries.has(quoted.toLowerCase())) {
       addQuery(quoted);
-      const rows = await fetchRows(quoted, true, 1);
-      if (rows && rows.length) {
-        states.set(quoted, { feed: "rss", full: rows.length >= 10 });
-      } else if (rows && used < COMIC_INTAKE_LOOKUP_LIMIT) {
-        const htmlRows = await fetchRows(quoted, false, 1);
-        if (htmlRows)
-          states.set(quoted, {
-            feed: htmlRows.length ? "html" : "none",
-            full: htmlRows.length >= 12,
-          });
-      }
-      const afterQuote = classifyIntake(hits, titleText, scope);
-      if (afterQuote.kind === "exact") return hits;
-      if (afterQuote.kind !== "none") {
-        for (const [key, entry] of states) if (key !== quoted) entry.full = false;
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+      else {
+        const rows = await fetchRows(quoted, true, 1);
+        if (!rows) budgetCut = true;
+        if (rows && rows.length) {
+          states.set(quoted, { feed: "rss", full: rows.length >= 10 });
+        } else if (rows) {
+          if (used >= COMIC_INTAKE_LOOKUP_LIMIT) budgetCut = true;
+          else {
+            const htmlRows = await fetchRows(quoted, false, 1);
+            if (!htmlRows) budgetCut = true;
+            if (htmlRows)
+              states.set(quoted, {
+                feed: htmlRows.length ? "html" : "none",
+                full: htmlRows.length >= 12,
+              });
+          }
+        }
+        const afterQuote = classifyIntake(hits, titleText, scope, { complete: false });
+        if (afterQuote.kind !== "none") {
+          for (const [key, entry] of states) if (key !== quoted) entry.full = false;
+        }
       }
     }
   }
   // Spend the remaining budget paging the title query instead of trying more
   // noisy variants; older runs sit on later pages.
-  for (let page = 2; page <= 8 && used < COMIC_INTAKE_LOOKUP_LIMIT; page++) {
+  for (let page = 2; page <= 8 && !budgetCut; page++) {
     let progressed = false;
     for (const q of variants) {
-      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return hits;
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
+        budgetCut = true;
+        break;
+      }
       const entry = states.get(q);
       if (!entry || entry.feed === "none" || !entry.full) continue;
       progressed = true;
       const rows = await fetchRows(q, entry.feed === "rss", page);
-      if (!rows) return hits;
+      if (!rows) {
+        budgetCut = true;
+        break;
+      }
       if (!rows.length) {
         entry.full = false;
         continue;
       }
-      if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+      if (year && classifyIntake(hits, titleText, scope).kind === "exact")
+        return { hits, complete: true };
       if (rows.length < (entry.feed === "rss" ? 10 : 12)) entry.full = false;
     }
     if (!progressed) break;
   }
-  return hits;
+  if ([...states.values()].some((entry) => entry.full)) budgetCut = true;
+  return { hits, complete: !budgetCut };
 }
 export class ComicIntakeWorker {
   constructor(private state: State) {}
@@ -1731,10 +1867,12 @@ export class ComicIntakeWorker {
           await finishExpired();
           return 1;
         }
-        const hits = search
-          ? await search(claimed.id, claimed.title_text)
+        const lookedUp = search
+          ? { hits: await search(claimed.id, claimed.title_text), complete: true }
           : await lookupComicHits(this.state, claimed.id, claimed.title_text, claimed.scope);
-        const result = classifyIntake(hits, claimed.title_text, claimed.scope);
+        const result = classifyIntake(lookedUp.hits, claimed.title_text, claimed.scope, {
+          complete: lookedUp.complete,
+        });
         if (result.kind === "exact") {
           await finishExact(result.listing, result.units);
           return 1;
