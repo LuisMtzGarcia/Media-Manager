@@ -1,6 +1,6 @@
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
-import { readRarPages } from "./archives";
+import { harmlessSideFile, readRarPages } from "./archives";
 import { normalize as normalizeText, titleBookStatus, type Title } from "./catalog";
 import {
   bookLimits,
@@ -99,15 +99,9 @@ const GENERIC_LABEL_TOKENS = new Set([
 ]);
 
 function benignEntry(parts: string[]) {
-  const first = (parts[0] ?? "").toLowerCase();
-  const base = (parts[parts.length - 1] ?? "").toLowerCase();
   return (
-    first === "__macosx" ||
-    base === ".ds_store" ||
-    base === "thumbs.db" ||
-    base === "zwater.jpg" ||
-    base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv|pdf|epub|html?|docx?)$/.test(base)
+    harmlessSideFile(parts) &&
+    !/\.xml$/i.test(parts[parts.length - 1] ?? "")
   );
 }
 
@@ -212,7 +206,7 @@ async function readArchive(
             const isMetronInfo = parent === "" && base === "MetronInfo.xml";
             const isNested = /\.(?:cbz|cbr)$/.test(lower);
             if (!isXml && !isImage && !isMetronInfo && !isNested) throw Error("UNSAFE_ARCHIVE");
-            if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+            if (!isXml && ++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
             if (isNested) {
               if (depth >= 1) throw Error("UNSAFE_ARCHIVE");
               if (

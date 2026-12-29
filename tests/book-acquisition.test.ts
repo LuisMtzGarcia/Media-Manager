@@ -1,4 +1,4 @@
-﻿import test from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
 import fsModule = require("node:fs");
 import fspModule = require("node:fs/promises");
@@ -6963,8 +6963,10 @@ test("comic run pack content check imports only wanted issues and rejects a miss
     cbz({
       "001.jpg": pageA,
       "002.jpg": pageB,
+      "003.jpg": pageA,
+      "004.jpg": pageB,
       "ComicInfo.xml": strToU8(
-        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
       ),
     });
   const release: Hit = {
@@ -7005,7 +7007,7 @@ test("comic run pack content check imports only wanted issues and rejects a miss
     assert.equal(published.length, 1);
     const normalized = files.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
     const inspected = await inspectBook(normalized);
-    assert.equal(inspected.pages, 6);
+    assert.equal(inspected.pages, 12);
     assert.equal(fixture.sources.length, 1);
   }
   {
@@ -7062,15 +7064,19 @@ test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ig
     cbz({
       "001.jpg": pageA,
       "002.jpg": pageB,
+      "003.jpg": pageA,
+      "004.jpg": pageB,
       "ComicInfo.xml": strToU8(
-        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
       ),
     });
   const innerCbr = rar4({
     "001.jpg": pageA,
     "002.jpg": pageB,
+    "003.jpg": pageA,
+    "004.jpg": pageB,
     "ComicInfo.xml": strToU8(
-      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
     ),
   });
   const release: Hit = {
@@ -7112,7 +7118,7 @@ test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ig
     assert.equal(published.length, 1);
     const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
     const inspected = await inspectBook(normalized);
-    assert.equal(inspected.pages, 6);
+    assert.equal(inspected.pages, 12);
     assert.equal(fixture.sources.length, 1);
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
@@ -7134,8 +7140,10 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   const inner = cbz({
     "001.jpg": pageA,
     "002.jpg": pageB,
+    "003.jpg": pageA,
+    "004.jpg": pageB,
     "ComicInfo.xml": strToU8(
-      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
     ),
   });
   const archive = cbz({ "Y #1.cbz": inner, "tool.exe": Buffer.from("MZ") });
@@ -7166,4 +7174,183 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   assert.equal(published.length, 0);
   assert.equal(fixture.sources.length, 0);
   assert.equal(quarantine.length, 1);
+});
+
+test("comic content matrix: 30 realistic layouts through check, normalize and bind", async () => {
+  const yTitle: Title = {
+    id: "comic:y-matrix",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const monsters: Title = { id: "comic:monsters-matrix", name: "Monsters", year: 2020, kind: "comic", aliases: [], finished: true };
+  const hawkeye: Title = { id: "comic:hawkeye-matrix", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true };
+  const jpg = await jpeg("#123456");
+  const infoXml = (series: string, number: number, year: number, pages: number, extra = "") =>
+    strToU8(`<ComicInfo><Series>${series}</Series><Number>${number}</Number><Year>${year}</Year>${extra}<PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`);
+  const inner = (number: number, pages = 4, series = "Y: The Last Man", year = 2002, extra = "") =>
+    cbz({
+      ...Object.fromEntries(Array.from({ length: pages }, (_, i) => [`${String(i + 1).padStart(3, "0")}.jpg`, jpg])),
+      "ComicInfo.xml": infoXml(series, number, year, pages, extra),
+    });
+  const flat = (pages: number, xml?: Uint8Array, names?: string[]) =>
+    cbz({
+      ...Object.fromEntries(Array.from({ length: pages }, (_, i) => [names?.[i] ?? `${String(i + 1).padStart(3, "0")}.jpg`, jpg])),
+      ...(xml ? { "ComicInfo.xml": xml } : {}),
+    });
+  const singleRelease = (title: Title, n: number) => ({
+    provider: "getcomics" as const,
+    ref: `/dc/matrix-${title.year}-${n}/`,
+    name: `${title.name} #${n} (${title.year}) (Digital)`,
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/matrix.cbz"],
+    bytes: 2048,
+  });
+  const runRelease = {
+    provider: "getcomics" as const,
+    ref: "/dc/matrix-y-run/",
+    name: "Y: The Last Man #1-3 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/matrix-run.cbz"],
+    bytes: 2048,
+  };
+  const cases: Array<{ name: string; title: Title; units: number[]; release: Hit; archive: Buffer; ok: boolean }> = [
+    { name: "flat single with ComicInfo", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: flat(4, infoXml("Y: The Last Man", 1, 2002, 4)), ok: true },
+    { name: "flat single no ComicInfo odd page names", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: flat(4, undefined, ["Y The Last Man 001 - 01.jpg", "Y The Last Man 001 - 02.jpg", "Y The Last Man 001 - 03.jpg", "Y The Last Man 001 - 04.jpg"]), ok: true },
+    { name: "flat omnibus edition year", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(45, infoXml("Y: The Last Man", 1, 2019, 45)), ok: true },
+    { name: "flat omnibus series with bracketed year", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(45, infoXml("Y: The Last Man (2002)", 1, 2002, 45)), ok: true },
+    { name: "flat omnibus no ComicInfo issue-named pages", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(45, undefined, Array.from({ length: 45 }, (_, i) => `Y The Last Man ${String(1 + Math.floor(i / 15)).padStart(3, "0")} - ${String((i % 15) + 1).padStart(2, "0")}.jpg`)), ok: true },
+    { name: "nested cbz run with TPB and docs", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1), "Y #2.cbz": inner(2), "Y #3.cbz": inner(3), "Y TPB Vol 1.cbz": inner(1, 20), "Extras/notes.pdf": strToU8("%PDF") }), ok: true },
+    { name: "nested zip run", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.zip": inner(1), "Y #2.zip": inner(2), "Y #3.zip": inner(3) }), ok: true },
+    { name: "per-issue folders", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1/001.jpg": jpg, "Y #1/002.jpg": jpg, "Y #1/003.jpg": jpg, "Y #1/004.jpg": jpg, "Y #2/001.jpg": jpg, "Y #2/002.jpg": jpg, "Y #2/003.jpg": jpg, "Y #2/004.jpg": jpg, "Y #3/001.jpg": jpg, "Y #3/002.jpg": jpg, "Y #3/003.jpg": jpg, "Y #3/004.jpg": jpg }), ok: true },
+    { name: "Scans folder single", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: cbz({ "Scans/001.jpg": jpg, "Scans/002.jpg": jpg, "Scans/003.jpg": jpg, "Scans/004.jpg": jpg }), ok: true },
+    { name: "Scans filename single", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: cbz({ "Y The Last Man 001 (2002) (Scans).cbz": inner(1) }), ok: true },
+    { name: "main folder with Pinup and Sketchbook", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: cbz({ "Y #1/001.jpg": jpg, "Y #1/002.jpg": jpg, "Y #1/003.jpg": jpg, "Y #1/004.jpg": jpg, "Pinup/001.jpg": jpg, "Sketchbook/001.jpg": jpg }), ok: true },
+    { name: "range folder good", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz(Object.fromEntries(Array.from({ length: 45 }, (_, i) => [`Y - The Last Man #1-3 (2002-2003)/${String(i + 1).padStart(4, "0")}.jpg`, jpg]))), ok: true },
+    { name: "odd unknown names exact count", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "a.cbz": flat(4), "b.cbz": flat(4), "c.cbz": flat(4) }), ok: true },
+    { name: "one short special in run", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1, 4), "Y #2.cbz": inner(2, 4), "Y #3.cbz": inner(3, 2) }), ok: true },
+    { name: "real issue one beats collected copy", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1, 4), "Y #2.cbz": inner(2, 4), "Y #3.cbz": inner(3, 4), "Y The Last Man (2019).cbz": inner(1, 300) }), ok: true },
+    { name: "ComicInfo Volume equals run year", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: flat(4, infoXml("Y: The Last Man", 1, 2002, 4, "<Volume>2002</Volume>")), ok: true },
+    { name: "series edition words removed", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(45, infoXml("Y: The Last Man Omnibus (2019)", 1, 2019, 45)), ok: true },
+    { name: "later issue own year", title: hawkeye, units: [2], release: singleRelease(hawkeye, 2), archive: flat(4, infoXml("Hawkeye", 2, 2016, 4)), ok: true },
+    { name: "Monsters vs Monsters Unleashed", title: monsters, units: [1], release: singleRelease(monsters, 1), archive: flat(4, infoXml("Monsters Unleashed", 1, 2020, 4)), ok: false },
+    { name: "Hawkeye 2016 for 2012 issue one", title: hawkeye, units: [1], release: singleRelease(hawkeye, 1), archive: flat(4, infoXml("Hawkeye", 1, 2016, 4)), ok: false },
+    { name: "Hawkeye Volume 2016 another run", title: hawkeye, units: [2], release: singleRelease(hawkeye, 2), archive: flat(4, infoXml("Hawkeye", 2, 2013, 4, "<Volume>2016</Volume>")), ok: false },
+    { name: "missing issue in run", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1), "Y #3.cbz": inner(3) }), ok: false },
+    { name: "tiny single page", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: flat(1, infoXml("Y: The Last Man", 1, 2002, 1)), ok: false },
+    { name: "preview pack 2 pages each", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1, 2), "Y #2.cbz": inner(2, 2), "Y #3.cbz": inner(3, 2) }), ok: false },
+    { name: "range folder too short", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz(Object.fromEntries(Array.from({ length: 45 }, (_, i) => [`Y - The Last Man #1-2 (2002)/${String(i + 1).padStart(4, "0")}.jpg`, jpg]))), ok: false },
+    { name: "wrong work nested", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1, 4, "Batman"), "Y #2.cbz": inner(2), "Y #3.cbz": inner(3) }), ok: false },
+    { name: "unknown names extra member", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "a.cbz": flat(4), "b.cbz": flat(4), "c.cbz": flat(4), "d.cbz": flat(4) }), ok: false },
+    { name: "tiny omnibus", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(10, infoXml("Y: The Last Man", 1, 2002, 10)), ok: false },
+    { name: "executable side file", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: cbz({ "Y #1.cbz": inner(1), "Extras/run.exe": strToU8("MZ") }), ok: false },
+    { name: "hostile path", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: cbz({ "../evil.jpg": jpg, "Y #1.cbz": inner(1) }), ok: false },
+  ];
+  assert.equal(cases.length, 30);
+  for (const item of cases) {
+    const target: Target = { data: item.title, season: 1, units: item.units };
+    const [decision] = decide(target, [item.release]);
+    const offer = bookOffer(target, item.release, decision);
+    assert.ok(offer, item.name + ": offer");
+    const fixture = fakeBookState(
+      item.title,
+      item.release as unknown as Record<string, unknown>,
+      { unit: item.units[0]!, units: item.units },
+    );
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const http = async () =>
+      new Response(item.archive as unknown as BodyInit, { status: 200, headers: { "content-type": "application/zip", "content-length": String(item.archive.length) } });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    await withVirtualFs(files, async () => {
+      if (item.ok) {
+        assert.equal(
+          await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          "bound",
+          item.name,
+        );
+        assert.equal(published.length, 1, item.name);
+        assert.equal(fixture.sources.length, 1, item.name);
+        assert.equal(quarantine.length, 0, item.name);
+      } else {
+        await assert.rejects(
+          acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+          item.name,
+        );
+        assert.equal(published.length, 0, item.name);
+        assert.equal(fixture.sources.length, 0, item.name);
+      }
+    });
+  }
+});
+
+test("whole-run omnibus split into chapter folders imports in natural order with exact page count", async () => {
+  const title: Title = {
+    id: "comic:y-whole-run",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const ch1 = await jpeg("#111111");
+  const ch2 = await jpeg("#222222");
+  const ch10 = await jpeg("#333333");
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 15; page++) {
+    files[`Chapter 1/${String(page).padStart(3, "0")}.jpg`] = ch1;
+    files[`Chapter 2/${String(page).padStart(3, "0")}.jpg`] = ch2;
+    files[`Chapter 10/${String(page).padStart(3, "0")}.jpg`] = ch10;
+  }
+  const archive = cbz(files);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-omnibus-chapters/",
+    name: "Y: The Last Man #1-3 Omnibus (Fan Made) (2002)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-omnibus.cbz"],
+    bytes: archive.length,
+  };
+  const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    unit: 1,
+    units: [1, 2, 3],
+  });
+  const stored = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(stored);
+  const http = async () =>
+    new Response(archive as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+    });
+  const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+  await withVirtualFs(stored, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(published.length, 1);
+  const normalized = stored.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+  const entries = unzipSync(normalized);
+  const pageNames = Object.keys(entries)
+    .filter((name) => /\.jpg$/i.test(name))
+    .sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
+  assert.equal(pageNames.length, 45);
+  const expected = [...Array(15).fill(ch1), ...Array(15).fill(ch2), ...Array(15).fill(ch10)];
+  assert.deepEqual(
+    pageNames.map((name) => Buffer.from(entries[name]!).equals(Buffer.from(expected[pageNames.indexOf(name)]!))),
+    Array(45).fill(true),
+  );
+  for (let index = 0; index < 45; index++)
+    assert.equal(Buffer.from(entries[pageNames[index]!]!).equals(Buffer.from(expected[index]!)), true);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.pages, 45);
 });

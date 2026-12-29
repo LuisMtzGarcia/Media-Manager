@@ -194,13 +194,13 @@ async function comicPackBook(
   files["ComicInfo.xml"] = strToU8(
     "<ComicInfo><Series>" +
       escape(title.name) +
-      "</Series><Year>" +
-      title.year +
-      "</Year><Number>" +
+      "</Series><Number>" +
       number +
-      "</Number><LanguageISO>en</LanguageISO><PageCount>" +
+      "</Number><Year>" +
+      title.year +
+      "</Year><PageCount>" +
       index +
-      "</PageCount></ComicInfo>",
+      "</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
   );
   return packBook(files);
 }
@@ -2891,6 +2891,13 @@ export class BookAcquisition {
     let contentReason: string | undefined;
     try {
       let input = data;
+      let report: Awaited<ReturnType<typeof inspectComicContent>> | undefined;
+      const wantedUnits = plan.volume
+        ? Array.from(
+            { length: Math.min(501, plan.volume.last - plan.volume.first + 1) },
+            (_, index) => plan.volume!.first + index,
+          ).filter((unit) => unit > 0)
+        : (plan.coverage?.length ? plan.coverage : [plan.unit]);
       if (downloaded.cbr) {
         if (
           plan.kind !== "comic" ||
@@ -2902,34 +2909,42 @@ export class BookAcquisition {
         const rar5 = Buffer.from("526172211a070100", "hex");
         if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
           throw Error("UNSAFE_ARCHIVE");
-        const [grant] = manifest([
-          {
-            title: title.id,
-            year: title.year,
-            kind: "comic",
-            season: plan.season,
-            unit: number,
-            authorized: true,
-            name: title.name.slice(0, 120),
-            bytes: data.length,
-            sha256: originalHash,
-            via:
-              Array.isArray(plan.ids) && plan.ids.length
-                ? { type: "pixeldrain" as const, ids: plan.ids }
-                : { type: "local" as const, file: basename(downloaded.path) },
-            archive: { format: "cbr" },
-          },
-        ]);
-        input = await prepareArchive(downloaded.path, grant, title);
+        try {
+          report = await inspectComicContent(data, title, {
+            units: wantedUnits,
+            processingDir,
+            releaseName: plan.name,
+          });
+          input = data;
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !["UNSAFE_PATH", "VOLUME_OFFLINE"].includes(error.message)
+          )
+            throw error;
+          const [grant] = manifest([
+            {
+              title: title.id,
+              year: title.year,
+              kind: "comic",
+              season: plan.season,
+              unit: number,
+              authorized: true,
+              name: title.name.slice(0, 120),
+              bytes: data.length,
+              sha256: originalHash,
+              via:
+                Array.isArray(plan.ids) && plan.ids.length
+                  ? { type: "pixeldrain" as const, ids: plan.ids }
+                  : { type: "local" as const, file: basename(downloaded.path) },
+              archive: { format: "cbr" },
+            },
+          ]);
+          input = await prepareArchive(downloaded.path, grant, title);
+        }
       }
       if (title.kind === "comic") {
-        const wantedUnits = plan.volume
-          ? Array.from(
-              { length: Math.min(501, plan.volume.last - plan.volume.first + 1) },
-              (_, index) => plan.volume!.first + index,
-            ).filter((unit) => unit > 0)
-          : (plan.coverage?.length ? plan.coverage : [plan.unit]);
-        const report = await inspectComicContent(input, title, {
+        report ??= await inspectComicContent(input, title, {
           units: wantedUnits,
           processingDir,
           releaseName: plan.name,
@@ -2940,17 +2955,9 @@ export class BookAcquisition {
             comicContentCode(report, report.mode === "single") ?? "CONTENT_MISMATCH",
           );
         }
-        if (report.mode === "issues" || (report.mode === "edition" && report.candidates.length)) {
-          const extracted = await extractComicContentPages(input, report, { processingDir });
-          normalized = await comicPackBook(title, number, extracted);
-        } else {
-          completeByEdition = report.completeByEdition;
-          normalized = await normalizeBook(input, title, number, english, {
-            oneShot,
-            collection: collection || report.mode === "edition",
-            processingDir,
-          });
-        }
+        completeByEdition = report.completeByEdition;
+        const extracted = await extractComicContentPages(input, report, { processingDir });
+        normalized = await comicPackBook(title, number, extracted);
       } else {
         normalized = await normalizeBook(input, title, number, english, {
           oneShot,
