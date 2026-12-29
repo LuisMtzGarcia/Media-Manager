@@ -2265,7 +2265,15 @@ function Get-ServiceSupervisionDependencyLaunchMetadata {
             'postgres' {
                 $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'pgsql\bin') 'postgres.exe')
                 $dataDirectory=Get-RecoveryCanonicalPathOrFull (Join-Path $runtime 'pg')
-                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=('-D "'+$dataDirectory+'"'); RequiredTokens=@('-D',$dataDirectory); Matcher=$null; PidFile=$null; Adoptable=$false; RefuseReason=('PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid; inspect Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and '+$dataDirectory+'\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.') }
+                $matcher=({ param($Process)
+                    $cmd=[string](Get-RecoveryField $Process 'CommandLine')
+                    if($cmd -match '(?i)(^|\s)postgres:'){return $false}
+                    $parsed=Get-RecoveryPostgresCommandDataDirectory -CommandLine $cmd
+                    if([string]::IsNullOrWhiteSpace($parsed)){return $false}
+                    try{$canonical=Get-RecoveryCanonicalPathOrFull $parsed}catch{return $false}
+                    return (Test-RecoveryPathEqual $canonical $dataDirectory)
+                }.GetNewClosure())
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=('-D "'+$dataDirectory+'"'); RequiredTokens=@('-D',$dataDirectory); Matcher=$matcher; PidFile=$null; Adoptable=$false; RefuseReason=('PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid; inspect Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and '+$dataDirectory+'\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.') }
             }
             'redis' {
                 $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'redis\Memurai') 'memurai.exe')
@@ -2382,7 +2390,7 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         [Parameter(Mandatory=$true)]$Config,
         [Parameter(Mandatory=$true)]$Service,
         [Parameter(Mandatory=$true)][string]$ExpectedPath,
-        [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [Parameter(Mandatory=$true)][AllowNull()][AllowEmptyString()][string]$LaunchArguments,
         [string[]]$RequiredTokens=$null,
         [scriptblock]$Matcher=$null,
         [bool]$Adoptable=$true,
@@ -2649,7 +2657,7 @@ function Invoke-ServiceSupervision {
             $optionalDefinitions=@(Get-ServiceSupervisionOptionalServiceDefinitions -Config $config)
             $definitions=@($definitions)+@($optionalDefinitions)
             $getDependencies=Get-RecoveryAdapter $Adapters 'GetDependencies' { param($rootPath) return @(Get-RecoveryManagedDependencyDefinitions -RepositoryRoot $rootPath -Adapters $Adapters) }
-            $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters) }
+            $invokeDependency=Get-RecoveryAdapter $Adapters 'InvokeDependency' { param($definition,$rootPath,[bool]$checkOnly=$false) return (Invoke-RecoveryManagedDependency -Definition $definition -RepositoryRoot $rootPath -Adapters $Adapters -CheckOnly:$checkOnly) }
             $getBootUptime=Get-RecoveryAdapter $Adapters 'GetBootUptimeMilliseconds' ${function:Get-ServiceSupervisionBootUptimeMilliseconds}
             $earlyBoot=$false
             try{$earlyBoot=([int64](& $getBootUptime) -lt 600000)}catch{$earlyBoot=$false}
@@ -2702,15 +2710,59 @@ function Invoke-ServiceSupervision {
                 }
                 try{
                     $dependencyLaunch=Get-ServiceSupervisionDependencyLaunchMetadata -Name $dependencyName -Config $config -Adapters $Adapters
+                    $precheckedOutcome=$null
                     if($null -ne $dependencyLaunch){
                         $dependencyAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name $dependencyName
-                        if(Test-Path -LiteralPath $dependencyAttemptPath -PathType Leaf){
+                        $dependencyAttemptExists=Test-Path -LiteralPath $dependencyAttemptPath -PathType Leaf
+                        if($dependencyAttemptExists -and -not [bool]$dependencyLaunch.Adoptable){
+                            $checkError=$null
+                            try{
+                                $checkOutcome=& $invokeDependency $definition $config.DeploymentRoot $true
+                                if($null -ne $checkOutcome){
+                                    $checkStatus=[string](Get-RecoveryField $checkOutcome 'Status')
+                                    if([string]::IsNullOrWhiteSpace($checkStatus)){$checkStatus='Adopted'}
+                                    $checkHealthyRaw=Get-RecoveryField $checkOutcome 'Healthy'
+                                    $checkHealthy=$true
+                                    if($null -ne $checkHealthyRaw){$checkHealthy=[bool]$checkHealthyRaw}
+                                    if($checkHealthy -and @('Failed','Blocked','Cooldown','Paused') -notcontains $checkStatus){
+                                        $ownerOk=$true
+                                        $checkedPidRaw=Get-RecoveryField $checkOutcome 'ProcessId'
+                                        if($null -ne $checkedPidRaw){
+                                            $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
+                                            $currentUser=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters
+                                            $owner=''
+                                            try{$owner=[string](& $getProcessOwner ([int]$checkedPidRaw))}catch{$owner=''}
+                                            if([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($currentUser) -or -not (Test-RecoveryUserIdEqual $owner $currentUser)){
+                                                $ownerOk=$false
+                                                $checkError=("$dependencyName listener owner $([int]$checkedPidRaw) belongs to another user or ownership cannot be verified; preserving existing process")
+                                            }
+                                        }
+                                        if($ownerOk){
+                                            $precheckedOutcome=$checkOutcome
+                                            Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
+                                            & $log ($dependencyName+' verified healthy after interrupted launch attempt; cleared attempt record')
+                                        }
+                                    }else{
+                                        $checkError='dependency check not healthy: '+$checkStatus
+                                    }
+                                }else{
+                                    $checkError='dependency check returned no result'
+                                }
+                            }catch{$checkError=[string]$_.Exception.Message}
+                        }
+                        if($null -eq $precheckedOutcome -and $dependencyAttemptExists){
                             Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service ([pscustomobject]@{ Name=$dependencyName; PidFile=$dependencyLaunch.PidFile }) -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -RequiredTokens @($dependencyLaunch.RequiredTokens) -Matcher $dependencyLaunch.Matcher -Adoptable ([bool]$dependencyLaunch.Adoptable) -RefuseReason ([string]$dependencyLaunch.RefuseReason) -IgnoreOutOfWindowMatches $true -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
                         }
-                        $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -LegacyArguments ''
+                        if($null -eq $precheckedOutcome){
+                            $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -LegacyArguments ''
+                        }
                     }
-                    $outcome=& $invokeDependency $definition $config.DeploymentRoot
-                    Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
+                    if($null -ne $precheckedOutcome){
+                        $outcome=$precheckedOutcome
+                    }else{
+                        $outcome=& $invokeDependency $definition $config.DeploymentRoot
+                        Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
+                    }
                     if($null -eq $outcome){throw 'dependency returned no result'}
                     $outcomeStatus=[string](Get-RecoveryField $outcome 'Status')
                     if([string]::IsNullOrWhiteSpace($outcomeStatus)){$outcomeStatus='Adopted'}

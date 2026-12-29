@@ -120,7 +120,7 @@ function removeJunction(path: string): void {
 function createQuietFixture(
   realToolsRoot: string,
   extraFiles = 12,
-  options: { realTools?: boolean; jellyfin?: boolean } = {},
+  options: { realTools?: boolean; realPwsh?: boolean; jellyfin?: boolean; allDeps?: boolean } = {},
 ): QuietFixture {
   const base = mkdtempSync(join(tmpdir(), "mm-service-supervision-quiet-"));
   const repo = join(base, "repo with spaces");
@@ -130,12 +130,42 @@ function createQuietFixture(
   if (!options.realTools) {
     toolsRoot = join(base, "fixture tools");
     mkdirSync(join(toolsRoot, "node-v24.24.0-win-x64"), { recursive: true });
-    mkdirSync(join(toolsRoot, "pwsh"), { recursive: true });
     writeFileSync(join(toolsRoot, "node-v24.24.0-win-x64", "node.exe"), "fixture node\n");
-    writeFileSync(join(toolsRoot, "pwsh", "pwsh.exe"), "fixture pwsh\n");
+    if (options.realPwsh) {
+      symlinkSync(join(realToolsRoot, "pwsh"), join(toolsRoot, "pwsh"), "junction");
+      junctions.push(join(toolsRoot, "pwsh"));
+    } else {
+      mkdirSync(join(toolsRoot, "pwsh"), { recursive: true });
+      writeFileSync(join(toolsRoot, "pwsh", "pwsh.exe"), "fixture pwsh\n");
+    }
     if (options.jellyfin) {
       mkdirSync(join(toolsRoot, "jellyfin"), { recursive: true });
       writeFileSync(join(toolsRoot, "jellyfin", "jellyfin.exe"), "fixture jellyfin\n");
+    }
+    if (options.allDeps) {
+      for (const dir of [
+        join(toolsRoot, "pgsql", "bin"),
+        join(toolsRoot, "redis", "Memurai"),
+        join(toolsRoot, "FlareSolverr", "flaresolverr"),
+        join(toolsRoot, "Prowlarr"),
+        join(toolsRoot, "java", "bin"),
+      ]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      for (const file of [
+        join(toolsRoot, "pgsql", "bin", "pg_ctl.exe"),
+        join(toolsRoot, "pgsql", "bin", "psql.exe"),
+        join(toolsRoot, "pgsql", "bin", "postgres.exe"),
+        join(toolsRoot, "redis", "Memurai", "memurai.exe"),
+        join(toolsRoot, "redis", "Memurai", "memurai-cli.exe"),
+        join(toolsRoot, "FlareSolverr", "flaresolverr", "flaresolverr.exe"),
+        join(toolsRoot, "Prowlarr", "Prowlarr.Console.exe"),
+        join(toolsRoot, "java", "bin", "java.exe"),
+        join(toolsRoot, "komga.jar"),
+        join(toolsRoot, "qbittorrent.exe"),
+      ]) {
+        writeFileSync(file, "fixture tool\n");
+      }
     }
   }
   const addJunction = (target: string, link: string): void => {
@@ -240,6 +270,7 @@ $state=@{
   apiProbe=$true
   webChatSupported=$false
   failDependencies=@()
+  failCheckOnly=@()
   failStarts=@()
   failFastProbes=@()
   fastProbeCalls=(New-Object System.Collections.ArrayList)
@@ -378,10 +409,11 @@ $adapters=@{
       [pscustomobject]@{Name='qbittorrent';Order=60;Required=$true}
     )
   }.GetNewClosure())
-  InvokeDependency=({ param($definition,$rootPath)
+  InvokeDependency=({ param($definition,$rootPath,$checkOnly=$false)
     $name=[string]$definition.Name
     [void]$state.depCalls.Add($name)
     [void]$state.actions.Add('dependency:'+$name)
+    if($checkOnly -and (@($state.failCheckOnly) -contains $name)){throw ("dependency unavailable: "+$name)}
     if(@($state.failDependencies) -contains $name){throw ("simulated dependency failure: "+$name)}
     return [pscustomobject]@{ Name=$name; Status='Adopted'; ProcessId=[int]$state.depPids[$name]; Started=$false; Healthy=$true; PidRepaired=$false; Recovered=$false; Attempts=0 }
   }.GetNewClosure())
@@ -640,7 +672,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json ([ordered]@{ status=[string]$result.St
 test("a manual stop stays stopped across scheduled passes until the user starts again", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 1, { realTools: true });
+  const fixture = createQuietFixture(toolsRoot, 1);
   try {
     const root = pinDeployment(fixture);
     const stoppedFile = join(fixture.repo, ".runtime", "service-supervision.stopped");
@@ -1411,6 +1443,7 @@ $state.identityOverrides['2001']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString
 $pgAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name 'postgres'
 $pgDoc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='postgres'; expectedPath=[string]$pgMeta.ExpectedPath; launchArguments=[string]$pgMeta.LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks }
 Write-ServiceSupervisionTextFile -Path $pgAttemptPath -Text (ConvertTo-Json -InputObject $pgDoc -Compress)
+$state.failCheckOnly=@('postgres')
 $state.actions.Clear(); $state.depCalls.Clear(); $state.startCalls=0; $state.logs.Clear()
 $pgResult=Run-Cycle
 $statusLines=@(Get-ServiceSupervisionAttemptStatusLines -Config $config)
@@ -1471,6 +1504,258 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.ok(raw.statusLines.some((line) => line.includes("LaunchAttempt: postgres")));
     assert.ok(raw.statusLines.some((line) => /pg_ctl.*postmaster\.pid/i.test(line)));
     assert.ok(raw.statusLines.some((line) => /stop only the verified managed postgres process/i.test(line)));
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("all managed dependency attempt records adopt verified processes, clear/relaunch missing ones, and refuse unverifiable ones", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 2, { allDeps: true });
+  try {
+    writeFileSync(
+      join(fixture.repo, ".env"),
+      "SECRET_SENTINEL=do-not-log-this-value\nDUMMY_SETTING=1\nPGPASSWORD=" +
+        "a".repeat(64) +
+        "\nREDIS_PASSWORD=" +
+        "b".repeat(64) +
+        "\n",
+    );
+    mkdirSync(join(fixture.repo, ".runtime", "pg"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "pg", "PG_VERSION"), "17\n");
+    mkdirSync(join(fixture.repo, ".runtime", "queue"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "queue", "local.conf"), "bind 127.0.0.1\nport 16379\n");
+    mkdirSync(join(fixture.repo, ".runtime", "indexer"), { recursive: true });
+    writeFileSync(
+      join(fixture.repo, ".runtime", "indexer", "config.xml"),
+      "<Config><BindAddress>127.0.0.1</BindAddress><Port>9696</Port><ApiKey>0123456789abcdef0123456789abcdef</ApiKey><AuthenticationMethod>Forms</AuthenticationMethod><AuthenticationRequired>Enabled</AuthenticationRequired></Config>",
+    );
+    mkdirSync(join(fixture.repo, ".runtime", "qbittorrent", "qBittorrent", "config"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "qbittorrent", "qBittorrent", "config", "qBittorrent.ini"), "[LegalNotice]\nAccepted=true\n");
+    writeFileSync(join(fixture.repo, ".runtime", "qbittorrent", "password"), "fixture-password\n");
+    mkdirSync(join(fixture.repo, ".runtime", "komga"), { recursive: true });
+    mkdirSync(join(fixture.repo, ".runtime", "flaresolverr"), { recursive: true });
+    writeFileSync(join(fixture.repo, ".runtime", "komga-relay.pid"), "");
+    writeFileSync(join(fixture.deploy, "scripts", "komga-relay.mjs"), "// fixture relay\n");
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$toolsRootPath=${psQuote(fixture.toolsRoot)}
+$names=@('postgres','redis','flaresolverr','prowlarr','komga','qbittorrent','komga-relay')
+$ports=@{postgres=15432;redis=16379;flaresolverr=8191;prowlarr=9696;komga=25601;qbittorrent=8081;'komga-relay'=25601}
+$depPids=@{postgres=2001;redis=2002;flaresolverr=2003;prowlarr=2004;komga=2005;qbittorrent=2006;'komga-relay'=2007}
+$state.depPids=$depPids
+$state.postgresReady=$false
+$state.postgresStartMakesReady=$false
+$state.startPostgresCalls=0
+$state.fakeDependencyMode=@{}
+$adapters['ResolveQbittorrentExecutable']={ return (Join-Path $toolsRootPath 'qbittorrent.exe') }.GetNewClosure()
+$adapters['GetDependencies']={ param($rootPath)
+  return @(
+    [pscustomobject]@{Name='postgres';Order=10;Required=$true},
+    [pscustomobject]@{Name='redis';Order=20;Required=$true},
+    [pscustomobject]@{Name='flaresolverr';Order=30;Required=$true},
+    [pscustomobject]@{Name='prowlarr';Order=40;Required=$true},
+    [pscustomobject]@{Name='komga';Order=50;Required=$true},
+    [pscustomobject]@{Name='qbittorrent';Order=60;Required=$true},
+    [pscustomobject]@{Name='komga-relay';Order=70;Required=$true}
+  )
+}.GetNewClosure()
+$adapters['TestPostgresReady']={ param($ctx) return [bool]$state.postgresReady }.GetNewClosure()
+$adapters['StartPostgres']={ param($ctx)
+  $state.startPostgresCalls++
+  if($state.postgresStartMakesReady){$state.postgresReady=$true}
+  return $true
+}.GetNewClosure()
+$adapters['InvokeDependency']={ param($definition,$rootPath,$checkOnly=$false)
+  $name=[string]$definition.Name
+  if($name -eq 'postgres'){
+    return (Invoke-RecoveryPostgresDependency -RepositoryRoot $rootPath -Adapters $adapters -CheckOnly:$checkOnly)
+  }
+  if($checkOnly){throw ('unexpected check-only for '+$name)}
+  $mode=[string]$state.fakeDependencyMode[$name]
+  if($mode -eq 'adopt'){
+    $meta=Get-ServiceSupervisionDependencyLaunchMetadata -Name $name -Config $config -Adapters $adapters
+    $pidInfo=Read-RecoveryPidFile -Path $meta.PidFile
+    if(-not ($pidInfo.Valid -and [int]$pidInfo.Value -eq [int]$depPids[$name])){throw ('missing verified pid record for '+$name)}
+    return [pscustomobject]@{ Name=$name; Status='Adopted'; ProcessId=[int]$depPids[$name]; Started=$false; Healthy=$true; PidRepaired=$false; Recovered=$false; Attempts=0 }
+  }
+  if($mode -eq 'start'){
+    return [pscustomobject]@{ Name=$name; Status='Started'; ProcessId=3000; Started=$true; Healthy=$true; PidRepaired=$false; Recovered=$false; Attempts=1 }
+  }
+  return [pscustomobject]@{ Name=$name; Status='Adopted'; ProcessId=[int]$depPids[$name]; Started=$false; Healthy=$true; PidRepaired=$false; Recovered=$false; Attempts=0 }
+}.GetNewClosure()
+function Write-Attempt {
+  param([string]$Name,[string]$ExpectedPath,[string]$LaunchArguments)
+  $path=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name $Name
+  $doc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name=$Name; expectedPath=$ExpectedPath; launchArguments=$LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks }
+  Write-ServiceSupervisionTextFile -Path $path -Text (ConvertTo-Json -InputObject $doc -Compress)
+  return $path
+}
+function Reset-Case {
+  param([string]$Mode,[string]$Target)
+  foreach($file in @($config.StateFile,$config.FastStateFile,$config.LogFile)){ Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+  Get-ChildItem -LiteralPath $config.RuntimeDirectory -Filter 'service-supervision.attempt.*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  foreach($name in $names){
+    $meta=Get-ServiceSupervisionDependencyLaunchMetadata -Name $name -Config $config -Adapters $adapters
+    if($null -ne $meta -and -not [string]::IsNullOrWhiteSpace([string]$meta.PidFile)){ Remove-Item -LiteralPath $meta.PidFile -Force -ErrorAction SilentlyContinue }
+    if($Mode -eq 'a' -and $name -eq $Target){$state.fakeDependencyMode[$name]='adopt'}
+    elseif($Mode -eq 'b' -and $name -eq $Target){$state.fakeDependencyMode[$name]='start'}
+    else{$state.fakeDependencyMode[$name]='healthy'}
+  }
+  Remove-Item -LiteralPath (Join-Path $config.RuntimeDirectory 'pg\\postmaster.pid') -Force -ErrorAction SilentlyContinue
+  $state.processes=New-Object System.Collections.ArrayList
+  $state.listeners=New-Object System.Collections.ArrayList
+  $state.ticks=@{}
+  $state.identityOverrides=@{}
+  $state.processOwners=@{}
+  $state.actions.Clear(); $state.depCalls.Clear(); $state.startCalls=0; $state.stopCalls=0; $state.logs.Clear()
+  $state.postgresReady=$false; $state.postgresStartMakesReady=$false; $state.startPostgresCalls=0
+  Add-FakeService $state 'api' 9001 ([int]$config.ApiPort)
+  Add-FakeService $state 'worker' 9002 0
+  [IO.File]::WriteAllText($config.ApiPidFile,("9001\`n$startId\`n"))
+  [IO.File]::WriteAllText($config.WorkerPidFile,("9002\`n$startId\`n"))
+  if($Target -ne 'postgres'){
+    $pgMeta=Get-ServiceSupervisionDependencyLaunchMetadata -Name 'postgres' -Config $config -Adapters $adapters
+    $pgData=Get-RecoveryCanonicalPathOrFull (Join-Path $config.RuntimeDirectory 'pg')
+    Add-FakeProcess $state 2001 ([string]$pgMeta.ExpectedPath) ([string]$pgMeta.ExpectedPath+' '+[string]$pgMeta.LaunchArguments) '2001'
+    Add-FakeListener $state 15432 2001
+    [IO.File]::WriteAllLines((Join-Path (Join-Path $config.RuntimeDirectory 'pg') 'postmaster.pid'), @('2001',$pgData,'','15432'))
+    $state.postgresReady=$true
+  }
+}
+$cases=@()
+foreach($name in $names){
+  $meta=Get-ServiceSupervisionDependencyLaunchMetadata -Name $name -Config $config -Adapters $adapters
+  $depPid=[int]$depPids[$name]
+  # (a) leftover attempt + healthy verified process
+  Reset-Case 'a' $name
+  $startAfter=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+  $state.identityOverrides[[string]$depPid]=$startAfter
+  $state.processOwners[[string]$depPid]='TEST\\owner'
+  if($name -eq 'postgres'){
+    $pgData=Get-RecoveryCanonicalPathOrFull (Join-Path $config.RuntimeDirectory 'pg')
+    Add-FakeProcess $state 2001 ([string]$meta.ExpectedPath) ([string]$meta.ExpectedPath+' '+[string]$meta.LaunchArguments) '2001'
+    Add-FakeProcess $state 2101 ([string]$meta.ExpectedPath) 'postgres: checkpointer process' '2101'
+    $state.identityOverrides['2101']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+    $state.processOwners['2101']='TEST\\owner'
+    Add-FakeListener $state 15432 2001
+    [IO.File]::WriteAllLines((Join-Path (Join-Path $config.RuntimeDirectory 'pg') 'postmaster.pid'), @('2001',$pgData,'','15432'))
+    $state.postgresReady=$true
+  }else{
+    $cmdline=[string]$meta.ExpectedPath
+    if($name -eq 'komga-relay'){$cmdline='"'+[string]$meta.ExpectedPath+'" '+[string]$meta.LaunchArguments}
+    elseif(-not [string]::IsNullOrWhiteSpace([string]$meta.LaunchArguments)){$cmdline=[string]$meta.ExpectedPath+' '+[string]$meta.LaunchArguments}
+    Add-FakeProcess $state $depPid ([string]$meta.ExpectedPath) $cmdline ([string]$depPid)
+    $address= if($name -eq 'komga-relay'){'192.168.1.108'}else{'127.0.0.1'}
+    Add-FakeListener $state ([int]$ports[$name]) $depPid $address
+  }
+  $attemptPath=Write-Attempt $name ([string]$meta.ExpectedPath) ([string]$meta.LaunchArguments)
+  $a=Run-Cycle
+  $aGone=(-not (Test-Path -LiteralPath $attemptPath -PathType Leaf))
+  $aDep=@($a.services | Where-Object { $_.name -eq $name })[0]
+  $cases+=[ordered]@{ name=$name; mode='a'; ok=[bool]$a.ok; status=[string]$a.status; depStatus=[string]$aDep.status; error=$a.error; attemptGone=$aGone; startPostgresCalls=[int]$state.startPostgresCalls }
+  # (b) leftover attempt + no process
+  Reset-Case 'b' $name
+  if($name -eq 'postgres'){$state.postgresStartMakesReady=$true}
+  $attemptPath=Write-Attempt $name ([string]$meta.ExpectedPath) ([string]$meta.LaunchArguments)
+  $b=Run-Cycle
+  $bGone=(-not (Test-Path -LiteralPath $attemptPath -PathType Leaf))
+  $bDep=@($b.services | Where-Object { $_.name -eq $name })[0]
+  $cases+=[ordered]@{ name=$name; mode='b'; ok=[bool]$b.ok; status=[string]$b.status; depStatus=[string]$bDep.status; error=$b.error; attemptGone=$bGone; startPostgresCalls=[int]$state.startPostgresCalls }
+  # (c) leftover attempt + unverifiable process (wrong owner)
+  Reset-Case 'c' $name
+  $state.identityOverrides[[string]$depPid]=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+  $state.processOwners[[string]$depPid]='OTHER\\user'
+  if($name -eq 'postgres'){
+    $pgData=Get-RecoveryCanonicalPathOrFull (Join-Path $config.RuntimeDirectory 'pg')
+    Add-FakeProcess $state 2001 ([string]$meta.ExpectedPath) ([string]$meta.ExpectedPath+' '+[string]$meta.LaunchArguments) '2001'
+    Add-FakeListener $state 15432 2001
+    [IO.File]::WriteAllLines((Join-Path (Join-Path $config.RuntimeDirectory 'pg') 'postmaster.pid'), @('2001',$pgData,'','15432'))
+    $state.postgresReady=$true
+  }else{
+    $cmdline=[string]$meta.ExpectedPath
+    if($name -eq 'komga-relay'){$cmdline='"'+[string]$meta.ExpectedPath+'" '+[string]$meta.LaunchArguments}
+    elseif(-not [string]::IsNullOrWhiteSpace([string]$meta.LaunchArguments)){$cmdline=[string]$meta.ExpectedPath+' '+[string]$meta.LaunchArguments}
+    Add-FakeProcess $state $depPid ([string]$meta.ExpectedPath) $cmdline ([string]$depPid)
+    $address= if($name -eq 'komga-relay'){'192.168.1.108'}else{'127.0.0.1'}
+    Add-FakeListener $state ([int]$ports[$name]) $depPid $address
+  }
+  $attemptPath=Write-Attempt $name ([string]$meta.ExpectedPath) ([string]$meta.LaunchArguments)
+  $c=Run-Cycle
+  $cExists=(Test-Path -LiteralPath $attemptPath -PathType Leaf)
+  $cDep=@($c.services | Where-Object { $_.name -eq $name })[0]
+  $cases+=[ordered]@{ name=$name; mode='c'; ok=[bool]$c.ok; status=[string]$c.status; depStatus=[string]$cDep.status; error=$cDep.error; attemptExists=$cExists; startPostgresCalls=[int]$state.startPostgresCalls }
+}
+# postgres data-folder mismatch with verified owner must still refuse, keep attempt, never start a second postgres
+$pgMeta=Get-ServiceSupervisionDependencyLaunchMetadata -Name 'postgres' -Config $config -Adapters $adapters
+Reset-Case 'c' 'postgres'
+$state.identityOverrides['2001']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+$state.processOwners['2001']='TEST\\owner'
+Add-FakeProcess $state 2001 ([string]$pgMeta.ExpectedPath) ([string]$pgMeta.ExpectedPath+' '+[string]$pgMeta.LaunchArguments) '2001'
+Add-FakeListener $state 15432 2001
+[IO.File]::WriteAllLines((Join-Path (Join-Path $config.RuntimeDirectory 'pg') 'postmaster.pid'), @('2001','C:\\other\\pg','','15432'))
+$state.postgresReady=$true
+$pgAttempt=Write-Attempt 'postgres' ([string]$pgMeta.ExpectedPath) ([string]$pgMeta.LaunchArguments)
+$mismatch=Run-Cycle
+$mismatchDep=@($mismatch.services | Where-Object { $_.name -eq 'postgres' })[0]
+$out=[ordered]@{ cases=@($cases); mismatch=[ordered]@{ ok=[bool]$mismatch.ok; status=[string]$mismatch.status; depStatus=[string]$mismatchDep.status; error=$mismatchDep.error; attemptExists=(Test-Path -LiteralPath $pgAttempt -PathType Leaf); startPostgresCalls=[int]$state.startPostgresCalls } }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      cases: {
+        name: string;
+        mode: string;
+        ok: boolean;
+        status: string | null;
+        depStatus: string | null;
+        error: string | null;
+        attemptGone?: boolean;
+        attemptExists?: boolean;
+        startPostgresCalls: number;
+      }[];
+      mismatch: {
+        ok: boolean;
+        status: string | null;
+        depStatus: string | null;
+        error: string | null;
+        attemptExists: boolean;
+        startPostgresCalls: number;
+      };
+    }>(script);
+    const names = ["postgres", "redis", "flaresolverr", "prowlarr", "komga", "qbittorrent", "komga-relay"];
+    for (const name of names) {
+      for (const mode of ["a", "b", "c"]) {
+        const item = raw.cases.find((entry) => entry.name === name && entry.mode === mode);
+        assert.ok(item, `missing case ${name}/${mode}`);
+        if (mode === "a" || mode === "b") {
+          assert.equal(item.ok, true, `${name}/${mode}: ${item.error}`);
+          assert.ok(
+            ["Adopted", "Started", "Recovered", "Healthy"].includes(String(item.depStatus)),
+            `${name}/${mode} dependency status ${item.depStatus}`,
+          );
+          assert.ok(["Ready", "Recovered"].includes(String(item.status)), `${name}/${mode} status ${item.status}`);
+          assert.equal(item.attemptGone, true, `${name}/${mode} attempt file must be cleared`);
+        } else {
+          assert.equal(item.ok, true, `${name}/c: ${item.error}`);
+          assert.equal(item.depStatus, "Failed", `${name}/c must refuse`);
+          assert.match(String(item.error ?? ""), /another user|ownership cannot be verified|pg_ctl|postmaster\.pid|preserving/i);
+          assert.equal(item.attemptExists, true, `${name}/c attempt file must remain`);
+          assert.equal(item.startPostgresCalls, 0, `${name}/c must not start a second postgres`);
+        }
+      }
+      const postgresB = raw.cases.find((entry) => entry.name === "postgres" && entry.mode === "b");
+      assert.equal(postgresB?.startPostgresCalls, 1, "postgres/b starts exactly once");
+    }
+    assert.equal(raw.mismatch.ok, true);
+    assert.equal(raw.mismatch.depStatus, "Failed");
+    assert.match(String(raw.mismatch.error ?? ""), /pg_ctl|postmaster\.pid/i);
+    assert.equal(raw.mismatch.attemptExists, true);
+    assert.equal(raw.mismatch.startPostgresCalls, 0);
   } finally {
     fixture.cleanup();
   }
@@ -1655,7 +1940,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
 test("low priority helper and the last-run record keep errors and exit status", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
-  const fixture = createQuietFixture(toolsRoot, 1, { realTools: true });
+  const fixture = createQuietFixture(toolsRoot, 1);
   try {
     const priorityScript = `${driverPrefix()}
 $before=[string][Diagnostics.Process]::GetCurrentProcess().PriorityClass
