@@ -3546,6 +3546,9 @@ function Invoke-ServiceSupervisionHandover {
     if($null -eq $lockTimeout){$lockTimeout=1000}
     $probation=Get-RecoveryField $Options 'ProbationSeconds'
     if($null -eq $probation){$probation=60}
+    $scheduled=$false
+    $scheduledRaw=Get-RecoveryField $Options 'Scheduled'
+    if($null -ne $scheduledRaw){$scheduled=[bool]$scheduledRaw}
     $arguments=@(
         '-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass',
         '-File',$targetConfig.ScriptPath,
@@ -3558,6 +3561,7 @@ function Invoke-ServiceSupervisionHandover {
         '-StartupLockTimeoutMilliseconds',[string][int]$lockTimeout,
         '-ProbationSeconds',[string][int]$probation
     )
+    if($scheduled){$arguments+='-Scheduled'}
     $invoke=Get-RecoveryAdapter $Adapters 'InvokePinnedSupervisor' {
         param($pwshPath,$scriptPath,$targetRootPath,$argumentList)
         & $pwshPath @argumentList
@@ -3716,6 +3720,7 @@ function Invoke-ServiceSupervisionMain {
                         MaxCooldownSeconds=$MaxCooldownSeconds
                         StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
                         ProbationSeconds=$ProbationSeconds
+                        Scheduled=$Scheduled.IsPresent
                     }
                     $runStopwatch.Stop()
                     if([int]$handover.ExitCode -eq 0){return}

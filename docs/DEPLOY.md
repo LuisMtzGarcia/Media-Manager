@@ -978,8 +978,12 @@ Resume **before** `-Run`; while the shared pause file exists, `-Run` returns
 `Paused` without starting anything. The periodic supervision task is **not
 required** for rollback. If the optional task was installed in 5.6, update it
 to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
-`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees; the
-required rollback below does not depend on it.
+`-Uninstall -DeploymentRoot $NewDeploy` only after the owner agrees, while
+supervision is still paused and before `-Resume`; the required rollback below
+does not depend on it. `-StopManaged` records the durable manual-stop marker,
+so any scheduled pass that runs between `-Resume` and the manual `-Run` stays
+`Stopped` (a scheduled handover preserves `-Scheduled`) and cannot start old or
+new code; only the explicit manual `-Run` below clears the stop marker.
 
 ```powershell
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 2f1b209"

@@ -920,7 +920,7 @@ $rootA=${psQuote(rootA)}
 $rootB=${psQuote(rootB)}
 $resolved=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $rootA
 $captured=[ordered]@{ called=$false; pwsh=$null; script=$null; target=$null; args=@() }
-$handover=Invoke-ServiceSupervisionHandover -RequestedRoot $rootA -PinnedRoot $rootB -Options @{ IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60 } -Adapters @{
+$handover=Invoke-ServiceSupervisionHandover -RequestedRoot $rootA -PinnedRoot $rootB -Options @{ IntervalMinutes=5; WaitForVolumeSeconds=0; CooldownSeconds=120; MaxCooldownSeconds=1800; StartupLockTimeoutMilliseconds=1000; ProbationSeconds=60; Scheduled=$true } -Adapters @{
   InvokePinnedSupervisor={ param($pwshPath,$scriptPath,$targetRoot,$argumentList)
     $captured.called=$true; $captured.pwsh=$pwshPath; $captured.script=$scriptPath; $captured.target=$targetRoot; $captured.args=@($argumentList)
     return 0
@@ -971,6 +971,13 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.ok(raw.args.includes("-DeploymentRoot"));
     assert.ok(raw.args.includes(rootB));
     assert.ok(raw.args.includes("-Run"));
+    assert.ok(raw.args.includes("-Scheduled"), "scheduled handover must preserve -Scheduled");
+    assert.ok(raw.args.includes("-IntervalMinutes"));
+    assert.ok(raw.args.includes("-WaitForVolumeSeconds"));
+    assert.ok(raw.args.includes("-CooldownSeconds"));
+    assert.ok(raw.args.includes("-MaxCooldownSeconds"));
+    assert.ok(raw.args.includes("-StartupLockTimeoutMilliseconds"));
+    assert.ok(raw.args.includes("-ProbationSeconds"));
     assert.match(String(raw.refused ?? ""), /checksum changed|size changed/i);
     assert.equal(raw.refusedCalled, false);
     assert.match(String(raw.resolverRefused ?? ""), /not verified/i);
