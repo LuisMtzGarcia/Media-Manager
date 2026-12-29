@@ -14,7 +14,11 @@ import {
 // same bounded ZIP reader used for normalization; no page bytes are decoded
 // here except the small ComicInfo metadata and the nested member archives.
 export const COMIC_CONTENT_MIN_ISSUE_PAGES = 2;
-export const COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE = 2;
+// A standard US comic issue has roughly 20-22 story pages. Fifteen is a
+// conservative floor: it rejects a lone issue or a truncated scan substituted
+// for a multi-issue run while allowing sparse real scans. Y: The Last Man
+// #1-60 is about 1,300-1,500 pages, well above the 900-page floor.
+export const COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE = 15;
 
 const MAX_NESTED_ARCHIVE_BYTES = 512 * 1024 ** 2;
 const MAX_DEPTH = 2;
@@ -286,6 +290,29 @@ function stripExt(name: string) {
   return name.replace(/\.(?:cbz|cbr|zip|rar)$/i, "");
 }
 
+function declaredRanges(releaseName: string | undefined) {
+  const text = releaseName ?? "";
+  let issueRange: [number, number] | undefined;
+  const issue = text.match(/#\s*0*(\d+)\s*[-\u2013\u2014~]\s*#?0*(\d+)/);
+  if (issue) {
+    const first = Number(issue[1]);
+    const last = Number(issue[2]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first)
+      issueRange = [first, last];
+  }
+  let volumeRange: [number, number] | undefined;
+  const volume = text.match(
+    /\b(?:book|vol(?:ume)?|tpb|trade\s*paperbacks?|deluxe(?:\s+edition)?|omnibus|compendium)\b[^\d#]{0,16}#?0*(\d+)\s*[-\u2013\u2014~]\s*(?:(?:book|vol(?:ume)?|tpb|trade\s*paperbacks?|deluxe(?:\s+edition)?|omnibus|compendium)\b[^\d#]{0,16})?#?0*(\d+)/i,
+  );
+  if (volume) {
+    const first = Number(volume[1]);
+    const last = Number(volume[2]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first)
+      volumeRange = [first, last];
+  }
+  return { issueRange, volumeRange };
+}
+
 function leafSegment(name: string) {
   const parts = name.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? "";
@@ -475,6 +502,7 @@ export async function inspectComicContent(
   options: { units: number[]; processingDir?: string; releaseName?: string },
 ): Promise<ComicContentReport> {
   const limits = bookLimits(data.length);
+  const declared = declaredRanges(options.releaseName);
   const wanted = editionRange(options.units);
   if (!wanted.length)
     return { ok: false, reason: "no requested issues", mode: "single", completeByEdition: false, issues: [], pages: 0, candidates: [] };
@@ -518,6 +546,23 @@ export async function inspectComicContent(
         pages: candidate.pages,
         candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
       };
+    }
+    if (candidate.path) {
+      const leaf = stripExt(leafSegment(candidate.path));
+      const issue = parseIssueNumber(candidate.path);
+      if (issue !== undefined) {
+        const missing = wanted.filter((unit) => unit !== issue);
+        return reject("missing issues " + missing.join(", "), "issues");
+      }
+      if (VOLUME_RE.test(leaf) || /\btpb\b/i.test(leaf)) {
+        const missing = declared.volumeRange
+          ? Array.from(
+              { length: declared.volumeRange[1] - declared.volumeRange[0] + 1 },
+              (_, index) => declared.volumeRange![0] + index,
+            ).filter((volume) => volume !== 1)
+          : wanted.slice(1);
+        return reject("missing volume " + (missing.join(", ") || "2"), "edition");
+      }
     }
     const minimum = COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
     if (candidate.pages < minimum) return reject("tiny page count", "edition");
@@ -608,15 +653,21 @@ export async function inspectComicContent(
     const volumes = [...new Set(volumeEntries.map((entry) => entry.volume))].sort((a, b) => a - b);
     const maximum = volumes[volumes.length - 1]!;
     const missingVolumes: number[] = [];
-    for (let volume = 1; volume <= maximum; volume++) {
+    const expectedLast = declared.volumeRange?.[1] ?? maximum;
+    const expectedFirst = declared.volumeRange?.[0] ?? 1;
+    for (let volume = expectedFirst; volume <= expectedLast; volume++) {
       if (!volumes.includes(volume)) missingVolumes.push(volume);
     }
     if (missingVolumes.length)
       return reject("missing volume " + missingVolumes.join(", "), "edition");
-    if (volumeEntries.some((entry) => entry.candidate.pages < COMIC_CONTENT_MIN_ISSUE_PAGES))
+    if (
+      volumeEntries.some(
+        (entry) => entry.candidate.pages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE,
+      )
+    )
       return reject("tiny page count", "edition");
     const totalPages = volumeEntries.reduce((sum, entry) => sum + entry.candidate.pages, 0);
-    if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * Math.max(wanted.length, volumes.length))
+    if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
       return reject("tiny page count", "edition");
     return {
       ok: true,

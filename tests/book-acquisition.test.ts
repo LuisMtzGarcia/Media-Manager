@@ -5895,7 +5895,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   const units = Array.from({ length: 7 }, (_, index) => 227 + index);
   const target: Target = { data: title, season: 1, units };
   const pages = await Promise.all(
-    Array.from({ length: 14 }, (_, index) => jpeg(["#445566", "#778899", "#aabbcc"][index % 3]!)),
+    Array.from({ length: 105 }, (_, index) => jpeg(["#445566", "#778899", "#aabbcc"][index % 3]!)),
   );
   const folder = "Daredevil Born Again TPB (1987) comicsall.net";
   const source = rar4({
@@ -5988,7 +5988,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     assert.equal(inspected.info.Series, "Daredevil: Born Again");
     assert.equal(inspected.info.Number, 1);
     assert.equal(inspected.info.Year, 1986);
-    assert.equal(inspected.pages, 14);
+    assert.equal(inspected.pages, 105);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0]![5], 1);
     assert.equal(fixture.sources[0]![6], "daredevil-born-again-tpb-v01");

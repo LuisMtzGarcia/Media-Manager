@@ -1333,10 +1333,10 @@ test("Y: The Last Man complete pack is selected automatically, downloads and imp
       .filter(([name]) => /\.(?:jpe?g|png|webp)$/i.test(name))
       .map(([, bytes]) => bytes);
     const packFiles: Record<string, Uint8Array> = {};
-    for (let page = 0; page < 120; page++)
+    for (let page = 0; page < 900; page++)
       packFiles[String(page + 1).padStart(4, "0") + ".jpg"] = samplePages[page % samplePages.length]!;
     packFiles["ComicInfo.xml"] = strToU8(
-      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>120</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
+      "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>900</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
     );
     const book = Buffer.from(zipSync(packFiles, { level: 0, mtime: new Date(2020, 0, 1) }));
     const sha = digest(book);

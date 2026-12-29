@@ -124,11 +124,11 @@ test("omnibus flat book is complete by edition when page count is plausible", as
 
 test("book set volumes without gaps is complete by edition", async () => {
   const archive = pack({
-    "Y The Last Man/Book 1.cbz": issueCbz(1, 3),
-    "Y The Last Man/Book 2.cbz": issueCbz(2, 3),
-    "Y The Last Man/Book 3.cbz": issueCbz(3, 3),
-    "Y The Last Man/Book 4.cbz": issueCbz(4, 3),
-    "Y The Last Man/Book 5.cbz": issueCbz(5, 3),
+    "Y The Last Man/Book 1.cbz": issueCbz(1, 15),
+    "Y The Last Man/Book 2.cbz": issueCbz(2, 15),
+    "Y The Last Man/Book 3.cbz": issueCbz(3, 15),
+    "Y The Last Man/Book 4.cbz": issueCbz(4, 15),
+    "Y The Last Man/Book 5.cbz": issueCbz(5, 15),
   });
   const report = await inspectComicContent(archive, title, { units: [1, 2, 3, 4, 5] });
   assert.equal(report.ok, true);
@@ -204,4 +204,48 @@ test("hostile archive paths are rejected", async () => {
     "Y #1/001.jpg": strToU8("y"),
   });
   await assert.rejects(inspectComicContent(archive, title, { units: [1] }), /UNSAFE_ARCHIVE/);
+});
+
+test("edition page counts must be realistic: a 22-page issue is not a #1-10 run and 120 pages is not Y #1-60", async () => {
+  const issue = zip({
+    ...pages("p-", 22),
+    "ComicInfo.xml": info("Y: The Last Man", 1, 22),
+  });
+  const lone = await inspectComicContent(issue, title, { units: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] });
+  assert.equal(lone.ok, false);
+  assert.match(lone.reason ?? "", /tiny page count/);
+  const shortOmnibus = zip({
+    ...pages("y-", 120),
+    "ComicInfo.xml": info("Y: The Last Man", 1, 120),
+  });
+  const omnibus = await inspectComicContent(shortOmnibus, title, {
+    units: Array.from({ length: 60 }, (_, index) => index + 1),
+    releaseName: "Y - The Last Man Omnibus (Fan Made) (2019)",
+  });
+  assert.equal(omnibus.ok, false);
+  assert.match(omnibus.reason ?? "", /tiny page count/);
+});
+
+test("releaseName volume range refuses a missing last volume and one volume never covers a run", async () => {
+  const partial = pack({
+    "Y/Book 1.cbz": issueCbz(1, 20),
+    "Y/Book 2.cbz": issueCbz(2, 20),
+    "Y/Book 3.cbz": issueCbz(3, 20),
+    "Y/Book 4.cbz": issueCbz(4, 20),
+  });
+  const missingLast = await inspectComicContent(partial, title, {
+    units: [1, 2, 3, 4, 5],
+    releaseName: "Y - The Last Man - Book 1 - 5 (2014-2015)",
+  });
+  assert.equal(missingLast.ok, false);
+  assert.match(missingLast.reason ?? "", /missing volume 5/);
+  const oneIssue = pack({ "Y/Y #1.cbz": issueCbz(1, 30) });
+  const issueRun = await inspectComicContent(oneIssue, title, { units: [1, 2, 3] });
+  assert.equal(issueRun.ok, false);
+  const oneVolume = pack({ "Y/Book 1.cbz": issueCbz(1, 150) });
+  const volumeRun = await inspectComicContent(oneVolume, title, {
+    units: [1, 2, 3, 4, 5],
+    releaseName: "Y - The Last Man - Book 1 - 5 (2014-2015)",
+  });
+  assert.equal(volumeRun.ok, false);
 });
