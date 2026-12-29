@@ -587,6 +587,92 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 8))
     assert.match(s.duplicateRelay.error ?? "", /not loopback/i);
   });
 
+  test(`${label}: jellyfin.ps1 accepts only loopback and approved LAN binding and writes the approved template`, () => {
+    const scenarios = [
+      { name: "loopback", listeners: [{ address: "127.0.0.1", port: 18096 }], accepted: true },
+      { name: "approved lan", listeners: [{ address: "192.168.1.108", port: 18096 }], accepted: true },
+      {
+        name: "loopback and approved lan",
+        listeners: [
+          { address: "127.0.0.1", port: 18096 },
+          { address: "192.168.1.108", port: 18096 },
+        ],
+        accepted: true,
+      },
+      { name: "wildcard", listeners: [{ address: "0.0.0.0", port: 18096 }], accepted: false },
+      { name: "other lan", listeners: [{ address: "192.168.1.50", port: 18096 }], accepted: false },
+      { name: "other port", listeners: [{ address: "127.0.0.1", port: 18097 }], accepted: false },
+      {
+        name: "approved lan with extra wildcard",
+        listeners: [
+          { address: "192.168.1.108", port: 18096 },
+          { address: "0.0.0.0", port: 18096 },
+        ],
+        accepted: false,
+      },
+    ];
+    for (const scenario of scenarios) {
+      const base = mkdtempSync(join(tmpdir(), "mm-jellyfin-binding-"));
+      try {
+        const scriptsDir = join(base, "scripts");
+        mkdirSync(scriptsDir, { recursive: true });
+        copyFileSync(recoveryPath, join(scriptsDir, "service-recovery.ps1"));
+        copyFileSync(detachedLaunchPath, join(scriptsDir, "detached-launch.ps1"));
+        copyFileSync(jellyfinPath, join(scriptsDir, "jellyfin.ps1"));
+        writeFileSync(join(scriptsDir, "volume.ps1"), "Write-Output 'OK'\n");
+        const listeners = scenario.listeners
+          .map(
+            (listener) =>
+              `[pscustomobject]@{LocalAddress=${psQuote(listener.address)};LocalPort=${listener.port}}`,
+          )
+          .join(",");
+        const script = `$ErrorActionPreference='Stop'
+$script:listeners=@(${listeners})
+$script:stopped=$false
+$script:started=$false
+function Get-NetTCPConnection {
+  [CmdletBinding()] param([int]$LocalPort=0,[string]$State,[int]$OwningProcess=0)
+  if($OwningProcess -gt 0){ return @($script:listeners | ForEach-Object { [pscustomobject]@{LocalAddress=$_.LocalAddress;LocalPort=$_.LocalPort;OwningProcess=$OwningProcess} }) }
+  return @()
+}
+function Start-Process {
+  [CmdletBinding()] param([string]$FilePath,[string]$WorkingDirectory,[string]$ArgumentList,[string]$WindowStyle,[string]$RedirectStandardOutput,[string]$RedirectStandardError,[switch]$PassThru)
+  $script:started=$true
+  return [pscustomobject]@{Id=999;HasExited=$false}
+}
+function Stop-Process { [CmdletBinding()] param($InputObject,[switch]$Force) $script:stopped=$true }
+function Start-Sleep { param($Milliseconds,$Seconds) }
+$errorMessage=$null
+try { . ${psQuote(join(scriptsDir, "jellyfin.ps1"))} } catch { $errorMessage=[string]$_.Exception.Message }
+$xmlPath=Join-Path (Get-Location) '.runtime/jellyfin/config/network.xml'
+$out=[ordered]@{ error=$errorMessage; stopped=[bool]$script:stopped; started=[bool]$script:started; xml=[IO.File]::ReadAllText($xmlPath) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))`;
+        const output = JSON.parse(runPowerShell(shell, script)) as {
+          error: string | null;
+          stopped: boolean;
+          started: boolean;
+          xml: string;
+        };
+        assert.equal(output.started, true, scenario.name);
+        assert.match(
+          output.xml,
+          /<LocalNetworkAddresses><string>127\.0\.0\.1<\/string><string>192\.168\.1\.108<\/string><\/LocalNetworkAddresses>/,
+          scenario.name,
+        );
+        assert.doesNotMatch(output.xml, /0\.0\.0\.0/, scenario.name);
+        if (scenario.accepted) {
+          assert.equal(output.error, null, scenario.name);
+          assert.equal(output.stopped, false, scenario.name);
+        } else {
+          assert.match(output.error ?? "", /Unexpected binding/i, scenario.name);
+          assert.equal(output.stopped, true, scenario.name);
+        }
+      } finally {
+        rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+    }
+  });
+
   test(`${label}: Device Setup shows bounded status, URLs, pairing instructions and explicit actions only`, () => {
     const result = runDriver<{
       output: string;
