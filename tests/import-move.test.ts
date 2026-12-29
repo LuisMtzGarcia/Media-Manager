@@ -345,6 +345,44 @@ test("two racing workers move one file safely", async (t) => {
   assert.equal([...journal.rows.values()][0].state, "done");
 });
 
+test("a worker that loses the race before verification finishes from the moved target", async (t) => {
+  const { root, storage } = await tempStorage(t);
+  const data = Buffer.from("synthetic film bytes for pre-move race");
+  const hash = digest(data);
+  const source = join(root, "Downloads", "Incomplete", "movie.mkv");
+  const target = join(root, "Library", "Movies", "movie.mkv");
+  await mkdir(join(root, "Downloads", "Incomplete"), { recursive: true });
+  await mkdir(join(root, "Library", "Movies"), { recursive: true });
+  await writeFile(source, data);
+  const journal = new MemoryJournal();
+  const internal = storage as unknown as { statOrNull: (path: string) => Promise<unknown> };
+  const originalStat = internal.statOrNull.bind(storage);
+  let release: (() => void) | undefined;
+  let reached!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  internal.statOrNull = async (path: string) => {
+    const result = await originalStat(path);
+    if (path === target && result === null && !release) {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+        reached();
+      });
+    }
+    return result;
+  };
+  const paused = storage.moveVerified(source, target, data.length, hash, { journal });
+  await ready;
+  assert.equal(await storage.moveVerified(source, target, data.length, hash, { journal }), target);
+  release?.();
+  assert.equal(await paused, target);
+  assert.deepEqual(await readFile(target), data);
+  await assert.rejects(stat(source), /ENOENT/);
+  assert.equal(journal.rows.size, 1);
+  assert.equal([...journal.rows.values()][0].state, "done");
+});
+
 test("cross-volume move fails closed without copying or deleting", async (t) => {
   const { root, storage } = await tempStorage(t);
   const data = Buffer.from("synthetic film bytes for cross volume");

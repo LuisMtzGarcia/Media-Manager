@@ -356,26 +356,14 @@ export class Storage {
     }
     if (!sourceStat && !targetStat) throw Error("MOVE_MISSING");
     if (!sourceStat && targetStat) {
-      if (
-        !targetStat.isFile() ||
-        targetStat.isSymbolicLink() ||
-        targetStat.nlink !== 1 ||
-        targetStat.size !== bytes
-      )
-        throw Error("MOVE_TARGET_MISMATCH");
-      const actual = await verifiedFileHash(targetPath);
-      if (actual !== hash) throw Error("MOVE_TARGET_MISMATCH");
-      if (journal) {
-        const intent = await journal.begin({
-          ...(options?.asset ? { asset: options.asset } : {}),
-          source: sourcePath,
-          target: targetPath,
-          bytes,
-          hash,
-        });
-        await journal.finish(intent.id, targetPath);
-      }
-      return targetPath;
+      return this.finishFromTarget(
+        sourcePath,
+        targetPath,
+        bytes,
+        hash,
+        journal,
+        options?.asset,
+      );
     }
     if (
       !sourceStat ||
@@ -393,9 +381,31 @@ export class Storage {
       String(sourceDev) !== String(targetDir.dev)
     )
       throw Error("CROSS_VOLUME");
-    const actual = await verifiedFileHash(sourcePath);
-    if (actual !== hash) throw Error("CHECKSUM");
-    const before = await lstat(sourcePath, { bigint: true });
+    let before: Awaited<ReturnType<typeof lstat>>;
+    try {
+      const actual = await verifiedFileHash(sourcePath);
+      if (actual !== hash) throw Error("CHECKSUM");
+      before = await lstat(sourcePath, { bigint: true });
+    } catch (error) {
+      // A racing worker may have moved the source to the target between the first stat and verification.
+      const afterSource = await this.statOrNull(sourcePath);
+      const afterTarget = await this.statOrNull(targetPath);
+      if (!afterSource && afterTarget)
+        return this.finishFromTarget(sourcePath, targetPath, bytes, hash, journal, options?.asset);
+      if (afterSource && afterTarget)
+        return this.resolveBothExist(
+          sourcePath,
+          targetPath,
+          bytes,
+          hash,
+          afterSource,
+          afterTarget,
+          journal,
+          options?.asset,
+        );
+      if (!afterSource && !afterTarget) throw Error("MOVE_MISSING");
+      throw error;
+    }
     const identity = fileIdentity(before);
     const mtime = fileMtime(before);
     let intentId: string | undefined;
@@ -496,6 +506,37 @@ export class Storage {
       throw Error("MOVE_TARGET_MISMATCH");
     }
     if (journal && intentId) await journal.finish(intentId, targetPath);
+    return targetPath;
+  }
+  private async finishFromTarget(
+    sourcePath: string,
+    targetPath: string,
+    bytes: number,
+    hash: string,
+    journal: MoveJournal | undefined,
+    asset: string | undefined,
+  ) {
+    const targetStat = await this.statOrNull(targetPath);
+    if (!targetStat) throw Error("MOVE_MISSING");
+    if (
+      !targetStat.isFile() ||
+      targetStat.isSymbolicLink() ||
+      targetStat.nlink !== 1 ||
+      targetStat.size !== bytes
+    )
+      throw Error("MOVE_TARGET_MISMATCH");
+    const actual = await verifiedFileHash(targetPath);
+    if (actual !== hash) throw Error("MOVE_TARGET_MISMATCH");
+    if (journal) {
+      const intent = await journal.begin({
+        ...(asset ? { asset } : {}),
+        source: sourcePath,
+        target: targetPath,
+        bytes,
+        hash,
+      });
+      await journal.finish(intent.id, targetPath);
+    }
     return targetPath;
   }
   private async resolveBothExist(
