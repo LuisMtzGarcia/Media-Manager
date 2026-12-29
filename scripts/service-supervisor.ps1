@@ -1859,7 +1859,15 @@ function Invoke-ServiceSupervision {
                     })
                 }
             }
-            if(-not $webChatEnabled -and -not (& $testPause $config.PauseFile)){
+            $disabledWebChatPresent=$false
+            if(-not $webChatEnabled){
+                $disabledArgs=[string]$config.WebChatArguments
+                $disabledMatcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $disabledArgs }).GetNewClosure()
+                $disabledCandidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
+                $disabledMatches=@(Get-RecoveryMatchingProcesses -Candidates $disabledCandidates -ExpectedPath $config.NodePath -RequiredTokens @($disabledArgs) -Matcher $disabledMatcher)
+                if($disabledMatches.Count -gt 0){$disabledWebChatPresent=$true}
+            }
+            if($disabledWebChatPresent -and -not (& $testPause $config.PauseFile)){
                 try{
                     $disabledStop=Stop-RecoveryDisabledWebChat -DeploymentRoot $config.DeploymentRoot -PidFile $config.WebChatPidFile -Port ([int]$config.WebChatPort) -Adapters $Adapters
                     if($disabledStop.Status -eq 'Stopped'){
