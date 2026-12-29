@@ -328,6 +328,7 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
       status: "finished",
       finished: true,
       released: 66,
+      volumeCount: 10,
       publication: { through: 66, finished: true, source: "mangabaka" },
     };
     await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
@@ -375,6 +376,24 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
         hash: "d".repeat(40),
         seeds: 37,
         files: ["BLAME! Academy and So On v01 (2017) (Digital) (danke-Empire).cbz"],
+      },
+      {
+        id: 113,
+        title: "BLAME! c001-066 (2005) (Digital) (Group)",
+        hash: "1".repeat(40),
+        seeds: 60,
+        files: Array.from(
+          { length: 66 },
+          (_, index) =>
+            `BLAME! c${String(index + 1).padStart(3, "0")}.cbz (10.0 MiB)`,
+        ),
+      },
+      {
+        id: 114,
+        title: "BLAME! Master Edition (2016-2017) (Spanish)",
+        hash: "2".repeat(40),
+        seeds: 500,
+        files: masterFiles.files,
       },
     ];
     const qbit = fakeQbit(rawByFile);
@@ -551,7 +570,7 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
   }
 });
 
-test("cut-off plain title page is followed by one seeder-sorted HTML query and skips numbered unit queries", async (t) => {
+test("cut-off plain title page is followed by one seeder-sorted HTML query and still searches missing chapters", async (t) => {
   const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
   (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
   const { parent, schema, state } = await setupSchema();
@@ -640,14 +659,194 @@ test("cut-off plain title page is followed by one seeder-sorted HTML query and s
       ),
     );
     assert.ok(
-      !listings.some((url) => /^Monster\s+\d+$/.test(url.searchParams.get("q") ?? "")),
-      "numbered unit queries should not follow a cut-off plain title page",
+      listings.some((url) => url.searchParams.get("q") === "Monster 1"),
+      "missing chapters are still searched by title + number after a cut-off title page",
     );
     assert.equal(
       result.hits.filter((hit) => hit.provider === "nyaa" && hit.ref.startsWith("/view/70")).length,
       75,
     );
     assert.ok(result.hits.some((hit) => hit.ref === "/view/7999"));
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("cut-off title page skips covered chapters and rotates remaining title+number searches over passes", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:rotation-ledger",
+      name: "Rotation Ledger",
+      year: 2024,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 12,
+      publication: { through: 12, finished: true, source: "test" },
+    };
+    await state.tx((db) => state.put(db, title));
+    const requestId = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3)",
+      [requestId, title.id, Array.from({ length: 12 }, (_, index) => index + 1)],
+    );
+    await state.pool.query("insert into searches(request) values($1)", [requestId]);
+    const requests: string[] = [];
+    const feedRows = Array.from({ length: 75 }, (_, index) => ({
+      id: 8100 + index,
+      title:
+        index === 0
+          ? "Rotation Ledger 001-006 (2024) (Digital) (Oak)"
+          : `Unrelated Series ${index} (2024) (Digital) (Oak)`,
+      hash: (index + 1).toString(16).padStart(40, "0"),
+      seeds: index === 0 ? 20 : 1,
+    }));
+    const http = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.origin !== "https://nyaa.si" || url.pathname !== "/")
+        throw Error("UNEXPECTED_HTTP " + url.href);
+      if (url.searchParams.get("q") === "Rotation Ledger" && url.searchParams.get("page") === "rss")
+        return new Response(nyaaFeed(feedRows), { status: 200 });
+      if (url.searchParams.get("page") === "rss")
+        return new Response(nyaaFeed([]), { status: 200 });
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch;
+    const discovery = new Discovery(state, http);
+    const target = {
+      data: title,
+      season: 1,
+      units: Array.from({ length: 12 }, (_, index) => index + 1),
+      mangaCollection: true,
+    };
+    await discovery.collect(requestId, { ...target, attempt: 0 }, async () => true);
+    const firstQueries = requests
+      .map((href) => new URL(href))
+      .filter((url) => url.searchParams.get("q")?.startsWith("Rotation Ledger"))
+      .map((url) => url.searchParams.get("q") ?? "");
+    assert.ok(firstQueries.includes("Rotation Ledger"));
+    assert.ok(
+      !firstQueries.some((q) => /^Rotation Ledger \d+$/.test(q)),
+      "covered chapters 1-6 must not be searched by title + number",
+    );
+    requests.length = 0;
+    await discovery.collect(requestId, { ...target, attempt: 1 }, async () => true);
+    const secondQueries = requests
+      .map((href) => new URL(href))
+      .filter((url) => url.searchParams.get("q")?.startsWith("Rotation Ledger"))
+      .map((url) => url.searchParams.get("q") ?? "");
+    assert.ok(secondQueries.includes("Rotation Ledger 7"), secondQueries.join(", "));
+    assert.ok(secondQueries.includes("Rotation Ledger 12"), secondQueries.join(", "));
+    assert.ok(!secondQueries.includes("Rotation Ledger 1"));
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("weekly packs are searched only for recent missing chapters of running series or after unknown-recency searches fail", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  try {
+    const run = async (
+      name: string,
+      units: number[],
+      publication: Title["publication"],
+      titleRows: Array<{ id: number; title: string; hash: string; seeds: number }>,
+    ) => {
+      const title: Title = {
+        id: "manga:" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        name,
+        year: 2026,
+        kind: "manga",
+        aliases: [],
+        finished: false,
+        ...(publication ? { publication } : {}),
+      };
+      await state.tx((db) => state.put(db, title));
+      const requestId = crypto.randomUUID();
+      await state.pool.query(
+        "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3)",
+        [requestId, title.id, units],
+      );
+      await state.pool.query("insert into searches(request) values($1)", [requestId]);
+      const queries: string[] = [];
+      const http = (async (input: string | URL | Request) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/") queries.push(url.searchParams.get("q") ?? "");
+        if (url.origin !== "https://nyaa.si" || url.pathname !== "/")
+          throw Error("UNEXPECTED_HTTP " + url.href);
+        if (url.searchParams.get("page") === "rss" && url.searchParams.get("q") === name)
+          return new Response(nyaaFeed(titleRows), { status: 200 });
+        if (url.searchParams.get("page") === "rss")
+          return new Response(nyaaFeed([]), { status: 200 });
+        return new Response("<html><body>No results</body></html>", { status: 200 });
+      }) as typeof fetch;
+      await state.pool.query("delete from acquisition_budget");
+      await state.pool.query("delete from discovery_shared_budget");
+      await state.pool.query("delete from discovery_clock");
+      await state.pool.query("delete from search_cache");
+      const collected = await new Discovery(state, http).collect(
+        requestId,
+        { data: title, season: 1, units, attempt: 0 },
+        async () => true,
+      );
+      await state.pool.query("update searches set phase='complete' where request=$1", [requestId]);
+      void collected;
+      return queries;
+    };
+    const weekly = (queries: string[]) =>
+      queries.some((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q));
+    const oldQueries = await run(
+      "Old Weekly Ledger",
+      [50],
+      { through: 100, finished: false, source: "test" },
+      [],
+    );
+    assert.equal(weekly(oldQueries), false, "old missing chapter must not search weekly packs");
+    const recentQueries = await run(
+      "Recent Weekly Ledger",
+      [99],
+      { through: 100, finished: false, source: "test" },
+      [],
+    );
+    assert.equal(weekly(recentQueries), true, "recent missing chapter should search weekly packs");
+    const unknownQueries = await run("Unknown Weekly Ledger", [50], undefined, []);
+    assert.equal(
+      weekly(unknownQueries),
+      true,
+      "unknown recency searches weekly packs after title and number found nothing",
+    );
+    const coveredQueries = await run("Covered Weekly Ledger", [50], undefined, [
+      {
+        id: 8200,
+        title: "Covered Weekly Ledger 50 (2026) (Digital) (Oak)",
+        hash: "a".repeat(40),
+        seeds: 20,
+      },
+    ]);
+    assert.equal(
+      weekly(coveredQueries),
+      false,
+      "chapter already covered by title search must not trigger weekly packs",
+    );
+    assert.ok(!coveredQueries.includes("Covered Weekly Ledger 50"));
   } finally {
     (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
   }
