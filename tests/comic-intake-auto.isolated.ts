@@ -1676,3 +1676,170 @@ test("held notice and item_notices row roll back together when notice delivery f
     assert.equal(await count(state, "select count(*)::int n from actor_notices where mid like 'held:%'"), 0);
   });
 });
+
+test("natural comic requests start clear ones, ask on guesses and keep creator hints out of titles", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const ask = (actor: string, mid: string, text: string) => r.handle(actor, mid, text);
+    const clear = await ask("telegram:50", "n1", "the boys comicbook");
+    assert.match(clear.text, /Discovery started; no download authorized yet\./);
+    const boys = (await state.pool.query("select title_text,scope from comic_intakes where actor='telegram:50'")).rows[0];
+    assert.equal(boys.title_text, "The Boys");
+    assert.deepEqual(boys.scope, { kind: "comic" });
+
+    assert.match((await ask("telegram:51", "n2", "download 30 days of night the comicobok")).text, /Discovery started/);
+    assert.equal(
+      (await state.pool.query("select title_text from comic_intakes where actor='telegram:51'")).rows[0].title_text,
+      "30 Days of Night",
+    );
+    assert.match(
+      (await ask("telegram:52", "n3", "Add Ultimate fantastic four to the download queue, the old one")).text,
+      /Discovery started/,
+    );
+    assert.equal(
+      (await state.pool.query("select title_text from comic_intakes where actor='telegram:52'")).rows[0].title_text,
+      "Ultimate Fantastic Four",
+    );
+    assert.match(
+      (
+        await ask(
+          "telegram:53",
+          "n4",
+          "darth vader comic book i think its from charles soule, the best regarding one",
+        )
+      ).text,
+      /Discovery started/,
+    );
+    const darth = (await state.pool.query("select title_text,scope from comic_intakes where actor='telegram:53'")).rows[0];
+    assert.equal(darth.title_text, "Darth Vader");
+    assert.equal(darth.scope.creator, "Charles Soule");
+    assert.ok(!/charles|soule/i.test(darth.title_text));
+
+    const guesses: Array<[string, string, string, string, string]> = [
+      ["telegram:54", "marvel civil war", "Civil War", "", "comic"],
+      ["telegram:55", "hawkeve by matt fraciton", "hawkeve", "Matt Fraciton", "comic"],
+      ["telegram:56", "wolverine the origin", "Wolverine: Origin", "", "comic"],
+      ["telegram:57", "monster by barry windsor smith", "Monster", "Barry Windsor Smith", "movie"],
+    ];
+    for (const [actor, text, title, creator, answer] of guesses) {
+      const question = await ask(actor, "q-" + actor, text);
+      assert.match(question.text, /Reply comic, manga, movie, tv, anime or cancel\./, text);
+      if (creator) assert.ok(question.text.includes(creator), question.text);
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intakes where actor=$1", [actor]),
+        0,
+        text,
+      );
+      const answered = await ask(actor, "a-" + actor, answer);
+      if (answer === "comic") {
+        assert.match(answered.text, /Discovery started/, text);
+        const row = (
+          await state.pool.query("select title_text,scope from comic_intakes where actor=$1", [actor])
+        ).rows[0];
+        assert.equal(row.title_text, title, text);
+        if (creator) assert.equal(row.scope.creator, creator, text);
+      } else {
+        assert.match(answered.text, /not a comic lookup/i, text);
+        assert.equal(
+          await count(state, "select count(*)::int n from comic_intakes where actor=$1", [actor]),
+          0,
+          text,
+        );
+      }
+      assert.equal(await count(state, "select count(*)::int n from requests"), 0, text);
+    }
+  });
+});
+
+test("rephrasing an already searching comic request says so instead of No reliable match", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:60";
+    const first = await r.handle(actor, "r1", "download y the last man comic #1-60");
+    assert.match(first.text, /Discovery started; no download authorized yet\./);
+    const again = await r.handle(actor, "r2", "y the last man comicbook #1-60");
+    assert.match(again.text, /Already looking for Y: The Last Man #1-60\./);
+    assert.doesNotMatch(again.text, /No reliable match/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1", [actor]), 1);
+    assert.equal(
+      (await state.pool.query("select title_text from comic_intakes where actor=$1", [actor])).rows[0].title_text,
+      "Y: The Last Man",
+    );
+  });
+});
+
+test("pending comic lookups are listed, cancellable by title and isolated per person", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const a = "telegram:81";
+    const b = "telegram:82";
+    await r.handle(a, "c1", "the boys comicbook");
+    await r.handle(b, "c2", "omega men dc comics");
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 2);
+    const plain = await r.handle(a, "c3", "cancel");
+    assert.match(plain.text, /pending comic lookups/i);
+    assert.match(plain.text, /The Boys/);
+    assert.match(plain.text, /cancel <title>/);
+    assert.doesNotMatch(plain.text, /Selection cleared/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state in ('pending','running','ambiguous')"), 2);
+    const status = await r.handle(a, "c4", "status");
+    assert.match(status.text, /The Boys/);
+    assert.match(status.text, /cancel <title>/);
+    assert.doesNotMatch(status.text, /Omega Men/);
+    const cancelled = await r.handle(a, "c5", "cancel The Boys");
+    assert.match(cancelled.text, /Cancelled the comic request for "The Boys"\. Nothing was downloaded\./);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1 and state='failed'", [a]), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1 and state='pending'", [b]), 1);
+    const none = await r.handle(a, "c6", "cancel Omega Men");
+    assert.match(none.text, /No pending comic lookup matches/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1 and state='pending'", [b]), 1);
+  });
+});
+
+test("pending clarification answers bind to the right person and ordinary chat starts no lookup", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const c = "telegram:90";
+    const d = "telegram:91";
+    assert.match((await r.handle(c, "p1", "wolverine the origin")).text, /Reply comic/);
+    assert.match((await r.handle(d, "p2", "monster by barry windsor smith")).text, /Barry Windsor Smith/);
+    assert.match((await r.handle(c, "p3", "comic")).text, /Discovery started/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1", [c]), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1", [d]), 0);
+    assert.match((await r.handle(d, "p4", "cancel")).text, /Cancelled the comic request for "Monster"/);
+    assert.match((await r.handle(d, "p5", "comic")).text, /No reliable match/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1", [d]), 0);
+
+    const messages = [
+      "what is new?",
+      "status",
+      "thanks",
+      "yes",
+      "2",
+      "cancel",
+      "never mind",
+      "The Boys TV show",
+      "Civil War movie",
+      "Monster anime",
+      "Download Paper Comet chapter 1",
+      "Download Transformers 2007 movie",
+      "Download Storage Wars",
+      "hola",
+      "gracias",
+    ];
+    for (const [index, text] of messages.entries()) {
+      const actor = `telegram:${100 + index}`;
+      await r.handle(actor, "o" + index, text);
+      assert.equal(
+        await count(state, "select count(*)::int n from comic_intakes where actor=$1", [actor]),
+        0,
+        text,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from requests where actor=$1", [actor]),
+        0,
+        text,
+      );
+    }
+  });
+});

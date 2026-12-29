@@ -19,9 +19,16 @@ import {
   parse,
   sample,
   titleBookStatus,
+  titleLookupKey,
   type Kind,
   type Title,
 } from "./catalog";
+import {
+  analyzeComicRequest,
+  comicScopeLabel,
+  stripMediaWords,
+  type ComicAnalysis,
+} from "./comic-requests";
 import { LocalAI } from "./ai";
 import {
   MANGA_COLLECTION_LIMIT,
@@ -34,6 +41,7 @@ import {
   answerIntakeQuestion,
   cancelIntakeQuestion,
   holdIntakeQuestions,
+  intakeKey,
   lastDeliveredIntakeQuestion,
   listingUnits,
   parseComicRequest,
@@ -61,6 +69,13 @@ type RestartOffer = {
   season: number;
   units: number[];
 };
+type PendingComic = {
+  raw: string;
+  title: string;
+  creator?: string;
+  publisher?: string;
+  at: string;
+};
 type Context = {
   current?: string;
   season?: number;
@@ -69,6 +84,7 @@ type Context = {
   choicesMid?: string;
   preference?: MoviePreference;
   restart?: RestartOffer;
+  pendingComic?: PendingComic;
 };
 type QuestionTarget =
   | { kind: "catalog" }
@@ -159,6 +175,79 @@ async function currentQuestion(
     return { kind: "intake", intakeId: intake.intakeId, titleText: intake.titleText };
   if (catalog.at) return { kind: "catalog" };
   return undefined;
+}
+
+type ActiveComicLookup = {
+  id: number | string;
+  title_text: string;
+  scope: Record<string, unknown>;
+  state: string;
+  normalized: string;
+};
+
+async function activeComicLookups(
+  db: PoolClient,
+  actor: string,
+): Promise<ActiveComicLookup[]> {
+  return (
+    await db.query(
+      "select id,title_text,scope,state,normalized from comic_intakes where actor=$1 and state in ('pending','running','ambiguous') and expires>now() order by created,id",
+      [actor],
+    )
+  ).rows as ActiveComicLookup[];
+}
+
+async function findActiveComicIntake(
+  db: PoolClient,
+  actor: string,
+  title: string,
+  scope: Record<string, unknown>,
+) {
+  const row = (
+    await db.query(
+      "select id,title_text,scope,state from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3 and expires>now() and state in ('pending','running','ambiguous','ready')",
+      [actor, normalize(title), intakeKey(title, scope)],
+    )
+  ).rows[0] as
+    | { id: number | string; title_text: string; scope: Record<string, unknown>; state: string }
+    | undefined;
+  return row;
+}
+
+function pendingComicLine(pending: PendingComic): string {
+  const details = [pending.creator ? `by ${pending.creator}` : "", pending.publisher ? `(${pending.publisher})` : ""]
+    .filter(Boolean)
+    .join(" ");
+  return `Comic question: ${pending.title}${details ? ` ${details}` : ""} (awaiting confirmation)`;
+}
+
+function comicClarification(analysis: ComicAnalysis): string {
+  const details = [analysis.creator ? `by ${analysis.creator}` : "", analysis.publisher ? `(${analysis.publisher})` : ""]
+    .filter(Boolean)
+    .join(" ");
+  return `Did you mean the comic "${analysis.title}"${details ? ` ${details}` : ""}? Reply comic, manga, movie, tv, anime or cancel.`;
+}
+
+async function pendingComicCurrent(
+  db: PoolClient,
+  actor: string,
+  ctx: Context,
+): Promise<boolean> {
+  if (!ctx.pendingComic) return false;
+  const catalog = await catalogDelivery(db, actor, ctx);
+  const intake = await lastDeliveredIntakeQuestion(db, actor);
+  const at = Date.parse(ctx.pendingComic.at);
+  const catalogAt = catalog.at?.getTime();
+  const intakeAt = intake?.deliveredAt.getTime();
+  return at >= (catalogAt ?? 0) && at >= (intakeAt ?? 0);
+}
+
+function pendingComicListText(lookups: ActiveComicLookup[], ctx: Context): string {
+  const lines = lookups.map(
+    (row) => `- ${row.title_text}${comicScopeLabel(row.scope)}${row.state === "ambiguous" ? " (question pending)" : ""}`,
+  );
+  if (ctx.pendingComic) lines.push(`- ${pendingComicLine(ctx.pendingComic)}`);
+  return lines.join("\n");
 }
 
 function mangaTextWithoutTitle(text: string, title: Title) {
@@ -371,6 +460,40 @@ export class Requests {
     if (normalize(value) === normalize(text)) return;
     return value;
   }
+  private async startComicIntake(
+    db: PoolClient,
+    actor: string,
+    raw: string,
+    fallbackTitle?: string,
+  ): Promise<Reply> {
+    const { title: titleText, scope } = parseComicRequest(raw);
+    const titleTextValue = titleText || fallbackTitle || "";
+    if (scope.invalid) {
+      return {
+        text: "No reliable match. Clarify the issue range with one title and one issue or range per message (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+      };
+    }
+    if (!titleTextValue) {
+      return {
+        text: "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+      };
+    }
+    const started = await recordComicIntake(db, actor, titleTextValue, scope);
+    if (!started) {
+      const existing = await findActiveComicIntake(db, actor, titleTextValue, scope);
+      if (existing)
+        return {
+          text: `Already looking for ${existing.title_text}${comicScopeLabel(existing.scope)}.`,
+        };
+      return {
+        text: "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
+      };
+    }
+    return {
+      text: "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title. Discovery started; no download authorized yet.",
+    };
+  }
+
   private async prepareSeason(id: string, season: number) {
     try {
       await this.releases.refresh(id, season);
@@ -390,7 +513,12 @@ export class Requests {
     let found: string[] | undefined;
     let lookupError: string | undefined;
     let movieError: string | undefined;
-    const movie = !lookup ? interpretMovieRequest(raw.trim()) : undefined;
+    const rawText = raw.trim();
+    const naturalGuard = lookup ? undefined : analyzeComicRequest(rawText);
+    const movie =
+      !lookup && !(naturalGuard?.candidate && naturalGuard.ambiguous)
+        ? interpretMovieRequest(rawText)
+        : undefined;
     const followup =
       process.env.TMDB_TOKEN &&
       raw
@@ -536,11 +664,15 @@ export class Requests {
           [actor],
         )
       ).rows;
-      return {
-        text:
-          rows.map((x) => [x.name, "S" + x.season, "#" + x.unit, x.state].join(" ")).join("\n") ||
-          "No requests yet.",
-      };
+      const lines = rows.map((x) => [x.name, "S" + x.season, "#" + x.unit, x.state].join(" "));
+      const pending = await activeComicLookups(db, actor);
+      if (pending.length || ctx.pendingComic) {
+        lines.push("Pending comic lookups:");
+        if (pending.length) lines.push(pendingComicListText(pending, {}));
+        if (ctx.pendingComic) lines.push(`- ${pendingComicLine(ctx.pendingComic)}`);
+        lines.push("Reply cancel <title> to cancel a comic lookup.");
+      }
+      return { text: lines.join("\n") || "No requests yet." };
     }
     if (!explicitRequest && storageQuestion.test(text.trim()))
       return { text: storage || "Storage unavailable." };
@@ -555,6 +687,15 @@ export class Requests {
       return { text: "Stopped monitoring." };
     }
     if (!explicitRequest && isCancellation(text)) {
+      const pendingCurrent = await pendingComicCurrent(db, actor, ctx);
+      if (ctx.pendingComic && !pendingCurrent) delete ctx.pendingComic;
+      if (pendingCurrent && ctx.pendingComic) {
+        const pending = ctx.pendingComic;
+        delete ctx.pendingComic;
+        return {
+          text: `Cancelled the comic request for "${pending.title}". Nothing was downloaded.`,
+        };
+      }
       const current = await currentQuestion(db, actor, ctx);
       delete ctx.restart;
       if (current?.kind === "intake")
@@ -564,7 +705,89 @@ export class Requests {
       delete ctx.choicesAt;
       delete ctx.choicesMid;
       await cancelMangaIntent(db, actor, offers);
-      return { text: "Selection cleared." };
+      if (current?.kind === "catalog" || offers.length) return { text: "Selection cleared." };
+      const pending = await activeComicLookups(db, actor);
+      if (pending.length)
+        return {
+          text:
+            "You have pending comic lookups:\n" +
+            pendingComicListText(pending, ctx) +
+            "\nReply cancel <title> to cancel one.",
+        };
+      return { text: "Nothing to cancel." };
+    }
+    if (!explicitRequest) {
+      const targeted = text.trim().match(/^(?:cancel|cancelar)\s+(.+)$/i);
+      if (targeted) {
+        const rawTarget = targeted[1]!.trim().replace(/^["'“”]+|["'“”]+$/g, "");
+        const targetTitle = stripMediaWords(
+          rawTarget
+            .replace(/#.*$/i, "")
+            .replace(/\s+(?:issues?|no\.?)\s*\d.*$/i, ""),
+        ).trim();
+        const lookups = await activeComicLookups(db, actor);
+        const matches = lookups.filter(
+          (row) =>
+            normalize(targetTitle) === row.normalized ||
+            titleLookupKey(targetTitle) === titleLookupKey(row.title_text),
+        );
+        let cancelledPending: string | undefined;
+        if (
+          ctx.pendingComic &&
+          (normalize(targetTitle) === normalize(ctx.pendingComic.title) ||
+            titleLookupKey(targetTitle) === titleLookupKey(ctx.pendingComic.title))
+        ) {
+          cancelledPending = ctx.pendingComic.title;
+          delete ctx.pendingComic;
+        }
+        if (!matches.length && !cancelledPending) {
+          const pending = await activeComicLookups(db, actor);
+          return {
+            text: pending.length
+              ? `No pending comic lookup matches "${rawTarget}". Pending:\n${pendingComicListText(pending, ctx)}\nReply cancel <title> to cancel one.`
+              : `No pending comic lookup matches "${rawTarget}".`,
+          };
+        }
+        const messages: string[] = [];
+        for (const match of matches)
+          messages.push(await cancelIntakeQuestion(db, actor, Number(match.id)));
+        if (cancelledPending)
+          messages.push(
+            `Cancelled the comic request for "${cancelledPending}". Nothing was downloaded.`,
+          );
+        return { text: messages.join("\n") };
+      }
+    }
+    if (ctx.pendingComic && !(await pendingComicCurrent(db, actor, ctx))) delete ctx.pendingComic;
+    if (ctx.pendingComic) {
+      const pending = ctx.pendingComic;
+      const answer = stripPolite(text);
+      if (/^(?:comic|comics|comicbook|comic\s*book|manga|1)$/.test(answer)) {
+        delete ctx.pendingComic;
+        return await this.startComicIntake(db, actor, pending.raw, pending.title);
+      }
+      if (/^(?:movie|film|tv|tv\s+show|tv\s+series|anime|2|3|4|5)$/.test(answer)) {
+        delete ctx.pendingComic;
+        return {
+          text: `Okay, not a comic lookup for "${pending.title}". Nothing was queued.`,
+        };
+      }
+      delete ctx.pendingComic;
+    }
+    const natural = !selected ? analyzeComicRequest(text) : undefined;
+    if (natural?.ambiguous && natural.reason !== "title" && !selected) {
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
+      ctx.pendingComic = {
+        raw: text.trim(),
+        title: natural.title,
+        ...(natural.creator ? { creator: natural.creator } : {}),
+        ...(natural.publisher ? { publisher: natural.publisher } : {}),
+        at: new Date().toISOString(),
+      };
+      return { text: comicClarification(natural) };
     }
     const yearChoice = text.match(/^(?:yes|confirm)?\s*(\d+)?\s*((?:18|19|20)\d{2})$/i);
     if (yearChoice) {
@@ -645,6 +868,18 @@ export class Requests {
       !qualifier &&
       text.trim().length <= 40 &&
       text.trim().split(/\s+/).filter(Boolean).length <= 4;
+    if (
+      !selected &&
+      !contextual &&
+      clean &&
+      natural?.clear &&
+      (natural.signals.comicWord || natural.signals.mangaWord || natural.signals.queue) &&
+      (!natural.signals.requestVerb ||
+        natural.signals.queue ||
+        /#\s*\d|\bissues?\b/i.test(text))
+    ) {
+      return await this.startComicIntake(db, actor, text);
+    }
     let items =
       selected ??
       (contextual
@@ -652,6 +887,20 @@ export class Requests {
           ? [await title(db, ctx.current)]
           : []
         : await this.state.search(db, clean));
+    if (natural?.ambiguous && natural.reason === "title" && !items.length && !selected && !contextual) {
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
+      ctx.pendingComic = {
+        raw: text.trim(),
+        title: natural.title,
+        ...(natural.creator ? { creator: natural.creator } : {}),
+        ...(natural.publisher ? { publisher: natural.publisher } : {}),
+        at: new Date().toISOString(),
+      };
+      return { text: comicClarification(natural) };
+    }
     let suggestion: string | undefined;
     if (!items.length && !selected && !contextual && clean) {
       const hint = await this.interpretTitle(clean);
@@ -668,27 +917,26 @@ export class Requests {
         items = await this.state.search(db, retry);
       }
     }
-    let comicStarted = false;
     if (
       !items.length &&
       !selected &&
       !contextual &&
       clean &&
-      parse(text).kind === "comic" &&
-      /^(?:please\s+)?(?:download|get|find|fetch|add)\b/i.test(text.trim())
+      natural?.clear
     ) {
-      const { title: titleText, scope } = parseComicRequest(text);
-      if (scope.invalid) {
-        return {
-          text: "No reliable match. Clarify the issue range with one title and one issue or range per message (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
-        };
-      }
       // Any valid explicit comic intake (title alone included) starts discovery,
       // but only a successful insert may claim it.
-      comicStarted = await recordComicIntake(db, actor, titleText || clean, scope);
+      const intakeReply = await this.startComicIntake(db, actor, text);
+      if (suggestion && intakeReply.text.includes("Discovery started"))
+        return {
+          text:
+            `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.` +
+            " Discovery started; no download authorized yet.",
+        };
+      return intakeReply;
     }
     if (!items.length) {
-      if (hadOffer && shortReply && !comicStarted)
+      if (hadOffer && shortReply)
         return {
           text: ctx.restart
             ? "Reply yes to start it again, or cancel."
@@ -699,13 +947,11 @@ export class Requests {
       delete ctx.choicesMid;
       delete ctx.restart;
       return {
-        text:
-          (contextual
-            ? "Confirm a title first."
-            : suggestion
-              ? `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.`
-              : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.") +
-          (comicStarted ? " Discovery started; no download authorized yet." : ""),
+        text: contextual
+          ? "Confirm a title first."
+          : suggestion
+            ? `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.`
+            : "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
       };
     }
     delete ctx.choices;

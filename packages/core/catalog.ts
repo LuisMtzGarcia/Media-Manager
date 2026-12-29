@@ -1,3 +1,10 @@
+import {
+  cleanComicTitle,
+  comicSignals,
+  stripLeadingRequest,
+  stripMediaWords,
+} from "./comic-requests";
+
 export type Kind = "movie" | "tv" | "anime" | "animeMovie" | "comic" | "manga";
 export type BookStatus = "finished" | "cancelled" | "hiatus" | "ongoing" | "unknown";
 export function parseBookStatus(value: unknown): BookStatus {
@@ -268,13 +275,14 @@ function splitReleaseYear(value: string) {
       }
     }
   }
-  return { query: text.replace(/^[\s,;:.!?-]+|[\s,;:.!?-]+$/g, "").trim(), year };
+  return { query: text.replace(/^[\s,;:.–—-]+|[\s,;:.–—-]+$/g, "").trim(), year };
 }
 
 export function parse(text: string) {
-  const kind: Kind | undefined = /\bcomic(?: ?book)?\b/i.test(text)
+  const signals = comicSignals(text);
+  const kind: Kind | undefined = signals.comicWord
     ? "comic"
-    : /\bmanga\b/i.test(text)
+    : signals.mangaWord
       ? "manga"
       : /\banime movie\b/i.test(text)
         ? "animeMovie"
@@ -284,14 +292,12 @@ export function parse(text: string) {
             ? "anime"
             : /\btv show\b/i.test(text)
               ? "tv"
-              : undefined;
-  let value = text.replace(/^(?:please )?(?:download|get|find|fetch|add)\s+(?:the )?/i, "");
+              : !signals.otherMedia && (signals.publisher || signals.queue || signals.issue)
+                ? "comic"
+                : undefined;
+  let value = stripLeadingRequest(text);
   if (kind === "movie") value = stripMovieMarkers(value);
-  else
-    value = value.replace(
-      /\b(?:the )?(?:comic(?: ?book)?|manga|anime movie|movie|anime|tv show)\b/gi,
-      " ",
-    );
+  else value = cleanComicTitle(stripMediaWords(value));
   const { query, year } = splitReleaseYear(value.replace(/\s+/g, " ").trim());
   return { query, kind, year };
 }

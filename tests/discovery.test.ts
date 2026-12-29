@@ -303,6 +303,7 @@ class ResolverState {
     normalized: string;
     scope: Record<string, unknown>;
     scope_hash: string;
+    state: string;
   }[] = [];
   private next = 0;
   readonly pool = { query: (sql: string, params: unknown[] = []) => this.query(sql, params) };
@@ -370,7 +371,27 @@ class ResolverState {
     if (sql.startsWith("select pg_advisory_xact_lock")) return ok([], 1);
     if (
       sql.startsWith(
-        "select id from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+        "select id,title_text,scope,state,normalized from comic_intakes where actor=$1 and state in",
+      )
+    ) {
+      const rows = this.intakes
+        .filter(
+          (r) =>
+            r.actor === String(params[0]) &&
+            ["pending", "running", "ambiguous"].includes(r.state),
+        )
+        .map((r) => ({
+          id: r.id,
+          title_text: r.title_text,
+          scope: r.scope,
+          state: r.state,
+          normalized: r.normalized,
+        }));
+      return ok(rows);
+    }
+    if (
+      sql.startsWith(
+        "select id,state,expires<=now() expired from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
       )
     ) {
       const row = this.intakes.find(
@@ -379,7 +400,22 @@ class ResolverState {
           r.normalized === String(params[1]) &&
           r.scope_hash === String(params[2]),
       );
-      return row ? ok([{ id: row.id }], 1) : ok([], 0);
+      return row ? ok([{ id: row.id, state: row.state, expired: false }], 1) : ok([], 0);
+    }
+    if (
+      sql.startsWith(
+        "select id,title_text,scope,state from comic_intakes where actor=$1 and normalized=$2 and scope_hash=$3",
+      )
+    ) {
+      const row = this.intakes.find(
+        (r) =>
+          r.actor === String(params[0]) &&
+          r.normalized === String(params[1]) &&
+          r.scope_hash === String(params[2]),
+      );
+      return row
+        ? ok([{ id: row.id, title_text: row.title_text, scope: row.scope, state: row.state }], 1)
+        : ok([], 0);
     }
     if (
       sql.startsWith(
@@ -413,6 +449,7 @@ class ResolverState {
         normalized: String(params[2]),
         scope: JSON.parse(String(params[3])),
         scope_hash: String(params[4]),
+        state: "pending",
       });
       return ok([{ id: this.intakes.length }], 1);
     }
@@ -631,7 +668,7 @@ test("unresolved input keeps a usable clarification or retry path on every infer
     const invalid = new Requests(state as unknown as State, provider, undefined, {
       suggest: async () => bad as unknown as string,
     });
-    const reply = await ask(invalid, `bad-${index}`, "download zorblax manga");
+    const reply = await ask(invalid, `bad-${index}`, `download zorblax${index} manga`);
     assert.match(reply.text, /No reliable match/);
     assert.match(reply.text, /\/lookup/);
     assert.ok(!reply.text.includes("Did you mean"), `bad output leaked: ${String(bad)}`);
@@ -640,7 +677,7 @@ test("unresolved input keeps a usable clarification or retry path on every infer
   const unmatched = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => "Unknown Garbage",
   });
-  const clarified = await ask(unmatched, "unmatched-1", "download zorblax comic");
+  const clarified = await ask(unmatched, "unmatched-1", "download zorblax unmatched comic");
   assert.match(clarified.text, /No reliable match\. Did you mean "Unknown Garbage"\?/);
   assert.match(clarified.text, /\/lookup/);
 
@@ -663,7 +700,7 @@ test("unresolved input keeps a usable clarification or retry path on every infer
       recovered.text,
       failure === "TMDB_CONFIG" ? /TMDB_CONFIG/ : /Metadata provider unavailable/,
     );
-    const fallback = await ask(outage, `outage-${index}-miss`, "download zorblax comic");
+    const fallback = await ask(outage, `outage-${index}-miss`, `download zorblax outage ${index} comic`);
     assert.match(fallback.text, /No reliable match/);
   }
 });
@@ -692,7 +729,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
     "comic-miss-2",
     "download Harbor Signal comic #2-4",
   );
-  assert.match(replay.text, /No reliable match/);
+  assert.match(replay.text, /Already looking for Harbor Signal #2-4/);
+  assert.doesNotMatch(replay.text, /No reliable match/);
   assert.doesNotMatch(replay.text, /Discovery started/);
   assert.equal(state.intakes.length, 1);
   const invalid = await requests.handle(
