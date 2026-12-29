@@ -70,7 +70,11 @@ function candidate(key: string, release: Hit, extra: Record<string, unknown> = {
   };
 }
 
-function searchEngine(rows: Record<string, unknown>[], logRows: { detail: string }[] = []) {
+function searchEngine(
+  rows: Record<string, unknown>[],
+  logRows: { detail: string }[] = [],
+  discoveryRows: { name: string; outcome: string; reasons: string[] }[] = [],
+) {
   const request = "11111111-1111-4111-8111-111111111111";
   const queries: { sql: string; params: unknown[] }[] = [];
   const state = {
@@ -80,6 +84,8 @@ function searchEngine(rows: Record<string, unknown>[], logRows: { detail: string
         if (sql.startsWith("select d.*,ts.actor")) return { rows, rowCount: rows.length };
         if (sql.startsWith("select detail from search_log"))
           return { rows: logRows, rowCount: logRows.length };
+        if (sql.startsWith("select release->>'name' as name"))
+          return { rows: discoveryRows, rowCount: discoveryRows.length };
         if (sql.startsWith("select to_char(date_trunc('day', now())"))
           return { rows: [{ at: "00:00", seconds: 3600 }], rowCount: 1 };
         throw Error("UNEXPECTED_POOL_QUERY: " + sql);
@@ -193,4 +199,27 @@ test("waiting reason reports temporary provider failures instead of no viable ma
     assert.match(summary, /Limited search/, code);
     assert.doesNotMatch(summary, /No viable match/, code);
   }
+});
+
+test("first full search tells the user what was searched, seen and refused", async () => {
+  const engine = searchEngine(
+    [],
+    [{ detail: "getcomics-rss \u00b7 Y: The Last Man \u00b7 3" }],
+    [
+      {
+        name: "Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)",
+        outcome: "reject",
+        reasons: ["wrong year or run", "collection instead of issues"],
+      },
+    ],
+  );
+  await engine.choose();
+  const update = engine.queries.find((query) => query.params[1] === "waiting");
+  assert.ok(update);
+  const summary = String(update.params[2]);
+  assert.match(summary, /first full search/i);
+  assert.match(summary, /getcomics-rss: Y: The Last Man/);
+  assert.match(summary, /Y \u2013 The Last Man #1 \u2013 60/);
+  assert.match(summary, /wrong year or run/);
+  assert.match(summary, /collection instead of issues/);
 });

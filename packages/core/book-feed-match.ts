@@ -212,13 +212,29 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
       if (joined !== alias) continue;
       let index = i + 1;
       if (index >= tokens.length) return;
+      // Skip separators and unambiguous edition descriptors between the series
+      // label and its volume/chapter marker (for example "Master Edition v01"
+      // or "Blame - (v01)").
+      while (index < tokens.length) {
+        const bare = tokens[index].replace(/^[()[\]]+|[()[\]]+$/g, "").replace(/[.,;:]+$/g, "");
+        if (!bare || /^[-\u2013\u2014:]+$/.test(bare)) {
+          index++;
+          continue;
+        }
+        if (/^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by)$/i.test(bare)) {
+          index++;
+          continue;
+        }
+        break;
+      }
+      if (index >= tokens.length) return;
       // Optional exact publication year token between series and marker.
       const year = tokens[index].match(/^\(?(\d{4})\)?$/);
       if (year) {
         if (Number(year[1]) !== t.year) return;
         index++;
       }
-      const rawFirst = tokens[index];
+      const rawFirst = tokens[index]?.replace(/^[(\[]+|[)\]]+$/g, "");
       if (!rawFirst) return;
       const first = rawFirst.replace(/[,;:)\]]+$/g, "").replace(/\.+$/g, "");
       if (!first) return;

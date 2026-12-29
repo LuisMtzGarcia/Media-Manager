@@ -1004,6 +1004,67 @@ export function bookOffer(
   }
 }
 
+function comicCoverageQuestion(target: Target, release: Hit): { units: number[]; reason: string } | undefined {
+  if (target.data.kind !== "comic" || target.data.finished === false) return;
+  const cleaned = releaseName(release.name).replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "").trim();
+  if (!cleaned || /\bS\d{1,3}E\d{1,4}\b/i.test(cleaned)) return;
+  const series = normalize(cleaned);
+  const aliases = [target.data.name, ...target.data.aliases]
+    .map(normalize)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (!aliases.some((alias) => series.startsWith(alias))) return;
+  const yearMatch = cleaned.match(/\b((?:19|20)\d{2})\b/);
+  const year = yearMatch ? Number(yearMatch[1]) : undefined;
+  const editionLike =
+    /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|extras?|bonus|compendium|hardcover|library)\b/i.test(
+      cleaned,
+    );
+  if (year !== undefined && year < target.data.year) return;
+  if (year !== undefined && year !== target.data.year && !editionLike) return;
+  const requested = [...new Set(target.units)].filter(
+    (unit) => Number.isSafeInteger(unit) && unit > 0,
+  );
+  if (!requested.length) return;
+  const ranges: [number, number][] = [];
+  for (const match of cleaned.matchAll(/#\s*(\d+)(?:\s*[-\u2013~\u2014]\s*#?(\d+))?/g)) {
+    const first = Number(match[1]);
+    const last = Number(match[2] ?? match[1]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first >= 1 && last >= first)
+      ranges.push([first, last]);
+  }
+  if (ranges.length) {
+    if (year !== undefined && year > target.data.year + 1) return;
+    const covered = requested.filter((unit) =>
+      ranges.some(([first, last]) => unit >= first && unit <= last),
+    );
+    if (covered.length === requested.length) {
+      const extras =
+        /\b(?:extras?|bonus|tpb|trade\s+paperback|omnibus|deluxe|collection|complete)\b/i.test(
+          cleaned,
+        ) || ranges.some(([first, last]) => last - first + 1 > requested.length);
+      return {
+        units: requested,
+        reason: extras
+          ? "complete pack includes extras or editions; confirmation required before download"
+          : "complete collection confirmation required before download",
+      };
+    }
+  }
+  const volumeRange = cleaned.match(
+    /\b(?:book|vol(?:ume)?|deluxe|tpb)\s*#?0*(\d+)\s*[-\u2013~\u2014]\s*(?:book|vol(?:ume)?)?\s*#?0*(\d+)\b/i,
+  );
+  if (volumeRange) {
+    const first = Number(volumeRange[1]);
+    const last = Number(volumeRange[2]);
+    if (first === 1 && last >= 2 && last <= 500)
+      return {
+        units: [],
+        reason: "edition/volume mapping uncertain; confirmation required before download",
+      };
+  }
+  return;
+}
 export function bookDecision(
   target: Target,
   verdict: Verdict,
@@ -1032,7 +1093,19 @@ export function bookDecision(
       ),
     };
   }
-  if (!offer) return verdict;
+  if (!offer) {
+    if (target.data.kind === "comic") {
+      const question = comicCoverageQuestion(target, verdict.hit);
+      if (question)
+        return {
+          ...verdict,
+          outcome: "review",
+          units: question.units,
+          reasons: [...verdict.reasons, question.reason],
+        };
+    }
+    return verdict;
+  }
   const collection = target.data.kind === "comic" && !!offer.plan.volume;
   if (!collection && verdict.outcome === "review" && verdict.units.length === 1 && verdict.units[0] === offer.unit)
     return verdict;

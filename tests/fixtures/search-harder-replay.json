@@ -1,0 +1,37 @@
+{
+  "cases": [
+    {
+      "name": "Y: The Last Man #1-3 complete pack with TPBs and extras",
+      "title": {"id":"comic:y-the-last-man-2002","kind":"comic","name":"Y: The Last Man","year":2002,"aliases":["Y The Last Man"],"finished":true,"released":60},
+      "units": [1,2,3],
+      "queriesMustInclude": ["Y: The Last Man"],
+      "listings": [
+        {"name":"Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)","provider":"getcomics","ref":"/other-comics/y-the-last-man-1-60-volume-1-10-extras-free-download/","bytes":2400000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":true,"offer":false,"reason":"confirm"}},
+        {"name":"Y \u2013 The Last Man \u2013 Book 1 \u2013 5 (2014-2015)","provider":"getcomics","ref":"/dc/y-the-last-man-book-1-5-2014-2015/","bytes":1600000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":false,"offer":false,"reason":"uncertain"}},
+        {"name":"Y \u2013 The Last Man Omnibus (Fan Made) (2019)","provider":"getcomics","ref":"/dc/y-the-last-man-omnibus-fan-made-2019/","bytes":1600000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":true,"offer":true,"reason":"manifest"}}
+      ]
+    },
+    {
+      "name": "Y: The Last Man #4-60 complete pack with TPBs and extras",
+      "title": {"id":"comic:y-the-last-man-2002","kind":"comic","name":"Y: The Last Man","year":2002,"aliases":["Y The Last Man"],"finished":true,"released":60},
+      "units": [4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60],
+      "queriesMustInclude": ["Y: The Last Man"],
+      "listings": [
+        {"name":"Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)","provider":"getcomics","ref":"/other-comics/y-the-last-man-1-60-volume-1-10-extras-free-download/","bytes":2400000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":true,"offer":false,"reason":"confirm"}},
+        {"name":"Y \u2013 The Last Man \u2013 Book 1 \u2013 5 (2014-2015)","provider":"getcomics","ref":"/dc/y-the-last-man-book-1-5-2014-2015/","bytes":1600000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":false,"offer":false,"reason":"uncertain"}},
+        {"name":"Y \u2013 The Last Man Omnibus (Fan Made) (2019)","provider":"getcomics","ref":"/dc/y-the-last-man-omnibus-fan-made-2019/","bytes":1600000000,"issuer":"The Comic Guy","expect":{"outcome":"review","full":true,"offer":true,"reason":"manifest"}}
+      ]
+    },
+    {
+      "name": "BLAME! 66 chapters complete volume packs",
+      "title": {"id":"mangabaka:12030","kind":"manga","name":"BLAME!","year":1997,"status":"finished","aliases":["\ube14\ub808\uc784","Blame! \u0e1e\u0e25\u0e34\u0e01\u0e27\u0e34\u0e19\u0e32\u0e17\u0e35\u0e25\u0e48\u0e32","\u0130ftira!","\u0411\u043b\u0430\u043c!","\u0411\u043b\u0435\u0439\u043c!","\u63a2\u7d22\u8005"],"finished":true,"released":66},
+      "units": [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66],
+      "mangaCollection": true,
+      "queriesMustInclude": ["BLAME!"],
+      "listings": [
+        {"name":"BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)","provider":"nyaa","ref":"/view/987156","bytes":5905580032,"seeds":200,"language":"en","infoHash":"a640b99486a91a6795964b40c8f144fb6e8f3c6b","files":["BLAME! Master Edition v01 (2016) (Digital) (danke-Empire).cbz (872.4 MiB)","BLAME! Master Edition v02 (2016) (Digital) (danke-Empire).cbz (870.6 MiB)","BLAME! Master Edition v03 (2017) (Digital) (danke-Empire).cbz (731.9 MiB)","BLAME! Master Edition v04 (2017) (Digital) (danke-Empire).cbz (792.4 MiB)","BLAME! Master Edition v05 (2017) (Digital) (danke-Empire).cbz (1.2 GiB)","BLAME! Master Edition v06 (2017) (F) (Digital) (danke-Empire).cbz (1.1 GiB)"],"issuer":"danke","expect":{"outcome":"review","full":false,"offer":false,"reason":"uncertain"}},
+        {"name":"BLAME! (Tokyopop ver.) [Full]","provider":"nyaa","ref":"/view/927156","bytes":1181116006,"seeds":23,"language":"en","infoHash":"61a8cde3e776711ffebeb7f3f91f0a775ccee08f","files":["Blame - (v01) [2005] [Tokyopop] [case-DCP].cbz (122.6 MiB)","Blame - (v02) [2005] [Tokyopop] [case-DCP].cbz (110.4 MiB)","Blame - (v03) [2006] [Tokyopop] [case-DCP].cbz (115.5 MiB)","Blame - (v04) [2006] [Tokyopop] [case-DCP].cbz (129.2 MiB)","Blame - (v05) [2006] [Tokyopop] [case-DCP].cbz (152.9 MiB)","Blame - (v06) [2006] [Tokyopop] [case-DCP].cbz (132.8 MiB)","Blame - (v07) [2007] [Tokyopop] [case-DCP].cbz (149.1 MiB)","Blame - (v08) [2007] [Tokyopop] [case-DCP].cbz (134.7 MiB)","Blame - (v09).cbz (22.8 MiB)","Blame - (v10).cbz (60.7 MiB)"],"issuer":"Anonymous","expect":{"outcome":"review","full":false,"offer":false,"reason":"uncertain"}}
+      ]
+    }
+  ]
+}

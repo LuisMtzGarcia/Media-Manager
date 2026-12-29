@@ -763,6 +763,8 @@ function inspect(target: Target, h: Hit): Verdict {
         const coverage = new Set(evidence.candidates.flatMap((candidate) => candidate.coverage));
         match = units.filter((unit) => coverage.has(unit));
         for (const need of evidence.unresolved) reasons.push(need.reason);
+        if (!coverage.size && evidence.unresolved.some((need) => need.kind === "volume" || need.kind === "release"))
+          reasons.push("volume mapping uncertain; confirmation required before download");
         for (const item of evidence.bonus)
           reasons.push(
             "bonus " +
@@ -798,6 +800,9 @@ function inspect(target: Target, h: Hit): Verdict {
           .split(
             /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
           )[0]
+          .replace(/\([^)]*\b(?:ver(?:sion)?|edition)\b[^)]*\)/gi, " ")
+          .replace(/\b(?:master|deluxe|omnibus|complete|full|perfect|ultimate|collector'?s?|library)\s+edition\b/gi, " ")
+          .replace(/\b(?:master|deluxe|omnibus|complete|full|perfect|ultimate|collector'?s?)\b/gi, " ")
           .replace(/\b(?:digital|colored|coloured|edition|scan|scanlation)\b/gi, " ");
         if (!aliases.includes(normalize(prefix))) bad("possible spin-off");
       }
@@ -865,6 +870,12 @@ export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEdition
           verdict.units.some((unit) => requested.includes(unit)) ||
           verdict.reasons.includes("no requested units");
         if (!singleIssue) return true;
+        const collectionLike =
+          verdict.reasons.includes("collection instead of issues") ||
+          /\b(?:tpb|trade\s+paperback|omnibus|deluxe|collection|complete)\b|(?:book|vol(?:ume)?)\.?\s*\d+\s*[-~\u2013\u2014]\s*(?:book|vol(?:ume)?)?\.?\s*\d+|#\s*\d+\s*[-~\u2013\u2014]\s*#?\d+/i.test(
+            verdict.hit.name,
+          );
+        if (collectionLike) return true;
         if (fullCollection) return false;
         const units = verdict.units.filter((unit) => requested.includes(unit));
         return !units.length || !units.every((unit) => covered.has(unit));

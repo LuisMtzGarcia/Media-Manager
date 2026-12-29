@@ -726,6 +726,100 @@ export class Searches {
       return true;
     });
   }
+  private async firstSearchReport(s: Search): Promise<string | undefined> {
+    try {
+      const logs = (
+        await this.state.pool.query(
+          "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 80",
+          [s.request],
+        )
+      ).rows as { detail: string }[];
+      // A provider/budget stop is not a completed full search; keep the
+      // existing limited-search wording for that case.
+      if (
+        logs.some((row) =>
+          /\b(?:BUDGET|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|SEARCH_CHANGED|PROVIDER_[A-Z_]+)\b/.test(
+            String(row.detail),
+          ),
+        )
+      )
+        return undefined;
+      const discoveries = (
+        await this.state.pool.query(
+          "select release->>'name' as name, decision->>'outcome' as outcome, decision->'reasons' as reasons from discoveries where request=$1 and attempt=$2 order by priority,key limit 60",
+          [s.request, s.attempt],
+        )
+      ).rows as { name?: string; outcome?: string; reasons?: unknown }[];
+      const searched = [
+        ...new Set(
+          logs.map((row) => {
+            const parts = String(row.detail).split(" \u00b7 ");
+            const label = (parts[0] ?? "").trim();
+            const query = (parts[1] ?? "").trim();
+            return query ? label + ": " + query : label;
+          }),
+        ),
+      ].filter(Boolean);
+      const shown = searched.slice(0, 6).map((item) => item.slice(0, 90));
+      const moreQueries = Math.max(0, searched.length - shown.length);
+      const seen = discoveries
+        .filter((row) => typeof row.name === "string" && row.name.trim())
+        .map((row) => {
+          const reasons = Array.isArray(row.reasons)
+            ? row.reasons
+                .map(String)
+                .filter(
+                  (reason) =>
+                    reason &&
+                    !reason.startsWith("ranking:") &&
+                    reason !== "needs authorized file manifest",
+                )
+            : [];
+          return (
+            '"' +
+            String(row.name).slice(0, 70) +
+            '"' +
+            (reasons.length ? " (" + reasons.slice(0, 2).join(", ") + ")" : "")
+          );
+        });
+      const uniqueSeen = [...new Set(seen)];
+      const counts = new Map<string, number>();
+      for (const row of discoveries) {
+        const reasons = Array.isArray(row.reasons) ? row.reasons.map(String) : [];
+        for (const reason of reasons)
+          if (
+            reason &&
+            !reason.startsWith("ranking:") &&
+            reason !== "needs authorized file manifest"
+          )
+            counts.set(reason, (counts.get(reason) ?? 0) + 1);
+      }
+      const topReasons = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 5)
+        .map(([reason, count]) => reason + " x" + count);
+      const seenText = uniqueSeen.length
+        ? uniqueSeen.slice(0, 4).join("; ") +
+          (uniqueSeen.length > 4 ? " (+" + (uniqueSeen.length - 4) + " more)" : "")
+        : "no listings returned";
+      return (
+        "No viable match on first full search. Searched " +
+        searched.length +
+        ": " +
+        (shown.join("; ") || "none") +
+        (moreQueries ? " (+" + moreQueries + " more)" : "") +
+        ". Seen: " +
+        seenText +
+        ". Refused: " +
+        (topReasons.join("; ") || "none") +
+        ". Retrying daily for up to 30 days. See /history " +
+        s.request.slice(0, 8) +
+        "."
+      );
+    } catch {
+      return undefined;
+    }
+  }
   private async choose(s: Search, entries: Grant[]) {
     let choices = (
       await this.state.pool.query(
@@ -765,6 +859,10 @@ export class Searches {
           1,
           false,
         );
+      }
+      if (s.attempt <= 1) {
+        const report = await this.firstSearchReport(s);
+        if (report) return this.set(s, "waiting", report, 86400);
       }
       const result = await this.state.pool.query(
         "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",

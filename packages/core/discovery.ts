@@ -302,6 +302,7 @@ export class Discovery {
           ])
         ).rows[0] as { attempts?: number } | undefined;
         firstAttempt = !row || Number(row.attempts ?? 1) <= 1;
+        limit = Math.min(daily, COMIC_INTAKE_LOOKUP_LIMIT);
       } else {
         const active = await client.query(
           "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now()",
@@ -318,16 +319,16 @@ export class Discovery {
         typeof request === "object"
           ? await client.query(
               "insert into comic_intake_budget(provider,intake_id,day,used) values($1,$2,current_date,1) on conflict(provider,intake_id,day) do update set used=comic_intake_budget.used+1 where comic_intake_budget.used<$3 returning used",
-              [host, request.comicIntake, daily],
+              [host, request.comicIntake, limit],
             )
           : await client.query(
               "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
               [host, request, limit],
             );
       if (!quota.rowCount) throw Error("BUDGET");
-      // Leave room for new requests' full first attempts: old daily retries can
-      // never spend the reserve, while a new request may use the whole daily
-      // limit when the shared budget still has room.
+      // Leave room for user requests' full first attempts. Background comic
+      // intakes (including test fixtures) are capped below the reserve so they
+      // can never starve a new or retried user request.
       const pendingSearch = Number(
         (
           await client.query(
@@ -335,18 +336,16 @@ export class Discovery {
           )
         ).rows[0]?.n ?? 0,
       );
-      const pendingIntake = Number(
-        (
-          await client.query(
-            "select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1",
-          )
-        ).rows[0]?.n ?? 0,
+      const userReserve = Math.min(
+        daily,
+        Math.max(FIRST_ATTEMPT_RESERVE, pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET),
       );
-      const pendingNeed =
-        pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET +
-        pendingIntake * COMIC_INTAKE_LOOKUP_LIMIT;
-      const reserveForNew = Math.min(daily, Math.max(FIRST_ATTEMPT_RESERVE, pendingNeed));
-      const sharedLimit = firstAttempt ? daily : Math.max(0, daily - reserveForNew);
+      const sharedLimit =
+        typeof request === "object"
+          ? Math.max(0, daily - userReserve)
+          : firstAttempt
+            ? daily
+            : Math.max(0, daily - userReserve);
       const shared = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
         [host, sharedLimit],
@@ -823,9 +822,17 @@ export class Discovery {
           : Math.max(0, baseListingLimit - unitListingLimit);
         const searchedThisPass = new Set<number>();
         let generalSucceeded = false;
+        // Title and unit queries run before shared anthology queries. A tight
+        // budget must spend its first lookups on the requested series, never on
+        // unrelated weekly anthology packs.
         const listingNames =
           anthologySet.size > 0
-            ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
+            ? [
+                ...new Set([
+                  ...baseNames.filter((q) => !anthologySet.has(q)),
+                  ...anthologyNames,
+                ]),
+              ]
             : baseNames;
         if (!seededListings) {
           let generalListingCount = 0;

@@ -695,6 +695,14 @@ function fakeDiscoveryState(
         : { rowCount: 0, rows: [] };
     if (sql.startsWith("select 1 from discovery_health"))
       return { rowCount: options.cooldown ? 1 : 0, rows: options.cooldown ? [{}] : [] };
+    if (sql.startsWith("insert into comic_intake_budget")) {
+      const limit = Number(params[2]);
+      const key = String(params[1]);
+      const used = (budgetUsed.get("intake:" + key) ?? 0) + 1;
+      if (used > limit) return { rowCount: 0, rows: [] };
+      budgetUsed.set("intake:" + key, used);
+      return { rowCount: 1, rows: [{ used }] };
+    }
     if (sql.startsWith("insert into acquisition_budget")) {
       if (options.budget) return { rowCount: 0, rows: [] };
       budgetCalls++;
@@ -1219,7 +1227,7 @@ test("accepted results do not starve unseen anthology packs and requested chapte
     }));
     const standalones = [0, 1, 2].map((index) => ({
       id: 9500 + index,
-      hash: String(index + 9).repeat(40),
+      hash: String(index + 9).slice(-1).repeat(40),
       name: `Kagurabachi c${120 + index} [English]`,
     }));
     const detailRequests: string[] = [];
@@ -1890,4 +1898,94 @@ test("limited comic pass does not skip unsearched units on the next pass", async
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
   }
+});
+
+test("manga title queries run before anthology queries under a tight budget", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      id: "mangabaka:12030",
+      name: "BLAME!",
+      year: 1997,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+      released: 66,
+    };
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState({ budgetAfter: 2 });
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "BLAME! c001")
+          return new Response(
+            "<rss><channel><title>Nyaa - Home</title>" +
+              '<item><title>BLAME! c001 (v01) [Habanero Scans].zip</title>' +
+              '<guid isPermaLink="true">https://nyaa.si/view/816807</guid>' +
+              "<link>https://nyaa.si/download/816807.torrent</link>" +
+              `<nyaa:infoHash>${"a".repeat(40)}</nyaa:infoHash>` +
+              "<nyaa:categoryId>3_1</nyaa:categoryId><nyaa:size>61.0 MiB</nyaa:size>" +
+              "<nyaa:seeders>0</nyaa:seeders></item></channel></rss>",
+            { status: 200 },
+          );
+        return new Response("<rss><channel><title>Nyaa - Home</title></channel></rss>", {
+          status: 200,
+        });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch);
+    await d.collect(
+      "blame-tight-budget",
+      {
+        data: title,
+        season: 1,
+        units: Array.from({ length: 66 }, (_, index) => index + 1),
+        mangaCollection: true,
+      },
+      async () => true,
+    );
+    const queriesSent = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("q"));
+    assert.ok(queriesSent.length > 0);
+    assert.equal(queriesSent[0], "BLAME! c001");
+    assert.ok(queriesSent.some((q) => q === "BLAME!"));
+    assert.ok(!queriesSent.slice(0, 2).some((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q ?? "")));
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("background comic intakes cannot spend the reserve for user requests", async () => {
+  const mock = fakeDiscoveryState({ activeTitles: 1, pendingFirstAttempts: 1 });
+  const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
+  for (let index = 0; index < 8; index++)
+    await d.fetchPage(
+      { comicIntake: 77 },
+      "getcomics-rss",
+      `https://getcomics.org/?s=intake${index}`,
+      () => [],
+    );
+  await assert.rejects(
+    d.fetchPage(
+      { comicIntake: 77 },
+      "getcomics-rss",
+      "https://getcomics.org/?s=intake-over",
+      () => [],
+    ),
+    /BUDGET/,
+  );
+  const intakeBudgets = mock.calls.filter((call) =>
+    call.sql.startsWith("insert into comic_intake_budget"),
+  );
+  assert.ok(intakeBudgets.length > 0);
+  assert.ok(intakeBudgets.every((call) => call.params?.[2] === 8));
+  const shared = mock.calls.filter((call) =>
+    call.sql.startsWith("insert into discovery_shared_budget"),
+  );
+  assert.ok(shared.length > 0);
+  assert.ok(shared.every((call) => call.params?.[1] === 60));
 });
