@@ -180,7 +180,7 @@ export class Pipeline {
           ? videoPath(t, a.season, a.unit)
           : bookPath({ ...t, volumesOnly: !!source?.volume_number }, source?.volume_number ?? a.unit);
         const expected = join(
-          await this.storage.dir(dest.parts),
+          await this.storage.dir(dest.parts, true),
           "name" in dest ? String(dest.name) : dest.stem + ".mkv",
         );
         if (expected !== a.filename || (await verifiedFileHash(expected)) !== a.hash)
@@ -191,7 +191,7 @@ export class Pipeline {
           ? videoPath(t, a.season, a.unit)
           : bookPath({ ...t, volumesOnly: !!source.volume_number }, source.volume_number ?? a.unit);
         const expected = join(
-          await this.storage.dir(dest.parts),
+          await this.storage.dir(dest.parts, true),
           "name" in dest ? String(dest.name) : dest.stem + ".mkv",
         );
         let moved: string | undefined;
