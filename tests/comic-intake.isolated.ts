@@ -6,6 +6,14 @@ import { consume, deliverReplies, type Messenger, type Update } from "../package
 import { ComicIntakeWorker, intakeScope, type IntakeHit } from "../packages/core/comic-intake";
 import { COMIC_INTAKE_LOOKUP_LIMIT, Discovery } from "../packages/core/discovery";
 import { Searches, type Job, type Transport } from "../packages/core/search";
+import { Acquisition } from "../packages/core/acquire";
+import { bookPath, generateBook } from "../packages/core/books";
+import { Storage } from "../packages/core/storage";
+import { Pipeline } from "../packages/core/worker";
+import { digest } from "../packages/core/state";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const withTimeout = async <T>(p: Promise<T>, ms = 8000): Promise<T> =>
   Promise.race([
@@ -726,7 +734,7 @@ test("daily limit message explains the reason and retry time without claiming a 
     assert.equal(calls, 0);
     const row = (
       await state.pool.query(
-        "select state,last_error,next_attempt>now()+interval '12 hours' future from comic_intakes",
+        "select state,last_error,next_attempt::date>current_date future from comic_intakes",
       )
     ).rows[0];
     assert.equal(row.state, "pending");
@@ -1267,5 +1275,134 @@ test("a chosen listing whose later content differs asks again instead of auto-ap
       await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
       0,
     );
+  });
+});
+
+test("Y: The Last Man complete pack is selected automatically, downloads and imports exactly one copy", async () => {
+  await withSchema(async (state) => {
+    const title = {
+      id: "comic:y-the-last-man-2002",
+      kind: "comic" as const,
+      name: "Y: The Last Man",
+      year: 2002,
+      aliases: ["Y The Last Man"],
+      finished: true,
+      released: 60,
+    };
+    await state.pool.query("insert into titles(id,data) values($1,$2::jsonb)", [
+      title.id,
+      JSON.stringify(title),
+    ]);
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,array[1,2,3]) returning id",
+        [title.id],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest(array[1,2,3]) n",
+      [title.id],
+    );
+    await state.pool.query("insert into searches(request,enabled) values($1,true)", [request]);
+    const listing = {
+      provider: "getcomics",
+      ref: "/other-comics/y-the-last-man-1-60-volume-1-10-extras-free-download/",
+      name: "Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)",
+      bytes: 2400000000,
+      issuer: "The Comic Guy",
+    };
+    const discovery = { collect: async () => ({ hits: [listing], notes: [] }) } as never;
+    const noJobs: Job[] = [];
+    const firstTransport: Transport = {
+      async transfer(job) { noJobs.push(job); return "bound"; },
+      async stop() {},
+    };
+    const firstSearch = new Searches(state, firstTransport, discovery, async () => []);
+    await firstSearch.run(request);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intake_questions"),
+      0,
+    );
+    assert.equal(
+      await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [request]),
+      1,
+    );
+    const book = await generateBook({ ...title, id: "demo", generated: true }, 1);
+    const sha = digest(book);
+    const base = await realpath(await mkdtemp(join(tmpdir(), "mm-y-last-man-")));
+    for (const dir of ["Downloads/Complete", "Downloads/Incomplete", "Processing", "Quarantine", "Library"])
+      await mkdir(join(base, dir), { recursive: true });
+    const dest = bookPath({ ...title, volumesOnly: true }, 1);
+    await mkdir(join(base, ...dest.parts), { recursive: true });
+    const storage = new Storage(base);
+    storage.verify = async () => ({ free: 10 ** 12, total: 2 * 10 ** 12 });
+    const http = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.origin === "https://getcomics.org" && url.pathname === listing.ref)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      if (url.href === "https://pixeldrain.com/api/file/Test1234/info")
+        return Response.json({ name: "y-the-last-man.cbz", size: book.length, hash_sha256: sha });
+      if (url.href === "https://pixeldrain.com/api/file/Test1234")
+        return new Response(new Uint8Array(book), {
+          status: 200,
+          headers: { "content-length": String(book.length) },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const pipeline = new Pipeline(state, { verify: async () => true } as never);
+    (pipeline as unknown as { storage: Storage }).storage = storage;
+    const acquisition = new Acquisition(state, storage, undefined, http);
+    const engine = new Searches(state, acquisition, discovery, async () => []);
+    try {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+        const bound = await count(
+          state,
+          "select count(*)::int n from acquisition_steps where request=$1 and state='bound'",
+          [request],
+        );
+        if (bound) break;
+      }
+      const step = (
+        await state.pool.query("select asset,state,error from acquisition_steps where request=$1", [request])
+      ).rows[0] as { asset: string; state: string; error: string | null };
+      const diag = (
+        await state.pool.query(
+          "select s.phase,s.summary,s.revision,(select string_agg(code||':'||left(detail,120),' | ') from (select code,detail from search_log where request=$1 order by id desc limit 6) l) logs from searches s where s.request=$1",
+          [request],
+        )
+      ).rows[0];
+      assert.equal(step.state, "bound", JSON.stringify({ step, diag }));
+      await pipeline.process(step.asset);
+      const assets = (
+        await state.pool.query(
+          "select unit,state,covered_by from assets where title=$1 order by unit",
+          [title.id],
+        )
+      ).rows as Array<{ unit: number; state: string; covered_by: string | null }>;
+      assert.equal(assets.length, 60);
+      assert.deepEqual(assets.slice(0, 3).map((a) => a.state), ["available", "available", "available"]);
+      assert.ok(assets.slice(0, 3).every((a) => a.covered_by === null || a.covered_by === step.asset));
+      assert.equal(assets[0]!.state, "available");
+      assert.equal(assets.filter((a) => a.state === "available" && a.covered_by === null).length, 1);
+      assert.equal(
+        await count(state, "select count(*)::int n from sources where asset=$1", [step.asset]),
+        1,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from requests where title=$1", [title.id]),
+        1,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from searches where request=$1 and phase='complete'", [request]),
+        0,
+      );
+    } finally {
+      await pipeline.close();
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });

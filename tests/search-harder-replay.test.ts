@@ -20,6 +20,7 @@ const fixture = JSON.parse(
     units: number[];
     mangaCollection?: boolean;
     queriesMustInclude?: string[];
+    expectedOrder?: string[];
     listings: Array<Hit & {
       expect: { outcome: "review" | "eligible"; full: boolean; offer: boolean; reason: string };
     }>;
@@ -50,6 +51,7 @@ for (const item of fixture.cases) {
       if (expect.full) assert.deepEqual(verdict.units, item.units, listing.name);
       assert.match(verdict.reasons.join("; "), new RegExp(expect.reason, "i"), listing.name);
     }
+    if (item.expectedOrder) assert.deepEqual(verdicts.map((entry) => entry.hit.name), item.expectedOrder);
   });
 }
 

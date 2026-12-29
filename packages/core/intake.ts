@@ -462,7 +462,10 @@ export async function bind(
   const listed = a.data.kind === "comic" ? approval?.volume : undefined;
   const listing =
     listed && edition && listed.edition === edition
-      ? /^listing-(?:tpb|omnibus|compendium|hardcover|collection)-(\d+)-(\d+)$/.exec(edition)
+      ? (/^listing-(?:tpb|omnibus|compendium|hardcover|collection)-(\d+)-(\d+)$/.exec(edition) ??
+        (edition.startsWith("listing-edition-")
+          ? ([edition, String(listed.first), String(listed.last)] as unknown as RegExpExecArray)
+          : null))
       : null;
   if (
     !volume &&

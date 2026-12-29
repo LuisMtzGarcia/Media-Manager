@@ -88,6 +88,9 @@ export type BookPlan = {
   // and binds through the same edition mapping.
   volume?: { number: number; first: number; last: number; edition: string };
   coverage?: number[];
+  // A complete release of the right work can be selected without asking.
+  complete?: boolean;
+  collectionRank?: number;
 };
 
 export type BookPlanFile = {
@@ -757,8 +760,140 @@ function comicCollectionOffer(
       last,
       edition: editionId,
     },
+    complete: requested.every((unit) => coverage.includes(unit)),
+    collectionRank:
+      /\b(?:extras?|tpbs?|trade\s+paperback)\b/i.test(release.name) ||
+      /\+\s*(?:tpb|vol|book|omnibus|extras)/i.test(release.name)
+        ? 1
+        : /\b(?:book|vol(?:ume)?)\.?\s*\d+\s*[-\u2013\u2014]\s*\d+/i.test(release.name) &&
+            !/\bomnibus\b/i.test(release.name)
+          ? 2
+          : 0,
   };
   return { plan, unit };
+}
+
+function completeComicOffer(target: Target, release: Hit): BookOffer | undefined {
+  if (target.data.kind !== "comic" || release.provider !== "getcomics") return;
+  if (release.seeds === 0) return;
+  const cleaned = releaseName(release.name)
+    .replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "")
+    .trim();
+  if (!cleaned || /\bS\d{1,3}E\d{1,4}\b/i.test(cleaned)) return;
+  const series = normalize(cleaned);
+  const aliases = [target.data.name, ...target.data.aliases]
+    .map(normalize)
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (!aliases.some((alias) => series.startsWith(alias))) return;
+  const requested = [...new Set(target.units)].filter(
+    (unit) => Number.isSafeInteger(unit) && unit > 0,
+  );
+  if (!requested.length) return;
+  const years = [...cleaned.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
+  const yearRange = /\b(?:19|20)\d{2}\s*[-\u2013\u2014]\s*(?:19|20)\d{2}\b/.test(cleaned);
+  const editionForm =
+    /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|compendium|hardcover|extras?|edition)\b/i.test(
+      cleaned,
+    );
+  if (
+    years.length &&
+    !years.includes(target.data.year) &&
+    !(
+      target.data.finished !== false &&
+      editionForm &&
+      (yearRange || years[0] === target.data.year + 1)
+    )
+  )
+    return;
+  if (
+    release.bytes !== undefined &&
+    (!Number.isSafeInteger(release.bytes) || release.bytes < 1)
+  )
+    return;
+  const provider = getComicsSource(release, { allowMissingMirrors: true });
+  if (!provider) return;
+  const base = {
+    book: true as const,
+    title: target.data.id,
+    year: target.data.year,
+    kind: "comic" as const,
+    season: target.season,
+    unit: requested[0] as number,
+    name: release.name,
+    ...(release.issuer ? { issuer: release.issuer } : {}),
+    ...(release.issuer
+      ? { identity: release.provider + "/" + release.issuer }
+      : {}),
+    quality: 0,
+    provider: release.provider,
+    ...(release.sha256 && HEX64.test(release.sha256.toLowerCase())
+      ? { sha256: release.sha256.toLowerCase() }
+      : {}),
+    ...(provider.source === "pixeldrain"
+      ? { source: "pixeldrain" as const, ids: provider.ids, ...(provider.ref ? { ref: provider.ref } : {}), ...(provider.mirrors ? { mirrors: provider.mirrors } : {}) }
+      : { source: "getcomics" as const, ref: provider.ref, ...(provider.mirrors.length ? { mirrors: provider.mirrors } : {}) }),
+    english: true as const,
+    coverage: requested,
+    complete: true,
+  };
+  const ranges: [number, number][] = [];
+  for (const match of cleaned.matchAll(/#\s*(\d+)(?:\s*[-\u2013~\u2014]\s*#?(\d+))?/g)) {
+    const first = Number(match[1]);
+    const last = Number(match[2] ?? match[1]);
+    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first >= 1 && last >= first)
+      ranges.push([first, last]);
+  }
+  if (ranges.length) {
+    if (!requested.every((unit) => ranges.some(([first, last]) => unit >= first && unit <= last)))
+      return;
+    const first = Math.min(...ranges.map(([start]) => start));
+    const last = Math.max(...ranges.map(([, end]) => end));
+    const extras =
+      /\b(?:extras?|tpbs?|trade\s+paperback)\b/i.test(cleaned) ||
+      /\+\s*(?:tpb|vol|book|omnibus|extras)/i.test(cleaned) ||
+      ranges.some(([start, end]) => end - start + 1 > requested.length);
+    return {
+      plan: {
+        ...base,
+        volume: {
+          number: 1,
+          first,
+          last,
+          edition: "listing-collection-" + first + "-" + last,
+        },
+        collectionRank: extras ? 1 : 0,
+      },
+      unit: requested[0] as number,
+    };
+  }
+  const volumeRange = cleaned.match(
+    /\b(book|vol(?:ume)?|deluxe|tpb)\s*#?0*(\d+)\s*[-\u2013~\u2014]\s*(?:book|vol(?:ume)?)?\s*#?0*(\d+)\b/i,
+  );
+  if (volumeRange && target.data.finished !== false) {
+    const first = Number(volumeRange[2]);
+    const last = Number(volumeRange[3]);
+    const workEnd = Number.isSafeInteger(target.data.released)
+      ? (target.data.released as number)
+      : Math.max(...requested);
+    if (first === 1 && last >= 2 && last <= 500 && workEnd >= Math.max(...requested)) {
+      const kind = normalize(volumeRange[1] ?? "edition");
+      return {
+        plan: {
+          ...base,
+          volume: {
+            number: 1,
+            first: 1,
+            last: workEnd,
+            edition: "listing-edition-" + kind + "-1-" + last,
+          },
+          collectionRank: 2,
+        },
+        unit: requested[0] as number,
+      };
+    }
+  }
+  return;
 }
 
 function collectionBookOffer(
@@ -892,6 +1027,8 @@ export function bookOffer(
       if (offer && !blocked) return offer;
       return;
     }
+    const complete = completeComicOffer(target, release);
+    if (complete) return complete;
   }
   if (
     target.data.kind === "comic" &&

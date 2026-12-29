@@ -214,13 +214,13 @@ test("unverified, wrong-edition and wrong-run collections do not map", () => {
   for (const name of [
     "Alias (2001) Omnibus Vol. 1 (collects #1-6)",
     "Alias (2001) TPB Vol. 2 (collects #1-6)",
+    "Alias (2001) TPB Vol. 1-2 (collects #1-6)",
   ]) {
     const release = getComics(name);
     const [verdict] = decide(target, [release]);
     assert.ok(bookOffer(target, release, verdict, false, catalog), name);
   }
   for (const name of [
-    "Alias (2001) TPB Vol. 1-2 (collects #1-6)",
     "Alias (2001) TPB Vol. 2 (collects #2-12)",
     "Alias (2001) TPB Vol. 2 (collects #2-6)",
   ]) {

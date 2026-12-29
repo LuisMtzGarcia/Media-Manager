@@ -35,7 +35,7 @@ import {
 } from "./book-acquisition";
 import { storedMangaQualityByHash } from "./manga-quality-store";
 import { normalize } from "./catalog";
-import { listingUnits, parseListingName } from "./comic-intake";
+import { askSearchListingChoice, listingUnits, parseListingName } from "./comic-intake";
 import { queueHeldNotice } from "./item-notices";
 
 type Search = Target & {
@@ -204,6 +204,16 @@ function chosenPlan(s: Search, release: Hit): BookOffer | undefined {
     ...(mirrors.length ? { mirrors } : {}),
     english: true,
     coverage,
+    ...(parsed.kind === "range" && parsed.issueFrom && parsed.issueTo
+      ? {
+          volume: {
+            number: 1,
+            first: parsed.issueFrom,
+            last: parsed.issueTo,
+            edition: "listing-collection-" + parsed.issueFrom + "-" + parsed.issueTo,
+          },
+        }
+      : {}),
   };
   return { plan, unit };
 }
@@ -568,8 +578,8 @@ export class Searches {
   private async autoApprove(s: Search, discoveryKey: string) {
     return this.state.tx(async (db) => {
       const found = await db.query(
-        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.enabled and s.expires>now() and r.auto_approve for update of s",
-        [s.request, s.revision],
+        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.enabled and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s",
+        [s.request, s.revision, discoveryKey],
       );
       if (!found.rowCount) return false;
       const attempt = Number(found.rows[0].attempt);
@@ -613,7 +623,11 @@ export class Searches {
           if (!parsed || parsed.kind === "invalid") return false;
           if (parsed.year !== requestYear || normalize(parsed.series) !== requestSeries) return false;
           const listingCoverage = sortedUnits(listingUnits(parsed));
-          if (!listingCoverage.length || !listingCoverage.every((unit) => requested.includes(unit)))
+          if (
+            !listingCoverage.length ||
+            (!listingCoverage.every((unit) => requested.includes(unit)) &&
+              !requested.every((unit) => listingCoverage.includes(unit)))
+          )
             return false;
           const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
           if (!planCoverage.length || !planCoverage.every((unit) => remaining.includes(unit)))
@@ -638,16 +652,30 @@ export class Searches {
           const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
           if (!offer) return;
           const identity = listingIdentity(row.release);
-          if (!identity || identity.year === undefined || identity.year !== requestYear) return;
+          if (!identity || identity.year === undefined) return;
+          if (identity.year !== requestYear && !offer.plan.complete) return;
           if (identity.series !== requestSeries) return;
           if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
           const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
-          if (!sameUnits(identity.coverage, coverage)) return;
           if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return;
+          if (!offer.plan.complete && !sameUnits(identity.coverage, coverage)) return;
+          if (
+            offer.plan.complete &&
+            !requested.every((unit) => identity.coverage.includes(unit))
+          )
+            return;
           return { row, offer, coverage };
         };
+        const completeOffer = bookOfferForUnits(
+          s,
+          current.release,
+          current.decision,
+          !!current.pack,
+        );
         const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
-        if (single) {
+        if (completeOffer?.plan.complete) {
+          approvedKeys = [discoveryKey];
+        } else if (single) {
           for (const other of rows) {
             if (other.key === discoveryKey) continue;
             if (!storedSeedsConfirmed(other.release)) continue;
@@ -1100,7 +1128,8 @@ export class Searches {
       option.decision as { audioPreference?: { label?: string } } | null | undefined
     )?.audioPreference?.label;
     let autoNote = "";
-    if (s.auto_approve && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
+    const confidentComplete = !!offer?.plan.complete && s.phase !== "cancelled" && !s.expired;
+    if ((s.auto_approve || confidentComplete) && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
       if (chosenListings.length) {
         const approved = await this.autoApprove(s, option.key);
         if (approved) return;
@@ -1109,6 +1138,11 @@ export class Searches {
       } else if (!offer) {
         autoNote = "Automatic approval skipped: discovery is not an exact single-book match. ";
       } else if (!(option.accepted || option.trusted)) {
+        if (confidentComplete) {
+          const approved = await this.autoApprove(s, option.key);
+          if (approved) return;
+          autoNote = "Automatic approval skipped: discovery changed before approval. ";
+        } else {
         const requestUnits = sortedUnits(s.requested ?? s.units);
         const remainingUnits = sortedUnits(s.units);
         const requestSeries = normalize(s.data.name);
@@ -1151,16 +1185,51 @@ export class Searches {
           if (approved) return;
           autoNote = "Automatic approval skipped: discovery changed before approval. ";
         }
+        }
       }
     }
     const finalPrompt = prompt ? autoNote + prompt : prompt;
-    if (finalPrompt)
+    if (finalPrompt) {
+      if (s.data.kind === "comic" && !offer && !h.grant) {
+        const parsed = parseListingName({
+          provider: h.provider,
+          ref: h.ref,
+          name: h.name,
+        });
+        const coverage = parsed ? listingUnits(parsed) : [];
+        const requested = [...new Set(s.units)].filter((unit) => unit > 0);
+        if (
+          parsed &&
+          parsed.kind === "range" &&
+          requested.length > 0 &&
+          requested.every((unit) => coverage.includes(unit))
+        ) {
+          const asked = await this.state.tx((db) =>
+            askSearchListingChoice(db, {
+              actor: s.actor,
+              request: s.request,
+              titleText: s.data.name,
+              title: s.data,
+              hit: h,
+            }),
+          );
+          if (asked)
+            return this.set(
+              s,
+              "review",
+              "Waiting for your numbered choice: " + h.name.slice(0, 100),
+              86400,
+              false,
+            );
+        }
+      }
       return this.set(
         s,
         "review",
         h.name.slice(0, 100) + " · " + finalPrompt + (audioNote ? " · Audio preference: " + audioNote : ""),
         86400,
       );
+    }
     if (oneTimeSelection) {
       const planned = await this.state.tx(async (db) => {
         const result = await db.query(
@@ -1485,12 +1554,35 @@ export class Searches {
         [job.asset, code],
       );
       if (code === "SEARCH_CHANGED") return;
+      const droppedReason: Record<string, string> = {
+        BAD_MAGIC_HTML: "the server returned an HTML page instead of an archive",
+        BAD_MAGIC_WRONG_TYPE: "the file was not a ZIP or CBR archive",
+        BAD_MAGIC_NO_LENGTH: "the server did not declare a valid file size",
+        BAD_MAGIC: "the file was not a readable ZIP or RAR archive",
+        INTERRUPTED: "the download was cut off",
+        CHECKSUM: "the checksum did not match",
+        BAD_MANIFEST: "the file manifest did not match the approved release",
+      };
       await this.change(s, async (db) => {
         await db.query(
           "update discoveries set rejected=true,reject_source='auto' where request=$1 and key=$2",
           [s.request, option.key],
         );
-        await journal(db, s.request, code, "Release " + key + " held. Evaluating alternatives.", true);
+        await journal(
+          db,
+          s.request,
+          code,
+          "Approved download dropped for \"" +
+            h.name.slice(0, 100) +
+            "\": " +
+            (droppedReason[code] ?? code) +
+            ". Evaluating alternatives. Use /results " +
+            s.request.slice(0, 8) +
+            " or /retry " +
+            s.request.slice(0, 8) +
+            ".",
+          true,
+        );
       });
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
     }

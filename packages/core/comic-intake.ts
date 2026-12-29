@@ -238,6 +238,7 @@ export type ParsedListing = {
   listings?: ParsedListing[];
   titlePartial?: boolean;
   creatorMatched?: boolean;
+  bytes?: number;
 };
 function stripTrailingYear(name: string) {
   const range = "(?:18|19|20)\\d{2}(?:\\s*[-\\u2013\\u2014]\\s*(?:18|19|20)\\d{2})?";
@@ -354,6 +355,9 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
     ref: sanitizeRef(hit.ref),
     ...(year !== undefined ? { year } : {}),
     yearStated: year !== undefined,
+    ...(typeof hit.bytes === "number" && Number.isSafeInteger(hit.bytes) && hit.bytes > 0
+      ? { bytes: hit.bytes }
+      : {}),
   };
   if (malformed)
     return { ...base, series: stripped, kind: "invalid", publisherStripped: false };
@@ -938,6 +942,7 @@ type IntakeChoiceRow = {
   issue_from: number | null;
   issue_to: number | null;
   format?: string | null;
+  size_bytes?: number | string | null;
   listings?: unknown;
 };
 function choiceIssues(row: IntakeChoiceRow) {
@@ -1008,9 +1013,20 @@ export async function promoteIntakeQuestion(
   if (!choices.length) return false;
   const askCount = Number(next.ask_count) + 1;
   const mid = askCount === 1 ? `intake:${intakeId}:choices` : `intake:${intakeId}:choices:${askCount}`;
-  const lines = choices.map(
-    (p, i) => `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}`,
-  );
+  const sizeText = (bytes: unknown) => {
+    const value = Number(bytes);
+    if (!Number.isSafeInteger(value) || value < 1) return "";
+    if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(1).replace(/\.0$/, "") + " GB";
+    return Math.max(1, Math.round(value / 1024 ** 2)) + " MB";
+  };
+  const lines = choices.map((p, i) => {
+    const size = sizeText(p.size_bytes);
+    const extra =
+      p.format && /extra/i.test(p.format)
+        ? " · extra: " + p.format.replace(/^issues? \+ /i, "")
+        : "";
+    return `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}${size ? " · " + size : ""}${extra}`;
+  });
   const header =
     choices.length === 1
       ? `I found a possible match for "${next.title_text}".`
@@ -1323,6 +1339,69 @@ export async function completeExactIntake(
   if (options.queueMessage) await queueIntakeMessage(db, intake.actor, `intake:${intake.id}:exact`, message);
   return { message, ...(request ? { request } : {}), title, installed: allAvailable };
 }
+export async function askSearchListingChoice(
+  db: PoolClient,
+  params: { actor: string; request: string; titleText: string; title: Title; hit: IntakeHit },
+): Promise<boolean> {
+  const parsed = parseListingName(params.hit);
+  if (
+    !parsed ||
+    parsed.kind !== "range" ||
+    !parsed.issueFrom ||
+    !parsed.issueTo ||
+    parsed.issueTo < parsed.issueFrom
+  )
+    return false;
+  const scope = {
+    kind: "comic",
+    year: params.title.year,
+    requestChoice: params.request,
+    issueFrom: parsed.issueFrom,
+    issueTo: parsed.issueTo,
+  };
+  const normalized = normalize(params.title.name);
+  const scopeHash = intakeKey(params.title.name, scope);
+  const inserted = await db.query(
+    `insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,last_error,request,attempts,next_attempt)
+     values($1,$2,$3,$4::jsonb,$5,'ambiguous','unsure','choice',$6,2,now())
+     on conflict(actor,normalized,scope_hash) do update set state='ambiguous',classification='unsure',last_error='choice',request=excluded.request,updated=now(),expires=now()+interval '30 days'
+     returning id`,
+    [
+      params.actor,
+      params.titleText.slice(0, 120),
+      normalized,
+      JSON.stringify(scope),
+      scopeHash,
+      params.request,
+    ],
+  );
+  const id = Number(inserted.rows[0].id);
+  await db.query("delete from comic_intake_choices where intake_id=$1", [id]);
+  await db.query(
+    "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue,issue_from,issue_to,format,listings,size_bytes) values($1,1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+    [
+      id,
+      parsed.provider,
+      parsed.name,
+      parsed.series,
+      parsed.year ?? params.title.year,
+      parsed.ref,
+      parsed.kind,
+      parsed.issue ?? null,
+      parsed.issueFrom ?? null,
+      parsed.issueTo ?? null,
+      parsed.format ?? null,
+      null,
+      parsed.bytes ?? null,
+    ],
+  );
+  await db.query(
+    "insert into comic_intake_questions(intake_id,actor,created,asked_at,ask_count,mid) values($1,$2,now(),null,0,null) on conflict(intake_id) do update set actor=excluded.actor,created=now(),asked_at=null,ask_count=0,mid=null",
+    [id, params.actor],
+  );
+  await promoteIntakeQuestion(db, params.actor, false);
+  return true;
+}
 export async function answerIntakeQuestion(
   db: PoolClient,
   actor: string,
@@ -1351,11 +1430,19 @@ export async function answerIntakeQuestion(
   const choice = choices[index - 1]!;
   const intake = (
     await db.query(
-      "select id,actor,title_text,scope,state,expires<=now() expired from comic_intakes where id=$1 for update",
+      "select id,actor,title_text,scope,state,request,expires<=now() expired from comic_intakes where id=$1 for update",
       [intakeId],
     )
   ).rows[0] as
-    | { id: number | string; actor: string; title_text: string; scope: Record<string, unknown>; state: string; expired: boolean }
+    | {
+        id: number | string;
+        actor: string;
+        title_text: string;
+        scope: Record<string, unknown>;
+        state: string;
+        request?: string | null;
+        expired: boolean;
+      }
     | undefined;
   if (!intake || intake.actor !== actor) return;
   if (intake.expired) {
@@ -1435,6 +1522,52 @@ export async function answerIntakeQuestion(
     for (const unit of listingUnits(item)) unitSet.add(unit);
   const units = [...unitSet].sort((a, b) => a - b);
   await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
+  if (intake.request) {
+    const existingRequest = intake.request;
+    const chosenListings = selectedListings.length ? selectedListings : [listing];
+    await db.query("delete from comic_intake_listings where intake_id=$1", [intakeId]);
+    let listingIndex = 1;
+    const seenListings = new Set<string>();
+    for (const item of chosenListings) {
+      const key = [item.provider, item.ref, item.name].join("|");
+      if (seenListings.has(key)) continue;
+      seenListings.add(key);
+      await db.query(
+        "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to,chosen) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true)",
+        [
+          intakeId,
+          listingIndex++,
+          item.provider,
+          item.name,
+          item.series,
+          item.year,
+          item.ref,
+          item.kind,
+          item.format ?? null,
+          item.issue ?? null,
+          item.issueFrom ?? null,
+          item.issueTo ?? null,
+        ],
+      );
+    }
+    await db.query(
+      "update comic_intakes set state='ready',classification='exact',request=$2,lease_token=null,lease_until=null,last_error=null,updated=now() where id=$1",
+      [intakeId, existingRequest],
+    );
+    await db.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_choice',comic_intake=coalesce(comic_intake,$2) where id=$1",
+      [existingRequest, intakeId],
+    );
+    await db.query(
+      "update searches set enabled=true,phase='searching',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
+      [existingRequest, "Chosen listing: " + listing.name.slice(0, 100)],
+    );
+    await promoteIntakeQuestion(db, actor);
+    return {
+      text: `Using ${listing.name} for "${intake.title_text}". Downloading that release now; verification and import still required.`,
+      request: existingRequest,
+    };
+  }
   const done = await completeExactIntake(
     db,
     { id: intakeId, actor: intake.actor, title_text: intake.title_text },
@@ -1816,7 +1949,7 @@ export class ComicIntakeWorker {
             const p = choices[i]!;
             const combo = p.listings && p.listings.length > 1;
             await db.query(
-              "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue,issue_from,issue_to,format,listings) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+              "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue,issue_from,issue_to,format,listings,size_bytes) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
               [
                 id,
                 i + 1,
@@ -1831,6 +1964,7 @@ export class ComicIntakeWorker {
                 p.issueTo ?? null,
                 p.format ?? null,
                 combo ? JSON.stringify(p.listings) : null,
+                p.bytes ?? null,
               ],
             );
           }

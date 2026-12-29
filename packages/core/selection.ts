@@ -663,8 +663,19 @@ function inspect(target: Target, h: Hit): Verdict {
     } else {
       if (!title) bad("different title");
       const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
+      const yearRange = /\b(?:19|20)\d{2}\s*[-\u2013\u2014]\s*(?:19|20)\d{2}\b/.test(name);
+      const editionForm =
+        /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|compendium|hardcover|extras?|edition)\b/i.test(
+          name,
+        );
       if (!episodic && t.kind !== "manga" && year && year !== t.year) {
-        if (!(t.kind === "comic" && ongoingComic(t, year))) bad("wrong year or run");
+        const editionYear =
+          t.kind === "comic" &&
+          t.finished !== false &&
+          editionForm &&
+          (yearRange || year === t.year + 1);
+        if (!(t.kind === "comic" && (ongoingComic(t, year) || editionYear)))
+          bad("wrong year or run");
       }
       if (!year && !episodic && t.kind !== "manga") reasons.push("verify year");
       if (t.kind === "comic" && title) {
@@ -693,13 +704,6 @@ function inspect(target: Target, h: Hit): Verdict {
       )
     )
       bad("special or unrelated edition");
-    if (
-      t.kind === "comic" &&
-      /\b(?:tpb|trade paperback|omnibus|collected (?:edition|volume)|graphic novel|deluxe edition)\b/i.test(
-        name,
-      )
-    )
-      bad("collection instead of issues");
     if (
       t.kind === "comic" &&
       /\b(?:virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|cover\s+[a-h]|[a-h]\s+cover)\b/i.test(
@@ -846,14 +850,14 @@ export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEdition
   // outrank individual issues, and once a collection covers the requested
   // units, individual issue candidates for those units are not pursued.
   const offers = new Map<Hit, BookOffer | undefined>();
-  if (t.data.kind === "comic") {
+  if (t.data.kind === "comic" || t.data.kind === "manga") {
     for (const verdict of inspected)
       offers.set(verdict.hit, bookOffer(t, verdict.hit, verdict, false, verifiedCatalog));
   }
   const requested = [...new Set(t.units)].filter((unit) => unit > 0);
   const collections = inspected.flatMap((verdict) => {
     const offer = offers.get(verdict.hit);
-    return offer?.plan.volume ? [offer] : [];
+    return t.data.kind === "comic" && offer?.plan.volume ? [offer] : [];
   });
   const covered = new Set(collections.flatMap((offer) => offer.plan.coverage ?? []));
   const fullCollection = collections.some(
@@ -884,9 +888,13 @@ export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEdition
   const sorted = candidates
     .sort(
       (a, b) =>
-        (t.data.kind === "comic"
+        (t.data.kind === "comic" || t.data.kind === "manga"
           ? Number(!!offers.get(b.hit)?.plan.volume) -
             Number(!!offers.get(a.hit)?.plan.volume)
+          : 0) ||
+        (t.data.kind === "comic"
+          ? (offers.get(a.hit)?.plan.collectionRank ?? 9) -
+            (offers.get(b.hit)?.plan.collectionRank ?? 9)
           : 0) ||
         (movie
           ? Number(a.outcome === "reject") - Number(b.outcome === "reject")
