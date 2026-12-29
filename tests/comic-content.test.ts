@@ -527,15 +527,15 @@ test("side folder rule keeps numbered folders and unnamed folders inside whole-r
   assert.deepEqual(infoReport.issues, [1, 2]);
 
   const whole: Record<string, Uint8Array> = {};
-  for (let page = 1; page <= 20; page++) whole[`Chapter 1/${page}.jpg`] = strToU8("x");
-  for (let page = 1; page <= 20; page++) whole[`Chapter 2/${page}.jpg`] = strToU8("y");
+  for (let page = 1; page <= 130; page++) whole[`Chapter 1/${page}.jpg`] = strToU8("x");
+  for (let page = 1; page <= 130; page++) whole[`Chapter 2/${page}.jpg`] = strToU8("y");
   for (let page = 1; page <= 5; page++) whole[`Odds/${page}.jpg`] = strToU8("z");
   const kept = await inspectComicContent(zip(whole), title, {
     units: [1, 2, 3],
     releaseName: "Y - The Last Man Omnibus (Fan Made)",
   });
   assert.equal(kept.ok, true, kept.reason);
-  assert.equal(kept.pages, 45);
+  assert.equal(kept.pages, 265);
   assert.deepEqual(
     kept.candidates.map((entry) => entry.path),
     ["Chapter 1", "Chapter 2", "Odds"],
@@ -585,4 +585,84 @@ test("ComicInfo Volume year allows a one-year difference but refuses two or more
     "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>2</Number><Year>2013</Year><Volume>2014</Volume><PageCount>4</PageCount></ComicInfo>"),
   });
   assert.equal((await inspectComicContent(twoYears, hawkeye, { units: [2] })).ok, false);
+});
+
+test("whole-run wording never hides missing single issues 001-040", async () => {
+  const members: Record<string, Buffer> = {};
+  for (let issue = 1; issue <= 40; issue++)
+    members[`Y - The Last Man ${String(issue).padStart(3, "0")}.cbz`] = issueCbz(issue, 24);
+  const archive = pack(members);
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  for (const releaseName of [
+    "Y - The Last Man Complete Collection #1-60",
+    "Y - The Last Man Collection #1-60",
+    "Y - The Last Man Omnibus #1-60",
+  ]) {
+    const report = await inspectComicContent(archive, title, { units: wanted, releaseName });
+    assert.equal(report.ok, false, releaseName);
+    assert.match(report.reason ?? "", /missing issues 41/, releaseName);
+  }
+});
+
+test("complete 001-060 single issues stay a normal issues result under whole-run names and dedupe", async () => {
+  const members: Record<string, Buffer> = {};
+  for (let issue = 1; issue <= 60; issue++)
+    members[`Y - The Last Man ${String(issue).padStart(3, "0")}.cbz`] = issueCbz(issue, 24);
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  for (const releaseName of [
+    "Y - The Last Man Complete Collection #1-60",
+    "Y - The Last Man Collection #1-60",
+    "Y - The Last Man Omnibus #1-60",
+  ]) {
+    const report = await inspectComicContent(pack(members), title, { units: wanted, releaseName });
+    assert.equal(report.ok, true, `${releaseName}: ${report.reason}`);
+    assert.equal(report.mode, "issues", releaseName);
+    assert.equal(report.issues.length, 60, releaseName);
+    assert.equal(report.candidates.length, 60, releaseName);
+  }
+  const withDuplicate = pack({
+    ...members,
+    "Y - The Last Man 001 duplicate.cbz": issueCbz(1, 24),
+  });
+  const deduped = await inspectComicContent(withDuplicate, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Complete Collection #1-60",
+  });
+  assert.equal(deduped.ok, true, deduped.reason);
+  assert.equal(deduped.mode, "issues");
+  assert.equal(deduped.issues.length, 60);
+  assert.equal(deduped.candidates.length, 60);
+});
+
+test("ten chapter folders of 130 pages stay an accepted edition in reading order", async () => {
+  const folders: Record<string, Uint8Array> = {};
+  for (let chapter = 1; chapter <= 10; chapter++)
+    for (let page = 1; page <= 130; page++)
+      folders[`Chapter ${chapter}/${String(page).padStart(3, "0")}.jpg`] = strToU8(`c${chapter}-${page}`);
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(zip(folders), title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Complete Collection",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.pages, 1300);
+  assert.deepEqual(
+    report.candidates.map((entry) => entry.path),
+    Array.from({ length: 10 }, (_, index) => `Chapter ${index + 1}`),
+  );
+});
+
+test("bare numbered parts with small pages and a gap are refused as missing issues", async () => {
+  const folders: Record<string, Uint8Array> = {};
+  for (let part = 1; part <= 50; part++)
+    for (let page = 1; page <= 24; page++)
+      folders[`${String(part).padStart(2, "0")}/${String(page).padStart(3, "0")}.jpg`] = strToU8("p");
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(zip(folders), title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Complete Collection",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing issues 51/);
 });

@@ -823,65 +823,6 @@ export async function inspectComicContent(
         )
       : []),
   ]);
-  if (wholeRun) {
-    const primary = classified.filter((entry) => entry.kind !== "extra");
-    if (primary.length) {
-      const explicitUnits = new Set<number>();
-      for (const entry of primary) {
-        const leaf = stripExt(leafSegment(entry.candidate.path));
-        const match = leaf.match(EXPLICIT_ISSUE_FOLDER_RE);
-        if (!match) continue;
-        const value = Number(match[1] ?? match[2]);
-        if (Number.isSafeInteger(value) && value > 0) explicitUnits.add(value);
-      }
-      if (explicitUnits.size) {
-        const missing = requiredIssues.filter((unit) => !explicitUnits.has(unit));
-        if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
-      }
-      const volumeEntries = classified.filter(
-        (entry): entry is Extract<Classified, { kind: "volume" }> => entry.kind === "volume",
-      );
-      let volumes: number[] = [1];
-      if (volumeEntries.length) {
-        const found = [
-          ...new Set(volumeEntries.map((entry) => entry.volume).filter((volume) => volume > 0)),
-        ].sort((left, right) => left - right);
-        if (found.length) {
-          const expectedFirst = declared.volumeRange?.[0] ?? 1;
-          const expectedLast = declared.volumeRange?.[1] ?? found[found.length - 1]!;
-          const missing: number[] = [];
-          for (let volume = expectedFirst; volume <= expectedLast; volume++)
-            if (!found.includes(volume)) missing.push(volume);
-          if (missing.length)
-            return reject("missing volume " + missing.join(", "), "edition");
-          volumes = found;
-        }
-      }
-      const totalPages = primary.reduce((sum, entry) => sum + entry.candidate.pages, 0);
-      if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
-        return reject("tiny page count", "edition");
-      const ordered = [...primary].sort((left, right) =>
-        naturalOrderKey(left.candidate.path).localeCompare(
-          naturalOrderKey(right.candidate.path),
-          "en",
-          { numeric: true },
-        ),
-      );
-      return {
-        ok: true,
-        mode: "edition",
-        completeByEdition: true,
-        issues: wanted,
-        pages: totalPages,
-        candidates: ordered.map((entry, index) => ({
-          unit: index + 1,
-          path: entry.candidate.path,
-          pages: entry.candidate.pages,
-        })),
-        volumes,
-      };
-    }
-  }
   let missingIssues: string | undefined;
   if (issueEntries.length) {
     const grouped = new Map<number, Extract<Classified, { kind: "issue" }>[]>();
@@ -953,6 +894,81 @@ export async function inspectComicContent(
     missingIssues = "missing issues " + missing.join(", ");
   }
 
+  if (wholeRun && missingIssues) {
+    const hard = issueEntries.some((entry) => {
+      const leaf = stripExt(leafSegment(entry.path));
+      if (EXPLICIT_ISSUE_FOLDER_RE.test(leaf)) return true;
+      const info = entry.candidate.info;
+      return (
+        !!info &&
+        Number.isSafeInteger(Number(info.Number)) &&
+        Number(info.Number) > 0
+      );
+    });
+    if (hard) return reject(missingIssues, "issues");
+    const parts = new Set(issueEntries.map((entry) => entry.unit)).size;
+    const median = medianOf(issueEntries.map((entry) => entry.candidate.pages)) ?? 0;
+    if (parts < requiredIssues.length && median <= 40)
+      return reject(missingIssues, "issues");
+  }  if (wholeRun) {
+    const primary = classified.filter((entry) => entry.kind !== "extra");
+    if (primary.length) {
+      const explicitUnits = new Set<number>();
+      for (const entry of primary) {
+        const leaf = stripExt(leafSegment(entry.candidate.path));
+        const match = leaf.match(EXPLICIT_ISSUE_FOLDER_RE);
+        if (!match) continue;
+        const value = Number(match[1] ?? match[2]);
+        if (Number.isSafeInteger(value) && value > 0) explicitUnits.add(value);
+      }
+      if (explicitUnits.size) {
+        const missing = requiredIssues.filter((unit) => !explicitUnits.has(unit));
+        if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
+      }
+      const volumeEntries = classified.filter(
+        (entry): entry is Extract<Classified, { kind: "volume" }> => entry.kind === "volume",
+      );
+      let volumes: number[] = [1];
+      if (volumeEntries.length) {
+        const found = [
+          ...new Set(volumeEntries.map((entry) => entry.volume).filter((volume) => volume > 0)),
+        ].sort((left, right) => left - right);
+        if (found.length) {
+          const expectedFirst = declared.volumeRange?.[0] ?? 1;
+          const expectedLast = declared.volumeRange?.[1] ?? found[found.length - 1]!;
+          const missing: number[] = [];
+          for (let volume = expectedFirst; volume <= expectedLast; volume++)
+            if (!found.includes(volume)) missing.push(volume);
+          if (missing.length)
+            return reject("missing volume " + missing.join(", "), "edition");
+          volumes = found;
+        }
+      }
+      const totalPages = primary.reduce((sum, entry) => sum + entry.candidate.pages, 0);
+      if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
+        return reject("tiny page count", "edition");
+      const ordered = [...primary].sort((left, right) =>
+        naturalOrderKey(left.candidate.path).localeCompare(
+          naturalOrderKey(right.candidate.path),
+          "en",
+          { numeric: true },
+        ),
+      );
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: totalPages,
+        candidates: ordered.map((entry, index) => ({
+          unit: index + 1,
+          path: entry.candidate.path,
+          pages: entry.candidate.pages,
+        })),
+        volumes,
+      };
+    }
+  }
   const rangeEntries = classified.filter(
     (entry): entry is Extract<Classified, { kind: "range" }> => entry.kind === "range",
   );
