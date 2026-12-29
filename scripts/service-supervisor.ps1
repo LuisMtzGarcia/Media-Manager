@@ -2224,6 +2224,106 @@ function Write-ServiceSupervisionLastRunResult {
     }catch{return $false}
 }
 
+function Get-ServiceSupervisionLaunchAttemptFile {
+    param([Parameter(Mandatory=$true)]$Config,[Parameter(Mandatory=$true)][string]$Name)
+    return (Join-Path $Config.RuntimeDirectory ('service-supervision.attempt.'+$Name+'.json'))
+}
+
+function Write-ServiceSupervisionLaunchAttempt {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [AllowNull()][AllowEmptyString()][string]$LaunchArguments='',
+        [AllowNull()][AllowEmptyString()][string]$LegacyArguments=''
+    )
+    try{
+        $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $Name
+        $document=[pscustomobject][ordered]@{
+            schema='media-manager-service-supervision-attempt-v1'
+            deploymentRoot=[string]$Config.DeploymentRoot
+            name=$Name
+            expectedPath=$ExpectedPath
+            launchArguments=[string]$LaunchArguments
+            legacyArguments=[string]$LegacyArguments
+            attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks
+        }
+        Write-ServiceSupervisionTextFile -Path $path -Text (ConvertTo-Json -InputObject $document -Compress)
+        return $true
+    }catch{return $false}
+}
+
+function Remove-ServiceSupervisionLaunchAttempt {
+    param([Parameter(Mandatory=$true)]$Config,[Parameter(Mandatory=$true)][string]$Name)
+    try{
+        $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $Name
+        if(Test-Path -LiteralPath $path -PathType Leaf){Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue}
+    }catch{}
+}
+
+function Invoke-ServiceSupervisionAttemptRecovery {
+    param(
+        [Parameter(Mandatory=$true)]$Config,
+        [Parameter(Mandatory=$true)]$Service,
+        [Parameter(Mandatory=$true)][string]$ExpectedPath,
+        [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [scriptblock]$FindProcesses,
+        [scriptblock]$GetProcessStartIdentity,
+        [scriptblock]$Log,
+        [hashtable]$Adapters=@{}
+    )
+    $name=[string]$Service.Name
+    $path=Get-ServiceSupervisionLaunchAttemptFile -Config $Config -Name $name
+    if(-not (Test-Path -LiteralPath $path -PathType Leaf)){return}
+    $attempt=$null
+    try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop}catch{throw "Unreadable launch attempt record for $name; preserving existing processes"}
+    if($null -eq $attempt -or [string](Get-RecoveryField $attempt 'schema') -cne 'media-manager-service-supervision-attempt-v1'){throw "Invalid launch attempt record for $name; preserving existing processes"}
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'deploymentRoot')) ([string]$Config.DeploymentRoot))){throw "Launch attempt record for $name belongs to another deployment root; preserving existing processes"}
+    if([string](Get-RecoveryField $attempt 'name') -cne $name){throw "Launch attempt record name mismatch for $name; preserving existing processes"}
+    if(-not (Test-RecoveryPathEqual ([string](Get-RecoveryField $attempt 'expectedPath')) $ExpectedPath)){throw "Launch attempt record executable mismatch for $name; preserving existing processes"}
+    if([string](Get-RecoveryField $attempt 'launchArguments') -cne $LaunchArguments){throw "Launch attempt record arguments mismatch for $name; preserving existing processes"}
+    $attemptTicks=0
+    if(-not [int64]::TryParse([string](Get-RecoveryField $attempt 'attemptedAtUtcTicks'),[ref]$attemptTicks) -or $attemptTicks -le 0){throw "Launch attempt record has no valid timestamp for $name; preserving existing processes"}
+    $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $LaunchArguments }).GetNewClosure()
+    $candidates=@(& $FindProcesses $ExpectedPath | Where-Object { $null -ne $_ })
+    $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens @($LaunchArguments) -Matcher $matcher)
+    if($matched.Count -eq 0){
+        & $Log ($name+' cleared stale launch attempt record (no matching process)')
+        Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+        return
+    }
+    $skewTicks=[TimeSpan]::FromSeconds(2).Ticks
+    $windowTicks=[TimeSpan]::FromMinutes(10).Ticks
+    $verified=@()
+    foreach($candidate in $matched){
+        $processId=[int](Get-RecoveryField $candidate 'Id')
+        $startIdentity=''
+        try{$startIdentity=[string](& $GetProcessStartIdentity $processId)}catch{$startIdentity=''}
+        $startTime=ConvertTo-RecoveryStartTime $startIdentity
+        if($null -eq $startTime){
+            throw "Unrecorded $name process $processId matches the interrupted launch but its start time cannot be verified; preserving existing process"
+        }
+        $startTicks=[int64]$startTime.UtcTicks
+        if($startTicks -lt ($attemptTicks-$skewTicks) -or $startTicks -gt ($attemptTicks+$windowTicks)){
+            throw "Unrecorded $name process $processId matches arguments but its start time is outside the interrupted launch attempt window; preserving existing process"
+        }
+        $verified+=[pscustomobject]@{ ProcessId=$processId; StartIdentity=$startIdentity }
+    }
+    if($verified.Count -ne 1){
+        $ids=@($verified | ForEach-Object { [string]$_.ProcessId })
+        throw "Multiple unrecorded $name processes match the interrupted launch attempt ($($ids -join ', ')); preserving existing processes"
+    }
+    $chosen=$verified[0]
+    $pidInfo=Read-RecoveryPidFile -Path $Service.PidFile
+    if(-not ($pidInfo.Valid -and [int]$pidInfo.Value -eq [int]$chosen.ProcessId -and (Test-RecoveryStartIdentityEqual ([string]$pidInfo.StartIdentity) ([string]$chosen.StartIdentity)))){
+        Write-RecoveryPidFile -Path $Service.PidFile -ProcessId ([int]$chosen.ProcessId) -StartIdentity ([string]$chosen.StartIdentity)
+        & $Log ($name+' recovered unrecorded launch attempt (PID '+[int]$chosen.ProcessId+'); wrote verified PID record')
+    }else{
+        & $Log ($name+' cleared launch attempt record for already recorded PID '+[int]$chosen.ProcessId)
+    }
+    Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+}
+
 function Invoke-ServiceSupervision {
     [CmdletBinding()]
     param(
@@ -2327,6 +2427,7 @@ function Invoke-ServiceSupervision {
                 if([string]::IsNullOrWhiteSpace($servicePath)){$servicePath=$nodePathLocal}
                 $serviceWorking=[string](Get-RecoveryField $service 'WorkingDirectory')
                 if([string]::IsNullOrWhiteSpace($serviceWorking)){$serviceWorking=$deploymentRootLocal}
+                $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name) -ExpectedPath $servicePath -LaunchArguments ([string]$service.LaunchArguments) -LegacyArguments ([string]$service.LegacyArguments)
                 Start-RecoveryDetachedProcess -FilePath $servicePath -Arguments $service.LaunchArguments -WorkingDirectory $serviceWorking -StandardOutputPath $service.OutputLog -StandardErrorPath $service.ErrorLog
             }.GetNewClosure())
             $testApi=Get-RecoveryAdapter $Adapters 'TestApi' {
@@ -2738,7 +2839,9 @@ function Invoke-ServiceSupervision {
                         foreach($ignoredMessage in @($ignoredConflicts)){& $log ([string]$service.Name+' ignored unrelated process: '+[string]$ignoredMessage)}
                         if(-not [string]::IsNullOrEmpty([string]$conflict)){throw $conflict}
                     }
+                    Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service $service -ExpectedPath $serviceExpectedPath -LaunchArguments $launchArguments -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
                     $outcome=Start-RecoveryService @serviceParams
+                    Remove-ServiceSupervisionLaunchAttempt -Config $config -Name ([string]$service.Name)
                     $hadFailure=([int]$serviceState.failures -gt 0 -or [int64]$serviceState.nextAttemptEpochSeconds -gt 0)
                     $launched=($outcome.Status -eq 'Started' -or $outcome.Status -eq 'Recovered')
                     if($launched -or ($outcome.Status -eq 'Adopted' -and $hadFailure)){

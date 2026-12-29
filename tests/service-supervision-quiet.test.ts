@@ -224,6 +224,7 @@ $state=@{
   failStarts=@()
   failFastProbes=@()
   fastProbeCalls=(New-Object System.Collections.ArrayList)
+  identityOverrides=@{}
 }
 function Add-FakeProcess {
   param($state,[int]$id,[string]$path,[string]$commandLine,[string]$tick)
@@ -284,7 +285,11 @@ $adapters=@{
   }.GetNewClosure())
   TestWebChatSupported=({ param($path) return [bool]$state.webChatSupported }.GetNewClosure())
   GetProcessStartIdentity=({ param($processId)
-    if(@($state.processes | Where-Object { [int]$_.Id -eq [int]$processId }).Count -gt 0){return $startId}
+    if(@($state.processes | Where-Object { [int]$_.Id -eq [int]$processId }).Count -gt 0){
+      $key=[string][int]$processId
+      if($state.identityOverrides.ContainsKey($key)){return [string]$state.identityOverrides[$key]}
+      return $startId
+    }
     return $null
   }.GetNewClosure())
   GetFastProcessStartTicks=({ param($processId)
@@ -1156,6 +1161,97 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.equal(raw.afterHourly.fast, true, "a fresh full pass seeds the fast path again");
     assert.equal(raw.afterHourlySummary.hashCalls.length, 0);
     assert.ok(raw.afterHourlySummary.fastProbeCalls.includes("postgres"));
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("an interrupted launch is recovered only with exact identity and attempt-time proof, otherwise reported", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 2);
+  try {
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+Remove-Item -LiteralPath $config.ApiPidFile -Force -ErrorAction SilentlyContinue
+$attemptTicks=[DateTime]::UtcNow.Ticks
+$state.identityOverrides['9001']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+$attemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name 'api'
+$attemptDoc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='api'; expectedPath=[string]$config.NodePath; launchArguments=[string]$config.ApiArguments; legacyArguments=[string]$config.ApiLegacyArguments; attemptedAtUtcTicks=[string]$attemptTicks }
+Write-ServiceSupervisionTextFile -Path $attemptPath -Text (ConvertTo-Json -InputObject $attemptDoc -Compress)
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$state.stopCalls=0
+$state.logs.Clear()
+$recovered=Run-Cycle
+$recoveredSummary=Get-StateSummary
+$attemptRemovedAfterRecovery=(-not (Test-Path -LiteralPath $attemptPath -PathType Leaf))
+$pidInfo=Read-RecoveryPidFile -Path $config.ApiPidFile
+Remove-Item -LiteralPath $config.ApiPidFile -Force -ErrorAction SilentlyContinue
+$state.identityOverrides['9001']='2026-01-01T00:00:00.0000000Z'
+$oldAttemptDoc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='api'; expectedPath=[string]$config.NodePath; launchArguments=[string]$config.ApiArguments; legacyArguments=[string]$config.ApiLegacyArguments; attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks }
+Write-ServiceSupervisionTextFile -Path $attemptPath -Text (ConvertTo-Json -InputObject $oldAttemptDoc -Compress)
+$state.actions.Clear()
+$state.depCalls.Clear()
+$state.startCalls=0
+$state.stopCalls=0
+$state.logs.Clear()
+$rejected=Run-Cycle
+$rejectedSummary=Get-StateSummary
+$rejectedPid=Read-RecoveryPidFile -Path $config.ApiPidFile
+$out=[ordered]@{
+  recovered=$recovered
+  recoveredSummary=$recoveredSummary
+  pidValid=[bool]$pidInfo.Valid
+  pidValue=$pidInfo.Value
+  pidStart=[string]$pidInfo.StartIdentity
+  attemptRemoved=$attemptRemovedAfterRecovery
+  rejected=$rejected
+  rejectedSummary=$rejectedSummary
+  rejectedPidExists=[bool]$rejectedPid.Exists
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      recovered: { ok: boolean; status: string | null; services: { name: string; status: string; pid: number | null }[] };
+      recoveredSummary: { actions: string[]; startCalls: number; stopCalls: number; logs: string[] };
+      pidValid: boolean;
+      pidValue: number | null;
+      pidStart: string;
+      attemptRemoved: boolean;
+      rejected: { ok: boolean; status: string | null; services: { name: string; status: string; error: string | null }[] };
+      rejectedSummary: { actions: string[]; startCalls: number; stopCalls: number };
+      rejectedPidExists: boolean;
+    }>(script);
+    assert.equal(raw.recovered.ok, true, JSON.stringify(raw.recovered));
+    assert.equal(raw.recovered.status, "Ready");
+    const recoveredApi = raw.recovered.services.find((service) => service.name === "api");
+    assert.equal(recoveredApi?.status, "Adopted");
+    assert.equal(recoveredApi?.pid, 9001);
+    assert.equal(raw.pidValid, true);
+    assert.equal(raw.pidValue, 9001);
+    assert.ok(raw.pidStart.startsWith("20"));
+    assert.equal(raw.attemptRemoved, true);
+    assert.equal(raw.recoveredSummary.startCalls, 0);
+    assert.equal(raw.recoveredSummary.stopCalls, 0);
+    assert.ok(raw.recoveredSummary.logs.some((line) => line.includes("recovered unrecorded launch attempt")));
+    assert.equal(raw.rejected.ok, true);
+    assert.equal(raw.rejected.status, "Degraded");
+    const rejectedApi = raw.rejected.services.find((service) => service.name === "api");
+    assert.equal(rejectedApi?.status, "Failed");
+    assert.match(String(rejectedApi?.error ?? ""), /outside the interrupted launch attempt window|preserving existing process/i);
+    assert.equal(raw.rejectedPidExists, false);
+    assert.equal(raw.rejectedSummary.startCalls, 0);
+    assert.equal(raw.rejectedSummary.stopCalls, 0);
+    assert.equal(
+      raw.rejectedSummary.actions.some((action) => action.startsWith("stop:") || action.startsWith("start:")),
+      false,
+    );
   } finally {
     fixture.cleanup();
   }
