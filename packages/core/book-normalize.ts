@@ -99,7 +99,10 @@ const GENERIC_LABEL_TOKENS = new Set([
 ]);
 
 function benignEntry(parts: string[]) {
-  return harmlessSideFile(parts);
+  return (
+    harmlessSideFile(parts) &&
+    !/\.xml$/i.test(parts[parts.length - 1] ?? "")
+  );
 }
 
 function validEntryPart(part: string, benign: boolean) {
