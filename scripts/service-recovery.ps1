@@ -2184,6 +2184,55 @@ function Test-RecoveryWebChatSupported {
     return (Test-Path -LiteralPath $serverPath -PathType Leaf)
 }
 
+function Stop-RecoveryDisabledWebChat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)][string]$DeploymentRoot,
+        [Parameter(Mandatory=$true)][string]$PidFile,
+        [int]$Port=0,
+        [hashtable]$Adapters=@{}
+    )
+    $identity=Get-RecoveryDeploymentLaunchIdentity -RepositoryRoot $DeploymentRoot -Role 'web-chat'
+    $findProcesses=Get-RecoveryAdapter $Adapters 'FindProcesses' ${function:Get-RecoveryNativeCandidateProcesses}
+    $getProcess=Get-RecoveryAdapter $Adapters 'GetProcess' ${function:Get-RecoveryNativeProcessInfo}
+    $getStartIdentity=Get-RecoveryAdapter $Adapters 'GetProcessStartIdentity' ${function:Get-RecoveryNativeProcessStartIdentity}
+    $candidates=@(& $findProcesses $identity.NodePath | Where-Object { $null -ne $_ })
+    $launchArguments=[string]$identity.LaunchArguments
+    $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $launchArguments }).GetNewClosure()
+    $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $identity.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher)
+    if($matched.Count -eq 0){return [pscustomobject]@{ Status='NotRunning'; ProcessId=$null; Detail=$null }}
+    if($matched.Count -gt 1){
+        $ids=@($matched | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$null; Detail=("duplicate managed web-chat processes ("+($ids -join ', ')+")") }
+    }
+    $processId=[int](Get-RecoveryField $matched[0] 'Id')
+    $current=& $getProcess $processId
+    if($null -eq $current -or -not (Test-RecoveryProcessIdentity -Process $current -ExpectedPath $identity.NodePath -RequiredTokens @($launchArguments) -Matcher $matcher)){
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail='process identity could not be verified' }
+    }
+    $currentStart=''
+    try{$currentStart=[string](& $getStartIdentity $processId)}catch{$currentStart=''}
+    if($null -eq (ConvertTo-RecoveryStartTime $currentStart)){
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail='process start time is missing or unparseable' }
+    }
+    $pidInfo=Read-RecoveryPidFile -Path $PidFile
+    if(-not $pidInfo.Valid -or [int]$pidInfo.Value -ne $processId){
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail='PID file does not match process' }
+    }
+    $recordedStart=[string](Get-RecoveryField $pidInfo 'StartIdentity')
+    if($null -eq (ConvertTo-RecoveryStartTime $recordedStart)){
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail='PID record start time is missing or unparseable' }
+    }
+    if(-not (Test-RecoveryStartIdentityEqual $recordedStart $currentStart)){
+        return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail='start time does not match PID record' }
+    }
+    $stop=Stop-RecoveryService -ProcessId $processId -PidFile $PidFile -ExpectedPath $identity.NodePath -RequiredTokens @($launchArguments) -Adapters $Adapters -Matcher $matcher -ExpectedStartIdentity $currentStart -Port $Port
+    if($stop.Gone -and -not $stop.Preserved){
+        return [pscustomobject]@{ Status='Stopped'; ProcessId=$processId; Detail=$null }
+    }
+    return [pscustomobject]@{ Status='Preserved'; ProcessId=$processId; Detail=[string]$stop.Detail }
+}
+
 function Test-RecoveryKomgaRelayProcess {
     param($Process,[Parameter(Mandatory=$true)][string]$ExpectedNodePath)
     if($null -eq $Process){return $false}

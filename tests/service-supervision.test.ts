@@ -483,6 +483,15 @@ $adapters=@{
     }
     return $result
   }).GetNewClosure()
+  GetProcessListeners=({ param($processId)
+    $result=@()
+    foreach($l in @($state.listeners)){
+      if([int]$l.OwningProcess -eq [int]$processId){
+        $result += [pscustomobject]@{ LocalAddress=[string]$l.LocalAddress; LocalPort=[int]$l.LocalPort; OwningProcess=[int]$l.OwningProcess }
+      }
+    }
+    return $result
+  }).GetNewClosure()
   GetProcess=({ param($processId)
     foreach($p in @($state.processes)){
       if([int]$p.Id -eq [int]$processId){ return [pscustomobject]@{ Id=[int]$p.Id; Path=[string]$p.Path; CommandLine=[string]$p.CommandLine } }
@@ -3931,6 +3940,113 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.ok(raw.paths.includes("dist/apps/manager/web-chat-server.js"));
   assert.equal(raw.validRoot, memoryRoot);
   assert.match(raw.changed, /checksum changed/);
+});
+
+test("unconfigured web chat stops only verified processes, preserves anything else on 3220, and start check reports leftovers", () => {
+  const stopped = runScenario({
+    webChatConfigured: false,
+    webChatSupported: true,
+    initialProcesses: [apiProcess(100), workerProcess(200), webChatProcess(300)],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(stopped.ok, true, stopped.error ?? "");
+  assert.equal(serviceByName(stopped, "api").status, "Adopted");
+  assert.equal(serviceByName(stopped, "worker").status, "Adopted");
+  assert.equal(serviceByName(stopped, "web-chat").status, "Stopped");
+  assert.equal(serviceByName(stopped, "web-chat").processId, 300);
+  assert.deepEqual(actionsExceptNoise(stopped), ["stop:300"]);
+  assert.equal(stopped.processes.some((process) => process.id === 300), false);
+  assert.equal(stopped.listeners.some((listener) => listener.localPort === 3220), false);
+  assert.equal(stopped.pidFiles.webChat.exists, false);
+
+  const foreign = runScenario({
+    webChatConfigured: false,
+    webChatSupported: true,
+    initialProcesses: [
+      apiProcess(100),
+      workerProcess(200),
+      { id: 777, path: "C:\\other\\foreign.exe", commandLine: "foreign" },
+    ],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 777 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+  });
+  assert.equal(foreign.ok, true, foreign.error ?? "");
+  assert.equal(foreign.status, "Ready");
+  assert.equal(foreign.actions.some((action) => action.startsWith("stop:")), false);
+  assert.ok(foreign.processes.some((process) => process.id === 777));
+  assert.deepEqual(
+    foreign.listeners.filter((listener) => listener.localPort === 3220),
+    [{ localAddress: "127.0.0.1", localPort: 3220, owningProcess: 777 }],
+  );
+
+  const mismatched = runScenario({
+    webChatConfigured: false,
+    webChatSupported: true,
+    initialProcesses: [apiProcess(100), workerProcess(200), webChatProcess(300)],
+    initialListeners: [
+      { localAddress: "127.0.0.1", localPort: 3210, owningProcess: 100 },
+      { localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 },
+    ],
+    initialApiPidText: "100\n2026-01-01T00:00:00.0000000Z",
+    initialWorkerPidText: "200\n2026-01-01T00:00:00.0000000Z",
+    initialWebChatPidText: "300\n2026-01-01T00:00:05.0000000Z",
+  });
+  assert.equal(mismatched.ok, true, mismatched.error ?? "");
+  assert.equal(mismatched.actions.some((action) => action.startsWith("stop:")), false);
+  assert.ok(mismatched.processes.some((process) => process.id === 300));
+  assert.ok(
+    mismatched.log.some((line) => line.includes("web-chat") && line.includes("not stopped")),
+    JSON.stringify(mismatched.log),
+  );
+
+  const checkBody = `
+$result=Invoke-ServiceSupervisionCheckStart -DeploymentRoot $root -StartupLockTimeoutMilliseconds 0 -Adapters $adapters
+$out=[ordered]@{ status=[string]$result.Status; failures=@($result.Failures); checks=@($result.Checks | ForEach-Object { [ordered]@{ name=[string]$_.Name; ok=[bool]$_.Ok; detail=[string]$_.Detail } }) }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+  const checkLeftover = JSON.parse(
+    runPowerShell(
+      scenarioScript(
+        defaultFixture({
+          webChatConfigured: false,
+          webChatSupported: true,
+          initialProcesses: [webChatProcess(300)],
+          initialListeners: [{ localAddress: "127.0.0.1", localPort: 3220, owningProcess: 300 }],
+          initialWebChatPidText: "300\n2026-01-01T00:00:00.0000000Z",
+        }),
+        checkBody,
+      ),
+    ),
+  ) as {
+    status: string;
+    failures: string[];
+    checks: { name: string; ok: boolean; detail: string }[];
+  };
+  assert.equal(checkLeftover.status, "Blocked");
+  assert.ok(
+    checkLeftover.failures.some(
+      (line) =>
+        line.includes("service:web-chat") &&
+        line.includes("running") &&
+        line.includes("WEB_CHAT_ORIGIN"),
+    ),
+    JSON.stringify(checkLeftover.failures),
+  );
+
+  const startSource = readFileSync(startPath, "utf8");
+  assert.match(startSource, /Stop-RecoveryDisabledWebChat/);
+  assert.match(startSource, /Web chat stopped/);
+  assert.match(startSource, /WEB_CHAT_ORIGIN is not configured/);
 });
 
 test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {

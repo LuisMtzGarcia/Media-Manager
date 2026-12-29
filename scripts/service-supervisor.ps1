@@ -1856,6 +1856,55 @@ function Invoke-ServiceSupervision {
                     })
                 }
             }
+            if(-not $webChatEnabled -and -not (& $testPause $config.PauseFile)){
+                try{
+                    $disabledStop=Stop-RecoveryDisabledWebChat -DeploymentRoot $config.DeploymentRoot -PidFile $config.WebChatPidFile -Port ([int]$config.WebChatPort) -Adapters $Adapters
+                    if($disabledStop.Status -eq 'Stopped'){
+                        & $log ('web-chat stopped while disabled (PID '+[int]$disabledStop.ProcessId+').')
+                        [void]$results.Add([pscustomobject]@{
+                            Name='web-chat'
+                            Status='Stopped'
+                            ProcessId=[int]$disabledStop.ProcessId
+                            Started=$false
+                            Healthy=$false
+                            PidRepaired=$false
+                            Recovered=$false
+                            Attempts=0
+                            Error=$null
+                            CooldownUntilEpochSeconds=$null
+                        })
+                    }elseif($disabledStop.Status -eq 'Preserved'){
+                        & $log ('web-chat not stopped while disabled: '+[string]$disabledStop.Detail)
+                        [void]$results.Add([pscustomobject]@{
+                            Name='web-chat'
+                            Status='Preserved'
+                            ProcessId=$disabledStop.ProcessId
+                            Started=$false
+                            Healthy=$false
+                            PidRepaired=$false
+                            Recovered=$false
+                            Attempts=0
+                            Error=[string]$disabledStop.Detail
+                            CooldownUntilEpochSeconds=$null
+                        })
+                    }
+                }catch{
+                    $disabledError=ConvertTo-ServiceSupervisionBoundedReason -Reason ([string]$_.Exception.Message)
+                    & $log ('web-chat disabled stop failed: '+$disabledError)
+                    [void]$results.Add([pscustomobject]@{
+                        Name='web-chat'
+                        Status='Failed'
+                        ProcessId=$null
+                        Started=$false
+                        Healthy=$false
+                        PidRepaired=$false
+                        Recovered=$false
+                        Attempts=0
+                        Error=$disabledError
+                        CooldownUntilEpochSeconds=$null
+                    })
+                }
+            }
             foreach($service in $definitions){
                 if(& $testPause $config.PauseFile){
                     $anyPaused=$true
@@ -2507,7 +2556,16 @@ function Invoke-ServiceSupervisionCheckStart {
                 }elseif($webChatConfigured){
                     & $addCheck 'service:web-chat' $true 'snapshot has no web chat support; skipped'
                 }else{
-                    & $addCheck 'service:web-chat' $true 'not configured (WEB_CHAT_ORIGIN unset); skipped'
+                    $webChatArgs=[string]$config.WebChatArguments
+                    $webChatMatcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $webChatArgs }).GetNewClosure()
+                    $webChatCandidates=@(& $findProcesses $config.NodePath | Where-Object { $null -ne $_ })
+                    $webChatOwn=@(Get-RecoveryMatchingProcesses -Candidates $webChatCandidates -ExpectedPath $config.NodePath -RequiredTokens @($webChatArgs) -Matcher $webChatMatcher)
+                    if($webChatOwn.Count -gt 0){
+                        $webChatIds=@($webChatOwn | ForEach-Object { [int](Get-RecoveryField $_ 'Id') })
+                        & $addCheck 'service:web-chat' $false ("web chat process "+($webChatIds -join ', ')+" is still running while WEB_CHAT_ORIGIN is unset; -Run would stop verified processes")
+                    }else{
+                        & $addCheck 'service:web-chat' $true 'not configured (WEB_CHAT_ORIGIN unset); skipped'
+                    }
                 }
                 foreach($service in $services){
                     $serviceName=[string]$service.Name

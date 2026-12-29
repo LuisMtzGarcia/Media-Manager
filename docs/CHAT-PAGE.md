@@ -109,21 +109,42 @@ server reconnects its listener with bounded backoff.
 
 ## 6. Turn it off
 
-Remove `WEB_CHAT_ORIGIN` from `.env` (or the environment) and restart the app
-so web chat is skipped, or stop the supervised service. To remove only this
-page's Tailscale Serve mapping, use the HTTPS-port-specific command:
+1. Remove (or comment out) `WEB_CHAT_ORIGIN` in the shared `.env` (and remove
+   it from the environment if it was set there).
+2. Restart the app through its normal path: run `scripts/start.ps1` (or sign
+   in again / restart the unattended task), or run the supervisor's `-Run`.
+   With `WEB_CHAT_ORIGIN` unset, `start.ps1` and supervisor `-Run` stop a
+   web-chat process only when it is verified as ours by executable path,
+   exact launch arguments, PID file and recorded start time; they remove its
+   PID file. Anything else listening on port 3220 is preserved, never killed.
+   If the PID file or start time does not match, the process is preserved and
+   the output says so. `-CheckStart` reports a web-chat process that is still
+   running while `WEB_CHAT_ORIGIN` is unset instead of claiming it is skipped.
+3. Confirm the page is off (port 3220 should have no listener from our
+   process; `/healthz` should not answer from our web chat):
 
-```powershell
-tailscale serve --https=443 off
-```
+   ```powershell
+   .\scripts\service-supervisor.ps1 -CheckStart -DeploymentRoot $PWD
+   curl.exe -s http://127.0.0.1:3220/healthz
+   ```
 
-Never run `tailscale serve reset`; another project owns Tailscale ports 8080 and
-8090 through 8099. Never use `tailscale funnel`.
+   `-CheckStart` should show `service:web-chat: OK` with the not-configured
+   message (or `FAILED` if our process still runs); the curl command should
+   fail when nothing is listening. A foreign program on 3220 is left alone.
+4. Remove only this page's Tailscale Serve mapping with the HTTPS-port-specific
+   command:
 
-Revoke devices with `.\mm.ps1 web-chat revoke --all` if you are retiring the
-page. The additive migration `0128_web_chat.sql` can stay in place; older
-snapshots keep working. VAPID keys live in `.runtime/web-push.json` (never in
-Git); delete that file only if you intend to invalidate all push subscriptions.
+   ```powershell
+   tailscale serve --https=443 off
+   ```
+
+   Never run `tailscale serve reset`; another project owns Tailscale ports 8080
+   and 8090 through 8099. Never use `tailscale funnel`.
+5. Revoke devices with `.\mm.ps1 web-chat revoke --all` if you are retiring the
+   page. The additive migration `0128_web_chat.sql` can stay in place; older
+   snapshots keep working. VAPID keys live in `.runtime/web-push.json` (never
+   in Git); delete that file only if you intend to invalidate all push
+   subscriptions.
 
 ## Service supervision and rollback
 

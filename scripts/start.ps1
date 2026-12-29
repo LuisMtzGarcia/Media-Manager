@@ -101,7 +101,22 @@ try{
             Write-Output ("Web chat not started: "+$webChatError+" (API and worker continue).")
         }
     }else{
-        Write-Output 'Web chat not started: WEB_CHAT_ORIGIN is not configured.'
+        $webChatPidFile=Join-Path $deploymentRoot '.runtime\web-chat.pid'
+        try{
+            $webChatStop=Stop-RecoveryDisabledWebChat -DeploymentRoot $deploymentRoot -PidFile $webChatPidFile -Port 3220
+            if($webChatStop.Status -eq 'Stopped'){
+                Write-Output ("Web chat stopped (WEB_CHAT_ORIGIN is not configured): PID "+[int]$webChatStop.ProcessId)
+            }elseif($webChatStop.Status -eq 'Preserved'){
+                Write-Warning ("Web chat not stopped: "+[string]$webChatStop.Detail+". Preserving existing process.")
+                Write-Output ("Web chat not stopped: "+[string]$webChatStop.Detail+" (WEB_CHAT_ORIGIN is not configured; preserving existing process).")
+            }else{
+                Write-Output 'Web chat not started: WEB_CHAT_ORIGIN is not configured.'
+            }
+        }catch{
+            $webChatStopError=[string]$_.Exception.Message
+            Write-Warning ("Web chat not stopped: "+$webChatStopError+". Preserving existing process.")
+            Write-Output ("Web chat not stopped: "+$webChatStopError+" (WEB_CHAT_ORIGIN is not configured; preserving existing process).")
+        }
     }
     node --env-file=.env dist/apps/manager/main.js diag health
     if($LASTEXITCODE){throw 'Health check failed'}
