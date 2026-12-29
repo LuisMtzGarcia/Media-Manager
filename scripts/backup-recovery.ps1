@@ -136,6 +136,32 @@ function Get-BackupPathItem {
     return [pscustomobject]@{ Exists=$true; FullName=[string]$item.FullName; Container=$container; LinkType=$linkType; Reparse=$reparse }
 }
 
+function Resolve-BackupRuntimeRoot {
+    param([Parameter(Mandatory=$true)][string]$RepositoryRoot)
+    $repo=ConvertTo-BackupFullPath $RepositoryRoot
+    $runtimePath=Join-Path $repo '.runtime'
+    $item=Get-BackupPathItem -Path $runtimePath
+    if(!$item.Exists -or !$item.Container -or ![string]::IsNullOrEmpty([string]$item.LinkType) -and $item.LinkType -ine 'Junction'){
+        throw 'Runtime directory unavailable or unsafe'
+    }
+    if(![string]::IsNullOrWhiteSpace([string]$item.FullName) -and !(Test-RecoveryPathEqual ([string]$item.FullName) $runtimePath)){
+        throw 'Runtime directory identity mismatch'
+    }
+    if($item.Reparse -or ![string]::IsNullOrEmpty([string]$item.LinkType)){
+        if([string]$item.LinkType -ine 'Junction'){throw 'Runtime directory unavailable or unsafe'}
+        try{
+            $diskItem=Get-Item -LiteralPath $runtimePath -Force -ErrorAction Stop
+            if($null -eq $diskItem -or -not $diskItem.PSIsContainer){throw 'missing'}
+        }catch{throw 'Runtime directory unavailable or unsafe'}
+        try{
+            $verified=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $repo
+        }catch{throw 'Runtime directory unavailable or unsafe'}
+        if([string]::IsNullOrWhiteSpace([string]$verified)){throw 'Runtime directory unavailable or unsafe'}
+        return [string]$verified
+    }
+    return (Get-RecoveryCanonicalPath -Path $runtimePath)
+}
+
 function Open-BackupExclusiveFile {
     param([Parameter(Mandatory=$true)][string]$Path)
     return [IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
@@ -341,14 +367,7 @@ function Assert-BackupDestination {
     if(![string]::IsNullOrWhiteSpace([string]$repoItem.FullName) -and !(Test-RecoveryPathEqual ([string]$repoItem.FullName) $repo)){
         throw 'Repository root identity mismatch'
     }
-    $runtimePath=Join-Path $repo '.runtime'
-    $runtimeItem=Get-BackupPathItem -Path $runtimePath
-    if(!$runtimeItem.Exists -or !$runtimeItem.Container -or $runtimeItem.Reparse -or ![string]::IsNullOrEmpty([string]$runtimeItem.LinkType)){
-        throw 'Runtime directory unavailable or unsafe'
-    }
-    if(![string]::IsNullOrWhiteSpace([string]$runtimeItem.FullName) -and !(Test-RecoveryPathEqual ([string]$runtimeItem.FullName) $runtimePath)){
-        throw 'Runtime directory identity mismatch'
-    }
+    $runtimePath=Resolve-BackupRuntimeRoot -RepositoryRoot $repo
     $pgPath=Join-Path $runtimePath 'pg'
     $pgItem=Get-BackupPathItem -Path $pgPath
     if(!$pgItem.Exists -or !$pgItem.Container -or $pgItem.Reparse -or ![string]::IsNullOrEmpty([string]$pgItem.LinkType)){
@@ -491,9 +510,9 @@ function Assert-BackupServerIdentity {
     if($fields[2] -cne $script:BackupHost){throw 'Database identity mismatch: address'}
     if($fields[3] -cne [string]$script:BackupPort){throw 'Database identity mismatch: port'}
     if($fields[5] -cne 'false'){throw 'Database server is not primary'}
-    $expectedData=Join-Path (Join-Path (ConvertTo-BackupFullPath $RepositoryRoot) '.runtime') 'pg'
+    $expectedData=Join-Path (Resolve-BackupRuntimeRoot -RepositoryRoot $RepositoryRoot) 'pg'
     $actualData=$null
-    try{$actualData=ConvertTo-BackupFullPath $fields[4]}catch{throw 'Database identity mismatch: data directory'}
+    try{$actualData=Get-RecoveryCanonicalPath -Path ([string]$fields[4])}catch{throw 'Database identity mismatch: data directory'}
     if(!(Test-RecoveryPathEqual $actualData $expectedData)){throw 'Database identity mismatch: data directory'}
     return [pscustomobject]@{ Host=$script:BackupHost; Port=[int]$script:BackupPort; User=$script:BackupUser; Database=$Database; DataDirectory=$expectedData }
 }
@@ -645,9 +664,9 @@ function ConvertFrom-BackupManifest {
     if([string](Get-RecoveryField $source 'user') -cne $script:BackupUser){throw 'Backup source user mismatch'}
     if([string](Get-RecoveryField $source 'database') -cne $script:BackupSourceDatabase){throw 'Backup source database mismatch'}
     $dataDirectory=[string](Get-RecoveryField $source 'dataDirectory')
-    $expectedData=Join-Path (Join-Path (ConvertTo-BackupFullPath $RepositoryRoot) '.runtime') 'pg'
+    $expectedData=Join-Path (Resolve-BackupRuntimeRoot -RepositoryRoot $RepositoryRoot) 'pg'
     $actualData=$null
-    try{$actualData=ConvertTo-BackupFullPath $dataDirectory}catch{throw 'Backup source data directory mismatch'}
+    try{$actualData=Get-RecoveryCanonicalPath -Path $dataDirectory}catch{throw 'Backup source data directory mismatch'}
     if(!(Test-RecoveryPathEqual $actualData $expectedData)){throw 'Backup source data directory mismatch'}
     $inventory=Get-RecoveryField $manifest 'inventory'
     if($null -eq $inventory -or $inventory -isnot [pscustomobject]){throw 'Invalid backup inventory'}
@@ -937,12 +956,14 @@ function Invoke-BackupRestoreVerification {
         if($CleanupDelayMilliseconds -lt 0 -or $CleanupDelayMilliseconds -gt 10000){throw 'Invalid cleanup delay'}
         $password=Get-BackupConnectionCredential -Environment $Environment -FallbackPassword $FallbackPassword
         $repo=ConvertTo-BackupFullPath $RepositoryRoot
-        $backupRoot=Join-Path (Join-Path $repo '.runtime') 'backups'
+        $backupRoot=Join-Path (Resolve-BackupRuntimeRoot -RepositoryRoot $repo) 'backups'
         $manifestFull=ConvertTo-BackupFullPath $ManifestPath
         $manifestDirectory=[IO.Path]::GetDirectoryName($manifestFull)
+        try{$manifestDirectory=Get-RecoveryCanonicalPath -Path $manifestDirectory}catch{throw 'Manifest path must be inside backup directory'}
         if(!(Test-RecoveryPathEqual $manifestDirectory $backupRoot)){throw 'Manifest path must be inside backup directory'}
         $manifestLeaf=[IO.Path]::GetFileName($manifestFull)
         if($manifestLeaf -cnotmatch '^media-manager-[0-9]{8}T[0-9]{6}[0-9]{3}Z-[a-f0-9]{32}\.manifest\.json$'){throw 'Invalid manifest filename'}
+        try{$manifestFull=Get-RecoveryCanonicalPath -Path $manifestFull}catch{throw 'Manifest unavailable or unsafe'}
         $manifestItem=Get-BackupPathItem -Path $manifestFull
         if(!$manifestItem.Exists -or $manifestItem.Container -or $manifestItem.Reparse -or ![string]::IsNullOrEmpty([string]$manifestItem.LinkType)){
             throw 'Manifest unavailable or unsafe'

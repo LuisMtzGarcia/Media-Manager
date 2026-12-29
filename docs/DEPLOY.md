@@ -311,6 +311,13 @@ verification exits `0` with `"Verified":true` and `"Cleaned":true`; it creates
 and drops a disposable `mm_restore_verify_<32hex>` database and never restores
 into `postgres`. If either command fails, stop; do not cut over. Keep the dump
 out of Git and copy it privately off-host if desired `[OWNER]`.
+Backup and restore verification may be run from `$Live` or from a snapshot
+root whose `.runtime` junction resolves to `$Live\.runtime`; the PostgreSQL
+`data_directory` may report either the live path or an older snapshot's
+junction path because both resolve to the same real `.runtime\pg`. The scripts
+resolve paths to their real targets before comparing, still refuse a `.runtime`
+link that leads anywhere other than `$Live\.runtime` (or is missing/unresolvable),
+and write only under the real `$Live\.runtime\backups\`.
 
 ## 3. Migration rehearsal on a disposable copy `[OWNER]`
 
@@ -1057,7 +1064,10 @@ API/worker are stopped; this leaves media and Plex untouched). Follow
 current `.runtime\pg` cluster privately, create a fresh cluster, restore the
 verified dump with `pg_restore -w --exit-on-error --single-transaction
 --no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d <fresh-database>
-<dump-file>`, verify the inventory against the manifest, cut over, then start
+<dump-file>` (backup verification may be run from `$Live` or the pinned
+snapshot root; only a `.runtime` junction resolving to `$Live\.runtime` is
+accepted, and backups are written only into the real `.runtime\backups`),
+verify the inventory against the manifest, cut over, then start
 with `.\scripts\start.ps1` (or `$Supervisor -Run`; both load `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never start API/worker with `node` directly or
 with `.runtime\reload-*.ps1`) and check `.\mm.ps1 diag health`. **Data written
