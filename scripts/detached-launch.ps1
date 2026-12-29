@@ -7,7 +7,6 @@
 [CmdletBinding()]
 param([string]$Broker=$null)
 $ErrorActionPreference='Stop'
-$script:DetachedLaunchBrokerPath=Join-Path $PSScriptRoot 'detached-launch.ps1'
 
 function ConvertTo-DetachedWindowsArgument {
     param([AllowNull()][AllowEmptyString()][string]$Value)
@@ -104,7 +103,8 @@ function Start-RecoveryDetachedProcess {
     try{
         $windowsPowerShell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if(-not (Test-Path -LiteralPath $windowsPowerShell -PathType Leaf)){$windowsPowerShell='powershell.exe'}
-        $brokerCommand=(ConvertTo-DetachedWindowsArgument $windowsPowerShell)+' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File '+(ConvertTo-DetachedWindowsArgument $script:DetachedLaunchBrokerPath)+' -Broker '+(ConvertTo-DetachedWindowsArgument $configPath)
+        $brokerPath=Join-Path $PSScriptRoot 'detached-launch.ps1'
+        $brokerCommand=(ConvertTo-DetachedWindowsArgument $windowsPowerShell)+' -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File '+(ConvertTo-DetachedWindowsArgument $brokerPath)+' -Broker '+(ConvertTo-DetachedWindowsArgument $configPath)
         $brokerId=Start-RecoveryBrokerProcess -CommandLine $brokerCommand -WorkingDirectory $workingDirectory -Environment $Environment
         $brokerStart=$null
         try{
