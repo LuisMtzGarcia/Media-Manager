@@ -2341,7 +2341,12 @@ export class BookAcquisition {
     return title;
   }
 
-  private async normalizeDownload(plan: BookPlan, downloaded: Download, originalHash: string) {
+  private async normalizeDownload(
+    plan: BookPlan,
+    downloaded: Download,
+    originalHash: string,
+    job: Job,
+  ) {
     const data = downloaded.data;
     const title = await this.titleFor(plan, originalHash, data);
     let english = plan.english === true;
@@ -2447,8 +2452,27 @@ export class BookAcquisition {
       const errorCode =
         (e as { code?: unknown } | null)?.code === "LOW_SPACE" ? "LOW_SPACE" : code;
       if (errorCode === "VOLUME_OFFLINE" || errorCode === "LOW_SPACE") throw e;
-      await this.quarantine(originalHash, data);
       const mapped = NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED";
+      if (mapped.startsWith("CONTENT_")) {
+        await this.state.pool
+          .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+            job.request,
+            mapped,
+            (
+              "Content rejected for \"" +
+              plan.name.slice(0, 100) +
+              "\": sha256=" +
+              originalHash +
+              " size=" +
+              data.length +
+              " reason=" +
+              (contentReason ?? mapped)
+            ).slice(0, 600),
+          ])
+          .catch(() => undefined);
+      } else {
+        await this.quarantine(originalHash, data);
+      }
       if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
         const error = Error(mapped);
         (error as Error & { contentReason?: string }).contentReason = contentReason;
@@ -2571,7 +2595,15 @@ export class BookAcquisition {
     if (!(await active())) throw Error("SEARCH_CHANGED");
     await this.mark(job, "checking", downloaded.bytes);
     const originalHash = digest(downloaded.data);
-    const prepared = await this.normalizeDownload(plan, downloaded, originalHash);
+    let prepared: { data: Buffer; hash: string; completeByEdition?: boolean };
+    try {
+      prepared = await this.normalizeDownload(plan, downloaded, originalHash, job);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("CONTENT_") && downloaded.path && plan.source !== "nyaa") {
+        await unlink(downloaded.path).catch(() => undefined);
+      }
+      throw error;
+    }
     if (prepared.completeByEdition) {
       await this.state
         .tx((db) =>

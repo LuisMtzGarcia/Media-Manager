@@ -40,14 +40,14 @@ export type ComicContentReport = {
   volumes?: number[];
 };
 
-type ZipEntry = {
+type ZipEntryMeta = {
   name: string;
   base: string;
   parts: string[];
   parent: string;
   kind: "image" | "xml" | "nested";
   nestedType?: "cbz" | "cbr";
-  bytes?: Buffer;
+  read: () => Promise<Buffer>;
 };
 
 function validPart(part: string, benign: boolean) {
@@ -79,15 +79,17 @@ function benignEntry(parts: string[]) {
   );
 }
 
+// One streaming pass over a ZIP's entries. Nested archives and pages are read
+// lazily one entry at a time so inspection keeps only the archive plus at most
+// one member in memory; extraction keeps only the wanted pages.
 async function scanZip(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
-  options: { extractImages?: boolean; extractNested?: boolean } = {},
-): Promise<ZipEntry[]> {
+  onEntry: (entry: ZipEntryMeta) => Promise<void> | void,
+): Promise<void> {
   const zip = await openBookZip(data).catch(() => {
     throw Error("UNSAFE_ARCHIVE");
   });
-  const entries: ZipEntry[] = [];
   const seen = new Set<string>();
   let count = 0;
   let raw = 0;
@@ -128,11 +130,7 @@ async function scanZip(
             const benign = benignEntry(parts) && base.toLowerCase() !== "comicinfo.xml";
             if (!parts.length || parts.some((part) => !validPart(part, benign)))
               throw Error("UNSAFE_ARCHIVE");
-            if (isDirectory) {
-              zip.readEntry();
-              return;
-            }
-            if (benign) {
+            if (isDirectory || benign) {
               zip.readEntry();
               return;
             }
@@ -155,14 +153,7 @@ async function scanZip(
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
                 throw Error("BAD_METADATA");
-              total += e.uncompressedSize;
-              if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
-              const bytes = await extractBookEntry(zip, e);
-              entries.push({ name: clean, base, parts, parent, kind: "xml", bytes });
-              zip.readEntry();
-              return;
-            }
-            if (isNested) {
+            } else if (isNested) {
               if (
                 !Number.isSafeInteger(e.uncompressedSize) ||
                 e.uncompressedSize <= 0 ||
@@ -170,45 +161,29 @@ async function scanZip(
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
                 throw Error("UNSAFE_ARCHIVE");
-              total += e.uncompressedSize;
-              if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
-              const bytes = options.extractNested ? await extractBookEntry(zip, e) : undefined;
-              if (!options.extractNested) {
-                // Read the stream to enforce CRC and size bounds without keeping it.
-                await extractBookEntry(zip, e);
-              }
-              entries.push({
-                name: clean,
-                base,
-                parts,
-                parent,
-                kind: "nested",
-                nestedType: lower.endsWith(".cbz") ? "cbz" : "cbr",
-                ...(bytes ? { bytes } : {}),
-              });
-              zip.readEntry();
-              return;
-            }
-            if (
+            } else if (
               e.uncompressedSize <= 0 ||
               e.uncompressedSize > limits.maxEntryBytes ||
               e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
-            )
+            ) {
               throw Error("UNSAFE_ARCHIVE");
-            total += e.uncompressedSize;
-            if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
-            const bytes = options.extractImages ? await extractBookEntry(zip, e) : undefined;
-            if (!options.extractImages) {
-              // Still consume the stream so CRC/limits apply to image entries too.
-              await extractBookEntry(zip, e);
             }
-            entries.push({
+            total += e.uncompressedSize;
+            if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+              throw Error("UNSAFE_ARCHIVE");
+            let cached: Promise<Buffer> | undefined;
+            const read = () => {
+              cached ??= extractBookEntry(zip, e);
+              return cached;
+            };
+            await onEntry({
               name: clean,
               base,
               parts,
               parent,
-              kind: "image",
-              ...(bytes ? { bytes } : {}),
+              kind: isXml ? "xml" : isNested ? "nested" : "image",
+              ...(isNested ? { nestedType: lower.endsWith(".cbz") ? ("cbz" as const) : ("cbr" as const) } : {}),
+              read,
             });
             zip.readEntry();
           } catch (error) {
@@ -225,22 +200,19 @@ async function scanZip(
   } finally {
     zip.close();
   }
-  return entries;
 }
 
 type Candidate = {
   path: string;
   pages: number;
   info?: BookInfo;
-  pageEntries?: { name: string; bytes: Buffer }[];
   imageNames: string[];
 };
 
-function parseInfo(entries: ZipEntry[], parent: string): BookInfo | undefined {
-  const xml = entries.find((entry) => entry.kind === "xml" && entry.parent === parent);
-  if (!xml?.bytes) return undefined;
+function parseInfoBuffer(bytes: Buffer | undefined): BookInfo | undefined {
+  if (!bytes) return undefined;
   try {
-    return parseComicInfo(xml.bytes.toString("utf8"), {
+    return parseComicInfo(bytes.toString("utf8"), {
       allowUnusableNumber: true,
       allowMissingYear: true,
     });
@@ -248,7 +220,6 @@ function parseInfo(entries: ZipEntry[], parent: string): BookInfo | undefined {
     throw Error("BAD_METADATA");
   }
 }
-
 function titleTokens(value: string) {
   return (value.replaceAll("&", " and ").match(/[\p{L}\p{N}]+/gu) ?? []).map(
     (token) => normalizeText(token) || token.toLowerCase(),
@@ -392,45 +363,29 @@ async function analyzeArchive(
   prefix: string,
   processingDir?: string,
 ): Promise<Candidate[]> {
-  const entries = await scanZip(data, limits, { extractNested: true });
   const candidates: Candidate[] = [];
-  const images = entries.filter((entry) => entry.kind === "image");
-  const groups = new Map<string, ZipEntry[]>();
-  for (const image of images) {
-    const list = groups.get(image.parent) ?? [];
-    list.push(image);
-    groups.set(image.parent, list);
-  }
-  if (groups.size) {
-    const rootXml = entries.find((entry) => entry.kind === "xml" && entry.parent === "");
-    for (const [parent, group] of groups) {
-      const path = [prefix, parent].filter(Boolean).join("/");
-      const xmlParent = parent;
-      const info =
-        parseInfo(entries, xmlParent) ??
-        (groups.size === 1 && parent !== "" ? parseInfo(entries, "") : undefined) ??
-        (groups.size === 1 && parent === "" ? undefined : undefined);
-      candidates.push({
-        path,
-        pages: group.length,
-        ...(info ? { info } : {}),
-        imageNames: group.map((entry) => entry.name),
-      });
+  const imageGroups = new Map<string, { pages: number; names: string[] }>();
+  const xmlByParent = new Map<string, Buffer>();
+  await scanZip(data, limits, async (entry) => {
+    if (entry.kind === "xml") {
+      if (!xmlByParent.has(entry.parent)) xmlByParent.set(entry.parent, await entry.read());
+      return;
     }
-    if (rootXml && groups.size > 1) {
-      // A root ComicInfo belongs to the archive itself; attach only if there
-      // is a single candidate to avoid guessing which folder it describes.
+    if (entry.kind === "image") {
+      const group = imageGroups.get(entry.parent) ?? { pages: 0, names: [] };
+      group.pages++;
+      group.names.push(entry.name);
+      imageGroups.set(entry.parent, group);
+      return;
     }
-  }
-  const nested = entries.filter((entry) => entry.kind === "nested");
-  for (const entry of nested) {
+    if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
     const path = [prefix, entry.name].filter(Boolean).join("/");
-    if (entry.nestedType === "cbz" && entry.bytes && depth < MAX_DEPTH) {
-      const inner = await analyzeArchive(entry.bytes, limits, depth + 1, path, processingDir);
-      candidates.push(...inner);
-    } else if (entry.nestedType === "cbr" && entry.bytes) {
+    const bytes = await entry.read();
+    if (entry.nestedType === "cbz") {
+      candidates.push(...(await analyzeArchive(bytes, limits, depth + 1, path, processingDir)));
+    } else {
       if (!processingDir) throw Error("UNSAFE_PATH");
-      const pages = await readRarPages(entry.bytes, {
+      const pages = await readRarPages(bytes, {
         maxEntries: limits.maxEntries,
         maxEntryBytes: limits.maxEntryBytes,
         maxExpandedBytes: limits.maxExpandedBytes,
@@ -439,84 +394,96 @@ async function analyzeArchive(
         workDir: processingDir,
       });
       const xml = pages.find((page) => page.base.toLowerCase() === "comicinfo.xml");
-      let info: BookInfo | undefined;
-      if (xml) {
-        try {
-          info = parseComicInfo(xml.bytes.toString("utf8"), {
-            allowUnusableNumber: true,
-            allowMissingYear: true,
-          });
-        } catch {
-          throw Error("BAD_METADATA");
-        }
-      }
+      const info = parseInfoBuffer(xml?.bytes);
       const imagePages = pages.filter((page) => /\.(?:jpe?g|png|webp)$/i.test(page.base));
-      candidates.push({ path, pages: imagePages.length, ...(info ? { info } : {}), imageNames: imagePages.map((page) => page.path) });
-    } else if (entry.nestedType === "cbz" && !entry.bytes) {
-      throw Error("UNSAFE_ARCHIVE");
+      candidates.push({
+        path,
+        pages: imagePages.length,
+        ...(info ? { info } : {}),
+        imageNames: imagePages.map((page) => page.path),
+      });
+    }
+  });
+  if (imageGroups.size) {
+    const rootXml = xmlByParent.get("");
+    for (const [parent, group] of imageGroups) {
+      const path = [prefix, parent].filter(Boolean).join("/");
+      const xml =
+        xmlByParent.get(parent) ??
+        (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
+      const info = parseInfoBuffer(xml);
+      candidates.push({
+        path,
+        pages: group.pages,
+        ...(info ? { info } : {}),
+        imageNames: group.names,
+      });
     }
   }
   return candidates;
 }
 
-async function collectCandidateImages(
+async function extractFromArchive(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
-  targetPath: string,
-  processingDir?: string,
-  prefix = "",
-  depth = 0,
-): Promise<{ name: string; bytes: Buffer }[]> {
-  const entries = await scanZip(data, limits, { extractImages: true, extractNested: true });
-  const result: { name: string; bytes: Buffer }[] = [];
-  for (const entry of entries) {
-    const path = [prefix, entry.name].filter(Boolean).join("/");
+  targets: Map<string, number[]>,
+  prefix: string,
+  depth: number,
+  processingDir: string | undefined,
+  result: Map<number, { name: string; bytes: Buffer }[]>,
+): Promise<void> {
+  await scanZip(data, limits, async (entry) => {
     if (entry.kind === "image") {
       const groupPath = [prefix, entry.parent].filter(Boolean).join("/");
-      if (groupPath === targetPath && entry.bytes)
-        result.push({ name: entry.name, bytes: entry.bytes });
-    } else if (entry.kind === "nested" && entry.bytes && depth < MAX_DEPTH) {
-      if (path === targetPath) {
-        if (entry.nestedType === "cbz") {
-          const inner = await scanZip(entry.bytes, limits, { extractImages: true });
-          for (const page of inner) {
-            if (page.kind === "image" && page.bytes)
-              result.push({ name: page.name, bytes: page.bytes });
-          }
-        } else {
-          if (!processingDir) throw Error("UNSAFE_PATH");
-          const pages = await readRarPages(entry.bytes, {
-            maxEntries: limits.maxEntries,
-            maxEntryBytes: limits.maxEntryBytes,
-            maxExpandedBytes: limits.maxExpandedBytes,
-            maxRatio: limits.maxRatio,
-            maxXmlBytes: limits.maxXmlBytes,
-            workDir: processingDir,
-          });
-          for (const page of pages) {
-            if (/\.(?:jpe?g|png|webp)$/i.test(page.base))
-              result.push({ name: page.path, bytes: page.bytes });
-          }
+      const units = targets.get(groupPath);
+      if (!units) return;
+      const bytes = await entry.read();
+      for (const unit of units) {
+        const list = result.get(unit) ?? [];
+        list.push({ name: entry.name, bytes });
+        result.set(unit, list);
+      }
+      return;
+    }
+    if (entry.kind !== "nested") return;
+    const path = [prefix, entry.name].filter(Boolean).join("/");
+    let relevant = targets.has(path);
+    if (!relevant) {
+      for (const target of targets.keys()) {
+        if (target.startsWith(path + "/")) {
+          relevant = true;
+          break;
         }
-      } else if (targetPath.startsWith(path + "/") && entry.nestedType === "cbz") {
-        result.push(
-          ...(await collectCandidateImages(
-            entry.bytes,
-            limits,
-            targetPath,
-            processingDir,
-            path,
-            depth + 1,
-          )),
-        );
       }
     }
-  }
-  return result.sort((left, right) =>
-    left.name.localeCompare(right.name, "en", { numeric: true }),
-  );
+    if (!relevant) return;
+    if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+    const bytes = await entry.read();
+    if (entry.nestedType === "cbz") {
+      await extractFromArchive(bytes, limits, targets, path, depth + 1, processingDir, result);
+      return;
+    }
+    const units = targets.get(path);
+    if (!units) return;
+    if (!processingDir) throw Error("UNSAFE_PATH");
+    const pages = await readRarPages(bytes, {
+      maxEntries: limits.maxEntries,
+      maxEntryBytes: limits.maxEntryBytes,
+      maxExpandedBytes: limits.maxExpandedBytes,
+      maxRatio: limits.maxRatio,
+      maxXmlBytes: limits.maxXmlBytes,
+      workDir: processingDir,
+    });
+    for (const page of pages) {
+      if (!/\.(?:jpe?g|png|webp)$/i.test(page.base)) continue;
+      for (const unit of units) {
+        const list = result.get(unit) ?? [];
+        list.push({ name: page.path, bytes: page.bytes });
+        result.set(unit, list);
+      }
+    }
+  });
 }
-
 function editionRange(units: number[]) {
   const sorted = [...new Set(units)].filter((unit) => Number.isSafeInteger(unit) && unit > 0).sort((a, b) => a - b);
   if (!sorted.length) return [];
@@ -826,18 +793,28 @@ export async function extractComicContentPages(
   )
     throw Error("BAD_MANIFEST");
   const limits = bookLimits(data.length);
-  const result: { unit: number; pages: { name: string; bytes: Buffer }[] }[] = [];
+  const targets = new Map<string, number[]>();
   for (const candidate of report.candidates) {
-    const pages = await collectCandidateImages(
-      data,
-      limits,
-      candidate.path,
-      options.processingDir,
-    );
-    if (!pages.length) throw Error("BAD_MANIFEST");
-    result.push({ unit: candidate.unit, pages });
+    const units = targets.get(candidate.path) ?? [];
+    if (!units.includes(candidate.unit)) units.push(candidate.unit);
+    targets.set(candidate.path, units);
   }
-  return result;
+  const collected = new Map<number, { name: string; bytes: Buffer }[]>();
+  await extractFromArchive(
+    data,
+    limits,
+    targets,
+    "",
+    0,
+    options.processingDir,
+    collected,
+  );
+  return report.candidates.map((candidate) => {
+    const pages = collected.get(candidate.unit);
+    if (!pages?.length) throw Error("BAD_MANIFEST");
+    pages.sort((left, right) => left.name.localeCompare(right.name, "en", { numeric: true }));
+    return { unit: candidate.unit, pages };
+  });
 }
 
 export function comicContentCode(report: ComicContentReport, single: boolean) {

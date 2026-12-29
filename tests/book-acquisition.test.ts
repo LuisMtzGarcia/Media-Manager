@@ -303,6 +303,7 @@ function fakeBookState(
   const sources: unknown[][] = [];
   const approvals: unknown[][] = [];
   const queries: string[] = [];
+  const logs: { request: string; code: string; detail: string }[] = [];
   const budgetRows = new Map<string, { bytes: number; expires_at: Date }>();
   const query = async (sqlText: string, params: unknown[] = []) => {
     const sql = sqlText.replace(/\s+/g, " ").trim().toLowerCase();
@@ -625,6 +626,10 @@ function fakeBookState(
     }
     if (sql.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
       return ok([], 0);
+    if (sql.startsWith("insert into search_log")) {
+      logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
+      return ok([], 1);
+    }
     throw Error("UNEXPECTED_SQL: " + sqlText);
   };
   const state = {
@@ -659,6 +664,7 @@ function fakeBookState(
     discovery,
     title,
     budgetRows,
+    logs,
   };
 }
 
@@ -7017,10 +7023,20 @@ test("comic run pack content check imports only wanted issues and rejects a miss
         /CONTENT_INCOMPLETE/,
       );
     });
-    assert.equal(quarantine.length, 1);
+    assert.equal(quarantine.length, 0);
     assert.equal(published.length, 0);
     assert.equal(fixture.sources.length, 0);
     assert.equal(fixture.asset.state, "needs_source");
+    const logged = fixture.logs.find((entry) => entry.code === "CONTENT_INCOMPLETE");
+    assert.ok(logged);
+    assert.match(logged.detail, new RegExp(digest(archive)));
+    assert.ok(logged.detail.includes("size=" + archive.length));
+    assert.ok(logged.detail.includes(release.name.slice(0, 40)));
+    assert.match(logged.detail, /missing issues 2/);
+    assert.equal(
+      [...files.keys()].some((key) => key.includes("Incomplete")),
+      false,
+    );
   }
 });
 
