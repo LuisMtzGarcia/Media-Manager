@@ -371,7 +371,7 @@ test("title words such as Academy, Magazine, Perfect, Master, Library and Novel 
   });
   const cases: Array<[Title, string, string]> = [
     [series("Academy"), "Academy Master Edition (2020-2021) (Digital) (Oak)", "Master Edition"],
-    [series("Magazine"), "Magazine v01-03 (2020-2021) (Digital) (Oak)", "Edition"],
+    [series("Magazine"), "Magazine v01-03 (2020-2021) [Complete] (Digital) (Oak)", "Complete Edition"],
     [series("Perfect Master Library"), "Perfect Master Library Master Edition (2020-2021) (Digital) (Oak)", "Master Edition"],
     [series("Novel"), "Novel (Tokyopop ver.) [Full]", "Tokyopop Edition"],
   ];
@@ -389,6 +389,204 @@ test("title words such as Academy, Magazine, Perfect, Master, Library and Novel 
     "5",
   );
   assert.equal(wholeMangaEdition(title, blameAcademy), undefined);
+});
+
+test("chapter listings never block a volume edition; only mixed continuation packs do", () => {
+  const finished: Title = {
+    id: "mangabaka:12030",
+    name: "BLAME!",
+    year: 1997,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 66,
+    publication: { through: 66, finished: true, source: "mangabaka" },
+  };
+  const units = Array.from({ length: 66 }, (_, index) => index + 1);
+  const chapterPack: Hit = {
+    provider: "nyaa",
+    ref: "/view/chapters",
+    name: "BLAME! c001-066 (2005) (Digital) (Group)",
+    infoHash: "c".repeat(40),
+    seeds: 80,
+    language: "en",
+  };
+  const verdicts = decide(
+    { data: finished, season: 1, units, mangaCollection: true },
+    [master, tokyopop, chapterPack, partial, academy, movie],
+  );
+  const masterVerdict = verdicts.find((entry) => entry.hit === master);
+  assert.ok(masterVerdict?.wholeEdition);
+  assert.equal(masterVerdict.wholeEdition.volumes, 6);
+  const ledger: Title = {
+    id: "manga:continuation-ledger",
+    name: "Continuation Ledger",
+    year: 2018,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 20,
+    volumeCount: 20,
+    publication: { through: 20, finished: true, source: "test" },
+  };
+  const volumeFiles = Array.from(
+    { length: 20 },
+    (_, index) =>
+      `Continuation Ledger v${String(index + 1).padStart(2, "0")} (2018) (Digital) (Oak).cbz (10.0 MiB)`,
+  );
+  const plain: Hit = {
+    provider: "nyaa",
+    ref: "/view/plain",
+    name: "Continuation Ledger v01-20 (2018-2022) (Digital) (Oak)",
+    infoHash: "d".repeat(40),
+    seeds: 50,
+    language: "en",
+    files: volumeFiles,
+  };
+  const mixed: Hit = {
+    provider: "nyaa",
+    ref: "/view/mixed",
+    name: "Continuation Ledger v01-20 + 187-230 (2022-2026) (Digital) (LuCaZ)",
+    infoHash: "e".repeat(40),
+    seeds: 5,
+    language: "en",
+  };
+  const target: Target = {
+    data: ledger,
+    season: 1,
+    units: Array.from({ length: 20 }, (_, index) => index + 1),
+    mangaCollection: true,
+  };
+  const [blocked] = decide(target, [plain, mixed]);
+  assert.equal(blocked.wholeEdition, undefined);
+  const [plainOnly] = decide(target, [plain]);
+  assert.ok(plainOnly.wholeEdition);
+});
+
+test("partial special editions need stated-range support while unstated special editions survive different catalogue counts", () => {
+  const series: Title = {
+    id: "manga:partial-special-ledger",
+    name: "Partial Special Ledger",
+    year: 2016,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 60,
+    volumeCount: 6,
+    publication: { through: 60, finished: true, source: "test" },
+  };
+  const units = Array.from({ length: 60 }, (_, index) => index + 1);
+  const target: Target = { data: series, season: 1, units, mangaCollection: true };
+  const volumeFile = (n: number) =>
+    `Partial Special Ledger Master Edition v${String(n).padStart(2, "0")} (2016) (Digital) (Oak).cbz (10.0 MiB)`;
+  const partialHit: Hit = {
+    provider: "nyaa",
+    ref: "/view/partial-special",
+    name: "Partial Special Ledger Master Edition v01-03 (2016-2017) (Digital) (Oak)",
+    infoHash: "1".repeat(40),
+    seeds: 80,
+    language: "en",
+    files: [1, 2, 3].map(volumeFile),
+  };
+  const [partial] = decide(target, [partialHit]);
+  assert.equal(partial.wholeEdition, undefined);
+  const completeHit: Hit = {
+    ...partialHit,
+    ref: "/view/complete-special",
+    name: "Partial Special Ledger Master Edition v01-03 (2016-2017) [Complete] (Digital) (Oak)",
+  };
+  const [complete] = decide(target, [completeHit]);
+  assert.equal(complete.wholeEdition?.volumes, 3);
+  const catalogueThree: Target = {
+    ...target,
+    data: { ...series, volumeCount: 3 } as Title,
+  };
+  const [catalogue] = decide(catalogueThree, [partialHit]);
+  assert.equal(catalogue.wholeEdition?.volumes, 3);
+  const supportingSibling: Hit = {
+    provider: "nyaa",
+    ref: "/view/sibling-special",
+    name: "Partial Special Ledger Master Edition v01-03 (Complete)",
+    infoHash: "2".repeat(40),
+    seeds: 4,
+    language: "en",
+  };
+  const [sibling] = decide(target, [partialHit, supportingSibling]);
+  assert.equal(sibling.wholeEdition?.volumes, 3);
+  const sixFiles: Hit = {
+    provider: "nyaa",
+    ref: "/view/master-six",
+    name: "Partial Special Ledger Master Edition (2016-2017) (Digital) (Oak)",
+    infoHash: "3".repeat(40),
+    seeds: 80,
+    language: "en",
+    files: [1, 2, 3, 4, 5, 6].map(volumeFile),
+  };
+  const catalogueTen: Target = {
+    ...target,
+    data: { ...series, volumeCount: 10 } as Title,
+  };
+  const [special] = decide(catalogueTen, [sixFiles]);
+  assert.equal(special.wholeEdition?.volumes, 6);
+  const moreVolumes: Hit = {
+    provider: "nyaa",
+    ref: "/view/master-ten",
+    name: "Partial Special Ledger Master Edition v01-10 (2016-2017) (Digital) (Oak)",
+    infoHash: "4".repeat(40),
+    seeds: 4,
+    language: "en",
+  };
+  const [blockedByMore] = decide(catalogueTen, [sixFiles, moreVolumes]);
+  assert.equal(blockedByMore.wholeEdition, undefined);
+  const unreadableArchive: Hit = {
+    ...sixFiles,
+    files: [...sixFiles.files!, "Partial Special Ledger Academy v01 (2017) (Digital) (Oak).cbz (10.0 MiB)"],
+  };
+  const [hidden] = decide(catalogueTen, [unreadableArchive]);
+  assert.equal(hidden.wholeEdition, undefined);
+  const nonArchiveExtra: Hit = {
+    ...sixFiles,
+    files: [...sixFiles.files!, "readme.txt (1.0 KiB)"],
+  };
+  const [extra] = decide(catalogueTen, [nonArchiveExtra]);
+  assert.equal(extra.wholeEdition?.volumes, 6);
+});
+
+test("whole-edition parsing accepts spaced volume forms in release and file names", () => {
+  const series: Title = {
+    id: "manga:spaced-ledger",
+    name: "Spaced Ledger",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 3,
+    publication: { through: 3, finished: true, source: "test" },
+  };
+  const spaced: Hit = {
+    provider: "nyaa",
+    ref: "/view/spaced",
+    name: "Spaced Ledger Master Edition - Volume 01 (2020-2021) (Digital) (Oak)",
+    infoHash: "5".repeat(40),
+    seeds: 60,
+    language: "en",
+    files: [
+      "Spaced Ledger Vol. 01 (2020) (Digital) (Oak).cbz (10.0 MiB)",
+      "Spaced Ledger Vol 02 (2020) (Digital) (Oak).cbz (10.0 MiB)",
+      "Spaced Ledger v 03 (2020) (Digital) (Oak).cbz (10.0 MiB)",
+    ],
+  };
+  const target: Target = { data: series, season: 1, units: [1, 2, 3], mangaCollection: true };
+  const [verdict] = decide(target, [spaced]);
+  assert.ok(verdict.wholeEdition, verdict.reasons.join("; "));
+  assert.equal(verdict.wholeEdition.volumes, 3);
+  const offer = bookOffer(target, spaced, bookDecision(target, verdict));
+  assert.ok(offer);
+  assert.equal(offer.plan.wholeEdition?.volumes, 3);
 });
 
 test("ongoing manga never counts as a whole finished edition", () => {
