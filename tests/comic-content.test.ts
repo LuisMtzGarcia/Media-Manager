@@ -323,3 +323,24 @@ test("complete single-issue run ignores collected copies", async () => {
   assert.deepEqual(report.issues, [1, 2, 3]);
   assert.equal(report.pages, 9);
 });
+
+test("oddly named unknown members are guessed by order only when the count matches exactly", async () => {
+  const noInfo = (tag: string) => zip({ "001.jpg": strToU8("a-" + tag), "002.jpg": strToU8("b-" + tag) });
+  const tooMany = pack({
+    "release/a.cbz": noInfo("a"),
+    "release/b.cbz": noInfo("b"),
+    "release/c.cbz": noInfo("c"),
+    "release/d.cbz": noInfo("d"),
+  });
+  const extra = await inspectComicContent(tooMany, title, { units: [1, 2, 3] });
+  assert.equal(extra.ok, false);
+  assert.match(extra.reason ?? "", /cannot tell issues apart|too many|exactly/);
+  const exact = pack({
+    "release/a.cbz": noInfo("a"),
+    "release/b.cbz": noInfo("b"),
+    "release/c.cbz": noInfo("c"),
+  });
+  const accepted = await inspectComicContent(exact, title, { units: [1, 2, 3] });
+  assert.equal(accepted.ok, true, accepted.reason);
+  assert.deepEqual(accepted.issues, [1, 2, 3]);
+});

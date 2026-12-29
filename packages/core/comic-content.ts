@@ -776,14 +776,25 @@ export async function inspectComicContent(
     (entry): entry is Extract<Classified, { kind: "unknown" }> => entry.kind === "unknown",
   );
   if (unknowns.length) {
-    // Oddly named files with no usable ComicInfo. When the pack has exactly the
-    // wanted number of non-extra members and plausible pages, accept them in
-    // name order: the release name already matched the requested work.
-    const usable = unknowns.filter((entry) => entry.candidate.pages >= COMIC_CONTENT_MIN_ISSUE_PAGES);
-    if (usable.length < wanted.length) return reject("tiny page count", "issues");
-    if (usable.length > wanted.length && wanted.length === 1)
-      return reject("ambiguous pack", "issues");
-    const chosen = usable.slice(0, wanted.length);
+    // Oddly named files with no usable ComicInfo. Guess by order only when the
+    // count is exactly equal; never cut a larger pack down to the first N.
+    const usable = unknowns;
+    if (usable.length !== wanted.length)
+      return reject(
+        "cannot tell issues apart: found " +
+          usable.length +
+          " files for " +
+          wanted.length +
+          " requested issues",
+        "issues",
+      );
+    const tiny = usable.find(
+      (entry) => entry.candidate.pages < COMIC_CONTENT_MIN_ISSUE_PAGES,
+    );
+    if (tiny) return reject("tiny page count", "issues");
+    const chosen = [...usable].sort((left, right) =>
+      left.candidate.path.localeCompare(right.candidate.path, "en", { numeric: true }),
+    );
     const selected = wanted.map((unit, index) => ({
       unit,
       path: chosen[index]!.candidate.path,
