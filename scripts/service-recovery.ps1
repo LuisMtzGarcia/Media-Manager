@@ -2,8 +2,6 @@
 # Dot-source this file; it defines functions only and does not touch services or files.
 # Production adapters use Windows process/listener cmdlets. Tests inject synthetic adapters.
 
-$script:RecoveryLibraryScriptsRoot=$PSScriptRoot
-
 if(-not (Get-Command Start-RecoveryDetachedProcess -ErrorAction SilentlyContinue)){
     $detachedLaunchPath=Join-Path $PSScriptRoot 'detached-launch.ps1'
     if(Test-Path -LiteralPath $detachedLaunchPath -PathType Leaf){. $detachedLaunchPath}
@@ -55,7 +53,7 @@ function Test-RecoveryRehearsalMode {
         throw "Invalid rehearsal configuration: MM_REHEARSAL_ROOT does not exist: $rootFull"
     }
     $root=Get-RecoveryCanonicalPath -Path $rootFull
-    $scriptsRoot=Get-RecoveryCanonicalPath -Path $script:RecoveryLibraryScriptsRoot
+    $scriptsRoot=Get-RecoveryCanonicalPath -Path $PSScriptRoot
     $expectedRoot=Split-Path -Parent $scriptsRoot
     if(-not (Test-RecoveryPathEqual $expectedRoot $root)){
         throw "Invalid rehearsal configuration: scripts root $expectedRoot does not equal MM_REHEARSAL_ROOT $root"

@@ -1664,6 +1664,52 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 6))
   }
 });
 
+test("rehearsal mode resolves its scripts root when called from a nested script scope", () => {
+  const root = createRehearsalRoot();
+  try {
+    const inner = join(root, "inner.ps1");
+    const outer = join(root, "outer.ps1");
+    writeFileSync(
+      inner,
+      `$ErrorActionPreference='Stop'
+$out=[ordered]@{ mode=$null; error=$null }
+try { $out.mode=[bool](Test-RecoveryRehearsalMode) } catch { $out.error=$_.Exception.Message }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`,
+    );
+    writeFileSync(
+      outer,
+      `$ErrorActionPreference='Stop'
+$env:MM_REHEARSAL_MODE='1'
+$env:MM_REHEARSAL_ROOT=${psQuote(root)}
+. ${psQuote(join(root, "scripts", "service-recovery.ps1"))}
+& ${psQuote(inner)}
+`,
+    );
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase().startsWith("MM_REHEARSAL_")) delete env[key];
+    }
+    const result = spawnSync(
+      shell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", outer],
+      { encoding: "utf8", timeout: 30000, env },
+    );
+    assert.equal(result.error, undefined, String(result.error));
+    assert.equal(result.status, 0, `PowerShell failed: ${result.stderr}`);
+    const line = result.stdout.split(/\r?\n/).find((item) => item.startsWith("RESULT:"));
+    assert.ok(line, `Missing RESULT marker. stdout=${result.stdout} stderr=${result.stderr}`);
+    const output = JSON.parse(line.slice("RESULT:".length)) as {
+      mode: boolean | null;
+      error: string | null;
+    };
+    assert.equal(output.error, null);
+    assert.equal(output.mode, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test("rehearsal mode requires explicit ports and refuses scripts with hardcoded live ports", () => {
   const createdRoots: string[] = [];
   try {
