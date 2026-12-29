@@ -1,5 +1,5 @@
 import type { Entry } from "yauzl";
-import { readRarPages } from "./archives";
+import { harmlessSideFile, readRarPages } from "./archives";
 import { normalize as normalizeText, type Title } from "./catalog";
 import {
   BOOK_LIMIT,
@@ -13,7 +13,8 @@ import {
 // Content checks for downloaded comic archives. An archive is opened with the
 // same bounded ZIP reader used for normalization; no page bytes are decoded
 // here except the small ComicInfo metadata and the nested member archives.
-export const COMIC_CONTENT_MIN_ISSUE_PAGES = 2;
+export const COMIC_CONTENT_MIN_ISSUE_PAGES = 4;
+const COMIC_CONTENT_MIN_SPECIAL_PAGES = 2;
 // A standard US comic issue has roughly 20-22 story pages. Fifteen is a
 // conservative floor: it rejects a lone issue or a truncated scan substituted
 // for a multi-issue run while allowing sparse real scans. Y: The Last Man
@@ -67,16 +68,7 @@ function validPart(part: string, benign: boolean) {
 }
 
 function benignEntry(parts: string[]) {
-  const first = (parts[0] ?? "").toLowerCase();
-  const base = (parts[parts.length - 1] ?? "").toLowerCase();
-  return (
-    first === "__macosx" ||
-    base === ".ds_store" ||
-    base === "thumbs.db" ||
-    base === "zwater.jpg" ||
-    base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?)$/.test(base)
-  );
+  return harmlessSideFile(parts);
 }
 
 // One streaming pass over a ZIP's entries. Nested archives and pages are read
@@ -143,9 +135,9 @@ async function scanZip(
             const lower = base.toLowerCase();
             const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
             const isXml = lower === "comicinfo.xml";
-            const isNested = /\.(?:cbz|cbr)$/.test(lower);
+            const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
             if (!isImage && !isXml && !isNested) throw Error("UNSAFE_ARCHIVE");
-            if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+            if (!isXml && ++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
             if (isXml) {
               if (
                 e.uncompressedSize <= 0 ||
@@ -182,7 +174,14 @@ async function scanZip(
               parts,
               parent,
               kind: isXml ? "xml" : isNested ? "nested" : "image",
-              ...(isNested ? { nestedType: lower.endsWith(".cbz") ? ("cbz" as const) : ("cbr" as const) } : {}),
+              ...(isNested
+                ? {
+                    nestedType:
+                      lower.endsWith(".cbz") || lower.endsWith(".zip")
+                        ? ("cbz" as const)
+                        : ("cbr" as const),
+                  }
+                : {}),
               read,
             });
             zip.readEntry();
@@ -207,6 +206,7 @@ type Candidate = {
   pages: number;
   info?: BookInfo;
   imageNames: string[];
+  side?: boolean;
 };
 
 function parseInfoBuffer(bytes: Buffer | undefined): BookInfo | undefined {
@@ -226,33 +226,57 @@ function titleTokens(value: string) {
   );
 }
 
-function containsTokens(haystack: string[], needle: string[]) {
-  if (!needle.length) return false;
-  for (let start = 0; start + needle.length <= haystack.length; start++) {
-    if (needle.every((token, index) => haystack[start + index] === token)) return true;
-  }
-  return false;
-}
-
-function titleMatches(title: Title, text: string) {
-  const tokens = titleTokens(text);
-  const names = [title.name, ...(title.aliases ?? [])]
-    .map(titleTokens)
-    .filter((needle) => needle.length > 0);
-  return names.some((needle) => containsTokens(tokens, needle));
+function seriesKey(value: string) {
+  let text = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
+  text = text.replace(
+    /\b(?:omnibus|deluxe|edition|book|vol(?:ume)?|v|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+    " ",
+  );
+  return titleTokens(text).join(" ");
 }
 
 function infoMatchesTitle(title: Title, info: BookInfo | undefined) {
   if (!info) return undefined;
   const series = String(info.Series ?? "");
   if (!series) return undefined;
-  const normalized = normalizeText(series);
-  const aliases = [title.name, ...(title.aliases ?? [])].map((name) => normalizeText(name));
-  return aliases.includes(normalized) || titleMatches(title, series);
+  const key = seriesKey(series);
+  if (!key) return false;
+  const aliases = [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
+  return aliases.includes(key);
+}
+
+function runConflict(
+  title: Title,
+  info: BookInfo | undefined,
+  edition: boolean,
+): string | undefined {
+  if (!info) return undefined;
+  const volume = info.Volume;
+  if (volume !== undefined && volume !== null && volume !== "") {
+    const value = Number(typeof volume === "string" ? volume.trim() : volume);
+    if (
+      Number.isSafeInteger(value) &&
+      value >= 1900 &&
+      value <= 2099 &&
+      value !== title.year
+    )
+      return "ComicInfo Volume states another run";
+  }
+  const year = Number(info.Year);
+  const number = Number(info.Number);
+  if (
+    !edition &&
+    Number.isSafeInteger(year) &&
+    year > 0 &&
+    number === 1 &&
+    Math.abs(year - title.year) > 1
+  )
+    return "issue 1 year does not match the run";
+  return undefined;
 }
 
 const SIDE_RE =
-  /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|art\s*book|scans?|metadata|chapters?)\b/i;
+  /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|art\s*book|metadata)\b/i;
 const EXTRA_RE =
   /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
 const COLLECTED_RE =
@@ -381,6 +405,54 @@ function isExtraName(name: string) {
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
+function isRarData(data: Buffer) {
+  if (data.length < 8) return false;
+  const head = data.subarray(0, 8).toString("hex");
+  return head.startsWith("526172211a0700") || head === "526172211a070100";
+}
+
+function rarLimits(limits: ReturnType<typeof bookLimits>, processingDir: string) {
+  return {
+    maxEntries: limits.maxEntries,
+    maxEntryBytes: limits.maxEntryBytes,
+    maxExpandedBytes: limits.maxExpandedBytes,
+    maxRatio: limits.maxRatio,
+    maxXmlBytes: limits.maxXmlBytes,
+    workDir: processingDir,
+  };
+}
+
+function groupCandidates(
+  prefix: string,
+  imageGroups: Map<string, { pages: number; names: string[] }>,
+  xmlByParent: Map<string, Buffer>,
+): Candidate[] {
+  const candidates: Candidate[] = [];
+  if (!imageGroups.size) return candidates;
+  const rootXml = xmlByParent.get("");
+  const maxPages = Math.max(...[...imageGroups.values()].map((group) => group.pages));
+  for (const [parent, group] of imageGroups) {
+    const path = [prefix, parent].filter(Boolean).join("/");
+    const xml =
+      xmlByParent.get(parent) ??
+      (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
+    const info = parseInfoBuffer(xml);
+    const side =
+      imageGroups.size > 1 &&
+      maxPages >= COMIC_CONTENT_MIN_ISSUE_PAGES &&
+      group.pages < maxPages &&
+      group.pages <= Math.max(2, Math.floor(maxPages * 0.25));
+    candidates.push({
+      path,
+      pages: group.pages,
+      ...(info ? { info } : {}),
+      imageNames: group.names,
+      ...(side ? { side: true } : {}),
+    });
+  }
+  return candidates;
+}
+
 async function analyzeArchive(
   data: Buffer,
   limits: ReturnType<typeof bookLimits>,
@@ -388,6 +460,36 @@ async function analyzeArchive(
   prefix: string,
   processingDir?: string,
 ): Promise<Candidate[]> {
+  if (isRarData(data)) {
+    if (!processingDir) throw Error("UNSAFE_PATH");
+    const pages = await readRarPages(data, rarLimits(limits, processingDir));
+    const candidates: Candidate[] = [];
+    const imageGroups = new Map<string, { pages: number; names: string[] }>();
+    const xmlByParent = new Map<string, Buffer>();
+    for (const page of pages) {
+      const parts = page.path.split("/");
+      const parent = parts.slice(0, -1).join("/");
+      const lower = page.base.toLowerCase();
+      if (lower === "comicinfo.xml") {
+        if (!xmlByParent.has(parent)) xmlByParent.set(parent, page.bytes);
+        continue;
+      }
+      if (/\.(?:jpe?g|png|webp)$/.test(lower)) {
+        const group = imageGroups.get(parent) ?? { pages: 0, names: [] };
+        group.pages++;
+        group.names.push(page.base);
+        imageGroups.set(parent, group);
+        continue;
+      }
+      if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
+        if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+        const path = [prefix, page.path].filter(Boolean).join("/");
+        candidates.push(...(await analyzeArchive(page.bytes, limits, depth + 1, path, processingDir)));
+      }
+    }
+    candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
+    return candidates;
+  }
   const candidates: Candidate[] = [];
   const imageGroups = new Map<string, { pages: number; names: string[] }>();
   const xmlByParent = new Map<string, Buffer>();
@@ -406,46 +508,28 @@ async function analyzeArchive(
     if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
     const path = [prefix, entry.name].filter(Boolean).join("/");
     const bytes = await entry.read();
-    if (entry.nestedType === "cbz") {
-      candidates.push(...(await analyzeArchive(bytes, limits, depth + 1, path, processingDir)));
-    } else {
-      if (!processingDir) throw Error("UNSAFE_PATH");
-      const pages = await readRarPages(bytes, {
-        maxEntries: limits.maxEntries,
-        maxEntryBytes: limits.maxEntryBytes,
-        maxExpandedBytes: limits.maxExpandedBytes,
-        maxRatio: limits.maxRatio,
-        maxXmlBytes: limits.maxXmlBytes,
-        workDir: processingDir,
-      });
-      const xml = pages.find((page) => page.base.toLowerCase() === "comicinfo.xml");
-      const info = parseInfoBuffer(xml?.bytes);
-      const imagePages = pages.filter((page) => /\.(?:jpe?g|png|webp)$/i.test(page.base));
-      candidates.push({
-        path,
-        pages: imagePages.length,
-        ...(info ? { info } : {}),
-        imageNames: imagePages.map((page) => page.path),
-      });
-    }
+    candidates.push(...(await analyzeArchive(bytes, limits, depth + 1, path, processingDir)));
   });
-  if (imageGroups.size) {
-    const rootXml = xmlByParent.get("");
-    for (const [parent, group] of imageGroups) {
-      const path = [prefix, parent].filter(Boolean).join("/");
-      const xml =
-        xmlByParent.get(parent) ??
-        (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
-      const info = parseInfoBuffer(xml);
-      candidates.push({
-        path,
-        pages: group.pages,
-        ...(info ? { info } : {}),
-        imageNames: group.names,
-      });
-    }
-  }
+  candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
   return candidates;
+}
+
+function targetRelevant(targets: Map<string, number[]>, path: string) {
+  if (targets.has(path)) return true;
+  for (const target of targets.keys()) if (target.startsWith(path + "/")) return true;
+  return false;
+}
+
+function pushPages(
+  result: Map<number, { name: string; bytes: Buffer }[]>,
+  units: number[],
+  page: { name: string; bytes: Buffer },
+) {
+  for (const unit of units) {
+    const list = result.get(unit) ?? [];
+    list.push(page);
+    result.set(unit, list);
+  }
 }
 
 async function extractFromArchive(
@@ -457,56 +541,43 @@ async function extractFromArchive(
   processingDir: string | undefined,
   result: Map<number, { name: string; bytes: Buffer }[]>,
 ): Promise<void> {
+  if (isRarData(data)) {
+    if (!processingDir) throw Error("UNSAFE_PATH");
+    const pages = await readRarPages(data, rarLimits(limits, processingDir));
+    for (const page of pages) {
+      const parts = page.path.split("/");
+      const parent = parts.slice(0, -1).join("/");
+      const lower = page.base.toLowerCase();
+      if (/\.(?:jpe?g|png|webp)$/.test(lower)) {
+        const groupPath = [prefix, parent].filter(Boolean).join("/");
+        const units = targets.get(groupPath);
+        if (units) pushPages(result, units, { name: page.path, bytes: page.bytes });
+        continue;
+      }
+      if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
+        const path = [prefix, page.path].filter(Boolean).join("/");
+        if (!targetRelevant(targets, path)) continue;
+        if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+        await extractFromArchive(page.bytes, limits, targets, path, depth + 1, processingDir, result);
+      }
+    }
+    return;
+  }
   await scanZip(data, limits, async (entry) => {
     if (entry.kind === "image") {
       const groupPath = [prefix, entry.parent].filter(Boolean).join("/");
       const units = targets.get(groupPath);
       if (!units) return;
       const bytes = await entry.read();
-      for (const unit of units) {
-        const list = result.get(unit) ?? [];
-        list.push({ name: entry.name, bytes });
-        result.set(unit, list);
-      }
+      pushPages(result, units, { name: entry.name, bytes });
       return;
     }
     if (entry.kind !== "nested") return;
     const path = [prefix, entry.name].filter(Boolean).join("/");
-    let relevant = targets.has(path);
-    if (!relevant) {
-      for (const target of targets.keys()) {
-        if (target.startsWith(path + "/")) {
-          relevant = true;
-          break;
-        }
-      }
-    }
-    if (!relevant) return;
+    if (!targetRelevant(targets, path)) return;
     if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
     const bytes = await entry.read();
-    if (entry.nestedType === "cbz") {
-      await extractFromArchive(bytes, limits, targets, path, depth + 1, processingDir, result);
-      return;
-    }
-    const units = targets.get(path);
-    if (!units) return;
-    if (!processingDir) throw Error("UNSAFE_PATH");
-    const pages = await readRarPages(bytes, {
-      maxEntries: limits.maxEntries,
-      maxEntryBytes: limits.maxEntryBytes,
-      maxExpandedBytes: limits.maxExpandedBytes,
-      maxRatio: limits.maxRatio,
-      maxXmlBytes: limits.maxXmlBytes,
-      workDir: processingDir,
-    });
-    for (const page of pages) {
-      if (!/\.(?:jpe?g|png|webp)$/i.test(page.base)) continue;
-      for (const unit of units) {
-        const list = result.get(unit) ?? [];
-        list.push({ name: page.path, bytes: page.bytes });
-        result.set(unit, list);
-      }
-    }
+    await extractFromArchive(bytes, limits, targets, path, depth + 1, processingDir, result);
   });
 }
 function editionRange(units: number[]) {
@@ -548,6 +619,8 @@ export async function inspectComicContent(
     const titleOk = infoMatchesTitle(title, info);
     if (titleOk === false) return reject("different work", wanted.length > 1 ? "edition" : "single");
     const folderRange = candidate.path ? parseIssueRange(candidate.path) : undefined;
+    const conflict = runConflict(title, info, wanted.length > 1 || !!folderRange);
+    if (conflict) return reject(conflict, wanted.length > 1 ? "edition" : "single");
     if (folderRange) {
       const [first, last] = folderRange;
       const missing = wanted.filter((unit) => unit < first || unit > last);
@@ -576,7 +649,8 @@ export async function inspectComicContent(
         if (namedIssue !== undefined && namedIssue !== wanted[0])
           return reject("wrong issue", "single");
       }
-      if (candidate.pages < COMIC_CONTENT_MIN_ISSUE_PAGES) return reject("tiny page count", "single");
+      if (candidate.pages < COMIC_CONTENT_MIN_SPECIAL_PAGES)
+        return reject("tiny page count", "single");
       return {
         ok: true,
         mode: "single",
@@ -611,7 +685,7 @@ export async function inspectComicContent(
       completeByEdition: true,
       issues: wanted,
       pages: candidate.pages,
-      candidates: candidate.path ? [{ unit: 1, path: candidate.path, pages: candidate.pages }] : [],
+      candidates: [{ unit: 1, path: candidate.path, pages: candidate.pages }],
       volumes: [1],
     };
   }
@@ -626,7 +700,7 @@ export async function inspectComicContent(
   const classified: Classified[] = [];
   for (const candidate of candidates) {
     const name = candidate.path;
-    if (isExtraName(name)) {
+    if (candidate.side || isExtraName(name)) {
       classified.push({ kind: "extra", candidate });
       continue;
     }
@@ -635,6 +709,12 @@ export async function inspectComicContent(
     if (infoTitle === false) return reject("different work", "issues");
     const leaf = stripExt(leafSegment(name));
     const issueRange = parseIssueRange(leaf);
+    const editionCandidate =
+      !!issueRange ||
+      COLLECTED_RE.test(leaf) ||
+      (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf));
+    const conflict = runConflict(title, info, editionCandidate);
+    if (conflict) return reject(conflict, "issues");
     if (issueRange) {
       classified.push({
         kind: "range",
@@ -677,16 +757,42 @@ export async function inspectComicContent(
   ]);
   let missingIssues: string | undefined;
   if (issueEntries.length) {
-    const byUnit = new Map<number, Extract<Classified, { kind: "issue" }>>();
+    const grouped = new Map<number, Extract<Classified, { kind: "issue" }>[]>();
     for (const entry of issueEntries) {
-      if (!byUnit.has(entry.unit)) byUnit.set(entry.unit, entry);
+      const list = grouped.get(entry.unit) ?? [];
+      list.push(entry);
+      grouped.set(entry.unit, list);
+    }
+    const byUnit = new Map<number, Extract<Classified, { kind: "issue" }>>();
+    for (const [unit, list] of grouped) {
+      const chosen =
+        list.length === 1
+          ? list[0]!
+          : (() => {
+              const explicit = list.filter((entry) =>
+                EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)),
+              );
+              if (explicit.length === 1) return explicit[0]!;
+              return [...list].sort(
+                (left, right) =>
+                  left.candidate.pages - right.candidate.pages ||
+                  left.path.localeCompare(right.path, "en", { numeric: true }),
+              )[0]!;
+            })();
+      byUnit.set(unit, chosen);
     }
     const missing = requiredIssues.filter((unit) => !byUnit.has(unit));
     if (!missing.length) {
-      const tiny = requiredIssues.find(
-        (unit) => (byUnit.get(unit)?.candidate.pages ?? 0) < COMIC_CONTENT_MIN_ISSUE_PAGES,
-      );
-      if (tiny !== undefined) return reject("tiny page count", "issues");
+      const pageCounts = requiredIssues.map((unit) => byUnit.get(unit)!.candidate.pages);
+      if (pageCounts.some((pages) => pages < COMIC_CONTENT_MIN_SPECIAL_PAGES))
+        return reject("tiny page count", "issues");
+      const short = pageCounts.filter((pages) => pages < COMIC_CONTENT_MIN_ISSUE_PAGES);
+      const allowedShort = Math.max(1, Math.floor(requiredIssues.length * 0.05));
+      const needed =
+        COMIC_CONTENT_MIN_ISSUE_PAGES * (requiredIssues.length - short.length) +
+        COMIC_CONTENT_MIN_SPECIAL_PAGES * short.length;
+      if (short.length > allowedShort || pageCounts.reduce((sum, pages) => sum + pages, 0) < needed)
+        return reject("tiny page count", "issues");
       const selected = requiredIssues.map((unit) => {
         const entry = byUnit.get(unit)!;
         return { unit, path: entry.path, pages: entry.candidate.pages };
@@ -873,12 +979,7 @@ export async function extractComicContentPages(
   report: ComicContentReport,
   options: { processingDir?: string } = {},
 ): Promise<{ unit: number; pages: { name: string; bytes: Buffer }[] }[]> {
-  if (
-    !report.ok ||
-    (report.mode !== "issues" && !(report.mode === "edition" && report.completeByEdition)) ||
-    !report.candidates.length
-  )
-    throw Error("BAD_MANIFEST");
+  if (!report.ok || !report.candidates.length) throw Error("BAD_MANIFEST");
   const limits = bookLimits(data.length);
   const targets = new Map<string, number[]>();
   for (const candidate of report.candidates) {

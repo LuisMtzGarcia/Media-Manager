@@ -239,7 +239,6 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
     const isMetronInfo = rawName === "MetronInfo.xml";
     total += e.uncompressedSize;
     if (
-      ++count > limits.maxEntries ||
       e.uncompressedSize > limits.maxEntryBytes ||
       total > limits.maxExpandedBytes ||
       e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
@@ -262,6 +261,7 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
       xml = await extractBookEntry(zip, e);
       return;
     }
+    if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
     pages++;
     if (!coverName || name.localeCompare(coverName, "en", { numeric: true }) < 0) coverName = name;
   });

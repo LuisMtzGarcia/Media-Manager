@@ -32,6 +32,20 @@ export function archiveExecutable(exists: (path: string) => boolean = existsSync
 }
 const executable = archiveExecutable();
 const mib = 1024 ** 2;
+const MAX_NESTED_ARCHIVE_BYTES = 2 * 1024 ** 3;
+export const SIDE_FILE_RE = /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?)$/i;
+export function harmlessSideFile(parts: string[]) {
+  const first = (parts[0] ?? "").toLowerCase();
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  return (
+    first === "__macosx" ||
+    base === ".ds_store" ||
+    base === "thumbs.db" ||
+    base === "zwater.jpg" ||
+    base.startsWith("._") ||
+    (base !== "comicinfo.xml" && SIDE_FILE_RE.test(base))
+  );
+}
 export function listing(
   text: string,
   options?: { mangaVolume?: boolean; dataLength?: number },
@@ -79,17 +93,7 @@ export function listing(
     if (fields.get("Folder") === "+") return [];
     if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
     // Ignore inconsequential release metadata without weakening page checks.
-    const first = (parts[0] ?? "").toLowerCase();
-    const base = (parts[parts.length - 1] ?? "").toLowerCase();
-    if (
-      first === "__macosx" ||
-      base === ".ds_store" ||
-      base === "thumbs.db" ||
-      base === "zwater.jpg" ||
-      base.startsWith("._") ||
-      /\.(?:nfo|txt|url|ion|sfv)$/i.test(name)
-    )
-      return [];
+    if (harmlessSideFile(parts)) return [];
     total += size;
     if (
       size <= 0 ||
@@ -129,21 +133,12 @@ function validRarPart(part: string, benign: boolean) {
 }
 
 function rarBenign(parts: string[]) {
-  const first = (parts[0] ?? "").toLowerCase();
-  const base = (parts[parts.length - 1] ?? "").toLowerCase();
-  return (
-    first === "__macosx" ||
-    base === ".ds_store" ||
-    base === "thumbs.db" ||
-    base === "zwater.jpg" ||
-    base.startsWith("._") ||
-    /\.(?:nfo|txt|url|ion|sfv)$/.test(base)
-  );
+  return harmlessSideFile(parts);
 }
 
 function parseRarListing(text: string, limits: RarLimits) {
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
-  if (!blocks.length || blocks.length > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+  if (!blocks.length || blocks.length > limits.maxEntries + 1) throw Error("UNSAFE_ARCHIVE");
   const seen = new Set<string>();
   const entries: { name: string; base: string; size: number; path: string }[] = [];
   let total = 0;
@@ -197,7 +192,10 @@ function parseRarListing(text: string, limits: RarLimits) {
       if (++xmlCount > 1 || size <= 0 || size > limits.maxXmlBytes) throw Error("BAD_METADATA");
       continue;
     }
-    if (!/\.(?:jpe?g|png|webp)$/.test(lower) || size <= 0 || size > limits.maxEntryBytes)
+    const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
+    const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
+    if (!isImage && !isNested) throw Error("UNSAFE_ARCHIVE");
+    if (size <= 0 || size > (isNested ? MAX_NESTED_ARCHIVE_BYTES : limits.maxEntryBytes))
       throw Error("UNSAFE_ARCHIVE");
     if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
     total += size;
