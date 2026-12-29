@@ -292,7 +292,7 @@ export function parse(text: string) {
             ? "anime"
             : /\btv show\b/i.test(text)
               ? "tv"
-              : !signals.otherMedia && (signals.publisher || signals.queue || signals.issue)
+              : !signals.otherMedia && (signals.queue || signals.issue)
                 ? "comic"
                 : undefined;
   let value = stripLeadingRequest(text);

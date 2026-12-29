@@ -18,7 +18,7 @@ export type ComicAnalysis = {
   title: string;
   creator?: string;
   publisher?: string;
-  reason?: "comic" | "manga" | "publisher" | "creator" | "title";
+  reason?: "comic" | "publisher" | "creator" | "title";
   signals: ComicSignals;
 };
 
@@ -35,8 +35,21 @@ const fold = (value: string) =>
     .toLowerCase()
     .replace(/\p{M}/gu, "");
 
-function tokensOf(value: string): string[] {
-  return cleanText(value).match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)?/gu) ?? [];
+type Token = { raw: string; start: number; end: number; lower: string };
+
+function tokensWithPositions(value: string): Token[] {
+  const text = cleanText(value);
+  const tokens: Token[] = [];
+  for (const match of text.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
+    const raw = match[0];
+    tokens.push({
+      raw,
+      start: match.index ?? 0,
+      end: (match.index ?? 0) + raw.length,
+      lower: fold(raw),
+    });
+  }
+  return tokens;
 }
 
 function editDistance(left: string, right: string, max: number): number {
@@ -60,14 +73,45 @@ function editDistance(left: string, right: string, max: number): number {
   return row[right.length]!;
 }
 
-export function isComicWordToken(token: string): boolean {
-  const value = fold(token).replace(/[^a-z0-9]/g, "");
-  if (!value) return false;
-  if (["comic", "comics", "comicbook", "comicbooks", "comix"].includes(value)) return true;
-  if (value.length >= 7 && value.length <= 11 && editDistance(value, "comicbook", 2) <= 2)
+const exactComicWords = new Set(["comic", "comics", "comicbook", "comicbooks", "comix"]);
+// Real title words that happen to be close to "comic". Never treat them as
+// misspellings, even in last position.
+const realTitleWords = new Set(["cosmic", "conic", "tonic", "comet", "colic"]);
+
+export function isComicWordToken(
+  token: string,
+  context: { last?: boolean; afterThe?: boolean } = {},
+): boolean {
+  const value = fold(token);
+  if (/['’]/u.test(value)) return false;
+  const plain = value.replace(/[^a-z0-9]/g, "");
+  if (!plain) return false;
+  if (exactComicWords.has(plain)) return true;
+  if (realTitleWords.has(plain)) return false;
+  if (!(context.last || context.afterThe)) return false;
+  if (plain.length >= 7 && plain.length <= 11 && editDistance(plain, "comicbook", 2) <= 2)
     return true;
-  if (value.length >= 4 && value.length <= 6 && editDistance(value, "comic", 1) <= 1)
+  if (plain.length >= 4 && plain.length <= 6 && editDistance(plain, "comic", 1) <= 1)
     return true;
+  return false;
+}
+
+function comicWordIn(text: string): boolean {
+  const cleaned = cleanText(text);
+  const tokens = tokensWithPositions(cleaned);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const after = cleaned.slice(token.end, token.end + 1);
+    if (after === "'" || after === "’") continue;
+    const previous = i > 0 ? tokens[i - 1]!.lower : "";
+    if (
+      isComicWordToken(token.raw, {
+        last: i === tokens.length - 1,
+        afterThe: previous === "the",
+      })
+    )
+      return true;
+  }
   return false;
 }
 
@@ -81,18 +125,15 @@ const publisherPatterns: Array<[RegExp, string]> = [
   [/\bidw\s+(?:publishing|comics)\b/i, "IDW"],
   [/\bidw\b/i, "IDW"],
   [/\bdark\s+horse(?:\s+comics)?\b/i, "Dark Horse"],
-  [/\bdynamite(?:\s+entertainment)?\b/i, "Dynamite"],
+  [/\bdynamite\s+entertainment\b/i, "Dynamite"],
   [/\bboom!?\s*studios\b/i, "BOOM!"],
-  [/\bvertigo\b/i, "Vertigo"],
   [/\boni\s+press\b/i, "Oni Press"],
-  [/\bvaliant(?:\s+comics)?\b/i, "Valiant"],
+  [/\bvaliant\s+comics\b/i, "Valiant"],
   [/\bavatar\s+press\b/i, "Avatar"],
   [/\btitan\s+comics\b/i, "Titan"],
   [/\barchie\s+comics\b/i, "Archie"],
   [/\bfantagraphics\b/i, "Fantagraphics"],
   [/\bhumanoids\b/i, "Humanoids"],
-  [/\brebellion\b/i, "Rebellion"],
-  [/\b2000\s*ad\b/i, "2000 AD"],
 ];
 
 function publisherOf(text: string): string | undefined {
@@ -109,9 +150,9 @@ const otherMediaPattern =
 
 export function comicSignals(text: string): ComicSignals {
   const cleaned = cleanText(text);
-  const tokens = tokensOf(cleaned);
-  const comicWord = tokens.some(isComicWordToken);
-  const mangaWord = tokens.some((token) => ["manga", "mangas"].includes(fold(token)));
+  const tokens = tokensWithPositions(cleaned);
+  const comicWord = comicWordIn(cleaned);
+  const mangaWord = tokens.some((token) => ["manga", "mangas"].includes(token.lower));
   const publisher = publisherOf(cleaned);
   const queue = queuePattern.test(cleaned);
   const issue = issuePattern.test(cleaned);
@@ -135,19 +176,35 @@ export function stripLeadingRequest(value: string): string {
   );
 }
 
+const exactMediaPattern =
+  /\b(?:anime\s+movie|tv\s+show|tv\s+series|comic[-\s]*books?|comicbooks?|comic(?!['’])|manga|movie|film|anime)\b/gi;
+
 export function stripMediaWords(value: string): string {
-  let text = cleanText(value);
+  const original = cleanText(value);
+  let text = original;
+  const tokens = tokensWithPositions(text);
+  const remove: Array<[number, number]> = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (exactComicWords.has(token.lower)) continue;
+    const previous = i > 0 ? tokens[i - 1]!.lower : "";
+    if (
+      isComicWordToken(token.raw, {
+        last: i === tokens.length - 1,
+        afterThe: previous === "the",
+      })
+    ) {
+      remove.push([token.start, token.end]);
+    }
+  }
+  for (const [start, end] of remove.reverse())
+    text = text.slice(0, start) + " " + text.slice(end);
   text = text.replace(/\s+to\s+(?:the\s+|my\s+)?(?:download\s+)?queue\b/i, " ");
-  text = text.replace(
-    /\b(?:anime\s+movie|tv\s+show|tv\s+series|comic\s*books?|comicbooks?|comics|comic|manga|movie|film|anime)\b/gi,
-    " ",
-  );
-  text = text.replace(/\S+/g, (word) => {
-    const core = word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-    return core && isComicWordToken(core) ? " " : word;
-  });
+  text = text.replace(exactMediaPattern, " ");
   text = text.replace(/\b(?:please|pls|plz)\b/gi, " ");
-  return text.replace(/\s+/g, " ").trim();
+  text = text.replace(/\s+/g, " ").trim();
+  if (!/[\p{L}\p{N}]/u.test(text) && /[\p{L}\p{N}]/u.test(original)) return original;
+  return text;
 }
 
 const PERSON_WORDS = "[\\p{L}][\\p{L}'’.-]*(?:\\s+[\\p{L}][\\p{L}'’.-]*){1,3}";
@@ -167,7 +224,6 @@ const THINK_FROM_CREATOR = new RegExp(
 const knownCreators = new Set([
   "tom king",
   "matt fraction",
-  "matt fraciton",
   "charles soule",
   "barry windsor smith",
   "barry windsor-smith",
@@ -205,6 +261,191 @@ const knownCreators = new Set([
   "dave gibbons",
   "jeph loeb",
   "mike mignola",
+  "robert kirkman",
+  "fiona staples",
+]);
+
+const commonFirstNames = new Set([
+  "john",
+  "jane",
+  "james",
+  "robert",
+  "michael",
+  "david",
+  "william",
+  "richard",
+  "joseph",
+  "thomas",
+  "charles",
+  "chris",
+  "daniel",
+  "matthew",
+  "matt",
+  "anthony",
+  "mark",
+  "paul",
+  "steven",
+  "andrew",
+  "joshua",
+  "kenneth",
+  "kevin",
+  "brian",
+  "george",
+  "edward",
+  "ronald",
+  "timothy",
+  "jason",
+  "jeffrey",
+  "ryan",
+  "jacob",
+  "gary",
+  "nicholas",
+  "eric",
+  "stephen",
+  "jonathan",
+  "larry",
+  "justin",
+  "scott",
+  "brandon",
+  "frank",
+  "benjamin",
+  "gregory",
+  "samuel",
+  "raymond",
+  "patrick",
+  "jack",
+  "dennis",
+  "jerry",
+  "tyler",
+  "aaron",
+  "jose",
+  "adam",
+  "henry",
+  "nathan",
+  "douglas",
+  "peter",
+  "zachary",
+  "kyle",
+  "walter",
+  "harold",
+  "jeremy",
+  "ethan",
+  "carl",
+  "keith",
+  "roger",
+  "gerald",
+  "christian",
+  "terry",
+  "sean",
+  "arthur",
+  "austin",
+  "noah",
+  "lawrence",
+  "jesse",
+  "joe",
+  "bryan",
+  "billy",
+  "jordan",
+  "albert",
+  "dylan",
+  "bruce",
+  "willie",
+  "gabriel",
+  "logan",
+  "alan",
+  "juan",
+  "wayne",
+  "roy",
+  "ralph",
+  "randy",
+  "eugene",
+  "vincent",
+  "russell",
+  "elijah",
+  "louis",
+  "bobby",
+  "philip",
+  "johnny",
+  "fiona",
+  "sarah",
+  "emily",
+  "mary",
+  "anna",
+  "emma",
+  "olivia",
+  "sophia",
+  "isabella",
+  "ava",
+  "mia",
+  "charlotte",
+  "amelia",
+  "harper",
+  "evelyn",
+  "abigail",
+  "ella",
+  "elizabeth",
+  "camila",
+  "luna",
+  "sofia",
+  "avery",
+  "mila",
+  "aria",
+  "scarlett",
+  "penelope",
+  "layla",
+  "chloe",
+  "victoria",
+  "madison",
+  "eleanor",
+  "grace",
+  "nora",
+  "riley",
+  "zoey",
+  "hannah",
+  "lily",
+  "addison",
+  "aubrey",
+  "natalie",
+  "brooklyn",
+  "zoe",
+  "leah",
+  "audrey",
+  "claire",
+  "allison",
+  "samantha",
+]);
+
+const nameStopWords = new Set([
+  "the",
+  "a",
+  "an",
+  "of",
+  "and",
+  "or",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "from",
+  "with",
+  "by",
+  "vol",
+  "volume",
+  "issue",
+  "chapter",
+  "part",
+  "book",
+  "one",
+  "two",
+  "three",
+  "four",
+  "five",
+  "six",
+  "seven",
+  "eight",
+  "nine",
+  "ten",
 ]);
 
 function titleCaseName(value: string): string {
@@ -235,7 +476,32 @@ function trailingKnownCreator(
   return undefined;
 }
 
-export function splitCreator(value: string): { rest: string; creator?: string } {
+function probableTrailingName(
+  value: string,
+): { start: number; name: string } | undefined {
+  const matches = [...value.matchAll(/[\p{L}][\p{L}'’.-]*/gu)];
+  if (matches.length < 3) return undefined;
+  for (const size of [3, 2]) {
+    if (matches.length <= size) continue;
+    const slice = matches.slice(-size);
+    const words = slice.map((m) => m[0]);
+    const lower = words.map((w) => fold(w));
+    if (lower.some((w) => nameStopWords.has(w) || /\d/.test(w))) continue;
+    if (lower.some((w) => w.length < 2)) continue;
+    if (!commonFirstNames.has(lower[0]!)) continue;
+    const start = slice[0]!.index ?? 0;
+    const before = value.slice(0, start).trim();
+    if (!/[\p{L}\p{N}]/u.test(before)) continue;
+    return { start, name: words.join(" ") };
+  }
+  return undefined;
+}
+
+export function splitCreator(value: string): {
+  rest: string;
+  creator?: string;
+  probable?: boolean;
+} {
   for (const pattern of [BY_CREATOR, THINK_FROM_CREATOR, FROM_CREATOR]) {
     const match = value.match(pattern);
     if (!match || match.index === undefined) continue;
@@ -247,61 +513,38 @@ export function splitCreator(value: string): { rest: string; creator?: string } 
       .trim();
     return { rest, creator: titleCaseName(name) };
   }
-  const trailing = trailingKnownCreator(value);
-  if (trailing) {
-    const name = trailing.name;
-    const rest = value.slice(0, trailing.start).replace(/[\s,;:-]+$/g, "").trim();
-    return { rest, creator: titleCaseName(name) };
+  const known = trailingKnownCreator(value);
+  if (known) {
+    const rest = value.slice(0, known.start).replace(/[\s,;:-]+$/g, "").trim();
+    return { rest, creator: titleCaseName(known.name) };
+  }
+  const probable = probableTrailingName(value);
+  if (probable) {
+    const rest = value.slice(0, probable.start).replace(/[\s,;:-]+$/g, "").trim();
+    return { rest, creator: titleCaseName(probable.name), probable: true };
   }
   return { rest: value };
 }
 
 export function extractCreator(value: string): string | undefined {
-  return splitCreator(cleanText(value)).creator;
+  return splitCreator(stripMediaWords(stripLeadingRequest(value))).creator;
 }
 
-const canonicalTitles: Record<string, string> = {
-  theboys: "The Boys",
-  ythelastman: "Y: The Last Man",
-  blame: "BLAME!",
-  ultimatefantasticfour: "Ultimate Fantastic Four",
-  marvelzombies: "Marvel Zombies",
-  "30daysofnight": "30 Days of Night",
-  darthvader: "Darth Vader",
-  civilwar: "Civil War",
-  youngavengers: "Young Avengers",
-  hawkeye: "Hawkeye",
-  wolverine: "Wolverine",
-  wolverinetheorigin: "Wolverine: Origin",
-  wolverineorigin: "Wolverine: Origin",
-  wolverinesnikt: "Wolverine: Snikt!",
-  monster: "Monster",
-  nyx: "NYX",
-  omegamen: "Omega Men",
-  mistermiracle: "Mister Miracle",
-};
-
-function canonicalTitle(value: string): string {
-  const key = fold(value).replace(/[^a-z0-9]/g, "");
-  return canonicalTitles[key] ?? value;
-}
-
-function stripPublisherEdges(value: string): string {
+function stripPublisherSuffix(value: string): string {
   let text = value;
-  const keepLeadingMarvel = /^marvel\s+zombies\b/i.test(text);
-  for (let i = 0; i < 2; i++) {
-    const before = text;
-    text = text.replace(
-      /^(?:marvel\s+comics|marvel|dc\s+comics|dc|image\s+comics|image|idw(?:\s+(?:publishing|comics))?|dark\s+horse(?:\s+comics)?|dynamite(?:\s+entertainment)?|boom!?\s+studios|vertigo|oni\s+press|valiant(?:\s+comics)?|avatar\s+press|titan\s+comics|archie\s+comics|fantagraphics|humanoids|rebellion)\b[\s,:;-]+/i,
-      (match) => (keepLeadingMarvel && /^marvel/i.test(match) ? match : ""),
-    );
-    text = text.replace(
-      /[\s,:;-]+(?:marvel\s+comics|marvel|dc\s+comics|dc|image\s+comics|image|idw(?:\s+(?:publishing|comics))?|dark\s+horse(?:\s+comics)?|dynamite(?:\s+entertainment)?|boom!?\s+studios|vertigo|oni\s+press|valiant(?:\s+comics)?|avatar\s+press|titan\s+comics|archie\s+comics|fantagraphics|humanoids|rebellion)\b[\s,:;-]*$/i,
-      "",
-    );
-    if (text === before) break;
-  }
-  return text;
+  text = text.replace(
+    /,\s*(?:marvel(?:\s+comics)?|dc(?:\s+comics)?|image(?:\s+comics)?|idw(?:\s+(?:publishing|comics))?|dark\s+horse(?:\s+comics)?|dynamite(?:\s+entertainment)?|boom!?\s+studios|oni\s+press|valiant(?:\s+comics)?|avatar\s+press|titan(?:\s+comics)?|archie(?:\s+comics)?|fantagraphics|humanoids|vertigo|rebellion)\s*$/i,
+    "",
+  );
+  text = text.replace(
+    /\s+(?:marvel\s+comics|dc\s+comics|image\s+comics|idw\s+(?:publishing|comics)|dark\s+horse\s+comics|dynamite\s+entertainment|boom!?\s+studios|oni\s+press|valiant\s+comics|avatar\s+press|titan\s+comics|archie\s+comics)\s*$/i,
+    "",
+  );
+  text = text.replace(
+    /\s*\(\s*(?:marvel(?:\s+comics)?|dc(?:\s+comics)?|image(?:\s+comics)?|idw(?:\s+(?:publishing|comics))?|dark\s+horse(?:\s+comics)?|dynamite(?:\s+entertainment)?|boom!?\s+studios|oni\s+press|valiant(?:\s+comics)?|avatar\s+press|titan(?:\s+comics)?|archie(?:\s+comics)?|fantagraphics|humanoids|vertigo|rebellion)\s*\)\s*$/i,
+    "",
+  );
+  return text.trim();
 }
 
 export function cleanComicTitle(value: string): string {
@@ -319,12 +562,11 @@ export function cleanComicTitle(value: string): string {
     /\s+the\s+(?:japanese|english|spanish|french|german|italian|original|uncensored|colored|coloured|deluxe|omnibus)\s*$/i,
     "",
   );
-  text = stripPublisherEdges(text);
+  text = stripPublisherSuffix(text);
   text = text.replace(/\s+(?:the|a|an)\s*$/i, "");
   text = text.replace(/^[\s,;:.–—-]+|[\s,;:.–—-]+$/g, "");
   text = text.replace(/\s+/g, " ").trim();
-  if (!text) return "";
-  return canonicalTitle(text);
+  return text;
 }
 
 const ordinaryPhrases = new Set([
@@ -457,8 +699,39 @@ function ordinaryChat(text: string, signals: ComicSignals): boolean {
   return false;
 }
 
+const publisherWordSet = new Set([
+  "marvel",
+  "dc",
+  "image",
+  "idw",
+  "dark",
+  "horse",
+  "dynamite",
+  "boom",
+  "studios",
+  "oni",
+  "press",
+  "valiant",
+  "avatar",
+  "titan",
+  "archie",
+  "fantagraphics",
+  "humanoids",
+  "vertigo",
+  "rebellion",
+  "comics",
+  "comic",
+  "publishing",
+  "entertainment",
+]);
+
+function isPublisherOnlyTitle(title: string): boolean {
+  const words = tokensWithPositions(title).map((token) => token.lower);
+  return words.length > 0 && words.every((word) => publisherWordSet.has(word));
+}
+
 function looksLikeTitle(text: string, signals: ComicSignals): boolean {
-  const words = tokensOf(text);
+  const words = tokensWithPositions(text);
   if (!words.length || words.length > 8) return false;
   if (signals.requestVerb || signals.otherMedia) return false;
   if (/\b(?:18|19|20)\d{2}\b/.test(text)) return false;
@@ -468,20 +741,62 @@ function looksLikeTitle(text: string, signals: ComicSignals): boolean {
 export function analyzeComicRequest(text: string): ComicAnalysis {
   const cleaned = cleanText(text);
   const signals = comicSignals(cleaned);
-  const creator = extractCreator(cleaned);
-  const title = cleanComicTitle(stripMediaWords(stripLeadingRequest(cleaned)));
-  const hasTitle = /[\p{L}\p{N}]/u.test(title);
+  const titleBase = stripMediaWords(stripLeadingRequest(cleaned));
+  const creatorInfo = splitCreator(titleBase);
+  const creator = creatorInfo.creator;
+  const title = cleanComicTitle(titleBase)
+    .replace(/#\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]*)?/gi, "")
+    .replace(/\b(?:issues?|season)\s*#?\s*\d+(?:\.\d+)?(?:\s*(?:[-–—]|to)\s*#?\s*\d+)?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const mediaOnlyWords = new Set([
+    "comic",
+    "comics",
+    "comicbook",
+    "comicbooks",
+    "comix",
+    "comic",
+    "book",
+    "manga",
+    "movie",
+    "film",
+    "anime",
+    "tv",
+    "show",
+  ]);
+  const requestTokens = tokensWithPositions(stripLeadingRequest(cleaned));
+  const mediaOnly =
+    requestTokens.length > 0 && requestTokens.every((token) => mediaOnlyWords.has(token.lower));
+  const hasTitle = !mediaOnly && /[\p{L}\p{N}]/u.test(title);
   const ordinary = ordinaryChat(cleaned, signals);
-  const explicitComic = signals.comicWord || signals.queue || signals.issue || signals.mangaWord;
+  const explicitComic = signals.comicWord || signals.queue || signals.issue;
   let candidate = false;
   let clear = false;
   let ambiguous = false;
   let reason: ComicAnalysis["reason"];
-  if (explicitComic && !signals.otherMedia && hasTitle) {
-    if (signals.comicWord || signals.queue || signals.mangaWord) {
+  if (
+    signals.publisher &&
+    hasTitle &&
+    !signals.otherMedia &&
+    isPublisherOnlyTitle(title) &&
+    !signals.queue &&
+    !signals.issue
+  ) {
+    candidate = true;
+    ambiguous = true;
+    reason = "publisher";
+  } else if (creatorInfo.probable && hasTitle && !signals.otherMedia) {
+    candidate = true;
+    ambiguous = true;
+    reason = "creator";
+  } else if (signals.mangaWord && !signals.otherMedia && !explicitComic && hasTitle) {
+    candidate = true;
+    reason = undefined;
+  } else if (explicitComic && !signals.otherMedia && hasTitle) {
+    if (signals.comicWord || signals.queue) {
       candidate = true;
       clear = true;
-      reason = signals.mangaWord && !signals.comicWord && !signals.queue ? "manga" : "comic";
+      reason = "comic";
     } else if (signals.issue && !ordinary) {
       candidate = true;
       clear = true;
@@ -510,10 +825,10 @@ export function analyzeComicRequest(text: string): ComicAnalysis {
     }
   }
   const kind: Kind | "guess" =
-    signals.comicWord || signals.queue || signals.issue || signals.publisher
-      ? "comic"
-      : signals.mangaWord
-        ? "manga"
+    signals.mangaWord && !signals.comicWord && !signals.queue && !signals.issue
+      ? "manga"
+      : signals.comicWord || signals.queue || signals.issue || signals.publisher
+        ? "comic"
         : "guess";
   return {
     candidate,

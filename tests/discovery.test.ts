@@ -639,14 +639,12 @@ test("unresolved input keeps a usable clarification or retry path on every infer
   const offline = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => null,
   });
-  for (const [mid, text] of [
-    ["offline-1", "download zorblax movie"],
-    ["offline-2", "download zorblax comic"],
-  ]) {
-    const reply = await ask(offline, mid, text);
-    assert.match(reply.text, /No reliable match/);
-    assert.match(reply.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
-  }
+  const offlineMovie = await ask(offline, "offline-1", "download zorblax movie");
+  assert.match(offlineMovie.text, /No reliable match/);
+  assert.match(offlineMovie.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
+  const offlineComic = await ask(offline, "offline-2", "download zorblax comic");
+  assert.match(offlineComic.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(offlineComic.text, /No reliable match/);
 
   const throws = new Requests(state as unknown as State, provider, undefined, {
     suggest: async () => {
@@ -678,8 +676,9 @@ test("unresolved input keeps a usable clarification or retry path on every infer
     suggest: async () => "Unknown Garbage",
   });
   const clarified = await ask(unmatched, "unmatched-1", "download zorblax unmatched comic");
-  assert.match(clarified.text, /No reliable match\. Did you mean "Unknown Garbage"\?/);
-  assert.match(clarified.text, /\/lookup/);
+  assert.match(clarified.text, /^Looking for "zorblax unmatched"\. I'll start it/);
+  assert.doesNotMatch(clarified.text, /No reliable match/);
+  assert.doesNotMatch(clarified.text, /Unknown Garbage/);
 
   for (const [index, failure] of ["TMDB_CONFIG", "PROVIDER_DOWN"].entries()) {
     const outage = new Requests(
@@ -701,7 +700,8 @@ test("unresolved input keeps a usable clarification or retry path on every infer
       failure === "TMDB_CONFIG" ? /TMDB_CONFIG/ : /Metadata provider unavailable/,
     );
     const fallback = await ask(outage, `outage-${index}-miss`, `download zorblax outage ${index} comic`);
-    assert.match(fallback.text, /No reliable match/);
+    assert.match(fallback.text, new RegExp(`^Looking for "zorblax outage ${index}"\\. I'll start it`));
+    assert.doesNotMatch(fallback.text, /No reliable match/);
   }
 });
 
@@ -718,8 +718,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
     "comic-miss-1",
     "download Harbor Signal comic #2-4",
   );
-  assert.match(first.text, /No reliable match/);
-  assert.match(first.text, /Discovery started; no download authorized yet\./);
+  assert.match(first.text, /^Looking for "Harbor Signal" #2-4\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(first.text, /No reliable match/);
   assert.equal(state.intakes.length, 1);
   assert.equal(state.intakes[0].title_text, "Harbor Signal");
   assert.equal(state.intakes[0].normalized, "harborsignal");
@@ -742,9 +742,8 @@ test("explicit comic miss persists intake, announces discovery, and replays once
   assert.doesNotMatch(invalid.text, /Discovery started/);
   assert.equal(state.intakes.length, 1);
   const plain = await requests.handle("telegram:42", "comic-plain-1", "download zorblax comic");
-  assert.match(plain.text, /No reliable match/);
-  assert.match(plain.text, /\/lookup movie, \/lookup manga or \/lookup anime/);
-  assert.match(plain.text, /Discovery started; no download authorized yet\./);
+  assert.match(plain.text, /^Looking for "zorblax"\. I'll start it if I find an exact match, and ask you if I'm not sure\.$/);
+  assert.doesNotMatch(plain.text, /No reliable match/);
   assert.equal(state.intakes.length, 2);
   assert.equal(state.intakes[1].title_text, "zorblax");
   assert.deepEqual(state.intakes[1].scope, { kind: "comic" });

@@ -107,6 +107,25 @@ function stripPolite(text: string) {
     .replace(/\s+/g, " ")
     .trim();
 }
+function mediaAnswerKind(
+  value: string,
+): "comic" | "manga" | "movie" | "tv" | "anime" | undefined {
+  if (/^(?:comic|comics|comicbook|comic\s*book|1)$/.test(value)) return "comic";
+  if (/^(?:manga|2)$/.test(value)) return "manga";
+  if (/^(?:movie|film|3)$/.test(value)) return "movie";
+  if (/^(?:tv|tv\s+show|tv\s+series|4)$/.test(value)) return "tv";
+  if (/^(?:anime|5)$/.test(value)) return "anime";
+  return undefined;
+}
+function mediaLookupText(kind: "manga" | "movie" | "tv" | "anime", title: string) {
+  return kind === "movie"
+    ? `download ${title} movie`
+    : kind === "anime"
+      ? `download ${title} anime`
+      : kind === "manga"
+        ? `download ${title} manga`
+        : `download ${title} tv show`;
+}
 const affirmative =
   /^(?:yes|yeah|yep|yup|confirm|confirmed|correct|ok|okay|sure|si|claro|confirmo|vale|de acuerdo|adelante|hazlo|por supuesto|of course|go ahead|please do|do it)(?:\s+(\d{1,4}))?$/;
 function parseConfirmation(text: string) {
@@ -221,11 +240,13 @@ function pendingComicLine(pending: PendingComic): string {
   return `Comic question: ${pending.title}${details ? ` ${details}` : ""} (awaiting confirmation)`;
 }
 
-function comicClarification(analysis: ComicAnalysis): string {
+function comicClarification(analysis: ComicAnalysis, hint?: string): string {
   const details = [analysis.creator ? `by ${analysis.creator}` : "", analysis.publisher ? `(${analysis.publisher})` : ""]
     .filter(Boolean)
     .join(" ");
-  return `Did you mean the comic "${analysis.title}"${details ? ` ${details}` : ""}? Reply comic, manga, movie, tv, anime or cancel.`;
+  const title =
+    hint && normalize(hint) !== normalize(analysis.title) ? hint : analysis.title;
+  return `Did you mean the comic "${title}"${details ? ` ${details}` : ""}? Reply comic, manga, movie, tv, anime or cancel.`;
 }
 
 async function pendingComicCurrent(
@@ -490,7 +511,7 @@ export class Requests {
       };
     }
     return {
-      text: "No reliable match. Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title. Discovery started; no download authorized yet.",
+      text: `Looking for "${titleTextValue}"${comicScopeLabel(scope)}. I'll start it if I find an exact match, and ask you if I'm not sure.`,
     };
   }
 
@@ -513,6 +534,8 @@ export class Requests {
     let found: string[] | undefined;
     let lookupError: string | undefined;
     let movieError: string | undefined;
+    let mangaError: string | undefined;
+    let pendingMediaError: string | undefined;
     const rawText = raw.trim();
     const naturalGuard = lookup ? undefined : analyzeComicRequest(rawText);
     const movie =
@@ -585,6 +608,55 @@ export class Requests {
         }
       }
     }
+    const pendingAnswer = lookup ? undefined : mediaAnswerKind(stripPolite(rawText));
+    if (
+      !lookup &&
+      !movie &&
+      naturalGuard?.kind === "manga" &&
+      !naturalGuard.ambiguous &&
+      !pendingAnswer &&
+      naturalGuard.title
+    ) {
+      const local = await this.state.search(
+        this.state.pool as unknown as PoolClient,
+        mediaLookupText("manga", naturalGuard.title),
+      );
+      if (!local.length) {
+        try {
+          await enrich(this.state, this.provider("manga"), naturalGuard.title);
+        } catch (error) {
+          mangaError =
+            error instanceof Error && /^(METRON_CONFIG|TMDB_CONFIG|RATE_LIMIT)$/.test(error.message)
+              ? error.message
+              : "Metadata provider unavailable.";
+        }
+      }
+    }
+    if (!lookup && pendingAnswer && pendingAnswer !== "comic") {
+      const pendingContext = (
+        await this.state.pool.query("select context from conversations where actor=$1", [actor])
+      ).rows[0]?.context as Context | undefined;
+      const pendingTitle = pendingContext?.pendingComic?.title;
+      if (pendingTitle) {
+        try {
+          const local = await this.state.search(
+            this.state.pool as unknown as PoolClient,
+            mediaLookupText(pendingAnswer, pendingTitle),
+          );
+          if (!local.length)
+            await enrich(
+              this.state,
+              this.provider(pendingAnswer === "tv" ? "tmdb" : pendingAnswer),
+              pendingTitle,
+            );
+        } catch (error) {
+          pendingMediaError =
+            error instanceof Error && /^(METRON_CONFIG|TMDB_CONFIG|RATE_LIMIT)$/.test(error.message)
+              ? error.message
+              : "Metadata provider unavailable.";
+        }
+      }
+    }
     return this.state.tx(async (db) => {
       await db.query("insert into conversations(actor) values($1) on conflict do nothing", [actor]);
       const ctx: Context = (
@@ -626,6 +698,8 @@ export class Requests {
       } else result = await this.interpret(db, actor, ctx, raw.trim(), storage, undefined, mid);
       if (lookupError && found?.length) result.text += `\n${lookupError}`;
       if (movieError) result.text += `\n${movieError}`;
+      if (mangaError) result.text += `\n${mangaError}`;
+      if (pendingMediaError) result.text += `\n${pendingMediaError}`;
       await promoteIntakeQuestion(db, actor, !!ctx.choices?.length);
       await db.query("update conversations set context=$1 where actor=$2", [ctx, actor]);
       await db.query("insert into messages values($1,$2,$3)", [actor, mid, result]);
@@ -762,32 +836,24 @@ export class Requests {
     if (ctx.pendingComic) {
       const pending = ctx.pendingComic;
       const answer = stripPolite(text);
-      if (/^(?:comic|comics|comicbook|comic\s*book|manga|1)$/.test(answer)) {
+      const kind = mediaAnswerKind(answer);
+      if (kind === "comic") {
         delete ctx.pendingComic;
         return await this.startComicIntake(db, actor, pending.raw, pending.title);
       }
-      if (/^(?:movie|film|tv|tv\s+show|tv\s+series|anime|2|3|4|5)$/.test(answer)) {
+      if (kind) {
         delete ctx.pendingComic;
-        return {
-          text: `Okay, not a comic lookup for "${pending.title}". Nothing was queued.`,
-        };
+        return await this.interpret(
+          db,
+          actor,
+          ctx,
+          mediaLookupText(kind, pending.title),
+          storage,
+          undefined,
+          mid,
+        );
       }
       delete ctx.pendingComic;
-    }
-    const natural = !selected ? analyzeComicRequest(text) : undefined;
-    if (natural?.ambiguous && natural.reason !== "title" && !selected) {
-      delete ctx.choices;
-      delete ctx.choicesAt;
-      delete ctx.choicesMid;
-      delete ctx.restart;
-      ctx.pendingComic = {
-        raw: text.trim(),
-        title: natural.title,
-        ...(natural.creator ? { creator: natural.creator } : {}),
-        ...(natural.publisher ? { publisher: natural.publisher } : {}),
-        at: new Date().toISOString(),
-      };
-      return { text: comicClarification(natural) };
     }
     const yearChoice = text.match(/^(?:yes|confirm)?\s*(\d+)?\s*((?:18|19|20)\d{2})$/i);
     if (yearChoice) {
@@ -868,12 +934,28 @@ export class Requests {
       !qualifier &&
       text.trim().length <= 40 &&
       text.trim().split(/\s+/).filter(Boolean).length <= 4;
+    const natural = !selected ? analyzeComicRequest(text) : undefined;
+    if (natural?.ambiguous && !selected && !contextual) {
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
+      ctx.pendingComic = {
+        raw: text.trim(),
+        title: natural.title,
+        ...(natural.creator ? { creator: natural.creator } : {}),
+        ...(natural.publisher ? { publisher: natural.publisher } : {}),
+        at: new Date().toISOString(),
+      };
+      const hint = await this.interpretTitle(natural.title || text);
+      return { text: comicClarification(natural, hint) };
+    }
     if (
       !selected &&
       !contextual &&
       clean &&
       natural?.clear &&
-      (natural.signals.comicWord || natural.signals.mangaWord || natural.signals.queue) &&
+      (natural.signals.comicWord || natural.signals.queue) &&
       (!natural.signals.requestVerb ||
         natural.signals.queue ||
         /#\s*\d|\bissues?\b/i.test(text))
@@ -887,20 +969,6 @@ export class Requests {
           ? [await title(db, ctx.current)]
           : []
         : await this.state.search(db, clean));
-    if (natural?.ambiguous && natural.reason === "title" && !items.length && !selected && !contextual) {
-      delete ctx.choices;
-      delete ctx.choicesAt;
-      delete ctx.choicesMid;
-      delete ctx.restart;
-      ctx.pendingComic = {
-        raw: text.trim(),
-        title: natural.title,
-        ...(natural.creator ? { creator: natural.creator } : {}),
-        ...(natural.publisher ? { publisher: natural.publisher } : {}),
-        at: new Date().toISOString(),
-      };
-      return { text: comicClarification(natural) };
-    }
     let suggestion: string | undefined;
     if (!items.length && !selected && !contextual && clean) {
       const hint = await this.interpretTitle(clean);
@@ -926,17 +994,10 @@ export class Requests {
     ) {
       // Any valid explicit comic intake (title alone included) starts discovery,
       // but only a successful insert may claim it.
-      const intakeReply = await this.startComicIntake(db, actor, text);
-      if (suggestion && intakeReply.text.includes("Discovery started"))
-        return {
-          text:
-            `No reliable match. Did you mean "${suggestion}"? Include a year or media type, or try /lookup movie, /lookup manga or /lookup anime followed by the title.` +
-            " Discovery started; no download authorized yet.",
-        };
-      return intakeReply;
+      return await this.startComicIntake(db, actor, text);
     }
     if (!items.length) {
-      if (hadOffer && shortReply)
+      if (hadOffer && shortReply && !natural?.candidate)
         return {
           text: ctx.restart
             ? "Reply yes to start it again, or cancel."
