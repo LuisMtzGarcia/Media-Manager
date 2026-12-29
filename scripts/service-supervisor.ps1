@@ -571,7 +571,8 @@ function Assert-ServiceSupervisionDeployment {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory=$true)][Alias('RepositoryRoot')][string]$DeploymentRoot,
-        [hashtable]$Adapters=@{}
+        [hashtable]$Adapters=@{},
+        [switch]$MetadataOnly
     )
     $root=Resolve-ServiceSupervisionDeploymentRoot -DeploymentRoot $DeploymentRoot -Adapters $Adapters
     $config=Get-ServiceSupervisionConfiguration -DeploymentRoot $root
@@ -671,7 +672,8 @@ function Assert-ServiceSupervisionDeployment {
         }
     }
     foreach($entry in $orderedEntries){
-        $state=& $getPath $root $entry.RelativePath $true $true
+        $hashFile=(-not $MetadataOnly)
+        $state=& $getPath $root $entry.RelativePath $true $hashFile
         if($null -eq $state -or -not $state.Exists -or $state.Container -or -not $state.Safe){
             throw "Deployment file unavailable or unsafe: $($entry.RelativePath)"
         }
@@ -680,9 +682,11 @@ function Assert-ServiceSupervisionDeployment {
         if($actualBytes -ne [int64]$entry.Bytes){
             throw "Deployment file size changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
         }
-        $actualSha=[string]$state.Sha256
-        if($actualSha -notmatch '^[0-9A-Fa-f]{64}$' -or $actualSha.ToLowerInvariant() -cne $entry.Sha256){
-            throw "Deployment file checksum changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
+        if(-not $MetadataOnly){
+            $actualSha=[string]$state.Sha256
+            if($actualSha -notmatch '^[0-9A-Fa-f]{64}$' -or $actualSha.ToLowerInvariant() -cne $entry.Sha256){
+                throw "Deployment file checksum changed: $($entry.RelativePath); re-run -PinDeployment after a controlled build"
+            }
         }
     }
     $envState=& $getPath $root $requirements.EnvRelativePath $true $false
@@ -3808,7 +3812,7 @@ function Resolve-ServiceSupervisionPinnedRoot {
             if($null -ne $pinnedRaw){try{$pinnedAt=[int64]$pinnedRaw}catch{$pinnedAt=0}}
             $validated=$null
             $validationError=$null
-            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
+            try{$validated=(Assert-ServiceSupervisionDeployment -DeploymentRoot $candidateCanonical -Adapters $Adapters -MetadataOnly).DeploymentRoot}catch{$validationError=[string]$_.Exception.Message}
             $entries+=[pscustomobject]@{ Root=$candidateCanonical; PinnedAt=$pinnedAt; IsSnapshot=$isSnapshot; Valid=($null -ne $validated -and -not [string]::IsNullOrWhiteSpace([string]$validated)); Error=$validationError }
         }
         $snapshots=@($entries | Where-Object { $_.IsSnapshot })
@@ -4031,40 +4035,56 @@ function Invoke-ServiceSupervisionMain {
         try{
             Set-Location $DeploymentRoot
             $null=Set-ServiceSupervisionLowPriority
-            if(-not $Scheduled -and -not [string]::IsNullOrWhiteSpace([string]$runRoot)){
-                try{
-                    $runConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $runRoot
-                    if(Test-Path -LiteralPath $runConfig.StoppedFile -PathType Leaf){Remove-Item -LiteralPath $runConfig.StoppedFile -Force}
-                }catch{}
-            }
+            $runHandled=$false
             if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
-                $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
-                if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
-                    $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
-                        IntervalMinutes=$IntervalMinutes
-                        WaitForVolumeSeconds=$WaitForVolumeSeconds
-                        CooldownSeconds=$CooldownSeconds
-                        MaxCooldownSeconds=$MaxCooldownSeconds
-                        StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
-                        ProbationSeconds=$ProbationSeconds
-                        Scheduled=$Scheduled.IsPresent
-                    }
-                    $runStopwatch.Stop()
-                    if([int]$handover.ExitCode -eq 0){return}
-                    exit ([int]$handover.ExitCode)
+                $runRuntime=Join-Path $runRoot '.runtime'
+                $runPauseFile=Join-Path $runRuntime 'service-supervision.pause'
+                $runStoppedFile=Join-Path $runRuntime 'service-supervision.stopped'
+                if(-not $Scheduled -and (Test-Path -LiteralPath $runStoppedFile -PathType Leaf)){
+                    Remove-Item -LiteralPath $runStoppedFile -Force
+                }
+                if(Test-Path -LiteralPath $runPauseFile -PathType Leaf){
+                    $runStatus='Paused'
+                    $runExitCode=0
+                    $runHandled=$true
+                    Write-Output 'Service supervision Paused: supervision pause marker is set'
+                }elseif($Scheduled -and (Test-Path -LiteralPath $runStoppedFile -PathType Leaf)){
+                    $runStatus='Stopped'
+                    $runExitCode=0
+                    $runHandled=$true
+                    Write-Output 'Service supervision Stopped: manual stop marker is set'
                 }
             }
-            $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
-            $runStatus=[string]$result.Status
-            if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}
-            $parts=@()
-            foreach($service in @($result.Services)){
-                $detail=[string]$service.Status
-                if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
-                if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
-                $parts+=([string]$service.Name+'='+$detail)
+            if(-not $runHandled){
+                if(-not [string]::IsNullOrWhiteSpace([string]$runRoot)){
+                    $pinnedRoot=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot $runRoot
+                    if(-not (Test-RecoveryPathEqual $pinnedRoot $runRoot)){
+                        $handover=Invoke-ServiceSupervisionHandover -RequestedRoot $runRoot -PinnedRoot $pinnedRoot -Options @{
+                            IntervalMinutes=$IntervalMinutes
+                            WaitForVolumeSeconds=$WaitForVolumeSeconds
+                            CooldownSeconds=$CooldownSeconds
+                            MaxCooldownSeconds=$MaxCooldownSeconds
+                            StartupLockTimeoutMilliseconds=$StartupLockTimeoutMilliseconds
+                            ProbationSeconds=$ProbationSeconds
+                            Scheduled=$Scheduled.IsPresent
+                        }
+                        $runStopwatch.Stop()
+                        if([int]$handover.ExitCode -eq 0){return}
+                        exit ([int]$handover.ExitCode)
+                    }
+                }
+                $result=Invoke-ServiceSupervision -DeploymentRoot $DeploymentRoot -WaitForVolumeSeconds $WaitForVolumeSeconds -CooldownSeconds $CooldownSeconds -MaxCooldownSeconds $MaxCooldownSeconds -StartupLockTimeoutMilliseconds $StartupLockTimeoutMilliseconds -ProbationSeconds $ProbationSeconds
+                $runStatus=[string]$result.Status
+                if($result.Status -eq 'Degraded'){$runExitCode=1}else{$runExitCode=0}
+                $parts=@()
+                foreach($service in @($result.Services)){
+                    $detail=[string]$service.Status
+                    if($null -ne $service.ProcessId){$detail+=' (PID '+[int]$service.ProcessId+')'}
+                    if($service.Status -eq 'Failed'){$detail+=': '+[string]$service.Error}
+                    $parts+=([string]$service.Name+'='+$detail)
+                }
+                Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
             }
-            Write-Output ("Service supervision "+$result.Status+": "+($parts -join ', '))
         }catch{
             $runStatus='Error'
             $runExitCode=1

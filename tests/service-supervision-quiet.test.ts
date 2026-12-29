@@ -2121,6 +2121,63 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   }
 });
 
+test("pause is checked before pinned resolution and the resolver hashes nothing", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 4);
+  try {
+    const root = pinDeployment(fixture);
+    const resolverScript = `${driverPrefix()}
+$hashed=$false
+$adapters=@{ GetDeploymentPathState={ param($rootPath,$relativePath,$isFile,$hash)
+  if($hash){ $script:hashed=$true; throw 'hashed pinned file' }
+  return (Get-ServiceSupervisionNativePathState -DeploymentRoot $rootPath -RelativePath $relativePath -IsFile ([bool]$isFile) -Hash ([bool]$hash))
+}.GetNewClosure() }
+$resolved=''; $errorText='none'
+try{ $resolved=Resolve-ServiceSupervisionPinnedRoot -DeploymentRoot ${psQuote(root)} -Adapters $adapters }catch{ $errorText=[string]$_.Exception.Message }
+$out=[ordered]@{ resolved=$resolved; errorText=$errorText; hashed=[bool]$script:hashed }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))
+`;
+    const resolver = runPowerShellJson<{ resolved: string; errorText: string; hashed: boolean }>(resolverScript);
+    assert.equal(resolver.errorText, "none", resolver.errorText);
+    assert.equal(resolver.resolved.toLowerCase(), root.toLowerCase());
+    assert.equal(resolver.hashed, false, "pinned root resolution must not hash pinned files");
+
+    writeFileSync(join(fixture.repo, ".runtime", "service-supervision.pause"), "{}");
+    writeFileSync(
+      join(fixture.deploy, "dist", "packages", "core", "f0.js"),
+      "module.exports = 'tampered after pin';\n",
+    );
+    const pwsh = join(toolsRoot, "pwsh", "pwsh.exe");
+    const run = spawnSync(
+      pwsh,
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        supervisorPath,
+        "-Run",
+        "-DeploymentRoot",
+        fixture.deploy,
+      ],
+      { encoding: "utf8", timeout: 60000, windowsHide: true },
+    );
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /Service supervision Paused:/);
+    const lastRun = JSON.parse(readFileSync(join(fixture.repo, ".runtime", "service-supervision.last-run.json"), "utf8")) as {
+      status: string;
+      exitCode: number;
+    };
+    assert.equal(lastRun.status, "Paused");
+    assert.equal(lastRun.exitCode, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("changed pinned file is fully re-verified and a dead service is not started", { skip: !isWindows }, () => {
   const toolsRoot = findToolsRoot();
   assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
