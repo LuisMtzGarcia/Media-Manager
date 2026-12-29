@@ -593,6 +593,10 @@ function fakeDiscoveryState(
     activeTitles?: number;
     sharedBudget?: number;
     budgetAfter?: number;
+    searchAttempt?: number;
+    intakeAttempts?: number;
+    pendingFirstAttempts?: number;
+    pendingIntakes?: number;
   } = {},
 ) {
   const calls: { sql: string; params?: unknown[] }[] = [];
@@ -609,8 +613,22 @@ function fakeDiscoveryState(
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
     if (sql.startsWith("select pg_advisory_xact_lock")) return { rowCount: 1, rows: [{}] };
+    if (sql.startsWith("select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0"))
+      return { rowCount: 1, rows: [{ n: options.pendingFirstAttempts ?? 0 }] };
+    if (sql.startsWith("select count(*)::int as n from comic_intakes"))
+      return { rowCount: 1, rows: [{ n: options.pendingIntakes ?? 0 }] };
     if (sql.startsWith("select count(*)::int as n from searches"))
       return { rowCount: 1, rows: [{ n: options.activeTitles ?? 1 }] };
+    if (sql.startsWith("select attempt from searches where request=$1"))
+      return { rowCount: 1, rows: [{ attempt: options.searchAttempt ?? 0 }] };
+    if (sql.startsWith("select attempts from comic_intakes where id=$1"))
+      return { rowCount: 1, rows: [{ attempts: options.intakeAttempts ?? 1 }] };
+    if (sql.startsWith("select l.provider,l.name,l.year,l.ref from comic_intake_listings"))
+      return { rowCount: 0, rows: [] };
+    if (sql.startsWith("select d.provider,d.name,d.year,d.ref from comic_intake_discoveries"))
+      return { rowCount: 0, rows: [] };
+    if (sql.startsWith("select key from discoveries where request=$1 and rejected"))
+      return { rowCount: 0, rows: [] };
     if (sql.startsWith("select searched, general_done from discovery_unit_progress")) {
       const row = progress.get(String(params[0]));
       return row
@@ -1792,19 +1810,42 @@ test("comic unit queries rotate by units actually searched", () => {
   );
 });
 
-test("GetComics daily budget is shared fairly across waiting titles", async () => {
-  const mock = fakeDiscoveryState({ activeTitles: 17 });
+test("new search gets a full first attempt while stale retries cannot spend its reserve", async () => {
+  const mock = fakeDiscoveryState({ activeTitles: 22 });
   const d = new Discovery(mock.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
-  for (let index = 0; index < 5; index++)
+  for (let index = 0; index < 30; index++)
     await d.fetchPage("fair-request", "getcomics-rss", `https://getcomics.org/?s=fair${index}`, () => []);
   await assert.rejects(
     d.fetchPage("fair-request", "getcomics-rss", "https://getcomics.org/?s=over", () => []),
     /BUDGET/,
   );
   const budgets = mock.calls.filter((call) => call.sql.startsWith("insert into acquisition_budget"));
-  assert.equal(budgets.length, 6);
-  assert.ok(budgets.every((call) => call.params?.[2] === 5));
-  assert.ok(mock.calls.some((call) => call.sql.startsWith("insert into discovery_shared_budget")));
+  assert.equal(budgets.length, 31);
+  assert.ok(budgets.every((call) => call.params?.[2] === 30));
+  const shared = mock.calls.filter((call) =>
+    call.sql.startsWith("insert into discovery_shared_budget"),
+  );
+  assert.ok(shared.length > 0);
+  assert.ok(shared.every((call) => call.params?.[1] === 90));
+
+  const old = fakeDiscoveryState({
+    activeTitles: 22,
+    searchAttempt: 1,
+    pendingFirstAttempts: 1,
+  });
+  const stale = new Discovery(old.state as never, (async () => new Response("[]", { status: 200 })) as typeof fetch);
+  for (let index = 0; index < 4; index++)
+    await stale.fetchPage("stale-request", "getcomics-rss", `https://getcomics.org/?s=stale${index}`, () => []);
+  await assert.rejects(
+    stale.fetchPage("stale-request", "getcomics-rss", "https://getcomics.org/?s=stale-over", () => []),
+    /BUDGET/,
+  );
+  const staleBudgets = old.calls.filter((call) => call.sql.startsWith("insert into acquisition_budget"));
+  assert.ok(staleBudgets.every((call) => call.params?.[2] === 4));
+  const staleShared = old.calls.filter((call) =>
+    call.sql.startsWith("insert into discovery_shared_budget"),
+  );
+  assert.ok(staleShared.every((call) => call.params?.[1] === 60));
 });
 
 test("limited comic pass does not skip unsearched units on the next pass", async () => {

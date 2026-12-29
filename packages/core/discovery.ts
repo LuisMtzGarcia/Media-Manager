@@ -12,6 +12,7 @@ import {
   mangaUnitQueries,
   missingUnitNumbers,
   queries,
+  fingerprint,
   type Hit,
   type Target,
   type Verdict,
@@ -21,6 +22,12 @@ import { log } from "./log";
 
 export const GETCOMICS_DAILY_BUDGET = 90;
 export const NYAA_DAILY_BUDGET = 90;
+export const SEARCH_FIRST_ATTEMPT_BUDGET = 30;
+export const COMIC_INTAKE_LOOKUP_LIMIT = 8;
+export const FIRST_ATTEMPT_RESERVE = Math.max(
+  SEARCH_FIRST_ATTEMPT_BUDGET,
+  COMIC_INTAKE_LOOKUP_LIMIT,
+);
 const GETCOMICS_QUERY_LIMIT = 12;
 const DAILY_BUDGETS: Record<string, { env: string; value: number }> = {
   getcomics: { env: "GETCOMICS_BUDGET", value: GETCOMICS_DAILY_BUDGET },
@@ -287,12 +294,25 @@ export class Discovery {
       if (state.rowCount) throw Error("COOLDOWN");
       const daily = discoveryDailyBudget(host);
       let limit = daily;
-      if (typeof request !== "object") {
+      let firstAttempt = true;
+      if (typeof request === "object") {
+        const row = (
+          await client.query("select attempts from comic_intakes where id=$1", [
+            request.comicIntake,
+          ])
+        ).rows[0] as { attempts?: number } | undefined;
+        firstAttempt = !row || Number(row.attempts ?? 1) <= 1;
+      } else {
         const active = await client.query(
           "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now()",
         );
         const titles = Math.max(1, Number(active.rows[0]?.n ?? 1));
-        limit = Math.max(1, Math.floor(daily / titles));
+        const share = Math.max(1, Math.floor(daily / titles));
+        const row = (
+          await client.query("select attempt from searches where request=$1", [request])
+        ).rows[0] as { attempt?: number } | undefined;
+        firstAttempt = !row || Number(row.attempt ?? 0) === 0;
+        limit = firstAttempt ? Math.max(SEARCH_FIRST_ATTEMPT_BUDGET, share) : share;
       }
       const quota =
         typeof request === "object"
@@ -305,9 +325,31 @@ export class Discovery {
               [host, request, limit],
             );
       if (!quota.rowCount) throw Error("BUDGET");
+      // Leave room for new requests' full first attempts: old daily retries can
+      // never spend the reserve, while a new request may use the whole daily
+      // limit when the shared budget still has room.
+      const pendingSearch = Number(
+        (
+          await client.query(
+            "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now() and attempt=0",
+          )
+        ).rows[0]?.n ?? 0,
+      );
+      const pendingIntake = Number(
+        (
+          await client.query(
+            "select count(*)::int as n from comic_intakes where (state='pending' or state='running') and expires>now() and attempts<=1",
+          )
+        ).rows[0]?.n ?? 0,
+      );
+      const pendingNeed =
+        pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET +
+        pendingIntake * COMIC_INTAKE_LOOKUP_LIMIT;
+      const reserveForNew = Math.min(daily, Math.max(FIRST_ATTEMPT_RESERVE, pendingNeed));
+      const sharedLimit = firstAttempt ? daily : Math.max(0, daily - reserveForNew);
       const shared = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
-        [host, daily],
+        [host, sharedLimit],
       );
       if (!shared.rowCount) throw Error("BUDGET");
       return (
@@ -432,6 +474,10 @@ export class Discovery {
         await response.body?.cancel().catch(() => undefined);
         throw Error(response.status === 403 ? "ACCESS_REQUIRED" : "RATE_LIMIT");
       }
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        throw Error("NOT_FOUND");
+      }
       const text = (await bounded(response, 4 * 1024 ** 2)).toString();
       if (/<title>\s*(?:just a moment|access denied|attention required)/i.test(text)) {
         retry = 3600;
@@ -548,6 +594,34 @@ export class Discovery {
     }
     return { ...hit, mirrors: [...mirrors].sort().slice(0, 20) };
   }
+  private async rejectedKeys(request: string): Promise<Set<string>> {
+    const rows = await this.state.pool.query(
+      "select key from discoveries where request=$1 and rejected",
+      [request],
+    );
+    return new Set(rows.rows.map((row: { key: unknown }) => String(row.key)));
+  }
+  private async intakeListings(request: string, rejected: Set<string>): Promise<Hit[]> {
+    const rows = await this.state.pool.query(
+      "select l.provider,l.name,l.year,l.ref from comic_intake_listings l join comic_intakes i on i.id=l.intake_id where i.request=$1 order by l.idx",
+      [request],
+    );
+    const list = rows.rowCount
+      ? rows.rows
+      : (
+          await this.state.pool.query(
+            "select d.provider,d.name,d.year,d.ref from comic_intake_discoveries d join comic_intakes i on i.id=d.intake_id where i.request=$1",
+            [request],
+          )
+        ).rows;
+    return list
+      .map((row: { provider: string; name: string; year?: number; ref: string }) => ({
+        provider: row.provider,
+        ref: row.ref,
+        name: row.name,
+      }))
+      .filter((hit: Hit) => !rejected.has(fingerprint(hit)));
+  }
   async collect(
     request: string,
     target: Target & { attempt?: number },
@@ -556,6 +630,16 @@ export class Discovery {
     const hits: Hit[] = [],
       notes: string[] = [];
     const kind = target.data.kind;
+    let seededListings: Hit[] | undefined;
+    let rejected = new Set<string>();
+    if (typeof request === "string" && kind === "comic") {
+      rejected = await this.rejectedKeys(request);
+      const seeded = await this.intakeListings(request, rejected);
+      if (seeded.length) {
+        seededListings = seeded;
+        hits.push(...seeded);
+      }
+    }
     const site =
       kind === "comic" ? "getcomics" : kind === "manga" || kind.startsWith("anime") ? "nyaa" : null;
     const cat = kind === "manga" ? "3_1" : "1_2";
@@ -743,98 +827,101 @@ export class Discovery {
           anthologySet.size > 0
             ? [...anthologyNames, ...baseNames.filter((q) => !anthologySet.has(q))]
             : baseNames;
-        let generalListingCount = 0;
-        let unitListingCount = 0;
-        let anthologyListingCount = 0;
-        const queryListingCounts = new Map<string, number>();
-        listing: for (const q of listingNames) {
-          await check();
-          const anthology = anthologySet.has(q);
-          const unit = !anthology && unitSet.has(q);
-          if (unit) {
-            if (unitListingCount >= unitListingLimit) continue;
-          } else if (anthology) {
-            if (anthologyListingCount >= anthologyListingLimit) continue;
-          } else if (generalListingCount >= generalListingLimit) continue;
-          let first: Hit[] | undefined;
-          for (const feed of unit ? [true] : [true, false]) {
-            const method = site + (feed ? "-rss" : "-html");
-            try {
-              for (let p = 1; p <= 3; p++) {
-                if (unit) {
-                  if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
-                  unitListingCount++;
-                } else if (anthology) {
-                  const used = queryListingCounts.get(q) ?? 0;
-                  if (
-                    used >= anthologyQueryListingLimit ||
-                    anthologyListingCount >= anthologyListingLimit
-                  )
-                    break;
-                  queryListingCounts.set(q, used + 1);
-                  anthologyListingCount++;
-                } else {
-                  if (generalListingCount >= generalListingLimit) break;
-                  generalListingCount++;
+        if (!seededListings) {
+          let generalListingCount = 0;
+          let unitListingCount = 0;
+          let anthologyListingCount = 0;
+          const queryListingCounts = new Map<string, number>();
+          listing: for (const q of listingNames) {
+            await check();
+            const anthology = anthologySet.has(q);
+            const unit = !anthology && unitSet.has(q);
+            if (unit) {
+              if (unitListingCount >= unitListingLimit) continue;
+            } else if (anthology) {
+              if (anthologyListingCount >= anthologyListingLimit) continue;
+            } else if (generalListingCount >= generalListingLimit) continue;
+            let first: Hit[] | undefined;
+            for (const feed of unit ? [true] : [true, false]) {
+              const method = site + (feed ? "-rss" : "-html");
+              try {
+                for (let p = 1; p <= 3; p++) {
+                  if (unit) {
+                    if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
+                    unitListingCount++;
+                  } else if (anthology) {
+                    const used = queryListingCounts.get(q) ?? 0;
+                    if (
+                      used >= anthologyQueryListingLimit ||
+                      anthologyListingCount >= anthologyListingLimit
+                    )
+                      break;
+                    queryListingCounts.set(q, used + 1);
+                    anthologyListingCount++;
+                  } else {
+                    if (generalListingCount >= generalListingLimit) break;
+                    generalListingCount++;
+                  }
+                  const url = searchUrl(site, q, cat, feed, p);
+                  const rows = await this.fetchPage(request, method, url, (s) =>
+                    feed ? rss(site, s, cat) : html(site, s),
+                  );
+                  if (unit) {
+                    const unitNumber = Number(q.split(/\s+/).at(-1));
+                    if (Number.isSafeInteger(unitNumber) && unitNumber > 0)
+                      searchedThisPass.add(unitNumber);
+                  } else if (!anthology) generalSucceeded = true;
+                  record(method, q, String(rows.length));
+                  if (!rows.length) break;
+                  const fresh = rows.filter(
+                    (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
+                  );
+                  hits.push(...fresh);
+                  first = rows;
+                  empty = false;
+                  if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
+                  await check();
                 }
-                const url = searchUrl(site, q, cat, feed, p);
-                const rows = await this.fetchPage(request, method, url, (s) =>
-                  feed ? rss(site, s, cat) : html(site, s),
-                );
-                if (unit) {
-                  const unitNumber = Number(q.split(/\s+/).at(-1));
-                  if (Number.isSafeInteger(unitNumber) && unitNumber > 0)
-                    searchedThisPass.add(unitNumber);
-                } else if (!anthology) generalSucceeded = true;
-                record(method, q, String(rows.length));
-                if (!rows.length) break;
-                const fresh = rows.filter(
-                  (r) => !hits.some((h) => h.provider === r.provider && h.ref === r.ref),
-                );
-                hits.push(...fresh);
-                first = rows;
-                empty = false;
-                if (!fresh.length || rows.length < (site === "nyaa" ? 75 : feed ? 10 : 12)) break;
-                await check();
-              }
-            } catch (e) {
-              record(method, q, failure(e));
-              if (
-                ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
-                  failure(e),
+              } catch (e) {
+                record(method, q, failure(e));
+                if (
+                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
+                    failure(e),
+                  )
                 )
-              )
-                break listing;
+                  break listing;
+              }
+              if (first?.length) break;
             }
-            if (first?.length) break;
           }
-        }
-        if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
-          const merged = new Set(progress?.searched ?? []);
-          for (const unit of searchedThisPass) merged.add(unit);
-          const missing = missingUnitNumbers(target, kind);
-          const allCovered =
-            missing.length > 0 && missing.every((unit) => merged.has(unit));
-          const searched = allCovered ? [] : [...merged].sort((a, b) => a - b);
-          const generalDone = progress?.generalDone === true || generalSucceeded;
-          await this.state.pool.query(
-            "insert into discovery_unit_progress(request,searched,general_done,updated) values($1,$2,$3,now()) on conflict(request) do update set searched=excluded.searched,general_done=excluded.general_done,updated=now()",
-            [request, searched, generalDone],
-          );
-        }
-        if (empty) {
-          await check();
-          try {
-            const control = await this.fetchPage(
-              request,
-              site + "-rss",
-              searchUrl(site, kind === "comic" ? "Batman" : "One Piece", cat),
-              (s) => rss(site, s, cat),
+          if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
+            const merged = new Set(progress?.searched ?? []);
+            for (const unit of searchedThisPass) merged.add(unit);
+            const missing = missingUnitNumbers(target, kind);
+            const allCovered =
+              missing.length > 0 && missing.every((unit) => merged.has(unit));
+            const searched = allCovered ? [] : [...merged].sort((a, b) => a - b);
+            const generalDone = progress?.generalDone === true || generalSucceeded;
+            await this.state.pool.query(
+              "insert into discovery_unit_progress(request,searched,general_done,updated) values($1,$2,$3,now()) on conflict(request) do update set searched=excluded.searched,general_done=excluded.general_done,updated=now()",
+              [request, searched, generalDone],
             );
-            if (!control.length) record(site, "control", "EMPTY_CONTROL");
-          } catch (e) {
-            record(site, "control", failure(e));
           }
+          if (empty) {
+            await check();
+            try {
+              const control = await this.fetchPage(
+                request,
+                site + "-rss",
+                searchUrl(site, kind === "comic" ? "Batman" : "One Piece", cat),
+                (s) => rss(site, s, cat),
+              );
+              if (!control.length) record(site, "control", "EMPTY_CONTROL");
+            } catch (e) {
+              record(site, "control", failure(e));
+            }
+          }
+
         }
         const persistedDetail = await this.storedDetails(request);
         const persistedKey = (hit: Hit) => hit.provider + "\u0000" + hit.ref;
@@ -853,7 +940,7 @@ export class Discovery {
           };
         }
         const ranked = decide(target, hits);
-        const accepted = ranked.filter((v) => v.outcome !== "reject");
+        const accepted = ranked.filter((v) => v.outcome !== "reject" && !rejected.has(v.key));
         // Anthology titles intentionally lack the series name; keep a bounded
         // share of detail-inspection slots for them so their file lists can be
         // read and validated before any offer is made.
@@ -987,7 +1074,36 @@ export class Discovery {
               mirrors: enriched.mirrors,
             };
           } catch (e) {
-            record(site, "detail", failure(e));
+            const code = failure(e);
+            record(site, "detail", code);
+            if (seededListings) {
+              const index = hits.indexOf(v.hit);
+              if (index >= 0) hits.splice(index, 1);
+              const transient = [
+                "BUDGET",
+                "COOLDOWN",
+                "RATE_LIMIT",
+                "ACCESS_REQUIRED",
+                "PROVIDER_HTTP",
+                "PROVIDER_TIMEOUT",
+                "PROVIDER_DNS",
+                "PROVIDER_TEMPORARY",
+              ].includes(code);
+              if (!transient && typeof request === "string") {
+                const key = fingerprint(v.hit);
+                rejected.add(key);
+                await this.state.pool.query(
+                  "insert into discoveries(request,key,release,decision,priority,attempt,rejected,reject_source) values($1,$2,$3::jsonb,$4::jsonb,0,$5,true,'auto') on conflict(request,key) do update set rejected=true,reject_source='auto',decision=excluded.decision,release=excluded.release",
+                  [
+                    request,
+                    key,
+                    JSON.stringify(v.hit),
+                    JSON.stringify({ outcome: "reject", key, units: [], reasons: [code] }),
+                    Number(target.attempt ?? 0) + 1,
+                  ],
+                );
+              }
+            }
           }
         }
         // Reattach persisted accepted/approved detail files even when the detail
@@ -1011,54 +1127,57 @@ export class Discovery {
       }
     }; // end runSite
     if (!first1337xUsable) await runSite();
-    if (process.env.PROWLARR_KEY && !first1337xUsable) {
-      const indexes = await loadIndexers();
-      const ids = indexes.filter(
-        (i) => !/^nyaa\.si$/i.test(i.name) || (site === "nyaa" && !hits.length),
-      );
-      const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
-      if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
-      await searchProwlarr(first1337xAttempted ? ids.filter((i) => !is1337x(i)) : ids, viaNyaa);
-    } else if (!process.env.PROWLARR_KEY) record("prowlarr", "setup", "PROWLARR_CONFIG");
-    if (kind === "movie" || kind === "tv") {
-      for (const url of archiveQueries(target)) {
-        await check();
-        const q = new URL(url).searchParams.get("q") ?? "";
-        try {
-          const rows = await this.fetchPage(request, "archive", url, archiveResults);
-          hits.push(...rows);
-          record("archive", q, String(rows.length));
-        } catch (e) {
-          record("archive", q, failure(e));
-          break;
+    if (!seededListings) {
+      if (process.env.PROWLARR_KEY && !first1337xUsable) {
+        const indexes = await loadIndexers();
+        const ids = indexes.filter(
+          (i) => !/^nyaa\.si$/i.test(i.name) || (site === "nyaa" && !hits.length),
+        );
+        const viaNyaa = ids.some((i) => /^nyaa\.si$/i.test(i.name));
+        if (!ids.length) record("prowlarr", "source list", "NO_ADDITIONAL_INDEXERS");
+        await searchProwlarr(first1337xAttempted ? ids.filter((i) => !is1337x(i)) : ids, viaNyaa);
+      } else if (!process.env.PROWLARR_KEY) record("prowlarr", "setup", "PROWLARR_CONFIG");
+      if (kind === "movie" || kind === "tv") {
+        for (const url of archiveQueries(target)) {
+          await check();
+          const q = new URL(url).searchParams.get("q") ?? "";
+          try {
+            const rows = await this.fetchPage(request, "archive", url, archiveResults);
+            hits.push(...rows);
+            record("archive", q, String(rows.length));
+          } catch (e) {
+            record("archive", q, failure(e));
+            break;
+          }
         }
       }
+      if (process.env.BRAVE_SEARCH_KEY) {
+        for (const q of [
+          ...new Set([
+            site ? "site:" + (site === "nyaa" ? "nyaa.si" : "getcomics.org") + " " + names[0] : names[0],
+            target.data.name + " " + target.data.year + " " + kind,
+          ]),
+        ]) {
+          await check();
+          try {
+            const rows = await this.fetchPage(
+              request,
+              "web",
+              "https://api.search.brave.com/res/v1/web/search?" +
+                new URLSearchParams({ q, count: "10", safesearch: "strict" }),
+              web,
+              { "X-Subscription-Token": process.env.BRAVE_SEARCH_KEY },
+            );
+            hits.push(...rows);
+            record("web", q, String(rows.length));
+          } catch (e) {
+            record("web", q, failure(e));
+            break;
+          }
+        }
+      } else record("web", "setup", "WEB_CONFIG");
+
     }
-    if (process.env.BRAVE_SEARCH_KEY) {
-      for (const q of [
-        ...new Set([
-          site ? "site:" + (site === "nyaa" ? "nyaa.si" : "getcomics.org") + " " + names[0] : names[0],
-          target.data.name + " " + target.data.year + " " + kind,
-        ]),
-      ]) {
-        await check();
-        try {
-          const rows = await this.fetchPage(
-            request,
-            "web",
-            "https://api.search.brave.com/res/v1/web/search?" +
-              new URLSearchParams({ q, count: "10", safesearch: "strict" }),
-            web,
-            { "X-Subscription-Token": process.env.BRAVE_SEARCH_KEY },
-          );
-          hits.push(...rows);
-          record("web", q, String(rows.length));
-        } catch (e) {
-          record("web", q, failure(e));
-          break;
-        }
-      }
-    } else record("web", "setup", "WEB_CONFIG");
     return { hits, notes };
   }
 }

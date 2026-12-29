@@ -781,6 +781,8 @@ class MemoryDB {
         .map((row) => ({ key: row.key }));
       return this.ok(rows);
     }
+    if (lower.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
+      return this.ok([]);
     if (
       lower.startsWith(
         "select s.request id from searches s join requests r on r.id=s.request where s.phase='expired'",
