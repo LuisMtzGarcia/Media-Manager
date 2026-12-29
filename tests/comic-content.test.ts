@@ -249,3 +249,77 @@ test("releaseName volume range refuses a missing last volume and one volume neve
   });
   assert.equal(volumeRun.ok, false);
 });
+
+test("collected sets are used when no complete single-issue run exists", async () => {
+  const omnibusSet = pack({
+    "Y The Last Man Omnibus 1.cbz": issueCbz(1, 30),
+    "Y The Last Man Omnibus 2.cbz": issueCbz(2, 30),
+    "Y The Last Man Omnibus 3.cbz": issueCbz(3, 30),
+  });
+  const omnis = await inspectComicContent(omnibusSet, title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus 1 - 3",
+  });
+  assert.equal(omnis.ok, true, omnis.reason);
+  assert.equal(omnis.mode, "edition");
+  assert.equal(omnis.completeByEdition, true);
+  assert.deepEqual(omnis.volumes, [1, 2, 3]);
+
+  const deluxeSet = pack({
+    "Y The Last Man Deluxe Edition Book 1.cbz": issueCbz(1, 15),
+    "Y The Last Man Deluxe Edition Book 2.cbz": issueCbz(2, 15),
+    "Y The Last Man Deluxe Edition Book 3.cbz": issueCbz(3, 15),
+    "Y The Last Man Deluxe Edition Book 4.cbz": issueCbz(4, 15),
+    "Y The Last Man Deluxe Edition Book 5.cbz": issueCbz(5, 15),
+  });
+  const deluxe = await inspectComicContent(deluxeSet, title, {
+    units: [1, 2, 3, 4, 5],
+    releaseName: "Y - The Last Man - Deluxe Edition Book 1 - 5",
+  });
+  assert.equal(deluxe.ok, true, deluxe.reason);
+  assert.equal(deluxe.mode, "edition");
+  assert.deepEqual(deluxe.volumes, [1, 2, 3, 4, 5]);
+
+  const tpbMembers: Record<string, Buffer> = {};
+  for (let volume = 1; volume <= 10; volume++)
+    tpbMembers[`Y/TPB Vol ${volume}.cbz`] = issueCbz(volume, 90);
+  const tpbSet = pack(tpbMembers);
+  const tpbs = await inspectComicContent(tpbSet, title, {
+    units: Array.from({ length: 60 }, (_, index) => index + 1),
+    releaseName: "Y - The Last Man TPB Vol. 1 - 10",
+  });
+  assert.equal(tpbs.ok, true, tpbs.reason);
+  assert.equal(tpbs.mode, "edition");
+  assert.deepEqual(tpbs.volumes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
+test("a single omnibus with side folders covers and chapters passes", async () => {
+  const archive = pack({
+    "Y The Last Man Omnibus.cbz": issueCbz(1, 45),
+    "Covers/001.jpg": strToU8("cover"),
+    "Extras/001.jpg": strToU8("extra"),
+    "Chapters/001.jpg": strToU8("chapter-side"),
+  });
+  const report = await inspectComicContent(archive, title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus (Fan Made)",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.completeByEdition, true);
+});
+
+test("complete single-issue run ignores collected copies", async () => {
+  const archive = pack({
+    "Y/Y #1.cbz": issueCbz(1, 3),
+    "Y/Y #2.cbz": issueCbz(2, 3),
+    "Y/Y #3.cbz": issueCbz(3, 3),
+    "Y/Y TPB Vol 1.cbz": issueCbz(1, 20),
+    "Y/Y Deluxe Edition Book 1.cbz": issueCbz(1, 20),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "issues");
+  assert.deepEqual(report.issues, [1, 2, 3]);
+  assert.equal(report.pages, 9);
+});

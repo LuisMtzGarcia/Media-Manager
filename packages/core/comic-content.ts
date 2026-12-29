@@ -280,8 +280,12 @@ function infoMatchesTitle(title: Title, info: BookInfo | undefined) {
   return aliases.includes(normalized) || titleMatches(title, series);
 }
 
+const SIDE_RE =
+  /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|art\s*book|scans?|metadata|chapters?)\b/i;
 const EXTRA_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|extras?|bonus|cover\s*gallery|gallery|variant|deluxe|hardcover|collection)\b/i;
+  /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
+const COLLECTED_RE =
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
 const VOLUME_RE = /\b(?:vol(?:ume)?|book|v)\.?\s*#?0*(\d{1,4})(?!\d)/i;
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
@@ -377,7 +381,8 @@ function parseVolumeNumber(name: string): number | undefined {
 }
 
 function isExtraName(name: string) {
-  return EXTRA_RE.test(leafSegment(name));
+  const leaf = leafSegment(name);
+  return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
 async function analyzeArchive(
@@ -524,6 +529,7 @@ export async function inspectComicContent(
   // issues are requested it is judged as an edition/omnibus.
   if (candidates.length === 1) {
     const candidate = candidates[0]!;
+    if (candidate.path && isExtraName(candidate.path)) return reject("no requested issues", "issues");
     const info = candidate.info;
     const titleOk = infoMatchesTitle(title, info);
     if (titleOk === false) return reject("different work", wanted.length > 1 ? "edition" : "single");
@@ -572,7 +578,7 @@ export async function inspectComicContent(
       completeByEdition: true,
       issues: wanted,
       pages: candidate.pages,
-      candidates: [],
+      candidates: candidate.path ? [{ unit: 1, path: candidate.path, pages: candidate.pages }] : [],
       volumes: [1],
     };
   }
@@ -594,12 +600,12 @@ export async function inspectComicContent(
     const infoTitle = infoMatchesTitle(title, info);
     if (infoTitle === false) return reject("different work", "issues");
     const leaf = stripExt(leafSegment(name));
-    if (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf)) {
+    const collectedMarker = COLLECTED_RE.test(leaf);
+    const numberedVolume = VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf);
+    if (collectedMarker || numberedVolume) {
       const volume = parseVolumeNumber(name);
-      if (volume !== undefined) {
-        classified.push({ kind: "volume", candidate, volume });
-        continue;
-      }
+      classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
+      continue;
     }
     if (info && infoTitle === true && Number.isSafeInteger(info.Number) && info.Number > 0) {
       classified.push({ kind: "issue", candidate, unit: info.Number, path: candidate.path });
@@ -610,63 +616,121 @@ export async function inspectComicContent(
       classified.push({ kind: "issue", candidate, unit: issue, path: candidate.path });
       continue;
     }
-    const volume = parseVolumeNumber(name);
-    if (volume !== undefined) {
-      classified.push({ kind: "volume", candidate, volume });
-      continue;
-    }
     classified.push({ kind: "unknown", candidate });
   }
 
   const issueEntries = classified.filter(
     (entry): entry is Extract<Classified, { kind: "issue" }> => entry.kind === "issue",
   );
+  const requiredIssues = editionRange([
+    ...wanted,
+    ...(declared.issueRange
+      ? Array.from(
+          { length: declared.issueRange[1] - declared.issueRange[0] + 1 },
+          (_, index) => declared.issueRange![0] + index,
+        )
+      : []),
+  ]);
+  let missingIssues: string | undefined;
   if (issueEntries.length) {
     const byUnit = new Map<number, Extract<Classified, { kind: "issue" }>>();
     for (const entry of issueEntries) {
       if (!byUnit.has(entry.unit)) byUnit.set(entry.unit, entry);
     }
-    const missing = wanted.filter((unit) => !byUnit.has(unit));
-    if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
-    const tiny = wanted.find(
-      (unit) => (byUnit.get(unit)?.candidate.pages ?? 0) < COMIC_CONTENT_MIN_ISSUE_PAGES,
-    );
-    if (tiny !== undefined) return reject("tiny page count", "issues");
-    const selected = wanted.map((unit) => {
-      const entry = byUnit.get(unit)!;
-      return { unit, path: entry.path, pages: entry.candidate.pages };
-    });
-    return {
-      ok: true,
-      mode: "issues",
-      completeByEdition: false,
-      issues: wanted,
-      pages: selected.reduce((sum, entry) => sum + entry.pages, 0),
-      candidates: selected,
-    };
+    const missing = requiredIssues.filter((unit) => !byUnit.has(unit));
+    if (!missing.length) {
+      const tiny = requiredIssues.find(
+        (unit) => (byUnit.get(unit)?.candidate.pages ?? 0) < COMIC_CONTENT_MIN_ISSUE_PAGES,
+      );
+      if (tiny !== undefined) return reject("tiny page count", "issues");
+      const selected = requiredIssues.map((unit) => {
+        const entry = byUnit.get(unit)!;
+        return { unit, path: entry.path, pages: entry.candidate.pages };
+      });
+      return {
+        ok: true,
+        mode: "issues",
+        completeByEdition: false,
+        issues: requiredIssues,
+        pages: selected.reduce((sum, entry) => sum + entry.pages, 0),
+        candidates: selected,
+      };
+    }
+    missingIssues = "missing issues " + missing.join(", ");
   }
 
   const volumeEntries = classified.filter(
     (entry): entry is Extract<Classified, { kind: "volume" }> => entry.kind === "volume",
   );
   if (volumeEntries.length) {
-    const volumes = [...new Set(volumeEntries.map((entry) => entry.volume))].sort((a, b) => a - b);
-    const maximum = volumes[volumes.length - 1]!;
-    const missingVolumes: number[] = [];
-    const expectedLast = declared.volumeRange?.[1] ?? maximum;
+    const ordered = [...volumeEntries].sort(
+      (left, right) =>
+        left.volume - right.volume ||
+        left.candidate.path.localeCompare(right.candidate.path, "en", { numeric: true }),
+    );
+    let assigned: { volume: number; candidate: Candidate }[];
+    if (ordered.some((entry) => entry.volume === 0)) {
+      const wholeRunSingle =
+        ordered.length === 1 &&
+        /\b(?:omnibus|compendium|collection|complete)\b/i.test(
+          stripExt(leafSegment(ordered[0]!.candidate.path)),
+        );
+      const declaredCount = declared.volumeRange
+        ? declared.volumeRange[1] - declared.volumeRange[0] + 1
+        : undefined;
+      const expectedCount = declaredCount ?? (ordered.length === wanted.length ? wanted.length : undefined);
+      if (wholeRunSingle) {
+        assigned = [{ volume: declared.volumeRange?.[0] ?? 1, candidate: ordered[0]!.candidate }];
+      } else if (expectedCount === undefined || ordered.length !== expectedCount) {
+        return reject(
+          "cannot tell volumes apart: found " + ordered.length + " collected files",
+          "edition",
+        );
+      } else {
+        const start = declared.volumeRange?.[0] ?? 1;
+        assigned = ordered.map((entry, index) => ({
+          volume: start + index,
+          candidate: entry.candidate,
+        }));
+      }
+    } else {
+      const seen = new Set<number>();
+      for (const entry of ordered) {
+        if (seen.has(entry.volume))
+          return reject("duplicate volume " + entry.volume, "edition");
+        seen.add(entry.volume);
+      }
+      assigned = ordered.map((entry) => ({ volume: entry.volume, candidate: entry.candidate }));
+    }
+    assigned.sort((left, right) => left.volume - right.volume);
+    const volumes = assigned.map((entry) => entry.volume);
+    if (assigned.length === 1 && wanted.length > 1) {
+      const leaf = stripExt(leafSegment(assigned[0]!.candidate.path));
+      const wholeRun = /\b(?:omnibus|compendium|collection|complete)\b/i.test(leaf);
+      const expectedFirst = declared.volumeRange?.[0] ?? 1;
+      const expectedLast = declared.volumeRange?.[1] ?? (wholeRun ? assigned[0]!.volume : wanted.length);
+      const missing: number[] = [];
+      for (let volume = expectedFirst; volume <= expectedLast; volume++)
+        if (volume !== assigned[0]!.volume) missing.push(volume);
+      if (missing.length)
+        return reject("missing volume " + missing.join(", "), "edition");
+      if (!wholeRun) return reject("one volume cannot cover a run", "edition");
+    }
     const expectedFirst = declared.volumeRange?.[0] ?? 1;
+    const expectedLast = declared.volumeRange?.[1] ?? volumes[volumes.length - 1]!;
+    const missingVolumes: number[] = [];
     for (let volume = expectedFirst; volume <= expectedLast; volume++) {
       if (!volumes.includes(volume)) missingVolumes.push(volume);
     }
     if (missingVolumes.length)
       return reject("missing volume " + missingVolumes.join(", "), "edition");
     if (
-      volumeEntries.some(
+      assigned.some(
         (entry) => entry.candidate.pages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE,
       )
     )
       return reject("tiny page count", "edition");
-    const totalPages = volumeEntries.reduce((sum, entry) => sum + entry.candidate.pages, 0);
+    const totalPages = assigned.reduce((sum, entry) => sum + entry.candidate.pages, 0);
     if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
       return reject("tiny page count", "edition");
     return {
@@ -675,10 +739,16 @@ export async function inspectComicContent(
       completeByEdition: true,
       issues: wanted,
       pages: totalPages,
-      candidates: [],
+      candidates: assigned.map((entry) => ({
+        unit: entry.volume,
+        path: entry.candidate.path,
+        pages: entry.candidate.pages,
+      })),
       volumes,
     };
   }
+
+  if (missingIssues) return reject(missingIssues, "issues");
 
   const unknowns = classified.filter(
     (entry): entry is Extract<Classified, { kind: "unknown" }> => entry.kind === "unknown",
@@ -716,7 +786,11 @@ export async function extractComicContentPages(
   report: ComicContentReport,
   _options: { processingDir?: string } = {},
 ): Promise<{ unit: number; pages: { name: string; bytes: Buffer }[] }[]> {
-  if (!report.ok || report.mode !== "issues" || !report.candidates.length)
+  if (
+    !report.ok ||
+    (report.mode !== "issues" && !(report.mode === "edition" && report.completeByEdition)) ||
+    !report.candidates.length
+  )
     throw Error("BAD_MANIFEST");
   const limits = bookLimits(data.length);
   const result: { unit: number; pages: { name: string; bytes: Buffer }[] }[] = [];

@@ -2422,7 +2422,7 @@ export class BookAcquisition {
             comicContentCode(report, report.mode === "single") ?? "CONTENT_MISMATCH",
           );
         }
-        if (report.mode === "issues") {
+        if (report.mode === "issues" || (report.mode === "edition" && report.candidates.length)) {
           const extracted = await extractComicContentPages(input, report, { processingDir });
           normalized = await comicPackBook(title, number, extracted);
         } else {
