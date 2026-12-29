@@ -203,24 +203,35 @@ export function queries(target: Target) {
   const original = t.name.replace(/\s+/g, " ").trim();
   const variant = t.kind === "movie" ? movieTitleVariant(t.name) : "";
   const stripped = variant && variant !== original ? variant : "";
-  const list = [
-    ...(edition ? [[t.name, edition], ...aliases.map((a) => [a, edition])] : []),
-    ...suffix
-      .slice(0, 3)
-      .flatMap((x, index) =>
-        index === 0 && stripped
-          ? [
-              [t.name, x],
-              [stripped, x],
-            ]
-          : [[t.name, x]],
-      ),
-    ...aliases.map((a) => [a, ""]),
-    ...suffix.slice(3).map((x) => [t.name, x]),
-    ...aliases.map((a) => [a, suffix[0]]),
-    ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
-    ...comicUnitQueries(target).map((query): [string, string] => [query, ""]),
-  ];
+  const list =
+    t.kind === "manga"
+      ? [
+          [t.name, ""],
+          ...aliases.map((a) => [a, ""]),
+          ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
+          ...suffix
+            .filter((x) => x && x !== "v" + p)
+            .map((x) => [t.name, x]),
+          ...aliases.map((a) => [a, suffix[0] ?? ""]),
+        ]
+      : [
+          ...(edition ? [[t.name, edition], ...aliases.map((a) => [a, edition])] : []),
+          ...suffix
+            .slice(0, 3)
+            .flatMap((x, index) =>
+              index === 0 && stripped
+                ? [
+                    [t.name, x],
+                    [stripped, x],
+                  ]
+                : [[t.name, x]],
+            ),
+          ...aliases.map((a) => [a, ""]),
+          ...suffix.slice(3).map((x) => [t.name, x]),
+          ...aliases.map((a) => [a, suffix[0]]),
+          ...mangaUnitQueries(target).map((query): [string, string] => [query, ""]),
+          ...comicUnitQueries(target).map((query): [string, string] => [query, ""]),
+        ];
   return [...new Set(list.map(([a, b]) => (a + " " + b).replace(/\s+/g, " ").trim().slice(0, 160)))];
 }
 export function identity(h: Hit) {

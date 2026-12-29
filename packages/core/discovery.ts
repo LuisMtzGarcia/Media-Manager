@@ -702,7 +702,8 @@ export class Discovery {
       kind === "comic"
         ? [...new Set([...getcomicsQueries(target.data), ...queries(queryTarget)])]
         : queries(queryTarget);
-    const anthologyNames: string[] = kind === "manga" ? mangaAnthologyQueries() : [];
+    const anthologyNames: string[] =
+      kind === "manga" && target.data.finished !== true ? mangaAnthologyQueries() : [];
     const names = kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));

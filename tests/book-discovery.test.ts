@@ -1416,8 +1416,8 @@ test("seeded complete volume pack is inspected and offered for Battle Angel Alit
     assert.ok(detailRequests.includes("/view/1286637"));
     assert.equal(
       detailRequests.filter((path) => /^\/view\/20000\d\d$/.test(path)).length,
-      2,
-      "anthology flood exceeded its reserved detail slots",
+      0,
+      "finished series must never search weekly anthology packs",
     );
     assert.ok(detailRequests.length <= 4, "detail budget exceeded");
     const packHit = result.hits.find(
@@ -1957,8 +1957,7 @@ test("manga title queries run before anthology queries under a tight budget", as
       .filter((href) => new URL(href).pathname === "/")
       .map((href) => new URL(href).searchParams.get("q"));
     assert.ok(queriesSent.length > 0);
-    assert.equal(queriesSent[0], "BLAME! c001");
-    assert.ok(queriesSent.some((q) => q === "BLAME!"));
+    assert.equal(queriesSent[0], "BLAME!");
     assert.ok(!queriesSent.slice(0, 2).some((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q ?? "")));
   } finally {
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
