@@ -110,6 +110,24 @@ test("finished manga whole edition is selected without a chapter map and ranks M
   assert.ok(verdicts.indexOf(masterVerdict) < verdicts.indexOf(tokyopopVerdict));
 });
 
+test("whole edition choice prefers quality before seeders and falls to the next complete edition after a gap", () => {
+  const popularTokyopop = { ...tokyopop, seeds: 999 };
+  const verdicts = decide(target, [popularTokyopop, master]);
+  assert.equal(verdicts[0]?.hit, master);
+  const gapped = { ...master, files: master.files?.filter((file) => !file.includes(" v03 ")) };
+  const gappedVerdicts = decide(target, [gapped, tokyopop]);
+  const gappedMaster = gappedVerdicts.find((entry) => entry.hit === gapped);
+  assert.ok(gappedMaster);
+  assert.equal(
+    bookOffer(target, gapped, bookDecision(target, gappedMaster)),
+    undefined,
+  );
+  const next = gappedVerdicts.find((entry) => entry.hit === tokyopop);
+  assert.ok(next);
+  const nextOffer = bookOffer(target, tokyopop, bookDecision(target, next));
+  assert.equal(nextOffer?.plan.wholeEdition?.volumes, 10);
+});
+
 test("ongoing manga never counts as a whole finished edition", () => {
   const ongoing = { ...title, finished: false, status: "ongoing" as const };
   const ongoingTarget: Target = { ...target, data: ongoing };
