@@ -7286,3 +7286,71 @@ test("comic content matrix: 30 realistic layouts through check, normalize and bi
     });
   }
 });
+
+test("whole-run omnibus split into chapter folders imports in natural order with exact page count", async () => {
+  const title: Title = {
+    id: "comic:y-whole-run",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const ch1 = await jpeg("#111111");
+  const ch2 = await jpeg("#222222");
+  const ch10 = await jpeg("#333333");
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 15; page++) {
+    files[`Chapter 1/${String(page).padStart(3, "0")}.jpg`] = ch1;
+    files[`Chapter 2/${String(page).padStart(3, "0")}.jpg`] = ch2;
+    files[`Chapter 10/${String(page).padStart(3, "0")}.jpg`] = ch10;
+  }
+  const archive = cbz(files);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-omnibus-chapters/",
+    name: "Y: The Last Man #1-3 Omnibus (Fan Made) (2002)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-omnibus.cbz"],
+    bytes: archive.length,
+  };
+  const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+    unit: 1,
+    units: [1, 2, 3],
+  });
+  const stored = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(stored);
+  const http = async () =>
+    new Response(archive as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+    });
+  const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+  await withVirtualFs(stored, async () => {
+    assert.equal(
+      await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      "bound",
+    );
+  });
+  assert.equal(published.length, 1);
+  const normalized = stored.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+  const entries = unzipSync(normalized);
+  const pageNames = Object.keys(entries)
+    .filter((name) => /\.jpg$/i.test(name))
+    .sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
+  assert.equal(pageNames.length, 45);
+  const expected = [...Array(15).fill(ch1), ...Array(15).fill(ch2), ...Array(15).fill(ch10)];
+  assert.deepEqual(
+    pageNames.map((name) => Buffer.from(entries[name]!).equals(Buffer.from(expected[pageNames.indexOf(name)]!))),
+    Array(45).fill(true),
+  );
+  for (let index = 0; index < 45; index++)
+    assert.equal(Buffer.from(entries[pageNames[index]!]!).equals(Buffer.from(expected[index]!)), true);
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.pages, 45);
+});

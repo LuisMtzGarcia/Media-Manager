@@ -465,3 +465,124 @@ test("a collected copy does not replace the real issue one", async () => {
   assert.equal(report.pages, 12);
   assert.equal(report.candidates[0]?.path, "Y #1.cbz");
 });
+
+test("whole-run edition chapter folders are accepted in natural reading order", async () => {
+  const folders: Record<string, Uint8Array> = {};
+  for (const chapter of [1, 2, 10])
+    for (let page = 1; page <= 15; page++)
+      folders[`Chapter ${chapter}/${String(page).padStart(3, "0")}.jpg`] = strToU8(`c${chapter}-${page}`);
+  const report = await inspectComicContent(zip(folders), title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus (Fan Made) (2019)",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.completeByEdition, true);
+  assert.deepEqual(
+    report.candidates.map((entry) => entry.path),
+    ["Chapter 1", "Chapter 2", "Chapter 10"],
+  );
+  assert.equal(report.pages, 45);
+});
+
+test("whole-run edition still refuses explicit issue gaps and missing volumes", async () => {
+  const gap: Record<string, Uint8Array> = {};
+  for (const issue of [1, 2])
+    for (let page = 1; page <= 30; page++)
+      gap[`Y #${issue}/${String(page).padStart(3, "0")}.jpg`] = strToU8("g");
+  const gapReport = await inspectComicContent(zip(gap), title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus (Fan Made)",
+  });
+  assert.equal(gapReport.ok, false);
+  assert.match(gapReport.reason ?? "", /missing issues 3/);
+  const missingVolume = pack({
+    "Y Omnibus 1.cbz": issueCbz(1, 30),
+    "Y Omnibus 3.cbz": issueCbz(3, 30),
+  });
+  const volumeReport = await inspectComicContent(missingVolume, title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus 1 - 3",
+  });
+  assert.equal(volumeReport.ok, false);
+  assert.match(volumeReport.reason ?? "", /missing volume 2/);
+});
+
+test("side folder rule keeps numbered folders and unnamed folders inside whole-run editions", async () => {
+  const marker: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 20; page++) marker[`Chapter 1/${page}.jpg`] = strToU8("a");
+  marker["Chapter 2/001.jpg"] = strToU8("b");
+  marker["Chapter 2/002.jpg"] = strToU8("c");
+  const marked = await inspectComicContent(zip(marker), title, { units: [1, 2] });
+  assert.equal(marked.ok, true, marked.reason);
+  assert.deepEqual(marked.issues, [1, 2]);
+
+  const withInfo: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 20; page++) withInfo[`Y #1/${page}.jpg`] = strToU8("m");
+  withInfo["Pinup/001.jpg"] = strToU8("p");
+  withInfo["Pinup/002.jpg"] = strToU8("q");
+  withInfo["Pinup/ComicInfo.xml"] = info("Y: The Last Man", 2, 2);
+  const infoReport = await inspectComicContent(zip(withInfo), title, { units: [1, 2] });
+  assert.equal(infoReport.ok, true, infoReport.reason);
+  assert.deepEqual(infoReport.issues, [1, 2]);
+
+  const whole: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 20; page++) whole[`Chapter 1/${page}.jpg`] = strToU8("x");
+  for (let page = 1; page <= 20; page++) whole[`Chapter 2/${page}.jpg`] = strToU8("y");
+  for (let page = 1; page <= 5; page++) whole[`Odds/${page}.jpg`] = strToU8("z");
+  const kept = await inspectComicContent(zip(whole), title, {
+    units: [1, 2, 3],
+    releaseName: "Y - The Last Man Omnibus (Fan Made)",
+  });
+  assert.equal(kept.ok, true, kept.reason);
+  assert.equal(kept.pages, 45);
+  assert.deepEqual(
+    kept.candidates.map((entry) => entry.path),
+    ["Chapter 1", "Chapter 2", "Odds"],
+  );
+});
+
+test("duplicate issue copies prefer explicit names, median page count, then the larger copy", async () => {
+  const noOthers = pack({
+    "Y 001.cbz": issueCbz(1, 10),
+    "Y 001 scan.cbz": issueCbz(1, 2),
+  });
+  const larger = await inspectComicContent(noOthers, title, { units: [1] });
+  assert.equal(larger.ok, true, larger.reason);
+  assert.equal(larger.pages, 10);
+  assert.equal(larger.candidates[0]?.path, "Y 001.cbz");
+
+  const median = pack({
+    "Y 001 a.cbz": issueCbz(1, 2),
+    "Y 001 b.cbz": issueCbz(1, 30),
+    "Y #2.cbz": issueCbz(2, 20),
+    "Y #3.cbz": issueCbz(3, 20),
+  });
+  const byMedian = await inspectComicContent(median, title, { units: [1, 2, 3] });
+  assert.equal(byMedian.ok, true, byMedian.reason);
+  assert.equal(byMedian.pages, 70);
+  assert.equal(byMedian.candidates[0]?.path, "Y 001 b.cbz");
+
+  const explicit = pack({
+    "Y #1.cbz": issueCbz(1, 2),
+    "Y 001.cbz": issueCbz(1, 30),
+  });
+  const byExplicit = await inspectComicContent(explicit, title, { units: [1] });
+  assert.equal(byExplicit.ok, true, byExplicit.reason);
+  assert.equal(byExplicit.pages, 2);
+  assert.equal(byExplicit.candidates[0]?.path, "Y #1.cbz");
+});
+
+test("ComicInfo Volume year allows a one-year difference but refuses two or more", async () => {
+  const hawkeye: Title = { id: "comic:hawkeye-vol", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true };
+  const oneYear = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>2</Number><Year>2013</Year><Volume>2013</Volume><PageCount>4</PageCount></ComicInfo>"),
+  });
+  assert.equal((await inspectComicContent(oneYear, hawkeye, { units: [2] })).ok, true);
+  const twoYears = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>2</Number><Year>2013</Year><Volume>2014</Volume><PageCount>4</PageCount></ComicInfo>"),
+  });
+  assert.equal((await inspectComicContent(twoYears, hawkeye, { units: [2] })).ok, false);
+});

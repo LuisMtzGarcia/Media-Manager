@@ -258,7 +258,7 @@ function runConflict(
       Number.isSafeInteger(value) &&
       value >= 1900 &&
       value <= 2099 &&
-      value !== title.year
+      Math.abs(value - title.year) > 1
     )
       return "ComicInfo Volume states another run";
   }
@@ -284,6 +284,65 @@ const COLLECTED_RE =
 const VOLUME_RE = /\b(?:vol(?:ume)?|book|v)\.?\s*#?0*(\d{1,4})(?!\d)/i;
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
+const EXPLICIT_ISSUE_FOLDER_RE =
+  /(?:#\s*0*(\d{1,4})(?!\d)|\bissue\s*#?0*(\d{1,4})(?!\d))/i;
+
+function wholeRunEditionName(releaseName: string | undefined) {
+  return (
+    !!releaseName &&
+    /\b(?:omnibus|compendium|complete|collection|fan[- ]?made(?:\s+edition)?)\b/i.test(
+      releaseName,
+    )
+  );
+}
+
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+};
+
+function naturalOrderKey(path: string) {
+  return path
+    .split("/")
+    .map((segment) =>
+      segment.replace(/\b[a-z]+\b/gi, (word) => {
+        const value = NUMBER_WORDS[word.toLowerCase()];
+        return value === undefined ? word : String(value).padStart(6, "0");
+      }),
+    )
+    .join("/");
+}
+
+function medianOf(values: number[]) {
+  if (!values.length) return undefined;
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2
+    ? sorted[middle]!
+    : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
 
 function stripExt(name: string) {
   return name.replace(/\.(?:cbz|cbr|zip|rar)$/i, "");
@@ -437,8 +496,15 @@ function groupCandidates(
       xmlByParent.get(parent) ??
       (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
     const info = parseInfoBuffer(xml);
+    const folderName = leafSegment(parent || path);
+    const hasStructureMarker =
+      /\d/.test(folderName) ||
+      /#/.test(folderName) ||
+      /\b(?:chapter|ch|part|pt|issue|vol(?:ume)?|book)\b/i.test(folderName);
     const side =
       imageGroups.size > 1 &&
+      !info &&
+      !hasStructureMarker &&
       maxPages >= COMIC_CONTENT_MIN_ISSUE_PAGES &&
       group.pages < maxPages &&
       group.pages <= Math.max(2, Math.floor(maxPages * 0.25));
@@ -593,6 +659,7 @@ export async function inspectComicContent(
 ): Promise<ComicContentReport> {
   const limits = bookLimits(data.length);
   const declared = declaredRanges(options.releaseName);
+  const wholeRun = wholeRunEditionName(options.releaseName);
   const wanted = editionRange(options.units);
   if (!wanted.length)
     return { ok: false, reason: "no requested issues", mode: "single", completeByEdition: false, issues: [], pages: 0, candidates: [] };
@@ -700,7 +767,7 @@ export async function inspectComicContent(
   const classified: Classified[] = [];
   for (const candidate of candidates) {
     const name = candidate.path;
-    if (candidate.side || isExtraName(name)) {
+    if (isExtraName(name) || (candidate.side && !wholeRun)) {
       classified.push({ kind: "extra", candidate });
       continue;
     }
@@ -710,6 +777,7 @@ export async function inspectComicContent(
     const leaf = stripExt(leafSegment(name));
     const issueRange = parseIssueRange(leaf);
     const editionCandidate =
+      wholeRun ||
       !!issueRange ||
       COLLECTED_RE.test(leaf) ||
       (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf));
@@ -755,6 +823,65 @@ export async function inspectComicContent(
         )
       : []),
   ]);
+  if (wholeRun) {
+    const primary = classified.filter((entry) => entry.kind !== "extra");
+    if (primary.length) {
+      const explicitUnits = new Set<number>();
+      for (const entry of primary) {
+        const leaf = stripExt(leafSegment(entry.candidate.path));
+        const match = leaf.match(EXPLICIT_ISSUE_FOLDER_RE);
+        if (!match) continue;
+        const value = Number(match[1] ?? match[2]);
+        if (Number.isSafeInteger(value) && value > 0) explicitUnits.add(value);
+      }
+      if (explicitUnits.size) {
+        const missing = requiredIssues.filter((unit) => !explicitUnits.has(unit));
+        if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
+      }
+      const volumeEntries = classified.filter(
+        (entry): entry is Extract<Classified, { kind: "volume" }> => entry.kind === "volume",
+      );
+      let volumes: number[] = [1];
+      if (volumeEntries.length) {
+        const found = [
+          ...new Set(volumeEntries.map((entry) => entry.volume).filter((volume) => volume > 0)),
+        ].sort((left, right) => left - right);
+        if (found.length) {
+          const expectedFirst = declared.volumeRange?.[0] ?? 1;
+          const expectedLast = declared.volumeRange?.[1] ?? found[found.length - 1]!;
+          const missing: number[] = [];
+          for (let volume = expectedFirst; volume <= expectedLast; volume++)
+            if (!found.includes(volume)) missing.push(volume);
+          if (missing.length)
+            return reject("missing volume " + missing.join(", "), "edition");
+          volumes = found;
+        }
+      }
+      const totalPages = primary.reduce((sum, entry) => sum + entry.candidate.pages, 0);
+      if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
+        return reject("tiny page count", "edition");
+      const ordered = [...primary].sort((left, right) =>
+        naturalOrderKey(left.candidate.path).localeCompare(
+          naturalOrderKey(right.candidate.path),
+          "en",
+          { numeric: true },
+        ),
+      );
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: totalPages,
+        candidates: ordered.map((entry, index) => ({
+          unit: index + 1,
+          path: entry.candidate.path,
+          pages: entry.candidate.pages,
+        })),
+        volumes,
+      };
+    }
+  }
   let missingIssues: string | undefined;
   if (issueEntries.length) {
     const grouped = new Map<number, Extract<Classified, { kind: "issue" }>[]>();
@@ -765,20 +892,37 @@ export async function inspectComicContent(
     }
     const byUnit = new Map<number, Extract<Classified, { kind: "issue" }>>();
     for (const [unit, list] of grouped) {
-      const chosen =
-        list.length === 1
-          ? list[0]!
-          : (() => {
-              const explicit = list.filter((entry) =>
-                EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)),
+      let chosen: Extract<Classified, { kind: "issue" }>;
+      if (list.length === 1) {
+        chosen = list[0]!;
+      } else {
+        const explicit = list.filter((entry) =>
+          EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)),
+        );
+        if (explicit.length === 1) {
+          chosen = explicit[0]!;
+        } else {
+          const pool = explicit.length > 1 ? explicit : list;
+          const otherIssues = [...grouped.entries()]
+            .filter(([other]) => other !== unit)
+            .map(([, entries]) => medianOf(entries.map((entry) => entry.candidate.pages)))
+            .filter((value): value is number => value !== undefined);
+          const median = medianOf(otherIssues);
+          chosen = [...pool].sort((left, right) => {
+            if (median === undefined)
+              return (
+                right.candidate.pages - left.candidate.pages ||
+                left.path.localeCompare(right.path, "en", { numeric: true })
               );
-              if (explicit.length === 1) return explicit[0]!;
-              return [...list].sort(
-                (left, right) =>
-                  left.candidate.pages - right.candidate.pages ||
-                  left.path.localeCompare(right.path, "en", { numeric: true }),
-              )[0]!;
-            })();
+            return (
+              Math.abs(left.candidate.pages - median) -
+                Math.abs(right.candidate.pages - median) ||
+              right.candidate.pages - left.candidate.pages ||
+              left.path.localeCompare(right.path, "en", { numeric: true })
+            );
+          })[0]!;
+        }
+      }
       byUnit.set(unit, chosen);
     }
     const missing = requiredIssues.filter((unit) => !byUnit.has(unit));
