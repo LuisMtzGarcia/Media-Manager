@@ -1,8 +1,15 @@
 import { lstat, open, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
 import { prepareArchive } from "./archives";
+import {
+  COMIC_CONTENT_REASONS,
+  comicContentCode,
+  extractComicContentPages,
+  inspectComicContent,
+} from "./comic-content";
 import {
   classifyBookUrl,
   downloadBookMirrorLink,
@@ -23,7 +30,7 @@ import {
   wrongLanguage,
 } from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
-import { inspectBook, openBookZip } from "./books";
+import { inspectBook, openBookZip, packBook, validateImagePage } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
 import { manifest } from "./grants";
@@ -138,7 +145,41 @@ const NORMALIZE_ERRORS = new Set([
   "UNSAFE_PATH",
   "ARCHIVE_LIMIT",
   "BAD_MANIFEST",
+  "CONTENT_INCOMPLETE",
+  "CONTENT_WRONG_WORK",
+  "CONTENT_TINY_PAGES",
+  "CONTENT_MISMATCH",
 ]);
+
+async function comicPackBook(
+  title: Title,
+  number: number,
+  extracted: { unit: number; pages: { name: string; bytes: Buffer }[] }[],
+): Promise<Buffer> {
+  const files: Record<string, Uint8Array> = {};
+  let index = 0;
+  for (const issue of extracted) {
+    for (const page of issue.pages) {
+      const ext = await validateImagePage(page.bytes, page.name.toLowerCase());
+      files[String(++index).padStart(4, "0") + "." + (ext === "jpeg" ? "jpg" : ext)] =
+        page.bytes;
+    }
+  }
+  const escape = (value: string) =>
+    value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  files["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>" +
+      escape(title.name) +
+      "</Series><Year>" +
+      title.year +
+      "</Year><Number>" +
+      number +
+      "</Number><LanguageISO>en</LanguageISO><PageCount>" +
+      index +
+      "</PageCount></ComicInfo>",
+  );
+  return packBook(files);
+}
 const REJECT_REASONS = new Set([
   "different title",
   "special or unrelated edition",
@@ -2328,6 +2369,8 @@ export class BookAcquisition {
       plan.volume.number === 1;
     const processingDir = await this.storage.dir(["Processing"]);
     let normalized: Buffer;
+    let completeByEdition = false;
+    let contentReason: string | undefined;
     try {
       let input = data;
       if (downloaded.cbr) {
@@ -2361,11 +2404,42 @@ export class BookAcquisition {
         ]);
         input = await prepareArchive(downloaded.path, grant, title);
       }
-      normalized = await normalizeBook(input, title, number, english, {
-        oneShot,
-        collection,
-        processingDir,
-      });
+      if (title.kind === "comic") {
+        const wantedUnits = plan.volume
+          ? Array.from(
+              { length: Math.min(501, plan.volume.last - plan.volume.first + 1) },
+              (_, index) => plan.volume!.first + index,
+            ).filter((unit) => unit > 0)
+          : (plan.coverage?.length ? plan.coverage : [plan.unit]);
+        const report = await inspectComicContent(input, title, {
+          units: wantedUnits,
+          processingDir,
+          releaseName: plan.name,
+        });
+        if (!report.ok) {
+          contentReason = report.reason;
+          throw Error(
+            comicContentCode(report, report.mode === "single") ?? "CONTENT_MISMATCH",
+          );
+        }
+        if (report.mode === "issues") {
+          const extracted = await extractComicContentPages(input, report, { processingDir });
+          normalized = await comicPackBook(title, number, extracted);
+        } else {
+          completeByEdition = report.completeByEdition;
+          normalized = await normalizeBook(input, title, number, english, {
+            oneShot,
+            collection: collection || report.mode === "edition",
+            processingDir,
+          });
+        }
+      } else {
+        normalized = await normalizeBook(input, title, number, english, {
+          oneShot,
+          collection,
+          processingDir,
+        });
+      }
     } catch (e) {
       const code =
         (e instanceof Error ? e.message : "") ||
@@ -2374,7 +2448,13 @@ export class BookAcquisition {
         (e as { code?: unknown } | null)?.code === "LOW_SPACE" ? "LOW_SPACE" : code;
       if (errorCode === "VOLUME_OFFLINE" || errorCode === "LOW_SPACE") throw e;
       await this.quarantine(originalHash, data);
-      throw Error(NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED");
+      const mapped = NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED";
+      if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
+        const error = Error(mapped);
+        (error as Error & { contentReason?: string }).contentReason = contentReason;
+        throw error;
+      }
+      throw Error(mapped);
     }
     if (normalized.length < 1) {
       await this.quarantine(originalHash, data);
@@ -2387,7 +2467,11 @@ export class BookAcquisition {
       await this.quarantine(originalHash, data);
       throw Error("BAD_METADATA");
     }
-    return { data: normalized, hash: digest(normalized) };
+    return {
+      data: normalized,
+      hash: digest(normalized),
+      ...(completeByEdition ? { completeByEdition: true } : {}),
+    };
   }
 
   async transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound"> {
@@ -2488,6 +2572,17 @@ export class BookAcquisition {
     await this.mark(job, "checking", downloaded.bytes);
     const originalHash = digest(downloaded.data);
     const prepared = await this.normalizeDownload(plan, downloaded, originalHash);
+    if (prepared.completeByEdition) {
+      await this.state
+        .tx((db) =>
+          db.query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+            job.request,
+            "CONTENT_CHECK",
+            "complete by edition",
+          ]),
+        )
+        .catch(() => undefined);
+    }
     const name = prepared.hash + ".cbz";
     let stagedPath = downloaded.path;
     if (

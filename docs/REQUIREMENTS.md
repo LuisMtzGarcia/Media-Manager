@@ -294,6 +294,16 @@ For a new series:
 - Enable periodic monitoring for future issues after continuation.
 - Distinguish different runs, publication years, variants, collected editions, annuals, and individual issues.
 
+Automatic comic downloads:
+
+- If I requested something and it was not downloaded because of some reason, the system is wrong and must find another way to download it and provide it as a simple experience.
+- Any complete form of the requested work (issues, a run pack, a TPB, an omnibus, or a book set) is chosen without asking. Edition year or collected form is not a reason to refuse or ask; a wrong year or "collection instead of issues" never blocks an edition of the right work.
+- The app asks only when the work itself is in doubt, not when a complete form is available.
+- Real content decides after download and before anything is marked as owned. A run or pack must contain every requested issue, including nested archives and per-issue folders. An omnibus or book set whose issues cannot be told apart is judged by what can be measured (volumes present without gaps and a page count plausible for the number of issues) and recorded as complete by edition.
+- A good file with odd names is accepted when the content is right in number and title. Another work, a missing issue or volume, or a tiny page count is not imported; the reason is kept, the next complete option is tried by itself, and the user is told in one plain sentence only at the end.
+- Extras and TPB copies inside a pack are not counted as issues. When the wanted issues are separate files in the pack, duplicated content is not kept, and nothing the user already has is deleted or changed.
+- One file can satisfy several requests for the same work: when a release covers units of another open request, both finish from one download and one stored copy. The second request waits while the first downloads, asks nothing and starts nothing; if the download fails, both move on to the next option.
+
 ### Manga
 
 - Require English translations.

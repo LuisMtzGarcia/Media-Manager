@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { strToU8, zipSync } from "fflate";
+import type { Title } from "../packages/core/catalog";
+import {
+  extractComicContentPages,
+  inspectComicContent,
+} from "../packages/core/comic-content";
+
+const title: Title = {
+  id: "comic:y-the-last-man-2002",
+  name: "Y: The Last Man",
+  year: 2002,
+  kind: "comic",
+  aliases: ["Y The Last Man"],
+  finished: true,
+  released: 60,
+};
+
+const page = (name: string) => [name, strToU8("jpeg-page-" + name)] as const;
+const pages = (prefix: string, count: number) =>
+  Object.fromEntries(Array.from({ length: count }, (_, index) => page(`${prefix}${index + 1}.jpg`)));
+
+function zip(files: Record<string, Uint8Array>) {
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+function info(series: string, number: number, pageCount: number, year = 2002) {
+  return strToU8(
+    `<ComicInfo><Series>${series}</Series><Number>${number}</Number><Year>${year}</Year><PageCount>${pageCount}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+  );
+}
+
+function issueCbz(number: number, pageCount = 3, series = "Y: The Last Man") {
+  return zip({
+    ...pages("p", pageCount),
+    "ComicInfo.xml": info(series, number, pageCount),
+  });
+}
+
+function pack(members: Record<string, Buffer | Uint8Array>) {
+  return zip(members);
+}
+
+test("single flat issue with matching ComicInfo is accepted", async () => {
+  const archive = issueCbz(1);
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "single");
+  assert.equal(report.completeByEdition, false);
+});
+
+test("odd file name with matching ComicInfo number and title is accepted", async () => {
+  const archive = issueCbz(1);
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, true);
+});
+
+test("nested issue pack ignores TPB copies and extras and extracts only wanted issues", async () => {
+  const archive = pack({
+    "Y #1-60 + TPB Vol 1-10 + Extras/Y #1.cbz": issueCbz(1),
+    "Y #1-60 + TPB Vol 1-10 + Extras/Y #2.cbz": issueCbz(2),
+    "Y #1-60 + TPB Vol 1-10 + Extras/Y #3.cbz": issueCbz(3),
+    "Y #1-60 + TPB Vol 1-10 + Extras/TPB Vol 1.cbz": issueCbz(1, 9),
+    "Y #1-60 + TPB Vol 1-10 + Extras/Extras.cbz": issueCbz(99, 4),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "issues");
+  assert.deepEqual(report.issues, [1, 2, 3]);
+  assert.equal(report.pages, 9);
+  const extracted = await extractComicContentPages(archive, report);
+  assert.deepEqual(
+    extracted.map((entry) => entry.unit),
+    [1, 2, 3],
+  );
+  assert.equal(
+    extracted.some((entry) => entry.pages.some((item) => Buffer.from(item.bytes).toString().includes("p9"))),
+    false,
+  );
+});
+
+test("per-issue folders without ComicInfo are accepted by folder number", async () => {
+  const archive = pack({
+    "Y The Last Man #1/001.jpg": strToU8("a"),
+    "Y The Last Man #1/002.jpg": strToU8("b"),
+    "Y The Last Man #2/001.jpg": strToU8("c"),
+    "Y The Last Man #2/002.jpg": strToU8("d"),
+    "Y The Last Man #3/001.jpg": strToU8("e"),
+    "Y The Last Man #3/002.jpg": strToU8("f"),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "issues");
+  assert.deepEqual(report.issues, [1, 2, 3]);
+});
+
+test("issue 1 inside a Vol. 1 folder is still found as issue 1, but Vol. 1 alone is not issue 1", async () => {
+  const inside = pack({
+    "Y The Last Man Vol. 1/Y #1.cbz": issueCbz(1),
+  });
+  const accepted = await inspectComicContent(inside, title, { units: [1] });
+  assert.equal(accepted.ok, true);
+  assert.deepEqual(accepted.issues, [1]);
+
+  const onlyVolume = pack({
+    "Y The Last Man Vol. 1.cbz": issueCbz(1, 12),
+  });
+  const rejected = await inspectComicContent(onlyVolume, title, { units: [1] });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason ?? "", /wrong issue/);
+});
+
+test("omnibus flat book is complete by edition when page count is plausible", async () => {
+  const archive = zip({
+    ...pages("y-", 180),
+    "ComicInfo.xml": info("Y: The Last Man", 1, 180),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.completeByEdition, true);
+});
+
+test("book set volumes without gaps is complete by edition", async () => {
+  const archive = pack({
+    "Y The Last Man/Book 1.cbz": issueCbz(1, 3),
+    "Y The Last Man/Book 2.cbz": issueCbz(2, 3),
+    "Y The Last Man/Book 3.cbz": issueCbz(3, 3),
+    "Y The Last Man/Book 4.cbz": issueCbz(4, 3),
+    "Y The Last Man/Book 5.cbz": issueCbz(5, 3),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3, 4, 5] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.completeByEdition, true);
+  assert.deepEqual(report.volumes, [1, 2, 3, 4, 5]);
+});
+
+test("book set with a missing volume is rejected", async () => {
+  const archive = pack({
+    "Y/Book 1.cbz": issueCbz(1),
+    "Y/Book 3.cbz": issueCbz(3),
+    "Y/Book 4.cbz": issueCbz(4),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3, 4] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing volume 2/);
+});
+
+test("run pack with a missing issue is rejected and keeps the gap reason", async () => {
+  const archive = pack({
+    "Y #1.cbz": issueCbz(1),
+    "Y #3.cbz": issueCbz(3),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing issues 2/);
+});
+
+test("pack containing another work is rejected", async () => {
+  const archive = pack({
+    "Y #1.cbz": issueCbz(1, 3, "Batman"),
+    "Y #2.cbz": issueCbz(2),
+    "Y #3.cbz": issueCbz(3),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("single issue with a tiny page count is rejected", async () => {
+  const archive = issueCbz(1, 1);
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /tiny page count/);
+});
+
+test("omnibus with too few pages for the requested issues is rejected", async () => {
+  const archive = zip({
+    ...pages("y-", 3),
+    "ComicInfo.xml": info("Y: The Last Man", 1, 3),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /tiny page count/);
+});
+
+test("oddly named nested issues are accepted when ComicInfo has the right title and numbers", async () => {
+  const archive = pack({
+    "release/a.cbz": issueCbz(1),
+    "release/b.cbz": issueCbz(2),
+    "release/c.cbz": issueCbz(3),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1, 2, 3] });
+  assert.equal(report.ok, true);
+  assert.equal(report.mode, "issues");
+  assert.deepEqual(report.issues, [1, 2, 3]);
+});
+
+test("hostile archive paths are rejected", async () => {
+  const archive = zip({
+    "../evil.jpg": strToU8("x"),
+    "Y #1/001.jpg": strToU8("y"),
+  });
+  await assert.rejects(inspectComicContent(archive, title, { units: [1] }), /UNSAFE_ARCHIVE/);
+});

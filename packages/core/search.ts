@@ -888,6 +888,24 @@ export class Searches {
     );
     if (!top) {
       if (s.phase === "transferring") {
+        let contentFailed = false;
+        try {
+          const dropped = await this.state.pool.query(
+            "select 1 from search_log where request=$1 and (code like 'CONTENT_%' or (code='BAD_METADATA' and detail like '%content did not match%')) order by id desc limit 1",
+            [s.request],
+          );
+          contentFailed = !!dropped.rowCount;
+        } catch {
+          contentFailed = false;
+        }
+        if (contentFailed)
+          return this.set(
+            s,
+            "waiting",
+            `Nothing downloaded for "${s.data.name}": no available file passed the content check.`,
+            86400,
+            true,
+          );
         return this.set(
           s,
           "searching",
@@ -1382,6 +1400,22 @@ export class Searches {
         );
         if (busy.rowCount) return;
       }
+      if (
+        s.data.kind === "comic" &&
+        isBookPlan(rule) &&
+        rule.source !== "nyaa" &&
+        (rule.complete === true || rule.volume !== undefined)
+      ) {
+        const ref = rule.ref ?? "";
+        await db.query("select pg_advisory_xact_lock(hashtextextended($1,59))", [
+          "comic-release:" + rule.provider + "|" + ref + "|" + (rule.ids?.join(",") ?? ""),
+        ]);
+        const busy = await db.query(
+          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.request<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'provider'=$2 and coalesce(d.release->>'ref','')=$3 and coalesce((d.release->>'name'),'')=$4 limit 1`,
+          [s.request, rule.provider, ref, rule.name],
+        );
+        if (busy.rowCount) return "waiting";
+      }
       const inserted = await db.query(
         "insert into acquisition_steps(asset,request,key,state,revision) values($1,$2,$3,'planned',$4) on conflict(asset) do update set request=$2,key=$3,revision=$4,state='planned',changed=now(),progress_at=now(),progress=0,error=null where acquisition_steps.state in ('failed','stopped','prestaged','prestopped','prefailed')",
         [asset, s.request, option.key, s.revision],
@@ -1415,6 +1449,14 @@ export class Searches {
         "review",
         "Staging was stopped for this unit. Review the discovery or start a new authorization.",
         86400,
+        false,
+      );
+    if (job === "waiting")
+      return this.set(
+        s,
+        "transferring",
+        "Waiting for the active download of this release to finish.",
+        15,
         false,
       );
     if (!job)
@@ -1570,7 +1612,14 @@ export class Searches {
         INTERRUPTED: "the download was cut off",
         CHECKSUM: "the checksum did not match",
         BAD_MANIFEST: "the file manifest did not match the approved release",
+        BAD_METADATA: "the file content did not match the requested work or issue",
+        CONTENT_INCOMPLETE: "the file is missing requested issues",
+        CONTENT_WRONG_WORK: "the file contains another work",
+        CONTENT_TINY_PAGES: "the file has too few pages for the requested issues",
+        CONTENT_MISMATCH: "the file content does not match the requested run",
       };
+      const contentFailure = code.startsWith("CONTENT_") || code === "BAD_METADATA";
+      const contentDetail = (e as { contentReason?: string } | null)?.contentReason;
       await this.change(s, async (db) => {
         await db.query(
           "update discoveries set rejected=true,reject_source='auto' where request=$1 and key=$2",
@@ -1584,12 +1633,13 @@ export class Searches {
             h.name.slice(0, 100) +
             "\": " +
             (droppedReason[code] ?? code) +
+            (contentDetail ? " (" + contentDetail + ")" : "") +
             ". Evaluating alternatives. Use /results " +
             s.request.slice(0, 8) +
             " or /retry " +
             s.request.slice(0, 8) +
             ".",
-          true,
+          !contentFailure,
         );
       });
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);

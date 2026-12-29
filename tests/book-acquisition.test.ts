@@ -266,9 +266,28 @@ function fakeBookState(
     accepted: options.accepted ?? true,
     pack: false,
     release,
-    decision: { outcome: "review", ...(options.decision ?? {}) },
+    decision: { outcome: "review", ...(options.decision ?? {}) } as Record<string, unknown>,
     priority: 0,
   };
+  if (!discovery.decision.planFiles) {
+    const planned = bookOffer({ data: title, season: 1, units }, release as unknown as Hit, discovery.decision);
+    if (planned?.plan.volume && planned.plan.coverage?.length) {
+      const volume = planned.plan.volume;
+      discovery.decision.planFiles = [
+        {
+          ...(planned.plan.file ? { file: planned.plan.file } : {}),
+          kind: "volume",
+          number: volume.number,
+          coverage: planned.plan.coverage,
+          quality: planned.plan.quality ?? 0,
+          editionId: volume.edition,
+          editionFirst: volume.first,
+          editionLast: volume.last,
+          editionQuality: planned.plan.quality ?? 0,
+        },
+      ];
+    }
+  }
   const step: BookStep = {
     asset: asset.id,
     request,
@@ -537,7 +556,16 @@ function fakeBookState(
       )
     ) {
       const volume = options.volume;
-      if (!volume) return ok([], 0);
+      if (!volume) {
+        const first = Number(params[2]);
+        const last = Number(params[3]);
+        if (asset.unit < first || asset.unit > last) return ok([], 0);
+        const rows = Array.from({ length: last - first + 1 }, (_, index) => ({
+          unit: first + index,
+          state: "needs_source",
+        }));
+        return ok(rows, rows.length);
+      }
       const rows = Array.from(
         { length: volume.last_unit - volume.first_unit + 1 },
         (_, index) => ({
@@ -5866,12 +5894,12 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
   };
   const units = Array.from({ length: 7 }, (_, index) => 227 + index);
   const target: Target = { data: title, season: 1, units };
-  const pages = [await jpeg("#445566"), await jpeg("#778899"), await jpeg("#aabbcc")];
+  const pages = await Promise.all(
+    Array.from({ length: 14 }, (_, index) => jpeg(["#445566", "#778899", "#aabbcc"][index % 3]!)),
+  );
   const folder = "Daredevil Born Again TPB (1987) comicsall.net";
   const source = rar4({
-    [`${folder}/dd-000.jpg`]: pages[0],
-    [`${folder}/dd-001.jpg`]: pages[1],
-    [`${folder}/page.jpg`]: pages[2],
+    ...Object.fromEntries(pages.map((bytes, index) => [`${folder}/dd-${String(index).padStart(3, "0")}.jpg`, bytes])),
     [`${folder}/Daredevil Born Again.sfv`]: Buffer.from("dd-000.jpg 00000000"),
     [`${folder}/.DS_Store`]: Buffer.from("junk"),
     [`${folder}/Thumbs.db`]: Buffer.from("junk"),
@@ -5960,7 +5988,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     assert.equal(inspected.info.Series, "Daredevil: Born Again");
     assert.equal(inspected.info.Number, 1);
     assert.equal(inspected.info.Year, 1986);
-    assert.equal(inspected.pages, 3);
+    assert.equal(inspected.pages, 14);
     assert.equal(fixture.sources.length, 1);
     assert.equal(fixture.sources[0]![5], 1);
     assert.equal(fixture.sources[0]![6], "daredevil-born-again-tpb-v01");
@@ -6905,4 +6933,93 @@ test("book hash busy checks include active staging states", async () => {
   assert.equal(await acquisition.transfer(job, async () => true), "pending");
   assert.deepEqual(calls, []);
   assert.equal(step2.state, "planned");
+});
+
+test("comic run pack content check imports only wanted issues and rejects a missing issue", async () => {
+  const title: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const inner = (number: number) =>
+    cbz({
+      "001.jpg": pageA,
+      "002.jpg": pageB,
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>Y: The Last Man</Series><Number>${number}</Number><Year>2002</Year><PageCount>2</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+      ),
+    });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-the-last-man-1-3/",
+    name: "Y: The Last Man #1-3 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-1-3.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  assert.deepEqual(offer.plan.volume, { number: 1, first: 1, last: 3, edition: "listing-collection-1-3" });
+  {
+    const archive = cbz({
+      "Y #1-3/Y #1.cbz": inner(1),
+      "Y #1-3/Y #2.cbz": inner(2),
+      "Y #1-3/Y #3.cbz": inner(3),
+      "Y #1-3/TPB Vol 1.cbz": inner(1),
+      "Y #1-3/Extras/Extra.cbz": inner(99),
+    });
+    const fixture = fakeBookState(
+      title,
+      release as unknown as Record<string, unknown>,
+      { unit: 1, units: [1, 2, 3] },
+    );
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const http = async () =>
+      new Response(archive, { status: 200, headers: { "content-type": "application/zip", "content-length": String(archive.length) } });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    await withVirtualFs(files, async () => {
+      assert.equal(await acquisition.transfer(bookJob(offer.plan, fixture), async () => true), "bound");
+    });
+    assert.equal(quarantine.length, 0);
+    assert.equal(published.length, 1);
+    const normalized = files.get(join("virtual", "Downloads", "Complete", published[0]!.name))!;
+    const inspected = await inspectBook(normalized);
+    assert.equal(inspected.pages, 6);
+    assert.equal(fixture.sources.length, 1);
+  }
+  {
+    const archive = cbz({
+      "Y #1-3/Y #1.cbz": inner(1),
+      "Y #1-3/Y #3.cbz": inner(3),
+    });
+    const fixture = fakeBookState(
+      title,
+      release as unknown as Record<string, unknown>,
+      { unit: 1, units: [1, 2, 3] },
+    );
+    const files = new Map<string, Buffer>();
+    const { storage, published, quarantine } = virtualStorage(files);
+    const http = async () =>
+      new Response(archive, { status: 200, headers: { "content-type": "application/zip", "content-length": String(archive.length) } });
+    const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+    await withVirtualFs(files, async () => {
+      await assert.rejects(
+        acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+        /CONTENT_INCOMPLETE/,
+      );
+    });
+    assert.equal(quarantine.length, 1);
+    assert.equal(published.length, 0);
+    assert.equal(fixture.sources.length, 0);
+    assert.equal(fixture.asset.state, "needs_source");
+  }
 });
