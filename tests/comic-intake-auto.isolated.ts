@@ -1970,6 +1970,17 @@ test("comic answer to a publisher guess searches the cleaned title and auto-appr
       globalThis.fetch = orig;
     }
     assert.deepEqual(queries, ["Civil War"]);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /1\. Civil War \(2006\) #1\u20137 \(issues\)/);
+    const answered = await r.handle(actor, "cw3", "1");
+    assert.match(answered.text, /Civil War \(2006\) #1\u20137/);
     const request = (
       await state.pool.query(
         "select r.id,r.units,r.auto_approve,r.auto_approve_basis,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
@@ -2253,6 +2264,18 @@ test("publisher-prefixed natural request reaches page four of its title search w
     }
     assert.ok(urls.length <= 8, String(urls.length));
     assert.ok(urls.some((u) => new URL(u).searchParams.get("paged") === "4"));
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query(
+        "select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'",
+        [actor],
+      )
+    ).rows[0].body as string;
+    assert.match(question, /1\. NYX \(2003\) #1\u20137 \(issues\)/);
+    assert.match(question, /Reply with a number/);
+    const answered = await r.handle(actor, "nx3", "1");
+    assert.match(answered.text, /NYX \(2003\) #1\u20137/);
     const request = (
       await state.pool.query(
         "select r.units,r.auto_approve,t.data from requests r join titles t on t.id=r.title where r.actor=$1",

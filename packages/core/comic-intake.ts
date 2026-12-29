@@ -495,52 +495,65 @@ function formatCompatible(p: ParsedListing, requested?: string) {
     .filter(Boolean);
   return wanted.every((label) => actual.some((value) => value.includes(label) || label.includes(value)));
 }
-const publisherKeyPrefixes = [
-  "marvelcomics",
-  "marvel",
-  "dccomics",
-  "dc",
-  "imagecomics",
-  "image",
-  "idwpublishing",
-  "idw",
-  "darkhorsecomics",
-  "darkhorse",
-  "dynamiteentertainment",
-  "dynamite",
-  "boomstudios",
-  "boom",
-  "onipress",
-  "oni",
-  "valiantcomics",
-  "valiant",
-  "avatar",
-  "titancomics",
-  "titan",
-  "archiecomics",
-  "archie",
-  "fantagraphics",
-  "humanoids",
-];
-function titleKeySet(value: string) {
-  const key = titleLookupKey(value);
-  const keys = new Set<string>();
-  if (!key) return keys;
-  keys.add(key);
-  for (const prefix of publisherKeyPrefixes) {
-    if (key.startsWith(prefix) && key.length > prefix.length) {
-      keys.add(key.slice(prefix.length));
-      break;
-    }
-  }
-  return keys;
+const publisherNames: string[][] = [
+  ["marvel", "comics"],
+  ["marvel"],
+  ["dc", "comics"],
+  ["dc"],
+  ["image", "comics"],
+  ["image"],
+  ["idw", "publishing"],
+  ["idw"],
+  ["dark", "horse", "comics"],
+  ["dark", "horse"],
+  ["dynamite", "entertainment"],
+  ["dynamite"],
+  ["boom", "studios"],
+  ["boom"],
+  ["oni", "press"],
+  ["oni"],
+  ["valiant", "comics"],
+  ["valiant"],
+  ["avatar", "press"],
+  ["avatar"],
+  ["titan", "comics"],
+  ["titan"],
+  ["archie", "comics"],
+  ["archie"],
+  ["fantagraphics"],
+  ["humanoids"],
+  ["vertigo"],
+  ["rebellion"],
+].sort((a, b) => b.length - a.length);
+function wordKey(value: string) {
+  return fold(value).replace(/[^\p{L}\p{N}]/gu, "");
 }
-function keysMatch(left: string, right: string) {
-  const a = titleKeySet(left);
-  const b = titleKeySet(right);
-  if (!a.size || !b.size) return false;
-  for (const key of a) if (b.has(key)) return true;
-  return false;
+function splitPublisherWords(value: string) {
+  const words = cleanText(value).split(/\s+/).filter(Boolean);
+  for (const name of publisherNames) {
+    if (words.length <= name.length) continue;
+    if (!name.every((part, index) => wordKey(words[index]!) === part)) continue;
+    return { rest: words.slice(name.length).join(" "), publisher: name.join(" ") };
+  }
+  return undefined;
+}
+type TitleMatchKind = "direct" | "publisher" | "none";
+function titleMatchKind(listingTitle: string, requestTitle: string): TitleMatchKind {
+  const listingKey = titleLookupKey(listingTitle);
+  const requestKey = titleLookupKey(requestTitle);
+  if (!listingKey || !requestKey) return "none";
+  if (listingKey === requestKey) return "direct";
+  const listingPublisher = splitPublisherWords(listingTitle);
+  const requestPublisher = splitPublisherWords(requestTitle);
+  if (requestPublisher && titleLookupKey(requestPublisher.rest) === listingKey) return "publisher";
+  if (listingPublisher && titleLookupKey(listingPublisher.rest) === requestKey) return "publisher";
+  if (
+    requestPublisher &&
+    listingPublisher &&
+    titleLookupKey(requestPublisher.rest) === titleLookupKey(listingPublisher.rest)
+  )
+    return "publisher";
+  return "none";
 }
 function distanceWithin(left: string, right: string, max: number) {
   if (Math.abs(left.length - right.length) > max) return false;
@@ -713,29 +726,37 @@ export function classifyIntake(
   const exactMatches: ParsedListing[] = [];
   const nearMatches: ParsedListing[] = [];
   for (const p of parsed) {
-    if (keysMatch(p.series, req.title)) {
+    const direct = titleMatchKind(p.series, req.title);
+    if (direct === "direct") {
       exactMatches.push(p);
       continue;
     }
-    if (keysMatch(stripPublisherPossessive(p.series), req.title)) {
+    if (direct === "publisher") {
       p.publisherStripped = true;
       exactMatches.push(p);
       continue;
     }
-    if (keysMatch(stripPublisherPossessive(req.title), p.series)) {
+    const possessiveListing = titleMatchKind(stripPublisherPossessive(p.series), req.title);
+    if (possessiveListing !== "none") {
+      p.publisherStripped = true;
+      exactMatches.push(p);
+      continue;
+    }
+    const possessiveRequest = titleMatchKind(p.series, stripPublisherPossessive(req.title));
+    if (possessiveRequest !== "none") {
       p.publisherStripped = true;
       exactMatches.push(p);
       continue;
     }
     const by = p.series.match(/^(.+?)\s+by\s+(.+)$/i);
-    if (by && keysMatch(by[1]!, req.title) && creatorMatches(by[2]!, creator)) {
+    if (by && titleMatchKind(by[1]!, req.title) !== "none" && creatorMatches(by[2]!, creator)) {
       p.titlePartial = true;
       p.creatorMatched = true;
       exactMatches.push(p);
       continue;
     }
     const tail = p.series.match(/^.+?(?::|\s+[-\u2013\u2014]\s+)\s*(.+)$/);
-    if (tail && keysMatch(tail[1]!, req.title)) {
+    if (tail && titleMatchKind(tail[1]!, req.title) !== "none") {
       p.titlePartial = true;
       exactMatches.push(p);
       continue;

@@ -386,3 +386,60 @@ test("real GetComics listings keep runs distinct and include the intended run in
   );
   assert.equal(snikt.kind, "exact");
 });
+
+test("publisher words match only as whole words and publisher-adjusted matches ask", () => {
+  const dash = "\u2013";
+  const zombies = classifyIntake([hit(`Marvel Zombies #1 ${dash} 5 (2005)`)], "Zombies", {
+    kind: "comic",
+  });
+  assert.notEqual(zombies.kind, "exact");
+  assert.equal(zombies.kind, "unsure");
+  if (zombies.kind === "unsure")
+    assert.ok(zombies.choices.some((c) => c.series === "Marvel Zombies"));
+
+  const knights = classifyIntake([hit(`Marvel Knights #1 ${dash} 4 (2000)`)], "Knights", {
+    kind: "comic",
+  });
+  assert.notEqual(knights.kind, "exact");
+  assert.equal(knights.kind, "unsure");
+
+  assert.equal(
+    classifyIntake([hit("Marvels #1 (1994)")], "Titans", { kind: "comic" }).kind,
+    "none",
+  );
+  assert.equal(
+    classifyIntake([hit("Titans #1 (2000)")], "Marvels", { kind: "comic" }).kind,
+    "none",
+  );
+  assert.equal(
+    classifyIntake([hit("Marvels #1 (1994)")], "Boomerang", { kind: "comic" }).kind,
+    "none",
+  );
+  assert.equal(
+    classifyIntake([hit("Marvels #1 (1994)")], "S", { kind: "comic" }).kind,
+    "none",
+  );
+  assert.equal(
+    classifyIntake([hit(`Boomerang #1 ${dash} 3 (2000)`)], "Boomerang", { kind: "comic" }).kind,
+    "exact",
+  );
+
+  const civil = classifyIntake([hit(`Civil War #1 ${dash} 7 (2006-2007)`)], "marvel civil war", {
+    kind: "comic",
+  });
+  assert.notEqual(civil.kind, "exact");
+  assert.equal(civil.kind, "unsure");
+
+  const zombiesDirect = classifyIntake(
+    [hit(`Marvel Zombies #1 ${dash} 5 (2005)`)],
+    "marvel zombies",
+    { kind: "comic" },
+  );
+  assert.equal(zombiesDirect.kind, "exact");
+
+  const zombiesRemoved = classifyIntake([hit(`Zombies #1 ${dash} 5 (2005)`)], "marvel zombies", {
+    kind: "comic",
+  });
+  assert.notEqual(zombiesRemoved.kind, "exact");
+  assert.equal(zombiesRemoved.kind, "unsure");
+});
