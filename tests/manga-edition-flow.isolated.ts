@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import sharp from "sharp";
+import { packBook } from "../packages/core/books";
 import timersPromises = require("node:timers/promises");
 import test from "node:test";
 import type { PoolClient } from "pg";
@@ -78,7 +91,7 @@ function fakeNyaaHttp(title: string, rows: EditionHit[]) {
 
 function fakeQbit(
   rawByFile: Map<string, Buffer>,
-  options: { failStartHash?: string } = {},
+  options: { failStartHash?: string; sizes?: Map<string, number> } = {},
 ) {
   const torrents = new Map<
     string,
@@ -115,7 +128,7 @@ function fakeQbit(
         files: pack.files.map((name, index) => ({
           name,
           index,
-          size: rawByFile.get(name)?.length ?? 100,
+          size: options.sizes?.get(name) ?? rawByFile.get(name)?.length ?? 100,
           priority: 0,
           progress: 0,
         })),
@@ -131,7 +144,7 @@ function fakeQbit(
         if (wanted.includes(file.index)) {
           file.progress = 1;
           const raw = rawByFile.get(file.name);
-          if (raw)
+          if (raw && raw.length > 0)
             await storage.publish(["Downloads", "Incomplete"], file.name, raw);
         }
       }
@@ -148,7 +161,16 @@ function fakeQbit(
     },
   } as unknown as QBittorrent;
   const packs = new Map<string, { title: string; files: string[] }>();
-  return { qb, starts, packs, get forgets() { return forgets; } };
+  return {
+    qb,
+    starts,
+    packs,
+    setState(hash: string, state: string) {
+      const torrent = torrents.get(hash);
+      if (torrent) torrent.state = state;
+    },
+    get forgets() { return forgets; },
+  };
 }
 
 async function tempStorage() {
@@ -613,6 +635,237 @@ test("cut-off plain title page is followed by one seeder-sorted HTML query and s
     assert.ok(result.hits.some((hit) => hit.ref === "/view/7999"));
   } finally {
     (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("whole edition resumes after a crash after volume 3 of 6 even when qBittorrent reports missing originals", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state: initial } = await setupSchema();
+  const { root, storage } = await tempStorage();
+  let state = initial;
+  let verified: string[] = [];
+  let pipeline = makePipeline(state, storage, verified);
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:crash-ledger",
+      name: "Crash Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 12,
+      publication: { through: 12, finished: true, source: "test" },
+    };
+    await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
+      recursive: true,
+    });
+    const generated = await volumeFiles(title, 6);
+    const hash = "6".repeat(40);
+    const rows: EditionHit[] = [
+      {
+        id: 601,
+        title: "Crash Ledger Master Edition (2020-2021) (Digital) (danke-Empire)",
+        hash,
+        seeds: 150,
+        files: generated.files,
+      },
+    ];
+    const qbit = fakeQbit(generated.rawByFile);
+    qbit.packs.set(hash, { title: rows[0].title, files: generated.files });
+    const http = fakeNyaaHttp("Crash Ledger", rows);
+    const request = await createRequest(state, title);
+    await enable(state, request);
+    let engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    const originalPublish = storage.publish.bind(storage);
+    let completePublishes = 0;
+    storage.publish = async (parts: string[], name: string, bytes: Buffer) => {
+      if (parts[0] === "Downloads" && parts[1] === "Complete" && name.endsWith(".cbz")) {
+        completePublishes++;
+        if (completePublishes >= 4) throw Error("PROVIDER_TIMEOUT");
+      }
+      return originalPublish(parts, name, bytes);
+    };
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      const bound = Number(
+        (
+          await state.pool.query(
+            "select count(*)::int n from assets where title=$1 and unit>=$2 and state in ('queued','running','published','available')",
+            [title.id, MANGA_EDITION_ASSET_BASE],
+          )
+        ).rows[0].n,
+      );
+      const step = (
+        await state.pool.query(
+          "select error from acquisition_steps where request=$1 limit 1",
+          [request],
+        )
+      ).rows[0] as { error: string | null } | undefined;
+      if (bound === 3 && step?.error === "PROVIDER_TIMEOUT") break;
+    }
+    const boundBeforeCrash = (
+      await state.pool.query(
+        "select unit,state from assets where title=$1 and unit>=$2 order by unit",
+        [title.id, MANGA_EDITION_ASSET_BASE],
+      )
+    ).rows as { unit: number; state: string }[];
+    assert.deepEqual(
+      boundBeforeCrash.slice(0, 3).map((asset) => asset.state),
+      ["queued", "queued", "queued"],
+    );
+    assert.ok(boundBeforeCrash.slice(3).every((asset) => asset.state === "needs_source"));
+    assert.equal((await readdir(join(root, "Downloads", "Incomplete"))).length, 3);
+    assert.equal((await readdir(join(root, "Downloads", "Complete"))).length, 3);
+    await pipeline.close();
+    await state.close();
+    state = new State(schema);
+    verified = [];
+    pipeline = makePipeline(state, storage, verified);
+    storage.publish = originalPublish;
+    qbit.setState(hash, "missingFiles");
+    await state.pool.query(
+      "update acquisition_steps set failures=0,error=null,changed=now(),state='downloading' where request=$1",
+      [request],
+    );
+    engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    await drive(state, engine, pipeline, request, title.id, { process: true, max: 25 });
+    const finished = (
+      await state.pool.query("select phase from searches where request=$1", [request])
+    ).rows[0] as { phase: string };
+    assert.equal(finished.phase, "complete");
+    assert.equal(qbit.starts.length, 1, "resume must not start the torrent again");
+    const cbz = (await listFiles(root, ".cbz")).filter((file) =>
+      file.includes(join("Library", "Manga")),
+    );
+    assert.equal(cbz.length, 6);
+    assert.deepEqual(await readdir(join(root, "Downloads", "Complete")), []);
+    assert.deepEqual(await readdir(join(root, "Downloads", "Incomplete")), []);
+  } finally {
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+  }
+});
+
+test("whole edition holds one large volume in memory at a time", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  const { root, storage } = await tempStorage();
+  const verified: string[] = [];
+  const pipeline = makePipeline(state, storage, verified);
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:memory-ledger",
+      name: "Memory Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 6,
+      publication: { through: 6, finished: true, source: "test" },
+    };
+    await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
+      recursive: true,
+    });
+    const page = await sharp(randomBytes(2400 * 3600 * 3), {
+      raw: { width: 2400, height: 3600, channels: 3 },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    const pages = Math.max(1, Math.ceil((100 * 1024 ** 2) / page.length));
+    const files: string[] = [];
+    const sizes = new Map<string, number>();
+    for (let volume = 1; volume <= 6; volume++) {
+      const file = `Memory Ledger Master Edition v${String(volume).padStart(2, "0")} (2020) (Digital) (danke-Empire).cbz`;
+      const entries: Record<string, Uint8Array> = {};
+      for (let index = 0; index < pages; index++)
+        entries[String(index + 1).padStart(4, "0") + ".jpg"] = page;
+      entries["ComicInfo.xml"] = Buffer.from(
+        `<ComicInfo><Series>${title.name}</Series><Number>${volume}</Number><Year>${title.year}</Year><PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+      );
+      const data = packBook(entries);
+      assert.ok(data.length >= 100 * 1024 ** 2);
+      await writeFile(join(root, "Downloads", "Incomplete", file), data);
+      sizes.set(file, data.length);
+      files.push(file);
+    }
+    const hash = "a".repeat(40);
+    const rows: EditionHit[] = [
+      {
+        id: 602,
+        title: "Memory Ledger Master Edition (2020-2021) (Digital) (danke-Empire)",
+        hash,
+        seeds: 150,
+        files,
+      },
+    ];
+    const qbit = fakeQbit(new Map(), { sizes });
+    qbit.packs.set(hash, { title: rows[0].title, files });
+    const http = fakeNyaaHttp("Memory Ledger", rows);
+    const request = await createRequest(state, title);
+    await enable(state, request);
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    const baseline = process.memoryUsage().rss;
+    let peak = baseline;
+    const timer = setInterval(() => {
+      peak = Math.max(peak, process.memoryUsage().rss);
+    }, 5);
+    try {
+      await drive(state, engine, pipeline, request, title.id, {
+        max: 20,
+        until: async (s) =>
+          Number(
+            (
+              await s.pool.query(
+                "select count(*)::int n from assets where title=$1 and unit>=$2 and state='queued'",
+                [title.id, MANGA_EDITION_ASSET_BASE],
+              )
+            ).rows[0].n,
+          ) === 6,
+      });
+    } finally {
+      clearInterval(timer);
+    }
+    const peakDelta = peak - baseline;
+    assert.ok(
+      peakDelta < 550 * 1024 ** 2,
+      "peak RSS delta " + Math.round(peakDelta / 1024 ** 2) + " MiB exceeded one-volume budget",
+    );
+  } finally {
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
   }
 });
 
