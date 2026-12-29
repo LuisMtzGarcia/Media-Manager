@@ -19,3 +19,5 @@ CREATE TABLE IF NOT EXISTS comic_intake_listings(
   created timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY(intake_id, idx)
 );
+
+ALTER TABLE comic_intake_listings ADD COLUMN IF NOT EXISTS chosen boolean NOT NULL DEFAULT false;

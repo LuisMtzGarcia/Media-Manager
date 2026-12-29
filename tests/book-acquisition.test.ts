@@ -595,6 +595,8 @@ function fakeBookState(
       sources.push([...params]);
       return ok([], 1);
     }
+    if (sql.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
+      return ok([], 0);
     throw Error("UNEXPECTED_SQL: " + sqlText);
   };
   const state = {
@@ -1708,6 +1710,14 @@ class SearchMemory {
       if (!step) return this.ok([], 0);
       step.state = "bound";
       return this.ok([], 1);
+    }
+    if (lower.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
+      return this.ok([], 0);
+    if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
+      const rows = [...this.discoveries.values()]
+        .filter((row) => row.request === String(p[0]) && row.rejected)
+        .map((row) => ({ key: row.key }));
+      return this.ok(rows);
     }
     throw Error("UNEXPECTED_SEARCH_SQL: " + sqlText);
   };

@@ -181,6 +181,7 @@ export type ParsedListing = {
   volumeFrom?: number;
   volumeTo?: number;
   listings?: ParsedListing[];
+  titlePartial?: boolean;
 };
 function stripTrailingYear(name: string) {
   const range = "(?:18|19|20)\\d{2}(?:\\s*[-\\u2013\\u2014]\\s*(?:18|19|20)\\d{2})?";
@@ -348,7 +349,7 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
   } else if (extrasLabels.length > 0) {
     format = extrasLabels.join(" + ");
   } else if (volumeFrom !== undefined) {
-    format = volumeTo !== undefined ? `Vol. ${volumeFrom}?${volumeTo}` : `Vol. ${volumeFrom}`;
+    format = volumeTo !== undefined ? `Vol. ${volumeFrom}–${volumeTo}` : `Vol. ${volumeFrom}`;
   } else if (volume !== undefined) {
     format = `Book ${volume}`;
   } else {
@@ -395,7 +396,7 @@ export function formatIssues(units: number[]) {
   if (!units.length) return "";
   if (units.length === 1) return String(units[0]);
   const contiguous = units.every((unit, i) => i === 0 || unit === units[i - 1]! + 1);
-  return contiguous ? `${units[0]}?${units[units.length - 1]}` : units.join(", ");
+  return contiguous ? `${units[0]}–${units[units.length - 1]}` : units.join(", ");
 }
 export type IntakeClassification =
   | { kind: "exact"; listing: ParsedListing; units: number[] }
@@ -545,7 +546,10 @@ export function classifyIntake(
       return true;
     }
     const tail = p.series.match(/^.+?(?::|\s+[-\u2013\u2014]\s+)\s*(.+)$/);
-    if (tail && normalize(tail[1]!) === reqNorm) return true;
+    if (tail && normalize(tail[1]!) === reqNorm) {
+      p.titlePartial = true;
+      return true;
+    }
     return false;
   });
   if (!titleMatches.length) return { kind: "none" };
@@ -559,6 +563,8 @@ export function classifyIntake(
   const exactCandidates = relevant.filter(
     (p) =>
       !p.publisherStripped &&
+      !p.titlePartial &&
+      !p.extras &&
       p.yearStated &&
       (reqYear === undefined || p.year === reqYear) &&
       formatCompatible(p, req.format) &&
@@ -573,6 +579,8 @@ export function classifyIntake(
   }
   const reasons: string[] = [];
   if (relevant.some((p) => p.publisherStripped)) reasons.push("publisher");
+  if (relevant.some((p) => p.titlePartial)) reasons.push("title");
+  if (relevant.some((p) => p.extras)) reasons.push("extras");
   if (relevant.some((p) => !p.yearStated)) reasons.push("year-missing");
   if (reqYear === undefined && statedYears.size > 1) reasons.push("years");
   else if (reqYear !== undefined && relevant.some((p) => p.yearStated && p.year !== reqYear))
@@ -840,7 +848,7 @@ async function getcomicsLimitReset(db: PoolClient): Promise<string | undefined> 
   if (used < daily) return undefined;
   const at = (
     await db.query(
-      "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at",
+      "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at",
     )
   ).rows[0] as { at?: string } | undefined;
   return at?.at ?? "00:00";
@@ -850,7 +858,7 @@ export async function completeExactIntake(
   intake: { id: number; actor: string; title_text: string },
   listing: IntakeListing,
   units: number[],
-  options: { queueMessage: boolean; leaseToken?: string; listings?: IntakeListing[] },
+  options: { queueMessage: boolean; leaseToken?: string; listings?: IntakeListing[]; chosen?: boolean },
 ): Promise<{ message: string; request?: string; title: Title; installed: boolean }> {
   const existing = (
     await db.query(
@@ -925,7 +933,7 @@ export async function completeExactIntake(
       if (allSearching || !summary) {
         const resetAt = await getcomicsLimitReset(db);
         message = resetAt
-          ? `${title.name} (${title.year}) #${formatIssues(units)} matched, but the daily GetComics request limit is reached. I'll try again at ${resetAt} UTC when the limit resets.`
+          ? `${title.name} (${title.year}) #${formatIssues(units)} matched, but the daily GetComics request limit is reached. I'll try again at ${resetAt} when the limit resets.`
           : `Starting download: ${title.name} (${title.year}) #${formatIssues(units)}. Searching for sources now.`;
       } else {
         message = `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
@@ -961,7 +969,7 @@ export async function completeExactIntake(
     if (seenListings.has(key)) continue;
     seenListings.add(key);
     await db.query(
-      "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+      "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to,chosen) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
       [
         intake.id,
         listingIndex++,
@@ -975,6 +983,7 @@ export async function completeExactIntake(
         item.issue ?? null,
         item.issueFrom ?? null,
         item.issueTo ?? null,
+        options.chosen === true,
       ],
     );
   }
@@ -1100,6 +1109,7 @@ export async function answerIntakeQuestion(
     units,
     {
       queueMessage: false,
+      chosen: true,
       ...(selectedListings.length > 1 ? { listings: selectedListings } : {}),
     },
   );
@@ -1156,12 +1166,18 @@ async function lookupComicHits(
     if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return undefined;
     used++;
     const method = "getcomics-" + (feed ? "rss" : "html");
-    const rows = await disc.fetchPage(
-      intakeKeyObject(intakeId),
-      method,
-      searchUrl("getcomics", q, "1_2", feed, page),
-      (body) => (feed ? rss("getcomics", body, "1_2") : html("getcomics", body)),
-    );
+    let rows: Awaited<ReturnType<Discovery["fetchPage"]>>;
+    try {
+      rows = await disc.fetchPage(
+        intakeKeyObject(intakeId),
+        method,
+        searchUrl("getcomics", q, "1_2", feed, page),
+        (body) => (feed ? rss("getcomics", body, "1_2") : html("getcomics", body)),
+      );
+    } catch (e) {
+      if (e instanceof Error && e.message === "NOT_FOUND") return [];
+      throw e;
+    }
     pushRows(rows as IntakeHit[]);
     return rows as IntakeHit[];
   };
@@ -1181,6 +1197,7 @@ async function lookupComicHits(
     entry.feed = rows.length ? "html" : "none";
     entry.full = rows.length >= 12;
   }
+  if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
   for (const q of queries) {
     if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
     const entry = states.get(q);
@@ -1372,7 +1389,7 @@ export class ComicIntakeWorker {
             if (!(await fenced(db))) return;
             const at = (
               await db.query(
-                "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at",
+                "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at",
               )
             ).rows[0] as { at?: string } | undefined;
             await db.query(
@@ -1383,7 +1400,7 @@ export class ComicIntakeWorker {
               db,
               claimed.actor,
               `intake:${id}:budget`,
-              `The daily GetComics request limit is reached for "${claimed.title_text}". I'll try again at ${at?.at ?? "00:00"} UTC when the limit resets.`,
+              `The daily GetComics request limit is reached for "${claimed.title_text}". I'll try again at ${at?.at ?? "00:00"} when the limit resets.`,
             );
           });
           return 1;

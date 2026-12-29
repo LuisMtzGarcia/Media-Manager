@@ -12,6 +12,7 @@ import {
   mangaUnitQueries,
   missingUnitNumbers,
   queries,
+  fingerprint,
   type Hit,
   type Target,
   type Verdict,
@@ -473,6 +474,10 @@ export class Discovery {
         await response.body?.cancel().catch(() => undefined);
         throw Error(response.status === 403 ? "ACCESS_REQUIRED" : "RATE_LIMIT");
       }
+      if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+        throw Error("NOT_FOUND");
+      }
       const text = (await bounded(response, 4 * 1024 ** 2)).toString();
       if (/<title>\s*(?:just a moment|access denied|attention required)/i.test(text)) {
         retry = 3600;
@@ -589,27 +594,33 @@ export class Discovery {
     }
     return { ...hit, mirrors: [...mirrors].sort().slice(0, 20) };
   }
-  private async intakeListings(request: string): Promise<Hit[]> {
+  private async rejectedKeys(request: string): Promise<Set<string>> {
+    const rows = await this.state.pool.query(
+      "select key from discoveries where request=$1 and rejected",
+      [request],
+    );
+    return new Set(rows.rows.map((row: { key: unknown }) => String(row.key)));
+  }
+  private async intakeListings(request: string, rejected: Set<string>): Promise<Hit[]> {
     const rows = await this.state.pool.query(
       "select l.provider,l.name,l.year,l.ref from comic_intake_listings l join comic_intakes i on i.id=l.intake_id where i.request=$1 order by l.idx",
       [request],
     );
-    if (rows.rowCount) {
-      return rows.rows.map((row: { provider: string; name: string; year?: number; ref: string }) => ({
+    const list = rows.rowCount
+      ? rows.rows
+      : (
+          await this.state.pool.query(
+            "select d.provider,d.name,d.year,d.ref from comic_intake_discoveries d join comic_intakes i on i.id=d.intake_id where i.request=$1",
+            [request],
+          )
+        ).rows;
+    return list
+      .map((row: { provider: string; name: string; year?: number; ref: string }) => ({
         provider: row.provider,
         ref: row.ref,
         name: row.name,
-      }));
-    }
-    const old = await this.state.pool.query(
-      "select d.provider,d.name,d.year,d.ref from comic_intake_discoveries d join comic_intakes i on i.id=d.intake_id where i.request=$1",
-      [request],
-    );
-    return old.rows.map((row: { provider: string; name: string; year?: number; ref: string }) => ({
-      provider: row.provider,
-      ref: row.ref,
-      name: row.name,
-    }));
+      }))
+      .filter((hit: Hit) => !rejected.has(fingerprint(hit)));
   }
   async collect(
     request: string,
@@ -620,8 +631,10 @@ export class Discovery {
       notes: string[] = [];
     const kind = target.data.kind;
     let seededListings: Hit[] | undefined;
+    let rejected = new Set<string>();
     if (typeof request === "string" && kind === "comic") {
-      const seeded = await this.intakeListings(request);
+      rejected = await this.rejectedKeys(request);
+      const seeded = await this.intakeListings(request, rejected);
       if (seeded.length) {
         seededListings = seeded;
         hits.push(...seeded);
@@ -927,7 +940,7 @@ export class Discovery {
           };
         }
         const ranked = decide(target, hits);
-        const accepted = ranked.filter((v) => v.outcome !== "reject");
+        const accepted = ranked.filter((v) => v.outcome !== "reject" && !rejected.has(v.key));
         // Anthology titles intentionally lack the series name; keep a bounded
         // share of detail-inspection slots for them so their file lists can be
         // read and validated before any offer is made.
@@ -1066,6 +1079,30 @@ export class Discovery {
             if (seededListings) {
               const index = hits.indexOf(v.hit);
               if (index >= 0) hits.splice(index, 1);
+              const transient = [
+                "BUDGET",
+                "COOLDOWN",
+                "RATE_LIMIT",
+                "ACCESS_REQUIRED",
+                "PROVIDER_HTTP",
+                "PROVIDER_TIMEOUT",
+                "PROVIDER_DNS",
+                "PROVIDER_TEMPORARY",
+              ].includes(code);
+              if (!transient && typeof request === "string") {
+                const key = fingerprint(v.hit);
+                rejected.add(key);
+                await this.state.pool.query(
+                  "insert into discoveries(request,key,release,decision,priority,attempt,rejected,reject_source) values($1,$2,$3::jsonb,$4::jsonb,0,$5,true,'auto') on conflict(request,key) do update set rejected=true,reject_source='auto',decision=excluded.decision,release=excluded.release",
+                  [
+                    request,
+                    key,
+                    JSON.stringify(v.hit),
+                    JSON.stringify({ outcome: "reject", key, units: [], reasons: [code] }),
+                    Number(target.attempt ?? 0) + 1,
+                  ],
+                );
+              }
             }
           }
         }

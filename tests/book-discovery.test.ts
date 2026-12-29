@@ -627,6 +627,8 @@ function fakeDiscoveryState(
       return { rowCount: 0, rows: [] };
     if (sql.startsWith("select d.provider,d.name,d.year,d.ref from comic_intake_discoveries"))
       return { rowCount: 0, rows: [] };
+    if (sql.startsWith("select key from discoveries where request=$1 and rejected"))
+      return { rowCount: 0, rows: [] };
     if (sql.startsWith("select searched, general_done from discovery_unit_progress")) {
       const row = progress.get(String(params[0]));
       return row

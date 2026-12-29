@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyIntake, listingUnits, parseListingName } from "../packages/core/comic-intake";
+import { classifyIntake, formatIssues, listingUnits, parseListingName } from "../packages/core/comic-intake";
 import type { IntakeHit } from "../packages/core/comic-intake";
 
 const hit = (name: string, year?: number, ref = "/comics/" + name): IntakeHit => ({
@@ -33,7 +33,7 @@ test("real comic titles exact-match only the same title, year and issues", () =>
     {
       title: "The Boys",
       scope: { kind: "comic", year: 2006, issueFrom: 1, issueTo: 72 },
-      name: "The Boys #1 – 72 + Omnibus + TPBs (2006-2021)",
+      name: "The Boys #1 – 72 (2006-2021)",
       units: 72,
     },
     {
@@ -175,4 +175,57 @@ test("separate partial listings combine once without repeating issues", () => {
   if (overlapping.kind === "unsure") {
     assert.ok(!overlapping.choices.some((c) => c.listings && c.listings.length > 1));
   }
+});
+
+test("issue dashes are real dashes in formatIssues and collected volume labels", () => {
+  assert.equal(formatIssues([1, 2, 3, 4, 5, 6, 7]), "1–7");
+  assert.equal(formatIssues([1, 2, 3]), "1–3");
+  const p = parseListingName(hit("30 Days of Night Vol. 1 – 3 (TPB) (2012-2013)"));
+  assert.equal(p?.format, "TPB");
+  assert.equal(p?.volumeFrom, 1);
+  assert.equal(p?.volumeTo, 3);
+});
+
+test("extras or larger packs ask and a plain listing is preferred", () => {
+  const scope = { kind: "comic", year: 2006, issueFrom: 1, issueTo: 7 };
+  const extras = classifyIntake([hit("Civil War #1 – 7 + TPBs (2006)")], "Civil War", scope);
+  assert.equal(extras.kind, "unsure");
+  if (extras.kind === "unsure") {
+    assert.ok(extras.choices.some((c) => /TPB/i.test(c.format ?? "")));
+  }
+  const boys = classifyIntake(
+    [hit("The Boys #1 – 72 + Omnibus + TPBs (2006-2021)")],
+    "The Boys",
+    { kind: "comic", year: 2006, issueFrom: 1, issueTo: 72 },
+  );
+  assert.equal(boys.kind, "unsure");
+  const plainWins = classifyIntake(
+    [hit("Civil War #1 – 7 + TPBs (2006)"), hit("Civil War #1 – 7 (2006-2007)")],
+    "Civil War",
+    scope,
+  );
+  assert.equal(plainWins.kind, "exact");
+  if (plainWins.kind === "exact") assert.equal(plainWins.listing.name, "Civil War #1 – 7 (2006-2007)");
+});
+
+test("a title tail match or other non-full-title match only asks", () => {
+  const colon = classifyIntake([hit("Anything: Monsters (2021)")], "Monsters", {
+    kind: "comic",
+    year: 2021,
+  });
+  assert.notEqual(colon.kind, "exact");
+  assert.equal(colon.kind, "unsure");
+  const dash = classifyIntake([hit("Anything - Monsters (2021)")], "Monsters", {
+    kind: "comic",
+    year: 2021,
+  });
+  assert.notEqual(dash.kind, "exact");
+  assert.equal(dash.kind, "unsure");
+  const full = classifyIntake([hit("Monsters #1 – 12 (2021)")], "Monsters", {
+    kind: "comic",
+    year: 2021,
+    issueFrom: 1,
+    issueTo: 12,
+  });
+  assert.equal(full.kind, "exact");
 });

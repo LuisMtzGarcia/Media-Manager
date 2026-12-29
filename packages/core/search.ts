@@ -113,6 +113,99 @@ function exactComicAutoApproval(
     offer.plan.year === s.data.year
   );
 }
+type ChosenListingRow = {
+  provider: string;
+  name: string;
+  series: string;
+  year: number;
+  ref: string;
+  kind: string;
+  format: string | null;
+  issue: number | null;
+  issue_from: number | null;
+  issue_to: number | null;
+};
+function chosenListingMatches(release: Hit, chosen: ChosenListingRow) {
+  if (release.provider !== chosen.provider || release.ref !== chosen.ref) return false;
+  if ((release.name ?? "").trim() !== chosen.name.trim()) return false;
+  const parsed = parseListingName({
+    provider: release.provider,
+    ref: release.ref,
+    name: release.name,
+  });
+  if (!parsed || parsed.kind === "invalid") return false;
+  if (normalize(parsed.series) !== normalize(chosen.series)) return false;
+  if (parsed.year !== chosen.year) return false;
+  if (chosen.format && (parsed.format ?? "issues").trim().toLowerCase() !== chosen.format.trim().toLowerCase())
+    return false;
+  if (chosen.kind === "range")
+    return (
+      parsed.kind === "range" &&
+      parsed.issueFrom === chosen.issue_from &&
+      parsed.issueTo === chosen.issue_to
+    );
+  if (chosen.kind === "single") return parsed.kind === "single" && parsed.issue === chosen.issue;
+  if (chosen.kind === "edition") return parsed.kind === "edition";
+  return false;
+}
+function bookOfferForUnits(
+  s: Search,
+  release: Hit,
+  decision: Parameters<typeof bookOffer>[2],
+  pack: boolean,
+) {
+  const direct = bookOffer(s, release, decision, pack);
+  if (direct) return direct;
+  if (s.data.kind !== "comic" || release.grant || release.extra || pack) return;
+  const parsed = parseListingName({
+    provider: release.provider,
+    ref: release.ref,
+    name: release.name,
+  });
+  if (!parsed || parsed.kind === "invalid") return;
+  const coverage = listingUnits(parsed).filter((unit) => s.units.includes(unit));
+  if (!coverage.length) return;
+  const offer = bookOffer({ ...s, units: coverage }, release, decision, pack);
+  if (!offer) return;
+  const planCoverage = offer.plan.coverage ?? [offer.unit];
+  if (planCoverage.some((unit) => !coverage.includes(unit))) return;
+  return offer;
+}
+function chosenPlan(s: Search, release: Hit): BookOffer | undefined {
+  if (s.data.kind !== "comic" || release.provider !== "getcomics" || release.grant || release.extra)
+    return;
+  const parsed = parseListingName({
+    provider: release.provider,
+    ref: release.ref,
+    name: release.name,
+  });
+  if (!parsed || parsed.kind === "invalid") return;
+  const coverage = listingUnits(parsed).filter((unit) => s.units.includes(unit));
+  if (!coverage.length) return;
+  const unit = coverage[0]!;
+  const mirrors = Array.isArray(release.mirrors) ? release.mirrors : [];
+  const pix = mirrors
+    .find((mirror) => /^pixeldrain:[a-z0-9_-]{4,32}$/i.test(mirror))
+    ?.slice("pixeldrain:".length);
+  const plan: BookPlan = {
+    book: true,
+    title: s.data.id,
+    year: s.data.year,
+    kind: "comic",
+    season: s.season,
+    unit,
+    name: release.name,
+    ...(release.quality !== undefined ? { quality: release.quality } : {}),
+    source: pix ? "pixeldrain" : "getcomics",
+    provider: "getcomics",
+    ...(pix ? { ids: [pix] } : {}),
+    ref: release.ref,
+    ...(mirrors.length ? { mirrors } : {}),
+    english: true,
+    coverage,
+  };
+  return { plan, unit };
+}
 export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
@@ -352,10 +445,44 @@ export class Searches {
       true,
     );
   }
+  private async chosenListings(request: string, db?: PoolClient): Promise<ChosenListingRow[]> {
+    const query =
+      "select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings l join comic_intakes i on i.id=l.intake_id where i.request=$1 and l.chosen order by l.idx";
+    const result = db
+      ? await db.query(query, [request])
+      : await this.state.pool.query(query, [request]);
+    return result.rows as ChosenListingRow[];
+  }
   private async save(s: Search, hits: Hit[], notes: string[]) {
-    const rows = decide(s, hits)
+    let rows = decide(s, hits)
       .map((verdict) => bookDecision(s, verdict))
       .slice(0, 300);
+    if (s.data.kind === "comic") {
+      const chosen = await this.chosenListings(s.request);
+      if (chosen.length)
+        rows = rows.map((row) => {
+          if (row.outcome !== "reject") return row;
+          const parsed = parseListingName({
+            provider: row.hit.provider,
+            ref: row.hit.ref,
+            name: row.hit.name,
+          });
+          if (!parsed || parsed.kind === "invalid") return row;
+          if (
+            parsed.year !== s.data.year ||
+            normalize(parsed.series) !== normalize(s.data.name)
+          )
+            return row;
+          return {
+            ...row,
+            outcome: "review",
+            units: listingUnits(parsed),
+            reasons: row.reasons.filter(
+              (reason) => !["spin-off or different title", "collection instead of issues", "alternate edition"].includes(reason),
+            ),
+          };
+        });
+    }
     if (s.data.kind === "comic") {
       for (const row of rows) {
         const offer = bookOffer(s, row.hit, row);
@@ -461,76 +588,107 @@ export class Searches {
       const requested = sortedUnits(s.requested ?? s.units);
       const requestSeries = normalize(s.data.name);
       const requestYear = s.data.year;
-      const candidate = (row: (typeof rows)[number]) => {
-        if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
-        const offer = bookOffer(s, row.release, row.decision, !!row.pack);
-        if (!offer) return;
-        const identity = listingIdentity(row.release);
-        if (!identity || identity.year === undefined || identity.year !== requestYear) return;
-        if (identity.series !== requestSeries) return;
-        if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
-        const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
-        if (!sameUnits(identity.coverage, coverage)) return;
-        if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return;
-        return { row, offer, coverage };
-      };
+      const chosen = await this.chosenListings(s.request, db);
       let approvedKeys: string[] = [];
-      const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
-      if (single) {
-        for (const other of rows) {
-          if (other.key === discoveryKey) continue;
-          if (!storedSeedsConfirmed(other.release)) continue;
-          const otherOffer = bookOffer(s, other.release, other.decision, !!other.pack);
-          if (!otherOffer) continue;
-          const identity = listingIdentity(other.release);
-          if (
-            !identity ||
-            identity.year !== requestYear ||
-            identity.series !== requestSeries ||
-            !sameUnits(identity.coverage, requested)
-          )
-            return false;
-        }
-        approvedKeys = [discoveryKey];
-      } else {
-        const exact = rows
-          .map((row) => candidate(row))
-          .filter((entry): entry is NonNullable<typeof entry> => !!entry);
-        if (!exact.some((entry) => entry.row.key === discoveryKey)) return false;
-        const unique = new Map<string, (typeof exact)[number]>();
-        for (const entry of exact) {
-          const key = entry.coverage.join(",");
-          if (!unique.has(key)) unique.set(key, entry);
-        }
-        const chosen = [...unique.values()].sort(
-          (a, b) => a.coverage[0]! - b.coverage[0]! || b.coverage.length - a.coverage.length,
-        );
-        const covered: number[] = [];
-        const picked: typeof exact = [];
+      if (chosen.length) {
+        const matched: Array<{ key: string; coverage: number[] }> = [];
         for (const entry of chosen) {
-          if (entry.coverage.some((unit) => covered.includes(unit))) continue;
+          const row = rows.find((candidate) => chosenListingMatches(candidate.release, entry));
+          if (!row) return false;
+          const offer =
+            bookOfferForUnits(s, row.release, row.decision, !!row.pack) ??
+            chosenPlan(s, row.release);
+          if (!offer) return false;
+          const parsed = parseListingName({
+            provider: row.release.provider,
+            ref: row.release.ref,
+            name: row.release.name,
+          });
+          if (!parsed || parsed.kind === "invalid") return false;
+          if (parsed.year !== requestYear || normalize(parsed.series) !== requestSeries) return false;
+          const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+          if (!sameUnits(coverage, sortedUnits(listingUnits(parsed)))) return false;
+          if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return false;
+          if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
+          matched.push({ key: row.key, coverage });
+        }
+        const covered: number[] = [];
+        for (const entry of matched) {
+          if (entry.coverage.some((unit) => covered.includes(unit))) return false;
           covered.push(...entry.coverage);
-          picked.push(entry);
         }
-        const sortedCovered = sortedUnits(covered);
-        if (picked.length < 2 || !sameUnits(sortedCovered, requested)) return false;
-        if (!picked.some((entry) => entry.row.key === discoveryKey)) return false;
-        const pickedKeys = new Set(picked.map((entry) => entry.row.key));
-        for (const row of rows) {
-          if (pickedKeys.has(row.key)) continue;
-          if (!storedSeedsConfirmed(row.release)) continue;
-          const offer = bookOffer(s, row.release, row.decision, !!row.pack);
-          if (!offer) continue;
+        if (!sameUnits(sortedUnits(covered), requested)) return false;
+        approvedKeys = [...new Set(matched.map((entry) => entry.key))];
+      } else {
+        const candidate = (row: (typeof rows)[number]) => {
+          if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
+          const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
+          if (!offer) return;
           const identity = listingIdentity(row.release);
-          if (
-            !identity ||
-            identity.year !== requestYear ||
-            identity.series !== requestSeries ||
-            identity.coverage.some((unit) => requested.includes(unit))
-          )
-            return false;
+          if (!identity || identity.year === undefined || identity.year !== requestYear) return;
+          if (identity.series !== requestSeries) return;
+          if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
+          const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+          if (!sameUnits(identity.coverage, coverage)) return;
+          if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return;
+          return { row, offer, coverage };
+        };
+        const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
+        if (single) {
+          for (const other of rows) {
+            if (other.key === discoveryKey) continue;
+            if (!storedSeedsConfirmed(other.release)) continue;
+            const otherOffer = bookOfferForUnits(s, other.release, other.decision, !!other.pack);
+            if (!otherOffer) continue;
+            const identity = listingIdentity(other.release);
+            if (
+              !identity ||
+              identity.year !== requestYear ||
+              identity.series !== requestSeries ||
+              !sameUnits(identity.coverage, requested)
+            )
+              return false;
+          }
+          approvedKeys = [discoveryKey];
+        } else {
+          const exact = rows
+            .map((row) => candidate(row))
+            .filter((entry): entry is NonNullable<typeof entry> => !!entry);
+          if (!exact.some((entry) => entry.row.key === discoveryKey)) return false;
+          const unique = new Map<string, (typeof exact)[number]>();
+          for (const entry of exact) {
+            const key = entry.coverage.join(",");
+            if (!unique.has(key)) unique.set(key, entry);
+          }
+          const picked = [...unique.values()].sort(
+            (a, b) => a.coverage[0]! - b.coverage[0]! || b.coverage.length - a.coverage.length,
+          );
+          const covered: number[] = [];
+          const selected: typeof exact = [];
+          for (const entry of picked) {
+            if (entry.coverage.some((unit) => covered.includes(unit))) continue;
+            covered.push(...entry.coverage);
+            selected.push(entry);
+          }
+          if (selected.length < 2 || !sameUnits(sortedUnits(covered), requested)) return false;
+          if (!selected.some((entry) => entry.row.key === discoveryKey)) return false;
+          const pickedKeys = new Set(selected.map((entry) => entry.row.key));
+          for (const row of rows) {
+            if (pickedKeys.has(row.key)) continue;
+            if (!storedSeedsConfirmed(row.release)) continue;
+            const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
+            if (!offer) continue;
+            const identity = listingIdentity(row.release);
+            if (
+              !identity ||
+              identity.year !== requestYear ||
+              identity.series !== requestSeries ||
+              identity.coverage.some((unit) => requested.includes(unit))
+            )
+              return false;
+          }
+          approvedKeys = selected.map((entry) => entry.row.key);
         }
-        approvedKeys = picked.map((entry) => entry.row.key);
       }
       await db.query("update searches set enabled=true where request=$1", [s.request]);
       for (const key of approvedKeys)
@@ -544,7 +702,9 @@ export class Searches {
         " " +
         discoveryKey.slice(0, 12) +
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
-        " once automatically for this exact comic request. No standing trust, pack or bypass is created.";
+        (chosen.length
+          ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
+          : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
       await db.query(
         "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
         [s.request, summary],
@@ -608,7 +768,7 @@ export class Searches {
       if (uniqueLimits.includes("BUDGET")) {
         const reset = (
           await this.state.pool.query(
-            "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
+            "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
           )
         ).rows[0] as { at?: string; seconds?: number } | undefined;
         const at = reset?.at ?? "00:00";
@@ -616,7 +776,7 @@ export class Searches {
         return this.set(
           s,
           "waiting",
-          `Limited search: daily GetComics search limit reached. Will try again at ${at} UTC when the limit resets. See /history ${s.request.slice(0, 8)}.`,
+          `Limited search: daily GetComics search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
           delay,
         );
       }
@@ -642,10 +802,19 @@ export class Searches {
     const eligible = choices.filter(
       (r) => r.release.grant && r.release.coverage.some((n: number) => s.units.includes(n)),
     );
+    const chosenListings =
+      s.data.kind === "comic" ? await this.chosenListings(s.request) : [];
     const offers = new Map<string, BookOffer>();
     if (s.data.kind === "comic" || s.data.kind === "manga") {
       for (const r of choices) {
-        const offer = bookOffer(s, r.release, r.decision, !!r.pack);
+        let offer =
+          s.data.kind === "comic"
+            ? bookOfferForUnits(s, r.release, r.decision, !!r.pack)
+            : bookOffer(s, r.release, r.decision, !!r.pack);
+        if (!offer && chosenListings.length) {
+          const match = chosenListings.find((entry) => chosenListingMatches(r.release, entry));
+          if (match) offer = chosenPlan(s, r.release);
+        }
         if (offer) offers.set(r.key, offer);
       }
     }
@@ -821,7 +990,12 @@ export class Searches {
     )?.audioPreference?.label;
     let autoNote = "";
     if (s.auto_approve && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
-      if (!offer) {
+      if (chosenListings.length) {
+        const approved = await this.autoApprove(s, option.key);
+        if (approved) return;
+        autoNote =
+          "Automatic approval skipped: found content does not match the chosen listing. ";
+      } else if (!offer) {
         autoNote = "Automatic approval skipped: discovery is not an exact single-book match. ";
       } else if (!(option.accepted || option.trusted)) {
         const requestUnits = sortedUnits(s.requested ?? s.units);
@@ -844,7 +1018,7 @@ export class Searches {
           !h.grant;
         let conflict = false;
         for (const r of choices) {
-          const other = offers.get(r.key) ?? bookOffer(s, r.release, r.decision, !!r.pack);
+          const other = offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack);
           if (!other) continue;
           const identity = listingIdentity(r.release as Hit);
           if (

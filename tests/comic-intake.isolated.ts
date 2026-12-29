@@ -734,7 +734,7 @@ test("daily limit message explains the reason and retry time without claiming a 
     await deliverReplies(state, bot);
     const body = sends.map((s) => s.body).join("\n");
     assert.match(body, /daily GetComics request limit is reached/i);
-    assert.match(body, /UTC/);
+    assert.match(body, /\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z]{2,5}/);
     assert.doesNotMatch(body, /Starting download/i);
   });
 });
@@ -858,7 +858,7 @@ test("exact match on a spent daily limit does not claim a download started and s
     const first = sends.map((s) => s.body).join("\n");
     assert.doesNotMatch(first, /Starting download/i);
     assert.match(first, /daily GetComics request limit is reached/i);
-    assert.match(first, /UTC/);
+    assert.match(first, /\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z]{2,5}/);
     const id = (
       await state.pool.query("select id from requests where actor='telegram:42'")
     ).rows[0].id as string;
@@ -894,7 +894,7 @@ test("exact match on a spent daily limit does not claim a download started and s
     ).rows[0];
     assert.equal(row.phase, "waiting");
     assert.match(row.summary, /Limited search: daily GetComics search limit reached/);
-    assert.match(row.summary, /UTC/);
+    assert.match(row.summary, /\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Z]{2,5}/);
     assert.equal(
       await count(state, "select count(*)::int n from search_alerts where request=$1 and body like '%daily GetComics search limit reached%'", [id]),
       1,
@@ -1004,10 +1004,267 @@ test("a chosen combination uses both recorded listings without a discovery query
     const row = (
       await state.pool.query("select phase from searches where request=$1", [id])
     ).rows[0];
-    assert.ok(["transferring", "review"].includes(row.phase));
+    assert.equal(row.phase, "transferring");
     assert.equal(
-      await count(state, "select count(*)::int n from discoveries where request=$1", [id]),
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
       2,
+    );
+  });
+});
+
+test("dead recorded listing is remembered as rejected and next pass searches GetComics and Prowlarr", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Harbor Signal #1 (2026)", "/other-comics/harbor-signal-1/"),
+    ]);
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    const previous = process.env.PROWLARR_KEY;
+    process.env.PROWLARR_KEY = "test-key";
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.origin === "https://getcomics.org" && url.pathname === "/other-comics/harbor-signal-1/" && !url.search)
+        return new Response("<html><body>Gone</body></html>", {
+          headers: { "content-type": "text/html" },
+        });
+      if (url.origin === "https://getcomics.org") {
+        if (url.searchParams.get("feed") === "rss2")
+          return new Response('<rss version="2.0"><channel><title>GetComics</title></channel></rss>', {
+            headers: { "content-type": "application/rss+xml" },
+          });
+        return new Response(emptyHtml, { headers: { "content-type": "text/html" } });
+      }
+      if (url.origin === "http://127.0.0.1:9696") {
+        if (url.pathname === "/api/v1/indexer")
+          return Response.json([{ id: 7, protocol: "torrent", enable: true, name: "1337x" }]);
+        return Response.json([]);
+      }
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      const searches = new Searches(
+        state,
+        { async transfer() { return "bound"; }, async stop() {} },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(id);
+      assert.equal(
+        await count(state, "select count(*)::int n from discoveries where request=$1 and rejected", [id]),
+        1,
+      );
+      assert.equal(
+        urls.filter((u) => new URL(u).pathname === "/other-comics/harbor-signal-1/").length,
+        1,
+      );
+      await state.pool.query("update searches set due=now() where request=$1", [id]);
+      urls.length = 0;
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig;
+      if (previous === undefined) delete process.env.PROWLARR_KEY;
+      else process.env.PROWLARR_KEY = previous;
+    }
+    assert.ok(
+      urls.some(
+        (u) => new URL(u).origin === "https://getcomics.org" && new URL(u).searchParams.get("s"),
+      ),
+    );
+    assert.ok(
+      urls.some(
+        (u) => new URL(u).origin === "http://127.0.0.1:9696" && new URL(u).pathname === "/api/v1/indexer",
+      ),
+    );
+    assert.equal(
+      urls.filter((u) => new URL(u).pathname === "/other-comics/harbor-signal-1/").length,
+      0,
+    );
+  });
+});
+
+test("daily limit retry time follows the database time zone", async () => {
+  await withSchema(async (state) => {
+    await state.pool.query("set timezone='Asia/Tokyo'");
+    const expected = (
+      await state.pool.query(
+        "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at",
+      )
+    ).rows[0].at as string;
+    assert.match(expected, /JST$/);
+    const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('getcomics',current_date,90) on conflict(provider,day) do update set used=90",
+    );
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw Error("UNEXPECTED_HTTP");
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    const body = (
+      await state.pool.query("select body from telegram_outbox where mid like 'intake:%:budget'")
+    ).rows[0].body as string;
+    assert.ok(body.includes(expected), body);
+    assert.doesNotMatch(body, /\bUTC\b/);
+  });
+});
+
+test("choosing a collected edition from the question approves that exact listing", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("30 Days of Night (TPB) (2002)", "/other-comics/30-days-of-night-tpb-2002/"),
+    ]);
+    await deliverReplies(state, bot);
+    const yes = botFor([msg(2, 42, "yes")]);
+    await consume(state, yes.bot, new Set(["42"]));
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    assert.ok(id);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (
+        url.origin === "https://getcomics.org" &&
+        url.pathname === "/other-comics/30-days-of-night-tpb-2002/" &&
+        !url.search
+      )
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    try {
+      const searches = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "bound";
+          },
+          async stop() {},
+        },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.match(row.summary, /chosen comic listing/);
+    assert.doesNotMatch(row.summary, /Review source|Automatic approval skipped/);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      1,
+    );
+    assert.equal(jobs.length, 0);
+    const asset = (
+      await state.pool.query(
+        "select a.id from assets a join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.id=$1 limit 1",
+        [id],
+      )
+    ).rows[0] as { id: string };
+    const hash = "c".repeat(64);
+    await state.pool.query("update assets set hash=$2 where id=$1", [asset.id, hash]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'verified',1,'{}'::jsonb)",
+      [asset.id, hash],
+    );
+    const orig2 = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (
+        url.origin === "https://getcomics.org" &&
+        url.pathname === "/other-comics/30-days-of-night-tpb-2002/" &&
+        !url.search
+      )
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      const searches = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "bound";
+          },
+          async stop() {},
+        },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig2;
+    }
+    assert.equal(jobs.length, 1);
+  });
+});
+
+test("a chosen listing whose later content differs asks again instead of auto-approving", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("30 Days of Night (TPB) (2002)", "/other-comics/30-days-of-night-tpb-2002/"),
+    ]);
+    await deliverReplies(state, bot);
+    const yes = botFor([msg(2, 42, "yes")]);
+    await consume(state, yes.bot, new Set(["42"]));
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    const jobs: Job[] = [];
+    const searches = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "bound";
+        },
+        async stop() {},
+      },
+      {
+        collect: async () => ({
+          hits: [hit("30 Days of Night (TPB) (2002)", "/other-comics/different-tpb/")],
+          notes: [],
+        }),
+      } as never,
+      async () => [],
+    );
+    await searches.run(id);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(row.phase, "review");
+    assert.match(row.summary, /does not match the chosen listing/);
+    assert.match(row.summary, /Review source|Approve once/);
+    assert.equal(jobs.length, 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      0,
     );
   });
 });
