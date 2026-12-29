@@ -4049,6 +4049,42 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
   assert.match(startSource, /WEB_CHAT_ORIGIN is not configured/);
 });
 
+test("rehearsal web chat configuration requires an explicit web chat port and never falls back to 3220", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    writeFileSync(
+      join(fixture.repo, ".env"),
+      "SECRET_SENTINEL=do-not-log-this-value\nWEB_CHAT_ORIGIN=https://desktop.tail98308c.ts.net\n",
+    );
+    const script = `${driverPrefix()}
+$env:MM_REHEARSAL_MODE='1'
+$env:MM_REHEARSAL_ROOT=${psQuote(fixture.repo)}
+$env:MM_REHEARSAL_API_PORT='20100'
+Remove-Item Env:MM_REHEARSAL_WEB_CHAT_PORT -ErrorAction SilentlyContinue
+. ${psQuote(join(fixture.repo, "scripts", "service-recovery.ps1"))}
+. ${psQuote(join(fixture.repo, "scripts", "service-supervisor.ps1"))}
+$missing=$null
+try{ $null=Get-ServiceSupervisionConfiguration -DeploymentRoot ${psQuote(fixture.repo)}; $missing='none' }catch{ $missing=[string]$_.Exception.Message }
+$env:MM_REHEARSAL_WEB_CHAT_PORT='20101'
+$configured=Get-ServiceSupervisionConfiguration -DeploymentRoot ${psQuote(fixture.repo)}
+$out=[ordered]@{ missing=$missing; port=[int]$configured.WebChatPort; probe=[string]$configured.WebChatProbeUrl; configured=[bool]$configured.WebChatConfigured }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 10))
+`;
+    const raw = JSON.parse(runPowerShell(script)) as {
+      missing: string;
+      port: number;
+      probe: string;
+      configured: boolean;
+    };
+    assert.match(raw.missing, /MM_REHEARSAL_WEB_CHAT_PORT is required/i);
+    assert.equal(raw.port, 20101);
+    assert.equal(raw.probe, "http://127.0.0.1:20101/healthz");
+    assert.equal(raw.configured, true);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("stop-managed stops only verified API and worker for the pinned deployment and preserves other processes", () => {
   const fixture = defaultFixture({
     pauseInitially: true,

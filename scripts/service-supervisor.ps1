@@ -293,11 +293,14 @@ function Get-ServiceSupervisionConfiguration {
     $deploymentKey=Get-ServiceSupervisionDeploymentKey -DeploymentRoot $root
     $powerShellPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root '.tools') 'pwsh\pwsh.exe')
     $apiPort=Get-RecoveryRehearsalPort -Name 'API_PORT' -Default 3210
+    $webChatConfigured=Test-RecoveryWebChatConfigured -DeploymentRoot $root
     $webChatPort=3220
     if(Test-RecoveryRehearsalMode){
         $webChatRaw=[Environment]::GetEnvironmentVariable('MM_REHEARSAL_WEB_CHAT_PORT')
-        if(-not [string]::IsNullOrWhiteSpace($webChatRaw)){
+        if($webChatConfigured -or -not [string]::IsNullOrWhiteSpace($webChatRaw)){
             $webChatPort=Get-RecoveryRehearsalPort -Name 'WEB_CHAT_PORT' -Default 3220
+        }else{
+            $webChatPort=0
         }
     }
     return [pscustomobject]@{
@@ -335,7 +338,7 @@ function Get-ServiceSupervisionConfiguration {
         WebChatErrorLog=(Join-Path $runtime 'web-chat-error.log')
         WebChatPort=$webChatPort
         WebChatProbeUrl="http://127.0.0.1:$webChatPort/healthz"
-        WebChatConfigured=(Test-RecoveryWebChatConfigured -DeploymentRoot $root)
+        WebChatConfigured=$webChatConfigured
     }
 }
 
