@@ -80,6 +80,8 @@ function searchEngine(rows: Record<string, unknown>[], logRows: { detail: string
         if (sql.startsWith("select d.*,ts.actor")) return { rows, rowCount: rows.length };
         if (sql.startsWith("select detail from search_log"))
           return { rows: logRows, rowCount: logRows.length };
+        if (sql.startsWith("select to_char(date_trunc('day', now())"))
+          return { rows: [{ at: "00:00", seconds: 3600 }], rowCount: 1 };
         throw Error("UNEXPECTED_POOL_QUERY: " + sql);
       },
     },

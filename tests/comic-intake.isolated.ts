@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { State } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
-import { consume, type Messenger, type Update } from "../packages/core/telegram";
+import { consume, deliverReplies, type Messenger, type Update } from "../packages/core/telegram";
 import { ComicIntakeWorker, intakeScope, type IntakeHit } from "../packages/core/comic-intake";
-import { Discovery } from "../packages/core/discovery";
+import { COMIC_INTAKE_LOOKUP_LIMIT, Discovery } from "../packages/core/discovery";
+import { Searches, type Job, type Transport } from "../packages/core/search";
 
 const withTimeout = async <T>(p: Promise<T>, ms = 8000): Promise<T> =>
   Promise.race([
@@ -478,10 +479,9 @@ test("consume: polite comicbook with # records intake; missing/wrong year held; 
     ]);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 0);
     assert.equal(await count(state, "select count(*)::int n from requests"), 0);
-    await state.pool.query("update comic_intakes set next_attempt=now()");
-    await new ComicIntakeWorker(state).runDue(async () => [hit("Harbor Signal #1", "/ok", 2026)]);
-    assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 1);
-    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"), 1);
+    const asked = (await state.pool.query("select body from telegram_outbox where mid like 'intake:%:choices'")).rows[0].body;
+    assert.match(asked, /Harbor Signal \(2025\) #1/);
   });
 });
 test("range scope via provider HTTP: lone #2 is incomplete, exact #2-4 is gated evidence only", async () => {
@@ -550,5 +550,464 @@ test("decimal trailing .5 is not an issue and range hit does not satisfy single"
     await consume(state, bot, new Set(["42"]));
     await new ComicIntakeWorker(state).runDue(async () => [hit("Harbor Signal #1-4", "/range")]);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_discoveries"), 0);
+  });
+});
+
+const rssItemsBody = (items: string[]) =>
+  '<rss version="2.0"><channel><title>GetComics</title>' +
+  items
+    .map(
+      (title, i) =>
+        '<item><title>' + title + '</title><link>https://getcomics.org/other/f-' + i + '/</link></item>',
+    )
+    .join("") +
+  '</channel></rss>';
+const emptyHtml = '<html><body><nav class="pagination-noresults"></nav></body></html>';
+const filler = Array.from({ length: 10 }, (_, i) => 'Filler ' + i + ' #1 (2020)');
+
+test("lookup uses paged and HTML search variants for real comic titles", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      const q = url.searchParams.get("s");
+      const feed = url.searchParams.get("feed") === "rss2";
+      const page = Number(url.searchParams.get("paged") ?? "1");
+      if (q === "NYX" && feed && page === 1)
+        return new Response(rssItemsBody(filler), { headers: { "content-type": "application/rss+xml" } });
+      if (q === "NYX 2003" && feed)
+        return new Response(rssItemsBody([]), { headers: { "content-type": "application/rss+xml" } });
+      if (q === "NYX 2003" && !feed)
+        return new Response(emptyHtml, { headers: { "content-type": "text/html" } });
+      if (q === "NYX" && feed && page === 2)
+        return new Response(rssItemsBody(["NYX #1 – 7 (2003-2005)"]), {
+          headers: { "content-type": "application/rss+xml" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.ok(urls.length <= COMIC_INTAKE_LOOKUP_LIMIT, String(urls.length));
+    assert.ok(urls.some((u) => new URL(u).searchParams.get("s") === "NYX 2003"));
+    assert.ok(urls.some((u) => new URL(u).searchParams.get("paged") === "2"));
+    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
+    const row = (
+      await state.pool.query(
+        "select r.units,t.data from requests r join titles t on t.id=r.title",
+      )
+    ).rows[0];
+    assert.equal(row.data.name, "NYX");
+    assert.equal(row.data.year, 2003);
+    assert.deepEqual(row.units, [1, 2, 3, 4, 5, 6, 7]);
+  });
+});
+
+test("lookup stops at the fixed small per-attempt limit and reports no match once", async () => {
+  await withSchema(async (state) => {
+    const { bot, sends } = botFor([msg(1, 42, "Download Star Wars: Darth Vader comic (2017) #1-25")]);
+    await consume(state, bot, new Set(["42"]));
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.searchParams.get("feed") === "rss2")
+        return new Response(rssItemsBody(filler), { headers: { "content-type": "application/rss+xml" } });
+      return new Response(emptyHtml, { headers: { "content-type": "text/html" } });
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(urls.length, COMIC_INTAKE_LOOKUP_LIMIT);
+    const row = (
+      await state.pool.query("select state,last_error,attempts from comic_intakes")
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.equal(row.last_error, "NO_MATCH");
+    assert.equal(row.attempts, 1);
+    await deliverReplies(state, bot);
+    const searching = sends.filter((s) => /No match found yet/.test(s.body));
+    assert.equal(searching.length, 1);
+    assert.match(searching[0]!.body, /Still looking for/);
+    assert.doesNotMatch(searching[0]!.body, /Starting download/);
+  });
+});
+
+test("collected editions ask with year, format and issues and never auto-start", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("30 Days of Night (TPB) (2002)", "/other-comics/30-days-tpb-2002/"),
+    ]);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    assert.equal(await count(state, "select count(*)::int n from searches"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"),
+      1,
+    );
+    const body = (
+      await state.pool.query("select body from telegram_outbox where mid like 'intake:%:choices'")
+    ).rows[0].body as string;
+    assert.match(body, /30 Days of Night/);
+    assert.match(body, /2002/);
+    assert.match(body, /TPB/);
+    assert.match(body, /issues/);
+  });
+});
+
+test("combined listings ask once and the chosen combination is stored for search", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Civil War comic (2006) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Civil War #1 – 3 (2006)", "/marvel/cw-1-3/"),
+      hit("Civil War #4 – 7 (2006)", "/marvel/cw-4-7/"),
+    ]);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"),
+      1,
+    );
+    const body = (
+      await state.pool.query("select body from telegram_outbox where mid like 'intake:%:choices'")
+    ).rows[0].body as string;
+    assert.match(body, /2006/);
+    assert.match(body, /issues/);
+    assert.match(body, /#1–7/);
+    assert.match(body, /2 listings/);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intake_choices where kind='combo'"),
+      1,
+    );
+    await deliverReplies(state, bot);
+    const pick = botFor([msg(2, 42, "3")]);
+    await consume(state, pick.bot, new Set(["42"]));
+    assert.equal(await count(state, "select count(*)::int n from requests"), 1);
+    const request = (
+      await state.pool.query("select id,units from requests where actor='telegram:42'")
+    ).rows[0];
+    assert.deepEqual(request.units, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(
+      await count(state, "select count(*)::int n from comic_intake_listings where intake_id=(select comic_intake from requests where id=$1)", [request.id]),
+      2,
+    );
+  });
+});
+
+test("daily limit message explains the reason and retry time without claiming a download started", async () => {
+  await withSchema(async (state) => {
+    const { bot, sends } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('getcomics',current_date,90) on conflict(provider,day) do update set used=90",
+    );
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw Error("UNEXPECTED_HTTP");
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(calls, 0);
+    const row = (
+      await state.pool.query(
+        "select state,last_error,next_attempt>now()+interval '12 hours' future from comic_intakes",
+      )
+    ).rows[0];
+    assert.equal(row.state, "pending");
+    assert.equal(row.last_error, "BUDGET");
+    assert.equal(row.future, true);
+    await deliverReplies(state, bot);
+    const body = sends.map((s) => s.body).join("\n");
+    assert.match(body, /daily GetComics request limit is reached/i);
+    assert.match(body, /UTC/);
+    assert.doesNotMatch(body, /Starting download/i);
+  });
+});
+
+test("exact intake search reuses the found listing without a discovery query and keeps detail checks", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Civil War comic (2006) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Civil War #1 – 7 (2006-2007)", "/marvel/civil-war-1-7/"),
+    ]);
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    assert.ok(id);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.origin === "https://getcomics.org" && url.pathname === "/marvel/civil-war-1-7/" && !url.search)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        return "bound";
+      },
+      async stop() {},
+    };
+    try {
+      const searches = new Searches(state, transport, new Discovery(state), async () => []);
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(urls.length, 1);
+    assert.equal(new URL(urls[0]!).searchParams.get("s"), null);
+    assert.equal(new URL(urls[0]!).pathname, "/marvel/civil-war-1-7/");
+    assert.equal(jobs.length, 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]),
+      1,
+    );
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+      "transferring",
+    );
+    const asset = (
+      await state.pool.query(
+        "select a.id from assets a join requests r on r.title=a.title and r.season=a.season and a.unit=any(r.units) where r.id=$1 limit 1",
+        [id],
+      )
+    ).rows[0] as { id: string };
+    const hash = "b".repeat(64);
+    await state.pool.query("update assets set hash=$2 where id=$1", [asset.id, hash]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'verified',1,'{}'::jsonb)",
+      [asset.id, hash],
+    );
+    const orig2 = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.origin === "https://getcomics.org" && url.pathname === "/marvel/civil-war-1-7/" && !url.search)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      const searches = new Searches(state, transport, new Discovery(state), async () => []);
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig2;
+    }
+    assert.equal(jobs.length, 1);
+  });
+});
+
+test("no-match lookups back off to daily after the first few tries", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    const delays: number[] = [];
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      if (attempt > 1) await state.pool.query("update comic_intakes set next_attempt=now()");
+      await new ComicIntakeWorker(state).runDue(async () => []);
+      const row = (
+        await state.pool.query(
+          "select extract(epoch from (next_attempt-now()))::int as delay from comic_intakes",
+        )
+      ).rows[0] as { delay: number };
+      delays.push(Number(row.delay));
+    }
+    assert.ok(delays[0]! >= 50 && delays[0]! <= 70, String(delays));
+    assert.ok(delays[1]! > delays[0]!, String(delays));
+    assert.ok(delays[2]! > delays[1]!, String(delays));
+    assert.ok(delays[3]! >= 86000, String(delays));
+    assert.equal(
+      await count(state, "select count(*)::int n from telegram_outbox where mid like 'intake:%:searching'"),
+      1,
+    );
+  });
+});
+
+test("exact match on a spent daily limit does not claim a download started and search reports retry time", async () => {
+  await withSchema(async (state) => {
+    const { bot, sends } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('getcomics',current_date,90) on conflict(provider,day) do update set used=90",
+    );
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Harbor Signal #1 (2026)", "/other-comics/harbor-signal-1/"),
+    ]);
+    await deliverReplies(state, bot);
+    const first = sends.map((s) => s.body).join("\n");
+    assert.doesNotMatch(first, /Starting download/i);
+    assert.match(first, /daily GetComics request limit is reached/i);
+    assert.match(first, /UTC/);
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    assert.ok(id);
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw Error("UNEXPECTED_HTTP");
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    try {
+      const searches = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "bound";
+          },
+          async stop() {},
+        },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(calls, 0);
+    assert.equal(jobs.length, 0);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [id])
+    ).rows[0];
+    assert.equal(row.phase, "waiting");
+    assert.match(row.summary, /Limited search: daily GetComics search limit reached/);
+    assert.match(row.summary, /UTC/);
+    assert.equal(
+      await count(state, "select count(*)::int n from search_alerts where request=$1 and body like '%daily GetComics search limit reached%'", [id]),
+      1,
+    );
+  });
+});
+
+test("pre-0131 pending intake search still reuses its recorded discovery without a new query", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Harbor Signal comic #1")]);
+    await consume(state, bot, new Set(["42"]));
+    const intake = (await state.pool.query("select id from comic_intakes")).rows[0].id;
+    await state.pool.query("insert into titles(id,data) values($1,$2)", [
+      "legacy-harbor",
+      { id: "legacy-harbor", name: "Harbor Signal", year: 2026, kind: "comic", aliases: [] },
+    ]);
+    const request = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units,auto_approve,comic_intake) values('telegram:42','legacy-harbor',1,'{1}',true,$1) returning id",
+        [intake],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into assets(title,season,unit,state) values('legacy-harbor',1,1,'needs_source')",
+    );
+    await state.pool.query(
+      "insert into searches(request,phase,enabled,expires) values($1,'searching',true,now()+interval '30 days')",
+      [request],
+    );
+    await state.pool.query(
+      "update comic_intakes set state='ready',classification='exact',request=$2 where id=$1",
+      [intake, request],
+    );
+    await state.pool.query(
+      "insert into comic_intake_discoveries(intake_id,provider,name,year,ref,query) values($1,'getcomics','Harbor Signal #1 (2026)',2026,'/other-comics/harbor-signal-1/','Harbor Signal')",
+      [intake],
+    );
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.origin === "https://getcomics.org" && url.pathname === "/other-comics/harbor-signal-1/" && !url.search)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      const searches = new Searches(
+        state,
+        { async transfer() { return "bound"; }, async stop() {} },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(request);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(urls.length, 1);
+    assert.equal(new URL(urls[0]!).searchParams.get("s"), null);
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [request]),
+      1,
+    );
+  });
+});
+
+test("a chosen combination uses both recorded listings without a discovery query", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download Civil War comic (2006) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("Civil War #1 \u2013 3 (2006)", "/marvel/cw-1-3/"),
+      hit("Civil War #4 \u2013 7 (2006)", "/marvel/cw-4-7/"),
+    ]);
+    await deliverReplies(state, bot);
+    const pick = botFor([msg(2, 42, "3")]);
+    await consume(state, pick.bot, new Set(["42"]));
+    const id = (
+      await state.pool.query("select id from requests where actor='telegram:42'")
+    ).rows[0].id as string;
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.origin === "https://getcomics.org" && !url.search && /^\/marvel\/cw-/.test(url.pathname))
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      const searches = new Searches(
+        state,
+        { async transfer() { return "bound"; }, async stop() {} },
+        new Discovery(state),
+        async () => [],
+      );
+      await searches.run(id);
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.equal(urls.length, 2);
+    assert.ok(urls.every((u) => new URL(u).searchParams.get("s") === null));
+    const row = (
+      await state.pool.query("select phase from searches where request=$1", [id])
+    ).rows[0];
+    assert.ok(["transferring", "review"].includes(row.phase));
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1", [id]),
+      2,
+    );
   });
 });

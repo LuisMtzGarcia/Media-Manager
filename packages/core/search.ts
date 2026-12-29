@@ -444,48 +444,106 @@ export class Searches {
         [s.request, s.revision],
       );
       if (!found.rowCount) return false;
-      const disc = await db.query(
-        "select key,release,decision,pack from discoveries where request=$1 and key=$2 and not rejected and decision->>'outcome'<>'reject' for update",
-        [s.request, discoveryKey],
-      );
-      const row = disc.rows[0] as
-        | { key: string; release: Hit; decision: Parameters<typeof bookOffer>[2]; pack: boolean }
-        | undefined;
-      if (!row) return false;
-      if (!exactComicAutoApproval(s, row.release, row.decision, !!row.pack)) return false;
-      const others = await db.query(
-        "select key,release,decision,pack from discoveries where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' and key<>$3",
-        [s.request, found.rows[0].attempt, discoveryKey],
-      );
-      const requested = sortedUnits(s.requested ?? s.units);
-      for (const other of others.rows as Array<{
+      const attempt = Number(found.rows[0].attempt);
+      const rows = (
+        await db.query(
+          "select key,release,decision,pack from discoveries where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' order by priority,key for update",
+          [s.request, attempt],
+        )
+      ).rows as Array<{
         key: string;
         release: Hit;
         decision: Parameters<typeof bookOffer>[2];
         pack: boolean;
-      }>) {
-        if (!storedSeedsConfirmed(other.release)) continue;
-        const otherOffer = bookOffer(s, other.release, other.decision, !!other.pack);
-        if (!otherOffer) continue;
-        const identity = listingIdentity(other.release);
-        if (
-          !identity ||
-          identity.year !== s.data.year ||
-          identity.series !== normalize(s.data.name) ||
-          !sameUnits(identity.coverage, requested)
-        )
-          return false;
+      }>;
+      const current = rows.find((row) => row.key === discoveryKey);
+      if (!current) return false;
+      const requested = sortedUnits(s.requested ?? s.units);
+      const requestSeries = normalize(s.data.name);
+      const requestYear = s.data.year;
+      const candidate = (row: (typeof rows)[number]) => {
+        if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
+        const offer = bookOffer(s, row.release, row.decision, !!row.pack);
+        if (!offer) return;
+        const identity = listingIdentity(row.release);
+        if (!identity || identity.year === undefined || identity.year !== requestYear) return;
+        if (identity.series !== requestSeries) return;
+        if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return;
+        const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+        if (!sameUnits(identity.coverage, coverage)) return;
+        if (!coverage.length || !coverage.every((unit) => requested.includes(unit))) return;
+        return { row, offer, coverage };
+      };
+      let approvedKeys: string[] = [];
+      const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
+      if (single) {
+        for (const other of rows) {
+          if (other.key === discoveryKey) continue;
+          if (!storedSeedsConfirmed(other.release)) continue;
+          const otherOffer = bookOffer(s, other.release, other.decision, !!other.pack);
+          if (!otherOffer) continue;
+          const identity = listingIdentity(other.release);
+          if (
+            !identity ||
+            identity.year !== requestYear ||
+            identity.series !== requestSeries ||
+            !sameUnits(identity.coverage, requested)
+          )
+            return false;
+        }
+        approvedKeys = [discoveryKey];
+      } else {
+        const exact = rows
+          .map((row) => candidate(row))
+          .filter((entry): entry is NonNullable<typeof entry> => !!entry);
+        if (!exact.some((entry) => entry.row.key === discoveryKey)) return false;
+        const unique = new Map<string, (typeof exact)[number]>();
+        for (const entry of exact) {
+          const key = entry.coverage.join(",");
+          if (!unique.has(key)) unique.set(key, entry);
+        }
+        const chosen = [...unique.values()].sort(
+          (a, b) => a.coverage[0]! - b.coverage[0]! || b.coverage.length - a.coverage.length,
+        );
+        const covered: number[] = [];
+        const picked: typeof exact = [];
+        for (const entry of chosen) {
+          if (entry.coverage.some((unit) => covered.includes(unit))) continue;
+          covered.push(...entry.coverage);
+          picked.push(entry);
+        }
+        const sortedCovered = sortedUnits(covered);
+        if (picked.length < 2 || !sameUnits(sortedCovered, requested)) return false;
+        if (!picked.some((entry) => entry.row.key === discoveryKey)) return false;
+        const pickedKeys = new Set(picked.map((entry) => entry.row.key));
+        for (const row of rows) {
+          if (pickedKeys.has(row.key)) continue;
+          if (!storedSeedsConfirmed(row.release)) continue;
+          const offer = bookOffer(s, row.release, row.decision, !!row.pack);
+          if (!offer) continue;
+          const identity = listingIdentity(row.release);
+          if (
+            !identity ||
+            identity.year !== requestYear ||
+            identity.series !== requestSeries ||
+            identity.coverage.some((unit) => requested.includes(unit))
+          )
+            return false;
+        }
+        approvedKeys = picked.map((entry) => entry.row.key);
       }
       await db.query("update searches set enabled=true where request=$1", [s.request]);
-      await db.query("update discoveries set accepted=true where request=$1 and key=$2", [
-        s.request,
-        discoveryKey,
-      ]);
+      for (const key of approvedKeys)
+        await db.query(
+          "update discoveries set accepted=true where request=$1 and key=$2",
+          [s.request, key],
+        );
       const summary =
         "Approved " +
         s.request.slice(0, 8) +
         " " +
         discoveryKey.slice(0, 12) +
+        (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
         " once automatically for this exact comic request. No standing trust, pack or bypass is created.";
       await db.query(
         "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
@@ -546,12 +604,35 @@ export class Searches {
             c,
           ),
         );
+      const uniqueLimits = [...new Set(limits)];
+      if (uniqueLimits.includes("BUDGET")) {
+        const reset = (
+          await this.state.pool.query(
+            "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
+          )
+        ).rows[0] as { at?: string; seconds?: number } | undefined;
+        const at = reset?.at ?? "00:00";
+        const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
+        return this.set(
+          s,
+          "waiting",
+          `Limited search: daily GetComics search limit reached. Will try again at ${at} UTC when the limit resets. See /history ${s.request.slice(0, 8)}.`,
+          delay,
+        );
+      }
+      const reason = uniqueLimits.includes("COOLDOWN") || uniqueLimits.includes("RATE_LIMIT")
+        ? "GetComics asked us to wait before more requests. "
+        : uniqueLimits.includes("ACCESS_REQUIRED")
+          ? "GetComics blocked access temporarily. "
+          : uniqueLimits.includes("LAYOUT_CHANGED")
+            ? "GetComics page format changed and the provider is paused. "
+            : uniqueLimits.length
+              ? "Limited search (" + uniqueLimits.join(", ") + "). "
+              : "No viable match. ";
       return this.set(
         s,
         "waiting",
-        (limits.length
-          ? "Limited search (" + [...new Set(limits)].join(", ") + "). "
-          : "No viable match. ") +
+        reason +
           "Retrying daily for up to 30 days. See /history " +
           s.request.slice(0, 8) +
           ".",

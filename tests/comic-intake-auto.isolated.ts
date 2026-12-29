@@ -403,7 +403,7 @@ test("each UNSURE reason asks with numbered choices and queues nothing", async (
     { label: "lone issue title-only", text: "Download Harbor Signal comic", items: ["Harbor Signal #1 (2026)"], expect: /Harbor Signal \(2026\) #1/ },
     { label: "several ranges", text: "Download Harbor Signal comic", items: ["Harbor Signal #1–5 (2026)", "Harbor Signal #1–3 (2026)"], expect: /#1–5/ },
     { label: "publisher possessive", text: "Download Marvel's Eden's Trail comic", items: ["Eden's Trail #1 – 5 (2003)"], expect: /Eden's Trail \(2003\) #1–5/ },
-    { label: "several ranges fit", text: "Download Harbor Signal comic #2-4", items: ["Harbor Signal #2-4 (2026)", "Harbor Signal #1-4 (2026)"], expect: /#1–4/ },
+    { label: "several ranges fit", text: "Download Harbor Signal comic #2-4", items: ["Harbor Signal #1-4 (2026)"], expect: /#1–4/ },
   ];
   for (const c of cases) {
     await withSchema(async (state) => {

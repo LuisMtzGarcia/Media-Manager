@@ -140,6 +140,9 @@ export async function recordComicIntake(
   return r.rowCount === 1;
 }
 
+import { COMIC_INTAKE_LOOKUP_LIMIT, discoveryDailyBudget } from "./discovery";
+import { html } from "./listings";
+
 function hitYear(name: string): number | undefined {
   const m =
     name.match(/\(\s*((?:18|19|20)\d{2})\s*(?:[-–—]|to)\s*(?:18|19|20)\d{2}\s*\)\s*$/i) ??
@@ -171,17 +174,106 @@ export type ParsedListing = {
   issueFrom?: number;
   issueTo?: number;
   publisherStripped: boolean;
+  format?: string;
+  collected?: boolean;
+  extras?: boolean;
+  volume?: number;
+  volumeFrom?: number;
+  volumeTo?: number;
+  listings?: ParsedListing[];
 };
 function stripTrailingYear(name: string) {
-  const yearRange = "(?:18|19|20)\\d{2}(?:\\s*[-–—]\\s*(?:18|19|20)\\d{2})?";
+  const range = "(?:18|19|20)\\d{2}(?:\\s*[-\\u2013\\u2014]\\s*(?:18|19|20)\\d{2})?";
+  const year = "(?:18|19|20)\\d{2}";
   return name
-    .replace(new RegExp(`\\s*[([,]\\s*${yearRange}\\s*[)\\]]\\s*$`), "")
-    .replace(new RegExp(`\\s+${yearRange}\\s*$`), "")
-    .replace(new RegExp(`,\\s*${yearRange}\\s*$`), "")
+    .replace(new RegExp("\\s*[([,]\\s*" + range + "\\s*[)\\]]\\s*$"), "")
+    .replace(new RegExp("\\s+" + range + "\\s*$"), "")
+    .replace(new RegExp(",\\s*" + year + "\\s*$"), "")
     .trim();
 }
 function stripPublisherPossessive(value: string) {
   return value.replace(/^[^'’]{1,40}['’]s\s+/u, "").trim();
+}
+const EDITION_RE =
+  /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition)\b/gi;
+const EDITION_LABELS: Array<[RegExp, string]> = [
+  [/^modern era epic collection$/i, "Modern Era Epic Collection"],
+  [/^epic collection$/i, "Epic Collection"],
+  [/^complete collection$/i, "Complete Collection"],
+  [/^complete story arc$/i, "Complete Story Arc"],
+  [/^facsimile edition$/i, "Facsimile Edition"],
+  [/^fan[- ]made tpb$/i, "Fan-Made TPB"],
+  [/^trade paperback$/i, "TPB"],
+  [/^tpbs?$/i, "TPB"],
+  [/^omnibus$/i, "Omnibus"],
+  [/^compendium$/i, "Compendium"],
+  [/^deluxe edition$/i, "Deluxe Edition"],
+  [/^deluxe$/i, "Deluxe Edition"],
+  [/^hardcover$/i, "Hardcover"],
+  [/^hc$/i, "Hardcover"],
+  [/^collection$/i, "Collection"],
+  [/^variant$/i, "Variant"],
+  [/^digital edition$/i, "Digital Edition"],
+];
+function editionLabel(raw: string) {
+  for (const [re, label] of EDITION_LABELS) if (re.test(raw)) return label;
+  return raw;
+}
+function editionLabels(text: string) {
+  const found: Array<{ index: number; label: string }> = [];
+  for (const match of text.matchAll(EDITION_RE)) {
+    const label = editionLabel(match[0]);
+    if (!found.some((entry) => entry.label === label)) found.push({ index: match.index ?? 0, label });
+  }
+  return found.sort((a, b) => a.index - b.index).map((entry) => entry.label);
+}
+function removeEditionMarkers(text: string) {
+  let out = text.replace(
+    /\s*[([][^)\]]*\b(?:modern era epic collection|epic collection|complete collection|complete story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition)\b[^)\]]*[)\]]/gi,
+    " ",
+  );
+  out = out.replace(EDITION_RE, " ");
+  return out.replace(/\s+/g, " ").trim();
+}
+function requestDetails(titleText: string, scope: Record<string, unknown>) {
+  const raw = cleanText(titleText);
+  const rawFormat = editionLabels(raw);
+  let work = raw;
+  // Titles such as "30 Days of Night (TPB)" or "Series Vol. 1 - 11 (TPB)".
+  const extraSplit = work.split(/\s+\+\s+/);
+  const main = extraSplit.shift() ?? work;
+  const extrasText = extraSplit.join(" + ");
+  const mainLabels = editionLabels(main);
+  const extrasLabels = editionLabels(extrasText);
+  if (/\bextras?\b/i.test(extrasText) && !extrasLabels.some((l) => /extras/i.test(l)))
+    extrasLabels.push("Extras");
+  work = removeEditionMarkers(main);
+  const volumeMatch = work.match(/\bvol(?:ume)?\.?\s*(\d+)(?:\s*(?:[-–—]|to)\s*(\d+))?/i);
+  if (volumeMatch) {
+    work = work.slice(0, volumeMatch.index).trim();
+  } else {
+    work = work
+      .replace(/\s*[-–—:]\s*book\s*\d+\b.*$/i, " ")
+      .replace(/\bbook\s*\d+\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  const scopeFormat =
+    typeof scope.format === "string"
+      ? scope.format
+      : typeof scope.edition === "string"
+        ? scope.edition
+        : "";
+  const requestedLabels = scopeFormat ? editionLabels(scopeFormat) : [];
+  const allRequested = [...new Set([...(scopeFormat ? requestedLabels : []), ...rawFormat])];
+  return {
+    title: work.replace(/[\s,;:–—-]+$/g, "").trim(),
+    format: allRequested.length ? allRequested.join(" + ") : undefined,
+    extras: !!extrasText,
+    mainLabels,
+    extrasLabels,
+    volumeMatch,
+  };
 }
 export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
   const name = cleanText(hit.name);
@@ -197,45 +289,102 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
     /\b(?:issues?|no\.?)\s*#?\s*\d+(?:\.\d+)?[A-Za-z]/i.test(stripped) ||
     /#\s*\d+\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+|[A-Za-z])/i.test(stripped) ||
     /\b(?:issues?|no\.?)\s*#?\s*\d+\s*(?:[-–—]|to)\s*#?\s*\d+(?:\.\d+|[A-Za-z])/i.test(stripped);
+  const base = {
+    provider: hit.provider,
+    name,
+    ref: sanitizeRef(hit.ref),
+    ...(year !== undefined ? { year } : {}),
+    yearStated: year !== undefined,
+  };
   if (malformed)
-    return {
-      provider: hit.provider,
-      name,
-      ref: sanitizeRef(hit.ref),
-      series: stripped,
-      ...(year !== undefined ? { year } : {}),
-      yearStated: year !== undefined,
-      kind: "invalid",
-      publisherStripped: false,
-    };
+    return { ...base, series: stripped, kind: "invalid", publisherStripped: false };
+  const parts = stripped.split(/\s+\+\s+/);
+  const mainRaw = parts.shift() ?? stripped;
+  const extrasText = parts.join(" + ");
+  const mainLabels = editionLabels(mainRaw);
+  const extrasLabels = editionLabels(extrasText);
+  if (/\bextras?\b/i.test(extrasText) && !extrasLabels.some((l) => /extras/i.test(l)))
+    extrasLabels.push("Extras");
+  const extras = !!extrasText;
+  let main = removeEditionMarkers(mainRaw);
+  const volumeMatch = main.match(/\bvol(?:ume)?\.?\s*(\d+)(?:\s*(?:[-–—]|to)\s*(\d+))?/i);
+  const bookMatch = main.match(/\bbook\s*(\d+)\b/i);
+  const issueProbe = /#\s*\d+|\b(?:issues?|no\.?)\s*#?\s*\d+/i.test(main);
+  if (volumeMatch && (mainLabels.length > 0 || !issueProbe)) {
+    main = main.slice(0, volumeMatch.index).trim();
+  } else if (bookMatch && (mainLabels.length > 0 || !issueProbe)) {
+    main = main
+      .replace(/\s*[-–—:]\s*book\s*\d+\b.*$/i, " ")
+      .replace(/\bbook\s*\d+\b/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
   const range =
-    stripped.match(/#\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
-    stripped.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i);
+    main.match(/#\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
+    main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)\s*(?:[-–—]|to)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i);
   const single = range
     ? undefined
-    : (stripped.match(/#\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
-      stripped.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
+    : (main.match(/#\s*(\d+)(?!\d|\.\d|[A-Za-z])/i) ??
+      main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
   const token = range ?? single;
-  const series = (token ? stripped.slice(0, token.index) : stripped)
+  const series = (token ? main.slice(0, token.index) : main)
     .replace(/[\s,;:–—-]+$/g, "")
     .trim();
   if (!series) return;
+  const volumeFrom = volumeMatch ? Number(volumeMatch[1]) : undefined;
+  const volumeTo = volumeMatch && volumeMatch[2] ? Number(volumeMatch[2]) : undefined;
+  const volume = volumeFrom ?? (bookMatch ? Number(bookMatch[1]) : undefined);
+  const hasIssue = !!token;
+  const collected =
+    mainLabels.length > 0 ||
+    (!hasIssue && (extras || !!volumeMatch || !!bookMatch));
+  let format: string;
+  if (hasIssue && mainLabels.length === 0) {
+    const extra = extrasLabels.length ? " + " + extrasLabels.join(" + ") : "";
+    format = "issues" + extra;
+  } else if (mainLabels.length > 0) {
+    const all = [...new Set([...mainLabels, ...extrasLabels])];
+    format = all.join(" + ");
+  } else if (extrasLabels.length > 0) {
+    format = extrasLabels.join(" + ");
+  } else if (volumeFrom !== undefined) {
+    format = volumeTo !== undefined ? `Vol. ${volumeFrom}?${volumeTo}` : `Vol. ${volumeFrom}`;
+  } else if (volume !== undefined) {
+    format = `Book ${volume}`;
+  } else {
+    format = "single book";
+  }
+  const common = {
+    ...base,
+    series,
+    format,
+    collected,
+    extras,
+    ...(volume !== undefined ? { volume } : {}),
+    ...(volumeFrom !== undefined ? { volumeFrom } : {}),
+    ...(volumeTo !== undefined ? { volumeTo } : {}),
+    publisherStripped: false,
+  };
   if (range) {
     const from = Number(range[1]);
     const to = Number(range[2]);
     if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from)
-      return { provider: hit.provider, name, ref: sanitizeRef(hit.ref), series, ...(year !== undefined ? { year } : {}), yearStated: year !== undefined, kind: "invalid", publisherStripped: false };
-    return { provider: hit.provider, name, ref: sanitizeRef(hit.ref), series, ...(year !== undefined ? { year } : {}), yearStated: year !== undefined, kind: "range", issueFrom: from, issueTo: to, publisherStripped: false };
+      return { ...common, kind: "invalid" };
+    return { ...common, kind: "range", issueFrom: from, issueTo: to };
   }
   if (single) {
     const issue = Number(single[1]);
-    if (!Number.isSafeInteger(issue) || issue < 1)
-      return { provider: hit.provider, name, ref: sanitizeRef(hit.ref), series, ...(year !== undefined ? { year } : {}), yearStated: year !== undefined, kind: "invalid", publisherStripped: false };
-    return { provider: hit.provider, name, ref: sanitizeRef(hit.ref), series, ...(year !== undefined ? { year } : {}), yearStated: year !== undefined, kind: "single", issue, publisherStripped: false };
+    if (!Number.isSafeInteger(issue) || issue < 1) return { ...common, kind: "invalid" };
+    return { ...common, kind: "single", issue };
   }
-  return { provider: hit.provider, name, ref: sanitizeRef(hit.ref), series, ...(year !== undefined ? { year } : {}), yearStated: year !== undefined, kind: "edition", publisherStripped: false };
+  return { ...common, kind: "edition" };
 }
 export function listingUnits(p: ParsedListing): number[] {
+  if (p.listings?.length) {
+    const units = new Set<number>();
+    for (const listing of p.listings) for (const unit of listingUnits(listing)) units.add(unit);
+    return [...units].sort((a, b) => a - b);
+  }
   if (p.kind === "range" && p.issueFrom !== undefined && p.issueTo !== undefined)
     return Array.from({ length: p.issueTo - p.issueFrom + 1 }, (_, i) => p.issueFrom! + i);
   if (p.kind === "single" && p.issue !== undefined) return [p.issue];
@@ -246,7 +395,7 @@ export function formatIssues(units: number[]) {
   if (!units.length) return "";
   if (units.length === 1) return String(units[0]);
   const contiguous = units.every((unit, i) => i === 0 || unit === units[i - 1]! + 1);
-  return contiguous ? `${units[0]}–${units[units.length - 1]}` : units.join(", ");
+  return contiguous ? `${units[0]}?${units[units.length - 1]}` : units.join(", ");
 }
 export type IntakeClassification =
   | { kind: "exact"; listing: ParsedListing; units: number[] }
@@ -273,19 +422,113 @@ function issuesExact(p: ParsedListing, scope: Record<string, unknown>) {
   if (hasRange)
     return p.kind === "range" && p.issueFrom === scope.issueFrom && p.issueTo === scope.issueTo;
   if (hasIssue) return p.kind === "single" && p.issue === scope.issue;
-  return p.kind === "range" || p.kind === "edition";
+  return p.kind === "range" || (p.kind === "edition" && !p.listings);
 }
 function coverageKey(p: ParsedListing) {
   if (p.kind === "range") return `${p.issueFrom}-${p.issueTo}`;
   if (p.kind === "single") return `${p.issue}`;
   return "edition";
 }
+function formatCompatible(p: ParsedListing, requested?: string) {
+  if (!requested) return !p.collected;
+  const wanted = requested
+    .split(" + ")
+    .map((label) => label.trim().toLowerCase())
+    .filter(Boolean);
+  const actual = (p.format ?? "issues")
+    .split(" + ")
+    .map((label) => label.trim().toLowerCase())
+    .filter(Boolean);
+  return wanted.every((label) => actual.some((value) => value.includes(label) || label.includes(value)));
+}
+function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>) {
+  const singles: ParsedListing[] = [];
+  const seen = new Set<string>();
+  for (const p of relevant) {
+    const key = [
+      normalize(p.series),
+      p.year ?? "",
+      p.format ?? "issues",
+      coverageKey(p),
+    ].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    singles.push(p);
+  }
+  const combos: ParsedListing[] = [];
+  const hasRange = typeof scope.issueFrom === "number" && typeof scope.issueTo === "number";
+  if (hasRange) {
+    const from = scope.issueFrom as number;
+    const to = scope.issueTo as number;
+    const requested = Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const groups = new Map<string, ParsedListing[]>();
+    for (const p of relevant) {
+      if (p.kind !== "range" && p.kind !== "single") continue;
+      if (p.collected || p.format !== "issues" || !p.yearStated || p.year === undefined) continue;
+      const units = listingUnits(p);
+      if (!units.length || !units.every((unit) => requested.includes(unit))) continue;
+      const key = normalize(p.series) + "|" + p.year;
+      const list = groups.get(key) ?? [];
+      if (!list.some((other) => other.ref === p.ref && other.name === p.name)) list.push(p);
+      groups.set(key, list);
+    }
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      const sorted = [...group].sort(
+        (a, b) =>
+          (a.issueFrom ?? a.issue ?? 0) - (b.issueFrom ?? b.issue ?? 0) ||
+          (b.issueTo ?? b.issue ?? 0) - (a.issueTo ?? a.issue ?? 0),
+      );
+      const picked: ParsedListing[] = [];
+      const covered = new Set<number>();
+      let next = from;
+      while (next <= to) {
+        const candidate = sorted.find((p) => {
+          const units = listingUnits(p);
+          return units.includes(next) && units.every((unit) => !covered.has(unit));
+        });
+        if (!candidate) break;
+        picked.push(candidate);
+        for (const unit of listingUnits(candidate)) covered.add(unit);
+        while (covered.has(next)) next++;
+      }
+      if (picked.length < 2 || next <= to || !requested.every((unit) => covered.has(unit))) continue;
+      const allUnits = [...covered].sort((a, b) => a - b);
+      const contiguous = allUnits.every((unit, i) => i === 0 || unit === allUnits[i - 1]! + 1);
+      const first = picked[0]!;
+      const key = normalize(first.series) + "|" + (first.year ?? "") + "|" + allUnits.join(",");
+      if (combos.some((c) => normalize(c.series) + "|" + (c.year ?? "") + "|" + listingUnits(c).join(",") === key))
+        continue;
+      combos.push({
+        provider: first.provider,
+        name: picked.map((p) => p.name).join(" + "),
+        ref: first.ref,
+        series: first.series,
+        ...(first.year !== undefined ? { year: first.year } : {}),
+        yearStated: true,
+        kind: contiguous ? "range" : "edition",
+        ...(contiguous ? { issueFrom: allUnits[0], issueTo: allUnits[allUnits.length - 1] } : {}),
+        format: "issues",
+        collected: false,
+        listings: picked,
+        publisherStripped: picked.some((p) => p.publisherStripped),
+      });
+    }
+  }
+  const out = singles.slice(0, combos.length ? 4 : 5);
+  for (const combo of combos) {
+    if (out.length >= 5) break;
+    out.push(combo);
+  }
+  return out;
+}
 export function classifyIntake(
   hits: IntakeHit[],
   titleText: string,
   scope: Record<string, unknown>,
 ): IntakeClassification {
-  const reqNorm = normalize(titleText);
+  const req = requestDetails(titleText, scope);
+  const reqNorm = normalize(req.title);
   if (!reqNorm) return { kind: "none" };
   const parsed = hits
     .map(parseListingName)
@@ -297,44 +540,51 @@ export function classifyIntake(
       p.publisherStripped = true;
       return true;
     }
-    if (normalize(stripPublisherPossessive(titleText)) === seriesNorm) {
+    if (normalize(stripPublisherPossessive(req.title)) === seriesNorm) {
       p.publisherStripped = true;
       return true;
     }
+    const tail = p.series.match(/^.+?(?::|\s+[-\u2013\u2014]\s+)\s*(.+)$/);
+    if (tail && normalize(tail[1]!) === reqNorm) return true;
     return false;
   });
   if (!titleMatches.length) return { kind: "none" };
   const reqYear = typeof scope.year === "number" ? scope.year : undefined;
-  const yearFiltered = titleMatches.filter(
-    (p) => reqYear === undefined || p.year === undefined || p.year === reqYear,
-  );
-  if (!yearFiltered.length) return { kind: "none" };
-  const relevant = yearFiltered.filter((p) => issueRelevant(p, scope));
+  const relevant = titleMatches.filter((p) => issueRelevant(p, scope));
   if (!relevant.length) return { kind: "none" };
+  const statedYears = new Set(
+    relevant.filter((p) => p.yearStated && p.year !== undefined).map((p) => p.year as number),
+  );
+  const yearUniqueOk = reqYear !== undefined || statedYears.size <= 1;
+  const exactCandidates = relevant.filter(
+    (p) =>
+      !p.publisherStripped &&
+      p.yearStated &&
+      (reqYear === undefined || p.year === reqYear) &&
+      formatCompatible(p, req.format) &&
+      issuesExact(p, scope),
+  );
+  const titleOnly =
+    typeof scope.issueFrom !== "number" && typeof scope.issue !== "number";
+  const exactCoverage = new Set(exactCandidates.map(coverageKey));
+  if (yearUniqueOk && exactCandidates.length && (!titleOnly || exactCoverage.size === 1)) {
+    const exact = exactCandidates[0]!;
+    return { kind: "exact", listing: exact, units: listingUnits(exact) };
+  }
   const reasons: string[] = [];
   if (relevant.some((p) => p.publisherStripped)) reasons.push("publisher");
-  if (relevant.some((p) => p.year === undefined)) reasons.push("year-missing");
-  if (reqYear === undefined) {
-    const years = new Set(relevant.map((p) => p.year).filter((y): y is number => y !== undefined));
-    if (years.size > 1) reasons.push("years");
-  }
+  if (relevant.some((p) => !p.yearStated)) reasons.push("year-missing");
+  if (reqYear === undefined && statedYears.size > 1) reasons.push("years");
+  else if (reqYear !== undefined && relevant.some((p) => p.yearStated && p.year !== reqYear))
+    reasons.push("year");
   if (relevant.some((p) => !issuesExact(p, scope))) reasons.push("coverage");
-  const seriesKeys = new Set(relevant.map((p) => normalize(p.series) + "|" + (p.year ?? "")));
-  if (seriesKeys.size > 1) reasons.push("series");
-  if (new Set(relevant.map(coverageKey)).size > 1) reasons.push("ranges");
-  if (reasons.length) {
-    const seen = new Set<string>();
-    const choices: ParsedListing[] = [];
-    for (const p of relevant) {
-      const key = p.ref + "|" + normalize(p.name) + "|" + (p.year ?? "") + "|" + coverageKey(p);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      choices.push(p);
-      if (choices.length >= 5) break;
-    }
-    return { kind: "unsure", choices, reason: reasons.join(",") };
-  }
-  return { kind: "exact", listing: relevant[0]!, units: listingUnits(relevant[0]!) };
+  if (relevant.some((p) => !formatCompatible(p, req.format))) reasons.push("format");
+  if (relevant.some((p) => p.collected)) reasons.push("edition");
+  if (titleOnly && exactCoverage.size > 1) reasons.push("ranges");
+  if (!reasons.length) reasons.push("match");
+  const choices = buildChoices(relevant, scope);
+  if (!choices.length) return { kind: "none" };
+  return { kind: "unsure", choices, reason: [...new Set(reasons)].join(",") };
 }
 export type IntakeListing = {
   provider: string;
@@ -346,6 +596,7 @@ export type IntakeListing = {
   issue?: number;
   issueFrom?: number;
   issueTo?: number;
+  format?: string;
 };
 export async function queueIntakeMessage(db: PoolClient, actor: string, mid: string, body: string) {
   if (/^telegram:\d+$/.test(actor)) {
@@ -373,11 +624,27 @@ type IntakeChoiceRow = {
   issue: number | null;
   issue_from: number | null;
   issue_to: number | null;
+  format?: string | null;
+  listings?: unknown;
 };
 function choiceIssues(row: IntakeChoiceRow) {
-  if (row.kind === "range") return `#${row.issue_from}–${row.issue_to}`;
-  if (row.kind === "single") return `#${row.issue}`;
-  return "single book";
+  const fmt = row.format ?? (row.kind === "edition" ? "collected edition" : "issues");
+  if (row.kind === "combo") {
+    const listings = Array.isArray(row.listings)
+      ? (row.listings as Array<{ kind?: string; issue?: number; issue_from?: number; issue_to?: number }>)
+      : [];
+    const parts = listings.map((p) =>
+      p.kind === "range" ? `#${p.issue_from}–${p.issue_to}` : `#${p.issue}`,
+    );
+    const range =
+      row.issue_from !== null && row.issue_to !== null
+        ? `#${row.issue_from}–${row.issue_to} `
+        : "";
+    return `${range}(issues, combined from ${listings.length || "several"} listings${parts.length ? ": " + parts.join(" + ") : ""})`;
+  }
+  if (row.kind === "range") return `#${row.issue_from}–${row.issue_to} (${fmt})`;
+  if (row.kind === "single") return `#${row.issue} (${fmt})`;
+  return `(${fmt}, issues not listed)`;
 }
 export async function promoteIntakeQuestion(
   db: PoolClient,
@@ -423,7 +690,11 @@ export async function promoteIntakeQuestion(
   const lines = choices.map(
     (p, i) => `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}`,
   );
-  const body = `I found more than one possible match for "${next.title_text}". Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
+  const header =
+    choices.length === 1
+      ? `I found a possible match for "${next.title_text}".`
+      : `I found more than one possible match for "${next.title_text}".`;
+  const body = `${header} Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
   await db.query(
     "update comic_intake_questions set asked_at=now(),ask_count=$2,mid=$3 where intake_id=$1",
     [intakeId, askCount, mid],
@@ -557,12 +828,29 @@ async function activeSearchRequest(
   ).rows[0] as { id: string } | undefined;
   return row?.id;
 }
+async function getcomicsLimitReset(db: PoolClient): Promise<string | undefined> {
+  const daily = discoveryDailyBudget("getcomics");
+  const used = Number(
+    (
+      await db.query(
+        "select used from discovery_shared_budget where provider='getcomics' and day=current_date",
+      )
+    ).rows[0]?.used ?? 0,
+  );
+  if (used < daily) return undefined;
+  const at = (
+    await db.query(
+      "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at",
+    )
+  ).rows[0] as { at?: string } | undefined;
+  return at?.at ?? "00:00";
+}
 export async function completeExactIntake(
   db: PoolClient,
   intake: { id: number; actor: string; title_text: string },
   listing: IntakeListing,
   units: number[],
-  options: { queueMessage: boolean; leaseToken?: string },
+  options: { queueMessage: boolean; leaseToken?: string; listings?: IntakeListing[] },
 ): Promise<{ message: string; request?: string; title: Title; installed: boolean }> {
   const existing = (
     await db.query(
@@ -634,10 +922,14 @@ export async function completeExactIntake(
           "update requests set auto_approve=true,auto_approve_basis='comic_exact',comic_intake=coalesce(comic_intake,$2) where id=$1",
           [request, intake.id],
         );
-      message =
-        allSearching || !summary
-          ? `Starting download: ${title.name} (${title.year}) #${formatIssues(units)}. Searching for sources now.`
-          : `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
+      if (allSearching || !summary) {
+        const resetAt = await getcomicsLimitReset(db);
+        message = resetAt
+          ? `${title.name} (${title.year}) #${formatIssues(units)} matched, but the daily GetComics request limit is reached. I'll try again at ${resetAt} UTC when the limit resets.`
+          : `Starting download: ${title.name} (${title.year}) #${formatIssues(units)}. Searching for sources now.`;
+      } else {
+        message = `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
+      }
     } else if (summary) {
       message = `${title.name} (${title.year}) #${formatIssues(units)} · ${summary}. ${nextStep(summary)}`;
     } else {
@@ -660,6 +952,32 @@ export async function completeExactIntake(
     "insert into comic_intake_discoveries(intake_id,provider,name,year,ref,query) values($1,$2,$3,$4,$5,$6) on conflict(intake_id) do nothing",
     [intake.id, listing.provider, listing.name, listing.year, listing.ref, intake.title_text],
   );
+  await db.query("delete from comic_intake_listings where intake_id=$1", [intake.id]);
+  const allListings = [listing, ...(options.listings ?? [])];
+  const seenListings = new Set<string>();
+  let listingIndex = 1;
+  for (const item of allListings) {
+    const key = [item.provider, item.ref, item.name].join("|");
+    if (seenListings.has(key)) continue;
+    seenListings.add(key);
+    await db.query(
+      "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+      [
+        intake.id,
+        listingIndex++,
+        item.provider,
+        item.name,
+        item.series,
+        item.year,
+        item.ref,
+        item.kind,
+        item.format ?? null,
+        item.issue ?? null,
+        item.issueFrom ?? null,
+        item.issueTo ?? null,
+      ],
+    );
+  }
   if (options.queueMessage) await queueIntakeMessage(db, intake.actor, `intake:${intake.id}:exact`, message);
   return { message, ...(request ? { request } : {}), title, installed: allAvailable };
 }
@@ -723,45 +1041,162 @@ export async function answerIntakeQuestion(
           : "Reply with the year (for example 2026)"
       } or start a new search with the year.`,
     };
-  const listing: IntakeListing = {
+  const rawListings = Array.isArray(choice.listings)
+    ? (choice.listings as Array<Record<string, unknown>>)
+    : [];
+  const selectedListings: IntakeListing[] = rawListings
+    .map((item): IntakeListing => {
+      const kind: IntakeListing["kind"] =
+        item.kind === "range" || item.kind === "single" ? item.kind : "edition";
+      return {
+        provider: String(item.provider ?? choice.provider),
+        name: String(item.name ?? ""),
+        series: String(item.series ?? choice.series),
+        year: Number(item.year ?? year),
+        ref: String(item.ref ?? ""),
+        kind,
+        ...(typeof item.format === "string" ? { format: item.format } : {}),
+        ...(typeof item.issue === "number" ? { issue: item.issue } : {}),
+        ...(typeof item.issueFrom === "number" ? { issueFrom: item.issueFrom } : {}),
+        ...(typeof item.issueTo === "number" ? { issueTo: item.issueTo } : {}),
+      };
+    })
+    .filter((item) => item.name && Number.isSafeInteger(item.year));
+  const listing: IntakeListing = selectedListings[0] ?? {
     provider: choice.provider,
     name: choice.name,
     series: choice.series,
     year,
     ref: choice.ref,
     kind: choice.kind === "range" || choice.kind === "single" ? choice.kind : "edition",
+    ...(choice.format ? { format: choice.format } : {}),
     ...(choice.issue !== null ? { issue: Number(choice.issue) } : {}),
     ...(choice.issue_from !== null ? { issueFrom: Number(choice.issue_from) } : {}),
     ...(choice.issue_to !== null ? { issueTo: Number(choice.issue_to) } : {}),
   };
-  const units = listingUnits({ ...listing, yearStated: choice.year !== null, publisherStripped: false });
+  const parsedListings = (selectedListings.length ? selectedListings : [listing]).map((item) => ({
+    provider: item.provider,
+    name: item.name,
+    ref: item.ref,
+    series: item.series,
+    year: item.year,
+    yearStated: true,
+    kind: item.kind,
+    ...(item.issue !== undefined ? { issue: item.issue } : {}),
+    ...(item.issueFrom !== undefined ? { issueFrom: item.issueFrom } : {}),
+    ...(item.issueTo !== undefined ? { issueTo: item.issueTo } : {}),
+    publisherStripped: false,
+    ...(item.format ? { format: item.format } : {}),
+  }));
+  const unitSet = new Set<number>();
+  for (const item of parsedListings)
+    for (const unit of listingUnits(item)) unitSet.add(unit);
+  const units = [...unitSet].sort((a, b) => a - b);
   await db.query("delete from comic_intake_questions where intake_id=$1", [intakeId]);
   const done = await completeExactIntake(
     db,
     { id: intakeId, actor: intake.actor, title_text: intake.title_text },
     listing,
     units,
-    { queueMessage: false },
+    {
+      queueMessage: false,
+      ...(selectedListings.length > 1 ? { listings: selectedListings } : {}),
+    },
   );
   await promoteIntakeQuestion(db, actor);
   return { text: done.message, ...(done.request ? { request: done.request } : {}) };
 }
+function retryDelay(attempts: number) {
+  if (attempts <= 1) return 60;
+  if (attempts === 2) return 300;
+  if (attempts === 3) return 900;
+  return 86400;
+}
+async function lookupComicHits(
+  state: State,
+  intakeId: number,
+  titleText: string,
+  scope: Record<string, unknown>,
+): Promise<IntakeHit[]> {
+  const disc = new Discovery(state);
+  const req = requestDetails(titleText, scope);
+  const year = typeof scope.year === "number" ? scope.year : 0;
+  const base = getcomicsQueries(
+    { name: req.title || cleanText(titleText), year, aliases: [] },
+    6,
+  );
+  const variants: string[] = [];
+  const seenQueries = new Set<string>();
+  const addQuery = (value: string) => {
+    const q = cleanText(value);
+    if (!q) return;
+    const key = q.toLowerCase();
+    if (seenQueries.has(key)) return;
+    seenQueries.add(key);
+    variants.push(q);
+  };
+  addQuery(req.title || titleText);
+  const rawTitle = cleanText(titleText);
+  if (rawTitle && rawTitle.toLowerCase() !== (req.title || "").toLowerCase()) addQuery(rawTitle);
+  if (year) addQuery((req.title || rawTitle) + " " + year);
+  for (const q of base) addQuery(q);
+  const queries = variants.slice(0, 4);
+  const hits: IntakeHit[] = [];
+  const seenHits = new Set<string>();
+  let used = 0;
+  const pushRows = (rows: IntakeHit[]) => {
+    for (const row of rows) {
+      const key = [row.provider, row.ref, row.name].join("|");
+      if (seenHits.has(key)) continue;
+      seenHits.add(key);
+      hits.push(row);
+    }
+  };
+  const fetchRows = async (q: string, feed: boolean, page: number) => {
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return undefined;
+    used++;
+    const method = "getcomics-" + (feed ? "rss" : "html");
+    const rows = await disc.fetchPage(
+      intakeKeyObject(intakeId),
+      method,
+      searchUrl("getcomics", q, "1_2", feed, page),
+      (body) => (feed ? rss("getcomics", body, "1_2") : html("getcomics", body)),
+    );
+    pushRows(rows as IntakeHit[]);
+    return rows as IntakeHit[];
+  };
+  const states = new Map<string, { feed: "rss" | "html" | "none"; full: boolean }>();
+  for (const q of queries) {
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
+    const rows = await fetchRows(q, true, 1);
+    if (!rows) break;
+    states.set(q, { feed: rows.length ? "rss" : "none", full: rows.length >= 10 });
+  }
+  for (const q of queries) {
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
+    const entry = states.get(q);
+    if (!entry || entry.feed !== "none") continue;
+    const rows = await fetchRows(q, false, 1);
+    if (!rows) break;
+    entry.feed = rows.length ? "html" : "none";
+    entry.full = rows.length >= 12;
+  }
+  for (const q of queries) {
+    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
+    const entry = states.get(q);
+    if (!entry || entry.feed === "none" || !entry.full) continue;
+    for (let page = 2; page <= 3; page++) {
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return hits;
+      const rows = await fetchRows(q, entry.feed === "rss", page);
+      if (!rows || !rows.length) break;
+      if (rows.length < (entry.feed === "rss" ? 10 : 12)) break;
+    }
+  }
+  return hits;
+}
 export class ComicIntakeWorker {
   constructor(private state: State) {}
   async runDue(search?: IntakeSearch): Promise<number> {
-    const provider: IntakeSearch =
-      search ??
-      (async (intakeId, q) => {
-        const disc = new Discovery(this.state);
-        const queries = getcomicsQueries({ name: q, year: 0, aliases: [] });
-        const first = queries[0] ?? q;
-        return disc.fetchPage(
-          intakeKeyObject(intakeId),
-          "getcomics-rss",
-          searchUrl("getcomics", first, "1_2"),
-          (s) => rss("getcomics", s, "1_2"),
-        );
-      });
     const due = await this.state.pool.query(
       "select id from comic_intakes where (next_attempt<=now() or expires<=now()) and (state='pending' or (state='running' and lease_until<now()) or (state='ambiguous' and expires<=now())) order by id limit 5",
     );
@@ -833,7 +1268,7 @@ export class ComicIntakeWorker {
             await promoteIntakeQuestion(db, claimed.actor);
             return true;
           }
-          const backoff = Math.min(3600, 60 * 2 ** Math.max(0, claimed.attempts - 1));
+          const backoff = retryDelay(claimed.attempts);
           await db.query(
             `update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='NO_MATCH',next_attempt=now()+interval '${backoff} seconds',updated=now() where id=$1 and state='running' and lease_token=$2`,
             [id, token],
@@ -842,7 +1277,7 @@ export class ComicIntakeWorker {
             db,
             claimed.actor,
             `intake:${id}:searching`,
-            `Still looking for "${claimed.title_text}" on GetComics. I'll tell you when an exact match is found.`,
+            `No match found yet for "${claimed.title_text}" on GetComics. Still looking for a match; I'll check again later and tell you if an exact one is found.`,
           );
           return true;
         });
@@ -852,9 +1287,24 @@ export class ComicIntakeWorker {
           await db.query("delete from comic_intake_choices where intake_id=$1", [id]);
           for (let i = 0; i < choices.length; i++) {
             const p = choices[i]!;
+            const combo = p.listings && p.listings.length > 1;
             await db.query(
-              "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue,issue_from,issue_to) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-              [id, i + 1, p.provider, p.name, p.series, p.year ?? null, p.ref, p.kind, p.issue ?? null, p.issueFrom ?? null, p.issueTo ?? null],
+              "insert into comic_intake_choices(intake_id,idx,provider,name,series,year,ref,kind,issue,issue_from,issue_to,format,listings) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+              [
+                id,
+                i + 1,
+                p.provider,
+                p.name,
+                p.series,
+                p.year ?? null,
+                p.ref,
+                combo ? "combo" : p.kind,
+                p.issue ?? null,
+                p.issueFrom ?? null,
+                p.issueTo ?? null,
+                p.format ?? null,
+                combo ? JSON.stringify(p.listings) : null,
+              ],
             );
           }
           await db.query(
@@ -881,6 +1331,7 @@ export class ComicIntakeWorker {
               year: listing.year!,
               ref: listing.ref,
               kind: listing.kind as "range" | "single" | "edition",
+              ...(listing.format ? { format: listing.format } : {}),
               ...(listing.issue !== undefined ? { issue: listing.issue } : {}),
               ...(listing.issueFrom !== undefined ? { issueFrom: listing.issueFrom } : {}),
               ...(listing.issueTo !== undefined ? { issueTo: listing.issueTo } : {}),
@@ -895,7 +1346,9 @@ export class ComicIntakeWorker {
           await finishExpired();
           return 1;
         }
-        const hits = await provider(claimed.id, claimed.title_text);
+        const hits = search
+          ? await search(claimed.id, claimed.title_text)
+          : await lookupComicHits(this.state, claimed.id, claimed.title_text, claimed.scope);
         const result = classifyIntake(hits, claimed.title_text, claimed.scope);
         if (result.kind === "exact") {
           await finishExact(result.listing, result.units);
@@ -914,7 +1367,28 @@ export class ComicIntakeWorker {
         }
         const code =
           e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
-        const backoff = Math.min(3600, 60 * 2 ** Math.max(0, claimed.attempts - 1));
+        if (code === "BUDGET") {
+          await this.state.tx(async (db) => {
+            if (!(await fenced(db))) return;
+            const at = (
+              await db.query(
+                "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI') as at",
+              )
+            ).rows[0] as { at?: string } | undefined;
+            await db.query(
+              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET',next_attempt=date_trunc('day', now()) + interval '1 day',updated=now() where id=$1 and state='running' and lease_token=$2",
+              [id, token],
+            );
+            await queueIntakeMessage(
+              db,
+              claimed.actor,
+              `intake:${id}:budget`,
+              `The daily GetComics request limit is reached for "${claimed.title_text}". I'll try again at ${at?.at ?? "00:00"} UTC when the limit resets.`,
+            );
+          });
+          return 1;
+        }
+        const backoff = retryDelay(claimed.attempts);
         await finish("pending", { last_error: code, next: `now() + interval '${backoff} seconds'` });
         return 1;
       }

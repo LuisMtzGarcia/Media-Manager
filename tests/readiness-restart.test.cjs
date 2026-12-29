@@ -90,7 +90,9 @@ async function exercise(phase) {
       offset_value: 702,
     });
     assert.ok(seen.has(pg));
-    if (phase === "replay") assert.ok(hits >= 1);
+    // A matched intake reuses its recorded listing, so replay performs no new
+    // GetComics discovery query; only the first lookup counts as a hit.
+    if (phase === "replay") assert.equal(hits, 0);
     else assert.equal(hits, phase === "recover" ? 1 : 0);
     assert.equal(unexpected.length, 0);
     console.log("QUEUE_PHASE", JSON.stringify({ phase, replies, hits, ...result, scheduler: done }));
