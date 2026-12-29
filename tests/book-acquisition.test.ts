@@ -5147,7 +5147,7 @@ test("GetComics PixelDrain CBR converts real RAR4 and RAR5 fixtures to normalize
     assert.ok(offer);
     const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
-    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-"));
+    const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-")));
     try {
       const { storage, published, quarantine } = virtualStorage(files, root);
       const requests: string[] = [];
@@ -5239,7 +5239,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
   const page = unzipSync(book)["001.jpg"];
   assert.ok(page);
   const cases: [string, Buffer, RegExp][] = [
-    ["malformed", Buffer.concat([Buffer.from("526172211a0700", "hex"), Buffer.from("broken")]), /QUARANTINED/],
+    ["malformed", Buffer.concat([Buffer.from("526172211a0700", "hex"), Buffer.from("broken")]), /UNSAFE_ARCHIVE/],
     ["non-RAR", Buffer.from("PK\u0003\u0004not-rar"), /UNSAFE_ARCHIVE/],
     ["traversal", rar4({ "../escape.jpg": page }), /UNSAFE_PATH/],
     ["encrypted", rar4({ "001.jpg": page }, { encrypted: true }), /UNSAFE_ARCHIVE/],
@@ -5263,7 +5263,7 @@ test("GetComics PixelDrain CBR rejects malformed, traversal, oversize, encrypted
     assert.ok(offer);
     const fixtureState = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
     const files = new Map<string, Buffer>();
-    const root = await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-bad-"));
+    const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-bad-")));
     try {
       const { storage, published, quarantine } = virtualStorage(files, root);
       const originalHash = digest(payload);
@@ -5637,7 +5637,7 @@ test("GetComics one-shot graphic novel CBR with benign extras normalizes as its 
     comicCollectionFixtureOptions("batman-digital-justice-hardcover-v01", 1, 1, [1]),
   );
   const files = new Map<string, Buffer>();
-  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-digital-justice-"));
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-digital-justice-")));
   try {
     const { storage, published, quarantine } = virtualStorage(files, root);
     const http = async (input: string | URL | Request) => {
@@ -5942,7 +5942,7 @@ test("mirrorless GetComics TPB resolves provider auth failures and pixeldrain re
     comicCollectionFixtureOptions("daredevil-born-again-tpb-v01", 227, 233, units),
   );
   const files = new Map<string, Buffer>();
-  const root = await fspModule.mkdtemp(join(tmpdir(), "mm-born-again-"));
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-born-again-")));
   try {
     const { storage, published, quarantine } = virtualStorage(files, root);
     const page =
@@ -7554,4 +7554,130 @@ test("wrapper folder and nested TPB/collection editions import through check, no
   };
   await runUff(volumeMembers(), true);
   await runUff(volumeMembers(5), false);
+});
+
+test("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong series and missing issues", async () => {
+  const title: Title = {
+    id: "comic:y-top-cbr",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const page = await jpeg("#102030");
+  const extra = await jpeg("#abcdef");
+  const inner = (number: number, series = "Y: The Last Man") =>
+    cbz({
+      "001.jpg": page,
+      "002.jpg": page,
+      "003.jpg": page,
+      "004.jpg": page,
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>${series}</Series><Number>${number}</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+      ),
+    });
+  const build = (kind: "rar4" | "rar5", files: Record<string, Uint8Array>) =>
+    kind === "rar4" ? rar4(files) : rar5(files);
+  const cases: Array<{
+    name: string;
+    files: Record<string, Uint8Array>;
+    ok: boolean;
+    pattern?: RegExp;
+  }> = [
+    {
+      name: "complete run",
+      files: { "Y #1.cbz": inner(1), "Y #2.cbz": inner(2), "Y #3.cbz": inner(3) },
+      ok: true,
+    },
+    {
+      name: "extras folder",
+      files: {
+        "Y #1.cbz": inner(1),
+        "Y #2.cbz": inner(2),
+        "Y #3.cbz": inner(3),
+        "Extras/001.jpg": extra,
+        "Extras/notes.pdf": strToU8("%PDF-1.4"),
+      },
+      ok: true,
+    },
+    {
+      name: "wrong series",
+      files: { "Y #1.cbz": inner(1, "Batman"), "Y #2.cbz": inner(2), "Y #3.cbz": inner(3) },
+      ok: false,
+      pattern: /CONTENT_WRONG_WORK|BAD_METADATA/,
+    },
+    {
+      name: "missing issue",
+      files: { "Y #1.cbz": inner(1), "Y #3.cbz": inner(3) },
+      ok: false,
+      pattern: /CONTENT_INCOMPLETE/,
+    },
+  ];
+  for (const kind of ["rar4", "rar5"] as const) {
+    for (const item of cases) {
+      const archive = build(kind, item.files);
+      const release: Hit = {
+        provider: "getcomics",
+        ref: `/dc/top-cbr-${kind}/`,
+        name: "Y: The Last Man #1-3 (2002) (Digital)",
+        issuer: "getcomics-uploader",
+        mirrors: ["direct:https://files.example.test/y-top.cbr"],
+        bytes: archive.length,
+      };
+      const target: Target = { data: title, season: 1, units: [1, 2, 3] };
+      const [decision] = decide(target, [release]);
+      const offer = bookOffer(target, release, decision);
+      assert.ok(offer, `${kind} ${item.name} offer`);
+      const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+        unit: 1,
+        units: [1, 2, 3],
+      });
+      const files = new Map<string, Buffer>();
+      const root = await fspModule.realpath(
+        await fspModule.mkdtemp(join(tmpdir(), "mm-top-cbr-")),
+      );
+      try {
+        const { storage, published, quarantine } = virtualStorage(files, root);
+        const http = async () =>
+          new Response(archive as unknown as BodyInit, {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": String(archive.length),
+            },
+          });
+        const acquisition = newBookAcquisition(
+          fixture.state,
+          storage,
+          undefined,
+          http as unknown as typeof fetch,
+        );
+        if (item.ok) {
+          assert.equal(
+            await acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+            "bound",
+            `${kind} ${item.name}`,
+          );
+          assert.equal(quarantine.length, 0, `${kind} ${item.name}`);
+          assert.equal(published.length, 1, `${kind} ${item.name}`);
+          const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
+          assert.equal((await inspectBook(normalized)).pages, 12, `${kind} ${item.name}`);
+          assert.equal(fixture.sources.length, 1, `${kind} ${item.name}`);
+        } else {
+          await assert.rejects(
+            acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+            item.pattern!,
+            `${kind} ${item.name}`,
+          );
+          assert.equal(published.length, 0, `${kind} ${item.name}`);
+          assert.equal(fixture.sources.length, 0, `${kind} ${item.name}`);
+          assert.equal(quarantine.length, 0, `${kind} ${item.name}`);
+        }
+      } finally {
+        await fspModule.rm(root, { recursive: true, force: true });
+      }
+    }
+  }
 });
