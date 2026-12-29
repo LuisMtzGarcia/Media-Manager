@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -743,6 +743,74 @@ test("an issue the user already has is not downloaded again or replaced", async 
     assert.equal(
       await count(state, "select count(*)::int n from acquisition_steps where asset=$1", [existing]),
       0,
+    );
+  });
+});
+
+test("all three real Y: The Last Man releases start in order and stop with a plain retry message", async () => {
+  await withSchema(async (state) => {
+    await insertTitle(state, yTitle);
+    const first = await createRequest(state, yTitle, [1, 2, 3]);
+    const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+    const hits = [
+      listing("Y â€“ The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/"),
+      listing(
+        "Y â€“ The Last Man #1 â€“ 60 + TPB Vol. 1 â€“ 10 + Extras (2003-2008)",
+        "/other-comics/y-pack/",
+      ),
+      listing("Y â€“ The Last Man â€“ Book 1 â€“ 5 (2014-2015)", "/other-comics/y-books/"),
+    ];
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        throw Error(
+          /Omnibus/.test(job.rule.name)
+            ? "CONTENT_WRONG_WORK"
+            : /Book/.test(job.rule.name)
+              ? "CONTENT_MISMATCH"
+              : "CONTENT_INCOMPLETE",
+        );
+      },
+      async stop() {},
+    };
+    const engine = new Searches(state, transport, discoveryFor(hits), async () => []);
+    for (let round = 0; round < 12; round++) {
+      await state.pool.query("update searches set due=now() where request=any($1::uuid[])", [
+        [first, second],
+      ]);
+      await engine.run(first);
+      await engine.run(second);
+      const phases = (
+        await state.pool.query(
+          "select request,phase,summary from searches where request=any($1::uuid[])",
+          [[first, second]],
+        )
+      ).rows as { request: string; phase: string; summary: string }[];
+      if (phases.every((row) => row.phase === "waiting")) break;
+    }
+    assert.deepEqual(
+      jobs.map((job) => job.rule.name),
+      [
+        "Y â€“ The Last Man Omnibus (Fan Made) (2019)",
+        "Y â€“ The Last Man #1 â€“ 60 + TPB Vol. 1 â€“ 10 + Extras (2003-2008)",
+        "Y â€“ The Last Man â€“ Book 1 â€“ 5 (2014-2015)",
+      ],
+    );
+    const rows = (
+      await state.pool.query(
+        "select request,phase,summary from searches where request=any($1::uuid[])",
+        [[first, second]],
+      )
+    ).rows as { request: string; phase: string; summary: string }[];
+    for (const row of rows) {
+      assert.equal(row.phase, "waiting");
+      assert.match(row.summary, /Retrying daily|Will look again/);
+    }
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+    assert.equal(
+      await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [first]),
+      3,
     );
   });
 });

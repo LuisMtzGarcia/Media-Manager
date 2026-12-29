@@ -62,6 +62,7 @@ import {
   selectPack,
 } from "./transfer";
 import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
+import { comicListingFit, type ComicListingFit } from "./comic-intake";
 
 let collectGarbage: (() => void) | undefined;
 function releaseDiscardedVolume() {
@@ -689,12 +690,23 @@ function comicCollectionOffer(
   target: Target,
   release: Hit,
   catalog?: VerifiedEditionCatalog,
+  fit?: ComicListingFit,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic") return;
   const parsed = parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
+  if (fit && (!fit.workMatch || !fit.yearOk)) return;
   const verified = catalog ? verifiedComicCollection(catalog, target.data, parsed) : undefined;
-  const listingIssues = verified ? undefined : parsed.issues;
+  const listingIssues = verified
+    ? undefined
+    : parsed.issues?.length
+      ? parsed.issues
+      : fit?.range
+        ? Array.from(
+            { length: fit.range[1] - fit.range[0] + 1 },
+            (_, index) => fit.range![0] + index,
+          )
+        : undefined;
   // Owner directive 1a: an explicit one-shot graphic-novel marker with no
   // listed issues or volume maps to a single book unit without a catalog entry.
   // A markerless exact-title/year GetComics listing (e.g. "Arkham Asylum –
@@ -740,11 +752,13 @@ function comicCollectionOffer(
     year !== undefined &&
     year === target.data.year + 1;
   if (
-    year !== undefined &&
-    year !== target.data.year &&
-    year !== editionYear &&
-    !listedCollectionYear &&
-    !ongoingComic(target.data, year)
+    fit
+      ? !fit.yearOk
+      : year !== undefined &&
+        year !== target.data.year &&
+        year !== editionYear &&
+        !listedCollectionYear &&
+        !ongoingComic(target.data, year)
   )
     return;
   const units = verified ? verified.units : (listed as number[]);
@@ -838,56 +852,23 @@ function comicCollectionOffer(
   return { plan, unit };
 }
 
-function completeComicOffer(target: Target, release: Hit): BookOffer | undefined {
+function completeComicOffer(
+  target: Target,
+  release: Hit,
+  fit?: ComicListingFit,
+): BookOffer | undefined {
   if (target.data.kind !== "comic" || release.provider !== "getcomics") return;
   if (release.seeds === 0) return;
   const cleaned = releaseName(release.name)
     .replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "")
     .trim();
   if (!cleaned || /\bS\d{1,3}E\d{1,4}\b/i.test(cleaned)) return;
-  const series = normalize(cleaned);
-  const aliases = [target.data.name, ...target.data.aliases]
-    .map(normalize)
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length);
-  if (!aliases.some((alias) => series.startsWith(alias))) return;
-  const issueStart = cleaned.search(/#\s*\d/);
-  const residualSource = issueStart >= 0 ? cleaned.slice(0, issueStart) : cleaned;
-  const residual = normalize(
-    residualSource
-      .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
-      .replace(
-        /\b(?:tpb\s+)?(?:book|vol(?:ume)?|deluxe|tpb)\s*#?\d+\s*[-\u2013~\u2014]\s*(?:book|vol(?:ume)?)?\s*#?\d+.*$/i,
-        " ",
-      )
-      .replace(
-        /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|collects?|compendium|hardcover|extras?|bonus|edition|fan[- ]?made|digital|scan|scanned|cbz|cbr|zip|rar)\b/gi,
-        " ",
-      )
-      .replace(/\b(?:19|20)\d{2}\b/g, " ")
-      .replace(/\+.*$/, " "),
-  );
-  if (!aliases.includes(residual)) return;
   const requested = [...new Set(target.units)].filter(
     (unit) => Number.isSafeInteger(unit) && unit > 0,
   );
   if (!requested.length) return;
-  const years = [...cleaned.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
-  const yearRange = /\b(?:19|20)\d{2}\s*[-\u2013\u2014]\s*(?:19|20)\d{2}\b/.test(cleaned);
-  const editionForm =
-    /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|compendium|hardcover|extras?|edition)\b/i.test(
-      cleaned,
-    );
-  if (
-    years.length &&
-    !years.includes(target.data.year) &&
-    !(
-      target.data.finished !== false &&
-      editionForm &&
-      (yearRange || years[0] === target.data.year + 1)
-    )
-  )
-    return;
+  const f = fit ?? comicListingFit(target.data, release, requested);
+  if (!f.workMatch || !f.yearOk) return;
   if (
     release.bytes !== undefined &&
     (!Number.isSafeInteger(release.bytes) || release.bytes < 1)
@@ -919,25 +900,19 @@ function completeComicOffer(target: Target, release: Hit): BookOffer | undefined
     coverage: requested,
     complete: true,
   };
-  const ranges: [number, number][] = [];
-  for (const match of cleaned.matchAll(/#\s*(\d+)(?:\s*[-\u2013~\u2014]\s*#?(\d+))?/g)) {
-    const first = Number(match[1]);
-    const last = Number(match[2] ?? match[1]);
-    if (Number.isSafeInteger(first) && Number.isSafeInteger(last) && first >= 1 && last >= first)
-      ranges.push([first, last]);
-  }
-  if (ranges.length) {
-    if (!requested.every((unit) => ranges.some(([first, last]) => unit >= first && unit <= last)))
-      return;
-    const first = Math.min(...ranges.map(([start]) => start));
-    const last = Math.max(...ranges.map(([, end]) => end));
+  if (f.range) {
+    if (!f.full) return;
+    const first = f.range[0];
+    const last = f.range[1];
     const extras =
       /\b(?:extras?|tpbs?|trade\s+paperback)\b/i.test(cleaned) ||
       /\+\s*(?:tpb|vol|book|omnibus|extras)/i.test(cleaned) ||
-      ranges.some(([start, end]) => end - start + 1 > requested.length);
+      last - first + 1 > requested.length;
     return {
       plan: {
         ...base,
+        coverage: requested,
+        complete: true,
         volume: {
           number: 1,
           first,
@@ -949,32 +924,61 @@ function completeComicOffer(target: Target, release: Hit): BookOffer | undefined
       unit: requested[0] as number,
     };
   }
-  const volumeRange = cleaned.match(
-    /\b(book|vol(?:ume)?|deluxe|tpb)\s*#?0*(\d+)\s*[-\u2013~\u2014]\s*(?:book|vol(?:ume)?)?\s*#?0*(\d+)\b/i,
-  );
-  if (volumeRange && target.data.finished !== false) {
-    const first = Number(volumeRange[2]);
-    const last = Number(volumeRange[3]);
+  if (f.bookSet) {
+    if (!f.full) return;
     const workEnd = Number.isSafeInteger(target.data.released)
       ? (target.data.released as number)
       : Math.max(...requested);
-    if (first === 1 && last >= 2 && last <= 500 && workEnd >= Math.max(...requested)) {
-      const kind = normalize(volumeRange[1] ?? "edition");
-      return {
-        plan: {
-          ...base,
-          complete: false,
-          volume: {
-            number: 1,
-            first: 1,
-            last: workEnd,
-            edition: "listing-edition-" + kind + "-1-" + last,
-          },
-          collectionRank: 3,
+    if (workEnd < Math.max(...requested)) return;
+    return {
+      plan: {
+        ...base,
+        coverage: requested,
+        complete: true,
+        volume: {
+          number: 1,
+          first: 1,
+          last: workEnd,
+          edition: "listing-edition-" + f.bookSet.kind + "-1-" + f.bookSet.last,
         },
-        unit: requested[0] as number,
-      };
-    }
+        collectionRank: 3,
+      },
+      unit: requested[0] as number,
+    };
+  }
+  if (f.whole) {
+    if (!f.full) return;
+    const workEnd = Number.isSafeInteger(target.data.released)
+      ? (target.data.released as number)
+      : Math.max(...requested);
+    if (workEnd < Math.max(...requested)) return;
+    const kindLabel = /\bomnibus\b/i.test(cleaned)
+      ? "omnibus"
+      : /\bcompendium\b/i.test(cleaned)
+        ? "compendium"
+        : /\b(?:tpb|trade\s+paperback)\b/i.test(cleaned)
+          ? "tpb"
+          : /\b(?:hardcover|hc)\b/i.test(cleaned)
+            ? "hardcover"
+            : "collection";
+    const extras =
+      /\b(?:extras?|tpbs?|trade\s+paperback)\b/i.test(cleaned) ||
+      /\+\s*(?:tpb|vol|book|omnibus|extras)/i.test(cleaned);
+    return {
+      plan: {
+        ...base,
+        coverage: requested,
+        complete: true,
+        volume: {
+          number: 1,
+          first: 1,
+          last: workEnd,
+          edition: "listing-" + kindLabel + "-1-" + workEnd,
+        },
+        collectionRank: extras ? 1 : 0,
+      },
+      unit: requested[0] as number,
+    };
   }
   return;
 }
@@ -1149,10 +1153,12 @@ export function bookOffer(
   // issue range. Uploader collection claims are ignored; unverified or
   // wrong-edition collections never fall through to single-issue matching.
   if (target.data.kind === "comic") {
+    const fit = comicListingFit(target.data, release, target.units);
+    if (!fit.workMatch || !fit.yearOk) return;
     const parsed = parseComicCollectionRelease(target.data, release.name);
     if (parsed) {
       const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
-      const offer = comicCollectionOffer(target, release, catalog);
+      const offer = comicCollectionOffer(target, release, catalog, fit);
       // The verified offer already validates release year against either the
       // series year or the collected edition's verified release year.
       const blocked = reasons.some(
@@ -1162,9 +1168,13 @@ export function bookOffer(
           reason !== "spin-off or different title",
       );
       if (offer && !blocked) return offer;
+      if (!offer && !blocked) {
+        const generic = completeComicOffer(target, release, fit);
+        if (generic) return generic;
+      }
       return;
     }
-    const complete = completeComicOffer(target, release);
+    const complete = completeComicOffer(target, release, fit);
     if (complete) return complete;
   }
   if (
