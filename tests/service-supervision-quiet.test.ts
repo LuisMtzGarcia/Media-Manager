@@ -244,6 +244,7 @@ $state=@{
   failFastProbes=@()
   fastProbeCalls=(New-Object System.Collections.ArrayList)
   identityOverrides=@{}
+  processOwners=@{}
   bootUptimeMs=[int64][Environment]::TickCount64
 }
 function Add-FakeProcess {
@@ -277,6 +278,12 @@ foreach($depName in @($state.depPids.Keys)){
 $adapters=@{
   EnterLock=({ param($name,$timeout) return [pscustomobject]@{ Name=[string]$name } }.GetNewClosure())
   ExitLock=({ param($mutex) }.GetNewClosure())
+  CurrentUserId=({ return 'TEST\\owner' }.GetNewClosure())
+  GetProcessOwner=({ param($processId)
+    $key=[string][int]$processId
+    if($state.processOwners.ContainsKey($key)){return [string]$state.processOwners[$key]}
+    return 'TEST\\owner'
+  }.GetNewClosure())
   ResolveDeploymentRoot=({ param($path) return $root }.GetNewClosure())
   GetDeploymentPathState=({ param($rootPath,$relativePath,$isFile,$hash)
     if($hash){[void]$state.hashCalls.Add([string]$relativePath)}
@@ -1353,6 +1360,117 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     const thirdPg = raw.third.services.find((service) => service.name === "postgres");
     assert.equal(thirdPg?.status, "Failed");
     assert.equal(thirdPg?.cooldownUntil, 1720, "after the 10-minute boot window normal backoff resumes");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("interrupted dependency launches use the same attempt record, strict match and current-user check", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 2);
+  try {
+    mkdirSync(join(fixture.repo, ".runtime", "pg"), { recursive: true });
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$redisMeta=Get-ServiceSupervisionDependencyLaunchMetadata -Name 'redis' -Config $config
+$redisProcess=@($state.processes | Where-Object { [int]$_.Id -eq 2002 })[0]
+$redisProcess.Path=[string]$redisMeta.ExpectedPath
+$redisProcess.CommandLine=([string]$redisMeta.ExpectedPath+' local.conf')
+$state.identityOverrides['2002']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+$attemptTicks=[DateTime]::UtcNow.Ticks
+$attemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name 'redis'
+$doc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='redis'; expectedPath=[string]$redisMeta.ExpectedPath; launchArguments=[string]$redisMeta.LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string]$attemptTicks }
+Write-ServiceSupervisionTextFile -Path $attemptPath -Text (ConvertTo-Json -InputObject $doc -Compress)
+$state.actions.Clear(); $state.depCalls.Clear(); $state.startCalls=0; $state.logs.Clear()
+$recovered=Run-Cycle
+$recoveredSummary=Get-StateSummary
+$redisPidPath=Join-Path $config.RuntimeDirectory 'redis.pid'
+$redisPid=Read-RecoveryPidFile -Path $redisPidPath
+$attemptRemovedAfterRecovery=(-not (Test-Path -LiteralPath $attemptPath -PathType Leaf))
+Remove-Item -LiteralPath $config.FastStateFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $redisPidPath -Force -ErrorAction SilentlyContinue
+$state.processOwners['2002']='OTHER\\user'
+$state.identityOverrides['2002']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+$wrongDoc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='redis'; expectedPath=[string]$redisMeta.ExpectedPath; launchArguments=[string]$redisMeta.LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks }
+Write-ServiceSupervisionTextFile -Path $attemptPath -Text (ConvertTo-Json -InputObject $wrongDoc -Compress)
+$state.actions.Clear(); $state.depCalls.Clear(); $state.startCalls=0; $state.logs.Clear()
+$wrongUser=Run-Cycle
+$wrongUserSummary=Get-StateSummary
+$wrongPid=Read-RecoveryPidFile -Path $redisPidPath
+$wrongAttemptExists=(Test-Path -LiteralPath $attemptPath -PathType Leaf)
+Remove-Item -LiteralPath $config.FastStateFile -Force -ErrorAction SilentlyContinue
+$pgMeta=Get-ServiceSupervisionDependencyLaunchMetadata -Name 'postgres' -Config $config
+$pgProcess=@($state.processes | Where-Object { [int]$_.Id -eq 2001 })[0]
+$pgProcess.Path=[string]$pgMeta.ExpectedPath
+$pgProcess.CommandLine=([string]$pgMeta.ExpectedPath+' '+[string]$pgMeta.LaunchArguments)
+$state.identityOverrides['2001']=[DateTimeOffset]::UtcNow.AddSeconds(1).ToString('o')
+$pgAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name 'postgres'
+$pgDoc=[pscustomobject][ordered]@{ schema='media-manager-service-supervision-attempt-v1'; deploymentRoot=[string]$config.DeploymentRoot; name='postgres'; expectedPath=[string]$pgMeta.ExpectedPath; launchArguments=[string]$pgMeta.LaunchArguments; legacyArguments=''; attemptedAtUtcTicks=[string][DateTime]::UtcNow.Ticks }
+Write-ServiceSupervisionTextFile -Path $pgAttemptPath -Text (ConvertTo-Json -InputObject $pgDoc -Compress)
+$state.actions.Clear(); $state.depCalls.Clear(); $state.startCalls=0; $state.logs.Clear()
+$pgResult=Run-Cycle
+$statusLines=@(Get-ServiceSupervisionAttemptStatusLines -Config $config)
+$out=[ordered]@{
+  recovered=$recovered
+  recoveredSummary=$recoveredSummary
+  redisPidValid=[bool]$redisPid.Valid
+  redisPidValue=$redisPid.Value
+  redisPidStart=[string]$redisPid.StartIdentity
+  attemptRemoved=$attemptRemovedAfterRecovery
+  wrongUser=$wrongUser
+  wrongUserSummary=$wrongUserSummary
+  wrongPidExists=[bool]$wrongPid.Exists
+  wrongAttemptExists=$wrongAttemptExists
+  pgResult=$pgResult
+  statusLines=@($statusLines)
+}
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      recovered: { ok: boolean; status: string | null; services: { name: string; status: string }[] };
+      recoveredSummary: { startCalls: number; stopCalls: number; actions: string[]; logs: string[] };
+      redisPidValid: boolean;
+      redisPidValue: number | null;
+      redisPidStart: string;
+      attemptRemoved: boolean;
+      wrongUser: { ok: boolean; status: string | null; services: { name: string; status: string; error: string | null }[] };
+      wrongUserSummary: { startCalls: number; stopCalls: number; actions: string[] };
+      wrongPidExists: boolean;
+      wrongAttemptExists: boolean;
+      pgResult: { ok: boolean; status: string | null; services: { name: string; status: string; error: string | null }[] };
+      statusLines: string[];
+    }>(script);
+    assert.equal(raw.recovered.ok, true, JSON.stringify(raw.recovered));
+    assert.equal(raw.recovered.status, "Ready");
+    assert.equal(raw.recovered.services.find((service) => service.name === "redis")?.status, "Adopted");
+    assert.equal(raw.redisPidValid, true);
+    assert.equal(raw.redisPidValue, 2002);
+    assert.ok(raw.redisPidStart.startsWith("20"));
+    assert.equal(raw.attemptRemoved, true);
+    assert.equal(raw.recoveredSummary.startCalls, 0);
+    assert.ok(raw.recoveredSummary.logs.some((line) => line.includes("recovered unrecorded launch attempt")));
+    assert.equal(raw.wrongUser.ok, true);
+    assert.equal(raw.wrongUser.status, "Degraded", JSON.stringify(raw.wrongUser));
+    const wrongRedis = raw.wrongUser.services.find((service) => service.name === "redis");
+    assert.equal(wrongRedis?.status, "Failed");
+    assert.match(String(wrongRedis?.error ?? ""), /another user|ownership cannot be verified|preserving/i);
+    assert.equal(raw.wrongPidExists, false);
+    assert.equal(raw.wrongAttemptExists, true);
+    assert.equal(raw.wrongUserSummary.startCalls, 0);
+    assert.equal(raw.wrongUserSummary.actions.some((action) => action.startsWith("stop:") || action.startsWith("start:")), false);
+    assert.equal(raw.pgResult.ok, true);
+    assert.equal(raw.pgResult.status, "Degraded");
+    const pg = raw.pgResult.services.find((service) => service.name === "postgres");
+    assert.equal(pg?.status, "Failed");
+    assert.match(String(pg?.error ?? ""), /pg_ctl|postmaster\.pid/i);
+    assert.ok(raw.statusLines.some((line) => line.includes("LaunchAttempt: postgres")));
+    assert.ok(raw.statusLines.some((line) => /pg_ctl.*postmaster\.pid/i.test(line)));
+    assert.ok(raw.statusLines.some((line) => /stop only the verified managed postgres process/i.test(line)));
   } finally {
     fixture.cleanup();
   }

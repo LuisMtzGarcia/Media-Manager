@@ -2236,9 +2236,113 @@ function Write-ServiceSupervisionLastRunResult {
     }catch{return $false}
 }
 
+function Get-ServiceSupervisionNativeProcessOwner {
+    param([Parameter(Mandatory=$true)][int]$ProcessId)
+    try{
+        $item=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$ProcessId) -ErrorAction Stop
+        if($null -eq $item){return $null}
+        $owner=Invoke-CimMethod -InputObject $item -MethodName GetOwner -ErrorAction Stop
+        if($null -eq $owner -or [int]$owner.ReturnValue -ne 0){return $null}
+        $user=[string]$owner.User
+        if([string]::IsNullOrWhiteSpace($user)){return $null}
+        $domain=[string]$owner.Domain
+        if([string]::IsNullOrWhiteSpace($domain)){return $user}
+        return ($domain+'\'+$user)
+    }catch{return $null}
+}
+
+function Get-ServiceSupervisionDependencyLaunchMetadata {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)]$Config,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $root=[string]$Config.DeploymentRoot
+        $runtime=[string]$Config.RuntimeDirectory
+        $tools=Join-Path $root '.tools'
+        switch($Name){
+            'postgres' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'pgsql\bin') 'postgres.exe')
+                $dataDirectory=Get-RecoveryCanonicalPathOrFull (Join-Path $runtime 'pg')
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=('-D "'+$dataDirectory+'"'); RequiredTokens=@('-D',$dataDirectory); Matcher=$null; PidFile=$null; Adoptable=$false; RefuseReason=('PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid; inspect Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and '+$dataDirectory+'\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.') }
+            }
+            'redis' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'redis\Memurai') 'memurai.exe')
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments='local.conf'; RequiredTokens=@('local.conf'); Matcher=$null; PidFile=(Join-Path $runtime 'redis.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'flaresolverr' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'FlareSolverr\flaresolverr') 'flaresolverr.exe')
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=''; RequiredTokens=@(); Matcher=$null; PidFile=(Join-Path (Join-Path $runtime 'flaresolverr') 'flaresolverr.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'prowlarr' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'Prowlarr') 'Prowlarr.Console.exe')
+                $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+                $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
+                $arguments='-nobrowser -data="'+$folder+'"'
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('-nobrowser',$folder); Matcher=$null; PidFile=(Join-Path $folder 'profile.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'komga' {
+                $exe=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'java\bin') 'java.exe')
+                $port=Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601
+                $arguments="-Xmx768m -jar ../../.tools/komga.jar --server.address=127.0.0.1 --server.port=$port --komga.config-dir=. --komga.libraries-scan-cron=- --komga.check-new-version=false"
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('komga.jar',"--server.port=$port",'--server.address=127.0.0.1'); Matcher=$null; PidFile=(Join-Path $runtime 'komga.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'qbittorrent' {
+                $resolveExe=Get-RecoveryAdapter $Adapters 'ResolveQbittorrentExecutable' {
+                    if((Test-RecoveryRehearsalMode) -and -not [string]::IsNullOrWhiteSpace([string]$env:MM_REHEARSAL_QBITTORRENT_EXE)){
+                        $rehearsalExe=[string]$env:MM_REHEARSAL_QBITTORRENT_EXE
+                        if(Test-Path -LiteralPath $rehearsalExe -PathType Leaf){return (Get-RecoveryCanonicalPath -Path $rehearsalExe)}
+                    }
+                    $candidate='C:\Program Files\qBittorrent\qbittorrent.exe'
+                    if(Test-Path -LiteralPath $candidate -PathType Leaf){return (Get-RecoveryCanonicalPath -Path $candidate)}
+                    return $null
+                }
+                $exe=[string](& $resolveExe)
+                if([string]::IsNullOrWhiteSpace($exe)){return $null}
+                $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $root
+                $folder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
+                $arguments='--profile="'+$folder+'" --no-splash --confirm-legal-notice'
+                return [pscustomobject]@{ ExpectedPath=$exe; LaunchArguments=$arguments; RequiredTokens=@('--profile=',$folder,'--confirm-legal-notice'); Matcher=$null; PidFile=(Join-Path $folder 'qbittorrent.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            'komga-relay' {
+                $node=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $tools 'node-v24.24.0-win-x64') 'node.exe')
+                $scriptPath=Get-RecoveryCanonicalPathOrFull (Join-Path (Join-Path $root 'scripts') 'komga-relay.mjs')
+                $matcher=({ param($Process) Test-RecoveryKomgaRelayProcess -Process $Process -ExpectedNodePath $node }.GetNewClosure())
+                return [pscustomobject]@{ ExpectedPath=$node; LaunchArguments=('"'+$scriptPath+'"'); RequiredTokens=@('komga-relay.mjs'); Matcher=$matcher; PidFile=(Join-Path $runtime 'komga-relay.pid'); Adoptable=$true; RefuseReason='' }
+            }
+            default { return $null }
+        }
+    }catch{return $null}
+}
+
 function Get-ServiceSupervisionLaunchAttemptFile {
     param([Parameter(Mandatory=$true)]$Config,[Parameter(Mandatory=$true)][string]$Name)
     return (Join-Path $Config.RuntimeDirectory ('service-supervision.attempt.'+$Name+'.json'))
+}
+
+function Get-ServiceSupervisionAttemptStatusLines {
+    param([Parameter(Mandatory=$true)]$Config)
+    $lines=@()
+    try{
+        $runtime=[string]$Config.RuntimeDirectory
+        if(-not (Test-Path -LiteralPath $runtime -PathType Container)){return @()}
+        $files=@(Get-ChildItem -LiteralPath $runtime -Filter 'service-supervision.attempt.*.json' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach($file in $files){
+            $attempt=$null
+            try{$attempt=ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($file.FullName)) -ErrorAction Stop}catch{$attempt=$null}
+            $name=[string](Get-RecoveryField $attempt 'name')
+            if([string]::IsNullOrWhiteSpace($name)){$name='unknown'}
+            $expected=[string](Get-RecoveryField $attempt 'expectedPath')
+            $lines+='  LaunchAttempt: '+$name+' (expected '+$expected+')'
+            if($name -eq 'postgres'){
+                $lines+='    PostgreSQL is launched through pg_ctl and cannot be adopted automatically without a verified postmaster.pid. Check Get-CimInstance Win32_Process -Filter "Name=''postgres.exe''" and .runtime\pg\postmaster.pid; stop only the verified managed postgres process if needed, then run the normal manual startup from the live folder or supervisor -Run.'
+            }else{
+                $lines+='    An interrupted launch is adopted only when exactly one process matches the exact executable, arguments, deployment root, current user and attempt start-time window. Check matching processes; if one is ours, run supervisor -Run to record it; if none remain, the next -Run clears the stale attempt.'
+            }
+        }
+    }catch{}
+    return @($lines)
 }
 
 function Write-ServiceSupervisionLaunchAttempt {
@@ -2279,6 +2383,11 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         [Parameter(Mandatory=$true)]$Service,
         [Parameter(Mandatory=$true)][string]$ExpectedPath,
         [Parameter(Mandatory=$true)][string]$LaunchArguments,
+        [string[]]$RequiredTokens=$null,
+        [scriptblock]$Matcher=$null,
+        [bool]$Adoptable=$true,
+        [AllowNull()][AllowEmptyString()][string]$RefuseReason='',
+        [bool]$IgnoreOutOfWindowMatches=$false,
         [scriptblock]$FindProcesses,
         [scriptblock]$GetProcessStartIdentity,
         [scriptblock]$Log,
@@ -2296,17 +2405,25 @@ function Invoke-ServiceSupervisionAttemptRecovery {
     if([string](Get-RecoveryField $attempt 'launchArguments') -cne $LaunchArguments){throw "Launch attempt record arguments mismatch for $name; preserving existing processes"}
     $attemptTicks=0
     if(-not [int64]::TryParse([string](Get-RecoveryField $attempt 'attemptedAtUtcTicks'),[ref]$attemptTicks) -or $attemptTicks -le 0){throw "Launch attempt record has no valid timestamp for $name; preserving existing processes"}
-    $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $LaunchArguments }).GetNewClosure()
+    if($null -eq $RequiredTokens){$RequiredTokens=@($LaunchArguments)}
+    $tokens=@($RequiredTokens | Where-Object { $null -ne $_ })
+    $matcher=$Matcher
+    if($null -eq $matcher -and -not [string]::IsNullOrWhiteSpace($LaunchArguments)){
+        $matcher=({ param($Process) Test-RecoveryCommandLineSuffix -CommandLine ([string](Get-RecoveryField $Process 'CommandLine')) -Suffix $LaunchArguments }).GetNewClosure()
+    }
     $candidates=@(& $FindProcesses $ExpectedPath | Where-Object { $null -ne $_ })
-    $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens @($LaunchArguments) -Matcher $matcher)
+    $matched=@(Get-RecoveryMatchingProcesses -Candidates $candidates -ExpectedPath $ExpectedPath -RequiredTokens $tokens -Matcher $matcher)
     if($matched.Count -eq 0){
         & $Log ($name+' cleared stale launch attempt record (no matching process)')
         Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
         return
     }
+    $getProcessOwner=Get-RecoveryAdapter $Adapters 'GetProcessOwner' ${function:Get-ServiceSupervisionNativeProcessOwner}
+    $currentUser=Get-ServiceSupervisionCurrentUserId -Adapters $Adapters
     $skewTicks=[TimeSpan]::FromSeconds(2).Ticks
     $windowTicks=[TimeSpan]::FromMinutes(10).Ticks
     $verified=@()
+    $outOfWindow=0
     foreach($candidate in $matched){
         $processId=[int](Get-RecoveryField $candidate 'Id')
         $startIdentity=''
@@ -2317,9 +2434,30 @@ function Invoke-ServiceSupervisionAttemptRecovery {
         }
         $startTicks=[int64]$startTime.UtcTicks
         if($startTicks -lt ($attemptTicks-$skewTicks) -or $startTicks -gt ($attemptTicks+$windowTicks)){
+            if($IgnoreOutOfWindowMatches){$outOfWindow++; continue}
             throw "Unrecorded $name process $processId matches arguments but its start time is outside the interrupted launch attempt window; preserving existing process"
         }
+        $owner=''
+        try{$owner=[string](& $getProcessOwner $processId)}catch{$owner=''}
+        if([string]::IsNullOrWhiteSpace($owner) -or [string]::IsNullOrWhiteSpace($currentUser) -or -not (Test-RecoveryUserIdEqual $owner $currentUser)){
+            $ownerText=$owner
+            if([string]::IsNullOrWhiteSpace($ownerText)){$ownerText='unknown'}
+            throw "Unrecorded $name process $processId belongs to another user ($ownerText) or ownership cannot be verified; preserving existing process"
+        }
         $verified+=[pscustomobject]@{ ProcessId=$processId; StartIdentity=$startIdentity }
+    }
+    if($verified.Count -eq 0){
+        if($outOfWindow -gt 0){
+            & $Log ($name+' cleared launch attempt record; matching process predates the attempt')
+            Remove-ServiceSupervisionLaunchAttempt -Config $Config -Name $name
+            return
+        }
+        throw "No verified process matches the interrupted $name launch attempt; preserving existing processes"
+    }
+    if(-not $Adoptable){
+        $reason=$RefuseReason
+        if([string]::IsNullOrWhiteSpace($reason)){$reason='launch cannot be adopted automatically'}
+        throw "Unresolved $name launch attempt: $reason"
     }
     if($verified.Count -ne 1){
         $ids=@($verified | ForEach-Object { [string]$_.ProcessId })
@@ -2563,7 +2701,16 @@ function Invoke-ServiceSupervision {
                     continue
                 }
                 try{
+                    $dependencyLaunch=Get-ServiceSupervisionDependencyLaunchMetadata -Name $dependencyName -Config $config -Adapters $Adapters
+                    if($null -ne $dependencyLaunch){
+                        $dependencyAttemptPath=Get-ServiceSupervisionLaunchAttemptFile -Config $config -Name $dependencyName
+                        if(Test-Path -LiteralPath $dependencyAttemptPath -PathType Leaf){
+                            Invoke-ServiceSupervisionAttemptRecovery -Config $config -Service ([pscustomobject]@{ Name=$dependencyName; PidFile=$dependencyLaunch.PidFile }) -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -RequiredTokens @($dependencyLaunch.RequiredTokens) -Matcher $dependencyLaunch.Matcher -Adoptable ([bool]$dependencyLaunch.Adoptable) -RefuseReason ([string]$dependencyLaunch.RefuseReason) -IgnoreOutOfWindowMatches $true -FindProcesses $findProcesses -GetProcessStartIdentity $getProcessStartIdentity -Log $log -Adapters $Adapters
+                        }
+                        $null=Write-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName -ExpectedPath ([string]$dependencyLaunch.ExpectedPath) -LaunchArguments ([string]$dependencyLaunch.LaunchArguments) -LegacyArguments ''
+                    }
                     $outcome=& $invokeDependency $definition $config.DeploymentRoot
+                    Remove-ServiceSupervisionLaunchAttempt -Config $config -Name $dependencyName
                     if($null -eq $outcome){throw 'dependency returned no result'}
                     $outcomeStatus=[string](Get-RecoveryField $outcome 'Status')
                     if([string]::IsNullOrWhiteSpace($outcomeStatus)){$outcomeStatus='Adopted'}
@@ -3629,6 +3776,7 @@ function Invoke-ServiceSupervisionMain {
         try{
             $stoppedConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
             Write-Output ("  Stopped: "+([string](Test-Path -LiteralPath $stoppedConfig.StoppedFile -PathType Leaf))+" ("+$stoppedConfig.StoppedFile+")")
+            foreach($attemptLine in @(Get-ServiceSupervisionAttemptStatusLines -Config $stoppedConfig)){Write-Output $attemptLine}
         }catch{}
         try{
             $statusConfig=Get-ServiceSupervisionConfiguration -DeploymentRoot $info.DeploymentRoot
