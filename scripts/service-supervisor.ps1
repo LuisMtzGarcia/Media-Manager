@@ -460,7 +460,15 @@ function Get-ServiceSupervisionUtcUnixSeconds {
 }
 
 function Get-ServiceSupervisionBootUptimeMilliseconds {
-    try{return [int64][Environment]::TickCount64}catch{return [int64]0}
+    try{
+        $ticks64=[Environment]::TickCount64
+        if($null -ne $ticks64 -and [int64]$ticks64 -ge 0){return [int64]$ticks64}
+    }catch{}
+    try{
+        $ticks=[int64][Environment]::TickCount
+        if($ticks -lt 0){$ticks=$ticks+[int64]4294967296}
+        return $ticks
+    }catch{return [int64]0}
 }
 
 function Get-ServiceSupervisionEnsureRuntimeAdapter {
