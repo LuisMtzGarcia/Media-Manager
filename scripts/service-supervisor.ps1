@@ -1683,15 +1683,150 @@ function Test-ServiceSupervisionFastVolume {
 function Get-ServiceSupervisionDependencyEndpoint {
     param([Parameter(Mandatory=$true)][string]$Name)
     switch($Name){
-        'postgres' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432); Probe='listener' } }
-        'redis' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379); Probe='listener' } }
-        'flaresolverr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191); Probe='listener' } }
-        'prowlarr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696); Probe='listener' } }
-        'komga' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601); Probe='listener' } }
-        'qbittorrent' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081); Probe='listener' } }
-        'komga-relay' { return [pscustomobject]@{ Addresses=@('192.168.1.108'); Port=25601; Probe='listener' } }
+        'postgres' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432); Probe='postgres' } }
+        'redis' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379); Probe='redis' } }
+        'flaresolverr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191); Probe='flaresolverr' } }
+        'prowlarr' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696); Probe='prowlarr' } }
+        'komga' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601); Probe='komga' } }
+        'qbittorrent' { return [pscustomobject]@{ Addresses=@('127.0.0.1','::1'); Port=[int](Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081); Probe='qbittorrent' } }
+        'komga-relay' { return [pscustomobject]@{ Addresses=@('192.168.1.108'); Port=25601; Probe='komga-relay' } }
         default { return $null }
     }
+}
+
+function Invoke-ServiceSupervisionBoundedCapture {
+    param(
+        [Parameter(Mandatory=$true)][string]$FilePath,
+        [AllowNull()][AllowEmptyString()][string]$Arguments='',
+        [int]$TimeoutMilliseconds=4000,
+        [hashtable]$Environment=@{}
+    )
+    try{
+        if(-not (Test-Path -LiteralPath $FilePath -PathType Leaf)){return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+        $psi=New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName=$FilePath
+        $psi.Arguments=[string]$Arguments
+        $psi.UseShellExecute=$false
+        $psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$true
+        $psi.RedirectStandardError=$true
+        foreach($key in $Environment.Keys){$psi.EnvironmentVariables[[string]$key]=[string]$Environment[$key]}
+        $process=New-Object System.Diagnostics.Process
+        $process.StartInfo=$psi
+        if(-not $process.Start()){return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+        $outTask=$process.StandardOutput.ReadToEndAsync()
+        $errTask=$process.StandardError.ReadToEndAsync()
+        if(-not $process.WaitForExit($TimeoutMilliseconds)){
+            try{$process.Kill()}catch{}
+            try{[void]$process.WaitForExit(1000)}catch{}
+            return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$true; Output='' }
+        }
+        $output=''
+        try{$output=[string]$outTask.GetAwaiter().GetResult()}catch{}
+        return [pscustomobject]@{ Ok=($process.ExitCode -eq 0); ExitCode=[int]$process.ExitCode; TimedOut=$false; Output=$output.Trim() }
+    }catch{return [pscustomobject]@{ Ok=$false; ExitCode=-1; TimedOut=$false; Output='' }}
+}
+
+function Invoke-ServiceSupervisionHttpRequest {
+    param(
+        [string]$Method='GET',
+        [Parameter(Mandatory=$true)][string]$Url,
+        [hashtable]$Headers=@{},
+        [AllowNull()][AllowEmptyString()][string]$Body='',
+        [string]$ContentType='application/json',
+        [int]$TimeoutSeconds=2,
+        [bool]$UseCookies=$false
+    )
+    try{
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+        $handler=New-Object System.Net.Http.HttpClientHandler
+        $handler.UseProxy=$false
+        $handler.UseCookies=$UseCookies
+        $client=New-Object System.Net.Http.HttpClient -ArgumentList $handler
+        try{
+            $client.Timeout=[TimeSpan]::FromSeconds([Math]::Max(1,$TimeoutSeconds))
+            $httpMethod=[System.Net.Http.HttpMethod]::Get
+            if($Method -ieq 'POST'){$httpMethod=[System.Net.Http.HttpMethod]::Post}
+            $request=New-Object System.Net.Http.HttpRequestMessage -ArgumentList $httpMethod, $Url
+            try{
+                foreach($key in $Headers.Keys){[void]$request.Headers.TryAddWithoutValidation([string]$key,[string]$Headers[$key])}
+                if($Method -ieq 'POST'){
+                    $content=New-Object System.Net.Http.StringContent -ArgumentList @([string]$Body,[System.Text.Encoding]::UTF8,[string]$ContentType)
+                    $request.Content=$content
+                }
+                $response=$client.SendAsync($request).GetAwaiter().GetResult()
+                try{
+                    $text=$response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    return [pscustomobject]@{ Ok=$true; StatusCode=[int]$response.StatusCode; Body=[string]$text; TimedOut=$false }
+                }finally{$response.Dispose()}
+            }finally{$request.Dispose()}
+        }finally{$client.Dispose(); $handler.Dispose()}
+    }catch{return [pscustomobject]@{ Ok=$false; StatusCode=0; Body=''; TimedOut=$false }}
+}
+
+function Test-ServiceSupervisionFastDependencyProbe {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [Parameter(Mandatory=$true)]$Config,
+        [hashtable]$Adapters=@{}
+    )
+    try{
+        $root=[string]$Config.DeploymentRoot
+        switch($Name){
+            'postgres' {
+                $psql=Join-Path (Join-Path (Join-Path $root '.tools\pgsql') 'bin') 'psql.exe'
+                $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'PGPASSWORD'
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'PG_PORT' -Default 15432
+                $result=Invoke-ServiceSupervisionBoundedCapture -FilePath $psql -Arguments ("-h 127.0.0.1 -p $port -U manager -d postgres -w -tAc `"SELECT 1`"") -TimeoutMilliseconds 4000 -Environment @{ PGPASSWORD=$password; PGCONNECT_TIMEOUT='3'; PGOPTIONS='-c statement_timeout=3000' }
+                return ([bool]$result.Ok -and ([string]$result.Output).Trim() -eq '1')
+            }
+            'redis' {
+                $cli=Join-Path (Join-Path (Join-Path $root '.tools\redis') 'Memurai') 'memurai-cli.exe'
+                $password=Get-RecoveryDotEnvValue -Path (Join-Path $root '.env') -Name 'REDIS_PASSWORD'
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'REDIS_PORT' -Default 16379
+                $result=Invoke-ServiceSupervisionBoundedCapture -FilePath $cli -Arguments ("-p $port ping") -TimeoutMilliseconds 3000 -Environment @{ REDISCLI_AUTH=$password }
+                return ([bool]$result.Ok -and ([string]$result.Output).Trim() -eq 'PONG')
+            }
+            'flaresolverr' {
+                $port=Get-RecoveryRehearsalPort -Name 'FLARE_PORT' -Default 8191
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'POST' -Url "http://127.0.0.1:$port/v1" -Body '{"cmd":"sessions.list"}' -ContentType 'application/json' -TimeoutSeconds 2
+                if(-not $result.Ok -or $result.StatusCode -ne 200){return $false}
+                try{$parsed=ConvertFrom-Json -InputObject $result.Body -ErrorAction Stop; return ([string]$parsed.status -eq 'ok')}catch{return $false}
+            }
+            'prowlarr' {
+                $configPath=Join-Path (Join-Path $root '.runtime') 'indexer\config.xml'
+                if(-not (Test-Path -LiteralPath $configPath -PathType Leaf)){return $false}
+                try{$xml=([xml](Get-Content -Raw -LiteralPath $configPath)).Config}catch{return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'PROWLARR_PORT' -Default 9696
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'GET' -Url "http://127.0.0.1:$port/api/v1/system/status" -Headers @{'X-Api-Key'=[string]$xml.ApiKey} -TimeoutSeconds 2
+                if(-not $result.Ok -or $result.StatusCode -ne 200){return $false}
+                try{
+                    $parsed=ConvertFrom-Json -InputObject $result.Body -ErrorAction Stop
+                    if([string]::IsNullOrWhiteSpace([string]$parsed.version)){return $false}
+                    return ([string]$parsed.appData -match '[\\/]\.runtime[\\/]indexer$')
+                }catch{return $false}
+            }
+            'komga' {
+                $port=Get-RecoveryRehearsalPort -Name 'KOMGA_PORT' -Default 25601
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'GET' -Url "http://127.0.0.1:$port/api/v1/claim" -TimeoutSeconds 2
+                return ([bool]$result.Ok -and $result.StatusCode -eq 200)
+            }
+            'qbittorrent' {
+                $passwordFile=Join-Path (Join-Path (Join-Path $root '.runtime') 'qbittorrent') 'password'
+                if(-not (Test-Path -LiteralPath $passwordFile -PathType Leaf)){return $false}
+                $password=(Get-Content -Raw -LiteralPath $passwordFile).Trim()
+                if([string]::IsNullOrEmpty($password)){return $false}
+                $port=Get-RecoveryRehearsalPort -Name 'QBIT_PORT' -Default 8081
+                $origin="http://127.0.0.1:$port"
+                $result=Invoke-ServiceSupervisionHttpRequest -Method 'POST' -Url "$origin/api/v2/auth/login" -Headers @{Origin=$origin;Referer="$origin/"} -Body ("username=media-manager&password="+[Uri]::EscapeDataString($password)) -ContentType 'application/x-www-form-urlencoded' -TimeoutSeconds 2 -UseCookies $true
+                return ([bool]$result.Ok -and $result.StatusCode -eq 200 -and ([string]$result.Body).Trim() -eq 'Ok.')
+            }
+            'komga-relay' { return $true }
+            default { return $false }
+        }
+    }catch{return $false}
 }
 
 function Get-ServiceSupervisionOptionalServiceDefinitions {
@@ -1904,6 +2039,12 @@ function Invoke-ServiceSupervisionFastHealthy {
         $manifestSha=''
         try{$manifestSha=Get-ServiceSupervisionFileSha256Hex -Path $Config.DeploymentManifestFile}catch{return $null}
         if([string](Get-RecoveryField $fast 'manifestSha256') -cne $manifestSha){return $null}
+        $verifiedAtRaw=Get-RecoveryField $fast 'verifiedAtEpochSeconds'
+        if($null -eq $verifiedAtRaw){return $null}
+        $verifiedAt=0
+        if(-not [int64]::TryParse([string]$verifiedAtRaw,[ref]$verifiedAt) -or $verifiedAt -le 0){return $null}
+        $fastNow=Get-ServiceSupervisionUtcUnixSeconds
+        if($fastNow -lt $verifiedAt -or ($fastNow-$verifiedAt) -ge 3600){return $null}
         $readState=Get-RecoveryAdapter $Adapters 'ReadState' {
             param($path)
             if(!(Test-Path -LiteralPath $path -PathType Leaf)){return $null}
@@ -1972,6 +2113,7 @@ function Invoke-ServiceSupervisionFastHealthy {
         }
         $getFastTicks=Get-RecoveryAdapter $Adapters 'GetFastProcessStartTicks' ${function:Get-ServiceSupervisionFastProcessStartTicks}
         $getFastListeners=Get-RecoveryAdapter $Adapters 'GetFastListeners' { @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue) }
+        $testFastProbe=Get-RecoveryAdapter $Adapters 'TestFastProbe' { param($probeName,$probeConfig) return (Test-ServiceSupervisionFastDependencyProbe -Name $probeName -Config $probeConfig -Adapters $Adapters) }
         $testApi=Get-RecoveryAdapter $Adapters 'TestApi' { param($url) return (Test-RecoveryHttpStatus -Url $url -AllowedStatusCodes @(200,401) -TimeoutSeconds 3) }
         $listeners=@(& $getFastListeners | Where-Object { $null -ne $_ })
         $results=New-Object System.Collections.ArrayList
@@ -2027,6 +2169,8 @@ function Invoke-ServiceSupervisionFastHealthy {
                 if(-not (& $testApi 'http://127.0.0.1:4173/')){return $null}
             }elseif($probe -eq 'jellyfin'){
                 if(-not (& $testApi 'http://127.0.0.1:18096/health')){return $null}
+            }elseif(@('postgres','redis','flaresolverr','prowlarr','komga','qbittorrent','komga-relay') -contains $probe){
+                if(-not (& $testFastProbe $probe $Config)){return $null}
             }elseif($probe -ne 'none' -and $probe -ne 'listener'){
                 return $null
             }

@@ -222,6 +222,8 @@ $state=@{
   webChatSupported=$false
   failDependencies=@()
   failStarts=@()
+  failFastProbes=@()
+  fastProbeCalls=(New-Object System.Collections.ArrayList)
 }
 function Add-FakeProcess {
   param($state,[int]$id,[string]$path,[string]$commandLine,[string]$tick)
@@ -275,6 +277,11 @@ $adapters=@{
   NowUnixSeconds=({ return [int64]$state.now }.GetNewClosure())
   Sleep=({ param($milliseconds) }.GetNewClosure())
   TestApi=({ param($url) return [bool]$state.apiProbe }.GetNewClosure())
+  TestFastProbe=({ param($probeName,$probeConfig)
+    [void]$state.fastProbeCalls.Add([string]$probeName)
+    if(@($state.failFastProbes) -contains [string]$probeName){return $false}
+    return $true
+  }.GetNewClosure())
   TestWebChatSupported=({ param($path) return [bool]$state.webChatSupported }.GetNewClosure())
   GetProcessStartIdentity=({ param($processId)
     if(@($state.processes | Where-Object { [int]$_.Id -eq [int]$processId }).Count -gt 0){return $startId}
@@ -381,6 +388,7 @@ function Get-StateSummary {
     stateWrites=[int]$state.stateWrites
     fastExists=(Test-Path -LiteralPath $config.FastStateFile -PathType Leaf)
     pauseExists=(Test-Path -LiteralPath $config.PauseFile -PathType Leaf)
+    fastProbeCalls=@($state.fastProbeCalls)
   }
 }
 ${body}
@@ -681,6 +689,7 @@ $summary1=Get-StateSummary
 $state.hashCalls.Clear()
 $state.depCalls.Clear()
 $state.actions.Clear()
+$state.fastProbeCalls.Clear()
 $state.volumeCalls=0
 $state.volumeFastCalls=0
 $state.stateWrites=0
@@ -696,7 +705,7 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
       first: { ok: boolean; error: string | null; status: string | null; fast: boolean; wallMs: number; cpuMs: number };
       second: { ok: boolean; error: string | null; status: string | null; fast: boolean; wallMs: number; cpuMs: number; services: { name: string; status: string; started: boolean; healthy: boolean }[] };
       summary1: { hashCalls: string[]; fastExists: boolean };
-      summary2: { hashCalls: string[]; depCalls: string[]; actions: string[]; startCalls: number; stopCalls: number; volumeCalls: number; volumeFastCalls: number; stateWrites: number; logs: string[]; fastExists: boolean };
+      summary2: { hashCalls: string[]; depCalls: string[]; actions: string[]; startCalls: number; stopCalls: number; volumeCalls: number; volumeFastCalls: number; stateWrites: number; logs: string[]; fastExists: boolean; fastProbeCalls: string[] };
     }>(script);
     assert.equal(raw.first.ok, true, String(raw.first.error ?? ""));
     assert.equal(raw.first.status, "Ready");
@@ -717,6 +726,9 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
     assert.equal(raw.summary2.volumeFastCalls, 1);
     assert.equal(raw.summary2.stateWrites, 0);
     assert.deepEqual(raw.summary2.logs, []);
+    for (const probe of ["postgres", "redis", "flaresolverr", "prowlarr", "komga", "qbittorrent"]) {
+      assert.ok(raw.summary2.fastProbeCalls.includes(probe), `fast pass must run ${probe} health probe`);
+    }
     assert.ok(raw.second.services.length >= 8);
     assert.equal(
       raw.second.services.some((service) => service.name === "web-chat"),
@@ -1079,6 +1091,72 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
   } finally {
     if (previousOrigin === undefined) delete process.env.WEB_CHAT_ORIGIN;
     else process.env.WEB_CHAT_ORIGIN = previousOrigin;
+    fixture.cleanup();
+  }
+});
+
+test("a failed fast probe falls back to full verification and a full pass runs at least hourly", { skip: !isWindows }, () => {
+  const toolsRoot = findToolsRoot();
+  assert.ok(toolsRoot, "MM_SUPERVISION_TOOLS with node and pwsh is required");
+  const fixture = createQuietFixture(toolsRoot, 4);
+  try {
+    const root = pinDeployment(fixture);
+    const script = cycleScript(
+      fixture,
+      root,
+      `
+$first=Run-Cycle
+$state.failFastProbes=@('postgres')
+$state.hashCalls.Clear()
+$state.depCalls.Clear()
+$state.actions.Clear()
+$state.startCalls=0
+$probeFail=Run-Cycle
+$probeFailSummary=Get-StateSummary
+$state.failFastProbes=@()
+$fastState=Get-Content -Raw -LiteralPath $config.FastStateFile | ConvertFrom-Json
+$fastState.verifiedAtEpochSeconds=[int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-3601
+[IO.File]::WriteAllText($config.FastStateFile,(ConvertTo-Json -InputObject $fastState -Depth 8 -Compress))
+$state.hashCalls.Clear()
+$state.depCalls.Clear()
+$state.actions.Clear()
+$state.fastProbeCalls.Clear()
+$hourly=Run-Cycle
+$hourlySummary=Get-StateSummary
+$state.hashCalls.Clear()
+$state.depCalls.Clear()
+$state.actions.Clear()
+$state.fastProbeCalls.Clear()
+$afterHourly=Run-Cycle
+$afterHourlySummary=Get-StateSummary
+$out=[ordered]@{ first=$first; probeFail=$probeFail; probeFailSummary=$probeFailSummary; hourly=$hourly; hourlySummary=$hourlySummary; afterHourly=$afterHourly; afterHourlySummary=$afterHourlySummary }
+Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress -Depth 8))
+`,
+    );
+    const raw = runPowerShellJson<{
+      first: { ok: boolean; status: string | null };
+      probeFail: { ok: boolean; status: string | null; fast: boolean };
+      probeFailSummary: { hashCalls: string[]; depCalls: string[]; fastProbeCalls: string[] };
+      hourly: { ok: boolean; status: string | null; fast: boolean };
+      hourlySummary: { hashCalls: string[]; depCalls: string[] };
+      afterHourly: { ok: boolean; status: string | null; fast: boolean };
+      afterHourlySummary: { hashCalls: string[]; fastProbeCalls: string[] };
+    }>(script);
+    assert.equal(raw.first.ok, true);
+    assert.equal(raw.probeFail.ok, true);
+    assert.equal(raw.probeFail.fast, false);
+    assert.ok(raw.probeFailSummary.fastProbeCalls.includes("postgres"));
+    assert.ok(raw.probeFailSummary.hashCalls.length >= 10, "failed fast probe must fall back to full hashing");
+    assert.ok(raw.probeFailSummary.depCalls.includes("postgres"));
+    assert.equal(raw.hourly.ok, true);
+    assert.equal(raw.hourly.fast, false, "fast state older than one hour must force a full pass");
+    assert.ok(raw.hourlySummary.hashCalls.length >= 10);
+    assert.ok(raw.hourlySummary.depCalls.length >= 6);
+    assert.equal(raw.afterHourly.ok, true);
+    assert.equal(raw.afterHourly.fast, true, "a fresh full pass seeds the fast path again");
+    assert.equal(raw.afterHourlySummary.hashCalls.length, 0);
+    assert.ok(raw.afterHourlySummary.fastProbeCalls.includes("postgres"));
+  } finally {
     fixture.cleanup();
   }
 });
