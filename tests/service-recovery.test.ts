@@ -4,11 +4,14 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  rmdirSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -201,6 +204,98 @@ Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
   assert.equal(output.listeners.exposed.Present, true);
   assert.equal(output.listeners.exposed.ValidLoopback, false);
   assert.deepEqual(output.listeners.owners.OwnerIds, [5, 6]);
+});
+
+test("process identity matches path tokens only by fully resolved real paths", () => {
+  const base = mkdtempSync(join(tmpdir(), "mm-runtime-paths-"));
+  const live = join(base, "repo with spaces");
+  const snapshot = join(live, ".data", "deploy-838f032");
+  const wrongSnapshot = join(live, ".data", "deploy-wrong");
+  const otherRuntime = join(base, "other runtime");
+  const junctions: string[] = [];
+  const addJunction = (target: string, link: string): void => {
+    symlinkSync(target, link, "junction");
+    junctions.push(link);
+  };
+  try {
+    mkdirSync(join(live, ".runtime", "indexer"), { recursive: true });
+    mkdirSync(join(live, ".runtime", "profile folder"), { recursive: true });
+    mkdirSync(join(live, ".tools", "Prowlarr"), { recursive: true });
+    writeFileSync(join(live, ".tools", "Prowlarr", "Prowlarr.Console.exe"), "fixture\n");
+    mkdirSync(join(snapshot, ".runtime-old", "indexer"), { recursive: true });
+    mkdirSync(join(otherRuntime, "indexer"), { recursive: true });
+    mkdirSync(wrongSnapshot, { recursive: true });
+    addJunction(join(live, ".runtime"), join(snapshot, ".runtime"));
+    addJunction(join(live, ".tools"), join(snapshot, ".tools"));
+    addJunction(otherRuntime, join(wrongSnapshot, ".runtime"));
+    const realLive = realpathSync.native(live);
+    const exe = join(realLive, ".tools", "Prowlarr", "Prowlarr.Console.exe");
+    const expectedIndexer = join(realLive, ".runtime", "indexer");
+    const expectedProfile = join(realLive, ".runtime", "profile folder");
+    const oldExe = join(snapshot, ".tools", "Prowlarr", "Prowlarr.Console.exe");
+    const script = `${driverPrefix()}
+$exe=${psQuote(exe)}
+$expectedIndexer=${psQuote(expectedIndexer)}
+$expectedProfile=${psQuote(expectedProfile)}
+$oldExe=${psQuote(oldExe)}
+$snapshot=${psQuote(snapshot)}
+$wrongSnapshot=${psQuote(wrongSnapshot)}
+$otherRuntime=${psQuote(otherRuntime)}
+$result=[ordered]@{
+  junction=$false
+  caseFold=$false
+  quotedSpaces=$false
+  profilePrefix=$false
+  oldExecutable=$false
+  lookalike=$false
+  wrongJunction=$false
+  prefix=$false
+  missingTarget=$false
+  missingExpected=$false
+  wrongExecutable=$false
+  nonPathStillTextual=$false
+  nonPathMismatch=$false
+}
+$result.junction=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime\\indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$casePath=(Join-Path $snapshot '.RUNTIME\\INDEXER').ToUpperInvariant()
+$result.caseFold=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+$casePath+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.quotedSpaces=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime\\profile folder')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedProfile)
+$result.profilePrefix=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" --profile="'+(Join-Path $snapshot '.runtime\\profile folder')+'" --confirm-legal-notice')}) -ExpectedPath $exe -RequiredTokens @('--profile=',$expectedProfile,'--confirm-legal-notice')
+$result.oldExecutable=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$oldExe;CommandLine=('"'+$oldExe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime\\indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.lookalike=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime-old\\indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.wrongJunction=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $wrongSnapshot '.runtime\\indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.prefix=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+($expectedIndexer+'-old')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.missingTarget=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime\\missing-indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.missingExpected=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+(Join-Path $snapshot '.runtime\\missing-indexer')+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',(Join-Path $expectedIndexer 'missing-indexer'))
+$result.wrongExecutable=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=(Join-Path $otherRuntime 'indexer');CommandLine=('"'+$exe+'" -nobrowser -data="'+$expectedIndexer+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser',$expectedIndexer)
+$result.nonPathStillTextual=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+$expectedIndexer+'"')}) -ExpectedPath $exe -RequiredTokens @('-nobrowser')
+$result.nonPathMismatch=Test-RecoveryProcessIdentity -Process ([pscustomobject]@{Path=$exe;CommandLine=('"'+$exe+'" -nobrowser -data="'+$expectedIndexer+'"')}) -ExpectedPath $exe -RequiredTokens @('-wrong')
+Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress))
+`;
+    const output = JSON.parse(runPowerShell(script)) as Record<string, boolean>;
+    assert.equal(output.junction, true);
+    assert.equal(output.caseFold, true);
+    assert.equal(output.quotedSpaces, true);
+    assert.equal(output.profilePrefix, true);
+    assert.equal(output.oldExecutable, true);
+    assert.equal(output.lookalike, false);
+    assert.equal(output.wrongJunction, false);
+    assert.equal(output.prefix, false);
+    assert.equal(output.missingTarget, false);
+    assert.equal(output.missingExpected, false);
+    assert.equal(output.wrongExecutable, false);
+    assert.equal(output.nonPathStillTextual, true);
+    assert.equal(output.nonPathMismatch, false);
+  } finally {
+    for (const path of [...junctions].reverse()) {
+      try {
+        if (existsSync(path) && lstatSync(path).isSymbolicLink()) rmdirSync(path);
+      } catch {}
+    }
+    try {
+      rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {}
+  }
 });
 
 test("bounded retries stop on success, fatal errors and exact attempt caps", () => {

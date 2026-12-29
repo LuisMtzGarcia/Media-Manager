@@ -313,6 +313,13 @@ verification exits `0` with `"Verified":true` and `"Cleaned":true`; it creates
 and drops a disposable `mm_restore_verify_<32hex>` database and never restores
 into `postgres`. If either command fails, stop; do not cut over. Keep the dump
 out of Git and copy it privately off-host if desired `[OWNER]`.
+Backup and restore verification may be run from `$Live` or from a snapshot
+root whose `.runtime` junction resolves to `$Live\.runtime`; the PostgreSQL
+`data_directory` may report either the live path or an older snapshot's
+junction path because both resolve to the same real `.runtime\pg`. The scripts
+resolve paths to their real targets before comparing, still refuse a `.runtime`
+link that leads anywhere other than `$Live\.runtime` (or is missing/unresolvable),
+and write only under the real `$Live\.runtime\backups\`.
 
 ## 3. Migration rehearsal on a disposable copy `[OWNER]`
 
@@ -608,7 +615,12 @@ komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
 `-Run` calls `Set-ServiceSupervisionProviderEnvironment` before starting
 dependencies/services, so the new worker inherits `PROWLARR_KEY` from
-`.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
+`.runtime\indexer\config.xml`; never substitute a direct `node` launch.
+Prowlarr and qBittorrent processes started from an older snapshot are adopted
+when their executable and command-line profile/data paths resolve to the same
+real files as the new snapshot's `.tools` and `.runtime` targets (path tokens
+are compared by fully resolved real path, not text); a different, missing or
+unresolvable profile/data folder is still refused. If any
 dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
 roll back using 7.0/7.1 (including `-StopManaged` to clear cooldown state so
@@ -635,6 +647,10 @@ Pass condition: exit `0`; API returns `401` without a token on
 `/v1/diagnostics`, and the recorded API/worker PIDs are alive. Then run section
 6 checks. The sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
+Running `.\mm.ps1` from `$Live` now hands over to the pinned snapshot's
+`mm.ps1`, forwarding arguments, piped input and the exit code; running it from
+inside that snapshot does not hand over again. Use the live root as usual even
+when the live `node_modules` is incomplete.
 
 **PID record compatibility on the first deploy from `bd5a272`.** Old
 `bd5a272` PID files contain only the PID number. New verified stop paths that
@@ -1109,7 +1125,10 @@ API/worker are stopped; this leaves media and Plex untouched). Follow
 current `.runtime\pg` cluster privately, create a fresh cluster, restore the
 verified dump with `pg_restore -w --exit-on-error --single-transaction
 --no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d <fresh-database>
-<dump-file>`, verify the inventory against the manifest, cut over, then start
+<dump-file>` (backup verification may be run from `$Live` or the pinned
+snapshot root; only a `.runtime` junction resolving to `$Live\.runtime` is
+accepted, and backups are written only into the real `.runtime\backups`),
+verify the inventory against the manifest, cut over, then start
 with `.\scripts\start.ps1` (or `$Supervisor -Run`; both load `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never start API/worker with `node` directly or
 with `.runtime\reload-*.ps1`) and check `.\mm.ps1 diag health`. **Data written

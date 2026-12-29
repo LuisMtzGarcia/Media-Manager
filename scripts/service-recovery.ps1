@@ -563,7 +563,7 @@ function Get-RecoveryResourceRootOrFull {
 function Get-RecoveryDeploymentRootFromEntryPath {
     param([AllowNull()][AllowEmptyString()][string]$EntryPath)
     if([string]::IsNullOrWhiteSpace($EntryPath)){return $null}
-    if(-not [IO.Path]::IsPathRooted($EntryPath)){return $null}
+    if(-not (Test-RecoveryPathRooted $EntryPath)){return $null}
     try{
         $full=[IO.Path]::GetFullPath($EntryPath)
         for($index=0;$index -lt 4;$index++){
@@ -593,7 +593,7 @@ function Get-RecoveryCommandLineDeploymentInfo {
         if($normalized -match '(^|/)dist/apps/manager/main\.js$'){$info.HasAnyEntry=$true; if($null -eq $info.EntryPath){$info.EntryPath=$value}}
     }
     if($null -ne $info.EntryPath){$info.Root=Get-RecoveryDeploymentRootFromEntryPath -EntryPath $info.EntryPath}
-    if([string]::IsNullOrWhiteSpace([string]$info.Root) -and -not [string]::IsNullOrWhiteSpace([string]$info.EnvFile) -and [IO.Path]::IsPathRooted([string]$info.EnvFile)){
+    if([string]::IsNullOrWhiteSpace([string]$info.Root) -and -not [string]::IsNullOrWhiteSpace([string]$info.EnvFile) -and (Test-RecoveryPathRooted ([string]$info.EnvFile))){
         $parent=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$info.EnvFile))
         if(-not [string]::IsNullOrWhiteSpace($parent)){$info.Root=Get-RecoveryCanonicalPathOrFull $parent}
     }
@@ -781,17 +781,74 @@ function Assert-RecoveryDeploymentRoleAvailable {
     throw "Process $($conflict.ProcessId) runs $Role for a conflicting deployment root; preserving it and refusing to start a duplicate."
 }
 
+function Test-RecoveryResolvedPathEqual {
+    param([AllowNull()][AllowEmptyString()][string]$Actual,[AllowNull()][AllowEmptyString()][string]$Expected)
+    if([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Expected)){return $false}
+    try{
+        $left=Get-RecoveryCanonicalPath -Path $Actual.Trim()
+        $right=Get-RecoveryCanonicalPath -Path $Expected.Trim()
+        return (Test-RecoveryPathEqual $left $right)
+    }catch{return $false}
+}
+
+function Test-RecoveryExecutablePathEqual {
+    param([AllowNull()][AllowEmptyString()][string]$Actual,[AllowNull()][AllowEmptyString()][string]$Expected)
+    if(Test-RecoveryPathEqual $Actual $Expected){return $true}
+    return (Test-RecoveryResolvedPathEqual -Actual $Actual -Expected $Expected)
+}
+
+function Test-RecoveryPathRooted {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if([string]::IsNullOrWhiteSpace($Value)){return $false}
+    try{return [IO.Path]::IsPathRooted($Value)}catch{return $false}
+}
+
+function Get-RecoveryRequiredPathTokenValue {
+    param([AllowNull()][AllowEmptyString()][string]$Token)
+    if([string]::IsNullOrWhiteSpace($Token)){return $null}
+    if(Test-RecoveryPathRooted $Token){return $Token}
+    return $null
+}
+
+function Test-RecoveryProcessPathTokenMatch {
+    param([Parameter(Mandatory=$true)][string]$CommandLine,[Parameter(Mandatory=$true)][string]$Token)
+    if([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($Token)){return $false}
+    $expected=$null
+    try{$expected=Get-RecoveryCanonicalPath -Path $Token}catch{return $false}
+    $tokens=@(Get-RecoveryCommandLineTokens -Text $CommandLine)
+    foreach($raw in $tokens){
+        $candidates=New-Object System.Collections.ArrayList
+        $value=[string]$raw
+        if(Test-RecoveryPathRooted $value){[void]$candidates.Add($value)}
+        $separator=$value.IndexOf('=')
+        if($separator -ge 0 -and ($separator+1) -lt $value.Length){
+            $embedded=$value.Substring($separator+1)
+            if(Test-RecoveryPathRooted $embedded){[void]$candidates.Add($embedded)}
+        }
+        foreach($candidate in $candidates){
+            try{$resolved=Get-RecoveryCanonicalPath -Path ([string]$candidate)}catch{continue}
+            if(Test-RecoveryPathEqual $resolved $expected){return $true}
+        }
+    }
+    return $false
+}
+
 function Test-RecoveryProcessIdentity {
     param($Process,[AllowNull()][AllowEmptyString()][string]$ExpectedPath,[string[]]$RequiredTokens=@(),[scriptblock]$Matcher=$null)
     if($null -eq $Process){return $false}
     $actualPath=Get-RecoveryField $Process 'Path'
     if([string]::IsNullOrWhiteSpace([string]$actualPath)){ $actualPath=Get-RecoveryField $Process 'ExecutablePath' }
-    if(!(Test-RecoveryPathEqual ([string]$actualPath) $ExpectedPath)){return $false}
+    if(!(Test-RecoveryExecutablePathEqual ([string]$actualPath) $ExpectedPath)){return $false}
     $commandLine=Get-RecoveryField $Process 'CommandLine'
     if($null -ne $RequiredTokens -and $RequiredTokens.Count -gt 0){
         if([string]::IsNullOrWhiteSpace([string]$commandLine)){return $false}
         foreach($token in $RequiredTokens){
             if([string]::IsNullOrEmpty($token)){return $false}
+            $pathToken=Get-RecoveryRequiredPathTokenValue -Token ([string]$token)
+            if($null -ne $pathToken){
+                if(-not (Test-RecoveryProcessPathTokenMatch -CommandLine ([string]$commandLine) -Token ([string]$pathToken))){return $false}
+                continue
+            }
             if(([string]$commandLine).IndexOf($token,[StringComparison]::OrdinalIgnoreCase) -lt 0){return $false}
         }
     }
