@@ -606,10 +606,26 @@ komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 When `WEB_CHAT_ORIGIN` is configured and the pinned snapshot includes the web
 chat server, `web-chat=Probation (PID <new>)` also appears and the process
 listens only on `127.0.0.1:3220` with health `http://127.0.0.1:3220/healthz`
-and `.runtime\web-chat.pid`; if it is unconfigured or fails to start, the API
-and worker still start and the output/log says why web chat was skipped. The
-page address is `https://desktop.tail98308c.ts.net`. After the app is up, the
-Tailscale Serve mapping is a one-time step that publishes HTTPS port 443 to
+and `.runtime\web-chat.pid`.
+
+If `WEB_CHAT_ORIGIN` is **not configured**, `-Run` does not start web chat and
+does not print a `web-chat=` entry (unless a verified leftover web-chat process
+was stopped, in which case it prints `web-chat=Stopped (PID <old>)`); the
+command still prints `Service supervision Probation: ... api=Probation (PID
+<new>), worker=Probation (PID <new>)` (or `Ready` once probation clears) and
+returns exit code `0`.
+
+If web chat **fails to start** (or fails probation) while configured, API and
+worker still start and run, but the cycle result is `Degraded`: `-Run` prints
+`Service supervision Degraded: ... api=Probation (PID <new>), worker=Probation
+(PID <new>), web-chat=Failed: <reason>` and **exits 1**. Inspect
+`.runtime\service-supervision.log` / `.runtime\web-chat-error.log`; the
+supervisor backs off the web-chat restart without taking down API or worker. If
+the snapshot has no web chat support (old rollback snapshot), web chat is
+skipped and logged without a `web-chat=` entry.
+
+The page address is `https://desktop.tail98308c.ts.net`. After the app is up,
+the Tailscale Serve mapping is a one-time step that publishes HTTPS port 443 to
 loopback 3220: `tailscale serve --bg 3220`. Never use `tailscale funnel` and
 never run `tailscale serve reset`; another project owns Tailscale ports 8080
 and 8090 through 8099 on this PC.

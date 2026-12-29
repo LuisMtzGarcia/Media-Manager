@@ -163,6 +163,20 @@ test("rollback runbook stops web chat with the new supervisor before pinning the
   assert.match(rollback, /web-chat\\s\+start/);
 });
 
+test("runbook start section states web chat unconfigured and failed Run output and exit codes", () => {
+  const markdown = readFileSync(deployPath, "utf8");
+  const startSection = markdown.slice(
+    markdown.indexOf("### 5.5 Resume and start"),
+    markdown.indexOf("### 5.6 Optional"),
+  );
+  assert.match(startSection, /not configured/);
+  assert.match(startSection, /returns exit code `0`/);
+  assert.match(startSection, /Degraded/);
+  assert.match(startSection, /exits 1/);
+  assert.match(startSection, /API and\s+worker still start and run/i);
+  assert.match(startSection, /web-chat=Failed/);
+});
+
 test("runbook scripts reject unknown arguments and conflicting actions with nonzero exits", () => {
   const shell = findPowerShell();
   const scripts = [
