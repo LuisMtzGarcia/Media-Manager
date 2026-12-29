@@ -603,48 +603,56 @@ function editionLabel(raw: string) {
   if (/\b(?:deluxe|perfect|kanzenban|ultimate|collector'?s?|library)\b/i.test(text))
     return { label: "Deluxe Edition", quality: 90 };
   if (/\bomnibus\b/i.test(text)) return { label: "Omnibus Edition", quality: 80 };
+  if (/\btokyopop\b/i.test(text)) return { label: "Tokyopop Edition", quality: 20 };
   if (/\b(?:complete|completed|full|collection)\b/i.test(text))
     return { label: "Complete Edition", quality: 70 };
-  if (/\btokyopop\b/i.test(text)) return { label: "Tokyopop Edition", quality: 20 };
   return { label: "Edition", quality: 50 };
 }
 
-function editionTitleResidual(raw: string) {
-  return stripLeadingTags(raw)
-    .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ")
-    .replace(/\b(?:19|20)\d{2}\b/g, " ")
-    .replace(/[._/\\:;+,-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function editionSeriesMatches(t: Title, raw: string) {
-  const aliases = [...new Set([t.name, ...t.aliases].map((value) => normalizeText(value)).filter(Boolean))]
-    .sort((a, b) => b.length - a.length);
-  const residual = editionTitleResidual(raw);
-  const tokens = residual.split(" ").filter(Boolean);
+function editionSplit(t: Title, raw: string) {
+  const stripped = stripLeadingTags(raw).replace(
+    /\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i,
+    "",
+  );
+  const tokens = stripped
+    .replace(/[._]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  const aliases = [
+    ...new Set([t.name, ...t.aliases].map((value) => normalizeText(value)).filter(Boolean)),
+  ].sort((a, b) => b.length - a.length);
   for (const alias of aliases) {
     let joined = "";
     let matched = -1;
     for (let index = 0; index < tokens.length; index++) {
-      joined = normalizeText(joined + " " + tokens[index]);
+      const token = tokens[index].replace(/^[()[\]]+|[()[\]]+$/g, "");
+      if (!token || /^[-:;,]+$/.test(token)) continue;
+      joined = normalizeText(joined + " " + token);
       if (!joined || !alias.startsWith(joined)) break;
       if (joined === alias) matched = index + 1;
     }
     if (matched < 0) continue;
-    const rest = tokens.slice(matched).map((token) => token.replace(/^[()[\]]+|[()[\]]+$/g, ""));
+    const restText = tokens.slice(matched).join(" ");
+    const restCheck = restText
+      .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
+      .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ")
+      .replace(/[:;,+&]+/g, " ")
+      .replace(/^[\s-]+|[\s-]+$/g, "")
+      .trim();
+    const checkTokens = restCheck.split(/\s+/).filter(Boolean);
     if (
-      rest.every(
+      checkTokens.every(
         (token) =>
           !token ||
           EDITION_WORD.test(token) ||
-          /^(?:v|vol(?:ume)?|c|ch|chapter)\.?\d+(?:[-~]\d+)?$/i.test(token) ||
-          /^\d+[-~]\d+$/.test(token),
+          /^(?:v|vol(?:ume)?|c|ch|chapter)\.?\d+(?:[-~]\s*v?\d+)?$/i.test(token) ||
+          /^\d+[-~]\d+$/.test(token) ||
+          /^(?:19|20)\d{2}$/.test(token),
       )
     )
-      return true;
+      return { restText, restCheck };
   }
-  return false;
+  return undefined;
 }
 
 function normalizeText(value: string) {
@@ -658,17 +666,15 @@ function normalizeText(value: string) {
 }
 
 function titleVolumeCount(t: Title) {
-  const raw = t as Title & { volumeCount?: unknown; totalVolumes?: unknown; volumes?: unknown };
-  for (const value of [raw.volumeCount, raw.totalVolumes, raw.volumes]) {
-    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 1000)
-      return value;
-  }
-  return undefined;
+  const value = t.volumeCount;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 1000
+    ? value
+    : undefined;
 }
 
 function explicitRange(raw: string) {
   const match = stripLeadingTags(raw).match(
-    /\b(?:vol(?:ume)?|v)\.?\s*0*(\d{1,4})\s*[-–~]\s*(?:vol(?:ume)?|v)?\.?\s*0*(\d{1,4})\b/i,
+    /\b(?:vol(?:ume)?|v)\.?\s*0*(\d{1,4})\s*[-–—~]\s*(?:vol(?:ume)?|v)?\.?\s*0*(\d{1,4})\b/i,
   );
   if (!match) return;
   const first = Number(match[1]);
@@ -677,28 +683,78 @@ function explicitRange(raw: string) {
   return { first, last };
 }
 
-function siblingVolumeCount(t: Title, raw: string, siblingNames: readonly string[]) {
-  const own = editionLabel(raw);
-  let found: number | undefined;
-  for (const name of siblingNames) {
-    if (typeof name !== "string" || name === raw) continue;
-    if (WHOLE_EDITION_REJECT.test(name) || wrongLanguage(name)) continue;
-    if (!editionSeriesMatches(t, name)) continue;
-    const label = editionLabel(name);
-    if (label.label !== own.label) continue;
-    const range = explicitRange(name);
-    if (range && range.first === 1 && (!found || range.last > found)) found = range.last;
+function maxVolumeNumber(raw: string) {
+  let max: number | undefined;
+  for (const match of raw.matchAll(
+    /\b(?:vol(?:ume)?|v)\.?\s*0*(\d{1,4})(?:\s*[-–—~]\s*(?:vol(?:ume)?|v)?\.?\s*0*(\d{1,4}))?/gi,
+  )) {
+    for (const value of [Number(match[1]), match[2] !== undefined ? Number(match[2]) : Number.NaN])
+      if (positiveInteger(value, 1000) && (max === undefined || value > max)) max = value;
   }
-  return found;
+  return max;
+}
+
+function looseChapterMax(raw: string) {
+  const withoutVolumes = raw
+    .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ")
+    .replace(
+      /\b(?:vol(?:ume)?|v)\.?\s*0*\d{1,4}(?:\s*[-–—~]\s*(?:vol(?:ume)?|v)?\.?\s*0*\d{1,4})?/gi,
+      " ",
+    );
+  let max: number | undefined;
+  for (const match of withoutVolumes.matchAll(
+    /(?<![\p{L}\p{N}])(\d{1,5})(?:\s*[-–—~]\s*(\d{1,5}))?(?![\p{L}\p{N}])/gu,
+  )) {
+    for (const value of [Number(match[1]), match[2] !== undefined ? Number(match[2]) : Number.NaN]) {
+      if (!positiveInteger(value, 100_000)) continue;
+      if (/^(?:19|20)\d{2}$/.test(String(value))) continue;
+      if (max === undefined || value > max) max = value;
+    }
+  }
+  return max;
+}
+
+function siblingSupport(
+  t: Title,
+  ownName: string,
+  ownLabel: string,
+  volumes: number,
+  siblingNames: readonly string[],
+) {
+  let found: number | undefined;
+  let blocked = false;
+  for (const name of siblingNames) {
+    if (typeof name !== "string" || name === ownName) continue;
+    const split = editionSplit(t, name);
+    if (!split) continue;
+    if (wrongLanguage(split.restText) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
+    const label = editionLabel(split.restText);
+    const max = maxVolumeNumber(split.restCheck);
+    const range = explicitRange(split.restCheck);
+    if (label.label === ownLabel) {
+      if ((max !== undefined && max > volumes) || (range && range.last > volumes)) {
+        blocked = true;
+        break;
+      }
+      if (range && range.first === 1 && range.last === volumes) found = volumes;
+    }
+    const loose = looseChapterMax(split.restCheck);
+    if (loose !== undefined && loose > volumes) {
+      blocked = true;
+      break;
+    }
+  }
+  return { found, blocked };
 }
 
 export function wholeMangaEdition(
   t: Title,
   release: MangaWholeEditionRelease,
-  options: { siblingNames?: readonly string[] } = {},
+  options: { siblingNames?: readonly string[]; ownedUnits?: readonly number[] } = {},
 ): MangaWholeEdition | undefined {
   if (!t || t.kind !== "manga" || titleBookStatus(t) !== "finished") return;
   if (t.finished === false || t.publication?.finished === false) return;
+  if (options.ownedUnits?.length) return;
   if (!release || typeof release.name !== "string" || !release.name.trim()) return;
   if (release.language !== undefined && release.language !== "en" && release.english !== true) return;
   if (typeof release.seeds !== "number" || !Number.isSafeInteger(release.seeds) || release.seeds <= 0)
@@ -707,14 +763,18 @@ export function wholeMangaEdition(
   const infoHash = release.infoHash ?? "";
   if (!/^[a-f0-9]{40}$/i.test(infoHash)) return;
   const name = release.name;
-  if (wrongLanguage(name) || WHOLE_EDITION_REJECT.test(name)) return;
-  if (!editionSeriesMatches(t, name)) return;
+  const own = editionSplit(t, name);
+  if (!own) return;
+  if (wrongLanguage(own.restText) || WHOLE_EDITION_REJECT.test(own.restText)) return;
   const files: { volume: number; file: string }[] = [];
   const seen = new Set<number>();
   for (const raw of release.files) {
     const canonical = canonicalBookFile(raw);
     if (!canonical) return;
-    if (wrongLanguage(canonical) || WHOLE_EDITION_REJECT.test(canonical)) return;
+    const leaf = canonical.split("/").at(-1) ?? canonical;
+    const fileSplit = editionSplit(t, leaf);
+    if (!fileSplit) continue;
+    if (wrongLanguage(fileSplit.restText) || WHOLE_EDITION_REJECT.test(fileSplit.restText)) return;
     const parsed = parseMangaFile(t, canonical);
     if (!parsed) continue;
     if (parsed.kind !== "volume") return;
@@ -728,25 +788,29 @@ export function wholeMangaEdition(
   if (volumes > 500 || files.length !== volumes) return;
   for (let index = 0; index < files.length; index++)
     if (files[index].volume !== index + 1) return;
-  const range = explicitRange(name);
-  const completeMarker = COMPLETE_MARKER.test(name);
-  const yearRange = YEAR_RANGE.test(name);
-  const label = editionLabel(name);
-  // An explicit partial volume range is never a whole edition unless the
-  // listing also states it is complete.
+  const range = explicitRange(own.restCheck);
+  const completeMarker = COMPLETE_MARKER.test(own.restText);
+  const yearRange = YEAR_RANGE.test(own.restText);
+  const label = editionLabel(own.restText);
   if (range && range.first !== 1) return;
   if (range && range.last !== volumes) return;
-  if (range && !completeMarker && !yearRange && range.last === volumes && label.label === "Edition")
-    return;
+  const ownLoose = looseChapterMax(own.restCheck);
+  if (ownLoose !== undefined && ownLoose > volumes) return;
+  if (range && !completeMarker && !yearRange && label.label === "Edition") return;
   if (range && !completeMarker && !yearRange && label.label === "Tokyopop Edition") return;
   const catalogue = titleVolumeCount(t);
-  const sibling = siblingVolumeCount(t, name, options.siblingNames ?? []);
-  const confirmed = catalogue ?? sibling;
+  const sibling = siblingSupport(t, name, label.label, volumes, options.siblingNames ?? []);
+  if (sibling.blocked) return;
   let basis: MangaWholeEditionBasis;
-  if (confirmed !== undefined) {
-    if (confirmed !== volumes) return;
-    basis = catalogue !== undefined ? "catalogue" : "sibling";
-  } else if (completeMarker || yearRange) {
+  if (completeMarker) {
+    basis = "listing";
+  } else if (catalogue !== undefined && catalogue === volumes) {
+    basis = "catalogue";
+  } else if (catalogue !== undefined && (label.label === "Edition" || label.label === "Tokyopop Edition")) {
+    return;
+  } else if (sibling.found !== undefined) {
+    basis = "sibling";
+  } else if (yearRange) {
     basis = "listing";
   } else {
     // No independent total: accept only an edition explicitly presented as a

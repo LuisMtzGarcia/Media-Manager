@@ -595,6 +595,11 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
     typeof chapters === "number" && Number.isSafeInteger(chapters) && chapters > 0
       ? chapters
       : undefined;
+  const finalVolume = row.data.final_volume;
+  const volumeCount =
+    typeof finalVolume === "number" && Number.isSafeInteger(finalVolume) && finalVolume > 0
+      ? finalVolume
+      : undefined;
   const released = finished === true ? (override?.released ?? total) : undefined;
   // Keep the independently verified publication endpoint separate from feed
   // units/released counts. Ongoing totals are not used as a finite release set,
@@ -617,6 +622,7 @@ function parseMangaRow(raw: unknown): BookTitle | undefined {
     ...(finished === undefined ? {} : { finished }),
     status,
     ...(released === undefined ? {} : { released }),
+    ...(volumeCount === undefined ? {} : { volumeCount }),
     ...(publication ? { publication } : {}),
   };
 }
