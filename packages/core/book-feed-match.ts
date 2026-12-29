@@ -27,6 +27,35 @@ export function wrongLanguage(value: string) {
   return WRONG_LANGUAGE.test(value);
 }
 
+export function isMangaNonComic(value: string) {
+  return (
+    /\b(?:audiobook|audio\s+book|light\s+novel|novels?|ebook|e-book)\b/i.test(value) ||
+    /\[(?:audiobook|novel|novels|light\s+novel)\]/i.test(value)
+  );
+}
+
+export function isMangaNonComicForTitle(t: Title, raw: string) {
+  const aliases = [...new Set([t.name, ...(t.aliases ?? [])].map(normalize).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  const tokens = stripLeadingTags(raw)
+    .replace(/[._]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  for (const alias of aliases) {
+    let joined = "";
+    for (let index = 0; index < tokens.length; index++) {
+      const token = tokens[index].replace(/^[()[\]]+|[()[\]]+$/g, "");
+      if (!token || /^[-:;,]+$/.test(token)) continue;
+      joined = normalize(joined + " " + token);
+      if (!joined || !alias.startsWith(joined)) break;
+      if (joined !== alias) continue;
+      return isMangaNonComic(tokens.slice(index + 1).join(" "));
+    }
+  }
+  return isMangaNonComic(raw);
+}
+
 function titleKeys(title: Title) {
   const keys = new Set<string>();
   for (const value of [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]) {
@@ -212,6 +241,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
       if (joined !== alias) continue;
       let index = i + 1;
       if (index >= tokens.length) return;
+      if (isMangaNonComic(tokens.slice(index).join(" "))) return;
       // Skip separators and unambiguous edition descriptors between the series
       // label and its volume/chapter marker (for example "Master Edition v01"
       // or "Blame - (v01)").

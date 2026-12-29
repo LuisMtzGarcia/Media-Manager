@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import type { Title } from "../packages/core/catalog";
+import { decide, type Hit, type Target } from "../packages/core/selection";
+import { parseMangaFile, parseMangaRelease } from "../packages/core/book-feed-match";
+import { extractMangaClaims, rankMangaListing } from "../packages/core/manga-quality";
+import { parseMangaResults } from "../packages/core/book-catalog";
+import { wholeMangaEdition } from "../packages/core/manga";
+
+const title: Title = {
+  id: "mangabaka:12030",
+  name: "BLAME!",
+  year: 1997,
+  kind: "manga",
+  aliases: [],
+  status: "finished",
+  finished: true,
+  released: 66,
+  publication: { through: 66, finished: true, source: "mangabaka" },
+};
+const units = Array.from({ length: 66 }, (_, index) => index + 1);
+const target: Target = { data: title, season: 1, units, mangaCollection: true };
+
+function files(prefix: string, count: number) {
+  return Array.from(
+    { length: count },
+    (_, index) =>
+      `${prefix} v${String(index + 1).padStart(2, "0")} (2016) (Digital) (danke-Empire).cbz (800.0 MiB)`,
+  );
+}
+
+const master: Hit = {
+  provider: "nyaa",
+  ref: "/view/987156",
+  name: "BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+  infoHash: "a".repeat(40),
+  seeds: 197,
+  language: "en",
+  files: files("BLAME! Master Edition", 6),
+};
+const tokyopop: Hit = {
+  provider: "nyaa",
+  ref: "/view/927156",
+  name: "BLAME! (Tokyopop ver.) [Full]",
+  infoHash: "b".repeat(40),
+  seeds: 23,
+  language: "en",
+  files: Array.from(
+    { length: 10 },
+    (_, index) =>
+      `Blame - (v${String(index + 1).padStart(2, "0")}) [2005] [Tokyopop] [case-DCP].cbz (120.0 MiB)`,
+  ),
+};
+const partial: Hit = {
+  provider: "nyaa",
+  ref: "/view/1",
+  name: "BLAME! Master Edition Vol.01-03 (fixed black)",
+  infoHash: "c".repeat(40),
+  seeds: 4,
+  language: "en",
+  files: files("BLAME! Master Edition", 3),
+};
+const academy: Hit = {
+  provider: "nyaa",
+  ref: "/view/2",
+  name: "BLAME! Academy and So On (2017) (Digital) (danke-Empire)",
+  infoHash: "d".repeat(40),
+  seeds: 37,
+  language: "en",
+  files: ["BLAME! Academy and So On v01 (2017) (Digital) (danke-Empire).cbz (200.0 MiB)"],
+};
+const movie: Hit = {
+  provider: "nyaa",
+  ref: "/view/3",
+  name: "BLAME! Movie Edition: The Electrofishers' Escape (2019) (Digital) (XRA-Empire)",
+  infoHash: "e".repeat(40),
+  seeds: 17,
+  language: "en",
+  files: ["BLAME! Movie Edition v01 (2019) (Digital) (XRA-Empire).cbz (500.0 MiB)"],
+};
+
+test("finished manga whole edition is selected without a chapter map and ranks Master before Tokyopop", () => {
+  const verdicts = decide(target, [partial, academy, movie, tokyopop, master]);
+  const masterVerdict = verdicts.find((entry) => entry.hit === master);
+  assert.ok(masterVerdict);
+  assert.equal(masterVerdict.outcome, "review");
+  assert.deepEqual(masterVerdict.units, units);
+  assert.equal(masterVerdict.wholeEdition?.volumes, 6);
+  assert.equal(masterVerdict.wholeEdition?.label, "Master Edition");
+  assert.match(masterVerdict.reasons.join("; "), /complete by edition/i);
+  const masterDecision = bookDecision(target, masterVerdict);
+  assert.equal(masterDecision.outcome, "review");
+  const masterOffer = bookOffer(target, master, masterDecision);
+  assert.equal(masterOffer?.plan.complete, true);
+  assert.equal(masterOffer?.plan.wholeEdition?.volumes, 6);
+  assert.deepEqual(masterOffer?.plan.coverage, units);
+  assert.equal(masterOffer?.plan.volume, undefined);
+  for (const blocked of [partial, academy, movie]) {
+    const verdict = verdicts.find((entry) => entry.hit === blocked);
+    assert.ok(verdict);
+    const decision = bookDecision(target, verdict);
+    assert.equal(bookOffer(target, blocked, decision), undefined, blocked.name);
+  }
+  const tokyopopVerdict = verdicts.find((entry) => entry.hit === tokyopop);
+  assert.ok(tokyopopVerdict);
+  const tokyopopOffer = bookOffer(
+    target,
+    tokyopop,
+    bookDecision(target, tokyopopVerdict),
+  );
+  assert.equal(tokyopopOffer?.plan.wholeEdition?.volumes, 10);
+  assert.ok((masterOffer?.plan.quality ?? 0) > (tokyopopOffer?.plan.quality ?? 0));
+  assert.ok(verdicts.indexOf(masterVerdict) < verdicts.indexOf(tokyopopVerdict));
+});
+
+test("whole edition choice prefers quality before seeders and falls to the next complete edition after a gap", () => {
+  const popularTokyopop = { ...tokyopop, seeds: 999 };
+  const verdicts = decide(target, [popularTokyopop, master]);
+  assert.equal(verdicts[0]?.hit, master);
+  const gapped = { ...master, files: master.files?.filter((file) => !file.includes(" v03 ")) };
+  const gappedVerdicts = decide(target, [gapped, tokyopop]);
+  const gappedMaster = gappedVerdicts.find((entry) => entry.hit === gapped);
+  assert.ok(gappedMaster);
+  assert.equal(
+    bookOffer(target, gapped, bookDecision(target, gappedMaster)),
+    undefined,
+  );
+  const next = gappedVerdicts.find((entry) => entry.hit === tokyopop);
+  assert.ok(next);
+  const nextOffer = bookOffer(target, tokyopop, bookDecision(target, next));
+  assert.equal(nextOffer?.plan.wholeEdition?.volumes, 10);
+});
+
+test("manga listing claims read mixed names, bare chapter ranges and compilations; audiobooks and light novels are not manga", () => {
+  const listing = (name: string) => ({ name, provider: "nyaa", id: name, language: "English" });
+  const sakamoto = extractMangaClaims(
+    listing("Sakamoto Days v01-21 + 191-251 (2022-2026) (Digital) (1r0n)"),
+  );
+  assert.equal(sakamoto.claimedSeries, "Sakamoto Days");
+  assert.deepEqual(sakamoto.volumeRanges, [{ first: 1, last: 21 }]);
+  assert.deepEqual(sakamoto.chapterRanges, [{ first: 191, last: 251 }]);
+  assert.ok(sakamoto.claimedUnits.includes(191) && sakamoto.claimedUnits.includes(251));
+  assert.ok(!sakamoto.claimedUnits.includes(1));
+  const kagura = extractMangaClaims(
+    listing("Kagurabachi v01-07,066-120 (2024-2026) (Digital) (LuCaZ)"),
+  );
+  assert.equal(kagura.claimedSeries, "Kagurabachi");
+  assert.deepEqual(kagura.volumeRanges, [{ first: 1, last: 7 }]);
+  assert.deepEqual(kagura.chapterRanges, [{ first: 66, last: 120 }]);
+  assert.deepEqual(kagura.claimedUnits, Array.from({ length: 55 }, (_, index) => index + 66));
+  const blue = extractMangaClaims(listing("Blue Period 062-067 (2023-2024) (Digital) (Rillant)"));
+  assert.equal(blue.claimedSeries, "Blue Period");
+  assert.equal(blue.volume, false);
+  assert.deepEqual(blue.chapterRanges, [{ first: 62, last: 67 }]);
+  assert.deepEqual(blue.claimedUnits, [62, 63, 64, 65, 66, 67]);
+  const bare = extractMangaClaims(listing("Coverage Ledger 001-051 (2024) (Digital) (Oak)"));
+  assert.equal(bare.volume, false);
+  assert.deepEqual(bare.chapterRanges, [{ first: 1, last: 51 }]);
+  assert.equal(bare.claimedUnits.length, 51);
+  const compilation = extractMangaClaims(
+    listing(
+      "The After-School Bullying Trial is Now in Session! 001-025 as v01-05 (Digital-Compilation) (Oak) [Complete]",
+    ),
+  );
+  assert.deepEqual(compilation.chapterRanges, [{ first: 1, last: 25 }]);
+  assert.deepEqual(compilation.volumeRanges, [{ first: 1, last: 5 }]);
+  assert.equal(compilation.claimedUnits.length, 25);
+  for (const nonComic of [
+    "Monster v01-07 [Audiobook] [Seven Seas Siren]",
+    "Monster v01 [Light Novel]",
+    "Monster (Novel) v01",
+  ]) {
+    assert.equal(parseMangaRelease(title, nonComic), undefined, nonComic);
+    assert.equal(
+      parseMangaFile(title, nonComic.replace(" ", " v01 ").replace(" v01  v01", " v01") + ".cbz"),
+      undefined,
+      nonComic,
+    );
+    assert.equal(rankMangaListing(listing(nonComic)).disposition, "reject", nonComic);
+    const [verdict] = decide({ ...target, data: { ...title, name: "Monster", aliases: [] } }, [
+      {
+        provider: "nyaa",
+        ref: "/view/" + nonComic.length,
+        name: nonComic,
+        infoHash: "1".repeat(40),
+        seeds: 50,
+        language: "en",
+        files: [`Monster v01 (2020) (Digital) (Oak).cbz (10.0 MiB)`],
+      },
+    ]);
+    assert.equal(verdict.outcome, "reject", nonComic);
+  }
+});
+
+test("partial stated ranges need independent support and MangaBaka final_volume fills the catalogue count", () => {
+  const partialSeries: Title = {
+    id: "manga:partial-range-ledger",
+    name: "Partial Range Ledger",
+    year: 2018,
+    kind: "manga",
+    aliases: [],
+    finished: true,
+    status: "finished",
+    released: 27,
+    publication: { through: 27, finished: true, source: "test" },
+  };
+  const units = Array.from({ length: 27 }, (_, index) => index + 1);
+  const ledgerTarget: Target = {
+    data: partialSeries,
+    season: 1,
+    units,
+    mangaCollection: true,
+  };
+  const partialFiles = Array.from(
+    { length: 20 },
+    (_, index) =>
+      `Partial Range Ledger v${String(index + 1).padStart(2, "0")} (2018) (Digital) (Oak).cbz (100.0 MiB)`,
+  );
+  const partialHit = (hash: string): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name: "Partial Range Ledger v01-20 (2018-2022) (Digital) (Oak)",
+    infoHash: hash.repeat(40),
+    seeds: 90,
+    language: "en",
+    files: partialFiles,
+  });
+  const looseSibling: Hit = {
+    provider: "nyaa",
+    ref: "/view/loose",
+    name: "Partial Range Ledger v01-20 + 187-230 (2022-2026) (Digital) (LuCaZ)",
+    infoHash: "7".repeat(40),
+    seeds: 4,
+    language: "en",
+  };
+  const [blockedLoose] = decide(ledgerTarget, [partialHit("1"), looseSibling]);
+  assert.equal(blockedLoose.wholeEdition, undefined);
+  assert.equal(
+    bookOffer(ledgerTarget, partialHit("1"), bookDecision(ledgerTarget, blockedLoose)),
+    undefined,
+  );
+  const higherSibling: Hit = {
+    provider: "nyaa",
+    ref: "/view/higher",
+    name: "Partial Range Ledger v01-27 (2018-2024) (Digital) (Oak)",
+    infoHash: "8".repeat(40),
+    seeds: 4,
+    language: "en",
+  };
+  const [blockedHigher] = decide(ledgerTarget, [partialHit("1"), higherSibling]);
+  assert.equal(blockedHigher.wholeEdition, undefined);
+  const catalogueTarget: Target = {
+    ...ledgerTarget,
+    data: { ...partialSeries, volumeCount: 27 },
+  };
+  const [blockedCatalogue] = decide(catalogueTarget, [partialHit("1")]);
+  assert.equal(blockedCatalogue.wholeEdition, undefined);
+  const sixMaster = {
+    provider: "nyaa",
+    ref: "/view/master6",
+    name: "Partial Range Ledger Master Edition (2018-2022) (Digital) (Oak)",
+    infoHash: "9".repeat(40),
+    seeds: 90,
+    language: "en",
+    files: partialFiles.slice(0, 6),
+  } satisfies Hit;
+  const catalogueTenTarget: Target = {
+    ...ledgerTarget,
+    data: { ...partialSeries, volumeCount: 10 },
+  };
+  const [masterSix] = decide(catalogueTenTarget, [sixMaster]);
+  assert.equal(masterSix.wholeEdition?.volumes, 6);
+  assert.equal(masterSix.wholeEdition?.label, "Master Edition");
+  const parsed = parseMangaResults("BLAME!", {
+    data: [
+      {
+        id: 12030,
+        type: "manga",
+        status: "completed",
+        final_volume: 10,
+        total_chapters: 66,
+        published: { start_date: "1997-01-25" },
+        titles: [{ title: "BLAME!", language: "en", is_primary: true }],
+      },
+    ],
+  });
+  assert.equal(parsed[0]?.volumeCount, 10);
+});
+
+test("owned units prevent whole-edition replacement and missing chapters remain selectable", () => {
+  const ownedSeries: Title = {
+    id: "manga:owned-ledger",
+    name: "Owned Ledger",
+    year: 2024,
+    kind: "manga",
+    aliases: [],
+    finished: true,
+    status: "finished",
+    released: 10,
+    publication: { through: 10, finished: true, source: "test" },
+  };
+  const ownedTarget: Target = {
+    data: ownedSeries,
+    season: 1,
+    units: [2, 3, 4, 5, 6, 7, 8, 9, 10],
+    requested: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    availableUnits: [1],
+    mangaCollection: true,
+  };
+  const wholeHit: Hit = {
+    provider: "nyaa",
+    ref: "/view/owned-whole",
+    name: "Owned Ledger Master Edition (2024-2025) (Digital) (Oak)",
+    infoHash: "2".repeat(40),
+    seeds: 100,
+    language: "en",
+    files: Array.from(
+      { length: 3 },
+      (_, index) =>
+        `Owned Ledger Master Edition v${String(index + 1).padStart(2, "0")} (2024) (Digital) (Oak).cbz (100.0 MiB)`,
+    ),
+  };
+  const [wholeVerdict] = decide(ownedTarget, [wholeHit]);
+  assert.equal(wholeVerdict.wholeEdition, undefined);
+  assert.equal(bookOffer(ownedTarget, wholeHit, bookDecision(ownedTarget, wholeVerdict)), undefined);
+  const chapters: Hit = {
+    provider: "nyaa",
+    ref: "/view/owned-chapters",
+    name: "Owned Ledger c002-010 (2024) (Digital) (Oak)",
+    infoHash: "3".repeat(40),
+    seeds: 30,
+    language: "en",
+    files: Array.from(
+      { length: 9 },
+      (_, index) =>
+        `Owned Ledger c${String(index + 2).padStart(3, "0")}.cbz (10.0 MiB)`,
+    ),
+  };
+  const [chapterVerdict] = decide(ownedTarget, [chapters]);
+  const chapterOffer = bookOffer(ownedTarget, chapters, bookDecision(ownedTarget, chapterVerdict));
+  assert.ok(chapterOffer);
+  assert.ok((chapterOffer.plan.coverage ?? []).every((unit) => unit >= 2));
+  assert.ok(!(chapterOffer.plan.coverage ?? []).includes(1));
+});
+
+test("title words such as Academy, Magazine, Perfect, Master, Library and Novel are removed before edition checks", () => {
+  const series = (name: string): Title => ({
+    id: "manga:title-word-" + name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    name,
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    finished: true,
+    status: "finished",
+    released: 6,
+    publication: { through: 6, finished: true, source: "test" },
+  });
+  const makeHit = (name: string, releaseName: string, hash: string): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name: releaseName,
+    infoHash: hash.repeat(40),
+    seeds: 50,
+    language: "en",
+    files: Array.from(
+      { length: 3 },
+      (_, index) =>
+        `${name} v${String(index + 1).padStart(2, "0")} (2020) (Digital) (Oak).cbz (10.0 MiB)`,
+    ),
+  });
+  const cases: Array<[Title, string, string]> = [
+    [series("Academy"), "Academy Master Edition (2020-2021) (Digital) (Oak)", "Master Edition"],
+    [series("Magazine"), "Magazine v01-03 (2020-2021) (Digital) (Oak)", "Edition"],
+    [series("Perfect Master Library"), "Perfect Master Library Master Edition (2020-2021) (Digital) (Oak)", "Master Edition"],
+    [series("Novel"), "Novel (Tokyopop ver.) [Full]", "Tokyopop Edition"],
+  ];
+  for (const [title, releaseName, label] of cases) {
+    const hit = makeHit(title.name, releaseName, "4");
+    const [verdict] = decide({ data: title, season: 1, units: [1, 2, 3, 4, 5, 6], mangaCollection: true }, [hit]);
+    assert.ok(verdict.wholeEdition, title.name + ": " + verdict.reasons.join("; "));
+    assert.equal(verdict.wholeEdition?.label, label, title.name);
+    const decision = bookDecision({ data: title, season: 1, units: [1, 2, 3, 4, 5, 6], mangaCollection: true }, verdict);
+    assert.ok(bookOffer({ data: title, season: 1, units: [1, 2, 3, 4, 5, 6], mangaCollection: true }, hit, decision), title.name);
+  }
+  const blameAcademy = makeHit(
+    "BLAME!",
+    "BLAME! Academy and So On (2017) (Digital) (danke-Empire)",
+    "5",
+  );
+  assert.equal(wholeMangaEdition(title, blameAcademy), undefined);
+});
+
+test("ongoing manga never counts as a whole finished edition", () => {
+  const ongoing = { ...title, finished: false, status: "ongoing" as const };
+  const ongoingTarget: Target = { ...target, data: ongoing };
+  const [verdict] = decide(ongoingTarget, [master]);
+  assert.equal(verdict.wholeEdition, undefined);
+  assert.equal(bookOffer(ongoingTarget, master, bookDecision(ongoingTarget, verdict)), undefined);
+});
+
+test("whole edition needs a complete contiguous volume list and honest N evidence", () => {
+  const series: Title = {
+    id: "manga:whole-ledger",
+    name: "Whole Ledger",
+    year: 2020,
+    kind: "manga",
+    aliases: [],
+    finished: true,
+    status: "finished",
+    publication: { through: 12, finished: true, source: "test" },
+  };
+  const ledgerTarget: Target = {
+    data: series,
+    season: 1,
+    units: Array.from({ length: 12 }, (_, index) => index + 1),
+    mangaCollection: true,
+  };
+  const hit = (name: string, list: string[], hash: string, seeds = 50): Hit => ({
+    provider: "nyaa",
+    ref: "/view/" + hash,
+    name,
+    infoHash: hash.repeat(40),
+    seeds,
+    language: "en",
+    files: list.map((file) => file + " (100.0 MiB)"),
+  });
+  const volume = (n: number) => `Whole Ledger v${String(n).padStart(2, "0")}.cbz`;
+  const gap = hit("Whole Ledger Master Edition (2020-2021)", [volume(1), volume(2), volume(4)], "1");
+  const [gapVerdict] = decide(ledgerTarget, [gap]);
+  assert.equal(gapVerdict.wholeEdition, undefined);
+  assert.equal(bookOffer(ledgerTarget, gap, bookDecision(ledgerTarget, gapVerdict)), undefined);
+
+  const noEvidence = hit("Whole Ledger Master Edition", [volume(1), volume(2), volume(3)], "2");
+  const [noEvidenceVerdict] = decide(ledgerTarget, [noEvidence]);
+  assert.equal(noEvidenceVerdict.wholeEdition?.basis, "complete-by-edition");
+  assert.equal(noEvidenceVerdict.wholeEdition?.volumes, 3);
+  assert.match(noEvidenceVerdict.wholeEdition?.note ?? "", /complete by edition/i);
+
+  const catalogueTarget: Target = {
+    ...ledgerTarget,
+    data: { ...series, volumeCount: 3 } as Title,
+  };
+  const [catalogueVerdict] = decide(catalogueTarget, [noEvidence]);
+  assert.equal(catalogueVerdict.wholeEdition?.basis, "catalogue");
+  assert.equal(catalogueVerdict.wholeEdition?.volumes, 3);
+  const catalogueGap = hit(
+    "Whole Ledger v01-03 (2020-2021)",
+    [volume(1), volume(2), volume(3)],
+    "3",
+  );
+  const [wrongTotal] = decide(
+    { ...ledgerTarget, data: { ...series, volumeCount: 4 } as Title },
+    [catalogueGap],
+  );
+  assert.equal(wrongTotal.wholeEdition, undefined);
+
+  const sibling = hit("Whole Ledger Master Edition v01-v04 (Complete)", [], "4", 2);
+  const complete = hit("Whole Ledger Master Edition", [volume(1), volume(2), volume(3), volume(4)], "5");
+  const [siblingVerdict] = decide(ledgerTarget, [complete, sibling]);
+  assert.equal(siblingVerdict.wholeEdition?.basis, "sibling");
+  assert.equal(siblingVerdict.wholeEdition?.volumes, 4);
+  const partialSibling = hit("Whole Ledger Master Edition", [volume(1), volume(2), volume(3)], "6");
+  const [partialVerdict] = decide(ledgerTarget, [partialSibling, sibling]);
+  assert.equal(partialVerdict.wholeEdition, undefined);
+});

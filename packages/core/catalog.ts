@@ -40,6 +40,7 @@ export interface Title {
   units?: number[];
   firstVolume?: number[];
   released?: number;
+  volumeCount?: number;
   finished?: boolean;
   // Provider status values normalize to BookStatus; persisted legacy rows may carry other strings.
   status?: string;

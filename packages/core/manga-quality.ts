@@ -426,6 +426,7 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
     const start = match.index ?? 0;
     const end = start + match[0].length;
     if (overlapsOccupied(start, end) || overlapsRevision(start, end)) continue;
+    occupied.push({ start, end });
     if (earliestVolumeStart === undefined || start < earliestVolumeStart) earliestVolumeStart = start;
     addVolume(Number(match[1]), match[2] !== undefined ? Number(match[2]) : undefined);
   }
@@ -437,8 +438,36 @@ export function extractMangaClaims(listing: MangaListingInput): MangaQualityClai
       revisions.add(Number(match[1]));
       continue;
     }
+    occupied.push({ start, end });
     if (earliestVolumeStart === undefined || start < earliestVolumeStart) earliestVolumeStart = start;
     addVolume(Number(match[1]), match[2] !== undefined ? Number(match[2]) : undefined);
+  }
+  // Bare numeric ranges without a "v" are chapters, including mixed packs
+  // such as "v01-21 + 191-251", "v01-07,066-120" and "062-067". A
+  // compilation such as "001-025 as v01-05" carries both ranges.
+  const inGroup = (index: number) => {
+    let depth = 0;
+    for (let cursor = 0; cursor < index; cursor++) {
+      const char = noExt[cursor];
+      if (char === "(" || char === "[" || char === "{") depth++;
+      else if (char === ")" || char === "]" || char === "}") depth = Math.max(0, depth - 1);
+    }
+    return depth > 0;
+  };
+  for (const match of noExt.matchAll(/(?<![\p{L}\p{N}])(\d{1,5})\s*[-~]\s*(\d{1,5})(?![\p{L}\p{N}])/gu)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (inGroup(start) || overlapsOccupied(start, end) || overlapsRevision(start, end)) continue;
+    const first = Number(match[1]);
+    const last = Number(match[2]);
+    if (!Number.isFinite(first) || !Number.isFinite(last) || first <= 0 || last < first) continue;
+    if (/^(?:19|20)\d{2}$/.test(match[1]) && /^(?:19|20)\d{2}$/.test(match[2])) continue;
+    if (last - first > 5000) continue;
+    chapterStarts.push(start);
+    occupied.push({ start, end });
+    chapterNumbers.add(first);
+    chapterNumbers.add(last);
+    chapterRanges.push({ first, last });
   }
 
   let standalone:
@@ -639,6 +668,14 @@ export function rankMangaListing(
   const warnings = [...claims.warnings];
   let disposition: MangaListingRank["disposition"] = "eligible-claim";
 
+  if (
+    /\b(?:audiobook|audio\s+book|light\s+novel|novels?|ebook|e-book)\b|\[(?:audiobook|novel|light\s+novel)\]/i.test(
+      listing.name,
+    )
+  ) {
+    disposition = "reject";
+    reasons.push("not a manga release: audiobook or light novel");
+  }
   if (claims.language === "conflict") {
     disposition = "review";
     reasons.push("conflicting language tags route to verification");

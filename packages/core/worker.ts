@@ -180,7 +180,7 @@ export class Pipeline {
           ? videoPath(t, a.season, a.unit)
           : bookPath({ ...t, volumesOnly: !!source?.volume_number }, source?.volume_number ?? a.unit);
         const expected = join(
-          await this.storage.dir(dest.parts),
+          await this.storage.dir(dest.parts, true),
           "name" in dest ? String(dest.name) : dest.stem + ".mkv",
         );
         if (expected !== a.filename || (await verifiedFileHash(expected)) !== a.hash)
@@ -191,7 +191,7 @@ export class Pipeline {
           ? videoPath(t, a.season, a.unit)
           : bookPath({ ...t, volumesOnly: !!source.volume_number }, source.volume_number ?? a.unit);
         const expected = join(
-          await this.storage.dir(dest.parts),
+          await this.storage.dir(dest.parts, true),
           "name" in dest ? String(dest.name) : dest.stem + ".mkv",
         );
         let moved: string | undefined;
@@ -286,6 +286,55 @@ export class Pipeline {
             "update follows f set downloaded=array(select distinct unnest(f.downloaded||array(select unit from assets a where a.covered_by=$1 and a.unit=any(f.requested)))) where title=$2 and season=$3",
             [id, a.title, a.season],
           );
+        }
+        const whole = (
+          source?.evidence as { wholeEdition?: { id?: unknown; volumes?: unknown; request?: unknown } } | null | undefined
+        )?.wholeEdition;
+        if (
+          t.kind === "manga" &&
+          whole &&
+          typeof whole.id === "string" &&
+          Number.isSafeInteger(whole.volumes) &&
+          (whole.volumes as number) > 0 &&
+          typeof whole.request === "string"
+        ) {
+          const volumes = await c.query(
+            "select count(distinct s.volume_number)::int as n from assets v join sources s on s.asset=v.id where v.title=$1 and v.season=$2 and v.state='available' and s.edition_id=$3 and s.volume_number is not null and s.evidence->'wholeEdition'->>'id'=$3",
+            [a.title, a.season, whole.id],
+          );
+          if (Number(volumes.rows[0]?.n ?? 0) === whole.volumes) {
+            const parent = (
+              await c.query(
+                "select v.id,v.filename,v.report from assets v join sources s on s.asset=v.id where v.title=$1 and v.season=$2 and v.state='available' and s.edition_id=$3 and s.volume_number=1 limit 1",
+                [a.title, a.season, whole.id],
+              )
+            ).rows[0] as { id: string; filename: string; report: unknown } | undefined;
+            const request = (
+              await c.query("select units from requests where id=$1", [whole.request])
+            ).rows[0] as { units?: unknown } | undefined;
+            const units = Array.isArray(request?.units)
+              ? (request.units as unknown[])
+                  .map(Number)
+                  .filter((unit) => Number.isSafeInteger(unit) && unit > 0)
+              : [];
+            if (parent && units.length) {
+              await c.query(
+                "update assets set state='available',covered_by=$4,filename=$5,report=$6,last_error=null,changed=now() where title=$1 and season=$2 and unit=any($3::int[]) and state in ('needs_source','covered') and id<>$4",
+                [
+                  a.title,
+                  a.season,
+                  units,
+                  parent.id,
+                  parent.filename,
+                  { ...(typeof parent.report === "object" && parent.report ? parent.report : {}), wholeEdition: whole.id },
+                ],
+              );
+              await c.query(
+                "update follows f set downloaded=array(select distinct unnest(f.downloaded||$3::int[])) where title=$1 and season=$2",
+                [a.title, a.season, units],
+              );
+            }
+          }
         }
         await c.query(
           "update follows set downloaded=array_append(downloaded,$3) where title=$1 and season=$2 and $3=any(requested) and not $3=any(downloaded)",

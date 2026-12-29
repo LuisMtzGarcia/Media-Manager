@@ -1,7 +1,8 @@
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { Title } from "./catalog";
+import { titleBookStatus, type Title } from "./catalog";
+import { isMangaEditionAssetUnit, mangaEditionAssetUnit } from "./manga";
 import { bookArchiveLimit, bookPath, inspectBook } from "./books";
 import { type State, digest } from "./state";
 import {
@@ -418,6 +419,7 @@ export async function bind(
     hash?: string;
     file?: string;
     volume?: { number: number; first: number; last: number; edition: string };
+    wholeEdition?: { id: string; volume: number; volumes: number };
     subtitlePreference?: unknown;
   },
 ) {
@@ -430,6 +432,23 @@ export async function bind(
     )
   ).rows[0];
   if (!a || a.data.generated || a.data.retired) throw Error("NOT_REQUESTED");
+  const whole = approval?.wholeEdition;
+  if (whole) {
+    const expectedUnit =
+      a.data.kind === "manga" && titleBookStatus(a.data) === "finished"
+        ? mangaEditionAssetUnit(String(approval?.hash ?? ""), whole.volume)
+        : undefined;
+    if (
+      !expectedUnit ||
+      !isMangaEditionAssetUnit(a.unit) ||
+      a.unit !== expectedUnit ||
+      !Number.isSafeInteger(whole.volumes) ||
+      whole.volumes < 1 ||
+      whole.volume < 1 ||
+      whole.volume > whole.volumes
+    )
+      throw Error("BAD_MANIFEST");
+  }
   const { bytes } = await storage.intake(name);
   let proof: Evidence | null = null;
   if (sidecar && !sidecar.startsWith("volume-")) {
@@ -487,10 +506,10 @@ export async function bind(
       last_unit: listed.last,
     };
   }
-  if ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume))
+  if (!whole && ((edition && !volume?.volume_number) || (a.data.volumesOnly && !volume)))
     throw Error("VOLUME_REQUIRED");
   const source = {
-    volume_number: volume?.volume_number,
+    volume_number: whole?.volume ?? volume?.volume_number,
     source_name: name,
     size_bytes: String(bytes),
     hash: expected,
@@ -527,11 +546,44 @@ export async function bind(
         !consent ||
         consent.title !== a.data.id ||
         consent.season !== a.season ||
-        !consent.units.includes(a.unit) ||
+        (!consent.units.includes(a.unit) && !whole) ||
         (consent.release.extra && !consent.pack)
       )
         throw Error("SEARCH_CHANGED");
-      if (volume) {
+      if (whole) {
+        const decision = (
+          await db.query("select decision from discoveries where request=$1 and key=$2", [
+            approval.request,
+            approval.key,
+          ])
+        ).rows[0]?.decision as
+          | {
+              wholeEdition?: {
+                id?: unknown;
+                volumes?: unknown;
+                files?: { volume?: unknown; file?: unknown }[];
+              };
+            }
+          | undefined;
+        const planned = decision?.wholeEdition;
+        const matched = planned?.files?.find(
+          (entry) =>
+            entry.volume === whole.volume &&
+            typeof entry.file === "string" &&
+            entry.file.toLowerCase() === String(approval.file ?? "").toLowerCase(),
+        );
+        if (
+          !planned ||
+          planned.id !== whole.id ||
+          planned.volumes !== whole.volumes ||
+          !matched ||
+          (consent.release.infoHash &&
+            approval.hash &&
+            String(consent.release.infoHash).toLowerCase() !== approval.hash.toLowerCase())
+        )
+          throw Error("SEARCH_CHANGED");
+      }
+      if (volume && !whole) {
         const decision = (
           await db.query("select decision from discoveries where request=$1 and key=$2", [
             approval.request,
@@ -608,7 +660,7 @@ export async function bind(
         }
       }
     }
-    if (volume) {
+    if (volume && !whole) {
       const rows = await db.query(
         "select unit,state from assets where title=$1 and season=$2 and unit between $3 and $4 order by unit for update",
         [a.data.id, a.season, volume.first_unit, volume.last_unit],
@@ -635,9 +687,19 @@ export async function bind(
         expected,
         name,
         bytes,
-        prepared.subtitleEvidence ?? proof ?? {},
-        volume?.volume_number,
-        edition,
+        whole
+          ? {
+              wholeEdition: {
+                id: whole.id,
+                volume: whole.volume,
+                volumes: whole.volumes,
+                request: approval?.request,
+                key: approval?.key,
+              },
+            }
+          : (prepared.subtitleEvidence ?? proof ?? {}),
+        whole?.volume ?? volume?.volume_number,
+        whole?.id ?? edition,
       ],
     );
     if (approval)

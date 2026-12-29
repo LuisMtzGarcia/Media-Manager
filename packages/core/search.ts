@@ -701,8 +701,14 @@ export class Searches {
         const files = planFiles.get(row.key);
         const target = row as unknown as Record<string, unknown>;
         if (files) target.planFiles = files;
-        target.planMissing = s.mangaPlan.missingUnits;
-        target.planNeeds = s.mangaPlan.needs;
+        if (row.wholeEdition) {
+          target.planMissing = [];
+          target.planNeeds = [row.wholeEdition.note];
+          notes = [...notes, "PLAN · " + row.wholeEdition.note];
+        } else {
+          target.planMissing = s.mangaPlan.missingUnits;
+          target.planNeeds = s.mangaPlan.needs;
+        }
       }
       for (const need of s.mangaPlan.needs) notes = [...notes, "PLAN · " + need];
     }
@@ -807,6 +813,14 @@ export class Searches {
         if (!sameUnits(sortedUnits(coveredListings), requested)) return false;
         if (!sameUnits(sortedUnits(coveredPlan), remaining)) return false;
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
+      } else if (s.data.kind === "manga") {
+        const offer = bookOffer(s, current.release, current.decision, !!current.pack);
+        if (!offer?.plan.complete || !offer.plan.wholeEdition) return false;
+        if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
+        const requested = sortedUnits(s.requested ?? s.units);
+        const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+        if (!requested.length || !requested.every((unit) => coverage.includes(unit))) return false;
+        approvedKeys = [discoveryKey];
       } else {
         const candidate = (row: (typeof rows)[number]) => {
           if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
@@ -914,7 +928,9 @@ export class Searches {
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
         (chosen.length
           ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
-          : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
+          : s.data.kind === "manga"
+            ? " once automatically for this complete manga edition. No standing trust, pack or bypass is created."
+            : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
       await db.query(
         "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
         [s.request, summary],
@@ -1252,6 +1268,7 @@ export class Searches {
           Number(a.blockedExtra) - Number(b.blockedExtra) ||
           (a.local ? Number(b.ready) - Number(a.ready) : 0) ||
           b.quality - a.quality ||
+          (b.row.release.seeds ?? 0) - (a.row.release.seeds ?? 0) ||
           b.coverage - a.coverage ||
           a.row.key.localeCompare(b.row.key),
       );
@@ -1561,6 +1578,7 @@ export class Searches {
       ).rows[0] as
         | { state: string; error: string | null; request: string; key: string; revision: number | string }
         | undefined;
+      if (step && step.state === "bound" && offer?.plan.wholeEdition) return "handled";
       if (step && isActiveStagingState(step.state)) return;
       if (
         step &&
@@ -1654,6 +1672,14 @@ export class Searches {
         error: row.error ?? null,
       };
     });
+    if (job === "handled")
+      return this.set(
+        s,
+        "transferring",
+        "Complete edition queued for publication.",
+        30,
+        false,
+      );
     if (job === "stopped")
       return this.set(
         s,
@@ -1729,8 +1755,8 @@ export class Searches {
         );
       }
       await this.state.pool.query(
-        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1)",
-        [job.asset],
+        "update acquisition_steps set state='bound',changed=now() where asset=$1 and state not in ('stopped','failed','prestopped','prefailed','prestop','bound') and (exists(select 1 from sources src join assets ast on ast.id=src.asset and ast.hash=src.hash where src.asset=$1) or $2::boolean)",
+        [job.asset, !!offer?.plan.wholeEdition],
       );
       await this.state.pool.query(
         "update discoveries set priority=greatest(0,priority-1000) where request=$1 and key=$2 and priority>=1000",
