@@ -179,7 +179,7 @@ test("an intake question never hijacks a reply meant for another pending questio
   });
 });
 
-test("a second conflicting offer in choose skips automatic approval and tells the user", async () => {
+test("two complete forms of the same work pick one without asking", async () => {
   await withSchema(async (state) => {
     const id = await exactIntake(state, "Download Harbor Signal comic #1-5", 42, "Harbor Signal #1-5 (2026)");
     const { searches, jobs } = searchFixture(state, [
@@ -189,10 +189,11 @@ test("a second conflicting offer in choose skips automatic approval and tells th
     await searches.run(id);
     assert.equal(jobs.length, 0);
     const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
-    assert.equal(row.phase, "review");
-    assert.match(row.summary, /Automatic approval skipped/);
-    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 0);
-    assert.equal(await count(state, "select count(*)::int n from search_alerts where request=$1 and body like '%Automatic approval skipped%'", [id]), 1);
+    assert.equal(row.phase, "transferring");
+    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 1);
+    assert.equal(await count(state, "select count(*)::int n from search_alerts where request=$1 and body like '%Automatic approval skipped%'", [id]), 0);
+    await searches.run(id);
+    assert.equal(jobs.length, 1);
   });
 });
 
@@ -301,16 +302,18 @@ test("cancel, reject and revoke still win before and during automatic approval",
   });
   await withSchema(async (state) => {
     const id = await exactIntake(state, "Download Harbor Signal comic #1-5", 42, "Harbor Signal #1-5 (2026)");
+    await state.pool.query(
+      "update titles set data=jsonb_set(data,'{ongoing}','true') where id=(select title from requests where id=$1)",
+      [id],
+    );
     const { searches } = searchFixture(state, [
       hit("Harbor Signal #1-5 (2026)", "/other-comics/harbor-signal-a/"),
-      hit("Harbor Signal #1-6 (2026)", "/other-comics/harbor-signal-b/"),
+      hit("Harbor Signal #1-5 (2027)", "/other-comics/harbor-signal-b/"),
     ]);
     await searches.run(id);
-    assert.equal((await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase, "review");
-    const conflict = (await state.pool.query("select key from discoveries where request=$1 and release->>'name' like '%1-6%'", [id])).rows[0].key;
-    await state.tx((db) => control(db, "telegram:42", `/reject ${id.slice(0, 8)} ${conflict}`));
-    assert.equal(await count(state, "select count(*)::int n from requests where id=$1 and auto_approve", [id]), 0);
-    await searches.run(id);
+    const row = (await state.pool.query("select phase,summary from searches where request=$1", [id])).rows[0];
+    assert.equal(row.phase, "review");
+    assert.match(row.summary, /Automatic approval skipped/);
     assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [id]), 0);
   });
 });

@@ -51,6 +51,8 @@ type Search = Target & {
   mangaPlan?: MangaCollectionPlan;
   mangaIntent?: string;
   auto_approve?: boolean;
+  revoked?: boolean;
+  has_cover_parent?: boolean;
 };
 export type Job = {
   request: string;
@@ -81,6 +83,30 @@ function sortedUnits(units: number[]) {
 function sameUnits(a: number[], b: number[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
+function sharedReleaseParams(rule: BookPlan) {
+  return [
+    rule.provider ?? "",
+    rule.ref ?? "",
+    rule.name ?? "",
+    rule.infoHash ?? "",
+    rule.sha256 ?? "",
+    JSON.stringify(rule.mirrors ?? []),
+  ];
+}
+// A shared release is identified by the provider article/file and its hashes,
+// never by release name alone. The caller adds the title and season so two
+// different works with similar names never block or reject each other.
+function sharedReleaseSql(alias: string, base: number) {
+  return (
+    `coalesce(${alias}.release->>'provider','')=$${base} and ` +
+    `coalesce(${alias}.release->>'ref','')=$${base + 1} and ` +
+    `coalesce(${alias}.release->>'name','')=$${base + 2} and ` +
+    `coalesce(${alias}.release->>'infoHash','')=$${base + 3} and ` +
+    `coalesce(${alias}.release->>'sha256','')=$${base + 4} and ` +
+    `(case when jsonb_typeof(${alias}.release->'mirrors')='array' then ${alias}.release->'mirrors' else '[]'::jsonb end)=$${base + 5}::jsonb`
+  );
+}
+const SHARED_WAIT_STALE_SQL = "a.changed <= now() - interval '5 minutes'";
 function listingIdentity(release: Hit) {
   const parsed = parseListingName({ provider: release.provider, ref: release.ref, name: release.name });
   if (!parsed || parsed.kind === "invalid") return undefined;
@@ -384,13 +410,148 @@ export class Searches {
   private async current(id: string): Promise<Search | undefined> {
     const row = (
       await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(
-        `select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference,r.auto_approve,${userDisabledSql("s")} as disabled from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())`,
+        `select s.*,s.expires<=now() expired,r.actor,t.data,r.season,r.units as requested,array(select unit from assets a where a.title=r.title and a.season=r.season and a.unit=any(r.units) and a.state='needs_source' order by unit) units,r.audio_preference,r.subtitle_preference,r.auto_approve,${userDisabledSql("s")} as disabled,exists(select 1 from search_log l where l.request=s.request and l.code='REVOKED') as revoked,exists(select 1 from assets pa join sources ps on ps.asset=pa.id and ps.volume_number is not null where pa.title=r.title and pa.season=r.season and pa.state in ('queued','published','available') and (ps.hash=pa.hash or pa.state in ('queued','published'))) as has_cover_parent from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.request=$1 and s.phase in ('searching','transferring','review','waiting','processing') and (s.due<=now() or s.expires<=now())`,
         [id],
       )
     ).rows[0];
     if (!row) return;
     const preferences = parseStoredMoviePreferences(row.audio_preference, row.subtitle_preference);
     return { ...row, ...(preferences ? { preferences } : {}) };
+  }
+  // A stored collection release covers its whole stated run. Newly created
+  // request rows (or rows created after the original bind) are linked to that
+  // existing stored copy instead of downloading the same release again. Only
+  // the same title/season and a source row with the matching edition can cover.
+  private async linkCoveredComic(id: string) {
+    const search = (
+      await this.state.pool.query(
+        `select s.request,r.actor,s.revision,s.attempt,r.title,r.season,r.units,t.data
+         from searches s join requests r on r.id=s.request join titles t on t.id=r.title
+         where s.request=$1 and s.enabled and s.phase not in ('cancelled','expired','complete') and s.expires>now()`,
+        [id],
+      )
+    ).rows[0] as
+      | {
+          request: string;
+          actor: string;
+          revision: number;
+          attempt: number;
+          title: string;
+          season: number;
+          units: number[];
+          data: Search["data"];
+        }
+      | undefined;
+    if (!search || search.data?.kind !== "comic") return;
+    await this.state.tx(async (db) => {
+      const parentAssets = (
+        await db.query(
+          `select a.id,a.state,a.filename
+           from assets a
+           where a.title=$1 and a.season=$2
+             and a.state in ('queued','published','available')
+             and exists(
+               select 1 from sources s
+               where s.asset=a.id and s.volume_number is not null
+                 and (s.hash=a.hash or a.state in ('queued','published'))
+             )
+           order by a.id
+           for update of a`,
+          [search.title, search.season],
+        )
+      ).rows as { id: string; state: string; filename: string | null }[];
+      if (!parentAssets.length) return;
+      const parents: Array<{
+        id: string;
+        state: string;
+        filename: string | null;
+        volume_number: number;
+        edition_id: string | null;
+        release: Hit | null;
+        decision: Parameters<typeof bookOffer>[2];
+        pack: boolean;
+      }> = [];
+      for (const asset of parentAssets) {
+        const row = (
+          await db.query(
+            `select s.volume_number,s.edition_id,st.request as step_request,st.key as step_key,d.release,d.decision,d.pack
+             from sources s
+             left join acquisition_steps st on st.asset=s.asset
+             left join discoveries d on d.request=st.request and d.key=st.key
+             where s.asset=$1
+               and (s.hash=(select hash from assets where id=$1)
+                 or (select state from assets where id=$1) in ('queued','published'))
+             order by s.edition_id nulls last limit 1`,
+            [asset.id],
+          )
+        ).rows[0] as
+          | {
+              volume_number: unknown;
+              edition_id: string | null;
+              release: Hit | null;
+              decision: Parameters<typeof bookOffer>[2];
+              pack: boolean;
+            }
+          | undefined;
+        if (!row || !row.release || !Number.isSafeInteger(Number(row.volume_number))) continue;
+        parents.push({
+          id: asset.id,
+          state: asset.state,
+          filename: asset.filename,
+          volume_number: Number(row.volume_number),
+          edition_id: row.edition_id,
+          release: row.release,
+          decision: row.decision,
+          pack: !!row.pack,
+        });
+      }
+      if (!parents.length) return;
+      const missing = (
+        await db.query(
+          `select id,unit from assets
+           where title=$1 and season=$2 and unit=any($3::int[]) and state='needs_source'
+           order by unit for update`,
+          [search.title, search.season, search.units],
+        )
+      ).rows as { id: string; unit: number }[];
+      for (const child of missing) {
+        const unit = Number(child.unit);
+        const probe = {
+          request: search.request,
+          actor: search.actor,
+          revision: search.revision,
+          attempt: search.attempt,
+          data: search.data,
+          season: search.season,
+          units: [unit],
+          requested: [unit],
+        } as unknown as Search;
+        for (const parent of parents) {
+          const offer =
+            bookOfferForUnits(probe, parent.release as Hit, parent.decision, parent.pack) ??
+            chosenPlan(probe, parent.release as Hit);
+          const volume = offer?.plan.volume;
+          if (!offer || !volume) continue;
+          if (offer.plan.title !== search.title || offer.plan.season !== search.season) continue;
+          if (parent.edition_id && parent.edition_id !== volume.edition) continue;
+          if (parent.volume_number !== volume.number) continue;
+          if (unit < volume.first || unit > volume.last) continue;
+          if (offer.plan.coverage?.length && !offer.plan.coverage.includes(unit)) continue;
+          if (parent.state === "available") {
+            await db.query(
+              "update assets set state='available',covered_by=$2,filename=$3,report=jsonb_build_object('volume',$4::int,'shared',true),changed=now() where id=$1 and state='needs_source'",
+              [child.id, parent.id, parent.filename, volume.number],
+            );
+          } else {
+            await db.query(
+              "update assets set state='covered',covered_by=$2,changed=now() where id=$1 and state='needs_source'",
+              [child.id, parent.id],
+            );
+          }
+          break;
+        }
+      }
+    });
   }
   private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
     return this.state.tx(async (db) => {
@@ -1154,7 +1315,32 @@ export class Searches {
       option.decision as { audioPreference?: { label?: string } } | null | undefined
     )?.audioPreference?.label;
     let autoNote = "";
-    const confidentComplete = !!offer?.plan.complete && s.phase !== "cancelled" && !s.expired;
+    const requestUnits = sortedUnits(s.requested ?? s.units);
+    const remainingUnits = sortedUnits(s.units);
+    const requestSeries = normalize(s.data.name);
+    const requestYear = s.data.year;
+    const editionLike = (release: Hit) =>
+      /\b(?:tpb|trade\s+paperback|omnibus|deluxe|book|vol(?:ume)?|complete|collection|collects?|compendium|hardcover|extras?|edition)\b/i.test(
+        release.name ?? "",
+      );
+    const workConflict = async () => {
+      for (const r of choices) {
+        const other = offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack);
+        if (!other) continue;
+        const identity = listingIdentity(r.release as Hit);
+        if (!identity || identity.series !== requestSeries) return true;
+        if (
+          identity.year !== undefined &&
+          identity.year !== requestYear &&
+          !editionLike(r.release as Hit)
+        )
+          return true;
+      }
+      return false;
+    };
+    const revoked = !!s.revoked;
+    const confidentComplete =
+      !!offer?.plan.complete && !revoked && s.phase !== "cancelled" && !s.expired;
     if ((s.auto_approve || confidentComplete) && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
       if (chosenListings.length) {
         const approved = await this.autoApprove(s, option.key);
@@ -1165,14 +1351,17 @@ export class Searches {
         autoNote = "Automatic approval skipped: discovery is not an exact single-book match. ";
       } else if (!(option.accepted || option.trusted)) {
         if (confidentComplete) {
-          const approved = await this.autoApprove(s, option.key);
-          if (approved) return;
-          autoNote = "Automatic approval skipped: discovery changed before approval. ";
+          // A complete form of the right work is selected without asking even
+          // when another complete form (e.g. #1-6 vs #1-5) is also offered.
+          // Ask only when another offer points at a different work/run.
+          if (await workConflict()) {
+            autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
+          } else {
+            const approved = await this.autoApprove(s, option.key);
+            if (approved) return;
+            autoNote = "Automatic approval skipped: discovery changed before approval. ";
+          }
         } else {
-        const requestUnits = sortedUnits(s.requested ?? s.units);
-        const remainingUnits = sortedUnits(s.units);
-        const requestSeries = normalize(s.data.name);
-        const requestYear = s.data.year;
         const chosenIdentity = listingIdentity(h);
         const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
         const chosenExact =
@@ -1406,13 +1595,35 @@ export class Searches {
         rule.source !== "nyaa" &&
         (rule.complete === true || rule.volume !== undefined)
       ) {
-        const ref = rule.ref ?? "";
+        const releaseParams = sharedReleaseParams(rule);
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,59))", [
-          "comic-release:" + rule.provider + "|" + ref + "|" + (rule.ids?.join(",") ?? ""),
+          "comic-release:" + s.data.id + "|" + s.season + "|" + releaseParams.join("|"),
         ]);
+        // A cancelled or expired first request, or a dead worker whose step
+        // stopped heartbeating, must never hold another request forever.
+        await db.query(
+          `update acquisition_steps a set state='failed',error='STALLED',changed=now()
+           from searches s2, requests r2, discoveries d
+           where a.request=s2.request and r2.id=s2.request and d.request=a.request and d.key=a.key
+             and a.request<>$1 and r2.title=$2 and r2.season=$3
+             and a.state in (${ACTIVE_TRANSFER_SQL})
+             and (s2.phase in ('cancelled','expired') or ${SHARED_WAIT_STALE_SQL})
+             and ${sharedReleaseSql("d", 4)}`,
+          [s.request, s.data.id, s.season, ...releaseParams],
+        );
         const busy = await db.query(
-          `select 1 from acquisition_steps a join discoveries d on d.request=a.request and d.key=a.key where a.request<>$1 and a.state in (${ACTIVE_TRANSFER_SQL}) and d.release->>'provider'=$2 and coalesce(d.release->>'ref','')=$3 and coalesce((d.release->>'name'),'')=$4 limit 1`,
-          [s.request, rule.provider, ref, rule.name],
+          `select 1 from acquisition_steps a
+           join searches s2 on s2.request=a.request
+           join requests r2 on r2.id=s2.request
+           join discoveries d on d.request=a.request and d.key=a.key
+           where a.request<>$1 and a.asset<>$4
+             and a.state in (${ACTIVE_TRANSFER_SQL})
+             and s2.phase not in ('cancelled','expired','complete') and s2.expires>now()
+             and r2.title=$2 and r2.season=$3
+             and not (${SHARED_WAIT_STALE_SQL})
+             and ${sharedReleaseSql("d", 5)}
+           limit 1`,
+          [s.request, s.data.id, s.season, asset, ...releaseParams],
         );
         if (busy.rowCount) return "waiting";
       }
@@ -1599,11 +1810,13 @@ export class Searches {
         return await this.exhaustedTemporary(s, job, option.key, delay);
       }
       await this.transport.stop(job);
-      await this.state.pool.query(
-        "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
-        [job.asset, code],
-      );
-      if (code === "SEARCH_CHANGED") return;
+      if (code === "SEARCH_CHANGED") {
+        await this.state.pool.query(
+          "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
+          [job.asset, code],
+        );
+        return;
+      }
       const droppedReason: Record<string, string> = {
         BAD_MAGIC_HTML: "the server returned an HTML page instead of an archive",
         BAD_MAGIC_WRONG_TYPE: "the file was not a ZIP or CBR archive",
@@ -1620,27 +1833,63 @@ export class Searches {
       };
       const contentFailure = code.startsWith("CONTENT_") || code === "BAD_METADATA";
       const contentDetail = (e as { contentReason?: string } | null)?.contentReason;
-      await this.change(s, async (db) => {
+      const detail =
+        "Approved download dropped for \"" +
+        h.name.slice(0, 100) +
+        "\": " +
+        (droppedReason[code] ?? code) +
+        (contentDetail ? " (" + contentDetail + ")" : "") +
+        ". File held. Evaluating alternatives. Use /results " +
+        s.request.slice(0, 8) +
+        " or /retry " +
+        s.request.slice(0, 8) +
+        ".";
+      await this.state.tx(async (db) => {
         await db.query(
-          "update discoveries set rejected=true,reject_source='auto' where request=$1 and key=$2",
+          "update acquisition_steps set state='failed',changed=now(),error=$2 where asset=$1",
+          [job.asset, code],
+        );
+        await db.query(
+          "update discoveries set rejected=true,reject_source='auto',accepted=false where request=$1 and key=$2",
           [s.request, option.key],
         );
-        await journal(
-          db,
-          s.request,
-          code,
-          "Approved download dropped for \"" +
+        await journal(db, s.request, code, detail, !contentFailure);
+        if (!isBookPlan(rule)) return;
+        const releaseParams = sharedReleaseParams(rule);
+        const affected = (
+          await db.query(
+            `update discoveries d set rejected=true,reject_source='auto',accepted=false
+             from searches s2, requests r2
+             where d.request=s2.request and r2.id=s2.request
+               and d.request<>$1 and r2.title=$2 and r2.season=$3
+               and not d.rejected
+               and ${sharedReleaseSql("d", 4)}
+             returning d.request`,
+            [s.request, s.data.id, s.season, ...releaseParams],
+          )
+        ).rows as { request: string }[];
+        for (const request of new Set(affected.map((row) => row.request))) {
+          const sharedDetail =
+            "Shared download dropped for \"" +
             h.name.slice(0, 100) +
             "\": " +
             (droppedReason[code] ?? code) +
             (contentDetail ? " (" + contentDetail + ")" : "") +
-            ". File held. Evaluating alternatives. Use /results " +
-            s.request.slice(0, 8) +
+            ". Evaluating alternatives. Use /results " +
+            request.slice(0, 8) +
             " or /retry " +
-            s.request.slice(0, 8) +
-            ".",
-          !contentFailure,
-        );
+            request.slice(0, 8) +
+            ".";
+          await db.query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+            request,
+            code,
+            sharedDetail,
+          ]);
+          await db.query(
+            "update searches set phase='transferring',due=now(),summary=$2,changed=now() where request=$1 and phase not in ('cancelled','expired','complete','processing')",
+            [request, "Evaluating alternatives after " + code],
+          );
+        }
       });
       return this.set(s, "transferring", "Evaluating alternatives after " + code, 5, false);
     }
@@ -1757,8 +2006,12 @@ export class Searches {
         await this.defer(id);
         return;
       }
-      const s = await this.current(id);
+      let s = await this.current(id);
       if (!s) return;
+      if (s.data.kind === "comic" && s.has_cover_parent) {
+        await this.linkCoveredComic(id);
+        s = (await this.current(id)) ?? s;
+      }
       if (s.expired)
         return await this.set(
           s,

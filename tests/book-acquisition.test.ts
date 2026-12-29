@@ -1741,6 +1741,12 @@ class SearchMemory {
     }
     if (lower.startsWith("select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings"))
       return this.ok([], 0);
+    if (
+      lower.startsWith("update acquisition_steps a set state='failed',error='stalled'") ||
+      lower.startsWith("select 1 from acquisition_steps a join searches s2") ||
+      lower.startsWith("update discoveries d set rejected=true,reject_source='auto'")
+    )
+      return this.ok([], 0);
     if (lower.startsWith("select key from discoveries where request=$1 and rejected")) {
       const rows = [...this.discoveries.values()]
         .filter((row) => row.request === String(p[0]) && row.rejected)

@@ -1,0 +1,666 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { strToU8, unzipSync, zipSync } from "fflate";
+import { State, digest } from "../packages/core/state";
+import { seedReadinessFixtures } from "./readiness-fixtures";
+import { Searches, type Job, type Transport } from "../packages/core/search";
+import { Acquisition } from "../packages/core/acquire";
+import { Pipeline } from "../packages/core/worker";
+import { Storage } from "../packages/core/storage";
+import { bookPath, generateBook } from "../packages/core/books";
+import { control } from "../packages/core/controls";
+import type { Title } from "../packages/core/catalog";
+
+async function withSchema<T>(
+  fn: (state: State, reopen: () => Promise<State>) => Promise<T>,
+): Promise<T> {
+  assert.equal((globalThis as any).__READINESS_ISOLATION_ACTIVE__, true);
+  const port = Number(process.env.READINESS_PG_PORT);
+  assert.ok(Number.isInteger(port) && port > 20000 && port !== 15432 && port !== 16379);
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  let state: State | undefined;
+  let current: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    state = new State(schema);
+    await state.migrate();
+    await seedReadinessFixtures(state);
+    current = state;
+    const adopt = (s: State) => {
+      const origClose = s.close.bind(s);
+      let done = false;
+      s.close = async () => {
+        if (done) return;
+        done = true;
+        await origClose();
+      };
+      current = s;
+    };
+    adopt(state);
+    const reopen = async () => {
+      await current?.close();
+      const s = new State(schema);
+      await s.migrate();
+      adopt(s);
+      return s;
+    };
+    return await fn(state, reopen);
+  } finally {
+    try {
+      if (current) await current.close();
+    } finally {
+      await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+      await parent.close();
+    }
+  }
+}
+
+const count = async (state: State, sql: string, p: unknown[] = []) =>
+  (await state.pool.query(sql, p)).rows[0].n as number;
+
+const yTitle: Title = {
+  id: "comic:y-share-proof",
+  name: "Y: The Last Man",
+  year: 2002,
+  kind: "comic",
+  aliases: ["Y The Last Man"],
+  finished: true,
+  released: 60,
+};
+
+async function makePack(series: string, year: number, pages = 120) {
+  const sample = unzipSync(
+    await generateBook({ ...yTitle, id: "demo", generated: true } as never, 1),
+  );
+  const samplePages = Object.entries(sample)
+    .filter(([name]) => /\.(?:jpe?g|png|webp)$/i.test(name))
+    .map(([, bytes]) => bytes);
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 0; page < pages; page++)
+    files[String(page + 1).padStart(4, "0") + ".jpg"] = samplePages[page % samplePages.length]!;
+  files["ComicInfo.xml"] = strToU8(
+    `<ComicInfo><Series>${series}</Series><Number>1</Number><Year>${year}</Year><PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+  );
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+const listing = (name: string, ref: string, bytes = 2400000000) => ({
+  provider: "getcomics" as const,
+  ref,
+  name,
+  bytes,
+  issuer: "The Comic Guy",
+});
+
+const yListing = (ref = "/other-comics/y-the-last-man-1-60/") =>
+  listing("Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)", ref);
+
+async function insertTitle(state: State, title: Title) {
+  await state.pool.query("insert into titles(id,data) values($1,$2::jsonb) on conflict(id) do update set data=excluded.data", [
+    title.id,
+    JSON.stringify(title),
+  ]);
+}
+
+async function createRequest(state: State, title: Title, units: number[]) {
+  const id = (
+    await state.pool.query(
+      "insert into requests(actor,title,season,units) values('local',$1,1,$2::int[]) returning id",
+      [title.id, units],
+    )
+  ).rows[0].id as string;
+  await state.pool.query(
+    "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest($2::int[]) n on conflict do nothing",
+    [title.id, units],
+  );
+  await state.pool.query("insert into searches(request,enabled) values($1,true)", [id]);
+  return id;
+}
+
+function discoveryFor(hits: ReturnType<typeof listing>[]) {
+  return { collect: async () => ({ hits, notes: [] }) } as unknown as ConstructorParameters<
+    typeof Searches
+  >[2];
+}
+
+async function storageFixture(titles: Title[]) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "mm-share-proof-")));
+  for (const dir of ["Downloads/Complete", "Downloads/Incomplete", "Processing", "Quarantine", "Library"])
+    await mkdir(join(base, dir), { recursive: true });
+  for (const title of titles) {
+    const dest = bookPath({ ...title, volumesOnly: true }, 1);
+    await mkdir(join(base, ...dest.parts), { recursive: true });
+  }
+  const storage = new Storage(base);
+  storage.verify = async () => ({ free: 10 ** 12, total: 2 * 10 ** 12 });
+  return { base, storage };
+}
+
+function acquisitionHttp(archives: Record<string, Buffer>, downloads: Record<string, number>) {
+  return (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.origin === "https://getcomics.org") {
+      const id = url.pathname.includes("bad") ? "Bad12345" : "Good1234";
+      return new Response(`<a href="https://pixeldrain.com/u/${id}">mirror</a>`, {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (url.origin === "https://pixeldrain.com") {
+      const match = /^\/api\/file\/([^/]+)(\/info)?$/.exec(url.pathname);
+      const id = match?.[1];
+      const book = id ? archives[id] : undefined;
+      if (!id || !book) throw Error("UNEXPECTED_HTTP " + url.href);
+      if (match?.[2])
+        return Response.json({ name: "pack.cbz", size: book.length, hash_sha256: digest(book) });
+      downloads[id] = (downloads[id] ?? 0) + 1;
+      return new Response(new Uint8Array(book), {
+        status: 200,
+        headers: { "content-length": String(book.length) },
+      });
+    }
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+}
+
+async function diagnostics(state: State, requests: string[]) {
+  const searches = (
+    await state.pool.query(
+      "select request,phase,summary from searches where request=any($1::uuid[]) order by request",
+      [requests],
+    )
+  ).rows;
+  const logs = (
+    await state.pool.query(
+      "select request,code,left(detail,160) detail from search_log where request=any($1::uuid[]) order by id desc limit 12",
+      [requests],
+    )
+  ).rows;
+  const steps = (
+    await state.pool.query(
+      "select request,state,error from acquisition_steps where request=any($1::uuid[]) order by request",
+      [requests],
+    )
+  ).rows;
+  return JSON.stringify({ searches, logs, steps });
+}
+
+async function runUntilBound(engine: Searches, state: State, request: string) {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await state.pool.query("update searches set due=now() where request=$1", [request]);
+    await engine.run(request);
+    const bound = (
+      await state.pool.query(
+        "select asset from acquisition_steps where request=$1 and state='bound' limit 1",
+        [request],
+      )
+    ).rows[0] as { asset: string } | undefined;
+    if (bound) return bound.asset;
+  }
+  throw Error("NOT_BOUND " + (await diagnostics(state, [request])));
+}
+
+async function settle(
+  engine: Searches,
+  state: State,
+  pipeline: Pipeline,
+  requests: string[],
+  processed = new Set<string>(),
+) {
+  for (let round = 0; round < 16; round++) {
+    await state.pool.query("update searches set due=now() where request=any($1::uuid[])", [requests]);
+    for (const request of requests) await engine.run(request);
+    const bound = (
+      await state.pool.query(
+        "select distinct asset from acquisition_steps where request=any($1::uuid[]) and state='bound'",
+        [requests],
+      )
+    ).rows as { asset: string }[];
+    for (const row of bound) {
+      if (processed.has(row.asset)) continue;
+      await pipeline.process(row.asset);
+      processed.add(row.asset);
+    }
+    const complete = await count(
+      state,
+      "select count(*)::int n from searches where request=any($1::uuid[]) and phase='complete'",
+      [requests],
+    );
+    if (complete === requests.length) return;
+  }
+  throw Error("NOT_COMPLETE " + (await diagnostics(state, requests)));
+}
+
+async function shareFixture(state: State, hits = [yListing()]) {
+  await insertTitle(state, yTitle);
+  const first = await createRequest(state, yTitle, [1, 2, 3]);
+  const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+  const { base, storage } = await storageFixture([yTitle]);
+  const book = await makePack("Y: The Last Man", 2002);
+  const downloads: Record<string, number> = {};
+  const http = acquisitionHttp({ Good1234: book, Bad12345: book }, downloads);
+  const pipeline = new Pipeline(state, { verify: async () => true } as never);
+  (pipeline as unknown as { storage: Storage }).storage = storage;
+  const acquisition = new Acquisition(state, storage, undefined, http);
+  const engine = new Searches(state, acquisition, discoveryFor(hits), async () => []);
+  return { first, second, base, storage, pipeline, engine, downloads };
+}
+
+test("one stored release completes both open requests in either start order and simultaneously", async () => {
+  for (const mode of ["first-then-second", "second-then-first", "simultaneous"] as const) {
+    await withSchema(async (state) => {
+      const f = await shareFixture(state);
+      try {
+        if (mode === "simultaneous") {
+          await Promise.all([
+            state.pool.query("update searches set due=now() where request=$1", [f.first]).then(() =>
+              f.engine.run(f.first),
+            ),
+            state.pool.query("update searches set due=now() where request=$1", [f.second]).then(() =>
+              f.engine.run(f.second),
+            ),
+          ]);
+          await settle(f.engine, state, f.pipeline, [f.first, f.second]);
+        } else {
+          const order = mode === "first-then-second" ? [f.first, f.second] : [f.second, f.first];
+          await runUntilBound(f.engine, state, order[0]!);
+          await settle(f.engine, state, f.pipeline, [order[0]!, order[1]!]);
+        }
+        assert.equal(f.downloads.Good1234, 1, mode);
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+            [yTitle.id],
+          ),
+          1,
+          mode,
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from searches where phase='complete'"),
+          2,
+          mode,
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from comic_intake_questions"),
+          0,
+          mode,
+        );
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from assets where title=$1 and state='available' and covered_by is not null",
+            [yTitle.id],
+          ),
+          59,
+          mode,
+        );
+      } finally {
+        await f.pipeline.close();
+        await rm(f.base, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+  }
+});
+
+test("a second request made after the first finished shares the stored archive", async () => {
+  await withSchema(async (state) => {
+    await insertTitle(state, yTitle);
+    const first = await createRequest(state, yTitle, [1, 2, 3]);
+    const { base, storage } = await storageFixture([yTitle]);
+    const book = await makePack("Y: The Last Man", 2002);
+    const downloads: Record<string, number> = {};
+    const http = acquisitionHttp({ Good1234: book }, downloads);
+    const pipeline = new Pipeline(state, { verify: async () => true } as never);
+    (pipeline as unknown as { storage: Storage }).storage = storage;
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, undefined, http),
+      discoveryFor([yListing()]),
+      async () => [],
+    );
+    try {
+      await settle(engine, state, pipeline, [first]);
+      const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+      await settle(engine, state, pipeline, [second]);
+      assert.equal(downloads.Good1234, 1);
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+          [yTitle.id],
+        ),
+        1,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from searches where phase='complete'"),
+        2,
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from assets where title=$1 and unit between 4 and 60 and state='available' and covered_by is not null",
+          [yTitle.id],
+        ),
+        57,
+      );
+    } finally {
+      await pipeline.close();
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+test("worker restart between download and import keeps one stored archive and completes both", async () => {
+  await withSchema(async (state, reopen) => {
+    const f = await shareFixture(state);
+    try {
+      const parent = await runUntilBound(f.engine, state, f.first);
+      await f.pipeline.close();
+      const fresh = await reopen();
+      const pipeline = new Pipeline(fresh, { verify: async () => true } as never);
+      (pipeline as unknown as { storage: Storage }).storage = f.storage;
+      const engine = new Searches(
+        fresh,
+        new Acquisition(fresh, f.storage, undefined, acquisitionHttp({ Good1234: await makePack("Y: The Last Man", 2002) }, f.downloads)),
+        discoveryFor([yListing()]),
+        async () => [],
+      );
+      try {
+        await settle(engine, fresh, pipeline, [f.first, f.second]);
+        assert.equal(f.downloads.Good1234, 1);
+        assert.equal(
+          await count(
+            fresh,
+            "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+            [yTitle.id],
+          ),
+          1,
+        );
+        assert.equal(
+          await count(fresh, "select count(*)::int n from searches where phase='complete'"),
+          2,
+        );
+        assert.equal(
+          await count(
+            fresh,
+            "select count(*)::int n from assets where id=$1 and state='available'",
+            [parent],
+          ),
+          1,
+        );
+      } finally {
+        await pipeline.close();
+      }
+    } finally {
+      await rm(f.base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+test("a failed shared release moves both requests to the next option with one good download", async () => {
+  await withSchema(async (state) => {
+    const badListing = listing("Y \u2013 The Last Man #1 \u2013 60 + TPB (2003-2008)", "/other-comics/y-bad/");
+    const goodListing = yListing("/other-comics/y-good/");
+    const f = await shareFixture(state, [badListing, goodListing]);
+    try {
+      // Replace the default archive with a wrong-work archive for the bad ref.
+      const bad = await makePack("Wrong Work", 2002);
+      const good = await makePack("Y: The Last Man", 2002);
+      const http = acquisitionHttp({ Bad12345: bad, Good1234: good }, f.downloads);
+      const pipeline = new Pipeline(state, { verify: async () => true } as never);
+      (pipeline as unknown as { storage: Storage }).storage = f.storage;
+      const engine = new Searches(
+        state,
+        new Acquisition(state, f.storage, undefined, http),
+        discoveryFor([badListing, goodListing]),
+        async () => [],
+      );
+      try {
+        await settle(engine, state, pipeline, [f.first, f.second]);
+        assert.equal(f.downloads.Bad12345, 1);
+        assert.equal(f.downloads.Good1234, 1);
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+            [yTitle.id],
+          ),
+          1,
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from searches where phase='complete'"),
+          2,
+        );
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from discoveries where rejected and release->>'ref' like '%y-bad%'",
+          ),
+          2,
+        );
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from discoveries where not rejected and release->>'ref' like '%y-good%'",
+          ),
+          2,
+        );
+      } finally {
+        await pipeline.close();
+        await f.pipeline.close();
+      }
+    } finally {
+      await rm(f.base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+test("cancelled first request or dead worker never holds the second request forever", async () => {
+  for (const mode of ["cancelled", "dead-worker"] as const) {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const first = await createRequest(state, yTitle, [1, 2, 3]);
+      const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+      const jobs: Job[] = [];
+      const transport: Transport = {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      };
+      const engine = new Searches(state, transport, discoveryFor([yListing()]), async () => []);
+      await engine.run(first);
+      await engine.run(first);
+      await engine.run(second);
+      // Second request must wait while the first is active.
+      assert.equal(
+        await count(state, "select count(*)::int n from acquisition_steps where request=$1", [second]),
+        0,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from acquisition_steps where request=$1", [first]),
+        1,
+      );
+      if (mode === "cancelled") {
+        await state.tx((db) => control(db, "local", `/cancel ${first.slice(0, 8)}`));
+      } else {
+        await state.pool.query(
+          "update acquisition_steps set changed=now()-interval '1 hour' where request=$1",
+          [first],
+        );
+      }
+      await state.pool.query("update searches set due=now() where request=$1", [second]);
+      await engine.run(second);
+      assert.equal(
+        await count(state, "select count(*)::int n from acquisition_steps where request=$1", [second]),
+        1,
+        mode,
+      );
+      assert.ok(jobs.some((job) => job.request === second), mode);
+      if (mode === "dead-worker") {
+        assert.equal(
+          await count(state, "select count(*)::int n from acquisition_steps where request=$1 and state='failed'", [first]),
+          1,
+        );
+      }
+    });
+  }
+});
+
+test("different works and runs with similar names never share a stored file", async () => {
+  await withSchema(async (state) => {
+    const zombie: Title = {
+      id: "comic:marvel-zombies",
+      name: "Marvel Zombies",
+      year: 2006,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 5,
+    };
+    const zombie2: Title = {
+      id: "comic:marvel-zombies-2",
+      name: "Marvel Zombies 2",
+      year: 2007,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 5,
+    };
+    const hawkeye2012: Title = {
+      id: "comic:hawkeye-2012",
+      name: "Hawkeye",
+      year: 2012,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 22,
+    };
+    const hawkeye2016: Title = {
+      id: "comic:hawkeye-2016",
+      name: "Hawkeye",
+      year: 2016,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 16,
+    };
+    for (const title of [zombie, zombie2, hawkeye2012, hawkeye2016]) await insertTitle(state, title);
+    // Seed an available stored collection for the first work only.
+    for (const [title, edition] of [
+      [zombie, "listing-collection-1-5"],
+      [hawkeye2012, "listing-collection-1-22"],
+    ] as const) {
+      const parent = (
+        await state.pool.query(
+          "insert into assets(title,season,unit,state,filename,hash,report) values($1,1,1,'available',$2,$3,'{}'::jsonb) returning id",
+          [title.id, "Library/pack.cbz", "hash-" + title.id],
+        )
+      ).rows[0].id as string;
+      await state.pool.query(
+        "insert into sources(asset,hash,source_name,size_bytes,evidence,volume_number,edition_id) values($1,$2,'pack.cbz',1000,'{}'::jsonb,1,$3)",
+        [parent, "hash-" + title.id, edition],
+      );
+      const request = await createRequest(state, title, [1]);
+      const release = listing(
+        title.id === zombie.id
+          ? "Marvel Zombies #1-5 (2006)"
+          : "Hawkeye #1-22 (2012)",
+        title.id === zombie.id ? "/other-comics/marvel-zombies/" : "/other-comics/hawkeye-2012/",
+      );
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,accepted,attempt) values($1,'seed',$2,'{}'::jsonb,true,1)",
+        [request, JSON.stringify(release)],
+      );
+      await state.pool.query(
+        "insert into acquisition_steps(asset,request,key,state) values($1,$2,'seed','bound')",
+        [parent, request],
+      );
+    }
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        return "bound";
+      },
+      async stop() {},
+    };
+    for (const [title, name, ref] of [
+      [zombie2, "Marvel Zombies 2 #1-5 (2007)", "/other-comics/marvel-zombies-2/"],
+      [hawkeye2016, "Hawkeye #1-16 (2016)", "/other-comics/hawkeye-2016/"],
+    ] as const) {
+      const request = await createRequest(state, title, [1, 2, 3, 4, 5]);
+      const engine = new Searches(
+        state,
+        transport,
+        discoveryFor([listing(name, ref)]),
+        async () => [],
+      );
+      await engine.run(request);
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      assert.ok(jobs.some((job) => job.request === request), name);
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from assets where title=$1 and covered_by is not null",
+          [title.id],
+        ),
+        0,
+        name,
+      );
+    }
+  });
+});
+
+test("an issue the user already has is not downloaded again or replaced", async () => {
+  await withSchema(async (state) => {
+    await insertTitle(state, yTitle);
+    const request = await createRequest(state, yTitle, [1, 2, 3]);
+    const existing = (
+      await state.pool.query(
+        "update assets set state='available',filename='Library/y-001.cbz',hash='existing-hash',report='{\"keep\":true}'::jsonb where title=$1 and season=1 and unit=1 returning id",
+        [yTitle.id],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,'existing-hash','y-001.cbz',100,'{}'::jsonb)",
+      [existing],
+    );
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        return "bound";
+      },
+      async stop() {},
+    };
+    const engine = new Searches(state, transport, discoveryFor([yListing()]), async () => []);
+    await engine.run(request);
+    await state.pool.query("update searches set due=now() where request=$1", [request]);
+    await engine.run(request);
+    assert.equal(jobs.length, 1);
+    assert.notEqual(jobs[0]!.asset, existing);
+    const row = (
+      await state.pool.query(
+        "select state,filename,hash,report from assets where id=$1",
+        [existing],
+      )
+    ).rows[0];
+    assert.deepEqual(row, {
+      state: "available",
+      filename: "Library/y-001.cbz",
+      hash: "existing-hash",
+      report: { keep: true },
+    });
+    assert.equal(
+      await count(state, "select count(*)::int n from acquisition_steps where asset=$1", [existing]),
+      0,
+    );
+  });
+});
