@@ -14,6 +14,7 @@ import {
 } from "../packages/core/comic-intake";
 import { legacyNormalize, normalize } from "../packages/core/catalog";
 import { Searches, type Job, type Transport } from "../packages/core/search";
+import { Discovery } from "../packages/core/discovery";
 import { control } from "../packages/core/controls";
 import { Requests } from "../packages/core/requests";
 import { say, unseenAlerts } from "../apps/manager/chat";
@@ -1936,6 +1937,356 @@ test("probable misspelling hint appears only in the question", async () => {
     assert.equal(
       (await state.pool.query("select title_text from comic_intakes where actor='telegram:220'")).rows[0].title_text,
       "hawkeve",
+    );
+  });
+});
+
+const rssFeed = (items: Array<[string, string]>) =>
+  `<rss version="2.0"><channel><title>Audit fixture</title>${items
+    .map(([title, link]) => `<item><title>${title}</title><link>https://getcomics.org${link}</link></item>`)
+    .join("")}</channel></rss>`;
+
+test("comic answer to a publisher guess searches the cleaned title and auto-approves the run", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:70";
+    assert.match((await r.handle(actor, "cw1", "marvel civil war")).text, /Reply comic/);
+    assert.match((await r.handle(actor, "cw2", "comic")).text, /^Looking for "marvel civil war"/);
+    const queries: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      queries.push(url.searchParams.get("s") ?? "");
+      if (url.searchParams.get("s") === "Civil War" && url.searchParams.get("feed") === "rss2")
+        return new Response(
+          rssFeed([["Civil War #1 \u2013 7 (2006-2007)", "/marvel/civil-war-1-7/"]]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.deepEqual(queries, ["Civil War"]);
+    const request = (
+      await state.pool.query(
+        "select r.id,r.units,r.auto_approve,r.auto_approve_basis,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(request.data.name, "Civil War");
+    assert.equal(request.data.year, 2006);
+    assert.deepEqual(request.units, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(request.auto_approve, true);
+    assert.equal(request.auto_approve_basis, "comic_exact");
+    const urls: string[] = [];
+    const orig2 = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.origin === "https://getcomics.org" && url.pathname === "/marvel/civil-war-1-7/" && !url.search)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        return "bound";
+      },
+      async stop() {},
+    };
+    try {
+      const searches = new Searches(state, transport, new Discovery(state), async () => []);
+      await searches.run(request.id);
+    } finally {
+      globalThis.fetch = orig2;
+    }
+    assert.equal(urls.length, 1);
+    assert.equal(new URL(urls[0]!).searchParams.get("s"), null);
+    assert.equal(jobs.length, 0);
+    const row = (await state.pool.query("select phase from searches where request=$1", [request.id])).rows[0];
+    assert.equal(row.phase, "transferring");
+    assert.equal(await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [request.id]), 1);
+    assert.equal(await count(state, "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'", [request.id]), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+  });
+});
+
+test("chosen run survives restart and auto-approves the chosen listing without another question", async () => {
+  await withSchema(async (state, reopen) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:71";
+    assert.match((await r.handle(actor, "mm1", "mister miracle tom king")).text, /Reply comic/);
+    assert.match((await r.handle(actor, "mm2", "comic")).text, /^Looking for "mister miracle"/);
+    const page1: Array<[string, string]> = [
+      ["Mister Miracle by J. M. DeMatteis The Complete Collection (2026) (Fan-Made Omnibus)", "/dc/mm-1/"],
+      ["Mister Miracle \u2013 The Source of Freedom (TPB) (2022)", "/dc/mm-2/"],
+      ["Mister Miracle \u2013 The Deluxe Edition (2020)", "/dc/mm-3/"],
+      ["Mister Miracle \u2013 The Great Escape (2022)", "/dc/mm-4/"],
+      ["Mister Miracle \u2013 The Source of Freedom #6 (2021)", "/dc/mm-5/"],
+      ["Mister Miracle \u2013 The Source of Freedom #5 (2021)", "/dc/mm-6/"],
+      ["Mister Miracle \u2013 The Source of Freedom #4 (2021)", "/dc/mm-7/"],
+      ["Mister Miracle \u2013 The Source of Freedom #3 (2021)", "/dc/mm-8/"],
+      ["Mister Miracle \u2013 The Source of Freedom #2 (2021)", "/dc/mm-9/"],
+      ["Mister Miracle \u2013 The Source of Freedom #1 (2021)", "/dc/mm-10/"],
+    ];
+    const page2: Array<[string, string]> = [
+      ["Mister Miracle Vol. 1 \u2013 4 + Special (1971-2018)", "/dc/mm-11/"],
+      ["Mister Miracle #1 \u2013 25 (1971-1978)", "/dc/mm-12/"],
+      ["Mister Miracle Special #1 (1987)", "/dc/mm-13/"],
+      ["Mister Miracle Vol. 2 #1 \u2013 28 (1988-1991)", "/dc/mm-14/"],
+      ["Mister Miracle Vol. 3 #1 \u2013 7 (1996)", "/dc/mm-15/"],
+      ["Mister Miracle Vol. 4 #1 \u2013 12 (2017-2018)", "/dc/mm-vol4/"],
+      ["Mister Miracle #12 (2018)", "/dc/mm-16/"],
+      ["Mister Miracle #11 (2018)", "/dc/mm-17/"],
+      ["Mister Miracle #10 (2018)", "/dc/mm-18/"],
+      ["Mister Miracle #9 (2018)", "/dc/mm-19/"],
+      ["Mister Miracle #8 (2018)", "/dc/mm-20/"],
+      ["Mister Miracle by Jack Kirby (2017)", "/dc/mm-21/"],
+    ];
+    const page3: Array<[string, string]> = [
+      ["Mister Miracle #7 (2018)", "/dc/mm-22/"],
+      ["Mister Miracle Director\u2019s Cut #1 (2018)", "/dc/mm-23/"],
+      ["Mister Miracle #6 (2018)", "/dc/mm-24/"],
+      ["Mister Miracle #5 (2017)", "/dc/mm-25/"],
+      ["Mister Miracle #4 (2017)", "/dc/mm-26/"],
+      ["Mister Miracle #3 (2017)", "/dc/mm-27/"],
+      ["Mister Miracle #2 (2017)", "/dc/mm-28/"],
+      ["Mister Miracle #1 Extended Preview (2017)", "/dc/mm-29/"],
+      ["Mister Miracle #1 (2017)", "/dc/mm-30/"],
+    ];
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      if (url.searchParams.get("s") !== "mister miracle" || url.searchParams.get("feed") !== "rss2")
+        throw Error("UNEXPECTED_HTTP " + url.href);
+      const page = Number(url.searchParams.get("paged") ?? "1");
+      const rows = page === 1 ? page1 : page === 2 ? page2 : page === 3 ? page3 : [];
+      return new Response(rssFeed(rows), { headers: { "content-type": "application/rss+xml" } });
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.ok(urls.length <= 8, String(urls.length));
+    assert.ok(urls.some((u) => new URL(u).searchParams.get("paged") === "2"));
+    await deliverReplies(state, botFor([]).bot);
+    const question = (
+      await state.pool.query("select body from telegram_outbox where actor=$1 and mid like 'intake:%:choices'", [actor])
+    ).rows[0].body as string;
+    const lines = question.split("\n");
+    assert.ok(lines.some((line) => /1\. Mister Miracle \(2017\) #1\u201312 \(issues\)/.test(line)), question);
+    assert.equal(new Set(lines.filter((line) => /^\d+\./.test(line))).size, lines.filter((line) => /^\d+\./.test(line)).length);
+    const answered = await r.handle(actor, "mm3", "1");
+    assert.match(answered.text, /Mister Miracle \(2017\) #1\u201312/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+    const fresh = await reopen();
+    const request = (
+      await fresh.pool.query(
+        "select r.id,r.units,r.auto_approve,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(request.data.name, "Mister Miracle");
+    assert.equal(request.data.year, 2017);
+    assert.deepEqual(request.units, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.equal(request.auto_approve, true);
+    const chosen = (
+      await fresh.pool.query(
+        "select l.name,l.chosen from comic_intake_listings l join comic_intakes i on i.id=l.intake_id where i.request=$1",
+        [request.id],
+      )
+    ).rows;
+    assert.equal(chosen.length, 1);
+    assert.equal(chosen[0].name, "Mister Miracle Vol. 4 #1 \u2013 12 (2017-2018)");
+    assert.equal(chosen[0].chosen, true);
+    const searchUrls: string[] = [];
+    const orig2 = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      searchUrls.push(url.href);
+      if (url.origin === "https://getcomics.org" && url.pathname === "/dc/mm-vol4/" && !url.search)
+        return new Response('<a href="https://pixeldrain.com/u/Test1234">mirror</a>', {
+          headers: { "content-type": "text/html" },
+        });
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    const jobs: Job[] = [];
+    const transport: Transport = {
+      async transfer(job) {
+        jobs.push(job);
+        return "bound";
+      },
+      async stop() {},
+    };
+    try {
+      const searches = new Searches(fresh, transport, new Discovery(fresh), async () => []);
+      await searches.run(request.id);
+    } finally {
+      globalThis.fetch = orig2;
+    }
+    assert.ok(searchUrls.every((u) => new URL(u).searchParams.get("s") === null), JSON.stringify(searchUrls));
+    assert.equal(jobs.length, 0);
+    assert.equal(
+      (await fresh.pool.query("select phase from searches where request=$1", [request.id])).rows[0].phase,
+      "transferring",
+    );
+    assert.equal(
+      await count(fresh, "select count(*)::int n from discoveries where request=$1 and accepted", [request.id]),
+      1,
+    );
+    assert.equal(await count(fresh, "select count(*)::int n from comic_intake_questions"), 0);
+  });
+});
+
+test("manga lookup miss offers comic search and cancel leaves no intake", async () => {
+  await withSchema(async (state) => {
+    const provider = () => ({ search: async () => [] });
+    const r = new Requests(state, provider, undefined, { suggest: async () => null });
+    const actor = "telegram:72";
+    const miss = await r.handle(actor, "sn1", "wolverine snikt the japanese manga");
+    assert.match(miss.text, /No reliable match in manga for "wolverine snikt"/);
+    assert.match(miss.text, /Reply comic to search comics for it, or cancel\./);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes"), 0);
+    const started = await r.handle(actor, "sn2", "comic");
+    assert.match(started.text, /^Looking for "wolverine snikt"/);
+    const row = (await state.pool.query("select title_text,scope from comic_intakes where actor=$1", [actor])).rows[0];
+    assert.equal(row.title_text, "wolverine snikt");
+    assert.deepEqual(row.scope, { kind: "comic" });
+    const queries: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      queries.push(url.searchParams.get("s") ?? "");
+      if (url.searchParams.get("s")?.toLowerCase() === "wolverine snikt" && url.searchParams.get("feed") === "rss2")
+        return new Response(
+          rssFeed([["Wolverine \u2013 Snikt! #1 \u2013 5 (2003)", "/marvel/wolverine-snikt-1-5-2003/"]]),
+          { headers: { "content-type": "application/rss+xml" } },
+        );
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.deepEqual(queries, ["wolverine snikt"]);
+    const request = (
+      await state.pool.query(
+        "select r.units,r.auto_approve,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(request.data.name, "Wolverine \u2013 Snikt!");
+    assert.equal(request.data.year, 2003);
+    assert.deepEqual(request.units, [1, 2, 3, 4, 5]);
+    assert.equal(request.auto_approve, true);
+    const other = "telegram:73";
+    assert.match((await r.handle(other, "sn3", "wolverine snikt the japanese manga")).text, /Reply comic/);
+    assert.match((await r.handle(other, "sn4", "cancel")).text, /Cancelled the comic request for "wolverine snikt"/);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where actor=$1", [other]), 0);
+  });
+});
+
+test("ambiguous intake questions can be cancelled by title before delivery", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:74";
+    assert.match((await r.handle(actor, "tb1", "the boys comicbook")).text, /^Looking for "the boys"/);
+    await new ComicIntakeWorker(state).runDue(async () => [
+      hit("The Boys #1 \u2013 72 + Omnibus + TPBs (2006-2021)", "/other-comics/the-boys/"),
+    ]);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='ambiguous'"), 1);
+    const cancelled = await r.handle(actor, "tb2", "cancel The Boys");
+    assert.match(cancelled.text, /Cancelled the comic request for "the boys"\. Nothing was downloaded\./);
+    assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='failed' and classification='cancelled'"), 1);
+    assert.equal(await count(state, "select count(*)::int n from comic_intake_questions"), 0);
+    assert.equal(await count(state, "select count(*)::int n from requests"), 0);
+  });
+});
+
+test("publisher-prefixed natural request reaches page four of its title search within the budget", async () => {
+  await withSchema(async (state) => {
+    const r = new Requests(state, undefined, undefined, { suggest: async () => null });
+    const actor = "telegram:75";
+    assert.match((await r.handle(actor, "nx1", "marvel nyx the first appearance of x23")).text, /Reply comic/);
+    assert.match((await r.handle(actor, "nx2", "comic")).text, /^Looking for "marvel nyx"/);
+    const fillerItems: Array<[string, string]> = Array.from({ length: 10 }, (_, i) => [
+      `Filler ${i} #1 (2020)`,
+      `/other-comics/filler-${i}/`,
+    ]);
+    const urls: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      urls.push(url.href);
+      const q = (url.searchParams.get("s") ?? "").toLowerCase();
+      const feed = url.searchParams.get("feed") === "rss2";
+      if (q === "marvel nyx") {
+        if (feed)
+          return new Response(rssFeed([]), { headers: { "content-type": "application/rss+xml" } });
+        return new Response('<html><body><nav class="pagination-noresults"></nav></body></html>', {
+          headers: { "content-type": "text/html" },
+        });
+      }
+      if (q === "nyx" && feed) {
+        const page = Number(url.searchParams.get("paged") ?? "1");
+        const rows = page === 4 ? [["NYX #1 \u2013 7 (2003-2005)", "/marvel/nyx-1-7/"]] : fillerItems;
+        return new Response(rssFeed(rows as Array<[string, string]>), {
+          headers: { "content-type": "application/rss+xml" },
+        });
+      }
+      throw Error("UNEXPECTED_HTTP " + url.href);
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+    } finally {
+      globalThis.fetch = orig;
+    }
+    assert.ok(urls.length <= 8, String(urls.length));
+    assert.ok(urls.some((u) => new URL(u).searchParams.get("paged") === "4"));
+    const request = (
+      await state.pool.query(
+        "select r.units,r.auto_approve,t.data from requests r join titles t on t.id=r.title where r.actor=$1",
+        [actor],
+      )
+    ).rows[0];
+    assert.equal(request.data.name, "NYX");
+    assert.equal(request.data.year, 2003);
+    assert.deepEqual(request.units, [1, 2, 3, 4, 5, 6, 7]);
+    assert.equal(request.auto_approve, true);
+  });
+});
+
+test("release candidate migrations stay ordered and re-apply safely", async () => {
+  await withSchema(async (state) => {
+    const files = (await readdir("migrations")).filter((f) => f.endsWith(".sql")).sort();
+    const order = ["0128_web_chat.sql", "0130_import_moves.sql", "0131_comic_finding.sql"];
+    const indexes = order.map((name) => files.indexOf(name));
+    assert.ok(indexes.every((index) => index >= 0), JSON.stringify(indexes));
+    assert.ok(indexes[0]! < indexes[1]! && indexes[1]! < indexes[2]!, JSON.stringify(indexes));
+    for (const name of order) {
+      const sql = await readFile("migrations/" + name, "utf8");
+      await state.pool.query(sql);
+      await state.pool.query(sql);
+    }
+    const columns = (
+      await state.pool.query(
+        "select column_name from information_schema.columns where table_schema=current_schema() and table_name='comic_intake_listings' order by column_name",
+      )
+    ).rows.map((row: { column_name: string }) => row.column_name);
+    assert.ok(columns.includes("chosen"));
+    assert.equal(
+      await count(state, "select count(*)::int n from information_schema.tables where table_schema=current_schema() and table_name='import_moves'"),
+      1,
     );
   });
 });

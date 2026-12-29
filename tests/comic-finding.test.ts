@@ -229,3 +229,160 @@ test("a title tail match or other non-full-title match only asks", () => {
   });
   assert.equal(full.kind, "exact");
 });
+
+test("real GetComics listings keep runs distinct and include the intended run in choices", () => {
+  const dash = "\u2013";
+  const vol4 = parseListingName(hit(`Mister Miracle Vol. 4 #1 ${dash} 12 (2017-2018)`));
+  assert.equal(vol4?.series, "Mister Miracle");
+  assert.equal(vol4?.year, 2017);
+  assert.equal(vol4?.kind, "range");
+  assert.equal(vol4?.issueFrom, 1);
+  assert.equal(vol4?.issueTo, 12);
+
+  const young = parseListingName(hit(`Young Avengers Vol. 1 #1 ${dash} 12 (2005-2006)`));
+  assert.equal(young?.series, "Young Avengers");
+  assert.equal(young?.issueFrom, 1);
+  assert.equal(young?.issueTo, 12);
+
+  const vader = parseListingName(hit(`Darth Vader Vol. 2 #1 ${dash} 25 + TPBs (2017-2018)`));
+  assert.equal(vader?.series, "Darth Vader");
+  assert.equal(vader?.issueFrom, 1);
+  assert.equal(vader?.issueTo, 25);
+  assert.equal(vader?.extras, true);
+
+  const zombies = parseListingName(
+    hit("Marvel Zombies (+Extras) (Story Arc " + dash + " Chronological Order) (2005-2006)"),
+  );
+  assert.equal(zombies?.series, "Marvel Zombies");
+  assert.equal(zombies?.year, 2005);
+  assert.equal(zombies?.extras, true);
+  assert.equal(zombies?.collected, true);
+
+  const ultimate = classifyIntake(
+    [hit(`Ultimate Fantastic Four #1 ${dash} 60 + Extras (2004-2009)`)],
+    "Ultimate fantastic four",
+    { kind: "comic" },
+  );
+  assert.equal(ultimate.kind, "unsure");
+  if (ultimate.kind === "unsure") {
+    assert.ok(ultimate.choices.some((c) => c.year === 2004 && c.issueFrom === 1 && c.issueTo === 60));
+  }
+
+  const nyx = classifyIntake(
+    [
+      hit(`NYX #10 (2025)`),
+      hit(`NYX #1 ${dash} 7 (2003-2005)`),
+      hit(`Nyx Vol. 2 ${dash} Family Matters (TPB) (2024)`),
+    ],
+    "marvel nyx",
+    { kind: "comic" },
+  );
+  assert.equal(nyx.kind, "unsure");
+  if (nyx.kind === "unsure") {
+    assert.equal(nyx.choices[0]?.year, 2003);
+    assert.equal(nyx.choices[0]?.issueFrom, 1);
+    assert.equal(nyx.choices[0]?.issueTo, 7);
+  }
+
+  const omega = classifyIntake(
+    [
+      hit(`The Omega Men #1 ${dash} 38 + Annual #1 ${dash} 2 (1983-1986)`),
+      hit(`Omega Men #1 ${dash} 12 (2015-2016)`),
+      hit(`The Omega Men #12`),
+    ],
+    "omega men",
+    { kind: "comic" },
+  );
+  assert.equal(omega.kind, "unsure");
+  if (omega.kind === "unsure") {
+    assert.equal(omega.choices[0]?.year, 2015);
+    assert.equal(omega.choices[0]?.issueFrom, 1);
+    assert.equal(omega.choices[0]?.issueTo, 12);
+  }
+
+  const miracle = classifyIntake(
+    [
+      hit("Mister Miracle (TPB) (2019)"),
+      hit(`Mister Miracle Vol. 1 ${dash} 4 + Special (1971-2018)`),
+      hit(`Mister Miracle #1 ${dash} 25 (1971-1978)`),
+      hit(`Mister Miracle Vol. 2 #1 ${dash} 28 (1988-1991)`),
+      hit(`Mister Miracle Vol. 3 #1 ${dash} 7 (1996)`),
+      hit(`Mister Miracle Vol. 4 #1 ${dash} 12 (2017-2018)`),
+    ],
+    "mister miracle",
+    { kind: "comic", creator: "Tom King" },
+  );
+  assert.equal(miracle.kind, "unsure");
+  if (miracle.kind === "unsure") {
+    assert.equal(miracle.choices[0]?.year, 2017);
+    assert.equal(miracle.choices[0]?.issueFrom, 1);
+    assert.equal(miracle.choices[0]?.issueTo, 12);
+    const labels = miracle.choices.map((c) => `${c.series}|${c.year}|${c.format}|${c.issueFrom}|${c.issueTo}`);
+    assert.equal(new Set(labels).size, labels.length);
+  }
+
+  const avengers = classifyIntake(
+    [
+      hit(`Young Avengers Vol. 2 #1 ${dash} 15 + TPB Vol. 1 ${dash} 3 (2013-2015)`),
+      hit(`Dark Reign ${dash} Young Avengers #1 ${dash} 5 (2009)`),
+      hit(`Young Avengers Vol. 1 #1 ${dash} 12 (2005-2006)`),
+    ],
+    "marvel young avengers",
+    { kind: "comic" },
+  );
+  assert.equal(avengers.kind, "unsure");
+  if (avengers.kind === "unsure") {
+    assert.ok(avengers.choices.some((c) => c.year === 2005 && c.issueFrom === 1 && c.issueTo === 12));
+  }
+
+  const hawkeye = classifyIntake(
+    [hit("Hawkeye by Matt Fraction and David Aja (2015)")],
+    "Hawkeye",
+    { kind: "comic", creator: "Matt Fraciton" },
+  );
+  assert.equal(hawkeye.kind, "unsure");
+  if (hawkeye.kind === "unsure") {
+    assert.equal(hawkeye.choices[0]?.year, 2015);
+    assert.equal(hawkeye.choices[0]?.creatorMatched, true);
+  }
+
+  const monsters = classifyIntake([hit("Monsters (2021)")], "monster", { kind: "comic" });
+  assert.equal(monsters.kind, "unsure");
+  if (monsters.kind === "unsure") assert.equal(monsters.choices[0]?.year, 2021);
+
+  const origin = classifyIntake(
+    [
+      hit(`Wolverine Origin #1 ${dash} 6 (2001-2002)`),
+      hit(`Wolverine ${dash} Origin Deluxe Edition (TPB) (2023)`),
+    ],
+    "wolverine the origin",
+    { kind: "comic" },
+  );
+  assert.equal(origin.kind, "unsure");
+  if (origin.kind === "unsure") {
+    assert.equal(origin.choices[0]?.year, 2001);
+    assert.equal(origin.choices[0]?.issueFrom, 1);
+    assert.equal(origin.choices[0]?.issueTo, 6);
+  }
+
+  const nights = classifyIntake(
+    [
+      hit(`30 Days of Night #1 ${dash} 6 (2017-2018)`),
+      hit(`30 Days of Night #1 ${dash} 3 (2002)`),
+      hit("30 Days of Night (TPB) (2002)"),
+    ],
+    "30 days of night",
+    { kind: "comic" },
+  );
+  assert.equal(nights.kind, "unsure");
+  if (nights.kind === "unsure") {
+    assert.ok(nights.choices.some((c) => c.year === 2002 && c.issueFrom === 1 && c.issueTo === 3));
+  }
+
+  const snikt = classifyIntake(
+    [hit(`Wolverine ${dash} Snikt! #1 ${dash} 5 (2003)`)],
+    "wolverine snikt",
+    { kind: "comic" },
+  );
+  assert.equal(snikt.kind, "exact");
+});

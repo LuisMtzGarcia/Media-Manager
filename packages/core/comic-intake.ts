@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
-import { legacyNormalize, normalize, parse, type Title } from "./catalog";
+import { legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
 import { cleanComicTitle, extractCreator } from "./comic-requests";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
@@ -21,6 +21,21 @@ const cleanText = (v: unknown, max = 120) =>
         .trim()
         .slice(0, max)
     : "";
+const fold = (value: string) =>
+  value
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "");
+function titleCaseName(value: string) {
+  return value
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toLocaleUpperCase() + word.slice(1).toLocaleLowerCase())
+    .join(" ");
+}
+function textWords(value: string) {
+  return [...value.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)].map((match) => fold(match[0]));
+}
 
 export type IntakeKey = { comicIntake: number };
 export function intakeKeyObject(id: number): IntakeKey {
@@ -198,6 +213,7 @@ export type ParsedListing = {
   volumeTo?: number;
   listings?: ParsedListing[];
   titlePartial?: boolean;
+  creatorMatched?: boolean;
 };
 function stripTrailingYear(name: string) {
   const range = "(?:18|19|20)\\d{2}(?:\\s*[-\\u2013\\u2014]\\s*(?:18|19|20)\\d{2})?";
@@ -212,12 +228,14 @@ function stripPublisherPossessive(value: string) {
   return value.replace(/^[^'’]{1,40}['’]s\s+/u, "").trim();
 }
 const EDITION_RE =
-  /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition)\b/gi;
+  /\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition|extras?)\b/gi;
 const EDITION_LABELS: Array<[RegExp, string]> = [
   [/^modern era epic collection$/i, "Modern Era Epic Collection"],
   [/^epic collection$/i, "Epic Collection"],
   [/^complete collection$/i, "Complete Collection"],
   [/^complete story arc$/i, "Complete Story Arc"],
+  [/^story arc$/i, "Story Arc"],
+  [/^extras?$/i, "Extras"],
   [/^facsimile edition$/i, "Facsimile Edition"],
   [/^fan[- ]made tpb$/i, "Fan-Made TPB"],
   [/^trade paperback$/i, "TPB"],
@@ -246,7 +264,7 @@ function editionLabels(text: string) {
 }
 function removeEditionMarkers(text: string) {
   let out = text.replace(
-    /\s*[([][^)\]]*\b(?:modern era epic collection|epic collection|complete collection|complete story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition)\b[^)\]]*[)\]]/gi,
+    /\s*[([][^)\]]*\b(?:modern era epic collection|epic collection|complete collection|complete story arc|story arc|facsimile edition|fan[- ]made tpb|trade paperback|tpbs?|omnibus|compendium|deluxe edition|deluxe|hardcover|hc|collection|variant|digital edition|extras?)\b[^)\]]*[)\]]/gi,
     " ",
   );
   out = out.replace(EDITION_RE, " ");
@@ -256,7 +274,7 @@ function requestDetails(titleText: string, scope: Record<string, unknown>) {
   const raw = cleanText(titleText);
   const rawFormat = editionLabels(raw);
   let work = raw;
-  // Titles such as "30 Days of Night (TPB)" or "Series Vol. 1 - 11 (TPB)".
+  // Titles such as "Series Name (TPB)" or "Series Vol. 1 - 11 (TPB)".
   const extraSplit = work.split(/\s+\+\s+/);
   const main = extraSplit.shift() ?? work;
   const extrasText = extraSplit.join(" + ");
@@ -318,17 +336,31 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
   const parts = stripped.split(/\s+\+\s+/);
   const mainRaw = parts.shift() ?? stripped;
   const extrasText = parts.join(" + ");
+  const parentheticalExtras = /\s*\([^)]*\bextras?\b[^)]*\)/i.test(stripped);
   const mainLabels = editionLabels(mainRaw);
   const extrasLabels = editionLabels(extrasText);
   if (/\bextras?\b/i.test(extrasText) && !extrasLabels.some((l) => /extras/i.test(l)))
     extrasLabels.push("Extras");
-  const extras = !!extrasText;
+  const extras = !!extrasText || parentheticalExtras;
   let main = removeEditionMarkers(mainRaw);
   const volumeMatch = main.match(/\bvol(?:ume)?\.?\s*(\d+)(?:\s*(?:[-–—]|to)\s*(\d+))?/i);
   const bookMatch = main.match(/\bbook\s*(\d+)\b/i);
   const issueProbe = /#\s*\d+|\b(?:issues?|no\.?)\s*#?\s*\d+/i.test(main);
+  let seriesVolume: number | undefined;
   if (volumeMatch && (mainLabels.length > 0 || !issueProbe)) {
     main = main.slice(0, volumeMatch.index).trim();
+  } else if (volumeMatch && issueProbe) {
+    // "Series Vol. 4 #1 - 12" names the series volume, not a collection of
+    // TPB volumes: keep the run title without "Vol. 4".
+    seriesVolume = Number(volumeMatch[1]);
+    const volumeIndex = volumeMatch.index ?? 0;
+    main = (
+      main.slice(0, volumeIndex) +
+      " " +
+      main.slice(volumeIndex + volumeMatch[0].length)
+    )
+      .replace(/\s+/g, " ")
+      .trim();
   } else if (bookMatch && (mainLabels.length > 0 || !issueProbe)) {
     main = main
       .replace(/\s*[-–—:]\s*book\s*\d+\b.*$/i, " ")
@@ -345,11 +377,16 @@ export function parseListingName(hit: IntakeHit): ParsedListing | undefined {
       main.match(/\b(?:issues?|no\.?)\s*#?\s*(\d+)(?!\d|\.\d|[A-Za-z])/i));
   const token = range ?? single;
   const series = (token ? main.slice(0, token.index) : main)
+    .replace(/\s+(?:the|a|an)$/i, "")
     .replace(/[\s,;:–—-]+$/g, "")
     .trim();
   if (!series) return;
-  const volumeFrom = volumeMatch ? Number(volumeMatch[1]) : undefined;
-  const volumeTo = volumeMatch && volumeMatch[2] ? Number(volumeMatch[2]) : undefined;
+  const volumeFrom =
+    volumeMatch && seriesVolume === undefined ? Number(volumeMatch[1]) : undefined;
+  const volumeTo =
+    volumeMatch && seriesVolume === undefined && volumeMatch[2]
+      ? Number(volumeMatch[2])
+      : undefined;
   const volume = volumeFrom ?? (bookMatch ? Number(bookMatch[1]) : undefined);
   const hasIssue = !!token;
   const collected =
@@ -458,6 +495,101 @@ function formatCompatible(p: ParsedListing, requested?: string) {
     .filter(Boolean);
   return wanted.every((label) => actual.some((value) => value.includes(label) || label.includes(value)));
 }
+const publisherKeyPrefixes = [
+  "marvelcomics",
+  "marvel",
+  "dccomics",
+  "dc",
+  "imagecomics",
+  "image",
+  "idwpublishing",
+  "idw",
+  "darkhorsecomics",
+  "darkhorse",
+  "dynamiteentertainment",
+  "dynamite",
+  "boomstudios",
+  "boom",
+  "onipress",
+  "oni",
+  "valiantcomics",
+  "valiant",
+  "avatar",
+  "titancomics",
+  "titan",
+  "archiecomics",
+  "archie",
+  "fantagraphics",
+  "humanoids",
+];
+function titleKeySet(value: string) {
+  const key = titleLookupKey(value);
+  const keys = new Set<string>();
+  if (!key) return keys;
+  keys.add(key);
+  for (const prefix of publisherKeyPrefixes) {
+    if (key.startsWith(prefix) && key.length > prefix.length) {
+      keys.add(key.slice(prefix.length));
+      break;
+    }
+  }
+  return keys;
+}
+function keysMatch(left: string, right: string) {
+  const a = titleKeySet(left);
+  const b = titleKeySet(right);
+  if (!a.size || !b.size) return false;
+  for (const key of a) if (b.has(key)) return true;
+  return false;
+}
+function distanceWithin(left: string, right: string, max: number) {
+  if (Math.abs(left.length - right.length) > max) return false;
+  let row = Array.from({ length: right.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= left.length; i++) {
+    const next = [i];
+    let best = i;
+    for (let j = 1; j <= right.length; j++) {
+      const value = Math.min(
+        next[j - 1]! + 1,
+        row[j]! + 1,
+        row[j - 1]! + Number(left[i - 1] !== right[j - 1]),
+      );
+      next[j] = value;
+      if (value < best) best = value;
+    }
+    if (best > max) return false;
+    row = next;
+  }
+  return row[right.length]! <= max;
+}
+function nearTitle(left: string, right: string) {
+  const a = normalize(left);
+  const b = normalize(right);
+  if (!a || !b || a === b) return false;
+  const shortest = Math.min(a.length, b.length);
+  if (shortest < 4 || a[0] !== b[0]) return false;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  if ((a.match(/\d+/g) ?? []).join("|") !== (b.match(/\d+/g) ?? []).join("|")) return false;
+  return distanceWithin(a, b, 1);
+}
+function creatorMatches(text: string, creator?: string) {
+  if (!creator) return false;
+  const tokens = creator
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/\p{M}/gu, "")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((token) => token.length >= 2);
+  if (!tokens.length) return false;
+  const words = textWords(text);
+  return tokens.every((token) =>
+    words.some(
+      (word) =>
+        word === token ||
+        (token.length >= 5 && Math.abs(word.length - token.length) <= 2 && distanceWithin(word, token, 2)),
+    ),
+  );
+}
 function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>) {
   const singles: ParsedListing[] = [];
   const seen = new Set<string>();
@@ -472,6 +604,28 @@ function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>)
     seen.add(key);
     singles.push(p);
   }
+  // Plain issue runs come first (newest run first) so phone-sized choice
+  // lists include the current run instead of being filled by old editions.
+  const rank = (p: ParsedListing) =>
+    p.kind === "range" && !p.collected
+      ? 0
+      : p.creatorMatched
+        ? 1
+        : p.kind === "single"
+          ? 2
+          : 3;
+  const ordered = singles
+    .map((p, index) => ({ p, index }))
+    .sort((a, b) => {
+      const difference = rank(a.p) - rank(b.p);
+      if (difference) return difference;
+      if (rank(a.p) === 0) {
+        const year = (b.p.year ?? 0) - (a.p.year ?? 0);
+        if (year) return year;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.p);
   const combos: ParsedListing[] = [];
   const hasRange = typeof scope.issueFrom === "number" && typeof scope.issueTo === "number";
   if (hasRange) {
@@ -532,42 +686,68 @@ function buildChoices(relevant: ParsedListing[], scope: Record<string, unknown>)
       });
     }
   }
-  const out = singles.slice(0, combos.length ? 4 : 5);
+  const out = ordered.slice(0, combos.length ? 4 : 5);
   for (const combo of combos) {
     if (out.length >= 5) break;
     out.push(combo);
   }
   return out;
 }
+function effectiveRequestTitle(titleText: string, scope: Record<string, unknown>) {
+  return typeof scope.searchTitle === "string" && scope.searchTitle.trim()
+    ? scope.searchTitle
+    : titleText;
+}
 export function classifyIntake(
   hits: IntakeHit[],
   titleText: string,
   scope: Record<string, unknown>,
 ): IntakeClassification {
-  const req = requestDetails(titleText, scope);
+  const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
   const reqNorm = normalize(req.title);
   if (!reqNorm) return { kind: "none" };
+  const creator = typeof scope.creator === "string" ? scope.creator : undefined;
   const parsed = hits
     .map(parseListingName)
     .filter((p): p is ParsedListing => !!p && p.provider === "getcomics" && p.kind !== "invalid");
-  const titleMatches = parsed.filter((p) => {
-    const seriesNorm = normalize(p.series);
-    if (seriesNorm === reqNorm) return true;
-    if (normalize(stripPublisherPossessive(p.series)) === reqNorm) {
-      p.publisherStripped = true;
-      return true;
+  const exactMatches: ParsedListing[] = [];
+  const nearMatches: ParsedListing[] = [];
+  for (const p of parsed) {
+    if (keysMatch(p.series, req.title)) {
+      exactMatches.push(p);
+      continue;
     }
-    if (normalize(stripPublisherPossessive(req.title)) === seriesNorm) {
+    if (keysMatch(stripPublisherPossessive(p.series), req.title)) {
       p.publisherStripped = true;
-      return true;
+      exactMatches.push(p);
+      continue;
+    }
+    if (keysMatch(stripPublisherPossessive(req.title), p.series)) {
+      p.publisherStripped = true;
+      exactMatches.push(p);
+      continue;
+    }
+    const by = p.series.match(/^(.+?)\s+by\s+(.+)$/i);
+    if (by && keysMatch(by[1]!, req.title) && creatorMatches(by[2]!, creator)) {
+      p.titlePartial = true;
+      p.creatorMatched = true;
+      exactMatches.push(p);
+      continue;
     }
     const tail = p.series.match(/^.+?(?::|\s+[-\u2013\u2014]\s+)\s*(.+)$/);
-    if (tail && normalize(tail[1]!) === reqNorm) {
+    if (tail && keysMatch(tail[1]!, req.title)) {
       p.titlePartial = true;
-      return true;
+      exactMatches.push(p);
+      continue;
     }
-    return false;
-  });
+    if (nearTitle(p.series, req.title)) nearMatches.push(p);
+  }
+  const titleMatches = exactMatches.length
+    ? exactMatches
+    : nearMatches.map((p) => {
+        p.titlePartial = true;
+        return p;
+      });
   if (!titleMatches.length) return { kind: "none" };
   const reqYear = typeof scope.year === "number" ? scope.year : undefined;
   const relevant = titleMatches.filter((p) => issueRelevant(p, scope));
@@ -1152,6 +1332,39 @@ function retryDelay(attempts: number) {
   if (attempts === 3) return 900;
   return 86400;
 }
+const publisherSearchWords = new Set([
+  "marvel",
+  "dc",
+  "image",
+  "idw",
+  "dark",
+  "dynamite",
+  "boom",
+  "oni",
+  "valiant",
+  "avatar",
+  "titan",
+  "archie",
+  "fantagraphics",
+  "humanoids",
+]);
+function publisherStrippedWords(value: string) {
+  const words = cleanText(value).split(/\s+/).filter(Boolean);
+  if (words.length >= 2 && publisherSearchWords.has(fold(words[0]!))) {
+    let rest = words.slice(1);
+    if (
+      rest.length >= 2 &&
+      ["comics", "publishing", "entertainment", "studios", "press"].includes(fold(rest[0]!))
+    )
+      rest = rest.slice(1);
+    return rest.join(" ");
+  }
+  return "";
+}
+function searchTitleText(value: string) {
+  const rest = publisherStrippedWords(value);
+  return rest && rest.split(/\s+/).length >= 2 ? titleCaseName(rest) : cleanText(value);
+}
 async function lookupComicHits(
   state: State,
   intakeId: number,
@@ -1159,12 +1372,11 @@ async function lookupComicHits(
   scope: Record<string, unknown>,
 ): Promise<IntakeHit[]> {
   const disc = new Discovery(state);
-  const req = requestDetails(titleText, scope);
+  const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
   const year = typeof scope.year === "number" ? scope.year : 0;
-  const base = getcomicsQueries(
-    { name: req.title || cleanText(titleText), year, aliases: [] },
-    6,
-  );
+  const title = cleanText(req.title || cleanText(titleText));
+  const primary = searchTitleText(title);
+  const base = getcomicsQueries({ name: primary, year, aliases: [] }, 6);
   const variants: string[] = [];
   const seenQueries = new Set<string>();
   const addQuery = (value: string) => {
@@ -1175,12 +1387,25 @@ async function lookupComicHits(
     seenQueries.add(key);
     variants.push(q);
   };
-  addQuery(req.title || titleText);
-  const rawTitle = cleanText(titleText);
-  if (rawTitle && rawTitle.toLowerCase() !== (req.title || "").toLowerCase()) addQuery(rawTitle);
-  if (year) addQuery((req.title || rawTitle) + " " + year);
-  for (const q of base) addQuery(q);
-  const queries = variants.slice(0, 4);
+  addQuery(primary);
+  if (year) addQuery(primary + " " + year);
+  const articleStripped = primary.replace(/^(?:the|a|an)\s+/i, "");
+  for (const q of base) {
+    if (variants.length >= 4) break;
+    if (
+      /^(?:the|a|an)\s+/i.test(primary) &&
+      fold(q) === fold(articleStripped)
+    )
+      continue;
+    addQuery(q);
+  }
+  const primaryWords = primary.split(/\s+/).filter(Boolean);
+  if (primaryWords.length >= 3) {
+    const withoutInternalThe = primaryWords
+      .filter((word, index) => index === 0 || fold(word) !== "the")
+      .join(" ");
+    if (withoutInternalThe !== primary && variants.length < 4) addQuery(withoutInternalThe);
+  }
   const hits: IntakeHit[] = [];
   const seenHits = new Set<string>();
   let used = 0;
@@ -1212,32 +1437,124 @@ async function lookupComicHits(
     return rows as IntakeHit[];
   };
   const states = new Map<string, { feed: "rss" | "html" | "none"; full: boolean }>();
-  for (const q of queries) {
+  let primaryRows = 0;
+  for (const q of variants) {
     if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
     const rows = await fetchRows(q, true, 1);
     if (!rows) break;
-    states.set(q, { feed: rows.length ? "rss" : "none", full: rows.length >= 10 });
-  }
-  for (const q of queries) {
-    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
-    const entry = states.get(q);
-    if (!entry || entry.feed !== "none") continue;
-    const rows = await fetchRows(q, false, 1);
-    if (!rows) break;
-    entry.feed = rows.length ? "html" : "none";
-    entry.full = rows.length >= 12;
+    if (q === primary) primaryRows = rows.length;
+    if (!rows.length) {
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) {
+        states.set(q, { feed: "none", full: false });
+        break;
+      }
+      const htmlRows = await fetchRows(q, false, 1);
+      if (!htmlRows) break;
+      states.set(q, { feed: htmlRows.length ? "html" : "none", full: htmlRows.length >= 12 });
+    } else {
+      states.set(q, { feed: "rss", full: rows.length >= 10 });
+    }
   }
   if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
-  for (const q of queries) {
-    if (used >= COMIC_INTAKE_LOOKUP_LIMIT) break;
-    const entry = states.get(q);
-    if (!entry || entry.feed === "none" || !entry.full) continue;
-    for (let page = 2; page <= 3; page++) {
-      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return hits;
-      const rows = await fetchRows(q, entry.feed === "rss", page);
-      if (!rows || !rows.length) break;
-      if (rows.length < (entry.feed === "rss" ? 10 : 12)) break;
+  // A singular/plural miss can hide the listing: only retry the other form
+  // when the first query returned nothing at all.
+  if (primaryRows === 0 && /^[a-z]{4,}$/i.test(title) && variants.length < 4) {
+    const otherForm = /s$/i.test(title) ? title.slice(0, -1) : title + "s";
+    if (otherForm.length >= 4 && !seenQueries.has(otherForm.toLowerCase())) {
+      addQuery(otherForm);
+      if (used < COMIC_INTAKE_LOOKUP_LIMIT) {
+        const rows = await fetchRows(otherForm, true, 1);
+        if (rows)
+          states.set(otherForm, { feed: rows.length ? "rss" : "none", full: rows.length >= 10 });
+        if (rows && !rows.length && used < COMIC_INTAKE_LOOKUP_LIMIT) {
+          const htmlRows = await fetchRows(otherForm, false, 1);
+          if (htmlRows)
+            states.set(otherForm, {
+              feed: htmlRows.length ? "html" : "none",
+              full: htmlRows.length >= 12,
+            });
+        }
+        if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+      }
     }
+  }
+  // A leading publisher word can hide a short title: only retry without it
+  // when the first query returned nothing at all.
+  const shortStripped = publisherStrippedWords(title);
+  if (
+    primaryRows === 0 &&
+    shortStripped &&
+    shortStripped.split(/\s+/).length === 1
+  ) {
+    const strippedTitle = titleCaseName(shortStripped);
+    addQuery(strippedTitle);
+    if (used < COMIC_INTAKE_LOOKUP_LIMIT) {
+      const rows = await fetchRows(strippedTitle, true, 1);
+      if (rows)
+        states.set(strippedTitle, {
+          feed: rows.length ? "rss" : "none",
+          full: rows.length >= 10,
+        });
+      if (rows && !rows.length && used < COMIC_INTAKE_LOOKUP_LIMIT) {
+        const htmlRows = await fetchRows(strippedTitle, false, 1);
+        if (htmlRows)
+          states.set(strippedTitle, {
+            feed: htmlRows.length ? "html" : "none",
+            full: htmlRows.length >= 12,
+          });
+      }
+      if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+    }
+  }
+  // WordPress phrase search narrows noisy multi-word titles.
+  if (
+    !year &&
+    primaryRows >= 10 &&
+    classifyIntake(hits, titleText, scope).kind === "none" &&
+    primary.split(/\s+/).length >= 2 &&
+    !primary.startsWith('"') &&
+    used < COMIC_INTAKE_LOOKUP_LIMIT
+  ) {
+    const quoted = `"${primary}"`;
+    if (!seenQueries.has(quoted.toLowerCase())) {
+      addQuery(quoted);
+      const rows = await fetchRows(quoted, true, 1);
+      if (rows && rows.length) {
+        states.set(quoted, { feed: "rss", full: rows.length >= 10 });
+      } else if (rows && used < COMIC_INTAKE_LOOKUP_LIMIT) {
+        const htmlRows = await fetchRows(quoted, false, 1);
+        if (htmlRows)
+          states.set(quoted, {
+            feed: htmlRows.length ? "html" : "none",
+            full: htmlRows.length >= 12,
+          });
+      }
+      const afterQuote = classifyIntake(hits, titleText, scope);
+      if (afterQuote.kind === "exact") return hits;
+      if (afterQuote.kind !== "none") {
+        for (const [key, entry] of states) if (key !== quoted) entry.full = false;
+      }
+    }
+  }
+  // Spend the remaining budget paging the title query instead of trying more
+  // noisy variants; older runs sit on later pages.
+  for (let page = 2; page <= 8 && used < COMIC_INTAKE_LOOKUP_LIMIT; page++) {
+    let progressed = false;
+    for (const q of variants) {
+      if (used >= COMIC_INTAKE_LOOKUP_LIMIT) return hits;
+      const entry = states.get(q);
+      if (!entry || entry.feed === "none" || !entry.full) continue;
+      progressed = true;
+      const rows = await fetchRows(q, entry.feed === "rss", page);
+      if (!rows) return hits;
+      if (!rows.length) {
+        entry.full = false;
+        continue;
+      }
+      if (classifyIntake(hits, titleText, scope).kind === "exact") return hits;
+      if (rows.length < (entry.feed === "rss" ? 10 : 12)) entry.full = false;
+    }
+    if (!progressed) break;
   }
   return hits;
 }

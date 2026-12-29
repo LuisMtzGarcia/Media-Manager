@@ -74,6 +74,7 @@ type PendingComic = {
   title: string;
   creator?: string;
   publisher?: string;
+  hint?: string;
   at: string;
 };
 type Context = {
@@ -498,9 +499,18 @@ export class Requests {
     actor: string,
     raw: string,
     fallbackTitle?: string,
+    hint?: string,
   ): Promise<Reply> {
     const { title: titleText, scope } = parseComicRequest(raw);
     const titleTextValue = titleText || fallbackTitle || "";
+    if (
+      hint &&
+      titleTextValue &&
+      normalize(hint) !== normalize(titleTextValue) &&
+      !scope.invalid
+    ) {
+      scope.searchTitle = hint.trim().slice(0, 120);
+    }
     if (scope.invalid) {
       return {
         text: "No reliable match. Clarify the issue range with one title and one issue or range per message (for example #2-4), or try /lookup movie, /lookup manga or /lookup anime followed by the title.",
@@ -851,7 +861,7 @@ export class Requests {
       const kind = mediaAnswerKind(answer);
       if (kind === "comic") {
         delete ctx.pendingComic;
-        return await this.startComicIntake(db, actor, pending.raw, pending.title);
+        return await this.startComicIntake(db, actor, pending.raw, pending.title, pending.hint);
       }
       if (kind) {
         delete ctx.pendingComic;
@@ -952,14 +962,15 @@ export class Requests {
       delete ctx.choicesAt;
       delete ctx.choicesMid;
       delete ctx.restart;
+      const hint = await this.interpretTitle(natural.title || text);
       ctx.pendingComic = {
         raw: text.trim(),
         title: natural.title,
         ...(natural.creator ? { creator: natural.creator } : {}),
         ...(natural.publisher ? { publisher: natural.publisher } : {}),
+        ...(hint && normalize(hint) !== normalize(natural.title || text) ? { hint } : {}),
         at: new Date().toISOString(),
       };
-      const hint = await this.interpretTitle(natural.title || text);
       return { text: comicClarification(natural, hint) };
     }
     if (
@@ -1007,6 +1018,20 @@ export class Requests {
       // Any valid explicit comic intake (title alone included) starts discovery,
       // but only a successful insert may claim it.
       return await this.startComicIntake(db, actor, text);
+    }
+    if (!items.length && !selected && !contextual && natural?.kind === "manga" && natural.title) {
+      delete ctx.choices;
+      delete ctx.choicesAt;
+      delete ctx.choicesMid;
+      delete ctx.restart;
+      ctx.pendingComic = {
+        raw: text.trim(),
+        title: natural.title,
+        at: new Date().toISOString(),
+      };
+      return {
+        text: `No reliable match in manga for "${natural.title}". Reply comic to search comics for it, or cancel. You can also try /lookup manga or /lookup anime with another title.`,
+      };
     }
     if (!items.length) {
       if (hadOffer && shortReply && !natural?.candidate)

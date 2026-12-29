@@ -325,3 +325,48 @@ test("very long input is parsed in bounded time", () => {
   parseComicRequest(text);
   assert.ok(Date.now() - start < 1000, "long input must not cause slow regular expressions");
 });
+
+test("eight additional loosely written requests for other comics, films and manga keep their meaning", () => {
+  const cases: Array<{
+    text: string;
+    candidate: boolean;
+    clear?: boolean;
+    kind?: string;
+    title?: string;
+    creator?: string;
+  }> = [
+    { text: "invincible comicbook", candidate: true, clear: true, kind: "comic", title: "invincible" },
+    { text: "the walking dead comicbook", candidate: true, clear: true, kind: "comic", title: "the walking dead" },
+    {
+      text: "saga by brian k vaughan comic",
+      candidate: true,
+      clear: true,
+      kind: "comic",
+      title: "saga",
+      creator: "Brian K Vaughan",
+    },
+    { text: "sandman comic", candidate: true, clear: true, kind: "comic", title: "sandman" },
+    { text: "hellboy comicbook", candidate: true, clear: true, kind: "comic", title: "hellboy" },
+    { text: "download dune movie", candidate: false },
+    { text: "the matrix film", candidate: false },
+    { text: "chainsaw man manga", candidate: true, kind: "manga", title: "chainsaw man" },
+  ];
+  for (const entry of cases) {
+    const analysis = analyzeComicRequest(entry.text);
+    assert.equal(analysis.candidate, entry.candidate, entry.text);
+    if (entry.candidate) {
+      assert.equal(analysis.title, entry.title, entry.text);
+      assert.equal(analysis.creator, entry.creator, entry.text);
+      if (entry.kind === "comic") {
+        assert.equal(analysis.kind, "comic", entry.text);
+        assert.equal(analysis.clear, true, entry.text);
+        assert.equal(analysis.ambiguous, false, entry.text);
+        const parsed = parseComicRequest(entry.text);
+        assert.equal(parsed.title, entry.title, entry.text);
+      } else {
+        assert.equal(analysis.kind, "manga", entry.text);
+        assert.equal(analysis.ambiguous, false, entry.text);
+      }
+    }
+  }
+});
