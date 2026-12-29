@@ -48,6 +48,30 @@ function findPowerShell(): string {
   throw new Error("PowerShell is required for detached launch tests");
 }
 
+function findPwsh7(): string {
+  const candidates = [
+    process.env.SERVICE_SUPERVISION_SHELL,
+    process.env.SERVICE_RECOVERY_SHELL,
+    process.env.MM_SUPERVISION_PWSH,
+    join(projectRoot, ".tools", "pwsh", "pwsh.exe"),
+    "pwsh.exe",
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  for (const candidate of candidates) {
+    const result = spawnSync(
+      candidate,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "if($PSVersionTable.PSVersion.Major -ge 7){exit 0}else{exit 1}",
+      ],
+      { encoding: "utf8" },
+    );
+    if (!result.error && result.status === 0) return candidate;
+  }
+  throw new Error("PowerShell 7 (pwsh.exe) is required for detached launch tests");
+}
+
 function waitFor(check: () => boolean, timeoutMs = 10000): Promise<void> {
   const started = Date.now();
   return new Promise((resolveWait, rejectWait) => {
@@ -202,6 +226,103 @@ Start-Sleep -Seconds 60
     }
     assert.deepEqual(survivors, [], `test processes survived cleanup: ${JSON.stringify(survivors)}`);
     if (failure) throw failure;
+  },
+);
+
+test(
+  "detached launch resolves its broker path when nested, standalone and inside a GetNewClosure scriptblock under both shells",
+  { skip: !isWindows },
+  async (t) => {
+    const whoami = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
+    assert.equal(existsSync(whoami), true, `whoami.exe missing: ${whoami}`);
+    const shells = [
+      { name: "Windows PowerShell 5.1", path: "powershell.exe" },
+      { name: "bundled PowerShell 7", path: findPwsh7() },
+    ];
+    const modes = ["standalone", "nested", "closure"] as const;
+    for (const shell of shells) {
+      for (const mode of modes) {
+        await t.test(`${shell.name} ${mode}`, async () => {
+          const base = mkdtempSync(join(tmpdir(), `mm-detached-${mode}-`));
+          const outPath = join(base, "whoami.out");
+          const errPath = join(base, "whoami.err");
+          const pidPath = join(base, "child.pid");
+          const scriptPath = join(base, "entry.ps1");
+          const innerPath = join(base, "inner.ps1");
+          const launchBody = `$p=Start-RecoveryDetachedProcess -FilePath ${psQuote(whoami)} -WorkingDirectory ${psQuote(base)} -StandardOutputPath ${psQuote(outPath)} -StandardErrorPath ${psQuote(errPath)}
+[IO.File]::WriteAllText(${psQuote(pidPath)},[string]$p.Id)`;
+          try {
+            if (mode === "standalone") {
+              writeFileSync(
+                scriptPath,
+                `$ErrorActionPreference='Stop'
+. ${psQuote(recoveryPath)}
+${launchBody}
+`,
+              );
+            } else if (mode === "nested") {
+              writeFileSync(
+                innerPath,
+                `param([string]$PidPath)
+$ErrorActionPreference='Stop'
+. ${psQuote(recoveryPath)}
+[IO.File]::WriteAllText($PidPath,[string](Start-RecoveryDetachedProcess -FilePath ${psQuote(whoami)} -WorkingDirectory ${psQuote(base)} -StandardOutputPath ${psQuote(outPath)} -StandardErrorPath ${psQuote(errPath)}).Id)
+`,
+              );
+              writeFileSync(
+                scriptPath,
+                `$ErrorActionPreference='Stop'
+. ${psQuote(recoveryPath)}
+& ${psQuote(innerPath)} -PidPath ${psQuote(pidPath)}
+`,
+              );
+            } else {
+              writeFileSync(
+                scriptPath,
+                `$ErrorActionPreference='Stop'
+. ${psQuote(recoveryPath)}
+$start={ Start-RecoveryDetachedProcess -FilePath ${psQuote(whoami)} -WorkingDirectory ${psQuote(base)} -StandardOutputPath ${psQuote(outPath)} -StandardErrorPath ${psQuote(errPath)} }.GetNewClosure()
+$p=& $start
+[IO.File]::WriteAllText(${psQuote(pidPath)},[string]$p.Id)
+`,
+              );
+            }
+            const result = spawnSync(
+              shell.path,
+              [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                scriptPath,
+              ],
+              { encoding: "utf8", timeout: 30000, windowsHide: true },
+            );
+            assert.equal(result.error, undefined, String(result.error));
+            assert.equal(
+              result.status,
+              0,
+              `${mode} failed under ${shell.name}: stdout=${result.stdout} stderr=${result.stderr}`,
+            );
+            await waitFor(
+              () =>
+                existsSync(pidPath) &&
+                existsSync(outPath) &&
+                readFileSync(outPath, "utf8").trim().length > 0,
+              10000,
+            );
+            const childPid = Number(readFileSync(pidPath, "utf8").trim());
+            assert.ok(Number.isInteger(childPid) && childPid > 0, `invalid pid ${childPid}`);
+            const output = readFileSync(outPath, "utf8").trim();
+            assert.match(output, /\\/);
+          } finally {
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+            rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+          }
+        });
+      }
+    }
   },
 );
 

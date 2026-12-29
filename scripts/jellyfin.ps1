@@ -15,7 +15,7 @@ Set-Content .runtime/jellyfin/config/network.xml @'
   <EnableIPv6>false</EnableIPv6>
   <EnableUPnP>false</EnableUPnP>
   <AutoDiscovery>false</AutoDiscovery>
-  <LocalNetworkAddresses><string>127.0.0.1</string></LocalNetworkAddresses>
+  <LocalNetworkAddresses><string>127.0.0.1</string><string>192.168.1.108</string></LocalNetworkAddresses>
 </NetworkConfiguration>
 '@
 }
@@ -27,7 +27,7 @@ if(!(Get-NetTCPConnection -LocalPort 18096 -State Listen -ErrorAction SilentlyCo
         if($proc.HasExited){throw 'Startup failed'}
         $ports=Get-NetTCPConnection -State Listen -OwningProcess $proc.Id -ErrorAction SilentlyContinue
         if($ports){
-            if($ports.LocalAddress -ne '127.0.0.1' -or $ports.LocalPort -ne 18096){
+            if($ports | Where-Object { $_.LocalPort -ne 18096 -or $_.LocalAddress -notin @('127.0.0.1','192.168.1.108') }){
                 if((Test-RecoveryRehearsalMode) -and (Test-RecoveryProcessOwnsLivePort -ProcessId $proc.Id -GetListeners ${function:Get-RecoveryNativeListeners})){
                     throw 'Rehearsal mode refuses to stop Jellyfin on a live port'
                 }

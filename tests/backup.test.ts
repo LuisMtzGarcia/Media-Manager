@@ -1,6 +1,18 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
@@ -207,6 +219,14 @@ function Reset-MockEnvironment {
     $global:__restoredArgs=$null
 }
 
+function Get-RecoveryCanonicalPath {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if([string]::IsNullOrWhiteSpace($Path)){throw 'Path is required'}
+    $full=[IO.Path]::GetFullPath($Path)
+    $root=[IO.Path]::GetPathRoot($full)
+    if($full.Length -gt $root.Length){$full=$full.TrimEnd([char[]]@('\\','/'))}
+    return $full
+}
 function Get-BackupUtcNow { return $global:__now }
 function New-BackupIdentifier {
     if($global:__identifiers.Count -gt 0){return [string]$global:__identifiers.Dequeue()}
@@ -1234,4 +1254,145 @@ Write-Output ('RESULT:'+(ConvertTo-Json -InputObject $out -Compress -Depth 5))
   assert.deepEqual(output.errors, []);
   assert.equal(output.libraryExists, true);
   assert.equal(output.cliExists, true);
+});
+
+test("backups resolve shared snapshot runtime and snapshot PostgreSQL data directories without weakening link checks", () => {
+  const base = mkdtempSync(join(tmpdir(), "mm-backup-links-"));
+  const live = join(base, "live with spaces");
+  const snapshot = join(live, ".data", "deploy-838f032");
+  const wrongSnapshot = join(live, ".data", "deploy-wrong");
+  const otherRuntime = join(base, "other runtime");
+  const junctions: string[] = [];
+  const addJunction = (target: string, link: string): void => {
+    symlinkSync(target, link, "junction");
+    junctions.push(link);
+  };
+  try {
+    mkdirSync(join(live, ".runtime", "pg"), { recursive: true });
+    mkdirSync(join(live, ".runtime", "backups"), { recursive: true });
+    mkdirSync(join(otherRuntime, "pg"), { recursive: true });
+    mkdirSync(join(otherRuntime, "backups"), { recursive: true });
+    mkdirSync(snapshot, { recursive: true });
+    mkdirSync(wrongSnapshot, { recursive: true });
+    addJunction(join(live, ".runtime"), join(snapshot, ".runtime"));
+    addJunction(otherRuntime, join(wrongSnapshot, ".runtime"));
+    const realLive = realpathSync.native(live);
+    const expectedBackups = join(realLive, ".runtime", "backups");
+    const script = `${driverPrefix()}
+$live=${psQuote(live)}
+$snapshot=${psQuote(snapshot)}
+$wrongSnapshot=${psQuote(wrongSnapshot)}
+$otherRuntime=${psQuote(otherRuntime)}
+$realLive=(Get-RecoveryCanonicalPath -Path $live)
+$expectedBackups=Join-Path (Join-Path $realLive '.runtime') 'backups'
+function Get-BackupDriveState {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $root=[IO.Path]::GetPathRoot($Path)
+    return [pscustomobject]@{
+        Root=$root
+        Volume=[pscustomobject]@{ DriveLetter=$root.TrimEnd('\\').TrimEnd(':'); DriveType='Fixed'; FileSystem='NTFS'; HealthStatus='Healthy'; UniqueId='volume-synthetic'; Size=[int64]100000000000; SizeRemaining=[int64]90000000000 }
+        Disk=[pscustomobject]@{ BusType='NVMe'; MediaType='SSD'; SerialNumber='disk-synthetic'; HealthStatus='Healthy' }
+    }
+}
+$global:__actualData=Join-Path (Join-Path $realLive '.runtime') 'pg'
+function Invoke-BackupTool {
+    param(
+        [Parameter(Mandatory=$true)][string]$RepositoryRoot,
+        [Parameter(Mandatory=$true)][string]$Tool,
+        [Parameter(Mandatory=$true)][string[]]$Arguments,
+        [Parameter(Mandatory=$true)][string]$Password,
+        [int]$TimeoutMilliseconds=60000,
+        [AllowNull()][System.IO.Stream]$InputStream=$null,
+        [AllowNull()][System.IO.Stream]$OutputStream=$null
+    )
+    if($Tool -eq 'psql'){
+        $sql=''
+        for($index=0;$index -lt $Arguments.Length;$index++){
+            if($Arguments[$index] -eq '-c' -and ($index+1) -lt $Arguments.Length){$sql=[string]$Arguments[$index+1]}
+        }
+        if($sql -match 'inet_server_addr'){return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut=('postgres|manager|127.0.0.1|15432|'+$global:__actualData+'|false');StdErr=''} }
+        if($sql -match 'pg_database_size'){return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut='1048576';StdErr=''} }
+        if($sql -match 'SELECT tablename FROM pg_tables'){return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut=('migrations'+[char]10+'items');StdErr=''} }
+        if($sql -match 'migrations" AS t'){return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut='2|11111111111111111111111111111111';StdErr=''} }
+        if($sql -match 'items" AS t'){return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut='1|33333333333333333333333333333333';StdErr=''} }
+        return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut='';StdErr=''}
+    }
+    if($Tool -eq 'pg_dump'){
+        $bytes=[Text.Encoding]::UTF8.GetBytes('PGDMP synthetic backup payload')
+        $OutputStream.Write($bytes,0,$bytes.Length)
+        $OutputStream.Flush()
+        return [pscustomobject]@{ExitCode=0;TimedOut=$false;StdOut='';StdErr=''}
+    }
+    return [pscustomobject]@{ExitCode=1;TimedOut=$false;StdOut='';StdErr='unexpected tool'}
+}
+$out=[ordered]@{}
+$destSnapshot=Assert-BackupDestination -RepositoryRoot $snapshot
+$out.snapshotBackupRoot=[string]$destSnapshot.BackupRoot
+$out.expectedBackups=$expectedBackups
+$destLive=Assert-BackupDestination -RepositoryRoot $live
+$out.liveBackupRoot=[string]$destLive.BackupRoot
+$global:__actualData=Join-Path $snapshot '.runtime\\pg'
+$out.identityOldSnapshotData=$null
+try{ $id=Assert-BackupServerIdentity -RepositoryRoot $live -Database 'postgres' -Password 'x'; $out.identityOldSnapshotData=[string]$id.DataDirectory }catch{ $out.identityOldSnapshotData='ERR:'+[string]$_.Exception.Message }
+$out.identitySnapshot=$null
+try{ $id=Assert-BackupServerIdentity -RepositoryRoot $snapshot -Database 'postgres' -Password 'x'; $out.identitySnapshot=[string]$id.DataDirectory }catch{ $out.identitySnapshot='ERR:'+[string]$_.Exception.Message }
+$global:__actualData=Join-Path $otherRuntime 'pg'
+$out.identityWrongData=$null
+try{ $null=Assert-BackupServerIdentity -RepositoryRoot $live -Database 'postgres' -Password 'x'; $out.identityWrongData='ACCEPTED' }catch{ $out.identityWrongData=[string]$_.Exception.Message }
+$global:__actualData=Join-Path $otherRuntime 'missing-pg'
+$out.identityMissingData=$null
+try{ $null=Assert-BackupServerIdentity -RepositoryRoot $live -Database 'postgres' -Password 'x'; $out.identityMissingData='ACCEPTED' }catch{ $out.identityMissingData=[string]$_.Exception.Message }
+$out.wrongJunction=$null
+try{ $null=Assert-BackupDestination -RepositoryRoot $wrongSnapshot; $out.wrongJunction='ACCEPTED' }catch{ $out.wrongJunction=[string]$_.Exception.Message }
+$global:__actualData=Join-Path $snapshot '.runtime\\pg'
+$summary=$null
+$createError=$null
+try{ $summary=Invoke-BackupCreate -RepositoryRoot $snapshot -Environment @{PGPASSWORD='x'} }catch{ $createError=[string]$_.Exception.Message }
+$out.createError=$createError
+$out.dumpPath=if($null -ne $summary){[string]$summary.DumpPath}else{$null}
+$out.manifestPath=if($null -ne $summary){[string]$summary.ManifestPath}else{$null}
+$out.realBackupFiles=if($null -ne $summary){@(Get-ChildItem -LiteralPath $expectedBackups -File | ForEach-Object { $_.Name } | Sort-Object)}else{@()}
+$manifestText=if($null -ne $summary){[IO.File]::ReadAllText([string]$summary.ManifestPath)}else{''}
+$out.manifestDataDir=if($manifestText.Length -gt 0){[string](ConvertFrom-Json $manifestText).source.dataDirectory}else{$null}
+Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 8))
+`;
+    const result = JSON.parse(runPowerShell(script)) as {
+      snapshotBackupRoot: string;
+      expectedBackups: string;
+      liveBackupRoot: string;
+      identityOldSnapshotData: string;
+      identitySnapshot: string;
+      identityWrongData: string;
+      identityMissingData: string;
+      wrongJunction: string;
+      createError: string | null;
+      dumpPath: string | null;
+      manifestPath: string | null;
+      realBackupFiles: string[];
+      manifestDataDir: string | null;
+    };
+    const expectedBackupsReal = join(realLive, ".runtime", "backups");
+    assert.equal(result.snapshotBackupRoot.toLowerCase(), expectedBackupsReal.toLowerCase());
+    assert.equal(result.liveBackupRoot.toLowerCase(), expectedBackupsReal.toLowerCase());
+    assert.equal(result.identityOldSnapshotData.toLowerCase(), join(realLive, ".runtime", "pg").toLowerCase());
+    assert.equal(result.identitySnapshot.toLowerCase(), join(realLive, ".runtime", "pg").toLowerCase());
+    assert.match(result.identityWrongData, /data directory/);
+    assert.match(result.identityMissingData, /data directory/);
+    assert.match(result.wrongJunction, /Runtime directory unavailable or unsafe/);
+    assert.equal(result.createError, null);
+    assert.ok(result.dumpPath?.toLowerCase().startsWith(expectedBackupsReal.toLowerCase()));
+    assert.ok(result.manifestPath?.toLowerCase().startsWith(expectedBackupsReal.toLowerCase()));
+    assert.equal(result.manifestDataDir?.toLowerCase(), join(realLive, ".runtime", "pg").toLowerCase());
+    assert.equal(result.realBackupFiles.length, 2);
+    assert.deepEqual(readdirSync(expectedBackups).sort(), result.realBackupFiles);
+  } finally {
+    for (const path of [...junctions].reverse()) {
+      try {
+        if (existsSync(path) && lstatSync(path).isSymbolicLink()) rmdirSync(path);
+      } catch {}
+    }
+    try {
+      rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {}
+  }
 });

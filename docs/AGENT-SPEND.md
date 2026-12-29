@@ -1,6 +1,6 @@
 # Media Manager agent spend experiment
 
-**Owner** Project lead. **Start** December 22, 2026, Mexico City time. Review after three active funded days, then again after seven. Count days only when real project work runs. Record idle days and credit outages separately. Never spend credits to fill a sample.
+**Owner** Project lead. **Start** December 22, 2026, Mexico City time.
 
 ## Baseline saved before rollout
 
@@ -31,22 +31,6 @@ python scripts/agent-spend.py
 ```
 
 The script reads only aggregate OpenCode session metadata for the main checkout and T3 worktrees. Snapshots stay under ignored .runtime/agent-spend on this machine. It refuses duplicate labels. Deltas include resumed sessions. Session count is net new sessions, not tasks. Check for spend between close and next opening, include it once in the period total. Investigate deleted sessions, model changes, pricing changes or counter resets before drawing conclusions. If a baseline file is lost, use a new opening snapshot and keep periods separate.
-
-## Scorecard
-
-Record one row per active day. Count each accepted user outcome once, including all its retries and reviews in spend. Track task mix by investigation, small change, feature and complex work. Mark unfinished work carried forward. Record any extra Astra usage separately to catch cost shifting.
-
-| Day | USD / Pro USD | Cache reads / reasoning | Accepted outcomes by type | Rework / regressions | Hours and notes |
-|---|---|---|---|---|---|
-| 1 | | | | | |
-| 2 | | | | | |
-| 3 | | | | | |
-| 4-7 (add rows) | | | | | |
-
-1. Divide total spend by active days. Compute estimated savings as 100 x (1 - daily spend / 4.3157). Repeat with Flash spend alone against 2.2412. Show both results and the $1.50 daily target.
-2. Divide all spend by accepted outcomes. If none completed, report pending. Compare days 1-3 with days 4-7 for similar task types. Compare cache reads and reasoning per accepted outcome. For comparable historical outcomes, reconstruct counts from accepted work records before claiming a per-task improvement.
-3. Check quality and throughput. Record failed acceptance, reopened bugs, missed checks and rollbacks. A lower bill with fewer comparable outcomes or more regressions is inconclusive. If workload differs, extend the trial.
-4. At day 3 flag overspend and long contexts. At day 7 keep defaults if costs fall with comparable output and quality. Treat 50-70% savings as a hypothesis. If savings come only from avoiding Pro, say so. If quality falls, restore focused verification first. Adjust one rule at a time and repeat.
 
 ## Recovery checkpoint
 

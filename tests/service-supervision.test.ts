@@ -2912,12 +2912,19 @@ test("real layout fixture aligns sign-in startup and supervisor on pinned snapsh
       "[Preferences]\n",
     );
     writeFileSync(join(fixture.repo, ".runtime", "qbittorrent", "password"), "fixture-secret-not-real\n");
+    const oldSnapshot = join(fixture.repo, ".data", "deploy-838f032");
+    mkdirSync(oldSnapshot, { recursive: true });
+    symlinkSync(join(fixture.repo, ".runtime"), join(oldSnapshot, ".runtime"), "junction");
+    fixture.junctions.push(join(oldSnapshot, ".runtime"));
+    symlinkSync(join(fixture.repo, ".tools"), join(oldSnapshot, ".tools"), "junction");
+    fixture.junctions.push(join(oldSnapshot, ".tools"));
 
     const unattendedPath = resolve(projectRoot, "scripts/unattended-startup.ps1");
     const probe = `${driverPrefix()}
 . ${psQuote(unattendedPath)}
 $repo=${psQuote(fixture.repo)}
 $deploy=${psQuote(fixture.deploy)}
+$oldSnapshot=${psQuote(oldSnapshot)}
 $canonicalRepo=Get-RecoveryCanonicalPath -Path $repo
 $canonicalDeploy=Get-RecoveryCanonicalPath -Path $deploy
 $canonicalRuntime=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.runtime')
@@ -2946,7 +2953,9 @@ $runtimeRoot=Get-RecoveryVerifiedRuntimeRoot -RepositoryRoot $canonicalDeploy
 $prowlarrFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'indexer'
 $qbitFolder=Get-RecoveryVerifiedRuntimeChildPath -RuntimeRoot $runtimeRoot -RelativePath 'qbittorrent'
 $prowlarrExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\Prowlarr\\Prowlarr.Console.exe')
-$prowlarrProcess=[pscustomobject]@{ Id=701; Path=$prowlarrExe; CommandLine=('"'+$prowlarrExe+'" -nobrowser -data="'+$prowlarrFolder+'"') }
+$oldProwlarrExe=Join-Path $oldSnapshot '.tools\\Prowlarr\\Prowlarr.Console.exe'
+$oldProwlarrFolder=Join-Path $oldSnapshot '.runtime\\indexer'
+$prowlarrProcess=[pscustomobject]@{ Id=701; Path=$oldProwlarrExe; CommandLine=('"'+$oldProwlarrExe+'" -nobrowser -data="'+$oldProwlarrFolder+'"') }
 [IO.File]::WriteAllText((Join-Path $prowlarrFolder 'profile.pid'),'701'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $prowlarrAdapters=@{
   GetListeners={ param($port) if([int]$port -eq 9696){ return @([pscustomobject]@{ LocalAddress='127.0.0.1'; LocalPort=9696; OwningProcess=701 }) }; return @() }.GetNewClosure()
@@ -2958,7 +2967,9 @@ $prowlarrAdapters=@{
 }
 $prowlarrResult=Invoke-RecoveryProwlarrDependency -RepositoryRoot $canonicalDeploy -Adapters $prowlarrAdapters
 $qbitExe=Get-RecoveryCanonicalPath -Path (Join-Path $repo '.tools\\qbittorrent.exe')
-$qbitProcess=[pscustomobject]@{ Id=702; Path=$qbitExe; CommandLine=('"'+$qbitExe+'" --profile="'+$qbitFolder+'" --no-splash --confirm-legal-notice') }
+$oldQbitExe=Join-Path $oldSnapshot '.tools\\qbittorrent.exe'
+$oldQbitFolder=Join-Path $oldSnapshot '.runtime\\qbittorrent'
+$qbitProcess=[pscustomobject]@{ Id=702; Path=$oldQbitExe; CommandLine=('"'+$oldQbitExe+'" --profile="'+$oldQbitFolder+'" --no-splash --confirm-legal-notice') }
 [IO.File]::WriteAllText((Join-Path $qbitFolder 'qbittorrent.pid'),'702'+[Environment]::NewLine+'2026-01-01T00:00:00.0000000Z'+[Environment]::NewLine)
 $qbitAdapters=@{
   ResolveQbittorrentExecutable={ return $qbitExe }.GetNewClosure()
@@ -4132,4 +4143,57 @@ throw
   }
   assert.deepEqual(survivors, [], `test processes survived cleanup: ${JSON.stringify(survivors)}`);
   if (failure) throw failure;
+});
+
+test("root mm.ps1 hands over to the pinned snapshot mm.ps1 with arguments, piped input and exit code", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    copyFileSync(join(projectRoot, "mm.ps1"), join(fixture.repo, "mm.ps1"));
+    copyFileSync(join(projectRoot, "scripts", "env.ps1"), join(fixture.repo, "scripts", "env.ps1"));
+    copyFileSync(join(projectRoot, "scripts", "env.ps1"), join(fixture.deploy, "scripts", "env.ps1"));
+    const fakeSnapshotMm = `$ErrorActionPreference='Stop'
+$stdin=''
+if($MyInvocation.ExpectingInput){$stdin=((@($input)) -join "\`n")}
+$out=[ordered]@{ args=@($args | ForEach-Object { [string]$_ }); stdin=$stdin }
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Write-Output ('CHILD:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $out -Compress))))
+exit 7
+`;
+    writeFileSync(join(fixture.deploy, "mm.ps1"), fakeSnapshotMm);
+    const pin = `${driverPrefix()}
+$deploy=${psQuote(fixture.deploy)}
+$null=Register-ServiceSupervisionDeployment -DeploymentRoot (Get-RecoveryCanonicalPath -Path $deploy)
+Write-Output ('RESULT:' + (ConvertTo-Json @{ ok=$true } -Compress))
+`;
+    JSON.parse(runPowerShell(pin));
+    const args = ["say", "caf\u00e9 \"quoted\" 'single'", "line two"];
+    const result = spawnSync(
+      shell,
+      ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(fixture.repo, "mm.ps1"), ...args],
+      { encoding: "utf8", input: "piped caf\u00e9\nsecond line\n", timeout: 60000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 7, `stdout=${result.stdout} stderr=${result.stderr}`);
+    const marker = result.stdout.split(/\r?\n/).find((line) => line.startsWith("CHILD:"));
+    assert.ok(marker, `Missing CHILD marker. stdout=${result.stdout} stderr=${result.stderr}`);
+    const payload = JSON.parse(Buffer.from(marker.slice("CHILD:".length), "base64").toString("utf8")) as {
+      args: string[];
+      stdin: string;
+    };
+    assert.deepEqual(payload.args, args);
+    assert.equal(payload.stdin.replace(/\r\n/g, "\n"), "piped caf\u00e9\nsecond line");
+
+    copyFileSync(join(projectRoot, "mm.ps1"), join(fixture.deploy, "mm.ps1"));
+    const direct = spawnSync(
+      shell,
+      ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(fixture.deploy, "mm.ps1"), "diag", "health"],
+      { encoding: "utf8", timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(direct.error, undefined);
+    assert.notEqual(direct.status, 0);
+    assert.match(`${direct.stdout}\n${direct.stderr}`, /node\.exe|Run scripts\/start\.ps1 first/);
+    assert.doesNotMatch(`${direct.stdout}\n${direct.stderr}`, /CHILD:/);
+  } finally {
+    fixture.cleanup();
+  }
 });

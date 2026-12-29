@@ -1,7 +1,7 @@
 # Deployment runbook for this PC
 
 This is the exact, owner-approved runbook for updating the live Media Manager
-installation on `DESKTOP-J9JA7C3` from `deploy-bd5a272` to a new snapshot
+installation on `DESKTOP-J9JA7C3` from `deploy-2f1b209` to a new snapshot
 `deploy-<shortsha>` without touching media, Plex, or the shared data services.
 
 **Nothing in this runbook was executed against the live system while it was
@@ -13,24 +13,21 @@ deployment.
 ## Current state observed read-only (2026-12-28)
 
 - Live root: `C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager` (`$Live`).
-- Running API and worker: `$Live\.data\deploy-bd5a272\dist\apps\manager\main.js api|worker`.
+- Running API and worker: `$Live\.data\deploy-2f1b209\dist\apps\manager\main.js api|worker`.
 - Running Komga relay: `$Live\scripts\komga-relay.mjs` (bundled Node).
 - Sign-in task `MediaManager.UnattendedStartup`: `Ready`, last run 2026-12-21
   result `0`, action runs `$Live\scripts\unattended-startup.ps1 -Run ...
   -IncludeKomgaRelay`, principal `Luis Martinez`, `Interactive`, `Limited`.
 - Periodic supervision task `MediaManager.ServiceSupervision`: **absent**.
 - Deployment manifest / supervisor pin in `$Live\.runtime`: **absent**.
-- `deploy-bd5a272` has regular `scripts`, `dist`, `migrations`, `node_modules`;
+- `deploy-2f1b209` has regular `scripts`, `dist`, `migrations`, `node_modules`;
   `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
   `$Live\.env`.
-- This candidate adds only additive migrations: `0118_comic_intake.sql`,
-  `0119_comic_intake_auto.sql`, `0120_post_transfer_backoff.sql`,
-  `0121_telegram_outbox_lease.sql`, `0123_discovery_budget_progress.sql`,
-  `0125_actor_display.sql`, `0126_telegram_state.sql`,
-  `0127_restart_basis_and_item_notices.sql`, `0128_web_chat.sql`,
-  `0129_book_feed_budget.sql` and `0130_import_moves.sql`. It does not include
-  `0122` or `0124`. Rollback target is `bd5a272`. Re-check the candidate diff
-  before deploying.
+- The live snapshot already has additive migrations through
+  `0129_book_feed_budget.sql` (36 rows; it does not include `0122` or `0124`).
+  This candidate adds only additive `0128_web_chat.sql` and
+  `0130_import_moves.sql` (38 rows total). Rollback target is `deploy-2f1b209`.
+  Re-check the candidate diff before deploying.
 
 ## Variables and safety rules
 
@@ -38,7 +35,7 @@ Run every command in PowerShell 7 (`$Pwsh`). Set these variables once per shell:
 
 ```powershell
 $Live = 'C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager'
-$OldDeploy = Join-Path $Live '.data\deploy-bd5a272'
+$OldDeploy = Join-Path $Live '.data\deploy-2f1b209'
 $CandidateWorktree = 'C:\path\to\candidate\worktree'   # set to the tested candidate checkout
 $CandidateSha = (git -C $CandidateWorktree rev-parse HEAD).Trim()
 $Short = $CandidateSha.Substring(0,7)
@@ -66,7 +63,7 @@ Safety rules:
 - Do not push, merge, or deploy from this document; the deployment worker runs
   the approved steps.
 - Run one heavy command at a time; other workers may be testing on this PC.
-- Keep the old snapshot `deploy-bd5a272` intact until the owner accepts the new
+- Keep the old snapshot `deploy-2f1b209` intact until the owner accepts the new
   deployment.
 
 ## Start paths and settings (names only)
@@ -111,22 +108,15 @@ The current live worker was started by `reload-838f032.ps1` with only
 ```powershell
 git -C $CandidateWorktree status --porcelain
 git -C $CandidateWorktree rev-parse HEAD
-git -C $CandidateWorktree merge-base --is-ancestor bd5a272 HEAD; $LASTEXITCODE
-git -C $CandidateWorktree diff --name-status bd5a272 $CandidateSha -- migrations/
+git -C $CandidateWorktree merge-base --is-ancestor 2f1b209 HEAD; $LASTEXITCODE
+git -C $CandidateWorktree diff --name-status 2f1b209 $CandidateSha -- migrations/
 ```
 
 Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
 `0`; migrations diff shows only additive files:
-`A migrations/0119_comic_intake_auto.sql`,
-`A migrations/0121_telegram_outbox_lease.sql`,
-`A migrations/0123_discovery_budget_progress.sql`,
-`A migrations/0125_actor_display.sql`,
-`A migrations/0126_telegram_state.sql` and
-`A migrations/0127_restart_basis_and_item_notices.sql`,
-`A migrations/0128_web_chat.sql`,
-`A migrations/0129_book_feed_budget.sql` and
-`A migrations/0130_import_moves.sql` (the live snapshot
-already has `0118` and `0120`). If any existing migration is modified or
+`A migrations/0128_web_chat.sql` and
+`A migrations/0130_import_moves.sql` (the live snapshot already has
+`0118` through `0129` except `0122` and `0124`). If any existing migration is modified or
 deleted, stop and reassess rollback before continuing.
 
 ```powershell
@@ -250,7 +240,7 @@ $record | ConvertTo-Json -Depth 6
 Expected: `oldDeployExists: true`; sign-in task `Ready`, bundled `pwsh.exe`,
 arguments include `-IncludeKomgaRelay`, `Interactive`, `Limited`; supervisor
 task `null` (current state); API/worker command lines point at
-`deploy-bd5a272`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
+`deploy-2f1b209`; relay points at `$Live\scripts\komga-relay.mjs`. Today the
 sign-in task resolves the live root because no snapshot is pinned; after this
 runbook it resolves the newest pinned snapshot. Record the baseline counts:
 
@@ -285,12 +275,11 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (29 rows, max migration `0120_post_transfer_backoff.sql` before cutover).
-The second update takes it to 36 rows (max `0129_book_feed_budget.sql`), the
-third update to 37 rows (max `0130_import_moves.sql`), and this fourth update
-to 38 rows (max `0130_import_moves.sql`, adding `0128_web_chat.sql` after
-`0130`). The Prowlarr baseline file records only timestamps/counts, never the
-key. Keep these files for the after-cutover comparison.
+schema (36 rows, max migration `0129_book_feed_budget.sql` before cutover;
+after this candidate it is 38 rows, max `0130_import_moves.sql`, adding
+`0128_web_chat.sql` after `0130`). The Prowlarr baseline file records only
+timestamps/counts, never the key. Keep these files for the after-cutover
+comparison.
 
 ### 2.2 PostgreSQL dump and restore verification
 
@@ -316,6 +305,13 @@ verification exits `0` with `"Verified":true` and `"Cleaned":true`; it creates
 and drops a disposable `mm_restore_verify_<32hex>` database and never restores
 into `postgres`. If either command fails, stop; do not cut over. Keep the dump
 out of Git and copy it privately off-host if desired `[OWNER]`.
+Backup and restore verification may be run from `$Live` or from a snapshot
+root whose `.runtime` junction resolves to `$Live\.runtime`; the PostgreSQL
+`data_directory` may report either the live path or an older snapshot's
+junction path because both resolve to the same real `.runtime\pg`. The scripts
+resolve paths to their real targets before comparing, still refuse a `.runtime`
+link that leads anywhere other than `$Live\.runtime` (or is missing/unresolvable),
+and write only under the real `$Live\.runtime\backups\`.
 
 ## 3. Migration rehearsal on a disposable copy `[OWNER]`
 
@@ -383,10 +379,7 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 ```
 
 Expected: only the candidate's new migrations apply
-(`0119_comic_intake_auto.sql`, `0121_telegram_outbox_lease.sql`,
-`0123_discovery_budget_progress.sql`, `0125_actor_display.sql`,
-`0126_telegram_state.sql`, `0127_restart_basis_and_item_notices.sql`,
-`0128_web_chat.sql`, `0129_book_feed_budget.sql` and `0130_import_moves.sql`);
+(`0128_web_chat.sql` and `0130_import_moves.sql`);
 max migration becomes `0130_import_moves.sql`; the new table
 names are non-null; and the new columns/indexes are present. Run the migration
 loop a second time: every row must be skipped and the command must exit `0`
@@ -394,10 +387,10 @@ loop a second time: every row must be skipped and the command must exit `0`
 applies any missing row, so a lower-numbered migration added after a higher one
 is applied on the next run; higher numbers apply normally. Migrations need not
 all ship together or be renumbered unless a migration's SQL depends on a
-higher-numbered migration having run first. **Old `bd5a272` compatibility:**
+higher-numbered migration having run first. **Old `2f1b209` compatibility:**
 yes for all additive migrations through `0130` (including `0128`); old `State.migrate()` ignores
 extra rows in `migrations` and old queries name explicit columns and never
-reference the new tables or columns. In the rehearsal both old `bd5a272` and
+reference the new tables or columns. In the rehearsal both old `2f1b209` and
 old `838f032` were run against a restored copy in a disposable cluster with an
 isolated preload retargeting the private port (`migrate` returned `Ready`,
 normal reads/writes succeeded). Do not run old code against the live database.
@@ -577,8 +570,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
-pre-cutover count + `$NewMigrationCount` (29 + 9 = 38 from the live snapshot,
-or 37 + 1 = 38 if the second and third updates already shipped) and max name is
+pre-cutover count + `$NewMigrationCount` (36 + 2 = 38 from the live snapshot,
+or 37 + 1 = 38 if the third update already shipped) and max name is
 `$ExpectedMaxMigration` (`0130_import_moves.sql`). `State.migrate` runs
 in one transaction, so a failure rolls back the migration; stop and roll back
 to old API/worker (section 7) without a database restore. `migrate` does not
@@ -612,7 +605,12 @@ komga-relay=Adopted, api=Probation (PID <new>), worker=Probation (PID <new>)`
 (relay appears only when opted in; live sign-in task has `-IncludeKomgaRelay`).
 `-Run` calls `Set-ServiceSupervisionProviderEnvironment` before starting
 dependencies/services, so the new worker inherits `PROWLARR_KEY` from
-`.runtime\indexer\config.xml`; never substitute a direct `node` launch. If any
+`.runtime\indexer\config.xml`; never substitute a direct `node` launch.
+Prowlarr and qBittorrent processes started from an older snapshot are adopted
+when their executable and command-line profile/data paths resolve to the same
+real files as the new snapshot's `.tools` and `.runtime` targets (path tokens
+are compared by fully resolved real path, not text); a different, missing or
+unresolvable profile/data folder is still refused. If any
 dependency is not `Adopted` or API/worker is not `Probation`, inspect
 `.runtime\service-supervision.log` and `.runtime\service-supervision.json` and
 roll back using 7.0/7.1 (including `-StopManaged` to clear cooldown state so
@@ -639,9 +637,13 @@ Pass condition: exit `0`; API returns `401` without a token on
 `/v1/diagnostics`, and the recorded API/worker PIDs are alive. Then run section
 6 checks. The sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
+Running `.\mm.ps1` from `$Live` now hands over to the pinned snapshot's
+`mm.ps1`, forwarding arguments, piped input and the exit code; running it from
+inside that snapshot does not hand over again. Use the live root as usual even
+when the live `node_modules` is incomplete.
 
-**PID record compatibility on the first deploy from `bd5a272`.** Old
-`bd5a272` PID files contain only the PID number. New verified stop paths that
+**PID record compatibility on the first deploy from `2f1b209`.** Old
+`2f1b209` PID files contain only the PID number. New verified stop paths that
 require a recorded start time (`infra.ps1 -Stop` for Memurai,
 `komga-relay.ps1 -Stop`, `-Transition`, and `Stop-RecoveryService` callers)
 refuse a bare-number PID file with `recorded start time is missing or
@@ -711,8 +713,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 
 Expected: max migration `$ExpectedMaxMigration`
 (`0130_import_moves.sql`); count = before + `$NewMigrationCount`
-(29 + 9 = 38 from the live snapshot, or 37 + 1 = 38 after the second and third
-updates); new tables non-null. Verify the `0120` columns and index
+(36 + 2 = 38 from the live snapshot, or 37 + 1 = 38 after the third update);
+new tables non-null. Verify the `0120` columns and index
 too:
 
 ```powershell
@@ -757,8 +759,8 @@ queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
 `titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
-`telegram_outbox` must be equal or greater; `migrations` must be before + 9
-(29 -> 38 from the live snapshot; stage counts are second 36, third 37, fourth
+`telegram_outbox` must be equal or greater; `migrations` must be before + 2
+(36 -> 38 from the live snapshot; stage counts are second 36, third 37, fourth
 38). Any monitor loss is a rollback trigger.
 
 Held post-transfer rows from before the upgrade have `next_attempt_at` null and
@@ -880,7 +882,7 @@ even when the new start failed before launching anything. After
 `-StopManaged`, run `-CheckStart -DeploymentRoot $OldDeploy` (read-only) and
 require `Service supervision start check: Ready` before `-Run`.
 
-### 7.1 Code rollback to `deploy-bd5a272` (no database restore; 0122 needs 7.1.1)
+### 7.1 Code rollback to `deploy-2f1b209` (no database restore; 0122 needs 7.1.1)
 
 Use `$Supervisor` (the new snapshot's script) for every step: the live root
 script lacks `-StopManaged` and cannot update a task owned by another snapshot.
@@ -892,7 +894,7 @@ to `$OldDeploy` with `-Install -DeploymentRoot $OldDeploy` or remove it with
 required rollback below does not depend on it.
 
 ```powershell
-& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to bd5a272"
+& $Pwsh -NoLogo -NoProfile -File $Supervisor -Pause -DeploymentRoot $NewDeploy -PauseReason "rollback to 2f1b209"
 ```
 Pass condition: exit `0` and output `Service supervision pause: Paused` or
 `AlreadyPaused`.
@@ -957,7 +959,7 @@ if($LASTEXITCODE -ne 0){ throw 'Rollback marker SQL failed' }
 Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 Pass condition: exit `0`. This neutralizes new `OWNER_PAUSED`/`APP_STOPPED`
-active steps so old `bd5a272` cannot restart a stopped torrent, and returns
+active steps so old `2f1b209` cannot restart a stopped torrent, and returns
 `processing` searches to `searching` so old `due()` processes them.
 
 ```powershell
@@ -968,7 +970,7 @@ Pass condition: exit `0` with dependencies `Adopted` and old api/worker
 `-DeploymentRoot $OldDeploy`, so it loads `PROWLARR_KEY` from the shared
 `.runtime\indexer\config.xml` before starting the old worker.
 
-**PID record format after rollback.** Old `bd5a272` scripts read the new
+**PID record format after rollback.** Old `2f1b209` scripts read the new
 two-line PID files as invalid. After the rollback `-Run` above (which uses the
 new supervisor and writes two-line PID files), run the old snapshot's
 `scripts\start.ps1` once. Alternatively run old
@@ -985,7 +987,7 @@ Pass condition: exit `0` and prints `$OldDeploy`. Then verify health with the
 bounded wait in 5.5 and section 6.1, migration max (for this candidate
 `0130_import_moves.sql`; after 7.1.1 it is the highest
 remaining applied migration, not `0122`), counts/monitors intact, no new
-errors, and the Prowlarr check in 6.4. Old `bd5a272` code runs against additive
+errors, and the Prowlarr check in 6.4. Old `2f1b209` code runs against additive
 migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0128`, `0129`, `0130`)
 because old `State.migrate()` ignores extra rows/columns and old queries name
 explicit columns; do not drop the new tables, columns or index. No database
@@ -1041,7 +1043,7 @@ touches media, requests, follows or monitors.
 
 ### 7.1.3 Rollback after import moves (0130)
 
-Old `bd5a272` ignores `import_moves` and `moved_to` and expects a
+Old `2f1b209` ignores `import_moves` and `moved_to` and expects a
 pre-publication source in `Downloads/Complete`; a moved-but-unpublished item
 therefore fails with `ENOENT`. Before starting old code, stop the new API/worker
 (7.1) and drain or finish moves first. Check for any still-open intents:
@@ -1102,7 +1104,7 @@ change is reverted with the exact rollback SQL in 7.1.1 (`0122`). It **is**
 needed only if:
 
 - a candidate migration modified or deleted existing tables/columns or corrupted
-  existing data (check `git diff bd5a272 <candidate> -- migrations/`);
+  existing data (check `git diff 2f1b209 <candidate> -- migrations/`);
 - new code wrote bad data into existing tables, or the owner chooses to discard
   all data written since the backup;
 - a migration failed and left the schema inconsistent (verify with `psql`; the
@@ -1115,7 +1117,10 @@ API/worker are stopped; this leaves media and Plex untouched). Follow
 current `.runtime\pg` cluster privately, create a fresh cluster, restore the
 verified dump with `pg_restore -w --exit-on-error --single-transaction
 --no-owner --no-privileges -h 127.0.0.1 -p 15432 -U manager -d <fresh-database>
-<dump-file>`, verify the inventory against the manifest, cut over, then start
+<dump-file>` (backup verification may be run from `$Live` or the pinned
+snapshot root; only a `.runtime` junction resolving to `$Live\.runtime` is
+accepted, and backups are written only into the real `.runtime\backups`),
+verify the inventory against the manifest, cut over, then start
 with `.\scripts\start.ps1` (or `$Supervisor -Run`; both load `PROWLARR_KEY` from
 `.runtime\indexer\config.xml`; never start API/worker with `node` directly or
 with `.runtime\reload-*.ps1`) and check `.\mm.ps1 diag health`. **Data written

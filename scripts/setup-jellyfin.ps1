@@ -7,7 +7,7 @@ Assert-RecoveryRehearsalUnsupported -Script 'setup-jellyfin.ps1' -Reason 'it use
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $jellyfinPath=Join-Path $PWD '.tools\jellyfin\jellyfin.exe'
 if(!(Test-Path -LiteralPath $jellyfinPath -PathType Leaf)){throw 'Unexpected server'}
-$jellyfinPath=(Resolve-Path -LiteralPath $jellyfinPath).Path
+$jellyfinPath=Get-RecoveryCanonicalPathOrFull $jellyfinPath
 try{
     $null=Assert-RecoveryServiceListener -Name 'Jellyfin' -Port 18096 -PidFile (Join-Path $PWD '.runtime\jellyfin.pid') -ExpectedPath $jellyfinPath -RequiredTokens @('--datadir','--configdir','--nonetchange')
 }catch{throw 'Unexpected server'}
