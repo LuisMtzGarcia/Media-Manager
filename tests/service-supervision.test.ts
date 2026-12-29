@@ -4144,3 +4144,56 @@ throw
   assert.deepEqual(survivors, [], `test processes survived cleanup: ${JSON.stringify(survivors)}`);
   if (failure) throw failure;
 });
+
+test("root mm.ps1 hands over to the pinned snapshot mm.ps1 with arguments, piped input and exit code", () => {
+  const fixture = createDisposableRepo("", false);
+  try {
+    copyFileSync(join(projectRoot, "mm.ps1"), join(fixture.repo, "mm.ps1"));
+    copyFileSync(join(projectRoot, "scripts", "env.ps1"), join(fixture.repo, "scripts", "env.ps1"));
+    copyFileSync(join(projectRoot, "scripts", "env.ps1"), join(fixture.deploy, "scripts", "env.ps1"));
+    const fakeSnapshotMm = `$ErrorActionPreference='Stop'
+$stdin=''
+if($MyInvocation.ExpectingInput){$stdin=((@($input)) -join "\`n")}
+$out=[ordered]@{ args=@($args | ForEach-Object { [string]$_ }); stdin=$stdin }
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+Write-Output ('CHILD:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $out -Compress))))
+exit 7
+`;
+    writeFileSync(join(fixture.deploy, "mm.ps1"), fakeSnapshotMm);
+    const pin = `${driverPrefix()}
+$deploy=${psQuote(fixture.deploy)}
+$null=Register-ServiceSupervisionDeployment -DeploymentRoot (Get-RecoveryCanonicalPath -Path $deploy)
+Write-Output ('RESULT:' + (ConvertTo-Json @{ ok=$true } -Compress))
+`;
+    JSON.parse(runPowerShell(pin));
+    const args = ["say", "caf\u00e9 \"quoted\" 'single'", "line two"];
+    const result = spawnSync(
+      shell,
+      ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(fixture.repo, "mm.ps1"), ...args],
+      { encoding: "utf8", input: "piped caf\u00e9\nsecond line\n", timeout: 60000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 7, `stdout=${result.stdout} stderr=${result.stderr}`);
+    const marker = result.stdout.split(/\r?\n/).find((line) => line.startsWith("CHILD:"));
+    assert.ok(marker, `Missing CHILD marker. stdout=${result.stdout} stderr=${result.stderr}`);
+    const payload = JSON.parse(Buffer.from(marker.slice("CHILD:".length), "base64").toString("utf8")) as {
+      args: string[];
+      stdin: string;
+    };
+    assert.deepEqual(payload.args, args);
+    assert.equal(payload.stdin.replace(/\r\n/g, "\n"), "piped caf\u00e9\nsecond line");
+
+    copyFileSync(join(projectRoot, "mm.ps1"), join(fixture.deploy, "mm.ps1"));
+    const direct = spawnSync(
+      shell,
+      ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(fixture.deploy, "mm.ps1"), "diag", "health"],
+      { encoding: "utf8", timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(direct.error, undefined);
+    assert.notEqual(direct.status, 0);
+    assert.match(`${direct.stdout}\n${direct.stderr}`, /node\.exe|Run scripts\/start\.ps1 first/);
+    assert.doesNotMatch(`${direct.stdout}\n${direct.stderr}`, /CHILD:/);
+  } finally {
+    fixture.cleanup();
+  }
+});

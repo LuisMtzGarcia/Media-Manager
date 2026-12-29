@@ -644,6 +644,10 @@ Pass condition: exit `0`; API returns `401` without a token on
 `/v1/diagnostics`, and the recorded API/worker PIDs are alive. Then run section
 6 checks. The sign-in task remains `Ready`, `Owned: True`, with
 `-IncludeKomgaRelay`; it resolves the newest pinned snapshot (`$NewDeploy`).
+Running `.\mm.ps1` from `$Live` now hands over to the pinned snapshot's
+`mm.ps1`, forwarding arguments, piped input and the exit code; running it from
+inside that snapshot does not hand over again. Use the live root as usual even
+when the live `node_modules` is incomplete.
 
 **PID record compatibility on the first deploy from `bd5a272`.** Old
 `bd5a272` PID files contain only the PID number. New verified stop paths that
