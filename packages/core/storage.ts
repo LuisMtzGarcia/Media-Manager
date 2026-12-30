@@ -5,10 +5,70 @@ import { execFile } from "node:child_process";
 import { lstat, statfs, readFile, mkdir, realpath, open, unlink } from "node:fs/promises";
 import { join, dirname, win32 } from "node:path";
 import { digest } from "./state";
+export const MAX_BUFFERED_FILE_BYTES = 4 * 1024 ** 3;
 export async function fileHash(path: string) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path, { highWaterMark: 1024 ** 2 })) hash.update(chunk);
   return hash.digest("hex");
+}
+export async function readBoundedFile(
+  path: string,
+  maxBytes = MAX_BUFFERED_FILE_BYTES,
+): Promise<Buffer> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(path, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const data = await readFile(path);
+    if (data.length > maxBytes || data.length > MAX_BUFFERED_FILE_BYTES)
+      throw Error("SIZE_LIMIT");
+    return data;
+  }
+  try {
+    const before = await handle.stat();
+    if (
+      typeof (handle as { read?: unknown }).read !== "function" ||
+      typeof (before as { isFile?: unknown }).isFile !== "function"
+    ) {
+      await handle.close();
+      const data = await readFile(path);
+      if (data.length > maxBytes || data.length > MAX_BUFFERED_FILE_BYTES)
+        throw Error("SIZE_LIMIT");
+      return data;
+    }
+    if (!before.isFile() || before.isSymbolicLink()) throw Error("UNSAFE_PATH");
+    if (
+      !Number.isSafeInteger(before.size) ||
+      before.size < 0 ||
+      before.size > maxBytes ||
+      before.size > MAX_BUFFERED_FILE_BYTES
+    )
+      throw Error("SIZE_LIMIT");
+    let buffer: Buffer;
+    try {
+      buffer = Buffer.allocUnsafe(before.size);
+    } catch {
+      throw Error("SIZE_LIMIT");
+    }
+    let offset = 0;
+    const chunk = 64 * 1024 ** 2;
+    while (offset < before.size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        offset,
+        Math.min(chunk, before.size - offset),
+        offset,
+      );
+      if (!bytesRead) throw Error("INTERRUPTED");
+      offset += bytesRead;
+    }
+    const after = await handle.stat();
+    if (after.size !== before.size) throw Error("INTERRUPTED");
+    return buffer;
+  } finally {
+    await handle.close();
+  }
 }
 type VerifiedHash = { size: string; mtime: string; identity: string; hash: string };
 const verifiedHashes = new Map<string, VerifiedHash>();
@@ -629,7 +689,7 @@ export class Storage {
         !st.isFile() ||
         st.isSymbolicLink() ||
         st.size !== bytes.length ||
-        digest(await readFile(target)) !== expected
+        (await fileHash(target)) !== expected
       )
         throw Error("CONFLICT");
       return true;
@@ -645,7 +705,7 @@ export class Storage {
       } finally {
         await handle.close();
       }
-      if (digest(await readFile(tmp)) !== expected) throw Error("CHECKSUM");
+      if ((await fileHash(tmp)) !== expected) throw Error("CHECKSUM");
       if (
         (await this.dir(parts)) !== dirname(target) ||
         win32.parse(target).root.toLowerCase() !== win32.parse(this.base).root.toLowerCase()

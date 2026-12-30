@@ -24,7 +24,7 @@ import {
 } from "../packages/core/book-acquisition";
 import { Discovery } from "../packages/core/discovery";
 import { Searches, type Job, type Transport } from "../packages/core/search";
-import { lowSpace, type Storage } from "../packages/core/storage";
+import { lowSpace, MAX_BUFFERED_FILE_BYTES, readBoundedFile, type Storage } from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
 
 const mangaTitle = (() => {
@@ -7848,4 +7848,59 @@ test("live collected-edition titles import as one stored book across forms", asy
     const tiny = cbz(pageMap("", 24));
     await run(shape, "24 pages", tiny, false);
   }
+});
+
+test("bounded reader refuses files over 4 GiB and PixelDrain refuses known oversize before download", async () => {
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-bounded-")));
+  try {
+    const big = join(root, "oversize.cbz");
+    const handle = await fspModule.open(big, "w");
+    try {
+      await handle.truncate(MAX_BUFFERED_FILE_BYTES + 1);
+    } finally {
+      await handle.close();
+    }
+    await assert.rejects(readBoundedFile(big), /SIZE_LIMIT/);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+  const generated = catalog.find((entry) => entry.id === "demo")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/comics/signal-harbor-1/",
+    name: "Signal Harbor #1 (2026) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["pixeldrain:Abcd1234"],
+    bytes: MAX_BUFFERED_FILE_BYTES + 1,
+  };
+  const [decision] = decide(comicTarget, [release]);
+  const offer = bookOffer(comicTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(comicTitle, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const { storage, published } = virtualStorage(files);
+  const requests: string[] = [];
+  const http = async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.endsWith("/info"))
+      return Response.json({
+        id: "Abcd1234",
+        name: "Signal Harbor 001.cbz",
+        size: MAX_BUFFERED_FILE_BYTES + 1,
+        hash_sha256: digest(book),
+      });
+    throw Error("UNEXPECTED_FILE_REQUEST");
+  };
+  const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+  await withVirtualFs(files, async () => {
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /SIZE_LIMIT/,
+    );
+  });
+  assert.deepEqual(requests, ["https://pixeldrain.com/api/file/Abcd1234/info"]);
+  assert.equal(published.length, 0);
+  assert.equal(fixture.sources.length, 0);
 });

@@ -1,4 +1,4 @@
-import { lstat, open, readFile, unlink } from "node:fs/promises";
+import { lstat, open, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
@@ -45,7 +45,13 @@ import {
   type MangaWholeEdition,
 } from "./manga";
 import { bounded } from "./providers";
-import { component, Storage, verifiedFileHash } from "./storage";
+import {
+  component,
+  MAX_BUFFERED_FILE_BYTES,
+  readBoundedFile,
+  Storage,
+  verifiedFileHash,
+} from "./storage";
 import { admitDownload, releaseAdmission } from "./space";
 import { DbMoveJournal } from "./import-move";
 import { digest, type State } from "./state";
@@ -1979,7 +1985,7 @@ export class BookAcquisition {
         (maxFileBytes !== undefined && stat.size > maxFileBytes)
       )
         throw Error("BAD_MANIFEST");
-      const data = await readFile(path);
+      const data = await readBoundedFile(path, maxFileBytes ?? MAX_BUFFERED_FILE_BYTES);
       if (
         data.length !== file.size ||
         (maxFileBytes !== undefined && data.length > maxFileBytes)
@@ -2336,7 +2342,7 @@ export class BookAcquisition {
     if (targets.size !== pending.size) throw Error("BAD_MANIFEST");
     const pendingEntries = entries.filter((entry) => pending.has(entry.volume));
     const readTarget = async (target: { path: string; size: number }) => {
-      const data = await readFile(target.path);
+      const data = await readBoundedFile(target.path);
       if (data.length !== target.size) throw Error("BAD_MANIFEST");
       return data;
     };
@@ -2521,6 +2527,7 @@ export class BookAcquisition {
           invalid = true;
           continue;
         }
+        if (total > MAX_BUFFERED_FILE_BYTES) throw Error("SIZE_LIMIT");
         const key = digest(["book-pixeldrain", id, leaf, String(total)].join("/")).slice(0, 40);
         const part = join(dir, key + ".part");
         const st = await lstat(part).catch((e) => {
@@ -2560,7 +2567,7 @@ export class BookAcquisition {
             await fd.close();
           }
           await this.storage.verify();
-          const data = await readFile(part);
+          const data = await readBoundedFile(part, total);
           if (data.length !== total) throw Error("INTERRUPTED");
           const sha256 = digest(data);
           if (sha256 !== info.sha256) {
@@ -3120,6 +3127,7 @@ export class BookAcquisition {
     if (!downloaded) return "pending";
     if (!(await active())) throw Error("SEARCH_CHANGED");
     await this.mark(job, "checking", downloaded.bytes);
+    const originalBytes = downloaded.data.length;
     const originalHash = digest(downloaded.data);
     let prepared: { data: Buffer; hash: string; completeByEdition?: boolean };
     try {
@@ -3132,6 +3140,7 @@ export class BookAcquisition {
       }
       throw error;
     }
+    downloaded.data = Buffer.alloc(0);
     if (prepared.completeByEdition) {
       await this.state
         .tx((db) =>
@@ -3150,7 +3159,7 @@ export class BookAcquisition {
       if (
         stagedPath &&
         prepared.hash === originalHash &&
-        prepared.data.length === downloaded.data.length &&
+        prepared.data.length === originalBytes &&
         typeof this.storage.moveFileTo === "function"
       ) {
         await this.storage.moveFileTo(
@@ -3165,6 +3174,7 @@ export class BookAcquisition {
       } else {
         await this.storage.publish(["Downloads", "Complete"], name, prepared.data);
       }
+      prepared.data = Buffer.alloc(0);
       if (!(await active())) throw Error("SEARCH_CHANGED");
       const sidecar = plan.volume ? "volume-" + plan.volume.edition : undefined;
       await bind(this.state, this.storage, job.asset, name, prepared.hash, sidecar, {
