@@ -3,6 +3,8 @@ import test from "node:test";
 import { State } from "../packages/core/state";
 import type { Title } from "../packages/core/catalog";
 import {
+  dailySummaryBody,
+  dispatchDailySummary,
   dispatchRequestMessages,
   questionBody,
   readyBody,
@@ -414,5 +416,53 @@ test("two requests served by one download get one ready message", async () => {
     // Both requests resolve to the same collected file: one message.
     assert.deepEqual(sent, ["*Hawkeye* is ready in Komga."]);
     assert.ok(first && second);
+  });
+});
+
+test("daily summary waits for 20:00 local, skips no news and ends honestly", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:510";
+    const request = await addRequest(state, { actor, title: hawkeyeTitle, units: [1], phase: "complete" });
+    await addAsset(state, hawkeyeTitle, 1, "available");
+    const early = new Date();
+    early.setHours(19, 0, 0, 0);
+    assert.equal(await dispatchDailySummary(state, { now: early }), 0);
+    assert.deepEqual(await bodies(state, actor), []);
+    const due = new Date();
+    due.setHours(20, 0, 0, 0);
+    assert.equal(await dispatchDailySummary(state, { now: due }), 1);
+    const sent = await bodies(state, actor);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /^Today: 1 ready, 0 downloading, 0 still searching\./);
+    assert.match(sent[0]!, /\nReady: \*Hawkeye\*\./);
+    assert.match(sent[0]!, /\nNothing needs an answer from you\.$/);
+    // Same day again: skipped.
+    assert.equal(await dispatchDailySummary(state, { now: due }), 0);
+    // A quiet day with no requests has no summary.
+    const other = "telegram:511";
+    const quiet = await dispatchDailySummary(state, { now: due });
+    assert.equal(quiet, 0);
+    assert.deepEqual(await bodies(state, other), []);
+    // Needs an answer: ending line is omitted.
+    await state.pool.query(
+      "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification) values($1,'Monsters','monsters','{}','h','ambiguous','unsure')",
+      [actor],
+    );
+    const intake = (await state.pool.query("select id from comic_intakes where actor=$1", [actor])).rows[0].id;
+    await state.pool.query(
+      "insert into comic_intake_questions(intake_id,actor,asked_at) values($1,$2,now())",
+      [intake, actor],
+    );
+    const nextDay = new Date(due);
+    nextDay.setDate(due.getDate() + 1);
+    await state.pool.query("update searches set changed=$2 where request=$1", [request, nextDay.toISOString()]);
+    await dispatchDailySummary(state, { now: nextDay });
+    const after = await bodies(state, actor);
+    assert.equal(after.length, 2);
+    assert.doesNotMatch(after[1]!, /Nothing needs an answer from you\./);
+    assert.equal(
+      dailySummaryBody({ ready: 0, downloading: 0, searching: 0, needsAnswer: false }),
+      "Today: 0 ready, 0 downloading, 0 still searching.\nNothing needs an answer from you.",
+    );
   });
 });
