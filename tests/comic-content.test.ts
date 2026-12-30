@@ -1375,8 +1375,8 @@ test("strict series equality and run conflicts refuse another work or run", asyn
     ...pages("p", 4),
     "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>2</Number><Year>2016</Year><PageCount>4</PageCount></ComicInfo>"),
   });
-  // A consistent later cover year is accepted for a long-running finished series.
-  assert.equal((await inspectComicContent(laterIssue, hawkeye, { units: [2] })).ok, true);
+  // A low issue number in a far-later year is a relaunch year, not this run.
+  assert.equal((await inspectComicContent(laterIssue, hawkeye, { units: [2] })).ok, false);
 });
 
 test("Scans folder, Scans filename, side folders and nested zip names are accepted", async () => {
@@ -2862,4 +2862,194 @@ test("flat named root pages require an explicit matching year", async () => {
     (await inspectComicContent(zip(dated), civil, { units: [1] })).ok,
     true,
   );
+});
+
+test("range year spans conflict with launch year and accept valid spans", async () => {
+  const boys: Title = {
+    id: "comic:the-boys-2006",
+    name: "The Boys",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wanted = Array.from({ length: 72 }, (_, index) => index + 1);
+  const oldSpan = await inspectComicContent(
+    pack({
+      "The Boys 001-072 (1995-1999).cbz": zip(pages("p", 1080)),
+    }),
+    boys,
+    { units: wanted },
+  );
+  assert.equal(oldSpan.ok, false);
+  assert.match(oldSpan.reason ?? "", /wrong issue/);
+  const validSpan = await inspectComicContent(
+    pack({
+      "The Boys Vol. 1 001-072 (2006-2012).cbz": zip(pages("p", 1080)),
+    }),
+    boys,
+    { units: wanted },
+  );
+  assert.equal(validSpan.ok, true, validSpan.reason);
+  assert.equal(validSpan.mode, "edition");
+});
+
+test("range files reject ComicInfo Number outside requested range", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = (number: number) =>
+    pack({
+      "Saga 001-006 (2012).cbz": zip({
+        ...pages("p", 100),
+        "ComicInfo.xml": strToU8(
+          `<ComicInfo><Series>Saga</Series><Number>${number}</Number><Year>2012</Year><PageCount>100</PageCount></ComicInfo>`,
+        ),
+      }),
+    });
+  const wrongNumber = await inspectComicContent(archive(7), saga, {
+    units: [1, 2, 3, 4, 5, 6],
+  });
+  assert.equal(wrongNumber.ok, false);
+  assert.match(wrongNumber.reason ?? "", /wrong issue/);
+  const matchingNumber = await inspectComicContent(archive(1), saga, {
+    units: [1, 2, 3, 4, 5, 6],
+  });
+  assert.equal(matchingNumber.ok, true, matchingNumber.reason);
+});
+
+test("volume label with bare issue number is accepted as that issue", async () => {
+  const xmen: Title = {
+    id: "comic:x-men-1991",
+    name: "X-Men",
+    year: 1991,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "X-Men Vol. 1 001 (1991).cbz": zip(pages("p", 4)) }),
+    xmen,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "single");
+});
+
+test("far-future issue one relaunch year is refused for an older finished run", async () => {
+  const ultimate: Title = {
+    id: "comic:ultimate-spider-man-2000",
+    name: "Ultimate Spider-Man",
+    year: 2000,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Ultimate Spider-Man 001 (2024).cbz": zip(pages("p", 4)),
+    }),
+    ultimate,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+});
+
+test("folder page filename issue must match requested unit", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const folder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    folder[
+      `Saga/Saga 002 (2012) - ${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  const wrong = await inspectComicContent(zip(folder), saga, { units: [1] });
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.reason ?? "", /wrong issue/);
+  const right = await inspectComicContent(zip(folder), saga, { units: [2] });
+  assert.equal(right.ok, true, right.reason);
+});
+
+test("nested archive filename contradicting ComicInfo is refused", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Nightwing.cbz": zip({
+        ...pages("p", 4),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Saga</Series><Number>1</Number><Year>2012</Year><PageCount>4</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    saga,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("annual and special issues are refused as ordinary issue one", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Saga #001 (Annual) (2014).cbz",
+    "Saga 001 Special (2014).cbz",
+    "Saga #001 (Annual) (2012).cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [label]: zip(pages("p", 4)) }),
+      saga,
+      { units: [1] },
+    );
+    assert.equal(report.ok, false, label);
+  }
+});
+
+test("multi-issue pack folder page names must not contradict the series", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 20; page++)
+    files[
+      `Saga #001 (2012)/Nightwing ${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  for (let page = 1; page <= 20; page++)
+    files[`Saga #002 (2012)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const report = await inspectComicContent(zip(files), saga, {
+    units: [1, 2],
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
 });

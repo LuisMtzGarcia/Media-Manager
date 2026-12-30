@@ -394,13 +394,17 @@ function existingMetadata(
   // A missing Year is filled from the approved plan; a present wrong year is rejected.
   const coverYear = info.Year;
   const status = titleBookStatus(title);
+  const coverDelta = Number.isSafeInteger(coverYear)
+    ? (coverYear as number) - title.year
+    : 0;
   const yearMatches =
     !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
       (status === "ongoing" || status === "finished"
-        ? coverYear > title.year
-        : coverYear === title.year + 1));
+        ? coverDelta === 1 ||
+          (coverDelta > 1 && unit > coverDelta * 2)
+        : coverDelta === 1));
   const numberMatches = allowUnusableNumber
     ? !Number.isSafeInteger(info.Number) || info.Number === unit
     : info.Number === unit;

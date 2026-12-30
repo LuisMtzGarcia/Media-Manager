@@ -1076,6 +1076,23 @@ test("accepts a consistent later cover year for a long-running finished comic", 
     "002.jpg": pages[1],
   });
   await assert.rejects(normalizeBook(oldYear, wicked, 23, true), /BAD_METADATA/);
+  const ultimate: Title = {
+    id: "comic:ultimate-spider-man-2000",
+    name: "Ultimate Spider-Man",
+    year: 2000,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const futureIssue = cbz({
+    "ComicInfo.xml": comicInfo("Ultimate Spider-Man", 1, 2024, 2, "EN"),
+    "001.jpg": pages[0],
+    "002.jpg": pages[1],
+  });
+  await assert.rejects(
+    normalizeBook(futureIssue, ultimate, 1, true),
+    /BAD_METADATA/,
+  );
 });
 
 function corruptCentralCrc(archive: Buffer, name: string) {
