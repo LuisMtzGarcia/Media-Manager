@@ -453,19 +453,57 @@ function findTitleMatch(tokens: string[], candidates: string[][]) {
   return found;
 }
 
+function matchedTitlePrefixEnd(title: Title, text: string) {
+  let bestEnd = -1;
+  for (const name of [title.name, ...(title.aliases ?? [])]) {
+    const words = (name.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) =>
+      word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    );
+    if (!words.length) continue;
+    const match = text.match(
+      new RegExp("^\\s*" + words.join("[^\\p{L}\\p{N}]+"), "iu"),
+    );
+    if (match && match[0].length > bestEnd) bestEnd = match[0].length;
+  }
+  return bestEnd;
+}
+
+function hasIssueBefore(prefix: string) {
+  return /(?:#\s*0*\d{1,4}|(?<![\p{L}\p{N}])0*\d{1,3}(?![\p{L}\p{N}]))/u.test(prefix);
+}
+
+function bracketEnclosed(text: string, index: number) {
+  const before = text.slice(0, index);
+  const lastOpen = Math.max(
+    before.lastIndexOf("("),
+    before.lastIndexOf("["),
+    before.lastIndexOf("{"),
+  );
+  const lastClose = Math.max(
+    before.lastIndexOf(")"),
+    before.lastIndexOf("]"),
+    before.lastIndexOf("}"),
+  );
+  return lastOpen > lastClose;
+}
+
 function collectLabelNumbers(
   text: string,
   volume: Set<number>,
   chapter: Set<number>,
   issue: Set<number>,
+  prefixEnd = 0,
 ) {
   const add = (set: Set<number>, raw: string) => {
     const value = Number(raw);
     if (Number.isSafeInteger(value) && value > 0) set.add(value);
   };
-  const volumeMarkersFound = volumeMarkers(text);
+  const volumeMarkersFound = volumeMarkers(text).filter(
+    (marker) => marker.index >= prefixEnd,
+  );
   for (const marker of volumeMarkersFound) add(volume, String(marker.value));
-  if (!volumeMarkersFound.length && hasVolumeToken(text)) volume.add(0);
+  if (!volumeMarkersFound.length && hasVolumeToken(text.slice(Math.max(0, prefixEnd))))
+    volume.add(0);
   const masked = maskVolumeMarkers(text);
   for (const match of masked.matchAll(
     /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?:[x.-]\d{1,4})?(?![\p{L}\p{N}])/giu,
@@ -491,7 +529,18 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
       .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
   ];
   for (const raw of labels) {
-    if (volumeMarkers(raw).length) continue;
+    const normalizedRaw = raw.normalize("NFKC");
+    const rawMarkers = volumeMarkers(normalizedRaw);
+    if (
+      rawMarkers.some(
+        (marker) =>
+          marker.kind === "v" &&
+          bracketEnclosed(normalizedRaw, marker.index) &&
+          !hasIssueBefore(normalizedRaw.slice(0, marker.index)),
+      )
+    )
+      throw Error("BAD_METADATA");
+    if (rawMarkers.length) continue;
     const tokens = labelTokens(replaceFormatBrackets(raw));
     const match = findTitleMatch(tokens, candidates);
     const remainderTokens = match ? tokens.slice(match.end) : tokens;
@@ -541,6 +590,7 @@ function validateSourceLabels(
     const cleaned = replaceFormatBrackets(raw);
     const tokens = labelTokens(cleaned);
     const match = findTitleMatch(tokens, candidates);
+    const prefixEnd = matchedTitlePrefixEnd(title, cleaned);
     if (match) {
       const next = tokens[match.end];
       // A one-shot graphic novel's page scans may append the page number
@@ -556,7 +606,7 @@ function validateSourceLabels(
     ) {
       throw Error("BAD_METADATA");
     }
-    collectLabelNumbers(cleaned, sets.volume, sets.chapter, sets.issue);
+    collectLabelNumbers(cleaned, sets.volume, sets.chapter, sets.issue, prefixEnd);
   };
   let sourceVolume: number | undefined;
   if (leaf) {

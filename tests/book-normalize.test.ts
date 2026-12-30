@@ -527,6 +527,82 @@ test("normalizeBook accepts exact-title folders with numbered pages", async () =
   assert.equal((await inspectBook(withInfo)).pages, 4);
 });
 
+test("normalizeBook handles parenthetical volume labels and Blue Book titles", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const blueBook: Title = {
+    id: "comic:blue-book-2023",
+    name: "Blue Book",
+    year: 2023,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  for (const unit of [1, 2]) {
+    await assert.rejects(
+      normalizeBook(source("Civil War (v01) (2006)"), civil, unit, true),
+      /BAD_METADATA/,
+      `parenthetical volume unit ${unit}`,
+    );
+  }
+  const blue = await normalizeBook(source("Blue Book (2023) 001"), blueBook, 1, true);
+  assert.equal((await inspectBook(blue)).pages, 4);
+  await assert.rejects(
+    normalizeBook(source("Blue Book (2023) 001"), blueBook, 2, true),
+    /BAD_METADATA/,
+  );
+  for (const name of ["Book", "Volume"]) {
+    const title: Title = {
+      id: `comic:${name.toLowerCase()}-2023`,
+      name,
+      year: 2023,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+    };
+    const normalized = await normalizeBook(
+      source(`${name} 001 (2023)`),
+      title,
+      1,
+      true,
+    );
+    assert.equal((await inspectBook(normalized)).pages, 4, name);
+  }
+});
+
+test("normalizeBook accepts release-group folders after the year", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    files[`Saga (2012) (Digital) (Group)/${String(index).padStart(3, "0")}.jpg`] = page;
+  const normalized = await normalizeBook(cbz(files), saga, 1, true);
+  assert.equal((await inspectBook(normalized)).pages, 4);
+});
+
 test("normalizeBook refuses mislabeled issue numbers with metadata parentheticals", async () => {
   const vader: Title = {
     id: "comic:darth-vader-2017",

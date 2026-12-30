@@ -362,12 +362,13 @@ function titleTokens(value: string) {
 }
 
 function seriesKey(value: string) {
-  let text = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
-  text = text.replace(
+  const withoutBrackets = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
+  const text = withoutBrackets.replace(
     /\b(?:omnibus|deluxe|edition|book|vol(?:ume)?|v|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
     " ",
   );
-  return titleTokens(text).join(" ");
+  const tokens = titleTokens(text);
+  return (tokens.length ? tokens : titleTokens(withoutBrackets)).join(" ");
 }
 
 const COLLECTED_TITLE_RE =
@@ -659,6 +660,55 @@ function isShorthandSeriesKey(title: Title, key: string) {
   });
 }
 
+const PLACEHOLDER_SERIES_TOKENS = new Set([
+  "page",
+  "pages",
+  "scan",
+  "scans",
+  "image",
+  "images",
+  "comic",
+  "comics",
+  "cbz",
+  "cbr",
+  "zip",
+  "rar",
+  "release",
+  "releases",
+  "file",
+  "files",
+  "part",
+  "chapter",
+  "ch",
+  "issue",
+  "vol",
+  "volume",
+  "book",
+  "tpb",
+  "trade",
+  "paperback",
+  "deluxe",
+  "edition",
+  "omnibus",
+  "compendium",
+  "collection",
+  "collected",
+  "complete",
+]);
+
+function isPlaceholderSeriesKey(key: string) {
+  const tokens = key ? key.split(" ") : [];
+  return (
+    tokens.length > 0 &&
+    tokens.every(
+      (token) =>
+        token.length <= 2 ||
+        /^\d+$/.test(token) ||
+        PLACEHOLDER_SERIES_TOKENS.has(token),
+    )
+  );
+}
+
 function compactVLabel(path: string) {
   return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
 }
@@ -767,9 +817,15 @@ function issueCandidateRank(
   );
   const exactKey = !!key && titleKeys.includes(key);
   const shorthand = isShorthandSeriesKey(title, key);
+  const leafHasDigits = /\d/.test(stripExt(leafSegment(path)));
   let seriesScore = 0;
   if (exactKey || shorthand) seriesScore = 2;
-  else if (infoProven && !overlapsTitle) seriesScore = 2;
+  else if (
+    infoProven &&
+    !overlapsTitle &&
+    (key === "" || isPlaceholderSeriesKey(key) || !leafHasDigits)
+  )
+    seriesScore = 2;
   const years = new Set<number>();
   for (const segment of path.split("/").filter(Boolean)) {
     const normalized = segment.normalize("NFKC");
@@ -802,9 +858,7 @@ function issueCandidateRank(
   const acceptableYear = (year: number) =>
     year === title.year ||
     Math.abs(year - title.year) <= 1 ||
-    (titleBookStatus(title) !== "finished" &&
-      year > title.year &&
-      year <= title.year + 2);
+    (titleBookStatus(title) !== "finished" && year > title.year);
   let yearScore = 1;
   if (years.size) {
     if ([...years].every(acceptableYear))
