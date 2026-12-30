@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strToU8, unzipSync, zipSync } from "fflate";
@@ -12,7 +12,7 @@ import { Searches, type Job, type Transport } from "../packages/core/search";
 import { Acquisition } from "../packages/core/acquire";
 import { Pipeline } from "../packages/core/worker";
 import { Storage } from "../packages/core/storage";
-import { bookPath } from "../packages/core/books";
+import { bookPath, inspectBook } from "../packages/core/books";
 import { control } from "../packages/core/controls";
 import type { Title } from "../packages/core/catalog";
 import { parseListingName } from "../packages/core/comic-intake";
@@ -1245,6 +1245,188 @@ test("Y: The Last Man shared search auto-starts, checks the download and stores 
           accepted.map((row) => row.ref),
           [mode === "omnibus-extras" ? "/other-comics/y-omnibus/" : "/other-comics/y-pack/"],
           mode + " selected listing",
+        );
+      } finally {
+        await pipeline.close();
+        await rm(base, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+  }
+
+  const tinyPage = await sharp({
+    create: { width: 120, height: 180, channels: 3, background: { r: 60, g: 90, b: 120 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const liveShapes: Array<{
+    id: string;
+    name: string;
+    year: number;
+    series: string;
+    seriesYear: number;
+    volumeYear: number;
+    pages: number;
+    issues: number;
+    listingName: string;
+  }> = [
+    {
+      id: "uff-live",
+      name: "Ultimate Fantastic Four Vol. 1 \u2013 11 (TPB)",
+      year: 2005,
+      series: "Ultimate Fantastic Four",
+      seriesYear: 2005,
+      volumeYear: 2005,
+      pages: 1540,
+      issues: 11,
+      listingName: "Ultimate Fantastic Four Vol. 1 \u2013 11 (TPB) (2005-2009)",
+    },
+    {
+      id: "30-live",
+      name: "30 Days of Night (TPB)",
+      year: 2002,
+      series: "30 Days of Night",
+      seriesYear: 2002,
+      volumeYear: 2002,
+      pages: 100,
+      issues: 3,
+      listingName: "30 Days of Night (TPB) (2002)",
+    },
+    {
+      id: "ya-live",
+      name: "Young Avengers Ultimate Collection (TPB)",
+      year: 2010,
+      series: "Young Avengers",
+      seriesYear: 2005,
+      volumeYear: 2005,
+      pages: 350,
+      issues: 12,
+      listingName: "Young Avengers Ultimate Collection (TPB) (2010)",
+    },
+    {
+      id: "hawk-live",
+      name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+      year: 2021,
+      series: "Hawkeye",
+      seriesYear: 2012,
+      volumeYear: 2012,
+      pages: 500,
+      issues: 22,
+      listingName: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+    },
+    {
+      id: "mm-live",
+      name: "Mister Miracle (TPB)",
+      year: 2019,
+      series: "Mister Miracle",
+      seriesYear: 2017,
+      volumeYear: 2017,
+      pages: 320,
+      issues: 12,
+      listingName: "Mister Miracle (TPB) (2019)",
+    },
+  ];
+  for (const shape of liveShapes) {
+    await withSchema(async (state) => {
+      const title: Title = {
+        id: "comic:live-" + shape.id,
+        name: shape.name,
+        year: shape.year,
+        kind: "comic",
+        aliases: [],
+        finished: true,
+        released: shape.issues,
+      };
+      await insertTitle(state, title);
+      const request = await createRequest(state, title, [1]);
+      const ref = `/dc/${shape.id}/`;
+      const hit = listing(shape.listingName, ref);
+      await state.pool.query(
+        "update requests set auto_approve=true,auto_approve_basis='comic_choice' where id=$1",
+        [request],
+      );
+      const parsed = parseListingName({
+        provider: "getcomics",
+        ref,
+        name: shape.listingName,
+      });
+      const intake = (
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,last_error,request,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'ready','exact',null,$4,1,now(),now()+interval '30 days') returning id",
+          [title.name, title.name.toLowerCase().replace(/[^a-z0-9]/g, ""), "queued-" + crypto.randomUUID(), request],
+        )
+      ).rows[0].id as number;
+      await state.pool.query(
+        "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue,issue_from,issue_to,chosen) values($1,1,'getcomics',$2,$3,$4,$5,$6,null,null,null,null,true)",
+        [
+          intake,
+          shape.listingName,
+          parsed?.series ?? title.name,
+          shape.year,
+          ref,
+          parsed?.kind === "range" || parsed?.kind === "single" ? parsed.kind : "edition",
+        ],
+      );
+      const files: Record<string, Uint8Array> = {};
+      for (let page = 1; page <= shape.pages; page++)
+        files[String(page).padStart(4, "0") + ".jpg"] = tinyPage;
+      files["ComicInfo.xml"] = strToU8(
+        `<ComicInfo><Series>${shape.series}</Series><Number>1</Number><Year>${shape.seriesYear}</Year><Volume>${shape.volumeYear}</Volume><PageCount>${shape.pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+      );
+      const archive = Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+      const { base, storage } = await storageFixture([title]);
+      const pipeline = new Pipeline(state, { verify: async () => true } as never);
+      (pipeline as unknown as { storage: Storage }).storage = storage;
+      const downloads: Record<string, number> = {};
+      const http = multiArchiveHttp(
+        [{ ref, id: "Live" + shape.id, archive }],
+        downloads,
+      );
+      const engine = new Searches(
+        state,
+        new Acquisition(state, storage, undefined, http),
+        discoveryFor([hit]),
+        async () => [],
+      );
+      try {
+        await settle(engine, state, pipeline, [request]);
+        assert.equal(
+          await count(state, "select count(*)::int n from searches where phase='complete'"),
+          1,
+          shape.id + " must complete",
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from comic_intake_questions"),
+          0,
+          shape.id + " must not ask a question",
+        );
+        assert.equal(downloads["Live" + shape.id], 1, shape.id + " download count");
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+            [title.id],
+          ),
+          1,
+          shape.id + " must store one copy",
+        );
+        const stored = (
+          await state.pool.query(
+            "select distinct filename from assets where title=$1 and state='available' and filename is not null",
+            [title.id],
+          )
+        ).rows as { filename: string }[];
+        assert.equal(stored.length, 1, shape.id + " must have one stored book path");
+        assert.equal(existsSync(stored[0]!.filename), true, shape.id + " stored path exists");
+        const { pages } = await inspectBook(await readFile(stored[0]!.filename));
+        assert.equal(pages, shape.pages, shape.id + " stored page count");
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from discoveries where request=$1 and accepted and release->>'name'=$2",
+            [request, shape.listingName],
+          ),
+          1,
+          shape.id + " chosen listing accepted",
         );
       } finally {
         await pipeline.close();
