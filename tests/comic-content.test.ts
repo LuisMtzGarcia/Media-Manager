@@ -826,6 +826,92 @@ test("malformed volume labels with intervening words fail closed", async () => {
   assert.equal(volumeReport.ok, true, volumeReport.reason);
 });
 
+test("malformed v and plural volume labels with arbitrary intervening words fail closed", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const words = [
+    "v",
+    "vol",
+    "volume",
+    "book",
+    "vols",
+    "volumes",
+    "books",
+    "v's",
+    "vol's",
+    "volume's",
+    "book's",
+  ];
+  const suffixes = [
+    " x 1",
+    " abc 1",
+    " one 1",
+    ". x 1",
+    "-x 1",
+    "_x 1",
+    " no x 1",
+    " number x 1",
+  ];
+  for (const word of words) {
+    for (const suffix of suffixes) {
+      const label = `${word}${suffix}`;
+      const single = await inspectComicContent(
+        pack({
+          [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 4)),
+        }),
+        vader,
+        { units: [1] },
+      );
+      assert.equal(single.ok, false, `single ${label}`);
+      const wrongYear = await inspectComicContent(
+        pack({ [`Run/Darth Vader ${label} (2014).cbz`]: zip(pages("bad", 4)) }),
+        vader,
+        { units: [1] },
+      );
+      assert.equal(wrongYear.ok, false, `year ${label}`);
+      const packWrong = await inspectComicContent(
+        pack({
+          [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 4)),
+          "Run/Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+        }),
+        vader,
+        { units: [1, 2] },
+      );
+      assert.equal(packWrong.ok, false, `pack ${label}`);
+    }
+    for (const base of [`${word} x`, `${word} abc`, `${word} one`]) {
+      const set = await inspectComicContent(
+        pack({
+          [`Run/Darth Vader Dark Lord of the Sith ${base} 1.cbz`]: zip(pages("bad1", 15)),
+          [`Run/Darth Vader Dark Lord of the Sith ${base} 2.cbz`]: zip(pages("bad2", 15)),
+        }),
+        vader,
+        { units: [1, 2] },
+      );
+      assert.equal(set.ok, false, `set ${base}`);
+    }
+  }
+  for (const clean of [
+    "Darth Vader #001.cbz",
+    "Darth Vader 001.cbz",
+    "Darth Vader - 001.cbz",
+    "Darth Vader (2017) #001.cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [clean]: zip(pages("good", 4)) }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${clean}: ${report.reason}`);
+  }
+});
+
 test("wrong-series or wrong-year volume sets are refused as editions", async () => {
   const vader: Title = {
     id: "comic:darth-vader-2017",

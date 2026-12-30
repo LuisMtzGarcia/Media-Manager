@@ -390,6 +390,64 @@ test("normalizeBook fails closed on malformed volume labels", async () => {
   assert.equal((await inspectBook(volumeNormalized)).pages, 1);
 });
 
+test("normalizeBook fails closed on malformed v and plural volume labels", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const words = [
+    "v",
+    "vol",
+    "volume",
+    "book",
+    "vols",
+    "volumes",
+    "books",
+    "v's",
+    "vol's",
+    "volume's",
+    "book's",
+  ];
+  const suffixes = [
+    " x",
+    " abc",
+    " one",
+    ". x",
+    "-x",
+    "_x",
+    " no x",
+    " number x",
+  ];
+  for (const word of words) {
+    for (const suffix of suffixes) {
+      for (const number of [1, 2]) {
+        const label = `${word}${suffix} ${number}`;
+        for (const unit of [1, 2]) {
+          await assert.rejects(
+            normalizeBook(source(label), vader, unit, true),
+            /BAD_METADATA/,
+            `${label} unit ${unit}`,
+          );
+        }
+      }
+    }
+  }
+});
+
 test("normalizeBook rejects invalid ZIP entry punctuation", async () => {
   const page = await jpeg("#102030");
   for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg"]) {

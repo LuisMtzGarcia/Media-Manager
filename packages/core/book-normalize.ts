@@ -489,8 +489,17 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
     if (volumeMarkers(raw).length) continue;
     const tokens = labelTokens(raw);
     const match = findTitleMatch(tokens, candidates);
-    const remainder = (match ? tokens.slice(match.end) : tokens).join(" ");
+    const remainderTokens = match ? tokens.slice(match.end) : tokens;
+    const remainder = remainderTokens.join(" ");
     if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
+    if (match) {
+      const first = remainderTokens[0] ?? "";
+      const second = remainderTokens[1] ?? "";
+      const clean =
+        /^\d+$/.test(first) ||
+        (/^(?:issue|iss|ch|chapter|chap|c)$/i.test(first) && /^\d+$/.test(second));
+      if (!clean) throw Error("BAD_METADATA");
+    }
   }
 }
 

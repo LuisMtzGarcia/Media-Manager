@@ -35,7 +35,8 @@ export function hasVolumeToken(text: string): boolean {
   return new RegExp(VOLUME_TOKEN_SOURCE, "iu").test(text);
 }
 
-const VOLUME_LABEL_WORD_SOURCE = "(?<![\\p{L}\\p{N}])(?:volume|vol|book)(?![\\p{L}])";
+const VOLUME_LABEL_WORD_SOURCE =
+  "(?<![\\p{L}\\p{N}])(?:volumes?|vols?|books?|v(?:'s)?)(?![\\p{L}])";
 
 export function hasVolumeLabelToken(text: string): boolean {
   return (

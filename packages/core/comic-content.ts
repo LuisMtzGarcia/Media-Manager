@@ -649,7 +649,7 @@ function compactVLabel(path: string) {
   return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
 }
 
-function hasVolumeLabelAfterSeries(title: Title, path: string) {
+function seriesIssueRemainder(title: Title, path: string) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
   let bestEnd = -1;
@@ -663,8 +663,19 @@ function hasVolumeLabelAfterSeries(title: Title, path: string) {
     );
     if (match && match[0].length > bestEnd) bestEnd = match[0].length;
   }
-  const remainder = bestEnd >= 0 ? leaf.slice(bestEnd) : leaf;
-  return hasVolumeLabelToken(remainder);
+  const rawRemainder = bestEnd >= 0 ? leaf.slice(bestEnd) : leaf;
+  const remainder = rawRemainder
+    .replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ")
+    .replace(/^[^\p{L}\p{N}#]+/u, "");
+  const clean =
+    /^(?:#\s*0*\d{1,4}(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*\d{1,4}(?!\d)|0*\d{1,4}(?!\d))/iu.test(
+      remainder,
+    );
+  return { matched: bestEnd >= 0, clean, remainder: rawRemainder };
+}
+
+function hasVolumeLabelAfterSeries(title: Title, path: string) {
+  return hasVolumeLabelToken(seriesIssueRemainder(title, path).remainder);
 }
 
 function candidateSeriesKey(path: string, unit: number) {
@@ -1098,8 +1109,14 @@ export async function inspectComicContent(
     if (wanted.length === 1) {
       if (info && Number.isSafeInteger(info.Number) && info.Number !== wanted[0])
         return reject("wrong issue", "single");
-      if (candidate.path && hasVolumeLabelAfterSeries(title, candidate.path))
-        return reject("wrong issue", "single");
+      if (candidate.path) {
+        const remainder = seriesIssueRemainder(title, candidate.path);
+        if (
+          hasVolumeLabelAfterSeries(title, candidate.path) ||
+          (remainder.matched && !remainder.clean)
+        )
+          return reject("wrong issue", "single");
+      }
       if (candidate.path) {
         const namedIssue = parseIssueNumber(candidate.path);
         const leaf = stripExt(leafSegment(candidate.path));
