@@ -5,7 +5,14 @@ import type { Title } from "./catalog";
 import { queueWebOutbound } from "./web-outbox";
 
 type Queryable = Pick<PoolClient, "query">;
-export type SetbackCause = "damaged" | "incomplete" | "wrong book" | "source gone" | "didn't work";
+export type SetbackCause =
+  | "damaged"
+  | "incomplete"
+  | "wrong book"
+  | "wrong series"
+  | "unsupported pages"
+  | "source gone"
+  | "didn't work";
 
 const FAILURE_CODES = [
   "BAD_METADATA",
@@ -18,6 +25,8 @@ const FAILURE_CODES = [
   "TRANSFER_INTERRUPTED",
   "BAD_MANIFEST",
   "CORRUPT_ARCHIVE",
+  "UNSAFE_ARCHIVE",
+  "UNSAFE_PATH",
   "SOURCE_GONE",
   "PROVIDER_HTTP_4XX",
   "TORRENT_MISSING",
@@ -45,7 +54,11 @@ const IGNORED_STEP_ERRORS = [
 ];
 const IGNORED_SQL = IGNORED_STEP_ERRORS.map((c) => `'${c}'`).join(",");
 
-export function setbackCause(code: string): SetbackCause {
+export function setbackCause(code: string, detail?: string): SetbackCause {
+  const refusal = String(detail ?? "");
+  if (/rule=unsupported-image-page\b|reason=unsupported image page\b/i.test(refusal))
+    return "unsupported pages";
+  if (/reason=(?:different work|ambiguous series)\b/i.test(refusal)) return "wrong series";
   switch (code) {
     case "CHECKSUM":
     case "BAD_MAGIC":
@@ -144,11 +157,15 @@ export function setbackBody(input: {
   const prefix =
     input.cause === "wrong book"
       ? `The copy of ${name} was the wrong book.`
-      : input.cause === "source gone"
-        ? `The first copy of ${name} came from a source that is gone.`
-        : input.cause === "didn't work"
-          ? `The first copy of ${name} didn't work.`
-          : `The first copy of ${name} was ${input.cause}.`;
+      : input.cause === "wrong series"
+        ? `The first copy of ${name} was the wrong series.`
+        : input.cause === "unsupported pages"
+          ? `The first copy of ${name} had unsupported pages.`
+          : input.cause === "source gone"
+            ? `The first copy of ${name} came from a source that is gone.`
+            : input.cause === "didn't work"
+              ? `The first copy of ${name} didn't work.`
+              : `The first copy of ${name} was ${input.cause}.`;
   if (input.replacement) {
     const units = input.replacement.units ?? [];
     const kind = input.replacement.kind ?? "";
@@ -613,10 +630,12 @@ export async function dispatchRequestMessages(
     const units = Array.isArray(row.units) ? row.units.map(Number) : [];
     const logged = (
       await state.pool.query(
-        `select code,happened from search_log where request=$1 and ${FAILURE_SQL} order by id desc limit 1`,
+        `select code,detail,happened from search_log where request=$1 and ${FAILURE_SQL} order by id desc limit 1`,
         [row.request],
       )
-    ).rows[0] as { code: string; happened: Date | string } | undefined;
+    ).rows[0] as
+      | { code: string; detail?: string | null; happened: Date | string }
+      | undefined;
     const stepFailed = (
       await state.pool.query(
         `select error,changed from acquisition_steps where request=$1 and state='failed'
@@ -634,7 +653,10 @@ export async function dispatchRequestMessages(
       kind = "setback";
       body = setbackBody({
         title: data.name,
-        cause: setbackCause(String("code" in failed ? failed.code : failed.error)),
+        cause: setbackCause(
+          String("code" in failed ? failed.code : failed.error),
+          logged?.detail ?? undefined,
+        ),
         replacement: { units, kind: data.kind ?? String((row.data as Title).kind ?? "") },
       });
     } else {
@@ -705,9 +727,15 @@ export async function dispatchRequestMessages(
     if (seenFail.has(row.request)) continue;
     seenFail.add(row.request);
     const data = row.data as unknown as TitleRow;
+    const logged = (
+      await state.pool.query(
+        `select detail from search_log where request=$1 and (code=$2 or ${FAILURE_SQL}) order by id desc limit 1`,
+        [row.request, row.error],
+      )
+    ).rows[0] as { detail?: string | null } | undefined;
     const body = setbackBody({
       title: data.name,
-      cause: setbackCause(String(row.error)),
+      cause: setbackCause(String(row.error), logged?.detail ?? undefined),
       nextSearch: nextSearchText(row.phase, row.due, now),
     });
     await state.tx(async (db) => {

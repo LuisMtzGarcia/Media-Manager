@@ -317,6 +317,31 @@ test("temporary failures send no setback; all codes and unknown codes get true c
     assert.equal(setbackCause("TORRENT_MISSING"), "source gone");
     assert.equal(setbackCause("PROVIDER_TEMPORARY"), "didn't work");
     assert.equal(setbackCause("SOME_UNKNOWN_CODE"), "didn't work");
+    assert.equal(
+      setbackCause(
+        "CONTENT_MISMATCH",
+        "Content rejected for \"X\": reason=unsupported image page: Run/005.gif rule=unsupported-image-page entry=Run/005.gif",
+      ),
+      "unsupported pages",
+    );
+    assert.equal(
+      setbackCause("UNSAFE_ARCHIVE", "Refused for \"X\": rule=unsupported-image-page entry=Run/005.gif"),
+      "unsupported pages",
+    );
+    assert.equal(
+      setbackCause(
+        "CONTENT_WRONG_WORK",
+        "Content rejected for \"X\": reason=different work rule=series entry=Run/001.cbz",
+      ),
+      "wrong series",
+    );
+    assert.equal(
+      setbackCause(
+        "CONTENT_MISMATCH",
+        "Content rejected for \"X\": reason=ambiguous series for issue 1 rule=series entry=Run/001.cbz",
+      ),
+      "wrong series",
+    );
     const actor = "telegram:605";
     const request = await addRequest(state, {
       actor,
@@ -355,6 +380,56 @@ test("temporary failures send no setback; all codes and unknown codes get true c
     const sent = await telegramBodies(state, actor);
     assert.equal(sent.length, 1);
     assert.match(sent[0]!, /^The first copy of \*Hawkeye\* didn't work\. No other copy is available\./);
+  });
+});
+
+test("refusal messages say unsupported pages or wrong series without rule or entry names", async () => {
+  await withSchema(async (state) => {
+    const pagesActor = "telegram:607";
+    const pages = await addRequest(state, {
+      actor: pagesActor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await addStep(state, pages, yTitle, 1, {
+      key: "unsupported-pages",
+      state: "failed",
+      progress: 0,
+      error: "CONTENT_MISMATCH",
+    });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CONTENT_MISMATCH',$2)", [
+      pages,
+      'Content rejected for "X": reason=unsupported image page: Run/005.gif rule=unsupported-image-page entry=Run/005.gif',
+    ]);
+    const seriesActor = "telegram:608";
+    const series = await addRequest(state, {
+      actor: seriesActor,
+      title: hawkeyeTitle,
+      units: [1],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await addStep(state, series, hawkeyeTitle, 1, {
+      key: "wrong-series",
+      state: "failed",
+      progress: 0,
+      error: "CONTENT_WRONG_WORK",
+    });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CONTENT_WRONG_WORK',$2)", [
+      series,
+      'Content rejected for "X": reason=different work rule=series entry=Run/001.cbz',
+    ]);
+    await dispatchRequestMessages(state);
+    const pageBodies = await telegramBodies(state, pagesActor);
+    const seriesBodies = await telegramBodies(state, seriesActor);
+    assert.equal(pageBodies.length, 1);
+    assert.equal(seriesBodies.length, 1);
+    assert.match(pageBodies[0]!, /^The first copy of \*Y: The Last Man\* had unsupported pages\./);
+    assert.match(seriesBodies[0]!, /^The first copy of \*Hawkeye\* was the wrong series\./);
+    for (const body of [pageBodies[0]!, seriesBodies[0]!])
+      assert.doesNotMatch(body, /rule=|entry=|unsupported-image-page|005\.gif|different work/);
   });
 });
 
