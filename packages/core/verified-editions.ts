@@ -294,11 +294,14 @@ export async function syncAllVerifiedEditions(db: Db, options: { day?: string } 
 }
 
 const COLLECTION_MARKERS: readonly [ComicCollectionKind, RegExp][] = [
-  ["omnibus", /\bomnibus(?:es)?\b/i],
-  ["compendium", /\bcompendiums?\b/i],
-  ["tpb", /\b(?:tpb|trade\s+paperback|trade\s+edition)\b/i],
-  ["hardcover", /\b(?:hardcover|hard\s*cover|deluxe(?:\s+edition)?|library\s+edition)\b/i],
-  ["collection", /\b(?:collected\s+(?:edition|volume|editions)|collection|graphic\s+novels?|gn)\b/i],
+  ["omnibus", /\b(?:the\s+)?omnibus(?:es)?\b/i],
+  ["compendium", /\b(?:the\s+)?compendiums?\b/i],
+  ["tpb", /\b(?:the\s+)?(?:tpb|trade\s+paperback|trade\s+edition)\b/i],
+  ["hardcover", /\b(?:the\s+)?(?:hardcover|hard\s*cover|deluxe(?:\s+edition)?|library\s+edition)\b/i],
+  [
+    "collection",
+    /\b(?:the\s+)?(?:collected\s+(?:edition|volume|editions)|complete\s+collection|collection|graphic\s+novels?|gn)\b/i,
+  ],
 ];
 const COLLECTION_REJECT =
   /\b(?:variants?|virgin|incentive|retailer|foil|sketch|facsimile|reprints?|second\s+printing|2nd\s+printing|3rd\s+printing|4th\s+printing|colored|coloured|recolored|annuals?|specials?|one[-\s]?shots?|samples?|preview|prologues?|epilogues?|bonus|extras?|packs?|bundles?|lot)\b/i;

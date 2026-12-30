@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import { bookOffer } from "./book-acquisition";
 import { collectionCommand } from "./collection-commands";
+import { parseListingName, type ComicListingFitContext } from "./comic-intake";
 import { type Title } from "./catalog";
 import {
   decide,
@@ -738,15 +739,80 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       kind: s.kind,
       aliases: [],
     }) as Title;
+    const target = {
+      data,
+      season: Number(s.season),
+      units: Array.isArray(s.units) ? s.units.map(Number) : [],
+    };
+    const parsedListing = parseListingName({
+      provider: row.release.provider,
+      ref: row.release.ref,
+      name: row.release.name,
+    });
+    let fitContext: ComicListingFitContext | undefined;
+    if (
+      data.kind === "comic" &&
+      parsedListing?.kind === "edition" &&
+      parsedListing.format === "single book" &&
+      !parsedListing.collected &&
+      !parsedListing.extras &&
+      parsedListing.volume === undefined &&
+      parsedListing.seriesVolume === undefined
+    ) {
+      try {
+        const evidenceRows = (
+          await db.query(
+            "select release->>'name' as name from discoveries where request=$1 and release->>'name' is not null order by priority,key limit 500",
+            [request],
+          )
+        ).rows as { name?: unknown }[];
+        const names = [
+          ...new Set(
+            [data.name, ...(Array.isArray(data.aliases) ? data.aliases : [])]
+              .filter((value): value is string => typeof value === "string" && !!value.trim())
+              .map((value) => value.toLowerCase()),
+          ),
+        ];
+        const titleRows = (
+          await db.query(
+            `select data->>'year' as year from titles
+             where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
+               and (lower(data->>'name') = any($1::text[])
+                 or exists(
+                   select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                   where lower(a) = any($1::text[])
+                 )
+                 or exists(
+                   select 1 from jsonb_array_elements_text($3::jsonb) t
+                   where lower(t) = lower(data->>'name')
+                      or exists(
+                        select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                        where lower(a) = lower(t)
+                      )
+                 ))
+             limit 100`,
+            [names, data.id, JSON.stringify(names)],
+          )
+        ).rows as { year?: unknown }[];
+        fitContext = {
+          otherListings: evidenceRows
+            .map((row) => (typeof row.name === "string" ? row.name : ""))
+            .filter(Boolean),
+          otherRunYears: titleRows
+            .map((row) => Number(row.year))
+            .filter((year) => Number.isSafeInteger(year) && year > 0),
+        };
+      } catch {
+        fitContext = undefined;
+      }
+    }
     const offer = bookOffer(
-      {
-        data,
-        season: Number(s.season),
-        units: Array.isArray(s.units) ? s.units.map(Number) : [],
-      },
+      target,
       row.release,
       row.decision,
       !!row.pack,
+      undefined,
+      fitContext,
     );
     if (!offer)
       return "Discovery only. Only an exact supported single book discovery without extras can be approved once.";

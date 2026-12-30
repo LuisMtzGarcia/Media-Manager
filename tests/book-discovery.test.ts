@@ -592,6 +592,7 @@ function fakeDiscoveryState(
     delay?: number;
     activeTitles?: number;
     sharedBudget?: number;
+    shared?: Record<string, number>;
     budgetAfter?: number;
     searchAttempt?: number;
     searchRetried?: boolean;
@@ -600,6 +601,7 @@ function fakeDiscoveryState(
     pendingRepeats?: number;
     pendingRepeatIntakes?: number;
     pendingIntakes?: number;
+    budgetWaitingIntakes?: number;
     pendingOlder?: number;
     pendingRepeatOlder?: number;
   } = {},
@@ -613,7 +615,7 @@ function fakeDiscoveryState(
   const progress = new Map<string, { searched: number[]; generalDone: boolean }>();
   const budgetUsed = new Map<string, number>();
   let budgetCalls = 0;
-  const sharedUsed = new Map<string, number>();
+  const sharedUsed = new Map<string, number>(Object.entries(options.shared ?? {}));
   let alerts = 0;
   const handle = async (sql: string, params: unknown[] = []) => {
     calls.push({ sql, params });
@@ -624,7 +626,11 @@ function fakeDiscoveryState(
         rows: [
           {
             pending_search: options.pendingFirstAttempts ?? 0,
-            pending_intakes: options.pendingIntakes ?? 0,
+            pending_intakes:
+              options.budgetWaitingIntakes !== undefined &&
+              sql.includes("last_error in ('BUDGET'")
+                ? options.budgetWaitingIntakes
+                : (options.pendingIntakes ?? 0),
             pending_repeat_search: options.pendingRepeats ?? (options.searchAttempt ? 1 : 0),
             pending_repeat_intakes: options.pendingRepeatIntakes ?? 0,
           },
@@ -695,6 +701,13 @@ function fakeDiscoveryState(
         generalDone: params[2] === true,
       });
       return { rowCount: 1, rows: [] };
+    }
+    if (sql.startsWith("select provider,used from discovery_shared_budget")) {
+      const providers = Array.isArray(params[0]) ? (params[0] as unknown[]).map(String) : [];
+      const rows = providers
+        .filter((provider) => sharedUsed.has(provider))
+        .map((provider) => ({ provider, used: sharedUsed.get(provider) }));
+      return { rowCount: rows.length, rows };
     }
     if (sql.startsWith("insert into discovery_shared_budget")) {
       const key = String(params[0]);
@@ -1912,7 +1925,7 @@ test("new search gets a full first attempt while stale retries cannot spend its 
   assert.ok(
     staleShared
       .filter((call) => String(call.params?.[0]).endsWith(":repeat"))
-      .every((call) => call.params?.[1] === 60),
+      .every((call) => call.params?.[1] === 90),
   );
   assert.ok(
     staleShared
@@ -2056,11 +2069,11 @@ test("typed comic intakes share the daily budget fairly with first searches, old
     call.sql.startsWith("insert into discovery_shared_budget"),
   );
   assert.ok(shared.length > 0);
-  // 15 new-work items share 90 as 6 each; two older items keep their 12 slots.
+  // 15 new-work items share 90 as 6 each; pools track usage under the daily cap.
   assert.ok(
     shared
       .filter((call) => String(call.params?.[0]).endsWith(":new"))
-      .every((call) => call.params?.[1] === 78),
+      .every((call) => call.params?.[1] === 90),
   );
   assert.ok(
     shared
@@ -2093,13 +2106,14 @@ test("budget reserve counts only waiting work for the provider and keeps a repea
   assert.deepEqual(
     nyaaShared.map((call) => call.params),
     [
-      ["nyaa:repeat", 60],
       ["nyaa", 90],
+      ["nyaa:repeat", 90],
     ],
   );
+  // No new Nyaa work is waiting, so its unused share is lent to repeats.
   assert.equal(
     nyaa.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-    60,
+    90,
   );
 
   const comics = fakeDiscoveryState({
@@ -2121,8 +2135,8 @@ test("budget reserve counts only waiting work for the provider and keeps a repea
   assert.deepEqual(
     comicsShared.map((call) => call.params),
     [
-      ["getcomics:repeat", 30],
       ["getcomics", 90],
+      ["getcomics:repeat", 90],
     ],
   );
   assert.equal(
@@ -2148,8 +2162,8 @@ test("budget reserve counts only waiting work for the provider and keeps a repea
   assert.deepEqual(
     intakeShared.map((call) => call.params),
     [
-      ["getcomics:new", 60],
       ["getcomics", 90],
+      ["getcomics:new", 90],
     ],
   );
   assert.equal(
@@ -2187,7 +2201,7 @@ test("explicit retry counts as new work without bypassing per-request or daily l
   );
   assert.deepEqual(
     [...new Set(shared.map((call) => call.params?.[0]))],
-    ["getcomics:new", "getcomics"],
+    ["getcomics", "getcomics:new"],
   );
   assert.ok(
     shared
@@ -2196,62 +2210,139 @@ test("explicit retry counts as new work without bypassing per-request or daily l
   );
 });
 
-test("repeat attempts keep their share and are served oldest first", async () => {
+test("repeat attempts keep a fair share while new work keeps its reserve", async () => {
   const empty = (async () =>
     new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
-  const older = fakeDiscoveryState({
-    activeTitles: 2,
-    searchAttempt: 1,
-    pendingRepeats: 2,
+  for (const request of ["y-older", "y-newer"]) {
+    const mock = fakeDiscoveryState({
+      activeTitles: 2,
+      searchAttempt: 1,
+      pendingRepeats: 2,
+      pendingIntakes: 13,
+      pendingFirstAttempts: 0,
+      pendingRepeatOlder: request === "y-newer" ? 1 : 0,
+    });
+    await new Discovery(mock.state as never, empty).fetchPage(
+      request,
+      "getcomics-rss",
+      `https://getcomics.org/?s=${request}`,
+      () => [],
+    );
+    assert.deepEqual(
+      mock.calls
+        .filter((call) => call.sql.startsWith("insert into discovery_shared_budget"))
+        .map((call) => call.params),
+      [
+        ["getcomics", 90],
+        ["getcomics:repeat", 90],
+      ],
+    );
+    assert.equal(
+      mock.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
+      15,
+    );
+  }
+});
+
+test("tonight's real day: 13 lookups, two Y repeats and 20 other repeats all get searches", async () => {
+  const empty = (async () =>
+    new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
+  const mock = fakeDiscoveryState({
+    activeTitles: 22,
     pendingIntakes: 13,
+    pendingRepeats: 22,
     pendingFirstAttempts: 0,
-    pendingRepeatOlder: 0,
+    searchAttempt: 1,
   });
-  await new Discovery(older.state as never, empty).fetchPage(
-    "y-older",
+  const discovery = new Discovery(mock.state as never, empty);
+  for (let index = 0; index < 13; index++) {
+    for (let query = 0; query < 4; query++)
+      await discovery.fetchPage(
+        { comicIntake: index + 1 },
+        "getcomics-rss",
+        `https://getcomics.org/?s=lookup-${index}-${query}`,
+        () => [],
+      );
+  }
+  const repeats = ["y-older", "y-newer", ...Array.from({ length: 20 }, (_, i) => `repeat-${i}`)];
+  for (const request of repeats)
+    await discovery.fetchPage(
+      request,
+      "getcomics-rss",
+      `https://getcomics.org/?s=${request}`,
+      () => [],
+    );
+  const shared = mock.calls.filter((call) =>
+    call.sql.startsWith("insert into discovery_shared_budget"),
+  );
+  assert.equal(shared.length, (13 * 4 + 22) * 2);
+  assert.ok(shared.every((call) => call.params?.[1] === 90));
+});
+
+test("unused share is lent and a budget-share waiter succeeds after the share frees", async () => {
+  const empty = (async () =>
+    new Response("<rss><channel></channel></rss>", { status: 200 })) as typeof fetch;
+  const options = {
+    activeTitles: 22,
+    searchAttempt: 1,
+    pendingIntakes: 1,
+    budgetWaitingIntakes: 5,
+    pendingRepeats: 22,
+    pendingFirstAttempts: 0,
+    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
+  };
+  const mock = fakeDiscoveryState(options);
+  const discovery = new Discovery(mock.state as never, empty);
+  // Live-shaped: five lookups waiting on the old new-pool wall are counted,
+  // so the remaining 20 slots split by need instead of stopping at 30/30.
+  await discovery.fetchPage(
+    { comicIntake: 9 },
     "getcomics-rss",
-    "https://getcomics.org/?s=older",
+    "https://getcomics.org/?s=darth",
     () => [],
   );
-  assert.deepEqual(
-    older.calls
-      .filter((call) => call.sql.startsWith("insert into discovery_shared_budget"))
-      .map((call) => call.params),
-    [
-      ["getcomics:repeat", 30],
-      ["getcomics", 90],
-    ],
+  assert.equal(
+    mock.calls.find((call) => call.sql.startsWith("insert into comic_intake_budget"))?.params?.[2],
+    8,
   );
   assert.equal(
-    older.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-    15,
+    [...mock.calls].reverse().find((call) => call.sql.startsWith("insert into discovery_shared_budget"))
+      ?.params?.[1],
+    90,
   );
 
-  const newer = fakeDiscoveryState({
-    activeTitles: 2,
+  const blocked = fakeDiscoveryState({
+    activeTitles: 22,
     searchAttempt: 1,
-    pendingRepeats: 2,
-    pendingIntakes: 13,
+    pendingIntakes: 1,
+    pendingRepeats: 22,
     pendingFirstAttempts: 0,
-    pendingRepeatOlder: 1,
+    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
   });
-  await new Discovery(newer.state as never, empty).fetchPage(
-    "y-newer",
+  const waiting = new Discovery(blocked.state as never, empty);
+  await assert.rejects(
+    waiting.fetchPage(
+      { comicIntake: 10 },
+      "getcomics-rss",
+      "https://getcomics.org/?s=blocked",
+      () => [],
+    ),
+    /BUDGET_SHARE/,
+  );
+  // The repeat work is no longer runnable today; its unused share is lent.
+  options.pendingRepeats = 0;
+  const freed = fakeDiscoveryState({
+    ...options,
+    shared: { getcomics: 70, "getcomics:new": 30, "getcomics:repeat": 3 },
+  });
+  await new Discovery(freed.state as never, empty).fetchPage(
+    { comicIntake: 10 },
     "getcomics-rss",
-    "https://getcomics.org/?s=newer",
+    "https://getcomics.org/?s=retry-same-day",
     () => [],
   );
-  assert.deepEqual(
-    newer.calls
-      .filter((call) => call.sql.startsWith("insert into discovery_shared_budget"))
-      .map((call) => call.params),
-    [
-      ["getcomics:repeat", 15],
-      ["getcomics", 90],
-    ],
-  );
   assert.equal(
-    newer.calls.find((call) => call.sql.startsWith("insert into acquisition_budget"))?.params?.[2],
-    15,
+    freed.calls.find((call) => call.sql.startsWith("insert into discovery_shared_budget"))?.params?.[1],
+    90,
   );
 });

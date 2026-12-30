@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { catalog, legacyNormalize, normalize, parse, titleLookupKey, type Title } from "./catalog";
+import { curatedComicTitles } from "./book-catalog";
 import { cleanComicTitle, comicSignals, extractCreator } from "./comic-requests";
 import { Discovery, getcomicsQueries, searchUrl } from "./discovery";
 import { rss } from "./listings";
@@ -526,13 +527,137 @@ function canonicalComicSeries(raw: string, keepEdition = false) {
     .replace(/\b(?:18|19|20)\d{2}\b/g, " ")
     .replace(/\b(?:cbz|cbr|zip|rar|7z)\b/gi, " ")
     .replace(/[\s,;:–—-]+$/g, " ")
-    .trim();
+    .trim()
+    .replace(/\s+(?:the|a|an)$/i, "");
   return normalize(s);
 }
 export type ComicListingFitContext = {
   otherListings?: ReadonlyArray<string | { name: string }>;
-  otherRunYears?: number[];
+  otherRunYears?: readonly number[];
 };
+function comicWorkNames(title: Pick<Title, "name" | "aliases">): string[] {
+  return [
+    ...new Set(
+      [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]
+        .filter((value): value is string => typeof value === "string" && !!value.trim())
+        .map(normalize)
+        .filter(Boolean),
+    ),
+  ];
+}
+function comicTitleShowsSeries(value: {
+  finished?: unknown;
+  ongoing?: unknown;
+  status?: unknown;
+  released?: unknown;
+}): boolean {
+  if (value.finished === false || value.ongoing === true) return true;
+  if (
+    typeof value.status === "string" &&
+    /^(?:ongoing|continuing|running|present|hiatus|cancelled|canceled)$/i.test(value.status.trim())
+  )
+    return true;
+  const released =
+    typeof value.released === "number"
+      ? value.released
+      : typeof value.released === "string" && /^\d+$/.test(value.released.trim())
+        ? Number(value.released)
+        : undefined;
+  return released !== undefined && Number.isSafeInteger(released) && released > 1;
+}
+function markerlessTitleSeriesEvidence(
+  title: Title,
+  context?: ComicListingFitContext,
+): boolean {
+  const names = comicWorkNames(title);
+  if (comicTitleShowsSeries(title as Title & { finished?: unknown; ongoing?: unknown; status?: unknown; released?: unknown }))
+    return true;
+  const builtIns: Array<Pick<Title, "name" | "aliases" | "kind"> & { finished?: unknown; ongoing?: unknown; status?: unknown; released?: unknown }> = [
+    ...catalog.filter((entry) => entry.kind === "comic"),
+    ...curatedComicTitles().filter((entry) => entry.kind === "comic"),
+  ];
+  for (const entry of builtIns) {
+    if (!comicWorkNames(entry).some((name) => names.includes(name))) continue;
+    if (comicTitleShowsSeries(entry)) return true;
+  }
+  if ((context?.otherRunYears?.length ?? 0) > 0) return true;
+  return false;
+}
+function markerlessListingSeriesEvidence(
+  title: Title,
+  releaseName: string,
+  context?: ComicListingFitContext,
+): boolean {
+  const names = comicWorkNames(title);
+  const raw = cleanText(releaseName);
+  for (const entry of context?.otherListings ?? []) {
+    const otherName = typeof entry === "string" ? entry : entry?.name;
+    if (typeof otherName !== "string" || !otherName.trim() || otherName === raw) continue;
+    const parsed = parseListingName({ provider: "getcomics", ref: "/", name: otherName });
+    if (!parsed) continue;
+    const normalized = cleanText(otherName)
+      .replace(/\u00e2\u20ac\u201c/g, "\u2013")
+      .replace(/[\u2013\u2014\u2212]/g, "-")
+      .replace(/[._]/g, " ")
+      .trim();
+    const main = normalized.split(/\s+\+\s+/)[0] ?? normalized;
+    const hasIssueOrVolume =
+      parsed.kind === "range" ||
+      parsed.kind === "single" ||
+      parsed.volume !== undefined ||
+      parsed.seriesVolume !== undefined ||
+      /\b(?:book|vol(?:ume)?)\.?\s*#?\d/i.test(main) ||
+      /#\s*\d+/.test(main);
+    if (!hasIssueOrVolume) continue;
+    const candidates = [
+      canonicalComicSeries(normalized, true),
+      canonicalComicSeries(normalized),
+      canonicalComicSeries(parsed.series ?? "", true),
+      canonicalComicSeries(parsed.series ?? ""),
+    ].filter(Boolean);
+    if (candidates.some((candidate) => names.includes(candidate))) return true;
+    const noParens = normalized.replace(/\([^)]*\)|\[[^\]]*\]/g, " ").trim();
+    const bare = noParens.match(/^(.*?)\s+#?0*([1-9]\d{0,3})\s*$/);
+    if (bare && !/^(?:18|19|20)\d{2}$/.test(bare[2] ?? "")) {
+      const prefix = canonicalComicSeries(bare[1] ?? "");
+      if (prefix && names.includes(prefix)) return true;
+    }
+  }
+  return false;
+}
+export function markerlessSingleBookWork(
+  title: Title,
+  releaseName: string,
+  requestedUnits: number[],
+  context?: ComicListingFitContext,
+): boolean {
+  if (title.kind !== "comic") return false;
+  const parsed = parseListingName({ provider: "getcomics", ref: "/", name: releaseName });
+  if (!parsed || parsed.kind !== "edition" || parsed.collected || parsed.extras) return false;
+  if (parsed.volume !== undefined || parsed.seriesVolume !== undefined) return false;
+  if (parsed.format !== "single book" || parsed.year !== title.year) return false;
+  const names = comicWorkNames(title);
+  const raw = cleanText(releaseName);
+  const rawKey = canonicalComicSeries(raw, true);
+  const fullKey = canonicalComicSeries(raw);
+  if (!names.includes(rawKey) && !names.includes(fullKey)) return false;
+  const requested = [...new Set(requestedUnits)]
+    .map(Number)
+    .filter((unit) => Number.isSafeInteger(unit) && unit > 0)
+    .sort((a, b) => a - b);
+  if (requested.length !== 1 || requested[0] !== 1) return false;
+  const meta = title as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (meta.finished === false || meta.ongoing === true) return false;
+  if (meta.released !== undefined && meta.released !== 1) return false;
+  if (
+    typeof meta.status === "string" &&
+    /^(?:ongoing|continuing|running|present|hiatus|cancelled|canceled)$/i.test(meta.status.trim())
+  )
+    return false;
+  if (markerlessTitleSeriesEvidence(title, context)) return false;
+  if (markerlessListingSeriesEvidence(title, releaseName, context)) return false;
+  return true;
+}
 export type ComicListingFit = {
   parsed: ParsedListing;
   seriesKey: string;
@@ -552,6 +677,7 @@ export type ComicListingFit = {
   volumeLessEdition: boolean;
   ambiguousRun: boolean;
   datedRightRun: boolean;
+  markerless: boolean;
   autoSafe: boolean;
 };
 // ONE answer for a comic listing: is it this work, is its year this run, and
@@ -691,6 +817,7 @@ export function comicListingFit(
   let whole = false;
   let bookSet: ComicListingFit["bookSet"];
   let singleVolume = false;
+  let markerless = false;
   const volumeLessEdition =
     !range &&
     single === undefined &&
@@ -755,6 +882,11 @@ export function comicListingFit(
       full = requested.length > 0;
       covered = requested.slice();
     }
+  } else if (markerlessSingleBookWork(title, raw, requested, context)) {
+    whole = true;
+    markerless = true;
+    full = requested.length > 0;
+    covered = requested.slice();
   }
   let ambiguousRun = multipleComicRuns(title);
   if (!ambiguousRun && context?.otherRunYears?.some((otherYear) => otherYear !== title.year))
@@ -815,6 +947,7 @@ export function comicListingFit(
     volumeLessEdition,
     ambiguousRun,
     datedRightRun,
+    markerless,
     autoSafe,
   };
 }
@@ -1980,8 +2113,10 @@ async function lookupComicHits(
   intakeId: number,
   titleText: string,
   scope: Record<string, unknown>,
+  observer?: { discovery?: Discovery },
 ): Promise<{ hits: IntakeHit[]; complete: boolean }> {
   const disc = new Discovery(state);
+  if (observer) observer.discovery = disc;
   const req = requestDetails(effectiveRequestTitle(titleText, scope), scope);
   const year = typeof scope.year === "number" ? scope.year : 0;
   const title = cleanText(req.title || cleanText(titleText));
@@ -2240,16 +2375,6 @@ export class ComicIntakeWorker {
         ).rows[0];
         return Boolean(row);
       };
-      const finish = async (state: string, extra: { last_error?: string | null; next?: string } = {}) =>
-        this.state.tx(async (db) => {
-          if (!(await fenced(db))) return;
-          await db.query(
-            `update comic_intakes set state=$2,lease_token=null,lease_until=null,last_error=$3,
-             ${extra.next ? `next_attempt=${extra.next},` : ""} updated=now()
-             where id=$1 and state='running' and lease_token=$4`,
-            [id, state, extra.last_error ?? null, token],
-          );
-        });
       const expiredBody =
         claimed.classification === "unsure"
           ? `The comic request for "${claimed.title_text}" expired after 30 days without a choice. Nothing was downloaded.`
@@ -2282,10 +2407,11 @@ export class ComicIntakeWorker {
             await promoteIntakeQuestion(db, claimed.actor);
             return true;
           }
-          const backoff = retryDelay(claimed.attempts);
+          const effectiveAttempts = realRequest ? claimed.attempts : Math.max(0, claimed.attempts - 1);
+          const backoff = retryDelay(effectiveAttempts);
           await db.query(
-            `update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='NO_MATCH',next_attempt=now()+interval '${backoff} seconds',updated=now() where id=$1 and state='running' and lease_token=$2`,
-            [id, token],
+            `update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='NO_MATCH',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=now()+interval '${backoff} seconds',updated=now() where id=$1 and state='running' and lease_token=$2`,
+            [id, token, realRequest],
           );
           await queueIntakeMessage(
             db,
@@ -2327,8 +2453,8 @@ export class ComicIntakeWorker {
             [id, claimed.actor],
           );
           await db.query(
-            "update comic_intakes set state='ambiguous',classification='unsure',lease_token=null,lease_until=null,last_error=$3,updated=now() where id=$1 and state='running' and lease_token=$2",
-            [id, token, reason.slice(0, 120)],
+            "update comic_intakes set state='ambiguous',classification='unsure',lease_token=null,lease_until=null,last_error=$3,attempts=case when $4::boolean then attempts else greatest(0,attempts-1) end,updated=now() where id=$1 and state='running' and lease_token=$2",
+            [id, token, reason.slice(0, 120), realRequest],
           );
           await promoteIntakeQuestion(db, claimed.actor);
           return true;
@@ -2356,14 +2482,27 @@ export class ComicIntakeWorker {
           );
           return true;
         });
+      let observer: { discovery?: Discovery } = {};
+      const providerRequested = () =>
+        !!search ||
+        (observer.discovery?.providerRequestCount({ comicIntake: claimed.id }) ?? 0) > 0;
+      let realRequest = !!search;
       try {
         if (claimed.expired) {
           await finishExpired();
           return 1;
         }
+        observer = {};
         const lookedUp = search
           ? { hits: await search(claimed.id, claimed.title_text), complete: true }
-          : await lookupComicHits(this.state, claimed.id, claimed.title_text, claimed.scope);
+          : await lookupComicHits(
+              this.state,
+              claimed.id,
+              claimed.title_text,
+              claimed.scope,
+              observer,
+            );
+        realRequest = providerRequested();
         const result = classifyIntake(lookedUp.hits, claimed.title_text, claimed.scope, {
           complete: lookedUp.complete,
         });
@@ -2382,8 +2521,25 @@ export class ComicIntakeWorker {
           await finishExpired();
           return 1;
         }
+        realRequest = providerRequested();
         const code =
           e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
+        if (code === "BUDGET_SHARE") {
+          await this.state.tx(async (db) => {
+            if (!(await fenced(db))) return;
+            await db.query(
+              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET_SHARE',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=now()+interval '60 seconds',updated=now() where id=$1 and state='running' and lease_token=$2",
+              [id, token, realRequest],
+            );
+            await queueIntakeMessage(
+              db,
+              claimed.actor,
+              `intake:${id}:budget-share`,
+              `The GetComics search budget is reserved for other work for "${claimed.title_text}". I'll try again shortly.`,
+            );
+          });
+          return 1;
+        }
         if (code === "BUDGET") {
           await this.state.tx(async (db) => {
             if (!(await fenced(db))) return;
@@ -2393,8 +2549,8 @@ export class ComicIntakeWorker {
               )
             ).rows[0] as { at?: string } | undefined;
             await db.query(
-              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET',next_attempt=date_trunc('day', now()) + interval '1 day',updated=now() where id=$1 and state='running' and lease_token=$2",
-              [id, token],
+              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET',attempts=case when $3::boolean then attempts else greatest(0,attempts-1) end,next_attempt=date_trunc('day', now()) + interval '1 day',updated=now() where id=$1 and state='running' and lease_token=$2",
+              [id, token, realRequest],
             );
             await queueIntakeMessage(
               db,
@@ -2405,8 +2561,15 @@ export class ComicIntakeWorker {
           });
           return 1;
         }
-        const backoff = retryDelay(claimed.attempts);
-        await finish("pending", { last_error: code, next: `now() + interval '${backoff} seconds'` });
+        const effectiveAttempts = realRequest ? claimed.attempts : Math.max(0, claimed.attempts - 1);
+        const backoff = retryDelay(effectiveAttempts);
+        await this.state.tx(async (db) => {
+          if (!(await fenced(db))) return;
+          await db.query(
+            "update comic_intakes set state='pending',lease_token=null,lease_until=null,last_error=$3,attempts=case when $4::boolean then attempts else greatest(0,attempts-1) end,next_attempt=now()+$5*interval '1 second',updated=now() where id=$1 and state='running' and lease_token=$2",
+            [id, token, code, realRequest, backoff],
+          );
+        });
         return 1;
       }
     };

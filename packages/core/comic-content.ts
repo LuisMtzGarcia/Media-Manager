@@ -952,10 +952,27 @@ function editionRange(units: number[]) {
   return Array.from({ length: sorted[sorted.length - 1]! - sorted[0]! + 1 }, (_, index) => sorted[0]! + index);
 }
 
+function comicInfoShowsIssueOfSeries(info: BookInfo | undefined) {
+  if (!info) return false;
+  const rawCount = info.Count;
+  const count =
+    typeof rawCount === "number"
+      ? rawCount
+      : typeof rawCount === "string" && /^\d+$/.test(rawCount.trim())
+        ? Number(rawCount)
+        : typeof rawCount === "string"
+          ? Number(rawCount.match(/\d+/)?.[0] ?? "")
+          : undefined;
+  const number = typeof info.Number === "number" && Number.isSafeInteger(info.Number) ? info.Number : undefined;
+  if (count !== undefined && Number.isSafeInteger(count) && count > 1) return true;
+  if (number !== undefined && number > 1) return true;
+  return false;
+}
+
 export async function inspectComicContent(
   data: Buffer,
   title: Title,
-  options: { units: number[]; processingDir?: string; releaseName?: string },
+  options: { units: number[]; processingDir?: string; releaseName?: string; singleBook?: boolean },
 ): Promise<ComicContentReport> {
   const limits = bookLimits(data.length);
   const declared = declaredRanges(options.releaseName);
@@ -997,6 +1014,8 @@ export async function inspectComicContent(
     (candidate) => !candidate.side && !isExtraName(candidate.path),
   );
   if (!realCandidates.length) return reject("no requested issues", "issues");
+  if (options.singleBook && realCandidates.length !== 1)
+    return reject("not one complete book", "issues");
 
   // A single flat book (or a single folder/archive) is one work. If several
   // issues are requested it is judged as an edition/omnibus.
@@ -1076,6 +1095,12 @@ export async function inspectComicContent(
           return reject("wrong issue", "single");
         if (namedIssue !== undefined && namedIssue !== wanted[0])
           return reject("wrong issue", "single");
+      }
+      if (options.singleBook) {
+        if (comicInfoShowsIssueOfSeries(info))
+          return reject("single issue of a series", "single");
+        if (candidate.pages < COMIC_CONTENT_MIN_COLLECTED_PAGES)
+          return reject("tiny page count", "single");
       }
       if (candidate.pages < COMIC_CONTENT_MIN_SPECIAL_PAGES)
         return reject("tiny page count", "single");

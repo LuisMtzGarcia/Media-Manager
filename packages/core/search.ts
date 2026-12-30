@@ -129,13 +129,14 @@ function exactComicAutoApproval(
   release: Hit,
   decision: Parameters<typeof bookOffer>[2],
   pack: boolean,
+  fitContext?: ComicListingFitContext,
 ) {
   if (s.data.kind !== "comic" || release.grant || release.extra || pack) return false;
-  const offer = bookOffer(s, release, decision, pack);
+  const offer = bookOffer(s, release, decision, pack, undefined, fitContext);
   if (!offer) return false;
   const requested = sortedUnits(s.requested ?? s.units);
   const remaining = sortedUnits(s.units);
-  const fit = comicListingFit(s.data, release, requested);
+  const fit = comicListingFit(s.data, release, requested, fitContext);
   const planCoverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
   return (
     fit.workMatch &&
@@ -187,8 +188,9 @@ function bookOfferForUnits(
   release: Hit,
   decision: Parameters<typeof bookOffer>[2],
   pack: boolean,
+  fitContext?: ComicListingFitContext,
 ) {
-  const direct = bookOffer(s, release, decision, pack);
+  const direct = bookOffer(s, release, decision, pack, undefined, fitContext);
   if (direct) return direct;
   if (s.data.kind !== "comic" || release.grant || release.extra || pack) return;
   const parsed = parseListingName({
@@ -199,7 +201,7 @@ function bookOfferForUnits(
   if (!parsed || parsed.kind === "invalid") return;
   const coverage = listingUnits(parsed).filter((unit) => s.units.includes(unit));
   if (!coverage.length) return;
-  const offer = bookOffer({ ...s, units: coverage }, release, decision, pack);
+  const offer = bookOffer({ ...s, units: coverage }, release, decision, pack, undefined, fitContext);
   if (!offer) return;
   const planCoverage = offer.plan.coverage ?? [offer.unit];
   if (planCoverage.some((unit) => !coverage.includes(unit))) return;
@@ -565,20 +567,39 @@ export class Searches {
       }
     });
   }
-  private async otherComicRunYears(title: Search["data"]) {
+  private async comicTitleYears(
+    title: Search["data"],
+    queryable: Pick<PoolClient, "query"> = this.state.pool,
+  ) {
     if (title.kind !== "comic") return [];
+    const names = [
+      ...new Set(
+        [title.name, ...(Array.isArray(title.aliases) ? title.aliases : [])]
+          .filter((value): value is string => typeof value === "string" && !!value.trim())
+          .map((value) => value.toLowerCase()),
+      ),
+    ];
+    if (!names.length) return [];
     try {
       const rows = (
-        await this.state.pool.query(
+        await queryable.query(
           `select data->>'year' as year from titles
            where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
-             and (lower(data->>'name')=lower($1)
+             and (lower(data->>'name') = any($1::text[])
                or exists(
                  select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
-                 where lower(a)=lower($1)
+                 where lower(a) = any($1::text[])
+               )
+               or exists(
+                 select 1 from jsonb_array_elements_text($3::jsonb) t
+                 where lower(t) = lower(data->>'name')
+                    or exists(
+                      select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
+                      where lower(a) = lower(t)
+                    )
                ))
            limit 100`,
-          [title.name, title.id],
+          [names, title.id, JSON.stringify(names)],
         )
       ).rows as { year?: unknown }[];
       return rows
@@ -587,6 +608,9 @@ export class Searches {
     } catch {
       return [];
     }
+  }
+  private async otherComicRunYears(title: Search["data"]) {
+    return this.comicTitleYears(title);
   }
   private async change(s: Search, callback: (db: PoolClient) => Promise<void>) {
     return this.state.tx(async (db) => {
@@ -660,9 +684,25 @@ export class Searches {
       : await this.state.pool.query(query, [request]);
     return result.rows as ChosenListingRow[];
   }
-  private async save(s: Search, hits: Hit[], notes: string[]) {
-    let rows = decide(s, hits)
-      .map((verdict) => bookDecision(s, verdict))
+  private async save(
+    s: Search,
+    hits: Hit[],
+    notes: string[],
+    options: { countAttempt?: boolean; logNotes?: boolean } = {},
+  ) {
+    const increment = options.countAttempt === false ? 0 : 1;
+    const logNotes = options.logNotes !== false;
+    let fitContext: ComicListingFitContext | undefined;
+    if (s.data.kind === "comic") {
+      fitContext = {
+        otherListings: hits
+          .map((hit) => hit.name)
+          .filter((name): name is string => typeof name === "string" && !!name.trim()),
+        otherRunYears: await this.comicTitleYears(s.data),
+      };
+    }
+    let rows = decide(s, hits, undefined, fitContext)
+      .map((verdict) => bookDecision(s, verdict, undefined, fitContext))
       .slice(0, 300);
     if (s.data.kind === "comic") {
       const chosen = await this.chosenListings(s.request);
@@ -670,7 +710,7 @@ export class Searches {
         rows = rows.map((row) => {
           if (row.outcome !== "reject") return row;
           const requested = sortedUnits(s.requested ?? s.units);
-          const fit = comicListingFit(s.data, row.hit, requested);
+          const fit = comicListingFit(s.data, row.hit, requested, fitContext);
           if (!fit.workMatch || !fit.yearOk) return row;
           return {
             ...row,
@@ -684,7 +724,7 @@ export class Searches {
     }
     if (s.data.kind === "comic") {
       for (const row of rows) {
-        const offer = bookOffer(s, row.hit, row);
+        const offer = bookOffer(s, row.hit, row, false, undefined, fitContext);
         if (!offer?.plan.volume || !offer.plan.coverage?.length) continue;
         const volume = offer.plan.volume;
         const target = row as unknown as Record<string, unknown>;
@@ -747,7 +787,7 @@ export class Searches {
     }));
     const done = await this.state.tx(async (db) => {
       const found = await db.query(
-        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' and phase not in ('complete','expired') for update",
         [s.request, s.revision],
       );
       if (!found.rowCount) return false;
@@ -756,17 +796,18 @@ export class Searches {
         [s.request],
       );
       if (staged.rowCount) return false;
-      await db.query("update searches set attempt=attempt+1,changed=now() where request=$1", [
-        s.request,
-      ]);
+      if (increment)
+        await db.query("update searches set attempt=attempt+1,changed=now() where request=$1", [
+          s.request,
+        ]);
       await db.query(
         "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision,accepted=case when (discoveries.release->>'infoHash') is distinct from (excluded.release->>'infoHash') then false else discoveries.accepted end",
-        [s.request, s.attempt + 1, JSON.stringify(payload)],
+        [s.request, s.attempt + increment, JSON.stringify(payload)],
       );
-      for (const n of notes) await journal(db, s.request, "QUERY", n);
+      if (logNotes) for (const n of notes) await journal(db, s.request, "QUERY", n);
       return true;
     });
-    if (done) s.attempt++;
+    if (done && increment) s.attempt++;
     return done;
   }
   private async autoApprove(
@@ -776,7 +817,7 @@ export class Searches {
   ) {
     return this.state.tx(async (db) => {
       const found = await db.query(
-        `select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and ${enabledSql("s")} and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s`,
+        `select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.phase not in ('complete','expired','processing') and ${enabledSql("s")} and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s`,
         [s.request, s.revision, discoveryKey],
       );
       if (!found.rowCount) return false;
@@ -812,27 +853,7 @@ export class Searches {
       } catch {
         evidenceNames = [];
       }
-      let evidenceTitleYears: number[] = [];
-      try {
-        const titleRows = (
-          await db.query(
-            `select data->>'year' as year from titles
-             where data->>'kind'='comic' and data->>'retired' is null and data->>'id'<>$2
-               and (lower(data->>'name')=lower($1)
-                 or exists(
-                   select 1 from jsonb_array_elements_text(coalesce(data->'aliases','[]'::jsonb)) a
-                   where lower(a)=lower($1)
-                 ))
-             limit 100`,
-            [s.data.name, s.data.id],
-          )
-        ).rows as { year?: unknown }[];
-        evidenceTitleYears = titleRows
-          .map((row) => Number(row.year))
-          .filter((year) => Number.isSafeInteger(year) && year > 0);
-      } catch {
-        evidenceTitleYears = [];
-      }
+      const evidenceTitleYears = await this.comicTitleYears(s.data, db);
       const effectiveContext: ComicListingFitContext = {
         otherListings: evidenceNames.length
           ? evidenceNames
@@ -842,19 +863,33 @@ export class Searches {
           : (fitContext?.otherRunYears ?? []),
       };
       const chosen = await this.chosenListings(s.request, db);
-      let approvedKeys: string[] = [];
+      let activeChosen = chosen;
       if (chosen.length) {
+        const failedRows = (
+          await db.query(
+            "select release from discoveries where request=$1 and rejected and (reject_source='auto' or reject_source is null)",
+            [s.request],
+          )
+        ).rows as { release: Hit }[];
+        if (failedRows.length)
+          activeChosen = chosen.filter(
+            (entry) => !failedRows.some((row) => chosenListingMatches(row.release, entry)),
+          );
+      }
+      const chosenFailed = chosen.length > 0 && activeChosen.length === 0;
+      let approvedKeys: string[] = [];
+      if (activeChosen.length) {
         const matched: Array<{
           key: string;
           listingCoverage: number[];
           planCoverage: number[];
         }> = [];
-        for (const entry of chosen) {
+        for (const entry of activeChosen) {
           const row = rows.find((candidate) => chosenListingMatches(candidate.release, entry));
           if (!row) return false;
           const offer =
             chosenPlan(s, row.release) ??
-            bookOfferForUnits(s, row.release, row.decision, !!row.pack);
+            bookOfferForUnits(s, row.release, row.decision, !!row.pack, effectiveContext);
           if (!offer) return false;
           const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           let listingCoverage = sortedUnits(fitCoverage(fit, requested));
@@ -890,7 +925,14 @@ export class Searches {
         if (!sameUnits(sortedUnits(coveredPlan), remaining)) return false;
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
       } else if (s.data.kind === "manga") {
-        const offer = bookOffer(s, current.release, current.decision, !!current.pack);
+        const offer = bookOffer(
+          s,
+          current.release,
+          current.decision,
+          !!current.pack,
+          undefined,
+          effectiveContext,
+        );
         if (!offer?.plan.complete || !offer.plan.wholeEdition) return false;
         if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
         const requested = sortedUnits(s.requested ?? s.units);
@@ -900,7 +942,7 @@ export class Searches {
       } else {
         const candidate = (row: (typeof rows)[number]) => {
           if (s.data.kind !== "comic" || row.release.grant || row.release.extra || row.pack) return;
-          const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
+          const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack, effectiveContext);
           if (!offer) return;
           const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
           if (!fit.workMatch || !fit.yearOk || !fit.autoSafe) return;
@@ -918,11 +960,21 @@ export class Searches {
           current.release,
           current.decision,
           !!current.pack,
+          effectiveContext,
         );
-        const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
+        const single = exactComicAutoApproval(
+          s,
+          current.release,
+          current.decision,
+          !!current.pack,
+          effectiveContext,
+        );
         if (completeOffer?.plan.complete) {
           const fit = comicListingFit(s.data, current.release, requested, effectiveContext);
-          if (!fit.workMatch || !fit.yearOk || !fit.full || !fit.autoSafe) return false;
+          if (!fit.workMatch || !fit.yearOk || !fit.full) return false;
+          if (!fit.autoSafe) return false;
+          if (completeOffer.plan.title !== s.data.id || completeOffer.plan.year !== s.data.year)
+            return false;
           approvedKeys = [discoveryKey];
         } else if (single) {
           const currentFit = comicListingFit(s.data, current.release, requested, effectiveContext);
@@ -930,7 +982,13 @@ export class Searches {
           for (const other of rows) {
             if (other.key === discoveryKey) continue;
             if (!storedSeedsConfirmed(other.release)) continue;
-            const otherOffer = bookOfferForUnits(s, other.release, other.decision, !!other.pack);
+            const otherOffer = bookOfferForUnits(
+              s,
+              other.release,
+              other.decision,
+              !!other.pack,
+              effectiveContext,
+            );
             if (!otherOffer) continue;
             const fit = comicListingFit(s.data, other.release, requested, effectiveContext);
             if (
@@ -967,7 +1025,13 @@ export class Searches {
           for (const row of rows) {
             if (pickedKeys.has(row.key)) continue;
             if (!storedSeedsConfirmed(row.release)) continue;
-            const offer = bookOfferForUnits(s, row.release, row.decision, !!row.pack);
+            const offer = bookOfferForUnits(
+              s,
+              row.release,
+              row.decision,
+              !!row.pack,
+              effectiveContext,
+            );
             if (!offer) continue;
             const fit = comicListingFit(s.data, row.release, requested, effectiveContext);
             if (
@@ -992,7 +1056,7 @@ export class Searches {
         " " +
         discoveryKey.slice(0, 12) +
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
-        (chosen.length
+        (chosen.length && !chosenFailed
           ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
           : s.data.kind === "manga"
             ? " once automatically for this complete manga edition. No standing trust, pack or bypass is created."
@@ -1005,7 +1069,10 @@ export class Searches {
       return true;
     });
   }
-  private async firstSearchReport(s: Search): Promise<string | undefined> {
+  private async firstSearchReport(
+    s: Search,
+    recentNotes: string[] = [],
+  ): Promise<string | undefined> {
     try {
       const logs = (
         await this.state.pool.query(
@@ -1016,8 +1083,8 @@ export class Searches {
       // A provider/budget stop is not a completed full search; keep the
       // existing limited-search wording for that case.
       if (
-        logs.some((row) =>
-          /\b(?:BUDGET|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|SEARCH_CHANGED|PROVIDER_[A-Z_]+)\b/.test(
+        [...logs, ...recentNotes.map((detail) => ({ detail }))].some((row) =>
+          /\b(?:BUDGET(?:_SHARE)?|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|SEARCH_CHANGED|PROVIDER_[A-Z_]+)\b/.test(
             String(row.detail),
           ),
         )
@@ -1099,7 +1166,7 @@ export class Searches {
       return undefined;
     }
   }
-  private async choose(s: Search, entries: Grant[]) {
+  private async choose(s: Search, entries: Grant[], recentNotes: string[] = []) {
     let choices = (
       await this.state.pool.query(
         "select d.*,ts.actor is not null trusted from discoveries d left join trusted_sources ts on ts.actor=$3 and ts.kind=$4 and ts.identity=(d.release->>'provider')||'/'||(d.release->>'issuer') where request=$1 and attempt=$2 and not rejected and decision->>'outcome'<>'reject' order by priority,key",
@@ -1158,14 +1225,14 @@ export class Searches {
         );
       }
       if (s.attempt <= 1) {
-        const report = await this.firstSearchReport(s);
+        const report = await this.firstSearchReport(s, recentNotes);
         if (report) return this.set(s, "waiting", report, 86400);
       }
       const result = await this.state.pool.query(
         "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
         [s.request],
       );
-      const details = result.rows.map((row) => String(row.detail));
+      const details = [...result.rows.map((row) => String(row.detail)), ...recentNotes];
       const limits = details
         .map((detail) => detail.split(" · ").at(-1))
         .filter(
@@ -1185,11 +1252,11 @@ export class Searches {
         if (lower.startsWith("web")) return "Web search";
         return "search";
       };
-      if (uniqueLimits.includes("BUDGET")) {
+      if (uniqueLimits.includes("BUDGET") || uniqueLimits.includes("BUDGET_SHARE")) {
         const budgetProviders = [
           ...new Set(
             details
-              .filter((detail) => /(?:^| · )BUDGET$/.test(detail))
+              .filter((detail) => /(?:^| · )BUDGET(?:_SHARE)?$/.test(detail))
               .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
           ),
         ];
@@ -1201,6 +1268,14 @@ export class Searches {
               : s.data.kind === "manga" || s.data.kind.startsWith("anime")
                 ? "Nyaa"
                 : "search";
+        if (uniqueLimits.includes("BUDGET_SHARE") && !uniqueLimits.includes("BUDGET")) {
+          return this.set(
+            s,
+            "waiting",
+            `Limited search: ${providerLabel} search budget is reserved for other work. Will try again shortly. See /history ${s.request.slice(0, 8)}.`,
+            60,
+          );
+        }
         const reset = (
           await this.state.pool.query(
             "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
@@ -1249,20 +1324,6 @@ export class Searches {
     );
     const chosenListings =
       s.data.kind === "comic" ? await this.chosenListings(s.request) : [];
-    const offers = new Map<string, BookOffer>();
-    if (s.data.kind === "comic" || s.data.kind === "manga") {
-      for (const r of choices) {
-        let offer =
-          s.data.kind === "comic"
-            ? bookOfferForUnits(s, r.release, r.decision, !!r.pack)
-            : bookOffer(s, r.release, r.decision, !!r.pack);
-        if (!offer && chosenListings.length) {
-          const match = chosenListings.find((entry) => chosenListingMatches(r.release, entry));
-          if (match) offer = chosenPlan(s, r.release);
-        }
-        if (offer) offers.set(r.key, offer);
-      }
-    }
     const fitRequestUnits = sortedUnits(s.requested ?? s.units);
     let allDiscoveryNames: string[] = [];
     if (s.data.kind === "comic") {
@@ -1291,6 +1352,20 @@ export class Searches {
             otherRunYears: await this.otherComicRunYears(s.data),
           }
         : undefined;
+    const offers = new Map<string, BookOffer>();
+    if (s.data.kind === "comic" || s.data.kind === "manga") {
+      for (const r of choices) {
+        let offer =
+          s.data.kind === "comic"
+            ? bookOfferForUnits(s, r.release, r.decision, !!r.pack, fitContext)
+            : bookOffer(s, r.release, r.decision, !!r.pack, undefined, fitContext);
+        if (!offer && chosenListings.length) {
+          const match = chosenListings.find((entry) => chosenListingMatches(r.release, entry));
+          if (match) offer = chosenPlan(s, r.release);
+        }
+        if (offer) offers.set(r.key, offer);
+      }
+    }
     if (s.data.kind === "comic") {
       const requested = [...new Set(s.units)].filter((unit) => unit > 0);
       const collections = choices.filter((r) => {
@@ -1482,7 +1557,8 @@ export class Searches {
     const workConflict = async () => {
       for (const r of choices) {
         if (r.key === option.key) continue;
-        const other = offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack);
+        const other =
+          offers.get(r.key) ?? bookOfferForUnits(s, r.release, r.decision, !!r.pack, fitContext);
         if (!other) continue;
         const fit = comicListingFit(s.data, r.release as Hit, requestUnits, fitContext);
         // Unrelated or unreadable neighbours never cause a question.
@@ -2274,6 +2350,7 @@ export class Searches {
             );
           }
         }
+        let recentNotes: string[] | undefined;
         if (s.phase !== "transferring" || !s.attempt) {
           const available = authorizedHits(s, records);
           const excluded = new Set(
@@ -2290,13 +2367,27 @@ export class Searches {
           const check = async () =>
             !!(
               await this.state.pool.query(
-                "select 1 from searches where request=$1 and revision=$2 and phase<>'cancelled'",
+                "select 1 from searches where request=$1 and revision=$2 and phase<>'cancelled' and phase not in ('complete','expired')",
                 [id, s.revision],
               )
             ).rowCount;
-          const { hits, notes } = full
-            ? { hits: [], notes: ["Curated manifest covers all missing units"] }
-            : await this.discovery.collect(id, s, check);
+          let hits: Hit[];
+          let notes: string[];
+          let realRequests: number | undefined;
+          if (full) {
+            hits = [];
+            notes = ["Curated manifest covers all missing units"];
+          } else {
+            const tracker = this.discovery as unknown as {
+              resetProviderRequests?: (request: string) => void;
+              providerRequestCount?: (request: string) => number;
+            };
+            tracker.resetProviderRequests?.(id);
+            const collected = await this.discovery.collect(id, s, check);
+            hits = collected.hits;
+            notes = collected.notes;
+            realRequests = tracker.providerRequestCount?.(id);
+          }
           const combined = [...authorizedHits(s, records, hits), ...hits];
           if (s.data.kind === "manga") {
             try {
@@ -2351,9 +2442,23 @@ export class Searches {
               limit: 500,
             });
           }
-          if (!(await this.save(s, combined, notes))) return;
+          const blocked = notes.some((note) =>
+            /(?:^| · )(?:BUDGET(?:_SHARE)?|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED)$/.test(
+              note,
+            ),
+          );
+          const noProviderRequest = realRequests !== undefined && realRequests === 0;
+          const countAttempt = !(noProviderRequest && blocked);
+          if (!countAttempt) recentNotes = notes;
+          if (
+            !(await this.save(s, combined, notes, {
+              countAttempt,
+              logNotes: countAttempt,
+            }))
+          )
+            return;
         }
-        await this.choose(s, records);
+        await this.choose(s, records, recentNotes);
       } catch (e) {
         const code = failure(e);
         if (code !== "SEARCH_CHANGED") {
