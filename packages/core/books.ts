@@ -7,6 +7,136 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { Title } from "./catalog";
 import { boundedComponent } from "./storage";
 
+export type UnsafeCode = "UNSAFE_ARCHIVE" | "UNSAFE_PATH";
+export function sanitizeLogValue(value: string, max: number) {
+  return value.replace(/[\p{Cc}\p{Cf}]+/gu, "").slice(0, max);
+}
+export function unsafeError(code: UnsafeCode, rule: string, entry?: string) {
+  const error = Error(code) as Error & { rule?: string; entry?: string };
+  error.rule = sanitizeLogValue(rule, 80);
+  if (entry !== undefined) error.entry = sanitizeLogValue(entry, 240);
+  return error;
+}
+export const SIDE_FILE_RE =
+  /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?|rtf|md|markdown|json|log|ini|cfg|conf|ya?ml|csv|tsv|mobi|azw3|opf|gif|bmp|tiff?|avif|avifs|jxl|heic|heics|heif|heifs|ico|cur|svg|psd|psb|jfif|jif|jfi|jpe|jp2|j2k|exr|hdr|tga|pcx|ppm|pgm|pbm|pnm|dng|cr2|nef|arw|orf|rw2|raf|apng|mng|xbm|xpm|wbmp|qoi|dds|jxr|wdp|hdp|bpg|flif|fpx|sgi|ras|pict|pct|cin|dpx|fits|db|part|bak|tmp)$/i;
+export const SUPPORTED_IMAGE_RE = /\.(?:jpe?g|png|webp)$/i;
+export const UNSUPPORTED_IMAGE_RE =
+  /\.(?:gif|bmp|tiff?|avif|avifs|jxl|heic|heics|heif|heifs|ico|cur|svg|psd|psb|jfif|jif|jfi|jpe|jp2|j2k|exr|hdr|tga|pcx|ppm|pgm|pbm|pnm|dng|cr2|nef|arw|orf|rw2|raf|apng|mng|xbm|xpm|wbmp|qoi|dds|jxr|wdp|hdp|bpg|flif|fpx|sgi|ras|pict|pct|cin|dpx|fits)$/i;
+export type ImageScanEntry = {
+  path: string;
+  base: string;
+  supported: boolean;
+  unsupported: boolean;
+};
+function lastImageNumber(base: string) {
+  const stem = base.replace(/\.[^.]+$/, "");
+  const matches = [...stem.matchAll(/\d+/g)];
+  if (!matches.length) return undefined;
+  const last = matches[matches.length - 1]!;
+  const value = Number(last[0]);
+  if (!Number.isSafeInteger(value)) return undefined;
+  return {
+    value,
+    template: stem.replace(/\d+/g, "#").toLowerCase(),
+  };
+}
+// One shared rule for ZIP, RAR and normalization: unsupported image types are
+// skipped when isolated (like a lone gif), but count as missing/unsupported
+// pages when they sit inside the page numbering or dominate the folder.
+export function unsupportedImagePages(entries: ImageScanEntry[]) {
+  const byFolder = new Map<string, ImageScanEntry[]>();
+  for (const entry of entries) {
+    if (!entry.supported && !entry.unsupported) continue;
+    const folder = entry.path.split("/").slice(0, -1).join("/");
+    const list = byFolder.get(folder) ?? [];
+    list.push(entry);
+    byFolder.set(folder, list);
+  }
+  const result = new Map<string, string[]>();
+  for (const [folder, list] of byFolder) {
+    const supported = list.filter((entry) => entry.supported);
+    const unsupported = list.filter((entry) => entry.unsupported);
+    if (!unsupported.length) continue;
+    const pageLike = new Set<ImageScanEntry>();
+    if (unsupported.length > supported.length && unsupported.length >= 2)
+      for (const entry of unsupported) pageLike.add(entry);
+    const byTemplate = new Map<
+      string,
+      { supported: number[]; unsupported: { entry: ImageScanEntry; value: number }[] }
+    >();
+    for (const entry of list) {
+      const parsed = lastImageNumber(entry.base);
+      if (!parsed) continue;
+      const group = byTemplate.get(parsed.template) ?? { supported: [], unsupported: [] };
+      if (entry.supported) group.supported.push(parsed.value);
+      else group.unsupported.push({ entry, value: parsed.value });
+      byTemplate.set(parsed.template, group);
+    }
+    for (const group of byTemplate.values()) {
+      if (!group.supported.length || !group.unsupported.length) continue;
+      const values = [...group.supported, ...group.unsupported.map((item) => item.value)];
+      const unique = new Set(values);
+      const min = Math.min(...values);
+      const max = Math.max(...values);
+      let contiguous = true;
+      for (let value = min; value <= max; value++)
+        if (!unique.has(value)) {
+          contiguous = false;
+          break;
+        }
+      if (!contiguous) continue;
+      for (const item of group.unsupported)
+        if (item.value >= min && item.value <= max) pageLike.add(item.entry);
+    }
+    if (supported.length) {
+      const supportedNumbers = supported
+        .map((entry) => lastImageNumber(entry.base)?.value)
+        .filter((value): value is number => value !== undefined);
+      if (supportedNumbers.length) {
+        const min = Math.min(...supportedNumbers);
+        const max = Math.max(...supportedNumbers);
+        for (const entry of unsupported) {
+          if (pageLike.has(entry)) continue;
+          const value = lastImageNumber(entry.base)?.value;
+          if (value === min - 1 || value === max + 1) pageLike.add(entry);
+        }
+      }
+    }
+    if (pageLike.size) {
+      result.set(
+        folder,
+        [...pageLike]
+          .map((entry) => entry.path)
+          .sort((left, right) => left.localeCompare(right, "en", { numeric: true })),
+      );
+    }
+  }
+  return result;
+}
+export function isUnsafeProgramName(base: string) {
+  return /\.(?:exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|scr|msi|msp|dll|sys|drv|lnk|reg|hta|jar|apk|sh|bash|py|pl|rb|php|asp|aspx|jsp|cpl|inf|scf|pif|gadget|appref-ms)$/i.test(
+    base,
+  );
+}
+export function harmlessSideFile(parts: string[]) {
+  const first = (parts[0] ?? "").toLowerCase();
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  if (parts.some((part) => part === "." || part === ".." || part === "")) return false;
+  if (first === "__macosx") return true;
+  if (base === "comicinfo.xml") return false;
+  if (parts.some((part) => part.startsWith("."))) return true;
+  if (
+    base === ".ds_store" ||
+    base === "thumbs.db" ||
+    base === "zwater.jpg" ||
+    base.startsWith("._") ||
+    SIDE_FILE_RE.test(base) ||
+    !base.includes(".")
+  )
+    return true;
+  if (parts.some((part) => /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))) return true;
+  return false;
+}
 export const BOOK_MIB = 1024 ** 2;
 // Books have no compressed-size ceiling. Per-entry, entry-count and ratio limits
 // bound memory while inspecting archives; total expansion is capped at 50x the
@@ -117,10 +247,10 @@ export function openBookZip(data: Buffer) {
   return new Promise<ZipFile>((ok, no) => {
     try {
       fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) =>
-        err ? no(Error("UNSAFE_ARCHIVE")) : ok(z),
+        err ? no(unsafeError("UNSAFE_ARCHIVE", "zip-open")) : ok(z),
       );
     } catch {
-      no(Error("UNSAFE_ARCHIVE"));
+      no(unsafeError("UNSAFE_ARCHIVE", "zip-open"));
     }
   });
 }
@@ -257,12 +387,36 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
       e.generalPurposeBitFlag & 1 ||
       ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
       seen.has(name) ||
-      (!isMetronInfo && !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name))
+      (!isMetronInfo &&
+        !(
+          name === "comicinfo.xml" ||
+          (!name.includes("/") &&
+            !name.includes("\\") &&
+            !/[\p{Cc}\p{Cf}]/u.test(name) &&
+            /\.(?:jpg|jpeg|png|webp)$/i.test(name))
+        ))
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError(
+        "UNSAFE_ARCHIVE",
+        e.uncompressedSize > limits.maxEntryBytes
+          ? "book-entry-size"
+          : total > limits.maxExpandedBytes
+            ? "book-expanded-limit"
+            : e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+              ? "book-ratio-limit"
+              : e.generalPurposeBitFlag & 1
+                ? "book-encrypted"
+                : ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
+                  ? "book-symlink"
+                  : seen.has(name)
+                    ? "book-duplicate-entry"
+                    : "book-entry-type",
+        rawName,
+      );
     seen.add(name);
     if (isMetronInfo) {
-      if (metronInfo || e.uncompressedSize <= 0) throw Error("UNSAFE_ARCHIVE");
+      if (metronInfo || e.uncompressedSize <= 0)
+        throw unsafeError("UNSAFE_ARCHIVE", "book-metron-duplicate", rawName);
       if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
       metronInfo = true;
       await extractBookEntry(zip, e);
@@ -273,7 +427,8 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
       xml = await extractBookEntry(zip, e);
       return;
     }
-    if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+    if (++count > limits.maxEntries)
+      throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", rawName);
     pages++;
     if (!coverName || name.localeCompare(coverName, "en", { numeric: true }) < 0) coverName = name;
   });

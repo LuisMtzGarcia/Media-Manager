@@ -10,7 +10,7 @@ import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { normalizeBook } from "../packages/core/book-normalize";
 import { archiveExecutable, listing, prepareArchive, readRarPages } from "../packages/core/archives";
-import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook } from "../packages/core/books";
+import { BOOK_LIMIT, bookArchiveLimit, bookLimits, inspectBook, unsafeError } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { authorizedHits, manifest } from "../packages/core/grants";
 import { validateIdentity } from "../packages/core/intake";
@@ -115,6 +115,55 @@ test("normalizes a nested real-style comic CBZ without ComicInfo and retains exa
   assert.equal(inspected.pages, 3);
   assert.doesNotThrow(() => validateIdentity(absolute, 25, inspected.info));
   assert.match(Buffer.from(files["ComicInfo.xml"]).toString(), /<PageCount>3<\/PageCount>/);
+});
+
+test("unsafe errors sanitize and bound rule and entry fields", () => {
+  const error = unsafeError(
+    "UNSAFE_ARCHIVE",
+    "bad\u0007" + "r".repeat(200),
+    "e\u0000" + "x".repeat(400),
+  ) as Error & { rule?: string; entry?: string };
+  assert.equal(error.rule, "bad" + "r".repeat(77));
+  assert.equal(error.entry, "e" + "x".repeat(239));
+  assert.equal(/[\p{Cc}\p{Cf}]/u.test(String(error.rule) + String(error.entry)), false);
+});
+
+test("unsupported image pages are refused in zip and rar while a lone odd gif is skipped", async () => {
+  const page = await jpeg("#102030");
+  const base = "Absolute Batman 025 (2026) (Digital) (Shan-Empire)";
+  const sequence: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    sequence[`${base}/${base}-00${index}.jpg`] = page;
+  const good = cbz({ ...sequence, [`${base}/whobutdrew.gif`]: strToU8("GIF89a") });
+  assert.equal((await inspectBook(await normalizeBook(good, absolute, 25, true))).pages, 4);
+  const badPages: Record<string, Uint8Array> = {
+    ...sequence,
+    [`${base}/${base}-005.gif`]: strToU8("GIF89a"),
+    [`${base}/${base}-006.bmp`]: strToU8("BM"),
+  };
+  const expected = (error: unknown) => {
+    const item = error as Error & { rule?: string; entry?: string };
+    assert.equal(item.message, "UNSAFE_ARCHIVE");
+    assert.equal(item.rule, "unsupported-image-page");
+    assert.match(item.entry ?? "", /005\.gif$/);
+    return true;
+  };
+  await assert.rejects(normalizeBook(cbz(badPages), absolute, 25, true), expected);
+  const dir = await fsp.realpath(await fsp.mkdtemp(join(tmpdir(), "mm-normalize-unsupported-")));
+  try {
+    await assert.rejects(
+      normalizeBook(
+        cbz({ "Absolute Batman 025.cbr": rar(badPages) }),
+        absolute,
+        25,
+        true,
+        { processingDir: dir },
+      ),
+      expected,
+    );
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("orders nested natural page names numerically and accepts generic page names", async () => {

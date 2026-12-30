@@ -32,7 +32,14 @@ import {
   wrongLanguage,
 } from "./book-feed-match";
 import { normalizeBook } from "./book-normalize";
-import { inspectBook, openBookZip, packBook, validateImagePage } from "./books";
+import {
+  inspectBook,
+  openBookZip,
+  packBook,
+  sanitizeLogValue,
+  unsafeError,
+  validateImagePage,
+} from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
 import { bind, validateIdentity } from "./intake";
@@ -2923,6 +2930,8 @@ export class BookAcquisition {
     let normalized: Buffer;
     let completeByEdition = false;
     let contentReason: string | undefined;
+    let contentRule: string | undefined;
+    let contentEntry: string | undefined;
     try {
       let input = data;
       let report: Awaited<ReturnType<typeof inspectComicContent>> | undefined;
@@ -2942,7 +2951,7 @@ export class BookAcquisition {
         const rar4 = Buffer.from("526172211a0700", "hex");
         const rar5 = Buffer.from("526172211a070100", "hex");
         if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
-          throw Error("UNSAFE_ARCHIVE");
+          throw unsafeError("UNSAFE_ARCHIVE", "rar-magic");
         report = await inspectComicContent(data, title, {
           units: wantedUnits,
           processingDir,
@@ -2958,6 +2967,8 @@ export class BookAcquisition {
         });
         if (!report.ok) {
           contentReason = report.reason;
+          contentRule = report.rule;
+          contentEntry = report.entry;
           throw Error(
             comicContentCode(report, report.mode === "single") ?? "CONTENT_MISMATCH",
           );
@@ -2980,6 +2991,21 @@ export class BookAcquisition {
         (e as { code?: unknown } | null)?.code === "LOW_SPACE" ? "LOW_SPACE" : code;
       if (errorCode === "VOLUME_OFFLINE" || errorCode === "LOW_SPACE") throw e;
       const mapped = NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED";
+      const unsafe = e as { rule?: unknown; entry?: unknown };
+      const rawRule =
+        typeof unsafe?.rule === "string"
+          ? unsafe.rule
+          : typeof contentRule === "string"
+            ? contentRule
+            : undefined;
+      const rawEntry =
+        typeof unsafe?.entry === "string"
+          ? unsafe.entry
+          : typeof contentEntry === "string"
+            ? contentEntry
+            : undefined;
+      const rule = rawRule === undefined ? undefined : sanitizeLogValue(rawRule, 80);
+      const entry = rawEntry === undefined ? undefined : sanitizeLogValue(rawEntry, 240);
       if (mapped.startsWith("CONTENT_")) {
         await this.state.pool
           .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
@@ -2987,18 +3013,40 @@ export class BookAcquisition {
             mapped,
             (
               "Content rejected for \"" +
-              plan.name.slice(0, 100) +
+              sanitizeLogValue(plan.name, 100) +
               "\": sha256=" +
               originalHash +
               " size=" +
               data.length +
               " reason=" +
-              (contentReason ?? mapped)
+              sanitizeLogValue(contentReason ?? mapped, 400) +
+              (rule ? " rule=" + rule : "") +
+              (entry ? " entry=" + entry : "")
             ).slice(0, 600),
           ])
           .catch(() => undefined);
       } else {
         await this.quarantine(originalHash, data);
+        if (mapped === "UNSAFE_ARCHIVE" || mapped === "UNSAFE_PATH" || rule) {
+          await this.state.pool
+            .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+              job.request,
+              mapped,
+              (
+                "Refused for \"" +
+                sanitizeLogValue(plan.name, 100) +
+                "\": sha256=" +
+                originalHash +
+                " size=" +
+                data.length +
+                " rule=" +
+                (rule ?? "unknown") +
+                " entry=" +
+                (entry ?? "unknown")
+              ).slice(0, 600),
+            ])
+            .catch(() => undefined);
+        }
       }
       if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
         const error = Error(mapped);
