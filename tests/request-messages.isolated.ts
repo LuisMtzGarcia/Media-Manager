@@ -6,6 +6,7 @@ import {
   dispatchRequestMessages,
   setbackBody,
   setbackCause,
+  startedBody,
 } from "../packages/core/request-messages";
 
 async function withSchema<T>(fn: (state: State, reopen: () => Promise<State>) => Promise<T>) {
@@ -63,6 +64,7 @@ const blameTitle: Title = {
   kind: "manga",
   aliases: [],
 };
+void blameTitle;
 const hawkeyeTitle: Title = {
   id: "test-hawkeye",
   name: "Hawkeye",
@@ -70,6 +72,7 @@ const hawkeyeTitle: Title = {
   kind: "comic",
   aliases: [],
 };
+void hawkeyeTitle;
 
 async function seedTitle(state: State, title: Title) {
   await state.tx(async (db) => state.put(db, title));
@@ -305,5 +308,29 @@ test("cancelled request sends no message and removes a pending one", async () =>
     await state.pool.query("insert into search_log(request,code,detail) values($1,'CANCELLED','cancelled')", [request]);
     await dispatchRequestMessages(state);
     assert.equal((await bodies(state, actor)).length, 0);
+  });
+});
+
+test("started message waits for bytes and names only known size and completeness", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:506";
+    const request = await addRequest(state, { actor, title: blameTitle, units: [1, 2, 3, 4, 5] });
+    await addStep(state, request, blameTitle, 1, {
+      key: "blame",
+      state: "downloading",
+      progress: 0,
+      release: { bytes: 5_900_000_000, coverage: [1, 2, 3, 4, 5] },
+    });
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), []);
+    await state.pool.query("update acquisition_steps set progress=1024 where request=$1", [request]);
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), [
+      'Getting *Blame!: Master Edition*: complete, 5.5 GB. I\'ll tell you when it\'s ready to read. Reply "cancel" to stop.',
+    ]);
+    assert.equal(
+      startedBody({ title: "X", kind: "movie" }),
+      'Getting *X*. I\'ll tell you when it\'s ready to watch. Reply "cancel" to stop.',
+    );
   });
 });
