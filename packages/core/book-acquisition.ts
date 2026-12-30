@@ -2991,16 +2991,14 @@ export class BookAcquisition {
       await this.quarantine(originalHash, data);
       throw Error("BAD_MANIFEST");
     }
-    if (title.kind !== "comic") {
-      try {
-        const { info } = await inspectBook(normalized, {
-          mangaVolume: !!plan.volume || wholeVolume !== undefined,
-        });
-        validateIdentity(title, number, info);
-      } catch {
-        await this.quarantine(originalHash, data);
-        throw Error("BAD_METADATA");
-      }
+    try {
+      const { info } = await inspectBook(normalized, {
+        mangaVolume: !!plan.volume || wholeVolume !== undefined,
+      });
+      validateIdentity(title, number, info);
+    } catch {
+      await this.quarantine(originalHash, data);
+      throw Error("BAD_METADATA");
     }
     return {
       data: normalized,
