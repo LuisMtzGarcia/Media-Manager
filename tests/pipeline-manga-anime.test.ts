@@ -2982,7 +2982,7 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
   assert.equal(outbox().length, 3);
   assert.equal(
     outbox()[2].body,
-    "*Partial Lanterns* #1–3 is ready in Komga. All 3 issues are there.",
+    "*Partial Lanterns* #1â€“3 is ready in Komga. All 3 issues are there.",
   );
   assert.equal(db.requests[0].notified, true);
 });
