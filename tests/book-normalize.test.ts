@@ -448,6 +448,54 @@ test("normalizeBook fails closed on malformed v and plural volume labels", async
   }
 });
 
+test("normalizeBook accepts metadata parentheticals before or after the issue number", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const labels = [
+    "Darth Vader (Digital) 001",
+    "Darth Vader (Digital) #001",
+    "Darth Vader (Marvel) 001",
+    "Darth Vader (Marvel) #001",
+    "Darth Vader (c2c) 001",
+    "Darth Vader (c2c) #001",
+    "Darth Vader (Scan) 001",
+    "Darth Vader (Scan) #001",
+    "Darth Vader 001 (Digital)",
+    "Darth Vader #001 (Marvel)",
+    "Darth Vader 001 (c2c)",
+    "Darth Vader #001 (Scan)",
+  ];
+  for (const label of labels) {
+    const folder = cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+    const folderResult = await normalizeBook(folder, vader, 1, true);
+    assert.equal((await inspectBook(folderResult)).pages, 4, `folder ${label}`);
+    const file = cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}-${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+    const fileResult = await normalizeBook(file, vader, 1, true);
+    assert.equal((await inspectBook(fileResult)).pages, 4, `file ${label}`);
+  }
+});
+
 test("normalizeBook rejects invalid ZIP entry punctuation", async () => {
   const page = await jpeg("#102030");
   for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg", "001.jpg.", "CON.jpg"]) {

@@ -45,6 +45,28 @@ export function hasVolumeLabelToken(text: string): boolean {
   );
 }
 
+const FORMAT_BRACKET_WORD_RE =
+  /\b(?:digital|scan|scans|scanned|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|original|zone|getcomics|info|comic|comics|dcp|king|son)\b/i;
+
+function isMetadataBracket(content: string) {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (/^(?:19|20)\d{2}(?:\s*[-\u2013\u2014~]\s*(?:(?:19|20)?\d{2,4}))?$/.test(trimmed))
+    return true;
+  const words = trimmed.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!words.length) return true;
+  return words.every(
+    (word) => /^\d+$/.test(word) || FORMAT_BRACKET_WORD_RE.test(word),
+  );
+}
+
+export function replaceFormatBrackets(text: string) {
+  return text.replace(
+    /[\(\[\{]([^)\]\}]*)[\)\]\}]/g,
+    (_whole, content: string) => (isMetadataBracket(content) ? " " : ` ${content} `),
+  );
+}
+
 export function volumeMarker(text: string): VolumeMarker | undefined {
   return volumeMarkers(text)[0];
 }
