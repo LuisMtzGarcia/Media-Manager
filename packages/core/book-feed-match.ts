@@ -2,9 +2,54 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|jpn|jp|ja|kr|ko|cn|zh|ru|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\[(]\s*(?:es|pt(?:-br)?|fr|de|it|jp|jpn|ja|kr|ko|cn|zh|ru)\s*[\])]/i;
-const RAW_TAG = /[\[(][^)\]]*\braws?\b[^)\]]*[\])]/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
+const WRONG_LANGUAGE_TAG =
+  /[\[(][^)\]]*\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|es|pt(?:-br)?|fr|de|it|jp|jpn|ja|kr|ko|cn|zh|ru|raw|raws|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b[^)\]]*[\])]/i;
 const RAW_DELIMITED = /(?:^|_)raws?(?=_|$)/i;
+const LANGUAGE_CODES = new Set([
+  "es",
+  "pt",
+  "pt-br",
+  "fr",
+  "de",
+  "it",
+  "jp",
+  "jpn",
+  "ja",
+  "kr",
+  "ko",
+  "cn",
+  "zh",
+  "ru",
+]);
+const METADATA_WORD = new Set([
+  "chapter",
+  "chapters",
+  "ch",
+  "vol",
+  "volume",
+  "digital",
+  "scan",
+  "scanlation",
+  "raw",
+  "raws",
+  "web",
+  "rip",
+  "cbz",
+  "cbr",
+  "zip",
+  "rar",
+]);
+function cleanLanguageToken(value: string) {
+  return value.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
+}
+function delimiterToken(value: string) {
+  return /^[-–—_,;:|/\\]+$/.test(value);
+}
+function languageMetadataToken(value: string) {
+  const lower = value.toLowerCase();
+  return LANGUAGE_CODES.has(lower) || /^raws?$/.test(lower);
+}
 
 export function normalizeListing(value: string) {
   return value
@@ -26,20 +71,56 @@ export function stripLeadingTags(value: string) {
 }
 
 export function wrongLanguage(value: string) {
-  const text = value.replace(/_/g, " ");
-  if (WRONG_LANGUAGE.test(text) || RAW_TAG.test(text) || RAW_DELIMITED.test(value)) return true;
-  const stripped = text.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
-  const tokens = stripped.split(/[\s\-–—]+/).filter(Boolean);
+  const normalized = value.replace(/_/g, " ");
+  if (
+    WRONG_LANGUAGE.test(normalized) ||
+    WRONG_LANGUAGE_TAG.test(normalized) ||
+    RAW_DELIMITED.test(value)
+  )
+    return true;
+  const stripped = normalized.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
+  const tokens = stripped
+    .replace(/[-–—]/g, " - ")
+    .replace(/\./g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
   for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index].replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
-    if (!/^raws?$/i.test(token)) continue;
-    const next = (tokens[index + 1] ?? "").replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
-    if (
-      !next ||
-      /^[\d,;:./\\\-–—|]+$/.test(next) ||
-      /^(?:cbz|cbr|zip|rar|7z|pdf|epub|digital|scan|scanlation|raws?)$/i.test(next)
-    )
-      return true;
+    const rawToken = tokens[index];
+    const cleanedRaw = cleanLanguageToken(rawToken);
+    const token = cleanedRaw.toLowerCase();
+    if (!token || delimiterToken(rawToken)) continue;
+    const previousRaw = tokens[index - 1] ?? "";
+    const previous = cleanLanguageToken(previousRaw).toLowerCase();
+    const nextRaw = tokens[index + 1] ?? "";
+    const next = cleanLanguageToken(nextRaw).toLowerCase();
+    const nextIsEnd = !next || delimiterToken(nextRaw);
+    if (token === "raw" || token === "raws") {
+      const nextTitleWord =
+        !!next &&
+        !delimiterToken(nextRaw) &&
+        !/^\d/.test(next) &&
+        !METADATA_WORD.has(next) &&
+        !languageMetadataToken(next);
+      const titleStart =
+        index === 0 || (index === 1 && /^(?:the|a|an)$/i.test(previous));
+      const titleCase = !/^[A-Z]+S?$/.test(cleanedRaw);
+      if (!(titleStart && nextTitleWord && titleCase)) return true;
+      continue;
+    }
+    if (LANGUAGE_CODES.has(token)) {
+      const previousMeta =
+        !previous ||
+        delimiterToken(previousRaw) ||
+        /\d/.test(previous) ||
+        METADATA_WORD.has(previous) ||
+        languageMetadataToken(previous);
+      const nextMeta =
+        nextIsEnd ||
+        delimiterToken(nextRaw) ||
+        METADATA_WORD.has(next) ||
+        languageMetadataToken(next);
+      if (previousMeta || nextMeta) return true;
+    }
   }
   return false;
 }

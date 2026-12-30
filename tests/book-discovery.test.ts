@@ -2457,11 +2457,19 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "[RAW]",
     "Kagurabachi 121 RAW.cbz",
     "Kagurabachi 121 (2026) JP.cbz",
+    "Kagurabachi 121 (2026) RAW Rillant.cbz",
+    "Kagurabachi 121 (2026) - RAW - Rillant.cbz",
+    "Kagurabachi 121 (2026) RAW 1080p.cbz",
+    "Kagurabachi 121 (2026) RAW v2.cbz",
+    "Kagurabachi 121 (2026) RAW Web.cbz",
+    "Kagurabachi.121.RAW.cbz",
   ])
     assert.equal(wrongLanguage(value), true, value);
   for (const value of [
     "Raw Hero v01 (2023) (Digital) (Yen Press)",
     "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
   ])
     assert.equal(wrongLanguage(value), false, value);
   const title: Title = {

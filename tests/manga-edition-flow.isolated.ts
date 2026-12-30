@@ -2298,11 +2298,19 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[RAW]",
     "Kagurabachi 121 RAW.cbz",
     "Kagurabachi 121 (2026) JP.cbz",
+    "Kagurabachi 121 (2026) RAW Rillant.cbz",
+    "Kagurabachi 121 (2026) - RAW - Rillant.cbz",
+    "Kagurabachi 121 (2026) RAW 1080p.cbz",
+    "Kagurabachi 121 (2026) RAW v2.cbz",
+    "Kagurabachi 121 (2026) RAW Web.cbz",
+    "Kagurabachi.121.RAW.cbz",
   ])
     assert.equal(wrongLanguage(value), true, value);
   for (const value of [
     "Raw Hero v01 (2023) (Digital) (Yen Press)",
     "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
   ])
     assert.equal(wrongLanguage(value), false, value);
   const title: Title = {
@@ -2329,4 +2337,72 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
   const offer = bookOffer(target, release, verdict);
   assert.ok(offer);
   assert.equal(offer.unit, 1);
+});
+
+test("isolated RAW followed by group tokens is rejected and never auto-approved", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:raw-group-language",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9701,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "33".repeat(20),
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) RAW Rillant.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9702,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "44".repeat(20),
+      seeds: 4,
+      files: ["Kagurabachi.121.RAW.cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
 });
