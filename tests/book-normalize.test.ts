@@ -189,20 +189,23 @@ test("orders nested natural page names numerically and accepts generic page name
 
 test("preserves explicit page-label spread ranges in normalized page names", async () => {
   const pages = [await jpeg("#102030"), await jpeg("#405060"), await jpeg("#708090")];
-  const source = cbz({
-    "One Piece v01 c001/001.jpg": pages[0],
-    "One Piece v01 c001/002-003.jpg": pages[1],
-    "One Piece v01 c001/004.jpg": pages[2],
-  });
-  const files = unzipSync(await normalizeBook(source, onePiece, 1, true));
-  assert.deepEqual(Object.keys(files).sort(), [
-    "0001.jpg",
-    "0002-p002-003.jpg",
-    "0003.jpg",
-    "ComicInfo.xml",
-  ]);
+  const entries: Record<string, Uint8Array> = {
+    "One Piece v01/001.jpg": pages[0],
+    "One Piece v01/002-003.jpg": pages[1],
+    "One Piece v01/004.jpg": pages[2],
+  };
+  for (let page = 5; page <= 101; page++)
+    entries[`One Piece v01/${String(page).padStart(3, "0")}.jpg`] =
+      pages[page % pages.length];
+  const files = unzipSync(await normalizeBook(cbz(entries), onePiece, 1, true));
+  const names = Object.keys(files).sort();
+  assert.equal(names.length, 101);
+  assert.equal(names[0], "0001.jpg");
+  assert.equal(names[1], "0002-p002-003.jpg");
+  assert.equal(names[2], "0003.jpg");
+  assert.equal(names[100], "ComicInfo.xml");
   assert.deepEqual(Buffer.from(files["0002-p002-003.jpg"]), pages[1]);
-  assert.equal((await inspectBook(Buffer.from(zipSync(files)))).pages, 3);
+  assert.equal((await inspectBook(Buffer.from(zipSync(files)))).pages, 100);
 });
 
 test("accepts a catalog alias as matching filename evidence but always emits the canonical series", async () => {
@@ -550,10 +553,11 @@ test("rejects unrelated or conflicting page names instead of relabeling them", a
 
 test("English manga requires positive English evidence and never infers a volume covers a chapter", async () => {
   const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
-  const source = cbz({
-    "One Piece v01/001.jpg": pages[0],
-    "One Piece v01/002.jpg": pages[1],
-  });
+  const volumeEntries: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 100; page++)
+    volumeEntries[`One Piece v01/${String(page).padStart(3, "0")}.jpg`] =
+      pages[page % pages.length];
+  const source = cbz(volumeEntries);
   await assert.rejects(normalizeBook(source, onePiece, 1, false), /BAD_METADATA/);
   const normalized = await normalizeBook(source, onePiece, 1, true);
   const inspected = await inspectBook(normalized);
@@ -589,11 +593,109 @@ test("English manga requires positive English evidence and never infers a volume
     "One Piece v02 c001/002.jpg": pages[1],
   });
   await assert.rejects(normalizeBook(volumeTwoChapterOne, onePiece, 1, true), /BAD_METADATA/);
-  const volumeOne = cbz({
-    "One Piece v01 c001/001.jpg": pages[0],
-    "One Piece v01 c001/002.jpg": pages[1],
-  });
+  const volumeOneEntries: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 100; page++)
+    volumeOneEntries[`One Piece v01/${String(page).padStart(3, "0")}.jpg`] =
+      pages[page % pages.length];
+  const volumeOne = cbz(volumeOneEntries);
   assert.equal((await inspectBook(await normalizeBook(volumeOne, onePiece, 1, true))).info.Number, 1);
+});
+
+test("accepts real scene manga chapter and original-volume labels and still refuses wrong work or volume", async () => {
+  const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
+  const masterEntries: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 40; index++) {
+    const chapter = index < 20 ? "001" : index === 20 ? "001x1" : "002";
+    const original = index < 20 ? "01" : "02";
+    masterEntries[
+      `One Piece - c${chapter} (v${original}) - p${String(index).padStart(3, "0")} [Digital-HD] [danke-Empire].jpg`
+    ] = pages[index % pages.length];
+  }
+  const master = cbz(masterEntries);
+  const masterName = "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz";
+  const normalized = await normalizeBook(master, onePiece, 1, true, {
+    sourceName: masterName,
+  });
+  const inspected = await inspectBook(normalized);
+  assert.equal(inspected.info.Series, "One Piece");
+  assert.equal(inspected.info.Number, 1);
+  assert.equal(inspected.info.Year, 1997);
+  assert.equal(inspected.info.LanguageISO, "en");
+  await assert.rejects(normalizeBook(master, onePiece, 1, true), /BAD_METADATA/);
+  await assert.rejects(
+    normalizeBook(master, onePiece, 1, true, {
+      sourceName: "One Piece Master Edition v02 (2016) (Digital) (danke-Empire).cbz",
+    }),
+    /BAD_METADATA/,
+  );
+  const wrongWork = cbz({
+    "Superman - c001 (v01) - p000 [Digital-HD] [danke-Empire].jpg": pages[0],
+  });
+  await assert.rejects(normalizeBook(wrongWork, onePiece, 1, true), /BAD_METADATA/);
+
+  const officialEntries: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 40; index++) {
+    const chapter = index % 2 === 0 ? "c51" : "c52";
+    officialEntries[
+      `One Piece v09 c51-57 [Omanga]/One Piece v09 ${chapter} - ${String(index + 1).padStart(3, "0")}.jpg`
+    ] = pages[index % pages.length];
+  }
+  const official = cbz(officialEntries);
+  assert.equal((await inspectBook(await normalizeBook(official, onePiece, 9, true))).info.Number, 9);
+  await assert.rejects(normalizeBook(official, onePiece, 8, true), /BAD_METADATA/);
+
+  const tokyopopEntries: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 100; index++) {
+    tokyopopEntries[
+      `One Piece v01 (2005) (case-DCP)/One Piece 01x${String(index).padStart(2, "0")} p${String(index).padStart(3, "0")} (case-DCP).jpg`
+    ] = pages[index % pages.length];
+  }
+  const tokyopop = cbz(tokyopopEntries);
+  assert.equal(
+    (await inspectBook(await normalizeBook(tokyopop, onePiece, 1, true))).info.Number,
+    1,
+  );
+  await assert.rejects(normalizeBook(tokyopop, onePiece, 2, true), /BAD_METADATA/);
+});
+
+test("refuses ambiguous page volumes, single chapters and tiny manga volumes", async () => {
+  const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
+  const ambiguous: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 40; index++) {
+    const original = ["01", "02", "04"][index % 3];
+    ambiguous[
+      `One Piece - c${String(index + 1).padStart(3, "0")} (v${original}) - p${String(index).padStart(3, "0")}.jpg`
+    ] = pages[index % pages.length];
+  }
+  await assert.rejects(normalizeBook(cbz(ambiguous), onePiece, 5, true), /BAD_METADATA/);
+  const singleChapter: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 40; index++) {
+    singleChapter[
+      `One Piece - c001 (v01) - p${String(index).padStart(3, "0")}.jpg`
+    ] = pages[index % pages.length];
+  }
+  await assert.rejects(
+    normalizeBook(cbz(singleChapter), onePiece, 1, true, {
+      sourceName: "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz",
+    }),
+    /BAD_METADATA/,
+  );
+  const fullLengthSingleChapter: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 100; index++) {
+    fullLengthSingleChapter[
+      `One Piece - c010 (v01) - p${String(index).padStart(3, "0")}.jpg`
+    ] = pages[index % pages.length];
+  }
+  await assert.rejects(
+    normalizeBook(cbz(fullLengthSingleChapter), onePiece, 1, true, {
+      sourceName: "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz",
+    }),
+    /BAD_METADATA/,
+  );
+  await assert.rejects(
+    normalizeBook(cbz({ "One Piece v01/001.jpg": pages[0] }), onePiece, 1, true),
+    /BAD_METADATA/,
+  );
 });
 
 test("rejects unsafe archive shapes, bad pages and decompression bombs while preserving archive bounds", async () => {
@@ -701,15 +803,16 @@ test("real comic and compressible black-and-white manga pages pass the expansion
   const mangaPages = await Promise.all([1, 2, 3, 4].map(() => bw(1200, 1800)));
   const mangaFiles: Record<string, Uint8Array> = {};
   let mangaExpanded = 0;
-  for (let i = 0; i < mangaPages.length; i++) {
-    mangaFiles["One Piece v01/" + String(i + 1).padStart(3, "0") + ".png"] =
-      mangaPages[i] as Buffer;
-    mangaExpanded += (mangaPages[i] as Buffer).length;
+  for (let i = 0; i < 40; i++) {
+    mangaFiles[
+      `One Piece v01/One Piece v01 ${i < 20 ? "c001" : "c002"} - ${String(i + 1).padStart(3, "0")}.png`
+    ] = mangaPages[i % mangaPages.length] as Buffer;
+    mangaExpanded += (mangaPages[i % mangaPages.length] as Buffer).length;
   }
   const manga = cbz(mangaFiles, 6);
   assert.ok(bookLimits(manga.length, true).maxExpandedBytes >= mangaExpanded);
   const normalizedManga = await normalizeBook(manga, onePiece, 1, true);
-  assert.equal((await inspectBook(normalizedManga)).pages, 4);
+  assert.equal((await inspectBook(normalizedManga)).pages, 40);
 });
 
 test("expansion budget fails exactly above max(64 MiB, 50 x compressed size)", () => {

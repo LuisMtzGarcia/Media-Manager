@@ -24,7 +24,12 @@ import {
 } from "../packages/core/book-acquisition";
 import { Discovery } from "../packages/core/discovery";
 import { Searches, type Job, type Transport } from "../packages/core/search";
-import { lowSpace, MAX_BUFFERED_FILE_BYTES, readBoundedFile, type Storage } from "../packages/core/storage";
+import {
+  lowSpace,
+  MAX_BUFFERED_FILE_BYTES,
+  readBoundedFile,
+  Storage,
+} from "../packages/core/storage";
 import type { QBittorrent } from "../packages/core/transfer";
 
 const mangaTitle = (() => {
@@ -2864,6 +2869,69 @@ test("single-file Nyaa request waits for the active owner and later continues", 
   });
 });
 
+test("single-file Nyaa cleanup refuses a hard-linked source", async () => {
+  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
+  const book = await generateBook(generated, 1);
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/1",
+    name: "Paper Comet c001 (2026) (Digital) (English)",
+    infoHash: nyAAHash,
+    seeds: 5,
+    issuer: "uploader",
+    files: ["Paper Comet c001.cbz"],
+    bytes: book.length,
+  };
+  const [decision] = decide(mangaTarget, [release]);
+  const offer = bookOffer(mangaTarget, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(mangaTitle, release as unknown as Record<string, unknown>);
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-hardlink-")));
+  try {
+    for (const dir of [
+      "Processing",
+      "Quarantine",
+      join("Downloads", "Incomplete"),
+      join("Downloads", "Complete"),
+    ])
+      await fspModule.mkdir(join(root, dir), { recursive: true });
+    const storage = new Storage(root);
+    storage.verify = async () => ({ free: 2 ** 40, total: 2 ** 41 });
+    (storage as unknown as { move: (a: string, b: string) => Promise<void> }).move = async (
+      source,
+      target,
+    ) => {
+      await fspModule.rename(source, target);
+    };
+    const source = join(root, "Downloads", "Incomplete", "Paper Comet c001.cbz");
+    const outside = join(root, "outside.cbz");
+    await fspModule.writeFile(source, book);
+    const originalPublish = storage.publish.bind(storage);
+    let linked = false;
+    storage.publish = async (parts: string[], name: string, bytes: Buffer) => {
+      if (!linked && parts[0] === "Downloads" && parts[1] === "Complete") {
+        linked = true;
+        await fspModule.link(source, outside);
+      }
+      return originalPublish(parts, name, bytes);
+    };
+    const qbit = fakeQbit();
+    const acquisition = newBookAcquisition(fixture.state, storage, qbit.qb);
+    const job = bookJob(offer.plan, fixture);
+    await acquisition.transfer(job, async () => true);
+    qbit.set({
+      state: "downloading",
+      files: [{ name: "Paper Comet c001.cbz", index: 0, size: book.length, priority: 1, progress: 1 }],
+    });
+    assert.equal(await acquisition.transfer(refreshJob(job, fixture), async () => true), "bound");
+    assert.equal((await fspModule.lstat(source)).nlink, 2);
+    assert.equal((await fspModule.readFile(source)).equals(book), true);
+    assert.equal((await fspModule.readFile(outside)).equals(book), true);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Nyaa book acquisition rejects multi-file packs and quarantines wrong chapter or corrupt archives", async () => {
   const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const book = await generateBook(generated, 1);
@@ -3672,7 +3740,6 @@ test("real-shape 64-file pack validates distinct qBittorrent root and 7642180-by
 });
 
 test("collection volume acquisition selects the exact managed volume file and binds its verified edition mapping", async () => {
-  const generated = catalog.find((entry) => entry.id === "demo-manga")!;
   const title: Title = {
     id: "demo-manga",
     name: "Kagurabachi",
@@ -3680,10 +3747,14 @@ test("collection volume acquisition selects the exact managed volume file and bi
     kind: "manga",
     aliases: [],
   };
-  const volumeBook = await generateBook(
-    { ...generated, name: "Kagurabachi", year: 2026 },
-    1,
+  const volumePage = await jpeg("#102030");
+  const volumeEntries: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 40; page++)
+    volumeEntries[`${String(page).padStart(4, "0")}.jpg`] = volumePage;
+  volumeEntries["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Kagurabachi</Series><Number>1</Number><Year>2026</Year><PageCount>40</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
   );
+  const volumeBook = cbz(volumeEntries);
   const packHash = "8".repeat(40);
   const edition = {
     id: "kagura-v1",
@@ -4806,10 +4877,11 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
 
 test("manga CBZ lacking ComicInfo requires explicit external English evidence such as RSS 3_1", async () => {
   const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
-  const raw = cbz({
-    "Paper Comet c001/Paper Comet c001-001.jpg": pages[0],
-    "Paper Comet c001/Paper Comet c001-002.jpg": pages[1],
-  });
+  const rawEntries: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 40; page++)
+    rawEntries[`Paper Comet c001/Paper Comet c001-${String(page).padStart(3, "0")}.jpg`] =
+      pages[page % pages.length];
+  const raw = cbz(rawEntries);
   const release: Hit = {
     provider: "nyaa",
     ref: "/view/1",
