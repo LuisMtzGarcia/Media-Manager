@@ -547,6 +547,54 @@ test("English manga requires positive English evidence and never infers a volume
   assert.equal((await inspectBook(await normalizeBook(volumeOne, onePiece, 1, true))).info.Number, 1);
 });
 
+test("accepts real scene manga chapter and original-volume labels and still refuses wrong work or volume", async () => {
+  const pages = [await jpeg("#aabbcc"), await jpeg("#ccbbaa")];
+  const master = cbz({
+    "One Piece - c001 (v01) - p000 [Digital-HD] [danke-Empire].jpg": pages[0],
+    "One Piece - c002 (v02) - p001 [Digital-HD] [danke-Empire].jpg": pages[1],
+    "One Piece - c001x1 (v02) - p002 [Digital-HD] [danke-Empire].jpg": pages[0],
+  });
+  const masterName = "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz";
+  for (const sourceName of [masterName, undefined]) {
+    const normalized = await normalizeBook(master, onePiece, 1, true, {
+      ...(sourceName ? { sourceName } : {}),
+    });
+    const inspected = await inspectBook(normalized);
+    assert.equal(inspected.info.Series, "One Piece");
+    assert.equal(inspected.info.Number, 1);
+    assert.equal(inspected.info.Year, 1997);
+    assert.equal(inspected.info.LanguageISO, "en");
+  }
+  await assert.rejects(
+    normalizeBook(master, onePiece, 1, true, {
+      sourceName: "One Piece Master Edition v02 (2016) (Digital) (danke-Empire).cbz",
+    }),
+    /BAD_METADATA/,
+  );
+  const wrongWork = cbz({
+    "Superman - c001 (v01) - p000 [Digital-HD] [danke-Empire].jpg": pages[0],
+  });
+  await assert.rejects(normalizeBook(wrongWork, onePiece, 1, true), /BAD_METADATA/);
+
+  const official = cbz({
+    "One Piece v09 c51-57 [Omanga]/One Piece v09 - 001.jpg": pages[0],
+    "One Piece v09 c51-57 [Omanga]/One Piece v09 c51 - 002.jpg": pages[1],
+    "One Piece v09 c51-57 [Omanga]/One Piece v09 c52 - 003.jpg": pages[0],
+  });
+  assert.equal((await inspectBook(await normalizeBook(official, onePiece, 9, true))).info.Number, 9);
+  await assert.rejects(normalizeBook(official, onePiece, 8, true), /BAD_METADATA/);
+
+  const tokyopop = cbz({
+    "One Piece v01 (2005) (case-DCP)/One Piece 01x00 f-cover (case-DCP).jpg": pages[0],
+    "One Piece v01 (2005) (case-DCP)/One Piece 01x01 p000 (case-DCP).jpg": pages[1],
+  });
+  assert.equal(
+    (await inspectBook(await normalizeBook(tokyopop, onePiece, 1, true))).info.Number,
+    1,
+  );
+  await assert.rejects(normalizeBook(tokyopop, onePiece, 2, true), /BAD_METADATA/);
+});
+
 test("rejects unsafe archive shapes, bad pages and decompression bombs while preserving archive bounds", async () => {
   const page = await jpeg("#fedcba");
   const pngPage = await png("#abcdef");

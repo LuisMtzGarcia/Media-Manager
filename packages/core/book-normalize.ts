@@ -385,7 +385,7 @@ function collectLabelNumbers(
   ))
     add(volume, match[1]);
   for (const match of text.matchAll(
-    /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu,
+    /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?:[x.-]\d{1,4})?(?![\p{L}\p{N}])/giu,
   ))
     add(chapter, match[1]);
   for (const match of text.matchAll(/(?<![\p{L}\p{N}])(?:issue)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu))
@@ -394,20 +394,39 @@ function collectLabelNumbers(
     add(issue, match[1]);
 }
 
-function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot = false) {
+function validateSourceLabels(
+  pages: Page[],
+  title: Title,
+  unit: number,
+  oneShot = false,
+  sourceName?: string,
+) {
   const candidates = [title.name, ...(title.aliases ?? [])]
     .map((name) => labelTokens(name))
     .filter((tokens) => tokens.length > 0);
-  const labels = [
+  const leaf = sourceName
+    ? (sourceName.replaceAll("\\", "/").split("/").at(-1) ?? "")
+    : "";
+  const archiveLabels = [
+    ...(leaf ? [leaf] : []),
     ...(pages[0].parent ? [pages[0].parent] : []),
-    ...pages
-      .filter((page) => !page.nested)
-      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
   ];
-  const volume = new Set<number>();
-  const chapter = new Set<number>();
-  const issue = new Set<number>();
-  for (const raw of labels) {
+  const pageLabels = pages
+    .filter((page) => !page.nested)
+    .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, ""));
+  const archive = {
+    volume: new Set<number>(),
+    chapter: new Set<number>(),
+    issue: new Set<number>(),
+  };
+  const pageVolume = new Set<number>();
+  const chapterVolume = new Set<number>();
+  const pageChapter = new Set<number>();
+  const pageIssue = new Set<number>();
+  const collect = (
+    raw: string,
+    sets: { volume: Set<number>; chapter: Set<number>; issue: Set<number> },
+  ) => {
     const tokens = labelTokens(raw);
     const match = findTitleMatch(tokens, candidates);
     if (match) {
@@ -416,7 +435,7 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot
       // directly after the title; that is pagination, not an issue number.
       if (!oneShot && next && /^\d+$/.test(next) && !/^(?:19|20)\d{2}$/.test(next)) {
         const value = Number(next);
-        if (Number.isSafeInteger(value) && value > 0 && value <= 9999) issue.add(value);
+        if (Number.isSafeInteger(value) && value > 0 && value <= 9999) sets.issue.add(value);
       }
     } else if (
       tokens.some(
@@ -425,17 +444,63 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot
     ) {
       throw Error("BAD_METADATA");
     }
-    collectLabelNumbers(raw, volume, chapter, issue);
+    collectLabelNumbers(raw, sets.volume, sets.chapter, sets.issue);
+  };
+  for (const raw of archiveLabels) collect(raw, archive);
+  for (const raw of pageLabels) {
+    const local = {
+      volume: new Set<number>(),
+      chapter: new Set<number>(),
+      issue: new Set<number>(),
+    };
+    collect(raw, local);
+    for (const value of local.chapter) pageChapter.add(value);
+    for (const value of local.issue) pageIssue.add(value);
+    // On a page that names a chapter, a volume tag describes that chapter's
+    // original volume (for example "c001 (v01)" in a collected edition), not
+    // the volume file being normalized. Plain page volume labels still identify
+    // the archive.
+    const target = local.chapter.size ? chapterVolume : pageVolume;
+    for (const value of local.volume) target.add(value);
   }
-  if ([volume, chapter, issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
-  // An explicit volume label identifies a volume. Never reinterpret it as a chapter.
-  if (volume.size === 1) {
-    if (!volume.has(unit)) throw Error("BAD_METADATA");
+  if (title.kind !== "manga") {
+    const volume = new Set([...archive.volume, ...pageVolume, ...chapterVolume]);
+    const chapter = new Set([...archive.chapter, ...pageChapter]);
+    const issue = new Set([...archive.issue, ...pageIssue]);
+    if ([volume, chapter, issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
+    if (volume.size === 1) {
+      if (!volume.has(unit)) throw Error("BAD_METADATA");
+      return;
+    }
+    for (const set of [chapter, issue]) {
+      if (set.size === 1 && !set.has(unit)) throw Error("BAD_METADATA");
+    }
     return;
   }
-  for (const set of [chapter, issue]) {
-    if (set.size === 1 && !set.has(unit)) throw Error("BAD_METADATA");
+  if ([archive.volume, archive.chapter, archive.issue].some((set) => set.size > 1))
+    throw Error("BAD_METADATA");
+  if (archive.volume.size === 1 && !archive.volume.has(unit)) throw Error("BAD_METADATA");
+  if (pageVolume.size > 1) throw Error("BAD_METADATA");
+  if (archive.volume.size === 1) {
+    for (const value of pageVolume) if (value !== unit) throw Error("BAD_METADATA");
+    return;
   }
+  if (pageVolume.size === 1) {
+    if (!pageVolume.has(unit)) throw Error("BAD_METADATA");
+    for (const value of chapterVolume) if (value !== unit) throw Error("BAD_METADATA");
+    return;
+  }
+  // No plain volume label: chapter-qualified volume tags are per-chapter
+  // provenance. A single consistent value still identifies the volume; multiple
+  // values are normal when one edition volume collects several original volumes.
+  if (chapterVolume.size === 1 && !chapterVolume.has(unit)) throw Error("BAD_METADATA");
+  if (archive.chapter.size === 1 && !archive.chapter.has(unit)) throw Error("BAD_METADATA");
+  if (archive.issue.size === 1 && !archive.issue.has(unit)) throw Error("BAD_METADATA");
+  if (archive.chapter.size > 0 || chapterVolume.size > 0) return;
+  if (pageIssue.size > 1) throw Error("BAD_METADATA");
+  if (pageIssue.size === 1 && !pageIssue.has(unit)) throw Error("BAD_METADATA");
+  if (pageChapter.size === 1 && !pageChapter.has(unit)) throw Error("BAD_METADATA");
+  if (pageChapter.size > 1) throw Error("BAD_METADATA");
 }
 
 function comicInfoXml(
@@ -466,7 +531,12 @@ export async function normalizeBook(
   title: Title,
   unit: number,
   english: boolean,
-  options: { oneShot?: boolean; collection?: boolean; processingDir?: string } = {},
+  options: {
+    oneShot?: boolean;
+    collection?: boolean;
+    processingDir?: string;
+    sourceName?: string;
+  } = {},
 ): Promise<Buffer> {
   if (!title || (title.kind !== "comic" && title.kind !== "manga")) throw Error("WRONG_KIND");
   if (
@@ -492,7 +562,13 @@ export async function normalizeBook(
       title.kind === "comic" && (options.oneShot === true || options.collection === true);
     language = existingMetadata(xml, title, unit, english, pages.length, allowUnusableNumber);
   } else {
-    validateSourceLabels(pages, title, unit, options.oneShot === true);
+    validateSourceLabels(
+      pages,
+      title,
+      unit,
+      options.oneShot === true,
+      typeof options.sourceName === "string" ? options.sourceName : undefined,
+    );
     language = title.kind === "manga" || english ? "en" : undefined;
   }
   const ordered = [...pages].sort((a, b) => {

@@ -26,7 +26,7 @@ import { Discovery } from "../packages/core/discovery";
 import { MANGA_EDITION_ASSET_BASE, mangaEditionAssetUnit } from "../packages/core/manga";
 import { Requests } from "../packages/core/requests";
 import { Searches } from "../packages/core/search";
-import { State } from "../packages/core/state";
+import { digest, State } from "../packages/core/state";
 import { Storage } from "../packages/core/storage";
 import type { Library } from "../packages/core/komga";
 import type { QBittorrent } from "../packages/core/transfer";
@@ -108,6 +108,7 @@ function fakeQbit(
     }
   >();
   const starts: string[] = [];
+  const stages: string[] = [];
   let forgets = 0;
   const qb = {
     managed: async (_storage: Storage, hash: string) => {
@@ -122,6 +123,7 @@ function fakeQbit(
       const hash = magnet.match(/btih:([a-f0-9]{40})/)?.[1] as string;
       const pack = packs.get(hash);
       if (!pack) throw Error("UNKNOWN_PACK");
+      stages.push(hash);
       torrents.set(hash, {
         state: "stoppedUP",
         name: pack.title,
@@ -164,10 +166,14 @@ function fakeQbit(
   return {
     qb,
     starts,
+    stages,
     packs,
     setState(hash: string, state: string) {
       const torrent = torrents.get(hash);
       if (torrent) torrent.state = state;
+    },
+    drop(hash: string) {
+      torrents.delete(hash);
     },
     get forgets() { return forgets; },
   };
@@ -276,26 +282,76 @@ async function createRequest(state: State, title: Title) {
 async function volumeFiles(title: Title, count: number) {
   const rawByFile = new Map<string, Buffer>();
   const files: string[] = [];
+  const chapterStarts = [1, 10, 21, 31, 43, 55];
+  const firstVolumes = [1, 2, 4, 6, 7, 9];
+  const secondVolumes = [2, 4, 5, 7, 9, 10];
   for (let volume = 1; volume <= count; volume++) {
     const number = String(volume).padStart(2, "0");
     const file = `${title.name} Master Edition v${number} (2016) (Digital) (danke-Empire).cbz`;
     files.push(file);
-    const folder =
-      volume === 4 ? `${title.name} Master Edition v${number} [Digital] (danke-Empire)/` : "";
     const entries: Record<string, Uint8Array> = {};
-    for (let page = 1; page <= 3; page++) {
+    const chapterStart = chapterStarts[volume - 1] ?? (volume - 1) * 10 + 1;
+    const first = firstVolumes[volume - 1] ?? Math.min(volume, 10);
+    const second = secondVolumes[volume - 1] ?? Math.min(volume + 1, 10);
+    const pages = [
+      { chapter: `${chapterStart}`, original: first, page: 0 },
+      { chapter: `${chapterStart + 1}`, original: second, page: 1 },
+      { chapter: `${chapterStart + 1}x1`, original: second, page: 2 },
+    ];
+    for (const item of pages) {
       entries[
-        `${folder}${title.name} Master Edition v${number} [Digital] - p${String(page).padStart(3, "0")}.jpg`
+        `${title.name} - c${String(item.chapter).padStart(3, "0")} (v${String(item.original).padStart(2, "0")}) - p${String(item.page).padStart(3, "0")} [Digital-HD] [danke-Empire].jpg`
       ] = await sharp({
         create: {
           width: 120,
           height: 180,
           channels: 3,
-          background: { r: 20 + volume * 10, g: 30 + page * 10, b: 60 },
+          background: { r: 20 + volume * 10, g: 30 + item.page * 10, b: 60 },
         },
       })
         .jpeg({ quality: 85 })
         .toBuffer();
+    }
+    rawByFile.set(file, packBook(entries));
+  }
+  return { files, rawByFile };
+}
+
+async function officialFiles(
+  title: Title,
+  count: number,
+  base = title.name,
+  pageBase = title.name,
+) {
+  const rawByFile = new Map<string, Buffer>();
+  const files: string[] = [];
+  const page = await sharp({
+    create: {
+      width: 120,
+      height: 180,
+      channels: 3,
+      background: { r: 40, g: 50, b: 80 },
+    },
+  })
+    .jpeg({ quality: 85 })
+    .toBuffer();
+  for (let volume = 1; volume <= count; volume++) {
+    const number = String(volume).padStart(2, "0");
+    const file = `${base} - (v${number}) [2005] [Tokyopop] [case-DCP].cbz`;
+    files.push(file);
+    const entries: Record<string, Uint8Array> = {};
+    if (volume <= 8) {
+      const folder = `${pageBase} v${number} (2005) (case-DCP)/`;
+      entries[`${folder}${pageBase} ${number}x00 f-cover (case-DCP).jpg`] = page;
+      entries[`${folder}${pageBase} ${number}x00 p000 (case-DCP).jpg`] = page;
+      entries[`${folder}${pageBase} ${number}x01 p001 (case-DCP).jpg`] = page;
+    } else {
+      const first = volume === 9 ? 51 : 58;
+      const last = volume === 9 ? 57 : 65;
+      const folder = `${pageBase} v${number} c${first}-${last} [Omanga]/`;
+      entries[`${folder}${pageBase} v${number} - 001.jpg`] = page;
+      entries[`${folder}${pageBase} v${number} c${first} - 002.jpg`] = page;
+      entries[`${folder}${pageBase} v${number} c${first + 1} - 003.jpg`] = page;
     }
     rawByFile.set(file, packBook(entries));
   }
@@ -335,16 +391,9 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
       recursive: true,
     });
     const masterFiles = await volumeFiles(title, 6);
-    const tokyopopRaw = new Map<string, Buffer>();
-    const tokyopopFiles: string[] = [];
-    for (let volume = 1; volume <= 10; volume++) {
-      const file = `Blame - (v${String(volume).padStart(2, "0")}) [2005] [Tokyopop] [case-DCP].cbz`;
-      tokyopopFiles.push(file);
-      tokyopopRaw.set(
-        file,
-        await generateBook({ ...title, id: "demo-manga", generated: true }, volume),
-      );
-    }
+    const official = await officialFiles(title, 10, "Blame", "Blame!");
+    const tokyopopRaw = official.rawByFile;
+    const tokyopopFiles = official.files;
     const rawByFile = new Map([...masterFiles.rawByFile, ...tokyopopRaw]);
     const masterHash = "a".repeat(40);
     const tokyopopHash = "b".repeat(40);
@@ -1039,15 +1088,9 @@ test("whole edition rejects a damaged volume 5 before binding any volume and tri
     const generated = await volumeFiles(title, 6);
     const rawByFile = new Map(generated.rawByFile);
     rawByFile.set(generated.files[4], Buffer.from("this is not a cbz archive"));
-    const tokyopopFiles: string[] = [];
-    for (let volume = 1; volume <= 2; volume++) {
-      const file = `Damaged Ledger - (v${String(volume).padStart(2, "0")}) [2020] [Tokyopop].cbz`;
-      tokyopopFiles.push(file);
-      rawByFile.set(
-        file,
-        await generateBook({ ...title, id: "demo-manga", generated: true }, volume),
-      );
-    }
+    const official = await officialFiles(title, 2);
+    const tokyopopFiles = official.files;
+    for (const [file, raw] of official.rawByFile) rawByFile.set(file, raw);
     const masterHash = "1".repeat(40);
     const tokyopopHash = "2".repeat(40);
     const rows: EditionHit[] = [
@@ -1123,6 +1166,132 @@ test("whole edition rejects a damaged volume 5 before binding any volume and tri
     assert.equal(cbz.length, 2);
     assert.ok(cbz.every((file) => file.includes("v000")));
     assert.deepEqual(await readdir(join(root, "Downloads", "Complete")), []);
+  } finally {
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+  }
+});
+
+test("retry reuses whole edition files already on disk and cleans failed and quarantine copies", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  const { root, storage } = await tempStorage();
+  const verified: string[] = [];
+  const pipeline = makePipeline(state, storage, verified);
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:retry-ledger",
+      name: "Retry Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 12,
+      publication: { through: 12, finished: true, source: "test" },
+    };
+    await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
+      recursive: true,
+    });
+    const generated = await volumeFiles(title, 6);
+    const hash = "7".repeat(40);
+    const rows: EditionHit[] = [
+      {
+        id: 701,
+        title: "Retry Ledger Master Edition (2020-2021) (Digital) (danke-Empire)",
+        hash,
+        seeds: 150,
+        files: generated.files,
+      },
+    ];
+    const qbit = fakeQbit(generated.rawByFile);
+    qbit.packs.set(hash, { title: rows[0].title, files: generated.files });
+    const http = fakeNyaaHttp("Retry Ledger", rows);
+    const request = await createRequest(state, title);
+    await enable(state, request);
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    const originalPublish = storage.publish.bind(storage);
+    let failComplete = true;
+    storage.publish = async (parts: string[], name: string, bytes: Buffer) => {
+      if (failComplete && parts[0] === "Downloads" && parts[1] === "Complete") {
+        failComplete = false;
+        throw Error("BAD_METADATA");
+      }
+      return originalPublish(parts, name, bytes);
+    };
+    let failed = false;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      const step = (
+        await state.pool.query(
+          "select state,error from acquisition_steps where request=$1 limit 1",
+          [request],
+        )
+      ).rows[0] as { state: string; error: string | null } | undefined;
+      if (step?.state === "failed" && step.error === "BAD_METADATA") {
+        failed = true;
+        break;
+      }
+    }
+    assert.ok(failed, "first attempt should fail after downloading the raw files");
+    assert.equal((await readdir(join(root, "Downloads", "Incomplete"))).length, 6);
+    const firstRaw = generated.rawByFile.get(generated.files[0]) as Buffer;
+    const firstHash = digest(firstRaw);
+    await originalPublish(["Quarantine"], firstHash + ".blocked", firstRaw);
+    assert.deepEqual(await readdir(join(root, "Quarantine")), [firstHash + ".blocked"]);
+    storage.publish = originalPublish;
+    qbit.drop(hash);
+    const startsBefore = qbit.starts.length;
+    const stagesBefore = qbit.stages.length;
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", `/retry ${request.slice(0, 8)}`),
+      /Search queued again/,
+    );
+    await drive(state, engine, pipeline, request, title.id, { process: true, max: 30 });
+    const finished = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0] as { phase: string; summary: string };
+    assert.equal(finished.phase, "complete", finished.summary);
+    assert.equal(qbit.starts.length, startsBefore, "retry must not start a torrent again");
+    assert.equal(qbit.stages.length, stagesBefore, "retry must not stage a torrent again");
+    assert.deepEqual(await readdir(join(root, "Downloads", "Incomplete")), []);
+    assert.deepEqual(await readdir(join(root, "Quarantine")), []);
+    assert.deepEqual(await readdir(join(root, "Downloads", "Complete")), []);
+    const library = (await listFiles(root, ".cbz")).filter((file) =>
+      file.includes(join("Library", "Manga")),
+    );
+    assert.equal(library.length, 6, "one normalized copy per volume remains");
+    const numbers: number[] = [];
+    for (const file of library.sort()) {
+      const { info, pages } = await inspectBook(await readFile(file), { mangaVolume: true });
+      assert.equal(info.Series, "Retry Ledger");
+      assert.equal(info.Year, 2020);
+      assert.equal(info.LanguageISO, "en");
+      assert.equal(pages, 3);
+      numbers.push(Number(info.Number));
+    }
+    assert.deepEqual(numbers, [1, 2, 3, 4, 5, 6]);
+    const chapters = (
+      await state.pool.query(
+        "select unit,state from assets where title=$1 and unit between 1 and 12 order by unit",
+        [title.id],
+      )
+    ).rows as { unit: number; state: string }[];
+    assert.ok(chapters.every((asset) => asset.state === "available"));
   } finally {
     await pipeline.close().catch(() => undefined);
     await state.close().catch(() => undefined);
@@ -1274,15 +1443,9 @@ for (const mode of ["gap", "download-dies", "check-fails"] as const) {
           await generateBook({ ...title, id: "demo-manga", generated: true }, volume),
         );
       }
-      const tokyopopFiles: string[] = [];
-      for (let volume = 1; volume <= 2; volume++) {
-        const file = `Fallback Ledger - (v${String(volume).padStart(2, "0")}) [2020] [Tokyopop].cbz`;
-        tokyopopFiles.push(file);
-        rawByFile.set(
-          file,
-          await generateBook({ ...title, id: "demo-manga", generated: true }, volume),
-        );
-      }
+      const official = await officialFiles(title, 2);
+      const tokyopopFiles = official.files;
+      for (const [file, raw] of official.rawByFile) rawByFile.set(file, raw);
       const masterHash = "e".repeat(40);
       const tokyopopHash = "f".repeat(40);
       const masterDetail =

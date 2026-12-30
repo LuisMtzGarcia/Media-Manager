@@ -2068,8 +2068,52 @@ export class BookAcquisition {
     const hash = plan.infoHash;
     return serialPack(hash, async () => {
       if (!(await this.claimNyaa(job, hash))) return undefined;
-      return this.nyaaWholeManaged(job, hash, expected, pendingVolumes, active);
+      return this.nyaaWholeManaged(job, hash, expected, pendingVolumes, active, plan.name);
     });
+  }
+
+  private async existingWholeTargets(
+    expected: { volume: number; file: string }[],
+    pendingVolumes: Set<number>,
+    rootName?: string,
+    sizes?: Map<number, number>,
+  ) {
+    const dir = await this.storage.dir(["Downloads", "Incomplete"]).catch(() => undefined);
+    if (!dir) return;
+    const roots: string[] = [];
+    if (rootName) {
+      try {
+        roots.push(component(rootName));
+      } catch {
+        // The release label is not a valid directory component; flat files may
+        // still be present.
+      }
+    }
+    const targets: { volume: number; file: string; path: string; size: number }[] = [];
+    for (const entry of expected) {
+      if (!pendingVolumes.has(entry.volume)) continue;
+      const parts = bookPath(entry.file);
+      if (!parts) return;
+      let found: { path: string; size: number } | undefined;
+      for (const path of [...roots.map((root) => join(dir, root, ...parts)), join(dir, ...parts)]) {
+        const stat = await lstat(path).catch(() => null);
+        if (
+          !stat ||
+          !stat.isFile() ||
+          stat.isSymbolicLink() ||
+          stat.nlink !== 1 ||
+          stat.size < 1
+        )
+          continue;
+        const expectedSize = sizes?.get(entry.volume);
+        if (expectedSize !== undefined && stat.size !== expectedSize) continue;
+        found = { path, size: stat.size };
+        break;
+      }
+      if (!found) return;
+      targets.push({ volume: entry.volume, file: entry.file, path: found.path, size: found.size });
+    }
+    return targets.length === pendingVolumes.size ? targets : undefined;
   }
 
   private async nyaaWholeManaged(
@@ -2078,6 +2122,7 @@ export class BookAcquisition {
     expected: { volume: number; file: string }[],
     pendingVolumes: Set<number>,
     active: () => Promise<boolean>,
+    releaseRoot?: string,
   ): Promise<
     | { targets: { volume: number; file: string; path: string; size: number }[]; otherSelectedPaths: string[] }
     | undefined
@@ -2087,6 +2132,11 @@ export class BookAcquisition {
       throw e;
     });
     if (!existing) {
+      // A failed metadata check can leave complete files in Downloads/Incomplete
+      // after the torrent is gone. Reuse them instead of downloading the whole
+      // edition again; every volume is still validated and hashed on bind.
+      const reused = await this.existingWholeTargets(expected, pendingVolumes, releaseRoot);
+      if (reused) return { targets: reused, otherSelectedPaths: [] };
       if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
       if (!(await active())) throw Error("SEARCH_CHANGED");
       await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
@@ -2142,7 +2192,14 @@ export class BookAcquisition {
       await this.wait(job, job.progress, false);
       return;
     }
-    if (ERROR_STATE.test(state) && state !== "missingFiles") throw Error("TORRENT_INVALID");
+    if (ERROR_STATE.test(state) && state !== "missingFiles") {
+      const reused = await this.existingWholeTargets(expected, pendingVolumes, torrentRoot ?? releaseRoot);
+      if (reused) {
+        await this.stopHash(hash);
+        return { targets: reused, otherSelectedPaths: [] };
+      }
+      throw Error("TORRENT_INVALID");
+    }
     if (!Array.isArray(files) || !files.length) {
       const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
       if (
@@ -2178,6 +2235,21 @@ export class BookAcquisition {
     const totalBytes = targets.reduce((sum, file) => sum + file.size, 0);
     const allDone = targets.every((file) => (file.progress ?? 0) === 1);
     if (state === "missingFiles" && !(allDone && confirmed)) throw Error("TORRENT_INVALID");
+    if (STOPPED.has(state) || state === "missingFiles") {
+      const sizes = new Map<number, number>();
+      for (let index = 0; index < expected.length; index++)
+        sizes.set(expected[index].volume, allTargets[index].size);
+      const reused = await this.existingWholeTargets(
+        expected,
+        pendingVolumes,
+        torrentRoot ?? releaseRoot,
+        sizes,
+      );
+      if (reused) {
+        await this.stopHash(hash);
+        return { targets: reused, otherSelectedPaths: [] };
+      }
+    }
     if (allDone && confirmed) {
       if (job.state === "planned") await this.mark(job, "downloading", progressBytes);
       const otherSelectedIncomplete = files.some((item) => {
@@ -2413,6 +2485,7 @@ export class BookAcquisition {
             )
           ).rows[0] as { volume_number?: number } | undefined;
           if (source && Number(source.volume_number) === entry.volume) {
+            await this.discardQuarantine(originalHash);
             await unlink(target.path).catch(() => undefined);
             continue;
           }
@@ -2431,6 +2504,7 @@ export class BookAcquisition {
         });
         if ((await verifiedFileHash(join(completeDir, name))) !== result.hash)
           throw Error("CHECKSUM");
+        await this.discardQuarantine(originalHash);
         await unlink(target.path).catch(() => undefined);
       } finally {
         raw = undefined;
@@ -2869,6 +2943,16 @@ export class BookAcquisition {
     await this.storage.publish(["Quarantine"], hash + ".blocked", data);
   }
 
+  private async discardQuarantine(hash: string) {
+    if (!HEX64.test(hash)) return;
+    const dir = await this.storage.dir(["Quarantine"]).catch(() => undefined);
+    if (!dir) return;
+    const path = join(dir, hash + ".blocked");
+    const stat = await lstat(path).catch(() => null);
+    if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1)
+      await unlink(path).catch(() => undefined);
+  }
+
   private async titleFor(plan: BookPlan, hash: string, data: Buffer) {
     const row = (await this.state.pool.query("select data from titles where id=$1", [plan.title]))
       .rows[0];
@@ -2966,10 +3050,15 @@ export class BookAcquisition {
         const extracted = await extractComicContentPages(input, report, { processingDir });
         normalized = await comicPackBook(title, number, extracted);
       } else {
+        const sourceName =
+          wholeVolume !== undefined
+            ? plan.wholeEdition?.files.find((entry) => entry.volume === wholeVolume)?.file
+            : plan.file;
         normalized = await normalizeBook(input, title, number, english, {
           oneShot,
           collection,
           processingDir,
+          ...(sourceName ? { sourceName } : {}),
         });
       }
     } catch (e) {
@@ -3189,6 +3278,7 @@ export class BookAcquisition {
         ...(plan.volume ? { volume: plan.volume } : {}),
       });
     });
+    await this.discardQuarantine(originalHash);
     if (stagedPath) await unlink(stagedPath).catch(() => undefined);
     if (downloaded.torrentHash) {
       let otherSelectedRemain = false;
