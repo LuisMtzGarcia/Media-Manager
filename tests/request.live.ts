@@ -107,7 +107,7 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       assert.equal(calls, 0, "Telegram notices are queued instead of sent directly");
       assert.equal((await s.pool.query("select * from notices")).rowCount, 1);
       const outbox = await s.pool.query(
-        "select actor,body,state from telegram_outbox where mid like 'notice:%'",
+        "select actor,body,state from telegram_outbox where mid like 'reqmsg_ready_%'",
       );
       assert.equal(outbox.rowCount, 1);
       assert.equal(outbox.rows[0].actor, "telegram:42");
@@ -115,7 +115,7 @@ test("serialized duplicate messages, continuation, contextual season and actor i
       await pipeline.deliver();
       assert.equal(calls, 1, "queued notice is delivered on the next pass");
       assert.equal(
-        (await s.pool.query("select * from telegram_outbox where mid like 'notice:%'")).rowCount,
+        (await s.pool.query("select * from telegram_outbox where mid like 'reqmsg_ready_%'")).rowCount,
         1,
       );
       assert.equal(sent.length, 1);

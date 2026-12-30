@@ -2439,7 +2439,7 @@ test("synthetic manga chapters acquire in order, publish through Komga and rejec
 
   await pipeline.deliver();
   assert.equal(db.requests.find((row) => row.id === oldRequest)?.notified, true);
-  assert.match(db.notices.get(oldRequest) ?? "", /Lantern Chapters \(2024\) available · 1, 2, 3/);
+  assert.equal(db.notices.get(oldRequest) ?? "", "*Lantern Chapters* #1–3 is ready in Komga. All 3 issues are there.");
   assert.equal(db.searches.get(oldRequest)?.phase, "complete");
   await pipeline.deliver();
   assert.equal(db.notices.size, 1);
@@ -2756,7 +2756,7 @@ test("synthetic anime season publishes ordered episodes, continues a missing epi
   assert.equal(jellyfin.refresh, 4);
   await pipeline.deliver();
   assert.equal(db.requests.find((row) => row.id === firstRequest)?.notified, true);
-  assert.match(db.notices.get(firstRequest) ?? "", /Starlit Buoy \(2026\) available · 1, 2, 3, 4/);
+  assert.equal(db.notices.get(firstRequest) ?? "", "*Starlit Buoy* is ready in Jellyfin.");
   assert.equal(db.searches.get(firstRequest)?.phase, "complete");
   await pipeline.deliver();
   assert.equal(db.notices.size, 1);
@@ -2834,7 +2834,7 @@ test("synthetic anime season publishes ordered episodes, continues a missing epi
   assert.equal(jellyfin.refresh, 5);
   await pipeline.deliver();
   assert.equal(db.notices.size, 2);
-  assert.match(db.notices.get(secondRequest) ?? "", /Starlit Buoy \(2026\) available · 5/);
+  assert.equal(db.notices.get(secondRequest) ?? "", "*Starlit Buoy* is ready in Jellyfin.");
   assert.equal(db.searches.get(secondRequest)?.phase, "complete");
   assert.equal(db.requests.find((row) => row.id === firstRequest)?.notified, true);
   await pipeline.process(fifth.id);
@@ -2979,11 +2979,7 @@ test("partial manga readiness notifies new readable coverage once, lists gaps an
     edition_id: null,
   });
   await pipeline.deliver();
-  assert.equal(outbox().length, 3);
-  assert.equal(
-    outbox()[2].body,
-    "Partial Lanterns (2024) available · 1, 2, 3 · Request 00000000",
-  );
+  assert.equal(outbox().length, 2);
   assert.equal(db.requests[0].notified, true);
 });
 
@@ -3064,11 +3060,11 @@ test("deliver skips unconfigured Telegram without losing notices and verifies ou
   };
   await pipeline.deliver("all");
   assert.equal(verifyCalls, 1);
-  assert.equal(db.outbox.size, 1);
+  assert.equal(db.outbox.size, 0);
   assert.equal(db.requests[0].notified, true);
   await pipeline.deliver("all");
   assert.equal(verifyCalls, 1, "queued notice is not re-verified");
-  assert.equal(db.outbox.size, 1);
+  assert.equal(db.outbox.size, 0);
 });
 
 test("deliver requires verified evidence and no active work before completing", async (t) => {
@@ -3295,11 +3291,8 @@ test("deliver completes verified film, TV, anime, comic, manga and covered searc
   await pipeline.deliver();
   assert.equal(db.notices.size, 6);
   assert.ok(db.requests.every((row) => row.notified));
-  assert.match(db.notices.get(childReq) ?? "", /available/);
-  assert.match(
-    db.notices.get(filmAdded.requestId) ?? "",
-    new RegExp("Request " + filmAdded.requestId.slice(0, 8)),
-  );
+  assert.match(db.notices.get(childReq) ?? "", /ready/);
+  assert.equal(db.notices.get(filmAdded.requestId) ?? "", "*film-verified* is ready in Jellyfin.");
   assert.ok(db.searchAlerts[0]?.sent, "old pending COMPLETE alert is suppressed");
   await pipeline.deliver();
   assert.equal(db.notices.size, 6);
