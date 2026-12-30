@@ -10,25 +10,30 @@ written.** The live system was inspected read-only on 2026-12-28. Steps marked
 `[LIVE-ONLY]` cannot be proven by offline tests and must be observed during the
 deployment.
 
-## Current state observed read-only (2026-12-28)
+## Current state observed read-only (2026-12-29)
 
 - Live root: `C:\Users\Luis Martinez\Documents\ChatGPT\Media Manager` (`$Live`).
-- Running API and worker: `$Live\.data\deploy-f6caf1a\dist\apps\manager\main.js api|worker`.
-- Running Komga relay: `$Live\scripts\komga-relay.mjs` (bundled Node).
-- Sign-in task `MediaManager.UnattendedStartup`: `Ready`, last run 2026-12-21
-  result `0`, action runs `$Live\scripts\unattended-startup.ps1 -Run ...
+- Running API, worker and web chat:
+  `$Live\.data\deploy-f6caf1a\dist\apps\manager\main.js api|worker|web-chat start`
+  (web chat listens only on `127.0.0.1:3220`; `WEB_CHAT_ORIGIN` is configured).
+- Running Komga relay: `$Live\.data\deploy-838f032\scripts\komga-relay.mjs`
+  (bundled Node), not the live root script.
+- Sign-in task `MediaManager.UnattendedStartup`: `Ready`, action runs
+  `$Live\scripts\unattended-startup.ps1 -Run ...
   -IncludeKomgaRelay`, principal `Luis Martinez`, `Interactive`, `Limited`.
 - Periodic supervision task `MediaManager.ServiceSupervision`: **absent**.
-- Deployment manifest / supervisor pin in `$Live\.runtime`: **absent**.
+- Deployment manifests / supervisor pins in `$Live\.runtime`: present for
+  several snapshots; newest pinned snapshot is `deploy-f6caf1a` (sign-in
+  resolves that snapshot, not the live root). No pause marker is present.
 - `deploy-f6caf1a` has regular `scripts`, `dist`, `migrations`, `node_modules`;
   `.tools` and `.runtime` are junctions to `$Live`; `.env` is a hardlink to
   `$Live\.env`.
 - The live snapshot already has additive migrations through
-  `0129_book_feed_budget.sql` (36 rows; it does not include `0122` or `0124`).
-  This candidate adds only additive `0128_web_chat.sql` and
-  `0130_import_moves.sql` (38 rows total). Rollback target is `deploy-f6caf1a`;
-  `deploy-fc7d810` and `deploy-2f1b209` are older fallback snapshots covered
-  by the notes in 7.1. Re-check the candidate diff before deploying.
+  `0131_comic_finding.sql` (39 rows; the live database reports 39 migrations).
+  This candidate adds only additive `0132_comic_choice_size.sql` (40 rows
+  total). Rollback target is `deploy-f6caf1a`; `deploy-fc7d810` and
+  `deploy-2f1b209` are older fallback snapshots covered by the notes in 7.1.
+  Re-check the candidate diff before deploying.
 
 ## Variables and safety rules
 
@@ -44,7 +49,7 @@ $NewDeploy = Join-Path $Live ".data\deploy-$Short"
 $Supervisor = Join-Path $NewDeploy 'scripts\service-supervisor.ps1'  # candidate snapshot script
 $Recovery = Join-Path $NewDeploy 'scripts\service-recovery.ps1'
 $CandidateMigrations = Join-Path $CandidateWorktree 'migrations'
-$NewMigrationFiles = @(Get-ChildItem -LiteralPath $CandidateMigrations -Filter '*.sql' | Where-Object { $_.Name -gt '0117_retire_placeholders.sql' -and $_.Name -notin @('0118_comic_intake.sql','0120_post_transfer_backoff.sql') } | Sort-Object Name)
+$NewMigrationFiles = @(Get-ChildItem -LiteralPath $CandidateMigrations -Filter '*.sql' | Where-Object { $_.Name -gt '0131_comic_finding.sql' } | Sort-Object Name)
 $NewMigrationCount = $NewMigrationFiles.Count
 $ExpectedMaxMigration = ($NewMigrationFiles | Select-Object -Last 1).Name
 $Pwsh = Join-Path $Live '.tools\pwsh\pwsh.exe'
@@ -97,11 +102,10 @@ Settings supplied by the runbook's start paths (names only):
 | TELEGRAM_TOKEN, TELEGRAM_USERS, TELEGRAM_PAIRED_AFTER | not in live `.env`; `.runtime\telegram.env` absent; only the separate Telegram launcher loads it | no (unchanged from current live worker) |
 | BRAVE_SEARCH_KEY, METRON_TOKEN, OPENSUBTITLES_KEY, OPENSUBTITLES_TOKEN, TMDB_TOKEN, ARCHIVE_7Z, MIN_FREE_GIB, LOG_LEVEL | not in live `.env`; optional/unset; defaults apply | no (unchanged) |
 
-The current live worker was started by `reload-838f032.ps1` with only
-`--env-file` (all `.env` names above) and no `PROWLARR_KEY`; its
-`discovery_health.prowlarr.last_success` is stuck at 2026-12-23 01:30 local and
-`search_log` has `PROWLARR_CONFIG` rows. The cutover and rollback below use only
-`$Supervisor -Run` (or `start.ps1` in recovery), which restores `PROWLARR_KEY`.
+An earlier live worker was started by `reload-838f032.ps1` with only
+`--env-file` (all `.env` names above) and no `PROWLARR_KEY`, which produced
+`PROWLARR_CONFIG` rows. The cutover and rollback below use only
+`$Supervisor -Run` (or `start.ps1` in recovery), which supplies `PROWLARR_KEY`.
 
 ## 1. Preflight
 
@@ -115,11 +119,10 @@ git -C $CandidateWorktree diff --name-status f6caf1a $CandidateSha -- migrations
 ```
 
 Expected: empty status; `HEAD` equals the approved candidate SHA; ancestor exit
-`0`; migrations diff shows only additive files:
-`A migrations/0128_web_chat.sql` and
-`A migrations/0130_import_moves.sql` (the live snapshot already has
-`0118` through `0129` except `0122` and `0124`). If any existing migration is modified or
-deleted, stop and reassess rollback before continuing.
+`0`; migrations diff shows only additive file:
+`A migrations/0132_comic_choice_size.sql` (the live snapshot already has
+migrations through `0131_comic_finding.sql`). If any existing migration is
+modified or deleted, stop and reassess rollback before continuing.
 
 ```powershell
 . (Join-Path $Live 'scripts\env.ps1')
@@ -134,9 +137,9 @@ pnpm.cmd test
 ```
 
 Expected: every command exits `0`; the focused recovery/script suite passes
-(85/85 on this branch) and the full non-live suite passes (799/799 with
-`MM_SUPERVISION_TOOLS` set; without it the one bundled-tools supervision test
-fails closed). Record the counts. If any test fails, stop.
+and the full non-live suite passes with `MM_SUPERVISION_TOOLS` set (without it
+the one bundled-tools supervision test fails closed). Record the counts for
+this candidate. If any test fails, stop.
 
 ### 1.2 Live health (read-only)
 
@@ -277,9 +280,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: one `key|count` line per row; `migrations` count matches the live
-schema (36 rows, max migration `0129_book_feed_budget.sql` before cutover;
-after this candidate it is 38 rows, max `0130_import_moves.sql`, adding
-`0128_web_chat.sql` after `0130`). The Prowlarr baseline file records only
+schema (39 rows, max migration `0131_comic_finding.sql` before cutover;
+after this candidate it is 40 rows, max `0132_comic_choice_size.sql`). The Prowlarr baseline file records only
 timestamps/counts, never the key. Keep these files for the after-cutover
 comparison.
 
@@ -380,17 +382,17 @@ foreach($file in @(Get-ChildItem -LiteralPath $candidateMigrations -Filter '*.sq
 & $Psql -X -q -w -A -t -F '|' -h 127.0.0.1 -p 15432 -U manager -d $rehearsal -c "select column_name from information_schema.columns where table_schema='public' and table_name='sources' and column_name in ('moved_to','moved_at') order by 1"
 ```
 
-Expected: only the candidate's new migrations apply
-(`0128_web_chat.sql` and `0130_import_moves.sql`);
-max migration becomes `0130_import_moves.sql`; the new table
-names are non-null; and the new columns/indexes are present. Run the migration
+Expected: only the candidate's new migration applies
+(`0132_comic_choice_size.sql`);
+max migration becomes `0132_comic_choice_size.sql`; the checked tables,
+columns and indexes are present. Run the migration
 loop a second time: every row must be skipped and the command must exit `0`
 (idempotence). **Migration ordering:** `State.migrate` sorts filenames and
 applies any missing row, so a lower-numbered migration added after a higher one
 is applied on the next run; higher numbers apply normally. Migrations need not
 all ship together or be renumbered unless a migration's SQL depends on a
 higher-numbered migration having run first. **Old `2f1b209` compatibility:**
-yes for all additive migrations through `0130` (including `0128`); old `State.migrate()` ignores
+yes for all additive migrations through `0132` (including `0128`, `0130`, `0131` and `0132`); old `State.migrate()` ignores
 extra rows in `migrations` and old queries name explicit columns and never
 reference the new tables or columns. In the rehearsal both old `2f1b209` and
 old `838f032` were run against a restored copy in a disposable cluster with an
@@ -531,32 +533,39 @@ if($oldPids.Count -ne 2){ throw "Expected 2 old API/worker processes, found $($o
 & $Pwsh -NoLogo -NoProfile -File $Supervisor -StopManaged -DeploymentRoot $OldDeploy
 ```
 Pass condition: exit `0` and output `Service supervision stop: Stopped
-(api:<pid>, worker:<pid>)` or `Service supervision stop: NotRunning ()`.
+(api:<pid>, worker:<pid>)` (with `web-chat:<pid>` appended when configured web
+chat was running) or `Service supervision stop: NotRunning ()`.
 `-StopManaged` requires the pause marker from 5.1, validates the pinned old
-manifest, and stops only API/worker processes proven by exact bundled Node
-executable, exact absolute command line for `$OldDeploy`, and process start
-time. If ownership PID files are missing or stale (for example after a custom
-restart), it identifies the processes safely by exact deployment path and still
-stops only those; if a conflicting or unidentifiable process remains it exits
-nonzero and preserves it. It never stops dependencies, the relay, Plex, another
-deployment, or unrelated Node processes.
+manifest, and stops only API/worker/web-chat processes proven by exact bundled
+Node executable, exact absolute command line for `$OldDeploy`, and process
+start time. If ownership PID files are missing or stale (for example after a
+custom restart), it identifies the processes safely by exact deployment path
+and still stops only those; if a conflicting or unidentifiable process remains
+it exits nonzero and preserves it. It never stops dependencies, the relay,
+Plex, another deployment, or unrelated Node processes.
 
-Prove the old PIDs are gone and the API port is free before migration starts:
+Prove the old PIDs are gone and the API and web-chat ports are free before
+migration starts:
 
 ```powershell
 $aliveOld = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 if($aliveOld.Count -ne 0){ throw "Old PIDs still alive: $($aliveOld -join ', ')" }
 $oldRemaining = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker)\s*$' })
-if($oldRemaining.Count -ne 0){ throw 'Old deployment API/worker still running' }
+  Where-Object { $_.CommandLine -like "*$OldDeploy*" -and $_.CommandLine -match 'main\.js"?\s+(api|worker|web-chat)\s*' })
+if($oldRemaining.Count -ne 0){ throw 'Old deployment API/worker/web-chat still running' }
 $apiListeners = @(Get-NetTCPConnection -State Listen -LocalPort 3210 -ErrorAction SilentlyContinue)
 if($apiListeners.Count -ne 0){ throw 'API port 3210 is not free' }
+$oursOn3220 = @(Get-NetTCPConnection -State Listen -LocalPort 3220 -ErrorAction SilentlyContinue | Where-Object {
+  $owner = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [int]$_.OwningProcess) -ErrorAction SilentlyContinue
+  $owner -and $owner.CommandLine -match 'main\.js"?\s+web-chat\s+start'
+})
+if($oursOn3220.Count -ne 0){ throw 'A Media Manager web chat process still listens on 3220' }
 ```
 Pass condition: exit `0` with no output; every recorded old PID is gone, no
-`$OldDeploy` API/worker process remains, and port `3210` has no listener. If any
-check fails, stop and investigate; do not start the new snapshot or run
-migrations. Never start API/worker with `node` directly or with
-`.runtime\reload-*.ps1`; those skip `PROWLARR_KEY`.
+`$OldDeploy` API/worker/web-chat process remains, and ports `3210`/`3220` have
+no Media Manager listener. If any check fails, stop and investigate; do not
+start the new snapshot or run migrations. Never start API/worker with `node`
+directly or with `.runtime\reload-*.ps1`; those skip `PROWLARR_KEY`.
 
 ### 5.3 Apply candidate migrations above the live version to the live database
 
@@ -572,9 +581,8 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Pass condition: `migrate` exits `0` and prints `Ready`; migration count is the
-pre-cutover count + `$NewMigrationCount` (36 + 2 = 38 from the live snapshot,
-or 37 + 1 = 38 if the third update already shipped) and max name is
-`$ExpectedMaxMigration` (`0130_import_moves.sql`). `State.migrate` runs
+pre-cutover count + `$NewMigrationCount` (39 + 1 = 40 from the live snapshot)
+and max name is `$ExpectedMaxMigration` (`0132_comic_choice_size.sql`). `State.migrate` runs
 in one transaction, so a failure rolls back the migration; stop and roll back
 to old API/worker (section 7) without a database restore. `migrate` does not
 start services and does not need `PROWLARR_KEY`.
@@ -795,9 +803,9 @@ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
 ```
 
 Expected: max migration `$ExpectedMaxMigration`
-(`0130_import_moves.sql`); count = before + `$NewMigrationCount`
-(36 + 2 = 38 from the live snapshot, or 37 + 1 = 38 after the third update);
-new tables non-null. Verify the `0120` columns and index
+(`0132_comic_choice_size.sql`); count = before + `$NewMigrationCount`
+(39 + 1 = 40 from the live snapshot); existing tables non-null and
+`comic_intake_choices.size_bytes` present. Verify the `0120` columns and index
 too:
 
 ```powershell
@@ -842,9 +850,8 @@ queue is empty, record "worker alive, no job available to observe"). Compare
 `$afterCounts` with `$beforeCounts`: `book_monitors_active`,
 `book_monitors_total`, and `follows_enabled` must be equal (no monitor loss);
 `titles`, `requests`, `assets`, `acquisition_steps`, `searches`, and
-`telegram_outbox` must be equal or greater; `migrations` must be before + 2
-(36 -> 38 from the live snapshot; stage counts are second 36, third 37, fourth
-38). Any monitor loss is a rollback trigger.
+`telegram_outbox` must be equal or greater; `migrations` must be before + 1
+(39 -> 40 from the live snapshot). Any monitor loss is a rollback trigger.
 
 Held post-transfer rows from before the upgrade have `next_attempt_at` null and
 are eligible on the first worker loop after cutover; later holds use growing
@@ -1111,10 +1118,10 @@ it as a bare number (`PidRepaired: true`). Do not hand-edit PID files.
 ```
 Pass condition: exit `0` and prints `$OldDeploy`. Then verify health with the
 bounded wait in 5.5 and section 6.1, migration max (for this candidate
-`0130_import_moves.sql`; after 7.1.1 it is the highest
+`0132_comic_choice_size.sql`; after 7.1.1 it is the highest
 remaining applied migration, not `0122`), counts/monitors intact, no new
 errors, and the Prowlarr check in 6.4. Old `2f1b209` code runs against additive
-migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0128`, `0129`, `0130`)
+migrations (`0118`, `0119`, `0120`, `0121`, `0123`, `0125`, `0126`, `0127`, `0128`, `0129`, `0130`, `0131`, `0132`)
 because old `State.migrate()` ignores extra rows/columns and old queries name
 explicit columns; do not drop the new tables, columns or index. No database
 restore is needed for this candidate. If a later candidate includes
