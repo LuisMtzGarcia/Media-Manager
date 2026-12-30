@@ -2349,6 +2349,8 @@ test("weekly anthology offers reject wrong series, spin-offs, wrong year, RAW, m
     pack(["Kagurabachi 121 (2026) (JP).cbz"]),
     pack(["Kagurabachi 121 (2026) (JPN).cbz"]),
     pack(["Kagurabachi 121 (2026) JP.cbz"]),
+    pack(["Kagurabachi_121_(2026)_JP_RAW.cbz"]),
+    pack(["Kagurabachi 121 (2026) [JP_RAW].cbz"]),
     pack(["Kagurabachi 121 (2026) RAW.cbz"]),
     pack(["Kagurabachi 121 (2026) [JP].cbz"]),
     pack(["Kagurabachi 121 (2026) [Spanish].cbz"]),

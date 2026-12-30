@@ -2,7 +2,9 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|jpn|jp|ja|kr|ko|cn|zh|ru|raw|raws|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\[(]\s*(?:es|pt(?:-br)?|fr|de|it|jp|jpn|ja|kr|ko|cn|zh|ru|raw|raws)\s*[\])]/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|jpn|jp|ja|kr|ko|cn|zh|ru|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\[(]\s*(?:es|pt(?:-br)?|fr|de|it|jp|jpn|ja|kr|ko|cn|zh|ru)\s*[\])]/i;
+const RAW_TAG = /[\[(][^)\]]*\braws?\b[^)\]]*[\])]/i;
+const RAW_DELIMITED = /(?:^|_)raws?(?=_|$)/i;
 
 export function normalizeListing(value: string) {
   return value
@@ -24,7 +26,22 @@ export function stripLeadingTags(value: string) {
 }
 
 export function wrongLanguage(value: string) {
-  return WRONG_LANGUAGE.test(value);
+  const text = value.replace(/_/g, " ");
+  if (WRONG_LANGUAGE.test(text) || RAW_TAG.test(text) || RAW_DELIMITED.test(value)) return true;
+  const stripped = text.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
+  const tokens = stripped.split(/[\s\-–—]+/).filter(Boolean);
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index].replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
+    if (!/^raws?$/i.test(token)) continue;
+    const next = (tokens[index + 1] ?? "").replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
+    if (
+      !next ||
+      /^[\d,;:./\\\-–—|]+$/.test(next) ||
+      /^(?:cbz|cbr|zip|rar|7z|pdf|epub|digital|scan|scanlation|raws?)$/i.test(next)
+    )
+      return true;
+  }
+  return false;
 }
 
 export function isMangaNonComic(value: string) {

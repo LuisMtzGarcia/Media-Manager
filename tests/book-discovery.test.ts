@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import { wrongLanguage } from "../packages/core/book-feed-match";
 import { curatedComicTitles } from "../packages/core/book-catalog";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
@@ -2378,4 +2379,113 @@ test("anthology gap discovery stays within strict Nyaa daily and shared budget c
     if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
     else process.env.PROWLARR_KEY = previousProwlarr;
   }
+});
+
+test("tight fair-share caps reach exact unit query, Weekly Viz listing and detail", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    for (const { units, cap } of [
+      { units: [121, 135], cap: 4 },
+      { units: [121, 122, 123, 124, 125, 126, 127], cap: 6 },
+    ]) {
+      const requests: string[] = [];
+      const mock = fakeDiscoveryState({ budgetAfter: cap });
+      const packId = 2190000 + cap;
+      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        requests.push(url.href);
+        if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          if (url.searchParams.get("q") === "Weekly Viz")
+            return new Response(
+              anthologyRss([
+                {
+                  id: packId,
+                  hash: String(cap).repeat(40),
+                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                },
+              ]),
+              { status: 200 },
+            );
+          return new Response(anthologyRss([]), { status: 200 });
+        }
+        if (url.pathname === "/")
+          return new Response("<html><body>No results</body></html>", { status: 200 });
+        if (url.pathname === "/view/" + packId)
+          return new Response(
+            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
+            { status: 200 },
+          );
+        throw Error("UNEXPECTED_URL " + url.href);
+      }) as typeof fetch);
+      const target = { data: title, season: 1, units, mangaCollection: true, attempt: 0 };
+      const result = await d.collect("tight-share-" + cap, target, async () => true);
+      const queried = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("q"));
+      assert.ok(queried.includes("Kagurabachi 121"), "missing unit query: " + queried.join(","));
+      assert.ok(queried.includes("Weekly Viz"), "missing Weekly Viz: " + queried.join(","));
+      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+      const pack = result.hits.find(
+        (entry) => entry.provider === "nyaa" && entry.ref === "/view/" + packId,
+      );
+      assert.ok(pack);
+      assert.ok(pack.files?.some((file) => file.includes("Kagurabachi 121 (2026)")));
+      const [verdict] = decide(target, [pack]);
+      const offer = bookOffer(target, pack, verdict);
+      assert.ok(offer);
+      assert.equal(offer.unit, 121);
+      assert.equal(offer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero title", () => {
+  for (const value of [
+    "Kagurabachi_121_(2026)_JP_RAW.cbz",
+    "Kagurabachi 121 (2026) [JP_RAW].cbz",
+    "Raw",
+    "(RAW)",
+    "[RAW]",
+    "Kagurabachi 121 RAW.cbz",
+    "Kagurabachi 121 (2026) JP.cbz",
+  ])
+    assert.equal(wrongLanguage(value), true, value);
+  for (const value of [
+    "Raw Hero v01 (2023) (Digital) (Yen Press)",
+    "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+  ])
+    assert.equal(wrongLanguage(value), false, value);
+  const title: Title = {
+    id: "manga:raw-hero",
+    name: "Raw Hero",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/9901",
+    name: "Raw Hero 1 (2023) (Digital) (Yen Press)",
+    infoHash: "a".repeat(40),
+    seeds: 5,
+    issuer: "Yen Press",
+    language: "en",
+    files: ["Raw Hero 1 (2023) (Digital) (Yen Press).cbz"],
+    bytes: 1024,
+  };
+  const target = { data: title, season: 1, units: [1] };
+  const [verdict] = decide(target, [release]);
+  assert.equal(verdict.outcome, "review");
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
 });
