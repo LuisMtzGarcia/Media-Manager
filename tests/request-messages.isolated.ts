@@ -4,6 +4,7 @@ import { State } from "../packages/core/state";
 import type { Title } from "../packages/core/catalog";
 import {
   dispatchRequestMessages,
+  questionBody,
   setbackBody,
   setbackCause,
   startedBody,
@@ -333,4 +334,18 @@ test("started message waits for bytes and names only known size and completeness
       'Getting *X*. I\'ll tell you when it\'s ready to watch. Reply "cancel" to stop.',
     );
   });
+});
+
+test("question is numbered with the best answer first", () => {
+  const body = questionBody({
+    title: "Monsters",
+    choices: [
+      { label: "Barry Windsor-Smith, 2021, one book", best: true },
+      { label: "A different series called *Monsters*" },
+    ],
+  });
+  assert.equal(
+    body,
+    "Which *Monsters*?\n1. Barry Windsor-Smith, 2021, one book (best match)\n2. A different series called *Monsters*\n\nReply 1 or 2.",
+  );
 });

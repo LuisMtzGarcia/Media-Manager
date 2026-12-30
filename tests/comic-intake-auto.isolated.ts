@@ -421,10 +421,10 @@ test("each UNSURE reason asks with numbered choices and queues nothing", async (
       assert.equal(await count(state, "select count(*)::int n from comic_intakes where state='ambiguous' and classification='unsure'"), 1, c.label);
       const outbox = (await state.pool.query("select body from telegram_outbox where mid like 'intake:%:choices'")).rows;
       assert.equal(outbox.length, 1, c.label);
-      assert.match(outbox[0].body, /Reply with a number/, c.label);
+      assert.match(outbox[0].body, /Reply 1 or/, c.label);
       assert.match(outbox[0].body, c.expect, c.label);
       await deliverReplies(state, bot);
-      assert.ok(sends.some((s) => s.body.includes("Reply with a number")), c.label);
+      assert.ok(sends.some((s) => s.body.includes("Reply 1 or")), c.label);
     });
   }
 });
@@ -812,7 +812,7 @@ test("local and telegram intake questions stay isolated", async () => {
     assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where actor='local'"), 1);
     assert.equal(await count(state, "select count(*)::int n from comic_intake_questions where actor='telegram:42'"), 1);
     const shown = await say(state, "status");
-    assert.match(shown.text, /I found more than one possible match/);
+    assert.match(shown.text, /Which \*/);
     const chosen = await say(state, "2");
     assert.match(chosen.text, /Starting download: Harbor Signal \(2026\) #1/);
     assert.equal(await count(state, "select count(*)::int n from requests where actor='local'"), 1);
@@ -2292,7 +2292,7 @@ test("publisher-prefixed natural request reaches page four of its title search w
       )
     ).rows[0].body as string;
     assert.match(question, /1\. NYX \(2003\) #1\u20137 \(issues\)/);
-    assert.match(question, /Reply with a number/);
+    assert.match(question, /Reply 1 or/);
     const answered = await r.handle(actor, "nx3", "1");
     assert.match(answered.text, /NYX \(2003\) #1\u20137/);
     const request = (

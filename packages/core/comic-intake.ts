@@ -8,6 +8,7 @@ import { assetSummary, nextStep, scheduleUnits } from "./releases";
 import type { Hit } from "./selection";
 import type { State } from "./state";
 import { digest } from "./state";
+import { questionBody } from "./request-messages";
 
 export type IntakeHit = Hit & { year?: number };
 export type IntakeSearch = (intakeId: number, query: string) => Promise<IntakeHit[]>;
@@ -1362,18 +1363,14 @@ export async function promoteIntakeQuestion(
     if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(1).replace(/\.0$/, "") + " GB";
     return Math.max(1, Math.round(value / 1024 ** 2)) + " MB";
   };
-  const lines = choices.map((p, i) => {
+  const labels = choices.map((p) => {
     const size = sizeText(p.size_bytes);
     const extra =
       p.format && /extra/i.test(p.format)
         ? " · extra: " + p.format.replace(/^issues? \+ /i, "")
         : "";
-    return `${i + 1}. ${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}${size ? " · " + size : ""}${extra}`;
+    return `${p.series} (${p.year ?? "year unknown"}) ${choiceIssues(p)}${size ? " · " + size : ""}${extra}`;
   });
-  const header =
-    choices.length === 1
-      ? `I found a possible match for "${next.title_text}".`
-      : `I found more than one possible match for "${next.title_text}".`;
   const scope = next.scope && typeof next.scope === "object" ? next.scope : {};
   const reason = String(next.last_error ?? "");
   const notes: string[] = [];
@@ -1387,7 +1384,11 @@ export async function promoteIntakeQuestion(
     notes.push(`I could not confirm the language (${scope.language}) from the listings.`);
   if (reason.includes("unconfirmed-publisher") && typeof scope.publisher === "string")
     notes.push(`I could not confirm the publisher (${scope.publisher}) from the listings.`);
-  const body = `${header}${notes.length ? " " + notes.join(" ") : ""} Reply with a number${choices.length === 1 ? " or yes" : ""}:\n${lines.join("\n")}`;
+  const body = questionBody({
+    title: next.title_text,
+    choices: labels.map((label, i) => ({ label, best: choices.length > 1 && i === 0 })),
+    notes,
+  });
   await db.query(
     "update comic_intake_questions set asked_at=now(),ask_count=$2,mid=$3 where intake_id=$1",
     [intakeId, askCount, mid],
