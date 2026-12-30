@@ -94,7 +94,9 @@ function isMetadataBracket(content: string) {
 }
 
 function hasIssueBefore(prefix: string) {
-  return /(?:#\s*0*\d{1,4}|(?<![\p{L}\p{N}])0*\d{1,3}(?![\p{L}\p{N}]))/u.test(prefix);
+  return /(?:#\s*0*\d{1,4}|(?<![\p{L}\p{N}])(?:c|ch|chapter|chap|issue|iss)\.?\s*#?0*\d{1,4}(?:[x.-]\d{1,4})?(?![\p{L}\p{N}])|(?<![\p{L}\p{N}])0*\d{1,3}(?![\p{L}\p{N}]))/u.test(
+    prefix,
+  );
 }
 
 export function replaceFormatBrackets(text: string) {
