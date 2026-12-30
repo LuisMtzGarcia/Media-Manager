@@ -4,11 +4,13 @@ import { State } from "../packages/core/state";
 import type { Title } from "../packages/core/catalog";
 import { Pipeline } from "../packages/core/worker";
 import { control } from "../packages/core/controls";
+import { deliverReplies } from "../packages/core/telegram";
 import {
   dispatchDailySummary,
   dispatchRequestMessages,
   needsAnswer,
   nextSearchText,
+  dropPendingProgressMessages,
   questionBody,
   setbackCause,
   startedBody,
@@ -805,5 +807,74 @@ test("/cancel atomically drops pending started messages before replies are deliv
       (await state.pool.query("select 1 from telegram_outbox where actor=$1 and state='pending'", [actor])).rowCount,
       0,
     );
+  });
+});
+
+test("completion committed between steps select and emit never queues a stale started message", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:622";
+    const request = await addRequest(state, {
+      actor,
+      title: hawkeyeTitle,
+      units: [1, 2],
+      phase: "processing",
+      notified: false,
+    });
+    await addStep(state, request, hawkeyeTitle, 1, {
+      key: "hawkeye",
+      state: "downloading",
+      progress: 512,
+    });
+    const unitOne = (
+      await state.pool.query("select id from assets where title=$1 and unit=1", [hawkeyeTitle.id])
+    ).rows[0].id as string;
+    await state.pool.query("update assets set state='available',hash=$2 where id=$1", [
+      unitOne,
+      "hash-hawkeye-1",
+    ]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,'hash-hawkeye-1','test',1,'{}'::jsonb)",
+      [unitOne],
+    );
+    await addAsset(state, hawkeyeTitle, 2, "available", true);
+    // Interleaving: dispatch has read the downloading step, then completion
+    // commits before dispatch's emit transaction begins.
+    let injected = false;
+    const originalTx = state.tx.bind(state) as (...args: never[]) => Promise<unknown>;
+    const tx = state.tx.bind(state);
+    state.tx = (async (fn: Parameters<State["tx"]>[0]) => {
+      if (!injected) {
+        injected = true;
+        await tx(async (db) => {
+          await db.query("update searches set phase='complete' where request=$1", [request]);
+          await db.query("delete from acquisition_steps where request=$1", [request]);
+          await dropPendingProgressMessages(db, request);
+        });
+      }
+      return tx(fn);
+    }) as State["tx"];
+    await dispatchRequestMessages(state);
+    state.tx = tx;
+    void originalTx;
+    const rows = (
+      await state.pool.query(
+        "select mid,body,state from telegram_outbox where actor=$1 and state='pending' order by id",
+        [actor],
+      )
+    ).rows as Array<{ mid: string; body: string; state: string }>;
+    assert.equal(rows.length, 1);
+    assert.match(rows[0]!.mid, /^reqmsg_ready_/);
+    assert.equal(rows[0]!.body, "*Hawkeye* #1–2 is ready in Komga. All 2 issues are there.");
+    assert.equal(
+      (await state.pool.query("select 1 from telegram_outbox where actor=$1 and mid like 'reqmsg_started_%'", [actor])).rowCount,
+      0,
+    );
+    const sends: string[] = [];
+    await deliverReplies(state, {
+      send: async (_actor, body) => {
+        sends.push(body);
+      },
+    });
+    assert.deepEqual(sends, ["*Hawkeye* #1–2 is ready in Komga. All 2 issues are there."]);
   });
 });
