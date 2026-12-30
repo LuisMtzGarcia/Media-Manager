@@ -689,7 +689,9 @@ function issueCandidateRank(
     const value = Number(match[1]);
     if (Number.isSafeInteger(value)) years.add(value);
   }
-  if (info) {
+  // A year stated in the filename identifies that release's run; fall back to
+  // ComicInfo only when the filename states no year.
+  if (!years.size && info) {
     for (const raw of [info.Volume, info.Year]) {
       const value = Number(raw);
       if (Number.isSafeInteger(value) && value >= 1900 && value <= 2099) years.add(value);
@@ -1231,24 +1233,24 @@ export async function inspectComicContent(
       if (list.length === 1) {
         chosen = list[0]!;
       } else {
-        const explicit = list.filter((entry) =>
+        const ranked = list.map((entry) => ({
+          entry,
+          ...issueCandidateRank(title, entry.path, entry.unit, entry.candidate.info),
+        }));
+        const bestYear = Math.max(...ranked.map((item) => item.yearScore));
+        let pool = ranked.filter((item) => item.yearScore === bestYear);
+        const bestSeries = Math.max(...pool.map((item) => item.seriesScore));
+        pool = pool.filter((item) => item.seriesScore === bestSeries);
+        if (new Set(pool.map((item) => item.key)).size > 1)
+          return reject("ambiguous series for issue " + unit, "issues");
+        let candidatesPool = pool.map((item) => item.entry);
+        const explicit = candidatesPool.filter((entry) =>
           EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)),
         );
         if (explicit.length === 1) {
           chosen = explicit[0]!;
         } else {
-          const basePool = explicit.length > 1 ? explicit : list;
-          const ranked = basePool.map((entry) => ({
-            entry,
-            ...issueCandidateRank(title, entry.path, entry.unit, entry.candidate.info),
-          }));
-          const bestYear = Math.max(...ranked.map((item) => item.yearScore));
-          let pool = ranked.filter((item) => item.yearScore === bestYear);
-          const bestSeries = Math.max(...pool.map((item) => item.seriesScore));
-          pool = pool.filter((item) => item.seriesScore === bestSeries);
-          if (new Set(pool.map((item) => item.key)).size > 1)
-            return reject("ambiguous series for issue " + unit, "issues");
-          const candidatesPool = pool.map((item) => item.entry);
+          if (explicit.length > 1) candidatesPool = explicit;
           const otherIssues = [...grouped.entries()]
             .filter(([other]) => other !== unit)
             .map(([, entries]) => medianOf(entries.map((entry) => entry.candidate.pages)))

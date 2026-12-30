@@ -191,6 +191,103 @@ test("issue selection compares exact series and stated year and ignores order pr
   assert.match(hawkeyeReport.candidates[0]!.path, /Hawkeye \(2012\) #5/);
 });
 
+test("explicit issue markers never bypass exact series and year ranking", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 7,
+  };
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const cases: Array<{ title: Title; unit: number; wrong: string; correct: string }> = [
+    {
+      title: civil,
+      unit: 1,
+      wrong: "Civil War II #001 (2016).cbz",
+      correct: "Civil War 001 (2006).cbz",
+    },
+    {
+      title: civil,
+      unit: 1,
+      wrong: "Civil War II 001 (2016).cbz",
+      correct: "Civil War 001 (2006).cbz",
+    },
+    {
+      title: civil,
+      unit: 1,
+      wrong: "15 - Civil War II #001 (2016).cbz",
+      correct: "22 - Civil War 001 (2006).cbz",
+    },
+    {
+      title: zombie,
+      unit: 5,
+      wrong: "Marvel Zombies Destroy! #005.cbz",
+      correct: "Marvel Zombies 005 (2005).cbz",
+    },
+    {
+      title: zombie,
+      unit: 5,
+      wrong: "Marvel Zombies Destroy! 005.cbz",
+      correct: "Marvel Zombies 005 (2005).cbz",
+    },
+    {
+      title: zombie,
+      unit: 5,
+      wrong: "69 - Marvel Zombies Destroy! #005.cbz",
+      correct: "16 - Marvel Zombies 005 (2005).cbz",
+    },
+    {
+      title: hawkeye,
+      unit: 1,
+      wrong: "Hawkeye #001 (2016).cbz",
+      correct: "Hawkeye 001 (2012).cbz",
+    },
+    {
+      title: hawkeye,
+      unit: 1,
+      wrong: "Hawkeye 001 (2016).cbz",
+      correct: "Hawkeye 001 (2012).cbz",
+    },
+    {
+      title: hawkeye,
+      unit: 1,
+      wrong: "15 - Hawkeye #001 (2016).cbz",
+      correct: "16 - Hawkeye 001 (2012).cbz",
+    },
+  ];
+  for (const item of cases) {
+    const report = await inspectComicContent(
+      pack({
+        [`Run/${item.wrong}`]: zip(pages("bad", 30)),
+        [`Run/${item.correct}`]: zip(pages("good", 4)),
+      }),
+      item.title,
+      { units: [item.unit] },
+    );
+    assert.equal(report.ok, true, `${item.wrong}: ${report.reason}`);
+    assert.equal(report.candidates[0]!.path, `Run/${item.correct}`, item.wrong);
+  }
+});
+
 test("equally good candidates from different series are refused instead of picking by size", async () => {
   const civil: Title = {
     id: "comic:civil-war-ambiguous",
