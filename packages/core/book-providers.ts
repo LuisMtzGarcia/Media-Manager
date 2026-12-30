@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
-import { lstat, open, readFile, readdir, unlink } from "node:fs/promises";
+import { lstat, open, readdir, unlink } from "node:fs/promises";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -8,7 +8,12 @@ import { parse } from "parse5";
 import { attr, walk } from "./html";
 import { megaClient } from "./mega";
 import { bounded } from "./providers";
-import { component, type Storage } from "./storage";
+import {
+  component,
+  MAX_BUFFERED_FILE_BYTES,
+  readBoundedFile,
+  type Storage,
+} from "./storage";
 import { digest, type State } from "./state";
 import { admitDownload, correctDownloadSize } from "./space";
 
@@ -616,7 +621,7 @@ async function megaPublicLink(storage: Storage, url: string, signal: AbortSignal
   const path = join(dir, name);
   const stat = await lstat(path);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw Error("BAD_MANIFEST");
-  return { data: await readFile(path), path };
+  return { data: await readBoundedFile(path), path };
 }
 
 function bookMagic(data: Buffer) {
@@ -796,7 +801,7 @@ async function legacyCompletePartial(
     const stat = await lstat(path).catch(() => null);
     if (!stat || stat.size !== total) continue;
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw Error("UNSAFE_PATH");
-    const data = await readFile(path);
+    const data = await readBoundedFile(path);
     const magic = completedMagic(data, expectedSha256);
     if (magic) return { path, data, magic };
   }
@@ -838,7 +843,7 @@ async function writeStream(
         if (
           !Number.isSafeInteger(total) ||
           total < 1 ||
-          total > 128 * 2 ** 30 ||
+          total > MAX_BUFFERED_FILE_BYTES ||
           (limit !== undefined && total > limit)
         )
           throw Error("SIZE_LIMIT");
@@ -902,12 +907,12 @@ export async function downloadBookMirrorLink(
   const baseKey = partialBaseKey(mirror, options.expectedSha256);
   let resume: MirrorPartial | undefined;
   for (const partial of await mirrorPartials(dir, baseKey)) {
-    if (partial.size > partial.total) {
+    if (partial.size > partial.total || partial.total > MAX_BUFFERED_FILE_BYTES) {
       await unlink(partial.path).catch(() => undefined);
       continue;
     }
     if (partial.size === partial.total) {
-      const data = await readFile(partial.path);
+      const data = await readBoundedFile(partial.path, partial.total);
       if (data.length === partial.total) {
         const magic = completedMagic(data, options.expectedSha256);
         if (magic) return finishDownload(partial.path, data, magic, options.expectedSha256);
@@ -959,6 +964,10 @@ export async function downloadBookMirrorLink(
         await unlink(resume.path).catch(() => undefined);
         throw Error("RANGE_MISMATCH");
       }
+      if (total > MAX_BUFFERED_FILE_BYTES) {
+        await discard(response);
+        throw Error("SIZE_LIMIT");
+      }
       const remaining = response.headers.get("content-length");
       if (remaining !== null) {
         if (!/^\d+$/.test(remaining) || Number(remaining) !== total - start) {
@@ -985,7 +994,7 @@ export async function downloadBookMirrorLink(
       );
       if (count !== total) throw Error("INTERRUPTED");
       await storage.verify();
-      const data = await readFile(partial.path);
+      const data = await readBoundedFile(partial.path, total);
       if (data.length !== total) throw Error("INTERRUPTED");
       const magic = bookMagic(data);
       if (!magic) {
@@ -1005,6 +1014,10 @@ export async function downloadBookMirrorLink(
     const total = declaredLength(response);
     let limit: number | undefined;
     if (total !== undefined) {
+      if (total > MAX_BUFFERED_FILE_BYTES) {
+        await discard(response);
+        throw Error("SIZE_LIMIT");
+      }
       await admitDownload(storage, options.state, {
         ...(options.asset ? { asset: options.asset } : {}),
         ...(options.kind ? { kind: options.kind } : {}),
@@ -1065,7 +1078,7 @@ export async function downloadBookMirrorLink(
       throw Error("INTERRUPTED");
     }
     await storage.verify();
-    const data = await readFile(part);
+    const data = await readBoundedFile(part, total ?? count);
     if (data.length !== count) {
       if (!resumable) await unlink(part).catch(() => undefined);
       throw Error("INTERRUPTED");

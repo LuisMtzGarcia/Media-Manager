@@ -185,11 +185,19 @@ function parseRarListing(text: string, limits: RarLimits) {
     if (fields.get("Folder") === "+") continue;
     const size = Number(fields.get("Size"));
     if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
-    if (benign) continue;
+    if (benign) {
+      total += size;
+      if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+        throw Error("UNSAFE_ARCHIVE");
+      continue;
+    }
     const base = parts[parts.length - 1];
     const lower = base.toLowerCase();
     if (lower === "comicinfo.xml") {
       if (++xmlCount > 1 || size <= 0 || size > limits.maxXmlBytes) throw Error("BAD_METADATA");
+      total += size;
+      if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+        throw Error("UNSAFE_ARCHIVE");
       continue;
     }
     const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
@@ -210,7 +218,7 @@ function parseRarListing(text: string, limits: RarLimits) {
       throw Error("UNSAFE_ARCHIVE");
     entries.push({ name, base, size, path: parts.join("/") });
   }
-  return entries;
+  return { entries, total };
 }
 
 export async function readRarPages(data: Buffer, limits: RarLimits): Promise<RarPage[]> {
@@ -262,9 +270,14 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
     } catch {
       throw Error("UNSAFE_ARCHIVE");
     }
-    const entries = parseRarListing(listed, limits);
+    const { entries, total: listedExpanded } = parseRarListing(listed, limits);
+    capacity(space.bavail * space.bsize, Math.max(data.length * 2, data.length + listedExpanded));
     const extractDir = join(dir, "extract");
     await mkdir(extractDir, { recursive: true });
+    const extractionTimeout = Math.max(
+      120000,
+      120000 + Math.ceil(data.length / (10 * 1024 ** 2)) * 1000,
+    );
     try {
       await run(
         executable,
@@ -280,7 +293,7 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
           "--",
           path,
         ],
-        { timeout: 120000, maxBuffer: 4 * mib, windowsHide: true },
+        { timeout: extractionTimeout, maxBuffer: 4 * mib, windowsHide: true },
       );
     } catch {
       throw Error("UNSAFE_ARCHIVE");

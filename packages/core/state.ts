@@ -5,7 +5,17 @@ import { Pool, type PoolClient } from "pg";
 import { catalog, isPlaceholderTitle, normalize, parse, resolve, type Title } from "./catalog";
 import { syncAllVerifiedEditions, syncVerifiedEditions } from "./verified-editions";
 import { Queue } from "bullmq";
-export const digest = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+export const digest = (b: Buffer | string) => {
+  const hash = createHash("sha256");
+  if (typeof b === "string") {
+    hash.update(b);
+  } else {
+    const chunk = 64 * 1024 ** 2;
+    for (let offset = 0; offset < b.length; offset += chunk)
+      hash.update(b.subarray(offset, Math.min(offset + chunk, b.length)));
+  }
+  return hash.digest("hex");
+};
 const migrationAliases: Record<string, { name: string; table: string; columns: string[] }> = {
   "0108_movie_preferences.sql": {
     name: "0107_movie_preferences.sql",

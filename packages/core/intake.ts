@@ -9,6 +9,7 @@ import {
   boundedComponent,
   component,
   fileHash,
+  readBoundedFile,
   rememberVerifiedHash,
   verifiedFileHash,
   type MoveJournal,
@@ -155,7 +156,7 @@ export async function preview(storage: Storage, name: string, options?: { mangaV
   const { path, bytes } = await storage.intake(name);
   const mangaVolume = options?.mangaVolume === true;
   if (/\.cbz$/i.test(name) && bytes > 0 && bytes <= bookArchiveLimit(mangaVolume)) {
-    const data = await readFile(path);
+    const data = await readBoundedFile(path);
     const { info, pages } = await inspectBook(data, { mangaVolume });
     return {
       hash: digest(data),
@@ -300,7 +301,7 @@ export async function prepare(
         : source.volume_number !== undefined || t.volumesOnly === true;
     if (bytes > bookArchiveLimit(volumeBacked) || !source.source_name.toLowerCase().endsWith(".cbz"))
       throw Error("BAD_MANIFEST");
-    const data = await readFile(path);
+    const data = await readBoundedFile(path);
     if (digest(data) !== source.hash) throw Error("CHECKSUM");
     await rememberVerifiedHash(path, source.hash);
     const { info, cover, pages } = await inspectBook(data, { mangaVolume: volumeBacked });
