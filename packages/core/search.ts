@@ -22,6 +22,7 @@ import { grants, authorizedHits, type Grant } from "./grants";
 import { localEntries } from "./local-offers";
 import { journal, telegramVideoEligible } from "./controls";
 import { hasApprovalRights } from "./owner-channels";
+import { dropPendingProgressMessages } from "./request-messages";
 import { ACTIVE_TRANSFER_SQL, isActiveStagingState } from "./staging";
 import { parseStoredMoviePreferences } from "./movie-preferences";
 import {
@@ -415,6 +416,7 @@ export class Searches {
         );
         if (done.rowCount) {
           count++;
+          await dropPendingProgressMessages(db, request);
           await journal(db, request, "COMPLETE", "Library verified", false);
         }
       }

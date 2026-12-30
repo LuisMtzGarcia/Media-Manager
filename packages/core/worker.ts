@@ -18,7 +18,12 @@ import { type State, openQueue, queueName, searchQueueName, connection, digest }
 import { deliverAlerts } from "./controls";
 import { deliverWebAlerts, notifyWebItems } from "./web-outbox";
 import { notifyHeldItems, notifyRetryItems } from "./item-notices";
-import { dispatchDailySummary, dispatchRequestMessages, readyBody } from "./request-messages";
+import {
+  dispatchDailySummary,
+  dispatchRequestMessages,
+  dropPendingProgressMessages,
+  readyBody,
+} from "./request-messages";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
@@ -533,6 +538,7 @@ export class Pipeline {
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
             [id],
           );
+          await dropPendingProgressMessages(db, id);
           await db.query(
             "update search_alerts set sent=now() where request=$1 and sent is null and body like '% · Library verified'",
             [id],
