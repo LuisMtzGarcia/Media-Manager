@@ -134,7 +134,6 @@ export function harmlessSideFile(parts: string[]) {
     !base.includes(".")
   )
     return true;
-  if (parts.some((part) => /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))) return true;
   return false;
 }
 export const BOOK_MIB = 1024 ** 2;

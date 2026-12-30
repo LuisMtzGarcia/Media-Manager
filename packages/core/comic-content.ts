@@ -1,6 +1,6 @@
 import type { Entry } from "yauzl";
 import { harmlessSideFile, readRarPages } from "./archives";
-import { normalize as normalizeText, type Title } from "./catalog";
+import { normalize as normalizeText, titleBookStatus, type Title } from "./catalog";
 import {
   BOOK_LIMIT,
   bookLimits,
@@ -134,9 +134,11 @@ async function scanZip(
             const isXml = lower === "comicinfo.xml";
             const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
             const program = isUnsafeProgramName(lower);
+            const invalidImageName = /\.(?:jpe?g|png|webp)\.\s*$/i.test(lower);
             const benign =
-              harmlessSideFile(parts) ||
-              (!isImage && !isXml && !isNested && !program && !isUnsupported);
+              !invalidImageName &&
+              (harmlessSideFile(parts) ||
+                (!isImage && !isXml && !isNested && !program && !isUnsupported));
             if (
               !parts.length ||
               parts.some((part) => !validPart(part, benign || isUnsupported))
@@ -645,6 +647,20 @@ function titleSeriesKeys(title: Title) {
   return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
 }
 
+function isShorthandSeriesKey(title: Title, key: string) {
+  const keyTokens = key ? key.split(" ") : [];
+  return (
+    keyTokens.length > 0 &&
+    titleSeriesKeys(title).some((titleKey) => {
+      const titleTokens = titleKey.split(" ");
+      return (
+        keyTokens.length < titleTokens.length &&
+        keyTokens.every((token) => titleTokens.includes(token))
+      );
+    })
+  );
+}
+
 function compactVLabel(path: string) {
   return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
 }
@@ -664,24 +680,47 @@ function seriesIssueRemainder(title: Title, path: string) {
     if (match && match[0].length > bestEnd) bestEnd = match[0].length;
   }
   const rawRemainder = bestEnd >= 0 ? leaf.slice(bestEnd) : leaf;
-  const remainder = rawRemainder
-    .replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ")
-    .replace(/^[^\p{L}\p{N}#]+/u, "");
+  const remainder = replaceFormatBrackets(rawRemainder).replace(/^[^\p{L}\p{N}#]+/u, "");
   const clean =
     /^(?:#\s*0*\d{1,4}(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*\d{1,4}(?!\d)|0*\d{1,4}(?!\d))/iu.test(
       remainder,
     );
-  return { matched: bestEnd >= 0, clean, remainder: rawRemainder };
+  return {
+    matched: bestEnd >= 0,
+    clean,
+    empty: remainder.length === 0,
+    remainder: rawRemainder,
+  };
 }
 
 function hasVolumeLabelAfterSeries(title: Title, path: string) {
   return hasVolumeLabelToken(seriesIssueRemainder(title, path).remainder);
 }
 
+const FORMAT_BRACKET_WORD_RE =
+  /\b(?:digital|scan|scans|scanned|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|original|zone|getcomics|info|comic|comics|dcp|king|son)\b/i;
+
+function isMetadataBracket(content: string) {
+  const trimmed = content.trim();
+  if (!trimmed) return true;
+  if (/^(?:19|20)\d{2}(?:\s*[-\u2013\u2014~]\s*(?:(?:19|20)?\d{2,4}))?$/.test(trimmed))
+    return true;
+  const words = trimmed.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!words.length) return true;
+  return words.some((word) => FORMAT_BRACKET_WORD_RE.test(word));
+}
+
+function replaceFormatBrackets(text: string) {
+  return text.replace(
+    /[\(\[\{]([^)\]\}]*)[\)\]\}]/g,
+    (_whole, content: string) => (isMetadataBracket(content) ? " " : ` ${content} `),
+  );
+}
+
 function candidateSeriesKey(path: string, unit: number) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
-  leaf = leaf.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
+  leaf = replaceFormatBrackets(leaf);
   const masked = maskVolumeMarkers(leaf);
   const explicit = masked.match(
     new RegExp(
@@ -737,7 +776,13 @@ function issueCandidateRank(
   let yearScore = 1;
   if (years.size) {
     if (years.has(title.year)) yearScore = 2;
-    else if (![...years].some((year) => Math.abs(year - title.year) <= 1)) yearScore = 0;
+    else if ([...years].some((year) => Math.abs(year - title.year) <= 1)) yearScore = 1;
+    else if (
+      titleBookStatus(title) !== "finished" &&
+      [...years].every((year) => year > title.year && year <= title.year + 2)
+    )
+      yearScore = 1;
+    else yearScore = 0;
   }
   return { key, seriesScore, yearScore };
 }
@@ -1111,11 +1156,24 @@ export async function inspectComicContent(
         return reject("wrong issue", "single");
       if (candidate.path) {
         const remainder = seriesIssueRemainder(title, candidate.path);
-        if (
-          hasVolumeLabelAfterSeries(title, candidate.path) ||
-          (remainder.matched && !remainder.clean)
-        )
+        const generic = /^(?:pages?|scans?|images?|comic|cbz|cbr)$/i.test(
+          stripExt(leafSegment(candidate.path)),
+        );
+        const rank = issueCandidateRank(title, candidate.path, wanted[0]!, info);
+        if (hasVolumeLabelAfterSeries(title, candidate.path))
           return reject("wrong issue", "single");
+        if (
+          rank.seriesScore !== 2 &&
+          !generic &&
+          !isShorthandSeriesKey(title, rank.key)
+        )
+          return reject("different work", "single");
+        if (rank.yearScore === 0) return reject("wrong issue", "single");
+        if (remainder.matched && !remainder.clean && !remainder.empty)
+          return reject("wrong issue", "single");
+      } else if (info) {
+        const rank = issueCandidateRank(title, "", wanted[0]!, info);
+        if (rank.yearScore === 0) return reject("wrong issue", "single");
       }
       if (candidate.path) {
         const namedIssue = parseIssueNumber(candidate.path);
@@ -1298,18 +1356,10 @@ export async function inspectComicContent(
           entry.unit,
           entry.candidate.info,
         );
-        const keyTokens = rank.key ? rank.key.split(" ") : [];
-        const shorthand =
-          keyTokens.length > 0 &&
-          titleSeriesKeys(title).some((titleKey) => {
-            const titleTokens = titleKey.split(" ");
-            return (
-              keyTokens.length < titleTokens.length &&
-              keyTokens.every((token) => titleTokens.includes(token))
-            );
-          });
         if (
-          (rank.seriesScore !== 2 && rank.key !== "" && !shorthand) ||
+          (rank.seriesScore !== 2 &&
+            rank.key !== "" &&
+            !isShorthandSeriesKey(title, rank.key)) ||
           rank.yearScore === 0
         )
           return reject("different work", "issues");
@@ -1340,24 +1390,9 @@ export async function inspectComicContent(
           chosen = explicit[0]!;
         } else {
           if (explicit.length > 1) candidatesPool = explicit;
-          const otherIssues = [...grouped.entries()]
-            .filter(([other]) => other !== unit)
-            .map(([, entries]) => medianOf(entries.map((entry) => entry.candidate.pages)))
-            .filter((value): value is number => value !== undefined);
-          const median = medianOf(otherIssues);
-          chosen = [...candidatesPool].sort((left, right) => {
-            if (median === undefined)
-              return (
-                right.candidate.pages - left.candidate.pages ||
-                left.path.localeCompare(right.path, "en", { numeric: true })
-              );
-            return (
-              Math.abs(left.candidate.pages - median) -
-                Math.abs(right.candidate.pages - median) ||
-              right.candidate.pages - left.candidate.pages ||
-              left.path.localeCompare(right.path, "en", { numeric: true })
-            );
-          })[0]!;
+          if (candidatesPool.length > 1)
+            return reject("ambiguous issue copy for issue " + unit, "issues");
+          chosen = candidatesPool[0]!;
         }
       }
       const unsupported = rejectUnsupported(chosen.candidate, "issues");

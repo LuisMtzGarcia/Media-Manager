@@ -450,13 +450,17 @@ test("normalizeBook fails closed on malformed v and plural volume labels", async
 
 test("normalizeBook rejects invalid ZIP entry punctuation", async () => {
   const page = await jpeg("#102030");
-  for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg"]) {
+  for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg", "001.jpg.", "CON.jpg"]) {
     await assert.rejects(
       normalizeBook(cbz({ [name]: page }), absolute, 25, true),
       /UNSAFE_(ARCHIVE|PATH)/,
       name,
     );
   }
+  assert.throws(
+    () => listing("Path = 001.jpg\u200b\nSize = 1\n", { dataLength: 1024 }),
+    /UNSAFE_ARCHIVE/,
+  );
 });
 
 test("orders nested natural page names numerically and accepts generic page names", async () => {

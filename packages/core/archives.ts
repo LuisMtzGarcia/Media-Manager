@@ -69,6 +69,8 @@ export function listing(
       const value = fields.get(field)?.trim();
       return value !== undefined && value !== "" && value !== "-";
     };
+    if (/[\p{Cc}\p{Cf}]/u.test(name))
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-name", name);
     const parts = name.split(/[\\/]/);
     for (const part of parts) component(part);
     const key = name.toLowerCase().replaceAll("\\", "/");
@@ -175,9 +177,11 @@ function parseRarListing(text: string, limits: RarLimits) {
     const isUnsupported = UNSUPPORTED_IMAGE_RE.test(lower);
     const isComicInfo = lower === "comicinfo.xml";
     const program = isUnsafeProgramName(lower);
+    const invalidImageName = /\.(?:jpe?g|png|webp)\.\s*$/i.test(lower);
     const benign =
-      harmlessSideFile(parts) ||
-      (!isImage && !isNested && !isComicInfo && !program && !isUnsupported);
+      !invalidImageName &&
+      (harmlessSideFile(parts) ||
+        (!isImage && !isNested && !isComicInfo && !program && !isUnsupported));
     if (
       !parts.length ||
       parts.some((part) => !validRarPart(part, benign || isUnsupported))

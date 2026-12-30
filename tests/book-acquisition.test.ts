@@ -7501,7 +7501,7 @@ test("comic content matrix: 30 realistic layouts through check, normalize and bi
     { name: "real issue one beats collected copy", title: yTitle, units: [1, 2, 3], release: runRelease, archive: cbz({ "Y #1.cbz": inner(1, 4), "Y #2.cbz": inner(2, 4), "Y #3.cbz": inner(3, 4), "Y The Last Man (2019).cbz": inner(1, 300) }), ok: true },
     { name: "ComicInfo Volume equals run year", title: yTitle, units: [1], release: singleRelease(yTitle, 1), archive: flat(4, infoXml("Y: The Last Man", 1, 2002, 4, "<Volume>2002</Volume>")), ok: true },
     { name: "series edition words removed", title: yTitle, units: [1, 2, 3], release: runRelease, archive: flat(45, infoXml("Y: The Last Man Omnibus (2019)", 1, 2019, 45)), ok: true },
-    { name: "later issue own year", title: hawkeye, units: [2], release: singleRelease(hawkeye, 2), archive: flat(4, infoXml("Hawkeye", 2, 2016, 4)), ok: true },
+    { name: "later issue own year", title: hawkeye, units: [2], release: singleRelease(hawkeye, 2), archive: flat(4, infoXml("Hawkeye", 2, 2016, 4)), ok: false },
     { name: "Monsters vs Monsters Unleashed", title: monsters, units: [1], release: singleRelease(monsters, 1), archive: flat(4, infoXml("Monsters Unleashed", 1, 2020, 4)), ok: false },
     { name: "Hawkeye 2016 for 2012 issue one", title: hawkeye, units: [1], release: singleRelease(hawkeye, 1), archive: flat(4, infoXml("Hawkeye", 1, 2016, 4)), ok: false },
     { name: "Hawkeye Volume 2016 another run", title: hawkeye, units: [2], release: singleRelease(hawkeye, 2), archive: flat(4, infoXml("Hawkeye", 2, 2013, 4, "<Volume>2016</Volume>")), ok: false },
