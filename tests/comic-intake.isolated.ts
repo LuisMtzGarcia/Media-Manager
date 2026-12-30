@@ -1180,6 +1180,67 @@ test("share-limited comic lookup retries the same day after budget frees", async
   }
 });
 
+test("refused new comic intake stays new across midnight and uses the new pool", async () => {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,90),('getcomics:new',current_date,60),('getcomics:repeat',current_date,30)",
+    );
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls++;
+      const url = new URL(String(input));
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      return url.searchParams.get("feed") === "rss2"
+        ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+        : new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+      const row = (
+        await state.pool.query(
+          "select attempts,last_error,state,next_attempt::date>current_date future from comic_intakes where actor='telegram:42'",
+        )
+      ).rows[0] as {
+        attempts: number;
+        last_error: string;
+        state: string;
+        future: boolean;
+      };
+      assert.equal(row.last_error, "BUDGET");
+      assert.equal(row.state, "pending");
+      assert.equal(row.attempts, 0);
+      assert.equal(row.future, true);
+      assert.equal(calls, 0);
+      for (const table of [
+        "discovery_shared_budget",
+        "comic_intake_budget",
+        "discovery_clock",
+        "search_cache",
+      ])
+        await state.pool.query("delete from " + table);
+      await state.pool.query("update comic_intakes set next_attempt=now() where actor='telegram:42'");
+      await new ComicIntakeWorker(state).runDue();
+      assert.ok(calls > 0, "new intake should query after midnight");
+      const budgets = (
+        await state.pool.query(
+          "select provider,used from discovery_shared_budget where day=current_date and provider in ('getcomics:new','getcomics:repeat')",
+        )
+      ).rows as { provider: string; used: number }[];
+      assert.ok((budgets.find((entry) => entry.provider === "getcomics:new")?.used ?? 0) > 0);
+      assert.equal(budgets.find((entry) => entry.provider === "getcomics:repeat")?.used ?? 0, 0);
+      const after = (
+        await state.pool.query("select attempts from comic_intakes where actor='telegram:42'")
+      ).rows[0] as { attempts: number };
+      assert.equal(after.attempts, 1);
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+});
+
 test("choosing a collected edition from the question approves that exact listing", async () => {
   await withSchema(async (state) => {
     const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);

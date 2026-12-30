@@ -1433,3 +1433,45 @@ test("live Marvel Zombies Complete Collection Vol. 1-3 maps verified #1-5", () =
     edition: "marvel-zombies-complete-collection-v01",
   });
 });
+
+test("markerless listings stay out when the catalog, database or same search shows a series", () => {
+  const markerless = (name: string, year: number): Title => ({
+    id: "getcomics:" + name.toLowerCase() + ":" + year,
+    name,
+    year,
+    kind: "comic",
+    aliases: [],
+  });
+  const decision = { key: "k", outcome: "review" as const, units: [] as number[], reasons: [] as string[] };
+  for (const [name, year, context] of [
+    ["Nightwing", 2016, { otherListings: ["Nightwing #1 (2016)"] }],
+    ["Batman", 2016, { otherListings: ["Batman Vol. 1 (2016)"] }],
+    ["Hawkeye", 2012, { otherListings: ["Hawkeye #1-22 (2012-2015)"] }],
+    ["Hawkeye", 2012, { otherRunYears: [2016] }],
+    ["Saga", 2012, {}],
+  ] as const) {
+    const title = markerless(name, year);
+    const release = getComics(`${name} (${year})`, {
+      ref: "/other-comics/" + name.toLowerCase() + "-" + year + "/",
+    });
+    const target: Target = { data: title, season: 1, units: [1] };
+    const fit = comicListingFit(title, release, [1], context);
+    assert.equal(fit.workMatch, true, name);
+    assert.equal(fit.autoSafe, false, name + " must not auto-approve as a whole work");
+    assert.equal(fit.markerless, false, name);
+    assert.equal(bookOffer(target, release, decision, false, undefined, context), undefined, name);
+  }
+  const monsters = markerless("MONSTERS", 2021);
+  const monstersRelease = getComics("MONSTERS (2021)", {
+    ref: "/other-comics/monsters-2021/",
+    mirrors: ["pixeldrain:dygvLP19"],
+    bytes: undefined,
+  });
+  const offer = bookOffer(
+    { data: monsters, season: 1, units: [1] },
+    monstersRelease,
+    decision,
+  );
+  assert.ok(offer);
+  assert.equal(offer.plan.markerless, true);
+});

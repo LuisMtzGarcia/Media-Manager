@@ -71,6 +71,7 @@ import {
   markerlessSingleBookWork,
   parseListingName,
   type ComicListingFit,
+  type ComicListingFitContext,
 } from "./comic-intake";
 
 let collectGarbage: (() => void) | undefined;
@@ -127,6 +128,8 @@ export type BookPlan = {
   coverage?: number[];
   // A complete release of the right work can be selected without asking.
   complete?: boolean;
+  // A markerless exact-title/year listing must prove it is one real book.
+  markerless?: true;
   collectionRank?: number;
   // A finished manga edition whose complete volume file list fulfils the whole
   // request without inventing a volume-to-chapter mapping.
@@ -717,6 +720,7 @@ function comicCollectionOffer(
   catalog?: VerifiedEditionCatalog,
   fit?: ComicListingFit,
   parsedOverride?: ReturnType<typeof parseComicCollectionRelease>,
+  context?: ComicListingFitContext,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic") return;
   const parsed = parsedOverride ?? parseComicCollectionRelease(target.data, release.name);
@@ -739,14 +743,20 @@ function comicCollectionOffer(
   // A Serious House on Serious Earth (1989)") is also that single work when
   // the catalog records a finished single released unit; serialized or
   // still-ongoing runs stay out.
+  const markerless =
+    !verified &&
+    !listingIssues?.length &&
+    parsed.volume === undefined &&
+    parsed.kind === undefined &&
+    markerlessSingleBookWork(target.data, release.name, target.units, context);
   const oneShotGraphicNovel =
     !verified &&
     !listingIssues?.length &&
     parsed.volume === undefined &&
     ((parsed.kind === "collection" && GRAPHIC_NOVEL_MARKER.test(release.name)) ||
       (parsed.kind === undefined &&
-        ((target.data.finished === true && target.data.released === 1) ||
-          markerlessSingleBookWork(target.data, release.name, target.units))));
+        (markerless ||
+          (target.data.finished === true && target.data.released === 1))));
   // Owner directive 2a: a GetComics listing that states a run covering the
   // requested units is trusted as verified contents even without a catalog
   // entry, including when multiple catalog collections conflict. Extra listed
@@ -859,6 +869,7 @@ function comicCollectionOffer(
       : {}),
     english: true,
     coverage,
+    ...(markerless ? { markerless: true as const } : {}),
     volume: {
       number: volumeNumber,
       first,
@@ -1087,6 +1098,7 @@ export function bookOffer(
   decision: BookDecision | null | undefined,
   pack = false,
   verifiedCatalog?: VerifiedEditionCatalog,
+  fitContext?: ComicListingFitContext,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return;
   if (target.data.generated || target.data.retired) return;
@@ -1180,13 +1192,13 @@ export function bookOffer(
   // wrong-edition collections never fall through to single-issue matching.
   let comicFit: ComicListingFit | undefined;
   if (target.data.kind === "comic") {
-    const fit = comicListingFit(target.data, release, target.units);
+    const fit = comicListingFit(target.data, release, target.units, fitContext);
     comicFit = fit;
     if (!fit.workMatch || !fit.yearOk) return;
     const parsed = parseComicCollectionRelease(target.data, release.name);
     if (parsed) {
       const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
-      const offer = comicCollectionOffer(target, release, catalog, fit);
+      const offer = comicCollectionOffer(target, release, catalog, fit, undefined, fitContext);
       // The verified offer already validates release year against either the
       // series year or the collected edition's verified release year.
       const blocked = reasons.some(
@@ -1224,7 +1236,14 @@ export function bookOffer(
             : /hardcover|hc/.test(format)
               ? "hardcover"
               : "collection";
-      const offer = comicCollectionOffer(target, release, catalog, fit, { kind, volume: 1 });
+      const offer = comicCollectionOffer(
+        target,
+        release,
+        catalog,
+        fit,
+        { kind, volume: 1 },
+        fitContext,
+      );
       if (offer) return offer;
     }
     const complete = completeComicOffer(target, release, fit);
@@ -2978,6 +2997,7 @@ export class BookAcquisition {
           units: wantedUnits,
           processingDir,
           releaseName: plan.name,
+          singleBook: plan.markerless === true,
         });
         input = data;
       }
@@ -2986,6 +3006,7 @@ export class BookAcquisition {
           units: wantedUnits,
           processingDir,
           releaseName: plan.name,
+          singleBook: plan.markerless === true,
         });
         if (!report.ok) {
           contentReason = report.reason;

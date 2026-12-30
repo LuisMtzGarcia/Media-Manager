@@ -353,10 +353,24 @@ class TransientFailure extends Error {
   }
 }
 export class Discovery {
+  private providerRequestCounts = new Map<string, number>();
   constructor(
     readonly state: State,
     private http: typeof fetch = fetch,
   ) {}
+  private requestKey(request: string | { comicIntake: number }) {
+    return typeof request === "string" ? "search:" + request : "intake:" + request.comicIntake;
+  }
+  providerRequestCount(request: string | { comicIntake: number }) {
+    return this.providerRequestCounts.get(this.requestKey(request)) ?? 0;
+  }
+  resetProviderRequests(request: string | { comicIntake: number }) {
+    this.providerRequestCounts.delete(this.requestKey(request));
+  }
+  private noteProviderRequest(request: string | { comicIntake: number }) {
+    const key = this.requestKey(request);
+    this.providerRequestCounts.set(key, (this.providerRequestCounts.get(key) ?? 0) + 1);
+  }
   private async reserve(
     request: string | { comicIntake: number },
     provider: string,
@@ -639,6 +653,7 @@ export class Discovery {
     const cached = await this.cachedPage(provider, url, db);
     if (cached) return cached;
     await this.reserve(request, provider, db);
+    this.noteProviderRequest(request);
     let retry = 0;
     try {
       const response = await this.http(url, {
@@ -721,7 +736,10 @@ export class Discovery {
     const mirrors = new Set(hit.mirrors ?? []);
     const deadline = Date.now() + 16000;
     for (const url of pending) {
-      if (request) await this.reserve(request, provider, options?.db);
+      if (request) {
+        await this.reserve(request, provider, options?.db);
+        this.noteProviderRequest(request);
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         note?.("PROVIDER_HTTP");

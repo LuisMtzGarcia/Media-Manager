@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import timersPromises = require("node:timers/promises");
@@ -97,6 +97,26 @@ async function makePack(series: string, year: number, pages = 900) {
     files[String(page + 1).padStart(4, "0") + ".jpg"] = samplePages[page % samplePages.length]!;
   files["ComicInfo.xml"] = strToU8(
     `<ComicInfo><Series>${series}</Series><Number>1</Number><Year>${year}</Year><PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+  );
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+async function makeMarkerlessBook(
+  series: string,
+  year: number,
+  pages: number,
+  extraInfo = "",
+) {
+  const sample = await sharp({
+    create: { width: 120, height: 180, channels: 3, background: { r: 30, g: 70, b: 110 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 0; page < pages; page++)
+    files[String(page + 1).padStart(4, "0") + ".jpg"] = sample;
+  files["ComicInfo.xml"] = strToU8(
+    `<ComicInfo><Series>${series}</Series><Number>1</Number><Year>${year}</Year>${extraInfo}<PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
   );
   return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
 }
@@ -1735,6 +1755,134 @@ test("live Marvel Zombies failed chosen listing lets the next verified complete 
   });
 });
 
+test("failed chosen copy never lets a yearless Hawkeye run bypass the 2016 run check", async () => {
+  await withSchema(async (state) => {
+    const hawkeye2012: Title = {
+      id: "comic:hawkeye-2012",
+      name: "Hawkeye",
+      year: 2012,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 22,
+    };
+    const hawkeye2016: Title = {
+      id: "comic:hawkeye-2016",
+      name: "Hawkeye",
+      year: 2016,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 16,
+    };
+    await insertTitle(state, hawkeye2012);
+    await insertTitle(state, hawkeye2016);
+    const units = Array.from({ length: 22 }, (_, index) => index + 1);
+    const request = await createRequest(state, hawkeye2012, units);
+    await state.pool.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+      [request],
+    );
+    const intake = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,request,attempts,next_attempt,expires) values('local','Hawkeye','hawkeye','{\"kind\":\"comic\",\"year\":2012,\"issueFrom\":1,\"issueTo\":22}'::jsonb,'hawkeye-2012','ready','exact',$1,1,now(),now()+interval '30 days') returning id",
+        [request],
+      )
+    ).rows[0].id as number;
+    const chosenName = "Hawkeye #1-22 (2012-2015)";
+    const chosenRef = "/marvel/hawkeye-1-22/";
+    await state.pool.query(
+      "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,issue_from,issue_to,chosen) values($1,1,'getcomics',$2,'Hawkeye',2012,$3,'range',null,1,22,true)",
+      [intake, chosenName, chosenRef],
+    );
+    await state.pool.query(
+      "update searches set attempt=2,phase='transferring',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    const rows: Array<[string, object, boolean, string | null, object]> = [
+      [
+        "aaaaaaaaaaaaaaaaaaaaaaaa",
+        {
+          provider: "getcomics",
+          ref: chosenRef,
+          name: chosenName,
+          bytes: 1800000000,
+          issuer: "The Comic Guy",
+        },
+        true,
+        "auto",
+        {
+          key: "aaaaaaaaaaaaaaaaaaaaaaaa",
+          outcome: "review",
+          reasons: ["unknown coverage"],
+          units: [],
+        },
+      ],
+      [
+        "bbbbbbbbbbbbbbbbbbbbbbbb",
+        {
+          provider: "getcomics",
+          ref: "/marvel/hawkeye-yearless-1-22/",
+          name: "Hawkeye #1-22",
+          bytes: 1800000000,
+          issuer: "The Comic Guy",
+        },
+        false,
+        null,
+        {
+          key: "bbbbbbbbbbbbbbbbbbbbbbbb",
+          outcome: "review",
+          reasons: ["needs authorized file manifest"],
+          units: [],
+        },
+      ],
+    ];
+    for (const [key, release, rejected, source, decision] of rows)
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,rejected,reject_source) values($1,$2,$3,$4,2,$5,$6)",
+        [request, key, JSON.stringify(release), JSON.stringify(decision), rejected, source],
+      );
+    const jobs: Job[] = [];
+    const engine = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      },
+      { collect: async () => ({ hits: [], notes: [] }) } as never,
+      async () => [],
+    );
+    for (let round = 0; round < 3; round++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      const phase = (
+        await state.pool.query("select phase from searches where request=$1", [request])
+      ).rows[0]?.phase;
+      if (phase === "review" || jobs.length > 0) break;
+    }
+    assert.equal(jobs.length, 0, "yearless Hawkeye run must not start while the 2016 run exists");
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discoveries where request=$1 and key='bbbbbbbbbbbbbbbbbbbbbbbb' and accepted",
+        [request],
+      ),
+      0,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from searches where request=$1 and phase='review'",
+        [request],
+      ),
+      1,
+    );
+  });
+});
+
 test("budget-share waiter is scheduled again the same day and succeeds after lending", async () => {
   const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
   (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
@@ -2076,4 +2224,304 @@ test("Y: The Last Man shared search auto-starts, checks the download and stores 
       }
     });
   }
+});
+
+test("new lookup refused by BUDGET_SHARE stays new, logs one line and retries the same day", async () => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  try {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const request = await createRequest(state, yTitle, [1, 2, 3]);
+      await state.pool.query(
+        "update searches set attempt=0,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      for (let index = 0; index < 22; index++) {
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',2,date_trunc('day',now())+interval '12 hours',now()+interval '30 days')",
+          ["Waiting Share " + index, "waitingshare" + index, "waiting-share-" + index],
+        );
+      }
+      await state.pool.query(
+        "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,70),('getcomics:new',current_date,30),('getcomics:repeat',current_date,3)",
+      );
+      const fetched: string[] = [];
+      const http = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        fetched.push(url.href);
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return url.searchParams.get("feed") === "rss2"
+          ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+          : new Response("<html><body>No results</body></html>", { status: 200 });
+      }) as typeof fetch;
+      const engine = new Searches(
+        state,
+        { async transfer() { return "pending"; }, async stop() {} },
+        new Discovery(state, http),
+        async () => [],
+      );
+      await engine.run(request);
+      const waiting = (
+        await state.pool.query(
+          "select phase,summary,attempt,extract(epoch from (due-now()))::int as delay from searches where request=$1",
+          [request],
+        )
+      ).rows[0] as { phase: string; summary: string; attempt: number; delay: number };
+      assert.equal(waiting.phase, "waiting");
+      assert.match(waiting.summary, /reserved for other work/);
+      assert.equal(waiting.attempt, 0, "refused new lookup must not become a repeat");
+      assert.ok(waiting.delay > 0 && waiting.delay <= 120, String(waiting.delay));
+      assert.equal(fetched.length, 0);
+      assert.equal(
+        await count(state, "select count(*)::int n from search_log where request=$1", [request]),
+        1,
+        "one line for the waiting state change",
+      );
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      assert.equal(fetched.length, 0);
+      assert.equal(
+        await count(state, "select count(*)::int n from search_log where request=$1", [request]),
+        1,
+        "retry while still blocked adds no log line",
+      );
+      await state.pool.query("delete from comic_intakes where title_text like 'Waiting Share %'");
+      await state.pool.query("delete from discovery_shared_budget where day=current_date");
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      assert.ok(fetched.length > 0, "waiting new lookup should search after the share frees");
+      assert.equal(
+        (await state.pool.query("select attempt from searches where request=$1", [request])).rows[0]
+          .attempt,
+        1,
+      );
+      const budgets = (
+        await state.pool.query(
+          "select provider,used from discovery_shared_budget where day=current_date and provider in ('getcomics:new','getcomics:repeat')",
+        )
+      ).rows as { provider: string; used: number }[];
+      assert.ok((budgets.find((row) => row.provider === "getcomics:new")?.used ?? 0) > 0);
+      assert.equal(budgets.find((row) => row.provider === "getcomics:repeat")?.used ?? 0, 0);
+    });
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("midnight rollover keeps a refused new search new and spends the new pool", async () => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  try {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const request = await createRequest(state, yTitle, [1, 2, 3]);
+      await state.pool.query(
+        "update searches set attempt=0,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      await state.pool.query(
+        "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,90),('getcomics:new',current_date,60),('getcomics:repeat',current_date,30)",
+      );
+      const fetched: string[] = [];
+      const http = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        fetched.push(url.href);
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return url.searchParams.get("feed") === "rss2"
+          ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+          : new Response("<html><body>No results</body></html>", { status: 200 });
+      }) as typeof fetch;
+      const engine = new Searches(
+        state,
+        { async transfer() { return "pending"; }, async stop() {} },
+        new Discovery(state, http),
+        async () => [],
+      );
+      await engine.run(request);
+      const waiting = (
+        await state.pool.query(
+          "select phase,summary,attempt,extract(epoch from (due-now()))::int as delay from searches where request=$1",
+          [request],
+        )
+      ).rows[0] as { phase: string; summary: string; attempt: number; delay: number };
+      assert.equal(waiting.phase, "waiting");
+      assert.match(waiting.summary, /daily GetComics search limit reached/);
+      assert.equal(waiting.attempt, 0);
+      assert.ok(waiting.delay > 0 && waiting.delay <= 86400, String(waiting.delay));
+      assert.equal(fetched.length, 0);
+      for (const table of [
+        "discovery_shared_budget",
+        "acquisition_budget",
+        "comic_intake_budget",
+        "discovery_clock",
+        "search_cache",
+      ])
+        await state.pool.query("delete from " + table);
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      assert.ok(fetched.length > 0, "new search should run after midnight");
+      assert.equal(
+        (await state.pool.query("select attempt from searches where request=$1", [request])).rows[0]
+          .attempt,
+        1,
+      );
+      const budgets = (
+        await state.pool.query(
+          "select provider,used from discovery_shared_budget where day=current_date and provider in ('getcomics:new','getcomics:repeat')",
+        )
+      ).rows as { provider: string; used: number }[];
+      assert.ok((budgets.find((row) => row.provider === "getcomics:new")?.used ?? 0) > 0);
+      assert.equal(budgets.find((row) => row.provider === "getcomics:repeat")?.used ?? 0, 0);
+    });
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("cancelled or completed request never starts from a discovery race", async () => {
+  for (const mode of ["cancelled", "complete"] as const) {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const request = await createRequest(state, yTitle, [1, 2, 3]);
+      await state.pool.query(
+        "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      const jobs: Job[] = [];
+      const discovery = {
+        collect: async (id: string) => {
+          await state.pool.query(
+            "update searches set phase=$2,changed=now() where request=$1",
+            [id, mode],
+          );
+          return {
+            hits: [listing("Y \u2013 The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/")],
+            notes: [],
+          };
+        },
+      } as unknown as ConstructorParameters<typeof Searches>[2];
+      const engine = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "pending";
+          },
+          async stop() {},
+        },
+        discovery,
+        async () => [],
+      );
+      for (let round = 0; round < 3; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+      }
+      assert.equal(jobs.length, 0, mode + " must not start a transfer");
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [request])).rows[0]
+          .phase,
+        mode,
+        mode + " phase must be preserved",
+      );
+    });
+  }
+});
+
+test("two markerless copies that are one issue are refused, keep nothing and end in one waiting state", async () => {
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:monsters:2021",
+      name: "MONSTERS",
+      year: 2021,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1]);
+    await state.pool.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+      [request],
+    );
+    await state.pool.query(
+      "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    const hits = [
+      listing("MONSTERS (2021)", "/other-comics/monsters-a/"),
+      listing("MONSTERS (2021)", "/other-comics/monsters-b/"),
+    ];
+    const { base, storage } = await storageFixture([title]);
+    const downloads: Record<string, number> = {};
+    const http = multiArchiveHttp(
+      [
+        {
+          ref: "/other-comics/monsters-a/",
+          id: "MonA0001",
+          archive: await makeMarkerlessBook("MONSTERS", 2021, 20),
+        },
+        {
+          ref: "/other-comics/monsters-b/",
+          id: "MonB0001",
+          archive: await makeMarkerlessBook("MONSTERS", 2021, 80, "<Count>6</Count>"),
+        },
+      ],
+      downloads,
+    );
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, undefined, http),
+      discoveryFor(hits),
+      async () => [],
+    );
+    try {
+      for (let round = 0; round < 10; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+        const phase = (
+          await state.pool.query("select phase from searches where request=$1", [request])
+        ).rows[0]?.phase;
+        if (phase === "waiting") break;
+      }
+      const row = (
+        await state.pool.query("select phase,summary from searches where request=$1", [request])
+      ).rows[0] as { phase: string; summary: string };
+      assert.equal(row.phase, "waiting");
+      assert.match(row.summary, /no available file passed the content check/);
+      assert.equal(downloads.MonA0001, 1, "tiny one-issue copy downloaded once");
+      assert.equal(downloads.MonB0001, 1, "multi-issue ComicInfo copy downloaded once");
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from discoveries where request=$1 and rejected and reject_source='auto'",
+          [request],
+        ),
+        2,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [request]),
+        0,
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from assets where title=$1 and state='available'",
+          [title.id],
+        ),
+        0,
+      );
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+          [title.id],
+        ),
+        0,
+      );
+      for (const dir of ["Quarantine", "Downloads/Complete", "Downloads/Incomplete"])
+        assert.deepEqual(await readdir(join(base, ...dir.split("/"))), [], dir + " kept nothing");
+    } finally {
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });
