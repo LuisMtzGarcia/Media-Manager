@@ -439,18 +439,22 @@ function labelTokens(label: string) {
 function findTitleMatch(tokens: string[], candidates: string[][]) {
   let found: { start: number; end: number } | undefined;
   for (const needle of candidates) {
-    for (let start = 0; start + needle.length <= tokens.length; start++) {
-      if (!needle.every((token, index) => tokens[start + index] === token)) continue;
-      if (
-        !found ||
-        start < found.start ||
-        (start === found.start && needle.length > found.end - found.start)
-      )
-        found = { start, end: start + needle.length };
-      break;
+    if (!needle.length || needle.length > tokens.length) continue;
+    if (!needle.every((token, index) => tokens[index] === token)) continue;
+    if (!found || needle.length > found.end) {
+      found = { start: 0, end: needle.length };
     }
   }
   return found;
+}
+
+function isAmbiguousSingleWordBook(tokens: string[], match: { start: number; end: number } | undefined) {
+  return (
+    !!match &&
+    match.end === 1 &&
+    /^book$/i.test(tokens[1] ?? "") &&
+    /^\d+$/.test(tokens[2] ?? "")
+  );
 }
 
 function matchedTitlePrefixEnd(title: Title, text: string) {
@@ -537,9 +541,11 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
       )
     )
       throw Error("BAD_METADATA");
-    if (rawMarkers.length) continue;
-    const tokens = labelTokens(replaceFormatBrackets(raw));
+    const cleaned = replaceFormatBrackets(raw);
+    const tokens = labelTokens(cleaned);
     const match = findTitleMatch(tokens, candidates);
+    if (isAmbiguousSingleWordBook(tokens, match)) throw Error("BAD_METADATA");
+    if (rawMarkers.length) continue;
     const remainderTokens = match ? tokens.slice(match.end) : tokens;
     const remainder = remainderTokens.join(" ");
     if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
@@ -577,6 +583,7 @@ function validateSourceLabels(
     const cleaned = replaceFormatBrackets(raw);
     const tokens = labelTokens(cleaned);
     const match = findTitleMatch(tokens, candidates);
+    if (isAmbiguousSingleWordBook(tokens, match)) throw Error("BAD_METADATA");
     const prefixEnd = matchedTitlePrefixEnd(title, cleaned);
     if (match) {
       const next = tokens[match.end];

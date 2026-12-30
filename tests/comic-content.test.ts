@@ -2099,22 +2099,41 @@ test("ongoing stated years must agree and old title year is refused", async () =
     aliases: [],
     finished: false,
   };
-  for (const [label, year, expected] of [
-    ["Something is Killing the Children 030 (2023).cbz", 2020, false],
-    ["Something is Killing the Children 030 (2023).cbz", 2019, false],
-    ["Something is Killing the Children 030 (2023).cbz", 2023, true],
-    ["Something is Killing the Children 030.cbz", 2019, false],
+  for (const [label, number, year, expected] of [
+    ["Something is Killing the Children 030 (2023).cbz", 30, 2020, false],
+    ["Something is Killing the Children 030 (2023).cbz", 30, 2019, false],
+    ["Something is Killing the Children 030 (2023).cbz", 30, 2023, true],
+    ["Something is Killing the Children 002 (2019).cbz", 2, 2019, true],
   ] as const) {
     const archive = zip({
       ...pages("p", 4),
       "ComicInfo.xml": strToU8(
-        `<ComicInfo><Series>Something is Killing the Children</Series><Number>30</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
+        `<ComicInfo><Series>Something is Killing the Children</Series><Number>${number}</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
       ),
     });
     const report = await inspectComicContent(pack({ [label]: archive }), ongoing, {
-      units: [30],
+      units: [number],
     });
     assert.equal(report.ok, expected, `${label} Year ${year}: ${report.reason}`);
+  }
+  for (const [name, year] of [
+    ["The Department of Truth", 2020],
+    ["Ultimate Spider-Man", 2024],
+  ] as const) {
+    const title: Title = {
+      id: `comic:${name.toLowerCase().replaceAll(" ", "-")}`,
+      name,
+      year,
+      kind: "comic",
+      aliases: [],
+      finished: false,
+    };
+    const files: Record<string, Uint8Array> = {};
+    for (let index = 1; index <= 4; index++)
+      files[`${name} 002 (${year}) (Digital) (Zone-Empire)/${String(index).padStart(3, "0")}.jpg`] =
+        strToU8("p" + index);
+    const report = await inspectComicContent(zip(files), title, { units: [2] });
+    assert.equal(report.ok, true, `${name}: ${report.reason}`);
   }
 });
 
@@ -2158,6 +2177,30 @@ test("wrong units are refused for exact-title folders and root pages", async () 
   assert.equal(rootOne.ok, true, rootOne.reason);
 });
 
+test("flat root pages require exact series and year proof", async () => {
+  const cases: Array<{ title: Title; pageName: string }> = [
+    {
+      title: { id: "comic:civil-war-2006", name: "Civil War", year: 2006, kind: "comic", aliases: [], finished: true },
+      pageName: "Civil War II 001 (2016)",
+    },
+    {
+      title: { id: "comic:civil-war-ii-2016", name: "Civil War II", year: 2016, kind: "comic", aliases: [], finished: true },
+      pageName: "Civil War 001 (2006)",
+    },
+    {
+      title: { id: "comic:hawkeye-2012", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true },
+      pageName: "Hawkeye 001 (2016)",
+    },
+  ];
+  for (const item of cases) {
+    const files: Record<string, Uint8Array> = {};
+    for (let index = 1; index <= 4; index++)
+      files[`${item.pageName} - ${String(index).padStart(3, "0")}.jpg`] = strToU8("p" + index);
+    const report = await inspectComicContent(zip(files), item.title, { units: [1] });
+    assert.equal(report.ok, false, item.pageName);
+  }
+});
+
 test("of N count tags are not treated as issue numbers", async () => {
   const hawkeye: Title = {
     id: "comic:hawkeye-2012",
@@ -2175,6 +2218,18 @@ test("of N count tags are not treated as issue numbers", async () => {
       pack({ [label]: zip(pages("p", 4)) }),
       hawkeye,
       { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+  for (const [label, unit] of [
+    ["Hawkeye 001 of 1 (2012).cbz", 1],
+    ["Hawkeye 002 of 2.cbz", 2],
+    ["Hawkeye 005 of 5 (2012).cbz", 5],
+  ] as const) {
+    const report = await inspectComicContent(
+      pack({ [label]: zip(pages("p", 4)) }),
+      hawkeye,
+      { units: [unit] },
     );
     assert.equal(report.ok, true, `${label}: ${report.reason}`);
   }
