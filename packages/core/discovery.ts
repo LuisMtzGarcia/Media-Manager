@@ -262,16 +262,9 @@ function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   const missing = missingUnitNumbers(target, "manga");
   if (!missing.length) return false;
   const covered = coveredChapterUnits(target, hits);
-  const uncovered = missing.filter((unit) => !covered.has(unit));
-  if (!uncovered.length) return false;
-  const publication = target.data.publication;
-  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
-    const newest = publication.through;
-    return uncovered.some((unit) => unit <= newest && newest - unit <= 2);
-  }
-  // Recency unknown: anthology queries run last, after title and number
-  // searches failed to cover the remaining missing chapters.
-  return true;
+  // Any uncovered chapter gap needs weekly pack detail inspection, including
+  // older weeks that are more than a couple of chapters behind publication.
+  return missing.some((unit) => !covered.has(unit));
 }
 
 export function archiveQueries(t: Target) {
@@ -824,7 +817,19 @@ export class Discovery {
         : queries(queryTarget);
     const anthologyNames: string[] =
       kind === "manga" && target.data.finished !== true ? mangaAnthologyQueries() : [];
-    const names = kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
+    // Keep the exact title lookup first, then enqueue weekly anthology lookups
+    // before secondary title/number variants so tight daily budgets still reach
+    // older missing chapter gaps.
+    const names =
+      kind === "manga"
+        ? [
+            ...new Set([
+              ...(baseNames.length ? [baseNames[0]] : []),
+              ...anthologyNames,
+              ...baseNames.slice(1),
+            ]),
+          ]
+        : baseNames;
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
@@ -981,18 +986,9 @@ export class Discovery {
           : Math.max(0, baseListingLimit - unitListingLimit);
         const searchedThisPass = new Set<number>();
         let generalSucceeded = false;
-        // Title and unit queries run before shared anthology queries. A tight
-        // budget must spend its first lookups on the requested series, never on
-        // unrelated weekly anthology packs.
-        const listingNames =
-          anthologySet.size > 0
-            ? [
-                ...new Set([
-                  ...baseNames.filter((q) => !anthologySet.has(q)),
-                  ...anthologyNames,
-                ]),
-              ]
-            : baseNames;
+        // Exact title lookup stays first, then gap-needed anthology lookups,
+        // then the remaining title/unit variants within the same bounded caps.
+        const listingNames = names;
         if (!seededListings) {
           let generalListingCount = 0;
           let unitListingCount = 0;

@@ -2255,3 +2255,127 @@ test("repeat attempts keep their share and are served oldest first", async () =>
     15,
   );
 });
+test("manga chapter gaps trigger weekly anthology discovery for older missing chapters", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    const packs = [
+      {
+        id: 2108511,
+        hash: "a".repeat(40),
+        name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+        unit: 121,
+      },
+      {
+        id: 2175799,
+        hash: "b".repeat(40),
+        name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 42 2026",
+        unit: 135,
+      },
+    ];
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack)
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit} (2026) (Digital) (Rillant).cbz (7.1 MiB)</li>` +
+            "<li>Other Series " + pack.unit + ".cbz (7.0 MiB)</li></ul></div>",
+          { status: 200 },
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [121, 135], attempt: 0 };
+    const result = await d.collect("gap-anthology", target, async () => true);
+    const queries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("q"));
+    assert.ok(queries.includes("Kagurabachi"));
+    assert.ok(queries.includes("Weekly Viz"), "older chapter gap must enqueue anthology queries");
+    for (const pack of packs) {
+      const hit = result.hits.find((entry) => entry.provider === "nyaa" && entry.ref === "/view/" + pack.id);
+      assert.ok(hit);
+      assert.ok(hit.files?.some((file) => file.includes(`Kagurabachi ${pack.unit} (2026)`)));
+      const [verdict] = decide(target, [hit]);
+      const offer = bookOffer(target, hit, verdict);
+      assert.ok(offer, String(pack.id));
+      assert.equal(offer.unit, pack.unit);
+      assert.equal(offer.plan.complete, true);
+      assert.equal(offer.plan.file, `Kagurabachi ${pack.unit} (2026) (Digital) (Rillant).cbz`);
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("anthology gap discovery stays within strict Nyaa daily and shared budget caps", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    for (const { options, cap } of [
+      { options: { budgetAfter: 4 }, cap: 4 },
+      { options: { sharedBudget: 3 }, cap: 3 },
+    ]) {
+      const requests: string[] = [];
+      const mock = fakeDiscoveryState(options);
+      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        requests.push(url.href);
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          if (url.searchParams.get("q") === "Weekly Viz")
+            return new Response(
+              anthologyRss([
+                {
+                  id: 2108511,
+                  hash: "a".repeat(40),
+                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                },
+              ]),
+              { status: 200 },
+            );
+          return new Response(anthologyRss([]), { status: 200 });
+        }
+        if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+        if (url.pathname === "/view/2108511")
+          return new Response(
+            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
+            { status: 200 },
+          );
+        throw Error("UNEXPECTED_URL " + url.href);
+      }) as typeof fetch);
+      const result = await d.collect(
+        "gap-budget-" + cap,
+        { data: title, season: 1, units: [121, 135], attempt: 0 },
+        async () => true,
+      );
+      const queried = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("q"));
+      assert.ok(queried.includes("Kagurabachi"));
+      assert.ok(queried.includes("Weekly Viz"));
+      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+      assert.ok(result.notes.some((note) => /BUDGET/.test(note)), "budget stop recorded");
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});

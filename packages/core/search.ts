@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
-import { Discovery, failure } from "./discovery";
+import { Discovery, failure, isMangaAnthology } from "./discovery";
 import {
   collectMangaEvidence,
   type Hit,
@@ -181,6 +181,18 @@ function chosenListingMatches(release: Hit, chosen: ChosenListingRow) {
   if (chosen.kind === "single") return parsed.kind === "single" && parsed.issue === chosen.issue;
   if (chosen.kind === "edition") return parsed.kind === "edition";
   return false;
+}
+function anthologyChapterOffer(s: Search, release: Hit, offer: BookOffer) {
+  if (s.data.kind !== "manga" || !offer.plan.complete || offer.plan.wholeEdition) return false;
+  if (!isMangaAnthology(release.name) || !isMangaAnthology(offer.plan.name)) return false;
+  if (offer.plan.source !== "nyaa" || offer.plan.provider !== "nyaa") return false;
+  if (typeof offer.plan.infoHash !== "string" || !/^[a-f0-9]{40}$/i.test(offer.plan.infoHash))
+    return false;
+  if (typeof offer.plan.file !== "string" || !offer.plan.file) return false;
+  if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
+  const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+  if (!coverage.length || !sameUnits(coverage, [offer.unit])) return false;
+  return sortedUnits(s.units).includes(offer.unit);
 }
 function bookOfferForUnits(
   s: Search,
@@ -843,6 +855,7 @@ export class Searches {
       };
       const chosen = await this.chosenListings(s.request, db);
       let approvedKeys: string[] = [];
+      let approvalScope: "comic" | "mangaEdition" | "mangaChapter" = "comic";
       if (chosen.length) {
         const matched: Array<{
           key: string;
@@ -891,11 +904,17 @@ export class Searches {
         approvedKeys = [...new Set(matched.map((entry) => entry.key))];
       } else if (s.data.kind === "manga") {
         const offer = bookOffer(s, current.release, current.decision, !!current.pack);
-        if (!offer?.plan.complete || !offer.plan.wholeEdition) return false;
+        if (!offer?.plan.complete) return false;
         if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
         const requested = sortedUnits(s.requested ?? s.units);
         const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
-        if (!requested.length || !requested.every((unit) => coverage.includes(unit))) return false;
+        if (offer.plan.wholeEdition) {
+          if (!requested.length || !requested.every((unit) => coverage.includes(unit))) return false;
+          approvalScope = "mangaEdition";
+        } else if (anthologyChapterOffer(s, current.release, offer)) {
+          if (!coverage.length || !coverage.every((unit) => s.units.includes(unit))) return false;
+          approvalScope = "mangaChapter";
+        } else return false;
         approvedKeys = [discoveryKey];
       } else {
         const candidate = (row: (typeof rows)[number]) => {
@@ -994,9 +1013,11 @@ export class Searches {
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
         (chosen.length
           ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
-          : s.data.kind === "manga"
+          : approvalScope === "mangaEdition"
             ? " once automatically for this complete manga edition. No standing trust, pack or bypass is created."
-            : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
+            : approvalScope === "mangaChapter"
+              ? " once automatically for this verified chapter file. No standing trust, pack or bypass is created."
+              : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
       await db.query(
         "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
         [s.request, summary],
@@ -1388,17 +1409,61 @@ export class Searches {
       if (!planned.length) {
         const needs = s.mangaPlan?.needs ?? [];
         const missing = formatMangaUnits(s.units);
+        const recent = (
+          await this.state.pool.query(
+            "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
+            [s.request],
+          )
+        ).rows.map((row: { detail?: unknown }) => String(row.detail ?? ""));
+        const limitCodes = [
+          ...new Set(
+            recent
+              .map((detail) => detail.split(" \u00b7 ").at(-1) ?? "")
+              .filter((code) =>
+                ["BUDGET", "COOLDOWN", "RATE_LIMIT", "ACCESS_REQUIRED", "LAYOUT_CHANGED"].includes(
+                  code,
+                ),
+              ),
+          ),
+        ];
+        if (limitCodes.includes("BUDGET")) {
+          const reset = (
+            await this.state.pool.query(
+              "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
+            )
+          ).rows[0] as { at?: string; seconds?: number } | undefined;
+          const at = reset?.at ?? "00:00";
+          const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
+          return this.set(
+            s,
+            "waiting",
+            `Limited search: daily Nyaa search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
+            delay,
+          );
+        }
+        if (limitCodes.length) {
+          return this.set(
+            s,
+            "waiting",
+            "Limited search (" +
+              limitCodes.join(", ") +
+              "). Retrying daily for up to 30 days. See /history " +
+              s.request.slice(0, 8) +
+              ".",
+            86400,
+          );
+        }
         return this.set(
           s,
-          "waiting",
+          "searching",
           "Uncovered chapters " +
             missing +
-            ": no verified collection or file candidate." +
+            ": searching weekly anthology packs for missing chapters." +
             (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
-            " Retrying daily for up to 30 days. See /history " +
+            " See /history " +
             s.request.slice(0, 8) +
             ".",
-          86400,
+          60,
         );
       }
       planned.sort(
@@ -1510,7 +1575,8 @@ export class Searches {
           // A complete form of the right work is selected without asking even
           // when another complete form (e.g. #1-6 vs #1-5) is also offered.
           // Ask only when another offer points at a different work/run.
-          if (!offer.plan.wholeEdition && (await workConflict())) {
+          const verifiedAnthology = anthologyChapterOffer(s, h, offer);
+          if (!offer.plan.wholeEdition && !verifiedAnthology && (await workConflict())) {
             autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
           } else {
             const approved = await this.autoApprove(s, option.key, fitContext);

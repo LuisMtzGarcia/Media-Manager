@@ -28,6 +28,7 @@ import {
   matchSeriesPrefix,
   nyaaMixedPack,
   packChapters,
+  parseMangaFile,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -566,6 +567,21 @@ function canonicalReleaseFiles(release: Hit) {
   });
 }
 
+function explicitYearList(value: string) {
+  return [...value.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
+}
+
+// Weekly anthology packs name their year; an individual chapter file that also
+// states a year must agree with the pack's year. Files without a year remain
+// acceptable (many real files omit it).
+function anthologyFileYearConsistent(releaseName: string, file: string) {
+  const releaseYears = explicitYearList(releaseName);
+  if (!releaseYears.length) return true;
+  const fileYears = explicitYearList(file.split("/").at(-1) ?? file);
+  if (!fileYears.length) return true;
+  return fileYears.some((year) => releaseYears.includes(year));
+}
+
 function positiveUnitList(value: unknown, max = 500) {
   if (!Array.isArray(value) || !value.length || value.length > max) return;
   const units: number[] = [];
@@ -672,6 +688,25 @@ function collectionPlan(
   if (!unit) return;
   const multiFile = canonicalFiles.length > 1;
   if (filesPresent && canonicalFiles.length === 0) return;
+  const anthology = isMangaAnthology(release.name);
+  if (
+    anthology &&
+    entry.file &&
+    entry.kind === "chapter" &&
+    !anthologyFileYearConsistent(release.name, entry.file)
+  )
+    return;
+  const verifiedChapter =
+    anthology &&
+    entry.kind === "chapter" &&
+    entry.number === unit &&
+    entry.coverage.length === 1 &&
+    entry.coverage[0] === unit &&
+    !!entry.file &&
+    !available.has(unit) &&
+    target.units.includes(unit) &&
+    bookEnglishEvidence(release) &&
+    !wrongLanguage(entry.file);
   const plan: BookPlan = {
     book: true,
     title: target.data.id,
@@ -689,6 +724,7 @@ function collectionPlan(
     ...(multiFile ? { file: entry.file } : {}),
     english: true,
     coverage: entry.coverage,
+    ...(verifiedChapter ? { complete: true } : {}),
     ...(entry.kind === "volume" && entry.editionId && entry.editionFirst && entry.editionLast
       ? {
           volume: {
@@ -1017,10 +1053,15 @@ function collectionBookOffer(
 ): BookOffer | undefined {
   const stored = decisionPlanFiles(decision);
   if (stored?.length) {
+    const available = new Set(target.availableUnits ?? []);
+    const missing = new Set(
+      target.units.filter((unit) => Number.isSafeInteger(unit) && unit > 0 && !available.has(unit)),
+    );
     const ordered = [...stored].sort(
       (a, b) => a.coverage[0] - b.coverage[0] || b.quality - a.quality || b.coverage.length - a.coverage.length,
     );
     for (const entry of ordered) {
+      if (!entry.coverage.some((unit) => missing.has(unit))) continue;
       const offer = collectionPlan(target, release, entry);
       if (offer) return offer;
     }
@@ -1237,17 +1278,42 @@ export function bookOffer(
     // duplicate chapter files never become candidates.
     if (!isNyaa(release)) return;
     if (!Array.isArray(release.files) || release.files.length < (anthology ? 1 : 2)) return;
-    const chapters = packChapters(target.data, release.files);
     const requested = [...new Set(target.units.map(Number))]
       .filter((n) => Number.isSafeInteger(n) && n > 0)
       .sort((a, b) => a - b);
-    for (const n of requested) {
-      const files = chapters.get(n);
-      if (!files || files.length !== 1) continue;
-      if (!bookPath(files[0])) continue;
-      unit = n;
-      selectedFile = files[0];
-      break;
+    const available = new Set(target.availableUnits ?? []);
+    if (anthology) {
+      if (!bookEnglishEvidence(release)) return;
+      const chapters = new Map<number, string[]>();
+      for (const raw of release.files) {
+        const canonical = canonicalBookFile(raw);
+        if (!canonical || !bookPath(canonical) || wrongLanguage(canonical)) continue;
+        if (!anthologyFileYearConsistent(release.name, canonical)) continue;
+        const parsed = parseMangaFile(target.data, canonical);
+        if (!parsed || parsed.kind !== "chapter") continue;
+        const list = chapters.get(parsed.number) ?? [];
+        if (!list.includes(canonical)) list.push(canonical);
+        chapters.set(parsed.number, list);
+      }
+      for (const n of requested) {
+        if (available.has(n)) continue;
+        const files = chapters.get(n);
+        if (!files || files.length !== 1) continue;
+        unit = n;
+        selectedFile = files[0];
+        break;
+      }
+    } else {
+      const chapters = packChapters(target.data, release.files);
+      for (const n of requested) {
+        if (available.has(n)) continue;
+        const files = chapters.get(n);
+        if (!files || files.length !== 1) continue;
+        if (!bookPath(files[0])) continue;
+        unit = n;
+        selectedFile = files[0];
+        break;
+      }
     }
     if (!unit || !selectedFile) return;
   } else if (!unit || !target.units.includes(unit)) return;
@@ -1278,6 +1344,9 @@ export function bookOffer(
         source: "nyaa",
         infoHash: release.infoHash,
         ...(selectedFile ? { file: selectedFile } : {}),
+        ...(anthology && selectedFile && bookEnglishEvidence(release)
+          ? { coverage: [unit], complete: true }
+          : {}),
       },
       unit,
     };
