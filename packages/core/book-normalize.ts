@@ -21,6 +21,7 @@ import {
   hasVolumeLabelToken,
   hasVolumeToken,
   maskVolumeMarkers,
+  replaceFormatBrackets,
   volumeMarkers,
 } from "./volume-marker";
 
@@ -491,7 +492,7 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
   ];
   for (const raw of labels) {
     if (volumeMarkers(raw).length) continue;
-    const tokens = labelTokens(raw);
+    const tokens = labelTokens(replaceFormatBrackets(raw));
     const match = findTitleMatch(tokens, candidates);
     const remainderTokens = match ? tokens.slice(match.end) : tokens;
     const remainder = remainderTokens.join(" ");

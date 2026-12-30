@@ -1646,6 +1646,39 @@ test("bracketed derivative series never collapse to exact series", async () => {
   assert.equal(zombieReport.candidates[0]!.path, "Run/Marvel Zombies 005.cbz");
 });
 
+test("metadata parentheticals before or after the issue number are accepted", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const labels = [
+    "Darth Vader (Digital) 001.cbz",
+    "Darth Vader (Digital) #001.cbz",
+    "Darth Vader (Marvel) 001.cbz",
+    "Darth Vader (Marvel) #001.cbz",
+    "Darth Vader (c2c) 001.cbz",
+    "Darth Vader (c2c) #001.cbz",
+    "Darth Vader (Scan) 001.cbz",
+    "Darth Vader (Scan) #001.cbz",
+    "Darth Vader 001 (Digital).cbz",
+    "Darth Vader #001 (Marvel).cbz",
+    "Darth Vader 001 (c2c).cbz",
+    "Darth Vader #001 (Scan).cbz",
+  ];
+  for (const label of labels) {
+    const report = await inspectComicContent(
+      pack({ [label]: zip(pages("good", 4)) }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+});
+
 test("exact-title folders with numbered pages are valid single issues", async () => {
   const hawkeye: Title = {
     id: "comic:hawkeye-2012",
