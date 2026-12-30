@@ -1195,6 +1195,13 @@ export function bookOffer(
     const fit = comicListingFit(target.data, release, target.units, fitContext);
     comicFit = fit;
     if (!fit.workMatch || !fit.yearOk) return;
+    const markerlessListing =
+      fit.markerless ||
+      markerlessSingleBookWork(target.data, release.name, target.units, fitContext);
+    const withMarkerless = (offer: BookOffer | undefined) =>
+      offer && markerlessListing && !offer.plan.markerless
+        ? { plan: { ...offer.plan, markerless: true as const }, unit: offer.unit }
+        : offer;
     const parsed = parseComicCollectionRelease(target.data, release.name);
     if (parsed) {
       const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
@@ -1210,7 +1217,7 @@ export function bookOffer(
       if (offer && !blocked) return offer;
       if (!offer && !blocked) {
         const generic = completeComicOffer(target, release, fit);
-        if (generic) return generic;
+        if (generic) return withMarkerless(generic);
       }
       return;
     }
@@ -1247,7 +1254,7 @@ export function bookOffer(
       if (offer) return offer;
     }
     const complete = completeComicOffer(target, release, fit);
-    if (complete) return complete;
+    if (complete) return withMarkerless(complete);
   }
   if (
     target.data.kind === "comic" &&
@@ -1426,9 +1433,10 @@ export function bookDecision(
   target: Target,
   verdict: Verdict,
   verifiedCatalog?: VerifiedEditionCatalog,
+  fitContext?: ComicListingFitContext,
 ): Verdict {
   if (target.data.kind !== "comic" && target.data.kind !== "manga") return verdict;
-  const offer = bookOffer(target, verdict.hit, verdict, false, verifiedCatalog);
+  const offer = bookOffer(target, verdict.hit, verdict, false, verifiedCatalog, fitContext);
   const anthologyOffer = !!offer && target.data.kind === "manga" && isMangaAnthology(offer.plan.name);
   const titleOnly = (reason: string) =>
     anthologyOffer &&

@@ -36,7 +36,7 @@ import {
   type RankingExplanation,
 } from "./ranking";
 import { bookOffer, type BookOffer } from "./book-acquisition";
-import { comicListingFit } from "./comic-intake";
+import { comicListingFit, type ComicListingFitContext } from "./comic-intake";
 import type { VerifiedEditionCatalog } from "./verified-editions";
 
 export type Target = {
@@ -641,7 +641,24 @@ function comicComicsHeading(
   const year = Number(name.match(/\b((?:19|20)\d{2})\b/)?.[1]);
   return Number.isSafeInteger(year) && year === t.year;
 }
-function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verdict {
+function listingContext(
+  context: ComicListingFitContext | undefined,
+  siblingNames: readonly string[],
+): ComicListingFitContext {
+  const names = new Set<string>();
+  for (const entry of context?.otherListings ?? []) {
+    const name = typeof entry === "string" ? entry : entry?.name;
+    if (typeof name === "string" && name.trim()) names.add(name);
+  }
+  for (const name of siblingNames) if (typeof name === "string" && name.trim()) names.add(name);
+  return { ...context, otherListings: [...names] };
+}
+function inspect(
+  target: Target,
+  h: Hit,
+  siblingNames?: readonly string[],
+  fitContext?: ComicListingFitContext,
+): Verdict {
   const { data: t, season, units } = target;
   const name = h.name
     .replace(/\u00e2\u20ac\u201c/g, "–")
@@ -663,7 +680,12 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
   const title = aliases.sort((a, b) => b.length - a.length).find((x) => series.startsWith(x));
   const comicFit =
     t.kind === "comic" && !h.grant
-      ? comicListingFit(t, h, units, { otherListings: siblingNames ?? [] })
+      ? comicListingFit(
+          t,
+          h,
+          units,
+          listingContext(fitContext, siblingNames ?? []),
+        )
       : undefined;
   const whole =
     t.kind === "manga" && target.mangaCollection && title
@@ -943,18 +965,27 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
     ...(whole ? { wholeEdition: whole } : {}),
   };
 }
-export function decide(t: Target, hits: Hit[], verifiedCatalog?: VerifiedEditionCatalog) {
+export function decide(
+  t: Target,
+  hits: Hit[],
+  verifiedCatalog?: VerifiedEditionCatalog,
+  fitContext?: ComicListingFitContext,
+) {
   const weight = { eligible: 0, review: 1, reject: 2 };
   const movie = t.data.kind === "movie";
   const siblingNames = hits.map((h) => h.name);
-  const inspected = hits.map((h) => inspect(t, h, siblingNames));
+  const effectiveContext = listingContext(fitContext, siblingNames);
+  const inspected = hits.map((h) => inspect(t, h, siblingNames, effectiveContext));
   // Owner directive: for comic runs, verified collections (TPB/omnibus/etc.)
   // outrank individual issues, and once a collection covers the requested
   // units, individual issue candidates for those units are not pursued.
   const offers = new Map<Hit, BookOffer | undefined>();
   if (t.data.kind === "comic" || t.data.kind === "manga") {
     for (const verdict of inspected)
-      offers.set(verdict.hit, bookOffer(t, verdict.hit, verdict, false, verifiedCatalog));
+      offers.set(
+        verdict.hit,
+        bookOffer(t, verdict.hit, verdict, false, verifiedCatalog, effectiveContext),
+      );
   }
   const requested = [...new Set(t.units)].filter((unit) => unit > 0);
   const collections = inspected.flatMap((verdict) => {

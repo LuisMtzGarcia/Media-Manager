@@ -2482,6 +2482,9 @@ export class ComicIntakeWorker {
           return true;
         });
       let observer: { discovery?: Discovery } = {};
+      const providerRequested = () =>
+        !!search ||
+        (observer.discovery?.providerRequestCount({ comicIntake: claimed.id }) ?? 0) > 0;
       let realRequest = !!search;
       try {
         if (claimed.expired) {
@@ -2498,9 +2501,7 @@ export class ComicIntakeWorker {
               claimed.scope,
               observer,
             );
-        realRequest =
-          !!search ||
-          (observer.discovery?.providerRequestCount({ comicIntake: claimed.id }) ?? 0) > 0;
+        realRequest = providerRequested();
         const result = classifyIntake(lookedUp.hits, claimed.title_text, claimed.scope, {
           complete: lookedUp.complete,
         });
@@ -2519,6 +2520,7 @@ export class ComicIntakeWorker {
           await finishExpired();
           return 1;
         }
+        realRequest = providerRequested();
         const code =
           e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
         if (code === "BUDGET_SHARE") {

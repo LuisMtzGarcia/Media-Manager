@@ -1241,6 +1241,73 @@ test("refused new comic intake stays new across midnight and uses the new pool",
   });
 });
 
+test("intake with a real provider request keeps its attempt when BUDGET_SHARE stops the next fetch", async () => {
+  const previousBudget = process.env.GETCOMICS_BUDGET;
+  process.env.GETCOMICS_BUDGET = "90";
+  try {
+    await withSchema(async (state) => {
+      const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+      await consume(state, bot, new Set(["42"]));
+      for (let index = 0; index < 22; index++) {
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,lease_until) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'running',2,date_trunc('day',now())+interval '23 hours',now()+interval '30 days',now()+interval '1 hour')",
+          ["Waiting Repeat " + index, "waitingrepeat" + index, "waiting-repeat-" + index],
+        );
+      }
+      await state.pool.query(
+        "insert into discovery_shared_budget(provider,day,used) values ('getcomics',current_date,29),('getcomics:new',current_date,29),('getcomics:repeat',current_date,0)",
+      );
+      let calls = 0;
+      const orig = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        calls++;
+        const url = new URL(String(input));
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return url.searchParams.get("feed") === "rss2"
+          ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+          : new Response("<html><body>No results</body></html>", { status: 200 });
+      }) as typeof fetch;
+      try {
+        await new ComicIntakeWorker(state).runDue();
+        assert.equal(calls, 1, "only the first provider request may run");
+        const row = (
+          await state.pool.query(
+            "select attempts,last_error,state,extract(epoch from (next_attempt-now()))::int as delay from comic_intakes where actor='telegram:42'",
+          )
+        ).rows[0] as { attempts: number; last_error: string; state: string; delay: number };
+        assert.equal(row.state, "pending");
+        assert.equal(row.last_error, "BUDGET_SHARE");
+        assert.equal(row.attempts, 1, "real provider request must remain an attempt");
+        assert.ok(row.delay > 0 && row.delay <= 120, String(row.delay));
+        const budgets = (
+          await state.pool.query(
+            "select provider,used from discovery_shared_budget where day=current_date and provider in ('getcomics','getcomics:new','getcomics:repeat')",
+          )
+        ).rows as { provider: string; used: number }[];
+        assert.equal(budgets.find((entry) => entry.provider === "getcomics")?.used, 30);
+        assert.equal(budgets.find((entry) => entry.provider === "getcomics:new")?.used, 30);
+        assert.equal(budgets.find((entry) => entry.provider === "getcomics:repeat")?.used, 0);
+        assert.ok((budgets.find((entry) => entry.provider === "getcomics")?.used ?? 0) <= 90);
+        await new ComicIntakeWorker(state).runDue();
+        assert.equal(calls, 1, "no tight retry loop before next_attempt");
+        assert.equal(
+          (
+            await state.pool.query(
+              "select attempts from comic_intakes where actor='telegram:42'",
+            )
+          ).rows[0].attempts,
+          1,
+        );
+      } finally {
+        globalThis.fetch = orig;
+      }
+    });
+  } finally {
+    if (previousBudget === undefined) delete process.env.GETCOMICS_BUDGET;
+    else process.env.GETCOMICS_BUDGET = previousBudget;
+  }
+});
+
 test("choosing a collected edition from the question approves that exact listing", async () => {
   await withSchema(async (state) => {
     const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);

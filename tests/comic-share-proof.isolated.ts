@@ -2525,3 +2525,222 @@ test("two markerless copies that are one issue are refused, keep nothing and end
     }
   });
 });
+
+test("same-search single-issue evidence blocks markerless auto-start and is persisted", async () => {
+  for (const [name, year, slug] of [
+    ["Nightwing", 2016, "nightwing"],
+    ["Batman", 2016, "batman"],
+    ["Hawkeye", 2012, "hawkeye"],
+  ] as const) {
+    await withSchema(async (state) => {
+      const title: Title = {
+        id: `getcomics:${slug}:${year}`,
+        name,
+        year,
+        kind: "comic",
+        aliases: [],
+      };
+      await insertTitle(state, title);
+      const request = await createRequest(state, title, [1]);
+      await state.pool.query(
+        "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+        [request],
+      );
+      await state.pool.query(
+        "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      const markerlessName = `${name} (${year})`;
+      const issueName = `${name} #1 (${year})`;
+      const hits = [
+        listing(markerlessName, `/other-comics/${slug}-${year}/`),
+        listing(issueName, `/other-comics/${slug}-1-${year}/`),
+      ];
+      const jobs: Job[] = [];
+      const engine = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "pending";
+          },
+          async stop() {},
+        },
+        discoveryFor(hits),
+        async () => [],
+      );
+      for (let round = 0; round < 4; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+        if (jobs.length) break;
+      }
+      const rows = (
+        await state.pool.query(
+          "select release->>'name' as name,accepted from discoveries where request=$1 order by priority,key",
+          [request],
+        )
+      ).rows as { name: string; accepted: boolean }[];
+      assert.ok(
+        rows.some((row) => row.name === issueName),
+        name + " single-issue evidence must be persisted",
+      );
+      assert.ok(
+        rows.some((row) => row.name === markerlessName),
+        name + " markerless listing remains visible",
+      );
+      assert.equal(
+        rows.find((row) => row.name === markerlessName)?.accepted,
+        false,
+        name + " markerless listing must not be approved",
+      );
+      assert.ok(
+        jobs.every((job) => job.rule.name !== markerlessName),
+        name + " markerless listing must not start a transfer",
+      );
+    });
+  }
+});
+
+test("trailing-The markerless listings still require the one-book content check", async () => {
+  for (const [name, year, listingName, ref, id] of [
+    [
+      "MONSTERS",
+      2021,
+      "MONSTERS, The (2021)",
+      "/other-comics/monsters-the-2021/",
+      "MonThe01",
+    ],
+    [
+      "Batman",
+      2016,
+      "Batman: The (2016)",
+      "/other-comics/batman-the-2016/",
+      "BatThe01",
+    ],
+  ] as const) {
+    await withSchema(async (state) => {
+      const title: Title = {
+        id: `getcomics:${name.toLowerCase()}:${year}`,
+        name,
+        year,
+        kind: "comic",
+        aliases: [],
+      };
+      await insertTitle(state, title);
+      const request = await createRequest(state, title, [1]);
+      await state.pool.query(
+        "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+        [request],
+      );
+      await state.pool.query(
+        "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      const { base, storage } = await storageFixture([title]);
+      const downloads: Record<string, number> = {};
+      const http = multiArchiveHttp(
+        [{ ref, id, archive: await makeMarkerlessBook(name, year, 20) }],
+        downloads,
+      );
+      const engine = new Searches(
+        state,
+        new Acquisition(state, storage, undefined, http),
+        discoveryFor([listing(listingName, ref)]),
+        async () => [],
+      );
+      try {
+        for (let round = 0; round < 10; round++) {
+          await state.pool.query("update searches set due=now() where request=$1", [request]);
+          await engine.run(request);
+          const phase = (
+            await state.pool.query("select phase from searches where request=$1", [request])
+          ).rows[0]?.phase;
+          if (phase === "waiting") break;
+        }
+        const row = (
+          await state.pool.query("select phase,summary from searches where request=$1", [request])
+        ).rows[0] as { phase: string; summary: string };
+        assert.equal(row.phase, "waiting", listingName);
+        assert.match(row.summary, /no available file passed the content check/);
+        assert.equal(downloads[id], 1);
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from discoveries where request=$1 and rejected and reject_source='auto'",
+            [request],
+          ),
+          1,
+          listingName,
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from sources where asset in (select id from assets where title=$1)", [title.id]),
+          0,
+          listingName + " kept nothing",
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from assets where title=$1 and state='available'", [title.id]),
+          0,
+          listingName + " stored no asset",
+        );
+        for (const dir of ["Quarantine", "Downloads/Complete", "Downloads/Incomplete"])
+          assert.deepEqual(await readdir(join(base, ...dir.split("/"))), [], dir + " kept nothing");
+      } finally {
+        await rm(base, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+  }
+
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:monsters:2021",
+      name: "MONSTERS",
+      year: 2021,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1]);
+    await state.pool.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+      [request],
+    );
+    await state.pool.query(
+      "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    const ref = "/other-comics/monsters-2021/";
+    const { base, storage } = await storageFixture([title]);
+    const downloads: Record<string, number> = {};
+    const http = multiArchiveHttp(
+      [{ ref, id: "MonOk001", archive: await makeMarkerlessBook("MONSTERS", 2021, 60) }],
+      downloads,
+    );
+    const pipeline = new Pipeline(state, { verify: async () => true } as never);
+    (pipeline as unknown as { storage: Storage }).storage = storage;
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, undefined, http),
+      discoveryFor([listing("MONSTERS (2021)", ref)]),
+      async () => [],
+    );
+    try {
+      await settle(engine, state, pipeline, [request]);
+      assert.equal(downloads.MonOk001, 1);
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+          [title.id],
+        ),
+        1,
+      );
+      assert.equal(
+        await count(state, "select count(*)::int n from searches where request=$1 and phase='complete'", [request]),
+        1,
+      );
+    } finally {
+      await pipeline.close();
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});

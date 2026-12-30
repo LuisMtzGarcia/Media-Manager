@@ -692,8 +692,17 @@ export class Searches {
   ) {
     const increment = options.countAttempt === false ? 0 : 1;
     const logNotes = options.logNotes !== false;
-    let rows = decide(s, hits)
-      .map((verdict) => bookDecision(s, verdict))
+    let fitContext: ComicListingFitContext | undefined;
+    if (s.data.kind === "comic") {
+      fitContext = {
+        otherListings: hits
+          .map((hit) => hit.name)
+          .filter((name): name is string => typeof name === "string" && !!name.trim()),
+        otherRunYears: await this.comicTitleYears(s.data),
+      };
+    }
+    let rows = decide(s, hits, undefined, fitContext)
+      .map((verdict) => bookDecision(s, verdict, undefined, fitContext))
       .slice(0, 300);
     if (s.data.kind === "comic") {
       const chosen = await this.chosenListings(s.request);
@@ -701,7 +710,7 @@ export class Searches {
         rows = rows.map((row) => {
           if (row.outcome !== "reject") return row;
           const requested = sortedUnits(s.requested ?? s.units);
-          const fit = comicListingFit(s.data, row.hit, requested);
+          const fit = comicListingFit(s.data, row.hit, requested, fitContext);
           if (!fit.workMatch || !fit.yearOk) return row;
           return {
             ...row,
@@ -715,7 +724,7 @@ export class Searches {
     }
     if (s.data.kind === "comic") {
       for (const row of rows) {
-        const offer = bookOffer(s, row.hit, row);
+        const offer = bookOffer(s, row.hit, row, false, undefined, fitContext);
         if (!offer?.plan.volume || !offer.plan.coverage?.length) continue;
         const volume = offer.plan.volume;
         const target = row as unknown as Record<string, unknown>;
