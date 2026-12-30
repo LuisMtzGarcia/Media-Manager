@@ -19,7 +19,6 @@ const LANGUAGE_CODES = new Set([
   "zh",
   "ru",
 ]);
-const BARE_LANGUAGE_CODES = new Set(LANGUAGE_CODES);
 const METADATA_WORD = new Set([
   "chapter",
   "chapters",
@@ -37,18 +36,26 @@ const METADATA_WORD = new Set([
   "cbr",
   "zip",
   "rar",
-  "color",
-  "colored",
-  "coloured",
   "quality",
 ]);
+const EDITION_WORD = new Set([
+  "full",
+  "complete",
+  "completed",
+  "edition",
+  "master",
+  "deluxe",
+  "official",
+  "release",
+  "omnibus",
+  "collection",
+]);
 const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
-const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]]/;
+const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
-function languageMetadataToken(value: string) {
-  const lower = value.toLowerCase();
-  return LANGUAGE_CODES.has(lower) || /^raws?$/.test(lower);
-}
+const PATH_PREFIX_TAG =
+  /^(?:RAW|RAWS|JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)(?:$|[\s_\-])/;
+const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
 type LanguageToken = {
   raw: string;
   lower: string;
@@ -56,6 +63,10 @@ type LanguageToken = {
   end: number;
   insideTag: boolean;
 };
+function languageMetadataToken(value: string) {
+  const lower = value.toLowerCase();
+  return LANGUAGE_CODES.has(lower) || /^raws?$/.test(lower);
+}
 function languageTokens(value: string) {
   const tags: [number, number][] = [];
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
@@ -81,17 +92,33 @@ function tagHasWrongLanguage(value: string) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
     if (WRONG_LANGUAGE.test(content)) return true;
+    if (TAG_REGION.test(content)) return true;
     const words = (content.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?/g) ?? []).map((word) =>
       word.toLowerCase(),
     );
-    if (words.some((word) => /^raws?$/.test(word))) return true;
-    const meaningful = words.filter((word) => !METADATA_WORD.has(word));
-    if (!meaningful.length) continue;
+    if (!words.some((word) => languageMetadataToken(word))) continue;
+    const meaningful = words.filter(
+      (word) =>
+        !METADATA_WORD.has(word) &&
+        !EDITION_WORD.has(word) &&
+        !/^\d+$/.test(word) &&
+        !/^\d{3,4}[pi]$/i.test(word),
+    );
+    if (!meaningful.length) return true;
     if (meaningful.every((word) => languageMetadataToken(word))) return true;
-    if (meaningful.length <= 2 && meaningful.some((word) => languageMetadataToken(word)))
-      return true;
   }
   return false;
+}
+function outsideNeighbors(tokens: LanguageToken[], index: number) {
+  let previousIndex = index - 1;
+  while (previousIndex >= 0 && tokens[previousIndex].insideTag) previousIndex--;
+  let nextIndex = index + 1;
+  while (nextIndex < tokens.length && tokens[nextIndex].insideTag) nextIndex++;
+  return {
+    previous: previousIndex >= 0 ? tokens[previousIndex] : undefined,
+    next: nextIndex < tokens.length ? tokens[nextIndex] : undefined,
+    nextIndex,
+  };
 }
 function languageTokenRejected(
   value: string,
@@ -99,19 +126,20 @@ function languageTokenRejected(
   index: number,
 ): boolean {
   const current = tokens[index];
-  let previousIndex = index - 1;
-  while (previousIndex >= 0 && tokens[previousIndex].insideTag) previousIndex--;
-  let nextIndex = index + 1;
-  while (nextIndex < tokens.length && tokens[nextIndex].insideTag) nextIndex++;
-  const previous = previousIndex >= 0 ? tokens[previousIndex] : undefined;
-  const next = nextIndex < tokens.length ? tokens[nextIndex] : undefined;
+  const { previous, next } = outsideNeighbors(tokens, index);
   const previousSeparator = previous
     ? value.slice(previous.end, current.start)
     : value.slice(0, current.start);
   const nextSeparator = next ? value.slice(current.end, next.start) : value.slice(current.end);
-  const nextIsEnd = !next;
-  // A language-code word between ordinary title words and the issue/year is
-  // part of the title (for example "Oshi no Ko 121 (2023)").
+  if (
+    current.lower === "pt" &&
+    current.raw !== "PT" &&
+    /^pt$/i.test(current.raw) &&
+    !!next &&
+    /^\d{1,4}$/.test(next.lower) &&
+    !STRONG_DELIMITER.test(nextSeparator)
+  )
+    return false;
   let titleWordRun = 0;
   let walkIndex = index - 1;
   let rightBoundary = current.start;
@@ -127,6 +155,7 @@ function languageTokenRejected(
       /^\d/.test(token.lower) ||
       VOLUME_OR_CHAPTER.test(token.lower) ||
       METADATA_WORD.has(token.lower) ||
+      EDITION_WORD.has(token.lower) ||
       languageMetadataToken(token.lower)
     )
       break;
@@ -134,72 +163,61 @@ function languageTokenRejected(
     rightBoundary = token.start;
     walkIndex--;
   }
-  if (titleWordRun >= 2) return false;
-  if (
-    current.lower === "pt" &&
-    current.raw !== "PT" &&
-    /^pt$/i.test(current.raw) &&
-    !!next &&
-    /^\d{1,4}$/.test(next.lower) &&
-    !STRONG_DELIMITER.test(nextSeparator)
-  )
-    return false;
-  const nextNumeric = !!next && /^\d/.test(next.lower);
+  const afterCurrent = value.slice(current.end);
+  const issueOrYearAfter =
+    /(?:v|vol(?:ume)?|ch(?:apter)?|c)\.?\s*\d+|\d{1,4}/i.test(afterCurrent);
+  if (titleWordRun >= 2 && issueOrYearAfter) return false;
+  if (!next) return true;
   const nextVolumeOrChapter =
-    !!next && (VOLUME_OR_CHAPTER.test(next.lower) || next.lower === "vol" || next.lower === "volume" || next.lower === "chapter" || next.lower === "ch");
-  const nextIsLanguage = !!next && (BARE_LANGUAGE_CODES.has(next.lower) || /^raws?$/.test(next.lower));
+    VOLUME_OR_CHAPTER.test(next.lower) ||
+    ["vol", "volume", "chapter", "ch"].includes(next.lower);
+  const regionSuffix =
+    /^[A-Z]{2,5}$/.test(next.raw) &&
+    /^[A-Z]{2,3}$/.test(current.raw) &&
+    !STRONG_DELIMITER.test(nextSeparator);
+  if (regionSuffix) return true;
+  if (!previous) {
+    if (/^[A-Z]{2,3}$/.test(current.raw) && !nextVolumeOrChapter) return true;
+    if (/^\d/.test(next.lower)) return true;
+    if (STRONG_DELIMITER.test(nextSeparator)) return true;
+    if (!nextVolumeOrChapter && METADATA_WORD.has(next.lower)) return true;
+    return false;
+  }
   const previousMeta =
-    !!previous &&
-    (/^\d/.test(previous.lower) ||
-      VOLUME_OR_CHAPTER.test(previous.lower) ||
-      METADATA_WORD.has(previous.lower) ||
-      languageMetadataToken(previous.lower) ||
-      PUNCTUATION_DELIMITER.test(previousSeparator));
-  const nextMeta =
-    nextIsEnd ||
-    nextNumeric ||
-    nextIsLanguage ||
-    STRONG_DELIMITER.test(nextSeparator) ||
-    (PUNCTUATION_DELIMITER.test(nextSeparator) && !nextVolumeOrChapter) ||
-    (!nextVolumeOrChapter && METADATA_WORD.has(next?.lower ?? ""));
-  return previousMeta || nextMeta;
+    /^\d/.test(previous.lower) ||
+    VOLUME_OR_CHAPTER.test(previous.lower) ||
+    METADATA_WORD.has(previous.lower) ||
+    EDITION_WORD.has(previous.lower) ||
+    languageMetadataToken(previous.lower) ||
+    PUNCTUATION_DELIMITER.test(previousSeparator);
+  if (previousMeta) return true;
+  if (/^\d/.test(next.lower)) return true;
+  if (languageMetadataToken(next.lower)) return true;
+  if (STRONG_DELIMITER.test(nextSeparator)) return true;
+  if (PUNCTUATION_DELIMITER.test(nextSeparator) && !nextVolumeOrChapter) return true;
+  if (!nextVolumeOrChapter && METADATA_WORD.has(next.lower)) return true;
+  return false;
 }
-function rawTokenAcceptedAsTitle(
-  value: string,
-  tokens: LanguageToken[],
-  index: number,
-): boolean {
+function rawTokenRejected(value: string, tokens: LanguageToken[], index: number): boolean {
   const current = tokens[index];
-  let previousIndex = index - 1;
-  while (previousIndex >= 0 && tokens[previousIndex].insideTag) previousIndex--;
-  let nextIndex = index + 1;
-  while (nextIndex < tokens.length && tokens[nextIndex].insideTag) nextIndex++;
-  const previous = previousIndex >= 0 ? tokens[previousIndex] : undefined;
-  const next = nextIndex < tokens.length ? tokens[nextIndex] : undefined;
+  const { previous, next } = outsideNeighbors(tokens, index);
   const previousSeparator = previous
     ? value.slice(previous.end, current.start)
     : value.slice(0, current.start);
-  const nextSeparator = next ? value.slice(current.end, next.start) : value.slice(current.end);
-  if (!next) return false;
   const titleStart =
     !previous ||
     (["the", "a", "an"].includes(previous.lower) &&
       !PUNCTUATION_DELIMITER.test(previousSeparator.replace(/_/g, "")));
-  if (!titleStart) return false;
-  if (STRONG_DELIMITER.test(nextSeparator)) return false;
-  const nextIsTitleWord =
-    !/^\d/.test(next.lower) &&
-    !METADATA_WORD.has(next.lower) &&
-    !BARE_LANGUAGE_CODES.has(next.lower) &&
-    !/^raws?$/.test(next.lower);
-  if (!nextIsTitleWord) return false;
-  if (previous && ["the", "a", "an"].includes(previous.lower)) return true;
-  const later = value.slice(next.end);
-  if (/(?:v|vol|volume|ch|chapter|c)\.?\d+|\d{1,4}/i.test(later)) return true;
-  const words = tokens.slice(index).filter((token) => /^[A-Za-z]+$/.test(token.raw));
-  return words.length >= 2 && words.every((token) => token.raw === token.raw.toUpperCase());
+  if (!titleStart) return true;
+  if (!next) return true;
+  const nextSeparator = value.slice(current.end, next.start);
+  if (STRONG_DELIMITER.test(nextSeparator)) return true;
+  if (/^\d/.test(next.lower)) return true;
+  if (/^v\d+$/i.test(next.lower)) return true;
+  if (METADATA_WORD.has(next.lower)) return true;
+  if (languageMetadataToken(next.lower)) return true;
+  return false;
 }
-
 export function normalizeListing(value: string) {
   return value
     .replace(/\u00e2\u20ac\u201c/g, "–")
@@ -219,6 +237,19 @@ export function stripLeadingTags(value: string) {
     .trim();
 }
 
+export function untagTitleName(title: Title, value: string) {
+  const match = value.match(
+    /^\s*(?:\[([^\]]{1,100})\]|【([^】]{1,100})】)\s*/,
+  );
+  if (!match) return;
+  const content = (match[1] ?? match[2] ?? "").trim();
+  if (!content) return;
+  const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
+  if (!aliases.includes(normalize(content))) return;
+  const rest = value.slice(match[0].length).trimStart();
+  return rest ? content + " " + rest : content;
+}
+
 function wrongLanguageSegment(value: string) {
   if (WRONG_LANGUAGE.test(value)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
@@ -228,10 +259,10 @@ function wrongLanguageSegment(value: string) {
     const current = tokens[index];
     if (current.insideTag) continue;
     if (current.lower === "raw" || current.lower === "raws") {
-      if (!rawTokenAcceptedAsTitle(stripped, tokens, index)) return true;
+      if (rawTokenRejected(stripped, tokens, index)) return true;
       continue;
     }
-    if (BARE_LANGUAGE_CODES.has(current.lower) && languageTokenRejected(stripped, tokens, index))
+    if (LANGUAGE_CODES.has(current.lower) && languageTokenRejected(stripped, tokens, index))
       return true;
   }
   return false;
@@ -240,7 +271,12 @@ function wrongLanguageSegment(value: string) {
 export function wrongLanguage(value: string) {
   const segments = value.split(/[\\/]+/).filter((segment) => segment.length > 0);
   if (segments.length <= 1) return wrongLanguageSegment(value);
-  return segments.some((segment) => wrongLanguageSegment(segment));
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    if (index < segments.length - 1 && PATH_PREFIX_TAG.test(segment.trim())) return true;
+    if (wrongLanguageSegment(segment)) return true;
+  }
+  return false;
 }
 
 export function isMangaNonComic(value: string) {
@@ -441,7 +477,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );
-  const tokens = value
+  const tokens = (untagTitleName(t, value) ?? value)
     .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
     .replace(/_/g, " ")
     .replace(/\s+/g, " ")
@@ -467,7 +503,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
           index++;
           continue;
         }
-        if (/^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by)$/i.test(bare)) {
+        if (/^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by|digital|scan|scanlation)$/i.test(bare)) {
           index++;
           continue;
         }
@@ -559,7 +595,8 @@ export function parseMangaFile(t: Title, file: unknown): ParsedMangaFile | undef
 
 // Parse an exact standalone release title (not a range/inferred pack title).
 export function parseMangaRelease(t: Title, raw: string): ParsedMangaFile | undefined {
-  const name = stripLeadingTags(raw);
+  const normalized = normalizeListing(raw);
+  const name = untagTitleName(t, normalized) ?? stripLeadingTags(raw);
   if (!name) return;
   return mangaFileLabel(t, name, name);
 }

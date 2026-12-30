@@ -786,7 +786,7 @@ export function wholeMangaEdition(
     if (!canonical) return;
     const isArchive = /\.(?:cbz|cbr|zip|rar|7z|pdf|epub)$/i.test(canonical);
     const leaf = canonical.split("/").at(-1) ?? canonical;
-    if (wrongLanguage(leaf)) return;
+    if (wrongLanguage(canonical)) return;
     const fileSplit = editionSplit(t, leaf);
     if (!fileSplit) {
       if (isArchive) return;

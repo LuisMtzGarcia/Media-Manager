@@ -104,6 +104,122 @@ test("whole edition rejects leading non-English tags before stripping", () => {
   );
 });
 
+test("whole edition rejects RAW path-prefixed files", () => {
+  assert.equal(
+    wholeMangaEdition(title, {
+      ...master,
+      files: master.files?.map((file) => "RAW/" + file),
+    }),
+    undefined,
+  );
+});
+
+test("Manga file parser skips digital tag before volume marker", () => {
+  const oshi: Title = {
+    id: "manga:oshi-no-ko",
+    name: "Oshi no Ko",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  assert.deepEqual(parseMangaFile(oshi, "Oshi no Ko (Digital) v01.cbz"), {
+    kind: "volume",
+    number: 1,
+    canonical: "Oshi no Ko (Digital) v01.cbz",
+  });
+});
+
+test("bracketed title release is accepted as English in selection", () => {
+  const oshi: Title = {
+    id: "manga:oshi-no-ko",
+    name: "Oshi no Ko",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const hit: Hit = {
+    provider: "nyaa",
+    ref: "/view/9904",
+    name: "[Oshi no Ko] v01 (2023) (Digital)",
+    infoHash: "c".repeat(40),
+    seeds: 5,
+    issuer: "Yen Press",
+    language: "en",
+    files: ["[Oshi no Ko] v01 (2023) (Digital).cbz"],
+  };
+  const target: Target = {
+    data: oshi,
+    season: 1,
+    units: [1],
+    mangaCollection: true,
+    editions: [
+      {
+        id: "oshi-v1",
+        format: "volume",
+        language: "en",
+        quality: 80,
+        volume: 1,
+        start: 1,
+        end: 10,
+        released: "2024-01-01",
+      },
+    ],
+  };
+  const [verdict] = decide(target, [hit]);
+  assert.notEqual(verdict.outcome, "reject");
+  assert.ok(!verdict.reasons.includes("different title"));
+  assert.deepEqual(verdict.units, [1]);
+  const offer = bookOffer(target, hit, verdict);
+  assert.ok(offer);
+  assert.equal(offer.plan.volume?.number, 1);
+  assert.equal(offer.plan.volume?.edition, "oshi-v1");
+});
+
+test("whole edition accepts Raw Hero edition tags while rejecting raw group names", () => {
+  const rawHero: Title = {
+    id: "manga:raw-hero",
+    name: "Raw Hero",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 3,
+    volumeCount: 3,
+    publication: { through: 3, finished: true, source: "test" },
+  };
+  const releaseFiles = [1, 2, 3].map(
+    (volume) =>
+      `Raw Hero [Full] v0${volume} (2023) (Digital) (Yen Press).cbz`,
+  );
+  for (const name of [
+    "Raw Hero [Full] v01-v03 (Complete)",
+    "Raw Hero Complete Edition v01-v03 (Complete)",
+  ]) {
+    const edition = wholeMangaEdition(rawHero, {
+      provider: "nyaa",
+      name,
+      infoHash: "f".repeat(40),
+      seeds: 5,
+      language: "en",
+      files: releaseFiles,
+    });
+    assert.ok(edition, name);
+    assert.equal(edition.volumes, 3);
+  }
+  assert.equal(
+    wholeMangaEdition(rawHero, {
+      provider: "nyaa",
+      name: "Raw Rillant v01-v03 (Complete)",
+      infoHash: "e".repeat(40),
+      seeds: 5,
+      language: "en",
+      files: releaseFiles,
+    }),
+    undefined,
+  );
+});
+
 test("finished manga whole edition is selected without a chapter map and ranks Master before Tokyopop", () => {
   const verdicts = decide(target, [partial, academy, movie, tokyopop, master]);
   const masterVerdict = verdicts.find((entry) => entry.hit === master);

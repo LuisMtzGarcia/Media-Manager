@@ -6,6 +6,7 @@ import {
   packChapters,
   parseMangaFile,
   parseMangaRelease,
+  untagTitleName,
   wrongLanguage,
 } from "./book-feed-match";
 import {
@@ -643,13 +644,18 @@ function comicComicsHeading(
 }
 function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verdict {
   const { data: t, season, units } = target;
-  const name = h.name
+  const cleanedName = h.name
     .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
     .replace(/[–—−]/g, "-")
     .replace(/[._]/g, " ")
-    .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "")
     .trim();
+  const name =
+    untagTitleName(t, cleanedName) ??
+    cleanedName
+      .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "")
+      .replace(/^(?:\s*【[^】]{1,100}】\s*)+/, "")
+      .trim();
   const aliases = [t.name, ...t.aliases].map(normalize).filter(Boolean);
   const reasons: string[] = [];
   let reject = false;

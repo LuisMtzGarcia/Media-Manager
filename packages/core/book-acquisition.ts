@@ -29,6 +29,7 @@ import {
   nyaaMixedPack,
   packChapters,
   parseMangaFile,
+  untagTitleName,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -426,7 +427,9 @@ function matchesTitle(target: Target, name: string) {
   // Known weekly anthologies never carry the series title. Acceptance is
   // deferred to exact chapter-file evidence for the requested units.
   if (target.data.kind === "manga" && isMangaAnthology(name)) return true;
-  const cleaned = cleanReleaseName(name);
+  const tagged =
+    target.data.kind === "manga" ? untagTitleName(target.data, name) : undefined;
+  const cleaned = cleanReleaseName(tagged ?? name);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
     .map(normalize)
@@ -434,7 +437,7 @@ function matchesTitle(target: Target, name: string) {
     .sort((a, b) => b.length - a.length);
   if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
-    if (bareMangaChapter(target, name)) return true;
+    if (bareMangaChapter(target, tagged ?? name)) return true;
     const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
@@ -1150,9 +1153,7 @@ export function bookOffer(
   if (
     target.data.kind === "manga" &&
     ((release.language !== undefined && release.language !== "en") ||
-      /(?:\(|\[)[^)\]]*\b(?:japanese|jpn|jp|ja|raws?|spanish|french|german|italian|portuguese|russian|chinese|korean|kr|ko|cn|zh)\b[^)\]]*(?:\)|\])/i.test(
-        release.name,
-      ))
+      wrongLanguage(release.name))
   )
     return;
   if (
