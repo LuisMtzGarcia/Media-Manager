@@ -94,9 +94,17 @@ export function setbackCause(code: string, detail?: string): SetbackCause {
   }
 }
 
+function stripControlCharacters(value: string): string {
+  let out = "";
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    out += code <= 0x1f || code === 0x7f ? " " : char;
+  }
+  return out;
+}
+
 export function displayTitle(value: string): string {
-  const plain = String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+  const plain = stripControlCharacters(String(value ?? ""))
     .replace(/\s+/g, " ")
     .trim();
   if (!plain) return "Untitled";
@@ -104,8 +112,7 @@ export function displayTitle(value: string): string {
 }
 
 function plainText(value: string, limit: number): string {
-  const plain = String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+  const plain = stripControlCharacters(String(value ?? ""))
     .replace(/\s+/g, " ")
     .trim();
   return plain.length > limit ? plain.slice(0, limit - 1).trimEnd() + "…" : plain;

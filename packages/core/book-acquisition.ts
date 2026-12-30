@@ -225,11 +225,11 @@ async function comicPackBook(
         page.bytes;
     }
   }
-  const escape = (value: string) =>
+  const escapeXml = (value: string) =>
     value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   files["ComicInfo.xml"] = strToU8(
     "<ComicInfo><Series>" +
-      escape(title.name) +
+      escapeXml(title.name) +
       "</Series><Number>" +
       number +
       "</Number><Year>" +
