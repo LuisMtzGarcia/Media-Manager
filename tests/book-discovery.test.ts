@@ -2331,8 +2331,8 @@ test("anthology gap discovery stays within strict Nyaa daily and shared budget c
       publication: { through: 143, finished: false, source: "mangabaka" },
     };
     for (const { options, cap } of [
-      { options: { budgetAfter: 4 }, cap: 4 },
-      { options: { sharedBudget: 3 }, cap: 3 },
+      { options: { budgetAfter: 6 }, cap: 6 },
+      { options: { sharedBudget: 5 }, cap: 5 },
     ]) {
       const requests: string[] = [];
       const mock = fakeDiscoveryState(options);

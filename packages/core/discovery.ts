@@ -833,16 +833,23 @@ export class Discovery {
         : queries(queryTarget);
     const anthologyNames: string[] =
       kind === "manga" && target.data.finished !== true ? mangaAnthologyQueries() : [];
-    // Keep the exact title lookup first, then enqueue weekly anthology lookups
-    // before secondary title/number variants so tight daily budgets still reach
-    // older missing chapter gaps.
+    const unitBase =
+      kind === "manga"
+        ? new Set(mangaUnitQueries(queryTarget))
+        : new Set<string>();
+    const titleBase = kind === "manga" ? baseNames.filter((q) => !unitBase.has(q)) : baseNames;
+    const unitNames = kind === "manga" ? baseNames.filter((q) => unitBase.has(q)) : [];
+    // Exact title and unit/chapter queries must get their own search slots before
+    // shared anthology lookups; otherwise a tight fair-share budget can be spent
+    // entirely on anthology calls and starve a single chapter request.
     const names =
       kind === "manga"
         ? [
             ...new Set([
-              ...(baseNames.length ? [baseNames[0]] : []),
+              ...(titleBase.length ? [titleBase[0]] : []),
+              ...unitNames,
               ...anthologyNames,
-              ...baseNames.slice(1),
+              ...titleBase.slice(1),
             ]),
           ]
         : baseNames;
@@ -1002,8 +1009,8 @@ export class Discovery {
           : Math.max(0, baseListingLimit - unitListingLimit);
         const searchedThisPass = new Set<number>();
         let generalSucceeded = false;
-        // Exact title lookup stays first, then gap-needed anthology lookups,
-        // then the remaining title/unit variants within the same bounded caps.
+        // Exact title and unit queries stay first, then gap-needed anthology
+        // lookups, then remaining variants within the same bounded caps.
         const listingNames = names;
         if (!seededListings) {
           let generalListingCount = 0;
