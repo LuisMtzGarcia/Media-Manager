@@ -6,6 +6,7 @@ import {
   extractComicContentPages,
   inspectComicContent,
 } from "../packages/core/comic-content";
+import { volumeMarkers } from "../packages/core/volume-marker";
 
 const title: Title = {
   id: "comic:y-the-last-man-2002",
@@ -596,6 +597,152 @@ test("hyphen, underscore, dot and leading-zero volume labels refuse like volume 
     );
     assert.equal(packWrongYear.ok, false, `pack wrong year ${label}`);
   }
+});
+
+test("volume markers handle arbitrary punctuation separators and fail closed", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const separators = [
+    "",
+    " ",
+    ";",
+    ":",
+    ",",
+    ".",
+    "_",
+    "-",
+    "\u2013",
+    "\u2014",
+    "\u2011",
+    "\u2012",
+    "\u2015",
+    "\u2212",
+    "\uFF0D",
+    "\uFF0C",
+    "\uFF1B",
+    "\u3001",
+    "[",
+    "]",
+    "(",
+    ")",
+    "{",
+    "}",
+    "/",
+    "\\",
+    "|",
+    " ; [ . ] ",
+    " -- # ",
+    " _ . ",
+  ];
+  const archiveSeparators = separators.filter(
+    (separator) => !separator.includes("/") && !separator.includes("\\"),
+  );
+  for (const word of ["volume", "vol", "book", "v", "VOLUME", "Book"]) {
+    for (const separator of separators) {
+      assert.equal(
+        volumeMarkers(`${word}${separator}001`)[0]?.value,
+        1,
+        `parser ${word}${separator}001`,
+      );
+      for (const connector of ["no", "no.", "number", "#"]) {
+        assert.equal(
+          volumeMarkers(`${word}${separator}${connector}${separator}01`)[0]?.value,
+          1,
+          `parser ${word}${separator}${connector}${separator}01`,
+        );
+      }
+    }
+  }
+  const labels = new Set<string>();
+  for (const word of ["volume", "vol", "book", "v"]) {
+    for (const separator of archiveSeparators) {
+      labels.add(`${word}${separator}1`);
+      labels.add(`${word}${separator}001`);
+    }
+  }
+  for (const separator of archiveSeparators) {
+    for (const word of ["volume", "v"]) {
+      for (const connector of ["no", "no.", "number", "#"]) {
+        labels.add(`${word}${separator}${connector}${separator}1`);
+      }
+    }
+  }
+  for (const separator of [";", "[", "\u2011"]) {
+    labels.add(`VOLUME${separator}1`);
+    labels.add(`Book${separator}No.${separator}01`);
+  }
+  labels.add("VOLUME NUMBER 1");
+  labels.add("Book No. 01");
+  for (const label of labels) {
+    const wrongSeries = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 4)),
+      }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(wrongSeries.ok, false, `single wrong series ${label}`);
+    const wrongYear = await inspectComicContent(
+      pack({ [`Run/Darth Vader ${label} (2014).cbz`]: zip(pages("bad", 4)) }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(wrongYear.ok, false, `single wrong year ${label}`);
+    const packWrongSeries = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 4)),
+        "Run/Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+      }),
+      vader,
+      { units: [1, 2] },
+    );
+    assert.equal(packWrongSeries.ok, false, `pack wrong series ${label}`);
+    const packWrongYear = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader ${label} (2014).cbz`]: zip(pages("bad", 4)),
+        "Run/Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+      }),
+      vader,
+      { units: [1, 2] },
+    );
+    assert.equal(packWrongYear.ok, false, `pack wrong year ${label}`);
+  }
+  for (const separator of archiveSeparators) {
+    for (const connector of ["", "no", "number", "#"]) {
+      const label = (number: number) =>
+        `volume${separator}${connector ? connector + separator : ""}${number}`;
+      const wrongSeries = await inspectComicContent(
+        pack({
+          [`Run/Darth Vader Dark Lord of the Sith ${label(1)}.cbz`]: zip(pages("bad1", 15)),
+          [`Run/Darth Vader Dark Lord of the Sith ${label(2)}.cbz`]: zip(pages("bad2", 15)),
+        }),
+        vader,
+        { units: [1, 2] },
+      );
+      assert.equal(wrongSeries.ok, false, `set wrong series ${label(1)}`);
+      const wrongYear = await inspectComicContent(
+        pack({
+          [`Run/Darth Vader ${label(1)} (2014).cbz`]: zip(pages("bad1", 15)),
+          [`Run/Darth Vader ${label(2)} (2014).cbz`]: zip(pages("bad2", 15)),
+        }),
+        vader,
+        { units: [1, 2] },
+      );
+      assert.equal(wrongYear.ok, false, `set wrong year ${label(1)}`);
+    }
+  }
+  const accepted = await inspectComicContent(
+    pack({ "Darth Vader v1 (2017).cbz": zip(pages("good", 4)) }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(accepted.ok, true, accepted.reason);
 });
 
 test("wrong-series or wrong-year volume sets are refused as editions", async () => {

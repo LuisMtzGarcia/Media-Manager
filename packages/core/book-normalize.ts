@@ -16,7 +16,7 @@ import {
   type ImageScanEntry,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
-import { maskVolumeMarkers, volumeMarkers } from "./volume-marker";
+import { hasVolumeToken, maskVolumeMarkers, volumeMarkers } from "./volume-marker";
 
 type Page = {
   parent: string;
@@ -124,7 +124,7 @@ function validEntryPart(part: string, benign: boolean) {
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
     !part.endsWith(" ") &&
-    !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
+    !/[\p{Cc}\p{Cf}\\/]/u.test(part) &&
     !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
   );
 }
@@ -456,7 +456,9 @@ function collectLabelNumbers(
     const value = Number(raw);
     if (Number.isSafeInteger(value) && value > 0) set.add(value);
   };
-  for (const marker of volumeMarkers(text)) add(volume, String(marker.value));
+  const volumeMarkersFound = volumeMarkers(text);
+  for (const marker of volumeMarkersFound) add(volume, String(marker.value));
+  if (!volumeMarkersFound.length && hasVolumeToken(text)) volume.add(0);
   const masked = maskVolumeMarkers(text);
   for (const match of masked.matchAll(
     /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu,

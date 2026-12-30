@@ -16,6 +16,7 @@ import {
   type ImageScanEntry,
 } from "./books";
 import {
+  hasVolumeToken,
   maskVolumeMarkers,
   volumeMarker,
   volumeMarkers,
@@ -72,7 +73,7 @@ function validPart(part: string, benign: boolean) {
     part !== ".." &&
     (!part.startsWith(".") || benign) &&
     (benign || (!part.startsWith(" ") && !part.endsWith(".") && !part.endsWith(" "))) &&
-    !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
+    !/[\p{Cc}\p{Cf}\\/]/u.test(part) &&
     (benign || !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))
   );
 }
@@ -561,6 +562,8 @@ function parseIssueFromText(name: string): number | undefined {
   }
   const volume = volumeMarker(text);
   if (volume) return volume.kind === "v" ? volume.value : undefined;
+  // A malformed volume marker must not fall through to trailing issue parsing.
+  if (hasVolumeToken(text)) return undefined;
   // Trailing or standalone short number, excluding years and release years.
   const candidates = [...masked.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
     .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
@@ -1083,6 +1086,12 @@ export async function inspectComicContent(
       }
       if (candidate.path) {
         const namedIssue = parseIssueNumber(candidate.path);
+        const leaf = stripExt(leafSegment(candidate.path));
+        if (
+          namedIssue === undefined &&
+          (volumeMarker(leaf) !== undefined || hasVolumeToken(leaf))
+        )
+          return reject("wrong issue", "single");
         if (namedIssue === undefined && parseVolumeNumber(candidate.path) !== undefined)
           return reject("wrong issue", "single");
         if (namedIssue !== undefined && namedIssue !== wanted[0])
@@ -1181,7 +1190,7 @@ export async function inspectComicContent(
     const issueRange = parseIssueRange(leaf);
     const marker = volumeMarker(leaf);
     const compactV = marker?.kind === "v";
-    const volumeLabel = !!marker && !compactV;
+    const volumeLabel = (!!marker && !compactV) || (!marker && hasVolumeToken(leaf));
     const hasExplicitIssue = EXPLICIT_ISSUE_RE.test(maskVolumeMarkers(leaf));
     const editionCandidate =
       wholeRun ||

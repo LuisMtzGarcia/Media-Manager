@@ -8,7 +8,10 @@ export type VolumeMarker = {
 };
 
 const VOLUME_MARKER_SOURCE =
-  "(?<![\\p{L}\\p{N}])(volume|vol|book|v)(?:[\\s._\\-\\u2013\\u2014,#()]*)(?:no\\.?[\\s._\\-\\u2013\\u2014,#()]*)?0*(\\d{1,4})(?![\\p{L}\\p{N}])";
+  "(?<![\\p{L}\\p{N}])(volume|vol|book|v)(?:[^\\p{L}\\p{N}]*)(?:(?:no\\.?(?![\\p{L}])|number(?![\\p{L}])|#)(?:[^\\p{L}\\p{N}]*)?)?0*(\\d{1,4})(?![\\p{L}\\p{N}])";
+
+const VOLUME_TOKEN_SOURCE =
+  "(?<![\\p{L}\\p{N}])(?:volume|vol|book|v)(?:[^\\p{L}\\p{N}]*)(?:(?:no\\.?(?![\\p{L}])|number(?![\\p{L}])|#)(?:[^\\p{L}\\p{N}]*)?)?(?=\\d)";
 
 export function volumeMarkers(text: string): VolumeMarker[] {
   const markers: VolumeMarker[] = [];
@@ -26,6 +29,10 @@ export function volumeMarkers(text: string): VolumeMarker[] {
     });
   }
   return markers;
+}
+
+export function hasVolumeToken(text: string): boolean {
+  return new RegExp(VOLUME_TOKEN_SOURCE, "iu").test(text);
 }
 
 export function volumeMarker(text: string): VolumeMarker | undefined {

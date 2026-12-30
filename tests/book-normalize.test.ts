@@ -235,6 +235,101 @@ test("normalizeBook recognizes every volume-label spelling for volume validation
   }
 });
 
+test("normalizeBook handles arbitrary punctuation volume separators", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const separators = [
+    "",
+    " ",
+    ";",
+    ":",
+    ",",
+    ".",
+    "_",
+    "-",
+    "\u2013",
+    "\u2014",
+    "\u2011",
+    "\u2012",
+    "\u2015",
+    "\u2212",
+    "\uFF0D",
+    "\uFF0C",
+    "\uFF1B",
+    "\u3001",
+    "[",
+    "]",
+    "(",
+    ")",
+    "{",
+    "}",
+    "/",
+    "\\",
+    "|",
+    " ; [ . ] ",
+    " -- # ",
+    " _ . ",
+  ];
+  const archiveSeparators = separators.filter(
+    (separator) => !separator.includes("/") && !separator.includes("\\"),
+  );
+  const wrong = new Set<string>();
+  const right = new Set<string>();
+  for (const word of ["volume", "vol", "book", "v"]) {
+    for (const separator of archiveSeparators) {
+      wrong.add(`${word}${separator}2`);
+      wrong.add(`${word}${separator}002`);
+      right.add(`${word}${separator}1`);
+      right.add(`${word}${separator}001`);
+    }
+  }
+  for (const separator of archiveSeparators) {
+    for (const word of ["volume", "v"]) {
+      for (const connector of ["no", "no.", "number", "#"]) {
+        wrong.add(`${word}${separator}${connector}${separator}2`);
+        right.add(`${word}${separator}${connector}${separator}1`);
+      }
+    }
+  }
+  for (const separator of [";", "[", "\u2011"]) {
+    wrong.add(`VOLUME${separator}2`);
+    wrong.add(`Book${separator}No.${separator}02`);
+    right.add(`VOLUME${separator}1`);
+    right.add(`Book${separator}No.${separator}01`);
+  }
+  wrong.add("VOLUME NUMBER 2");
+  wrong.add("Book No. 02");
+  right.add("VOLUME NUMBER 1");
+  right.add("Book No. 01");
+  for (const label of wrong) {
+    await assert.rejects(
+      normalizeBook(source(label), vader, 1, true),
+      /BAD_METADATA/,
+      `wrong volume ${label}`,
+    );
+  }
+  for (const label of right) {
+    const normalized = await normalizeBook(source(label), vader, 1, true);
+    assert.equal((await inspectBook(normalized)).pages, 4, `right volume ${label}`);
+  }
+});
+
 test("orders nested natural page names numerically and accepts generic page names", async () => {
   const pages = [await jpeg("#111111"), await jpeg("#222222"), await jpeg("#333333")];
   const base = "Absolute Batman 025";
