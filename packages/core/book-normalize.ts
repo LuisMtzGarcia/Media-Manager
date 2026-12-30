@@ -393,11 +393,12 @@ function existingMetadata(
   // An ongoing comic's later issues carry a cover year after the series year.
   // A missing Year is filled from the approved plan; a present wrong year is rejected.
   const coverYear = info.Year;
+  const status = titleBookStatus(title);
   const yearMatches =
     !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
-      (titleBookStatus(title) === "ongoing"
+      (status === "ongoing" || status === "finished"
         ? coverYear > title.year
         : coverYear === title.year + 1));
   const numberMatches = allowUnusableNumber

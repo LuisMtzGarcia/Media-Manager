@@ -313,7 +313,7 @@ test("wrong series with matching or neutral year never beats exact series", asyn
   const civilWrongYear = await inspectComicContent(
     pack({
       "Run/Civil War II #001.cbz": zip(pages("bad", 30)),
-      "Run/Civil War 001 (2016).cbz": zip(pages("good", 4)),
+      "Run/Civil War 001 (2005).cbz": zip(pages("good", 4)),
     }),
     civil,
     { units: [1] },
@@ -343,7 +343,7 @@ test("wrong series with matching or neutral year never beats exact series", asyn
   const zombieWrongYear = await inspectComicContent(
     pack({
       "Run/Marvel Zombies Destroy! #005.cbz": zip(pages("bad", 30)),
-      "Run/Marvel Zombies 005 (2016).cbz": zip(pages("good", 4)),
+      "Run/Marvel Zombies 005 (2004).cbz": zip(pages("good", 4)),
     }),
     zombie,
     { units: [5] },
@@ -362,7 +362,7 @@ test("explicit markers do not break wrong-year or yearless ties", async () => {
   };
   const wrongYears = await inspectComicContent(
     pack({
-      "Hawkeye #001 (2016).cbz": zip(pages("bad", 30)),
+      "Hawkeye #001 (2011).cbz": zip(pages("bad", 30)),
       "Hawkeye 001 (1999).cbz": zip(pages("good", 4)),
     }),
     hawkeye,
@@ -447,7 +447,7 @@ test("shorter derivative series never replaces exact series with wrong year", as
     const report = await inspectComicContent(
       pack({
         [`Run/${wrong}`]: zip(pages("bad", 30)),
-        "Run/Civil War 001 (2016).cbz": zip(pages("good", 4)),
+        "Run/Civil War 001 (2005).cbz": zip(pages("good", 4)),
       }),
       civil,
       { units: [1] },
@@ -466,7 +466,7 @@ test("shorter derivative series never replaces exact series with wrong year", as
   const zombieReport = await inspectComicContent(
     pack({
       "Run/Marvel #005 (2005).cbz": zip(pages("bad", 30)),
-      "Run/Marvel Zombies 005 (2016).cbz": zip(pages("good", 4)),
+      "Run/Marvel Zombies 005 (2004).cbz": zip(pages("good", 4)),
     }),
     zombie,
     { units: [5] },
@@ -1363,7 +1363,7 @@ test("strict series equality and run conflicts refuse another work or run", asyn
   const hawkeye: Title = { id: "comic:hawkeye", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true };
   const wrongYear = zip({
     ...pages("p", 4),
-    "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>1</Number><Year>2016</Year><PageCount>4</PageCount></ComicInfo>"),
+    "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>1</Number><Year>2011</Year><PageCount>4</PageCount></ComicInfo>"),
   });
   assert.equal((await inspectComicContent(wrongYear, hawkeye, { units: [1] })).ok, false);
   const wrongVolume = zip({
@@ -1375,8 +1375,8 @@ test("strict series equality and run conflicts refuse another work or run", asyn
     ...pages("p", 4),
     "ComicInfo.xml": strToU8("<ComicInfo><Series>Hawkeye</Series><Number>2</Number><Year>2016</Year><PageCount>4</PageCount></ComicInfo>"),
   });
-  // Wrong stated year is rejected consistently for every issue number.
-  assert.equal((await inspectComicContent(laterIssue, hawkeye, { units: [2] })).ok, false);
+  // A consistent later cover year is accepted for a long-running finished series.
+  assert.equal((await inspectComicContent(laterIssue, hawkeye, { units: [2] })).ok, true);
 });
 
 test("Scans folder, Scans filename, side folders and nested zip names are accepted", async () => {
@@ -1580,7 +1580,7 @@ test("single wrong-year issues are refused", async () => {
     finished: true,
   };
   const wrongYear = await inspectComicContent(
-    pack({ "Run/Hawkeye (2016) #5.cbz": zip(pages("p", 4)) }),
+    pack({ "Run/Hawkeye (2011) #5.cbz": zip(pages("p", 4)) }),
     hawkeye,
     { units: [5] },
   );
@@ -1597,7 +1597,7 @@ test("single wrong-year issues are refused", async () => {
     pack({
       "Run/Civil War #5.cbz": zip({
         ...pages("p", 4),
-        "ComicInfo.xml": info("Civil War", 5, 4, 2015),
+        "ComicInfo.xml": info("Civil War", 5, 4, 2005),
       }),
     }),
     civil,
@@ -1735,7 +1735,7 @@ test("unbracketed trailing filename year is enforced", async () => {
     finished: true,
   };
   const wrongYear = await inspectComicContent(
-    pack({ "Run/Hawkeye #001 2016.cbz": zip(pages("p", 4)) }),
+    pack({ "Run/Hawkeye #001 2011.cbz": zip(pages("p", 4)) }),
     hawkeye,
     { units: [1] },
   );
@@ -1866,7 +1866,7 @@ test("parent folder and ComicInfo year conflicts are rejected", async () => {
     finished: true,
   };
   const folderYear = await inspectComicContent(
-    pack({ "Civil War (2016)/001.cbz": zip(pages("p", 4)) }),
+    pack({ "Civil War (2005)/001.cbz": zip(pages("p", 4)) }),
     civil,
     { units: [1] },
   );
@@ -2189,7 +2189,7 @@ test("flat root pages require exact series and year proof", async () => {
     },
     {
       title: { id: "comic:hawkeye-2012", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true },
-      pageName: "Hawkeye 001 (2016)",
+      pageName: "Hawkeye 001 (2011)",
     },
   ];
   for (const item of cases) {
@@ -2652,4 +2652,214 @@ test("collected-edition titles match their series part and allow earlier series 
   const ordinary: Title = { id: "comic:monsters-strict", name: "Monsters", year: 2020, kind: "comic", aliases: [], finished: true, released: 4 };
   const monsters = mk("Monsters Unleashed", 2020, 2020, 60, 1);
   assert.equal((await inspectComicContent(monsters, ordinary, { units: [1] })).ok, false);
+});
+
+test("long-running finished series accept consistent later cover years and reject mismatch", async () => {
+  const wicked: Title = {
+    id: "comic:wicked-divine-2014",
+    name: "The Wicked + The Divine",
+    year: 2014,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const withYear = (series: string, number: number, year: number) =>
+    zip({
+      ...pages("p", 4),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>${series}</Series><Number>${number}</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
+      ),
+    });
+  const accepted = await inspectComicContent(
+    pack({
+      "The Wicked + The Divine 023 (2017).cbz": withYear(
+        "The Wicked + The Divine",
+        23,
+        2017,
+      ),
+    }),
+    wicked,
+    { units: [23] },
+  );
+  assert.equal(accepted.ok, true, accepted.reason);
+  const mismatch = await inspectComicContent(
+    pack({
+      "The Wicked + The Divine 023 (2017).cbz": withYear(
+        "The Wicked + The Divine",
+        23,
+        2018,
+      ),
+    }),
+    wicked,
+    { units: [23] },
+  );
+  assert.equal(mismatch.ok, false);
+  const doomsday: Title = {
+    id: "comic:doomsday-clock-2017",
+    name: "Doomsday Clock",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const doomsdayReport = await inspectComicContent(
+    pack({
+      "Doomsday Clock 012 (2019).cbz": withYear("Doomsday Clock", 12, 2019),
+    }),
+    doomsday,
+    { units: [12] },
+  );
+  assert.equal(doomsdayReport.ok, true, doomsdayReport.reason);
+});
+
+test("volume label after series with explicit issue is issue 1 while volume-only stays refused", async () => {
+  const xmen: Title = {
+    id: "comic:x-men-1991",
+    name: "X-Men",
+    year: 1991,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const issue = (number: number, year: number) =>
+    zip({
+      ...pages("p", 4),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>X-Men</Series><Number>${number}</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
+      ),
+    });
+  const accepted = await inspectComicContent(
+    pack({ "X-Men Vol. 1 #001 (1991).cbz": issue(1, 1991) }),
+    xmen,
+    { units: [1] },
+  );
+  assert.equal(accepted.ok, true, accepted.reason);
+  const packAccepted = await inspectComicContent(
+    pack({
+      "X-Men Vol. 1 #001 (1991).cbz": issue(1, 1991),
+      "X-Men #002 (1992).cbz": issue(2, 1992),
+    }),
+    xmen,
+    { units: [1, 2] },
+  );
+  assert.equal(packAccepted.ok, true, packAccepted.reason);
+  assert.equal(packAccepted.mode, "issues");
+  const volumeOnly = await inspectComicContent(
+    pack({ "X-Men v01.cbz": zip(pages("p", 30)) }),
+    xmen,
+    { units: [1] },
+  );
+  assert.equal(volumeOnly.ok, false);
+});
+
+test("range files enforce exact series and year proof", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongYear = await inspectComicContent(
+    pack({
+      "Saga #001-006 (2001).cbz": zip({
+        ...pages("p", 100),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Saga</Series><Number>1</Number><Year>2001</Year><PageCount>100</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    saga,
+    { units: [1, 2, 3, 4, 5, 6] },
+  );
+  assert.equal(wrongYear.ok, false);
+  assert.match(wrongYear.reason ?? "", /wrong issue/);
+  const xmen: Title = {
+    id: "comic:x-men-2004",
+    name: "X-Men",
+    year: 2004,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongSeries = await inspectComicContent(
+    pack({ "Immortal X-Men #001-006 (2022).cbz": zip(pages("p", 100)) }),
+    xmen,
+    { units: [1, 2, 3, 4, 5, 6] },
+  );
+  assert.equal(wrongSeries.ok, false);
+  assert.match(wrongSeries.reason ?? "", /different work/);
+});
+
+test("folder page names establishing another series or conflicting year are refused", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 20; page++)
+    wrongPages[
+      `Saga #001 (2012)/Nightwing ${String(page).padStart(3, "0")}.jpg`
+    ] = strToU8("p" + page);
+  const wrongSeries = await inspectComicContent(zip(wrongPages), saga, {
+    units: [1],
+  });
+  assert.equal(wrongSeries.ok, false);
+  assert.match(wrongSeries.reason ?? "", /different work/);
+  const wrongYear: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    wrongYear[
+      `Saga #001 (2012)/Saga ${String(page).padStart(3, "0")} (2016).jpg`
+    ] = strToU8("p" + page);
+  const yearReport = await inspectComicContent(zip(wrongYear), saga, {
+    units: [1],
+  });
+  assert.equal(yearReport.ok, false);
+  assert.match(yearReport.reason ?? "", /wrong issue/);
+});
+
+test("flat named root pages require an explicit matching year", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const [title, label] of [
+    [civil, "Civil War 001"],
+    [hawkeye, "Hawkeye 001"],
+  ] as const) {
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= 4; page++)
+      files[`${label} - ${String(page).padStart(3, "0")}.jpg`] = strToU8(
+        "p" + page,
+      );
+    const report = await inspectComicContent(zip(files), title, {
+      units: [1],
+    });
+    assert.equal(report.ok, false, label);
+  }
+  const dated: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    dated[`Civil War 001 (2006) - ${String(page).padStart(3, "0")}.jpg`] =
+      strToU8("p" + page);
+  assert.equal(
+    (await inspectComicContent(zip(dated), civil, { units: [1] })).ok,
+    true,
+  );
 });
