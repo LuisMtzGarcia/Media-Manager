@@ -974,12 +974,12 @@ test("two live streams for one session are both closed on revoke and a fifth is 
         new Promise((_, reject) => setTimeout(() => reject(Error("streams did not close")), 3000)),
       ]);
       const other = await pair(port, state, "Phone 2");
-      const streams = [0, 1, 2, 3, 4].map(() => openStream(port, other.cookie));
-      await waitFor(() => streams.slice(0, 4).every((s) => s.events.join("").includes("event: ready")));
+      const streams = [0, 1, 2, 3].map(() => openStream(port, other.cookie));
+      await waitFor(() => streams.every((s) => s.events.join("").includes("event: ready")));
+      const fifth = openStream(port, other.cookie);
       await new Promise((resolve) => setTimeout(resolve, 200));
-      const fifth = streams[4]!;
       assert.ok(fifth.events.join("").includes("event: ready") === false);
-      for (const stream of streams) stream.close();
+      for (const stream of [...streams, fifth]) stream.close();
     } finally {
       await server.close();
       rmSync(runtimeDir, { recursive: true, force: true });
