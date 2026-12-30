@@ -729,8 +729,9 @@ class MemoryDB {
     }
     if (
       low.startsWith(
-        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3",
-      )
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and ",
+      ) &&
+      low.includes("s.phase<>'cancelled' where a.title=$3")
     ) {
       const [request, revision, title, season, unit] = [
         String(params[0]),
@@ -740,6 +741,12 @@ class MemoryDB {
         Number(params[4]),
       ];
       const search = this.searches.get(request);
+      const enabled =
+        !!search &&
+        (search.enabled ||
+          !this.logs.some(
+            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+          ));
       const asset = [...this.assets.values()].find(
         (row) =>
           row.title === title &&
@@ -749,9 +756,9 @@ class MemoryDB {
       );
       if (
         !search ||
+        !enabled ||
         !asset ||
         search.revision !== revision ||
-        !search.enabled ||
         search.phase === "cancelled"
       )
         return this.ok([], 0);

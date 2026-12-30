@@ -167,6 +167,11 @@ test("search reconcile treats bound as finished but blocks active imports and un
         "insert into searches(request,phase,enabled,due,expires) values($1,$2,$3,now()-interval '1 hour',case when $4 then now()-interval '1 hour' else now()+interval '30 days' end)",
         [id, opts.phase ?? "processing", opts.enabled ?? true, opts.expired ?? false],
       );
+      if (opts.enabled === false)
+        await state.pool.query(
+          "insert into search_log(request,code,detail) values($1,'ACQUISITION_DISABLED','Acquisition disabled for this request only; discovery remains active and follows are unchanged.')",
+          [id],
+        );
       const byUnit = new Map<number, string>();
       for (const a of assets) {
         const aid = crypto.randomUUID();

@@ -1307,7 +1307,7 @@ class SearchMemory {
     }
   >();
   readonly trusted = new Set<string>();
-  readonly logs: { code: string; detail: string }[] = [];
+  readonly logs: { request?: string; code: string; detail: string }[] = [];
   readonly alerts: string[] = [];
   readonly pool = {
     query: (sql: string, params: unknown[] = []) => this.query(sql, params),
@@ -1362,6 +1362,96 @@ class SearchMemory {
     if (lower.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(p[0]));
       return title ? this.ok([{ data: title }], 1) : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled'",
+      )
+    ) {
+      const request = String(p[0]);
+      const revision = Number(p[1]);
+      const key = String(p[2]);
+      const search = this.searches.get(request);
+      const enabled =
+        !!search &&
+        (search.enabled ||
+          !this.logs.some(
+            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+          ));
+      const discovery = this.discoveries.get(`${request}|${key}`);
+      return search &&
+        enabled &&
+        search.revision === revision &&
+        search.phase !== "cancelled" &&
+        search.expires.getTime() > Date.now() &&
+        discovery &&
+        !discovery.rejected &&
+        discovery.decision.outcome !== "reject"
+        ? this.ok([{ attempt: search.attempt }], 1)
+        : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "select key,release,decision,pack from discoveries where request=$1 and attempt=$2 and not rejected",
+      )
+    ) {
+      return this.ok(
+        [...this.discoveries.values()]
+          .filter(
+            (row) =>
+              row.request === String(p[0]) &&
+              row.attempt === Number(p[1]) &&
+              !row.rejected &&
+              row.decision.outcome !== "reject",
+          )
+          .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+          .map((row) => ({
+            key: row.key,
+            release: row.release,
+            decision: row.decision,
+            pack: row.pack,
+          })),
+      );
+    }
+    if (
+      lower.startsWith(
+        "select release->>'name' as name from discoveries where request=$1 and attempt=$2",
+      )
+    ) {
+      return this.ok(
+        [...this.discoveries.values()]
+          .filter(
+            (row) =>
+              row.request === String(p[0]) &&
+              row.attempt === Number(p[1]) &&
+              typeof row.release.name === "string",
+          )
+          .sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key))
+          .slice(0, 500)
+          .map((row) => ({ name: row.release.name })),
+      );
+    }
+    if (lower.startsWith("select data->>'year' as year from titles where data->>'kind'='comic'"))
+      return this.ok([], 0);
+    if (
+      lower.startsWith(
+        "select l.provider,l.name,l.series,l.year,l.ref,l.kind,l.format,l.issue,l.issue_from,l.issue_to from comic_intake_listings",
+      )
+    )
+      return this.ok([], 0);
+    if (
+      lower.startsWith(
+        "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1",
+      )
+    ) {
+      const search = this.searches.get(String(p[0]));
+      if (!search) return this.ok([], 0);
+      search.phase = "transferring";
+      search.summary = String(p[1]);
+      search.revision++;
+      search.due = new Date();
+      search.changed = new Date();
+      return this.ok([], 1);
     }
     if (lower.startsWith("select scope from manga_intents where actor=$1")) {
       const scope = this.mangaIntents.get([String(p[0]), String(p[1]), String(p[2])].join("|"));
@@ -1612,7 +1702,7 @@ class SearchMemory {
       );
     }
     if (lower.startsWith("insert into search_log")) {
-      this.logs.push({ code: String(p[1]), detail: String(p[2]) });
+      this.logs.push({ request: String(p[0]), code: String(p[1]), detail: String(p[2]) });
       return this.ok([], 1);
     }
     if (lower.startsWith("insert into search_alerts")) {
@@ -1688,7 +1778,13 @@ class SearchMemory {
         Number(p[4]),
       ];
       const search = this.searches.get(request);
-      if (!search || search.revision !== revision || !search.enabled) return this.ok([], 0);
+      const enabled =
+        !!search &&
+        (search.enabled ||
+          !this.logs.some(
+            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+          ));
+      if (!search || !enabled || search.revision !== revision) return this.ok([], 0);
       const asset = this.assets.get(`${title}|${season}|${unit}`);
       if (asset?.state !== "needs_source") return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
@@ -4623,24 +4719,17 @@ test("direct Absolute Batman 025 (2026) on the 2024 ongoing run normalizes real-
   assert.equal(offer.plan.year, 2024);
   const searched = searchFixture(absoluteTitle, release, { units: [25] });
   await searched.searches.run(searched.request);
-  assert.equal(searched.state.searches.get(searched.request)?.phase, "review");
+  assert.equal(searched.state.searches.get(searched.request)?.phase, "transferring");
+  assert.equal(searched.state.searches.get(searched.request)?.enabled, true);
   assert.match(
     searched.state.searches.get(searched.request)?.summary ?? "",
-    /Approve once with \/approve/,
+    /once automatically for this exact comic request/,
   );
   const found = [...searched.state.discoveries.values()][0];
   assert.ok(found);
+  assert.equal(found.accepted, true);
   assert.equal(found.decision.outcome, "review");
   assert.deepEqual(found.decision.units, [25]);
-  assert.match(
-    await control(
-      searched.state.pool as unknown as PoolClient,
-      "local",
-      `/approve ${searched.request} ${found.key}`,
-    ),
-    /^Approved /,
-  );
-  assert.equal(searched.state.searches.get(searched.request)?.enabled, true);
   await searched.searches.run(searched.request);
   assert.equal(searched.transfers.length, 1);
   const approvedPlan = searched.transfers[0].rule;

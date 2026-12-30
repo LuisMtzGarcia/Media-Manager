@@ -4,11 +4,13 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import timersPromises = require("node:timers/promises");
 import { strToU8, unzipSync, zipSync } from "fflate";
 import sharp from "sharp";
 import { State, digest } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
 import { Searches, type Job, type Transport } from "../packages/core/search";
+import { Discovery } from "../packages/core/discovery";
 import { Acquisition } from "../packages/core/acquire";
 import { Pipeline } from "../packages/core/worker";
 import { Storage } from "../packages/core/storage";
@@ -1152,6 +1154,333 @@ test("single issue starts, volume-less finished TPB starts, and five queued chos
       assert.equal(result.accepted[0]?.name, listingName, name);
     });
   }
+});
+
+test("Y attempt 11 after midnight with 13 waiting comic lookups auto-starts the omnibus when never disabled", async () => {
+  await withSchema(async (state) => {
+    await insertTitle(state, yTitle);
+    const request = await createRequest(state, yTitle, [1, 2, 3]);
+    await state.pool.query(
+      "update searches set enabled=false,attempt=11,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    for (let index = 0; index < 13; index++) {
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',1,now(),now()+interval '30 days')",
+        ["Waiting Lookup " + index, "waitinglookup" + index, "lookup-" + index],
+      );
+    }
+    for (const table of [
+      "discovery_shared_budget",
+      "acquisition_budget",
+      "comic_intake_budget",
+      "discovery_clock",
+      "search_cache",
+    ])
+      await state.pool.query("delete from " + table);
+    const http = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      return url.searchParams.get("feed") === "rss2"
+        ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+        : new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch;
+    const realDiscovery = new Discovery(state, http);
+    const discovery = {
+      collect: async (id: string) => {
+        await realDiscovery.fetchPage(
+          id,
+          "getcomics-rss",
+          "https://getcomics.org/?s=Y+The+Last+Man&feed=rss2",
+          () => [],
+        );
+        return {
+          hits: [listing("Y \u2013 The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/")],
+          notes: [],
+        };
+      },
+    } as unknown as ConstructorParameters<typeof Searches>[2];
+    const jobs: Job[] = [];
+    const engine = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      },
+      discovery,
+      async () => [],
+    );
+    for (let round = 0; round < 3; round++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+    }
+    assert.ok(jobs.some((job) => job.request === request), "omnibus transfer did not start");
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discoveries where request=$1 and accepted and not rejected and release->>'ref'=$2",
+        [request, "/other-comics/y-omnibus/"],
+      ),
+      1,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discovery_shared_budget where provider='getcomics:repeat' and day=current_date and used>0",
+      ),
+      1,
+    );
+  });
+});
+
+test("explicit user disable, cancel or stop never auto-starts a complete comic match", async () => {
+  for (const mode of ["disabled", "cancelled", "stopped"] as const) {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const request = await createRequest(state, yTitle, [1, 2, 3]);
+      await state.pool.query(
+        "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      if (mode === "disabled") {
+        const revision = (
+          await state.pool.query("select revision from searches where request=$1", [request])
+        ).rows[0].revision as number;
+        assert.match(
+          await state.tx((db) => control(db, "local", `/unacquire ${request.slice(0, 8)} ${revision}`)),
+          /disabled/i,
+        );
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+      } else if (mode === "cancelled") {
+        await state.pool.query("update searches set enabled=false where request=$1", [request]);
+        await state.tx((db) => control(db, "local", `/cancel ${request.slice(0, 8)}`));
+      } else {
+        await state.pool.query("update searches set enabled=false where request=$1", [request]);
+        const asset = (
+          await state.pool.query(
+            "select id from assets where title=$1 and season=1 and unit=1",
+            [yTitle.id],
+          )
+        ).rows[0].id as string;
+        await state.pool.query(
+          "insert into discoveries(request,key,release,decision,attempt,rejected,reject_source) values($1,'stopped','{}'::jsonb,'{}'::jsonb,1,true,'user')",
+          [request],
+        );
+        await state.pool.query(
+          "insert into acquisition_steps(asset,request,key,state,error) values($1,$2,'stopped','prestopped','CANCELLED')",
+          [asset, request],
+        );
+      }
+      const jobs: Job[] = [];
+      const engine = new Searches(
+        state,
+        {
+          async transfer(job) {
+            jobs.push(job);
+            return "pending";
+          },
+          async stop() {},
+        },
+        discoveryFor([
+          listing("Y \u2013 The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/"),
+        ]),
+        async () => [],
+      );
+      for (let round = 0; round < 3; round++) {
+        await state.pool.query("update searches set due=now() where request=$1", [request]);
+        await engine.run(request);
+      }
+      assert.equal(jobs.length, 0, mode + " must not start a transfer");
+      assert.equal(
+        await count(
+          state,
+          "select count(*)::int n from acquisition_steps where request=$1 and state in ('planned','downloading','checking','staging','bound')",
+          [request],
+        ),
+        0,
+        mode + " must not start a step",
+      );
+      if (mode === "cancelled") {
+        assert.equal(
+          (await state.pool.query("select phase from searches where request=$1", [request]))
+            .rows[0].phase,
+          "cancelled",
+        );
+      }
+      if (mode === "stopped") {
+        assert.match(
+          String(
+            (
+              await state.pool.query("select summary from searches where request=$1", [request])
+            ).rows[0].summary,
+          ),
+          /Staging was stopped/,
+        );
+      }
+    });
+  }
+});
+
+test("after midnight 13 comic lookups and two Y repeats all get searches oldest first", async () => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  try {
+  await withSchema(async (state) => {
+    await insertTitle(state, yTitle);
+    const older = await createRequest(state, yTitle, [1, 2, 3]);
+    const newer = await createRequest(state, yTitle, [4, 5, 6]);
+    await state.pool.query("update requests set created=now()-interval '2 hours' where id=$1", [
+      older,
+    ]);
+    await state.pool.query("update requests set created=now()-interval '1 hour' where id=$1", [
+      newer,
+    ]);
+    await state.pool.query(
+      "update searches set enabled=false,attempt=5,phase='waiting',due=now()-interval '2 hours',expires=now()+interval '30 days' where request=$1",
+      [older],
+    );
+    await state.pool.query(
+      "update searches set enabled=false,attempt=5,phase='waiting',due=now()-interval '1 hour',expires=now()+interval '30 days' where request=$1",
+      [newer],
+    );
+    const intakeIds: number[] = [];
+    for (let index = 0; index < 13; index++) {
+      const id = (
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires,created) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',1,now(),now()+interval '30 days',now()-interval '4 hours'+($4 * interval '1 second')) returning id",
+          ["Waiting Lookup " + index, "waitinglookup" + index, "lookup-" + index, index],
+        )
+      ).rows[0].id as number;
+      intakeIds.push(id);
+    }
+    for (const table of [
+      "discovery_shared_budget",
+      "acquisition_budget",
+      "comic_intake_budget",
+      "discovery_clock",
+      "search_cache",
+    ])
+      await state.pool.query("delete from " + table);
+    const fetched: string[] = [];
+    const http = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      fetched.push(url.href);
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      return url.searchParams.get("feed") === "rss2"
+        ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+        : new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch;
+    const realDiscovery = new Discovery(state, http);
+    const engine = new Searches(
+      state,
+      { async transfer() { return "pending"; }, async stop() {} },
+      realDiscovery,
+      async () => [],
+    );
+    const due = (await engine.due()).map((row) => row.request);
+    assert.deepEqual(due, [older, newer]);
+    for (const request of due) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      const before = fetched.filter((href) => !href.includes("Waiting+Lookup+")).length;
+      await engine.run(request);
+      const after = fetched.filter((href) => !href.includes("Waiting+Lookup+")).length;
+      assert.ok(after > before, "Y repeat must get a real provider search: " + request);
+    }
+    for (const request of [older, newer]) {
+      const first = (
+        await state.pool.query(
+          "select min(id) as id, count(*)::int as n from search_log where request=$1 and code='QUERY'",
+          [request],
+        )
+      ).rows[0] as { id: number | null; n: number };
+      assert.ok(first.n > 0, "missing queries for " + request);
+    }
+    const olderFirst = (
+      await state.pool.query(
+        "select min(id) as id from search_log where request=$1 and code='QUERY'",
+        [older],
+      )
+    ).rows[0].id as number;
+    const newerFirst = (
+      await state.pool.query(
+        "select min(id) as id from search_log where request=$1 and code='QUERY'",
+        [newer],
+      )
+    ).rows[0].id as number;
+    assert.ok(olderFirst < newerFirst, "oldest Y repeat must be served first");
+    for (const [index, intakeId] of intakeIds.entries()) {
+      await realDiscovery.fetchPage(
+        { comicIntake: intakeId },
+        "getcomics-rss",
+        `https://getcomics.org/?s=Waiting+Lookup+${index}&feed=rss2`,
+        () => [],
+      );
+      await state.pool.query("update comic_intakes set state='ready' where id=$1", [intakeId]);
+    }
+    assert.equal(
+      fetched.filter((href) => href.includes("s=Waiting+Lookup+")).length,
+      13,
+      "every waiting comic lookup must get a search",
+    );
+    const budgets = (
+      await state.pool.query(
+        "select provider,used from discovery_shared_budget where provider in ('getcomics','getcomics:new','getcomics:repeat') and day=current_date",
+      )
+    ).rows as { provider: string; used: number }[];
+    const total = budgets.find((row) => row.provider === "getcomics")?.used ?? 0;
+    assert.ok(total > 13 && total <= 90, "daily budget total " + total);
+    assert.ok(
+      (budgets.find((row) => row.provider === "getcomics:repeat")?.used ?? 0) <= 30,
+      "repeat pool must stay capped at one third",
+    );
+  });
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
+test("limited Nyaa search names Nyaa in the budget message", async () => {
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "mangabaka:blame-budget",
+      name: "BLAME!",
+      year: 1997,
+      kind: "manga",
+      aliases: [],
+      finished: true,
+      released: 66,
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1, 2, 3]);
+    await state.pool.query("update searches set attempt=5,phase='searching',due=now() where request=$1", [
+      request,
+    ]);
+    const discovery = {
+      collect: async (id: string) => {
+        await state.pool.query(
+          "insert into search_log(request,code,detail) values($1,'QUERY',$2)",
+          [id, ["nyaa-rss", "BLAME!", "BUDGET"].join(" \u00b7 ")],
+        );
+        return { hits: [], notes: [] };
+      },
+    } as unknown as ConstructorParameters<typeof Searches>[2];
+    const engine = new Searches(
+      state,
+      { async transfer() { return "pending"; }, async stop() {} },
+      discovery,
+      async () => [],
+    );
+    await engine.run(request);
+    const row = (
+      await state.pool.query("select phase,summary from searches where request=$1", [request])
+    ).rows[0] as { phase: string; summary: string };
+    assert.equal(row.phase, "waiting");
+    assert.match(row.summary, /Limited search: daily Nyaa search limit reached/);
+    assert.doesNotMatch(row.summary, /GetComics/);
+  });
 });
 
 test("Y: The Last Man shared search auto-starts, checks the download and stores one book path for both open requests", async () => {

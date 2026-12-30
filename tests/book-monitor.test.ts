@@ -860,8 +860,9 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled",
-      )
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and ",
+      ) &&
+      lower.includes("s.phase<>'cancelled' where a.title=$3")
     ) {
       const [request, revision, title, season, unit] = [
         String(p[0]),
@@ -871,7 +872,13 @@ class MemoryDB {
         Number(p[4]),
       ];
       const search = this.searches.get(request);
-      if (!search || search.revision !== revision || !search.enabled || search.phase === "cancelled")
+      const enabled =
+        !!search &&
+        (search.enabled ||
+          !this.searchLog.some(
+            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+          ));
+      if (!search || search.revision !== revision || !enabled || search.phase === "cancelled")
         return this.ok([], 0);
       const asset = this.asset(title, season, unit);
       if (asset?.state !== "needs_source") return this.ok([], 0);
@@ -959,7 +966,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and s.enabled",
+        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and ",
       )
     ) {
       const [request, revision, keyName, actor, kind, identity] = [
@@ -971,10 +978,16 @@ class MemoryDB {
         String(p[5]),
       ];
       const search = this.searches.get(request);
+      const enabled =
+        !!search &&
+        (search.enabled ||
+          !this.searchLog.some(
+            (row) => row.request === request && row.code === "ACQUISITION_DISABLED",
+          ));
       if (
         !search ||
         search.revision < revision ||
-        !search.enabled ||
+        !enabled ||
         search.expires.getTime() <= now.getTime() ||
         search.phase === "cancelled"
       )

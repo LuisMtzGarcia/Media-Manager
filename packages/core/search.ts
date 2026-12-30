@@ -350,6 +350,11 @@ export const VERIFIED_UNIT_SQL = `exists(
 // run discovery without acquiring anything.
 const userDisabledSql = (alias: string) =>
   `exists(select 1 from search_log l where l.request=${alias}.request and l.code='ACQUISITION_DISABLED')`;
+// One shared rule for acquisition paths: a search is usable when it is enabled
+// or was never enabled by the user (ordinary confirmed requests default to
+// enabled=false). Only an explicit user disable blocks it.
+const enabledSql = (alias: string) => `(${alias}.enabled or not ${userDisabledSql(alias)})`;
+const searchActive = (s: { enabled: boolean; disabled?: boolean }) => s.enabled || !s.disabled;
 export class Searches {
   constructor(
     readonly state: State,
@@ -363,7 +368,7 @@ export class Searches {
   async due() {
     return (
       await this.state.pool.query(
-        `select request from searches where phase in ('waiting','searching','transferring','review','processing') and (searches.enabled or not ${userDisabledSql("searches")}) and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20`,
+        `select request from searches where phase in ('waiting','searching','transferring','review','processing') and ${enabledSql("searches")} and (due<=now() or expires<=now()) and not exists(select 1 from acquisition_steps a where a.request=searches.request and a.state in ('preparing','predownloading','prestaged','prestop')) order by due limit 20`,
       )
     ).rows as { request: string }[];
   }
@@ -387,7 +392,7 @@ export class Searches {
       const rows = (
         await db.query(
           `select s.request from searches s join requests r on r.id=s.request
-           where s.phase='processing' and s.enabled and s.due<=now() and s.expires>now()
+           where s.phase='processing' and ${enabledSql("s")} and s.due<=now() and s.expires>now()
              and cardinality(array(select distinct u from unnest(r.units) u))>0
              and not exists(
                select 1 from unnest(r.units) u
@@ -403,7 +408,7 @@ export class Searches {
       let count = 0;
       for (const { request } of rows) {
         const done = await db.query(
-          "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing' and enabled",
+          `update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing' and ${enabledSql("searches")}`,
           [request],
         );
         if (done.rowCount) {
@@ -434,7 +439,7 @@ export class Searches {
       await this.state.pool.query(
         `select s.request,r.actor,s.revision,s.attempt,r.title,r.season,r.units,t.data
          from searches s join requests r on r.id=s.request join titles t on t.id=r.title
-         where s.request=$1 and s.enabled and s.phase not in ('cancelled','expired','complete') and s.expires>now()`,
+         where s.request=$1 and ${enabledSql("s")} and s.phase not in ('cancelled','expired','complete') and s.expires>now()`,
         [id],
       )
     ).rows[0] as
@@ -771,7 +776,7 @@ export class Searches {
   ) {
     return this.state.tx(async (db) => {
       const found = await db.query(
-        "select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and s.enabled and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s",
+        `select s.attempt from searches s join requests r on r.id=s.request where s.request=$1 and s.revision=$2 and s.phase<>'cancelled' and ${enabledSql("s")} and s.expires>now() and (r.auto_approve or exists(select 1 from discoveries d where d.request=s.request and d.key=$3 and not d.rejected and d.decision->>'outcome'<>'reject')) for update of s`,
         [s.request, s.revision, discoveryKey],
       );
       if (!found.rowCount) return false;
@@ -1160,15 +1165,42 @@ export class Searches {
         "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
         [s.request],
       );
-      const limits = result.rows
-        .map((row) => row.detail.split(" · ").at(-1))
-        .filter((c) =>
-          /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
-            c,
-          ),
+      const details = result.rows.map((row) => String(row.detail));
+      const limits = details
+        .map((detail) => detail.split(" · ").at(-1))
+        .filter(
+          (c): c is string =>
+            typeof c === "string" &&
+            /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
+              c,
+            ),
         );
       const uniqueLimits = [...new Set(limits)];
+      const providerName = (label: string) => {
+        const lower = label.toLowerCase();
+        if (lower.startsWith("getcomics")) return "GetComics";
+        if (lower.startsWith("nyaa")) return "Nyaa";
+        if (lower.startsWith("prowlarr")) return "Prowlarr";
+        if (lower.startsWith("archive")) return "Archive";
+        if (lower.startsWith("web")) return "Web search";
+        return "search";
+      };
       if (uniqueLimits.includes("BUDGET")) {
+        const budgetProviders = [
+          ...new Set(
+            details
+              .filter((detail) => /(?:^| · )BUDGET$/.test(detail))
+              .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
+          ),
+        ];
+        const providerLabel =
+          budgetProviders.length > 0
+            ? budgetProviders.join(" and ")
+            : s.data.kind === "comic"
+              ? "GetComics"
+              : s.data.kind === "manga" || s.data.kind.startsWith("anime")
+                ? "Nyaa"
+                : "search";
         const reset = (
           await this.state.pool.query(
             "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
@@ -1179,16 +1211,26 @@ export class Searches {
         return this.set(
           s,
           "waiting",
-          `Limited search: daily GetComics search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
+          `Limited search: daily ${providerLabel} search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
           delay,
         );
       }
+      const limitProviders = [
+        ...new Set(
+          details
+            .filter((detail) =>
+              / · (?:COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED)$/.test(detail),
+            )
+            .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
+        ),
+      ];
+      const limitProvider = limitProviders[0] ?? "search";
       const reason = uniqueLimits.includes("COOLDOWN") || uniqueLimits.includes("RATE_LIMIT")
-        ? "GetComics asked us to wait before more requests. "
+        ? limitProvider + " asked us to wait before more requests. "
         : uniqueLimits.includes("ACCESS_REQUIRED")
-          ? "GetComics blocked access temporarily. "
+          ? limitProvider + " blocked access temporarily. "
           : uniqueLimits.includes("LAYOUT_CHANGED")
-            ? "GetComics page format changed and the provider is paused. "
+            ? limitProvider + " page format changed and the provider is paused. "
             : uniqueLimits.length
               ? "Limited search (" + uniqueLimits.join(", ") + "). "
               : "No viable match. ";
@@ -1453,7 +1495,7 @@ export class Searches {
     const revoked = !!s.revoked;
     const confidentComplete =
       !!offer?.plan.complete && !revoked && s.phase !== "cancelled" && !s.expired;
-    if ((s.auto_approve || confidentComplete) && s.enabled && s.phase !== "cancelled" && !s.expired && prompt) {
+    if ((s.auto_approve || confidentComplete) && searchActive(s) && s.phase !== "cancelled" && !s.expired && prompt) {
       if (s.data.kind === "comic" && !chosenListings.length && selectedFit && !selectedFit.autoSafe) {
         autoNote = "Automatic approval skipped: another run of this series may exist. ";
       } else if (chosenListings.length) {
@@ -1545,7 +1587,7 @@ export class Searches {
     if (oneTimeSelection) {
       const planned = await this.state.tx(async (db) => {
         const result = await db.query(
-          "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+          `select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and ${enabledSql("s")} and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s`,
           [s.request, s.revision, s.data.id, s.season, oneTimeSelection.unit],
         );
         if (!result.rowCount) return false;
@@ -1645,7 +1687,7 @@ export class Searches {
       return this.set(s, "searching", "Authorization changed. Rechecking sources.", 1, false);
     const job = await this.state.tx(async (db) => {
       const result = await db.query(
-        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s",
+        `select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and ${enabledSql("s")} and s.phase<>'cancelled' where a.title=$3 and a.season=$4 and a.unit=$5 and a.state='needs_source' for update of a,s`,
         [s.request, s.revision, s.data.id, s.season, unit],
       );
       if (!result.rowCount) return;
@@ -1786,7 +1828,7 @@ export class Searches {
       );
     const active = async () => {
       const row = await this.state.pool.query(
-        "select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and s.enabled and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))",
+        `select 1 from searches s join discoveries d on d.request=s.request where s.request=$1 and s.revision>=$2 and ${enabledSql("s")} and s.expires>now() and s.phase<>'cancelled' and d.key=$3 and not d.rejected and (d.accepted or exists(select 1 from trusted_sources where actor=$4 and kind=$5 and identity=$6))`,
         [s.request, s.revision, job.key, s.actor, s.data.kind, identity(h)],
       );
       return (
@@ -2084,7 +2126,7 @@ export class Searches {
         await this.state.pool.query("select phase from searches where request=$1", [s.request])
       ).rows[0]?.phase;
       if (phase === "complete") return;
-      if (!s.enabled)
+      if (!searchActive(s))
         return this.set(
           s,
           "review",
@@ -2125,7 +2167,7 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
-      if (!s.enabled && s.phase !== "processing" && s.disabled) {
+      if (!searchActive(s) && s.phase !== "processing") {
         return await this.set(
           s,
           "review",

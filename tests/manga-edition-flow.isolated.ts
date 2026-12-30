@@ -409,7 +409,34 @@ test("BLAME!-style finished manga selects Master Edition, imports six volumes, c
     qbit.packs.set("d".repeat(40), { title: rows[3].title, files: rows[3].files });
     const http = fakeNyaaHttp("BLAME!", rows);
     const request = await createRequest(state, title);
-    await enable(state, request);
+    // Live-shaped row: never-enabled search at attempt 1 after a spent
+    // GetComics day, 13 waiting comic lookups and only 5 Nyaa queries used.
+    await state.pool.query(
+      "update searches set enabled=false,attempt=1,phase='review',due=now()+interval '1 hour',expires=now()+interval '30 days',summary='Limited search: daily GetComics search limit reached.' where request=$1",
+      [request],
+    );
+    for (let index = 0; index < 13; index++) {
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',0,now(),now()+interval '30 days')",
+        ["Waiting Comic " + index, "waitingcomic" + index, "waiting-" + index],
+      );
+    }
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('getcomics',current_date,90) on conflict(provider,day) do update set used=90",
+    );
+    await state.pool.query(
+      "insert into discovery_shared_budget(provider,day,used) values('nyaa',current_date,5) on conflict(provider,day) do update set used=5",
+    );
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", `/retry ${request.slice(0, 8)}`),
+      /Search queued again/,
+    );
+    const queued = (
+      await state.pool.query("select enabled,phase,attempt from searches where request=$1", [request])
+    ).rows[0] as { enabled: boolean; phase: string; attempt: number };
+    assert.equal(queued.enabled, false);
+    assert.equal(queued.phase, "searching");
+    assert.equal(queued.attempt, 1);
     let engine = new Searches(
       state,
       new Acquisition(state, storage, qbit.qb),
