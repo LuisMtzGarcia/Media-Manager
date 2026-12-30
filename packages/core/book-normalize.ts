@@ -538,7 +538,7 @@ function validateSourceLabels(
     raw: string,
     sets: { volume: Set<number>; chapter: Set<number>; issue: Set<number> },
   ) => {
-    const tokens = labelTokens(raw);
+    const tokens = labelTokens(replaceFormatBrackets(raw));
     const match = findTitleMatch(tokens, candidates);
     if (match) {
       const next = tokens[match.end];
