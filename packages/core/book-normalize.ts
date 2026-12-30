@@ -497,7 +497,7 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
     const remainderTokens = match ? tokens.slice(match.end) : tokens;
     const remainder = remainderTokens.join(" ");
     if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
-    if (match) {
+    if (match && remainderTokens.length > 0) {
       const first = remainderTokens[0] ?? "";
       const second = remainderTokens[1] ?? "";
       const clean =
@@ -538,7 +538,8 @@ function validateSourceLabels(
     raw: string,
     sets: { volume: Set<number>; chapter: Set<number>; issue: Set<number> },
   ) => {
-    const tokens = labelTokens(replaceFormatBrackets(raw));
+    const cleaned = replaceFormatBrackets(raw);
+    const tokens = labelTokens(cleaned);
     const match = findTitleMatch(tokens, candidates);
     if (match) {
       const next = tokens[match.end];
@@ -555,7 +556,7 @@ function validateSourceLabels(
     ) {
       throw Error("BAD_METADATA");
     }
-    collectLabelNumbers(raw, sets.volume, sets.chapter, sets.issue);
+    collectLabelNumbers(cleaned, sets.volume, sets.chapter, sets.issue);
   };
   let sourceVolume: number | undefined;
   if (leaf) {

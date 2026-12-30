@@ -557,7 +557,7 @@ function leafSegment(name: string) {
 }
 
 function parseIssueFromText(name: string): number | undefined {
-  const text = stripExt(name);
+  const text = replaceFormatBrackets(stripExt(name));
   const masked = maskVolumeMarkers(text);
   const explicit = masked.match(EXPLICIT_ISSUE_RE);
   if (explicit) {
@@ -617,7 +617,7 @@ function parseIssueRange(name: string): [number, number] | undefined {
 }
 
 function parseVolumeFromText(name: string): number | undefined {
-  const text = stripExt(name);
+  const text = replaceFormatBrackets(stripExt(name));
   const volume = volumeMarker(text);
   if (volume) return volume.value;
   const explicit = maskVolumeMarkers(text).match(EXPLICIT_ISSUE_RE);
@@ -663,9 +663,7 @@ function compactVLabel(path: string) {
   return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
 }
 
-function seriesIssueRemainder(title: Title, path: string) {
-  let leaf = stripExt(leafSegment(path));
-  leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
+function matchedSeriesPrefixEnd(title: Title, leaf: string) {
   let bestEnd = -1;
   for (const name of [title.name, ...(title.aliases ?? [])]) {
     const words = (name.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) =>
@@ -677,6 +675,13 @@ function seriesIssueRemainder(title: Title, path: string) {
     );
     if (match && match[0].length > bestEnd) bestEnd = match[0].length;
   }
+  return bestEnd;
+}
+
+function seriesIssueRemainder(title: Title, path: string) {
+  let leaf = stripExt(leafSegment(path));
+  leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
+  const bestEnd = matchedSeriesPrefixEnd(title, leaf);
   const rawRemainder = bestEnd >= 0 ? leaf.slice(bestEnd) : leaf;
   const remainder = replaceFormatBrackets(rawRemainder).replace(/^[^\p{L}\p{N}#]+/u, "");
   const clean =
@@ -692,13 +697,35 @@ function seriesIssueRemainder(title: Title, path: string) {
 }
 
 function hasVolumeLabelAfterSeries(title: Title, path: string) {
-  return hasVolumeLabelToken(seriesIssueRemainder(title, path).remainder);
+  return hasVolumeLabelToken(
+    replaceFormatBrackets(seriesIssueRemainder(title, path).remainder),
+  );
 }
 
-function candidateSeriesKey(path: string, unit: number) {
+function rootPageIssue(title: Title, names: string[]) {
+  const issues = new Set<number>();
+  for (const name of names) {
+    const cleaned = replaceFormatBrackets(
+      name.replace(/\.(?:jpe?g|png|webp)$/i, ""),
+    );
+    const remainder = seriesIssueRemainder(title, cleaned);
+    if (!remainder.matched) continue;
+    if (hasVolumeLabelAfterSeries(title, cleaned)) return "volume" as const;
+    const rest = replaceFormatBrackets(remainder.remainder);
+    const match = rest.match(/^[^\p{L}\p{N}#]*(?:#\s*)?0*(\d{1,4})(?!\d)/u);
+    if (!match) continue;
+    const value = Number(match[1]);
+    if (Number.isSafeInteger(value) && value > 0) issues.add(value);
+  }
+  if (issues.size > 1) return "ambiguous" as const;
+  return issues.size === 1 ? [...issues][0] : undefined;
+}
+
+function candidateSeriesKey(path: string, unit: number, title: Title) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
   leaf = replaceFormatBrackets(leaf);
+  const prefixEnd = matchedSeriesPrefixEnd(title, leaf);
   const masked = maskVolumeMarkers(leaf);
   const explicit = masked.match(
     new RegExp(
@@ -709,7 +736,7 @@ function candidateSeriesKey(path: string, unit: number) {
   if (explicit && explicit.index !== undefined) {
     leaf = leaf.slice(0, explicit.index);
   } else {
-    const marker = volumeMarkers(leaf)[0];
+    const marker = volumeMarkers(leaf).find((item) => item.index >= prefixEnd);
     if (marker) {
       leaf = leaf.slice(0, marker.index);
     } else {
@@ -731,16 +758,25 @@ function issueCandidateRank(
   unit: number,
   info: BookInfo | undefined,
 ) {
-  const key = candidateSeriesKey(path, unit);
+  const key = candidateSeriesKey(path, unit, title);
   const titleKeys = titleSeriesKeys(title);
   const infoProven = infoMatchesTitle(title, info) === true;
+  const keyTokens = key ? key.split(" ") : [];
+  const overlapsTitle = keyTokens.some((token) =>
+    titleKeys.some((titleKey) => titleKey.split(" ").includes(token)),
+  );
+  const exactKey = !!key && titleKeys.includes(key);
+  const shorthand = isShorthandSeriesKey(title, key);
   let seriesScore = 0;
-  if (infoProven || (key && titleKeys.includes(key))) seriesScore = 2;
+  if (exactKey || shorthand) seriesScore = 2;
+  else if (infoProven && !overlapsTitle) seriesScore = 2;
   const years = new Set<number>();
-  const leaf = stripExt(leafSegment(path));
-  for (const match of leaf.matchAll(/[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g)) {
-    const value = Number(match[1]);
-    if (Number.isSafeInteger(value)) years.add(value);
+  for (const segment of path.split("/").filter(Boolean)) {
+    const normalized = segment.normalize("NFKC");
+    for (const match of normalized.matchAll(/[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g)) {
+      const value = Number(match[1]);
+      if (Number.isSafeInteger(value)) years.add(value);
+    }
   }
   const remainder = replaceFormatBrackets(seriesIssueRemainder(title, path).remainder);
   for (const match of remainder.matchAll(
@@ -749,29 +785,30 @@ function issueCandidateRank(
     const value = Number(match[1]);
     if (Number.isSafeInteger(value)) years.add(value);
   }
-  // A year stated in the filename identifies that release's run; fall back to
-  // ComicInfo only when the filename states no year. An explicit Year wins
-  // over Volume so a conflicting Year cannot be masked by Volume.
-  if (!years.size && info) {
+  // A stated ComicInfo Year is always checked; Volume only fills a missing Year.
+  if (info) {
     const statedYear = Number(info.Year);
     const volumeYear = Number(info.Volume);
-    const value =
-      Number.isSafeInteger(statedYear) && statedYear >= 1900 && statedYear <= 2099
-        ? statedYear
-        : Number.isSafeInteger(volumeYear) && volumeYear >= 1900 && volumeYear <= 2099
-          ? volumeYear
-          : undefined;
-    if (value !== undefined) years.add(value);
+    if (Number.isSafeInteger(statedYear) && statedYear >= 1900 && statedYear <= 2099)
+      years.add(statedYear);
+    else if (
+      !years.size &&
+      Number.isSafeInteger(volumeYear) &&
+      volumeYear >= 1900 &&
+      volumeYear <= 2099
+    )
+      years.add(volumeYear);
   }
+  const acceptableYear = (year: number) =>
+    year === title.year ||
+    Math.abs(year - title.year) <= 1 ||
+    (titleBookStatus(title) !== "finished" &&
+      year > title.year &&
+      year <= title.year + 2);
   let yearScore = 1;
   if (years.size) {
-    if (years.has(title.year)) yearScore = 2;
-    else if ([...years].some((year) => Math.abs(year - title.year) <= 1)) yearScore = 1;
-    else if (
-      titleBookStatus(title) !== "finished" &&
-      [...years].every((year) => year > title.year && year <= title.year + 2)
-    )
-      yearScore = 1;
+    if ([...years].every(acceptableYear))
+      yearScore = years.has(title.year) ? 2 : 1;
     else yearScore = 0;
   }
   return { key, seriesScore, yearScore };
@@ -1180,17 +1217,28 @@ export async function inspectComicContent(
         if (rank.yearScore === 0) return reject("wrong issue", "single");
         if (remainder.matched && !remainder.clean && !remainder.empty)
           return reject("wrong issue", "single");
-      } else if (info) {
-        const rank = issueCandidateRank(title, "", wanted[0]!, info);
-        if (rank.yearScore === 0) return reject("wrong issue", "single");
+      } else {
+        if (info) {
+          const rank = issueCandidateRank(title, "", wanted[0]!, info);
+          if (rank.yearScore === 0) return reject("wrong issue", "single");
+        }
+        const rootIssue = rootPageIssue(title, candidate.imageNames);
+        if (
+          rootIssue === "volume" ||
+          rootIssue === "ambiguous" ||
+          (typeof rootIssue === "number" && rootIssue !== wanted[0])
+        )
+          return reject("wrong issue", "single");
       }
       if (candidate.path) {
-        const namedIssue = parseIssueNumber(candidate.path);
-        const leaf = stripExt(leafSegment(candidate.path));
-        if (
-          namedIssue === undefined &&
-          (volumeMarker(leaf) !== undefined || hasVolumeToken(leaf))
-        )
+        const remainder = seriesIssueRemainder(title, candidate.path);
+        const namedIssue = remainder.matched
+          ? parseIssueFromText(replaceFormatBrackets(remainder.remainder).trim())
+          : parseIssueNumber(candidate.path);
+        const leaf = replaceFormatBrackets(stripExt(leafSegment(candidate.path)));
+        const prefixEnd = matchedSeriesPrefixEnd(title, leaf);
+        const marker = volumeMarkers(leaf).find((item) => item.index >= prefixEnd);
+        if (namedIssue === undefined && (marker !== undefined || hasVolumeToken(leaf)))
           return reject("wrong issue", "single");
         if (namedIssue === undefined && parseVolumeNumber(candidate.path) !== undefined)
           return reject("wrong issue", "single");
@@ -1292,11 +1340,14 @@ export async function inspectComicContent(
     const info = candidate.info;
     const infoTitle = infoMatchesTitle(title, info);
     if (infoTitle === false) return reject("different work", "issues");
-    const leaf = stripExt(leafSegment(name));
-    const issueRange = parseIssueRange(leaf);
-    const marker = volumeMarker(leaf);
+    const rawLeaf = stripExt(leafSegment(name));
+    const leaf = replaceFormatBrackets(rawLeaf);
+    const issueRange = parseIssueRange(rawLeaf);
+    const prefixEnd = matchedSeriesPrefixEnd(title, leaf);
+    const marker = volumeMarkers(leaf).find((item) => item.index >= prefixEnd);
     const compactV = marker?.kind === "v";
-    const volumeLabel = (!!marker && !compactV) || (!marker && hasVolumeToken(leaf));
+    const volumeLabel =
+      (!!marker && !compactV) || (!marker && hasVolumeLabelAfterSeries(title, name));
     const hasExplicitIssue = EXPLICIT_ISSUE_RE.test(maskVolumeMarkers(leaf));
     const editionCandidate =
       wholeRun ||
@@ -1330,7 +1381,10 @@ export async function inspectComicContent(
       classified.push({ kind: "issue", candidate, unit: info.Number, path: candidate.path });
       continue;
     }
-    const issue = parseIssueNumber(name);
+    const remainder = seriesIssueRemainder(title, name);
+    const issue = remainder.matched
+      ? parseIssueFromText(replaceFormatBrackets(remainder.remainder).trim())
+      : parseIssueNumber(name);
     if (issue !== undefined) {
       classified.push({ kind: "issue", candidate, unit: issue, path: candidate.path });
       continue;

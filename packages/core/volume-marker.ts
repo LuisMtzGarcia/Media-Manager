@@ -68,6 +68,20 @@ function isMetadataBracket(content: string) {
   if (/^(?:19|20)\d{2}(?:\s*[-\u2013\u2014~]\s*(?:(?:19|20)?\d{2,4}))?$/.test(trimmed))
     return true;
   if (/^\d+\s*(?:of|\/)\s*\d+$/i.test(trimmed)) return true;
+  // Keep bracketed volume labels for volume guards; compact parenthetical vN
+  // is a release/variant tag.
+  if (
+    /^(?:vol(?:ume)?|book)(?:[^\p{L}\p{N}]*)(?:(?:no\.?|number|#)(?:[^\p{L}\p{N}]*)?)?0*\d{1,4}$/iu.test(
+      trimmed,
+    )
+  )
+    return false;
+  if (
+    /^v(?:[^\p{L}\p{N}]*)(?:(?:no\.?|number|#)(?:[^\p{L}\p{N}]*)?)?0*\d{1,4}$/iu.test(
+      trimmed,
+    )
+  )
+    return true;
   const words = trimmed.match(/[\p{L}\p{N}]+/gu) ?? [];
   if (!words.length) return true;
   if (
@@ -80,9 +94,19 @@ function isMetadataBracket(content: string) {
 }
 
 export function replaceFormatBrackets(text: string) {
-  return text.replace(
+  return text.normalize("NFKC").replace(
     /[\(\[\{]([^)\]\}]*)[\)\]\}]/g,
-    (_whole, content: string) => (isMetadataBracket(content) ? " " : ` ${content} `),
+    (_whole, content: string, offset: number, full: string) => {
+      const prefix = full.slice(0, offset);
+      if (
+        /^\d+$/.test(content.trim()) &&
+        /(?:volume|vol|book)(?:[^\p{L}\p{N}]*)(?:(?:no\.?|number|#)(?:[^\p{L}\p{N}]*)?)?$/iu.test(
+          prefix,
+        )
+      )
+        return ` ${content} `;
+      return isMetadataBracket(content) ? " " : ` ${content} `;
+    },
   );
 }
 

@@ -1839,6 +1839,160 @@ test("shorter token subset never counts as exact series shorthand", async () => 
   assert.equal(report.ok, false);
 });
 
+test("exact series titles containing Book are not volume labels", async () => {
+  const blueBook: Title = {
+    id: "comic:blue-book-2023",
+    name: "Blue Book",
+    year: 2023,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "Blue Book 001 (2023).cbz": zip(pages("good", 4)) }),
+    blueBook,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("parent folder and ComicInfo year conflicts are rejected", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const folderYear = await inspectComicContent(
+    pack({ "Civil War (2016)/001.cbz": zip(pages("p", 4)) }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(folderYear.ok, false);
+  const infoYear = await inspectComicContent(
+    pack({
+      "Civil War 005 (2006).cbz": zip({
+        ...pages("p", 4),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Civil War</Series><Number>5</Number><Year>2015</Year><PageCount>4</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    civil,
+    { units: [5] },
+  );
+  assert.equal(infoYear.ok, false);
+});
+
+test("parenthetical vN tag is metadata, not a volume label", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Civil War 001 (2006) (Digital) (v2) (GreenGiant).cbz": zip(pages("p", 4)),
+    }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("fullwidth metadata brackets are normalized", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "Batman \uFF082016\uFF09 001.cbz": zip(pages("p", 4)) }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("wrong filename series is rejected even with matching ComicInfo", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Uncivil War 001 (2006).cbz": zip({
+        ...pages("p", 4),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Civil War</Series><Number>1</Number><Year>2006</Year><PageCount>4</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+});
+
+test("part tags before or after issue number are accepted", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Darth Vader 001 (1 of 2) (2017).cbz",
+    "Darth Vader 001 (2017) (1 of 2).cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [`Run/${label}`]: zip(pages("good", 4)) }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+  const folder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    folder[`Darth Vader 001 (1 of 2) (2017)/${String(index).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + index,
+    );
+  const folderReport = await inspectComicContent(zip(folder), vader, { units: [1] });
+  assert.equal(folderReport.ok, true, folderReport.reason);
+});
+
+test("root-level page names enforce issue labels", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    files[`Darth Vader (Digital) 002-${String(index).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + index,
+    );
+  const report = await inspectComicContent(zip(files), vader, { units: [1] });
+  assert.equal(report.ok, false);
+});
+
 test("exact-title folders with numbered pages are valid single issues", async () => {
   const hawkeye: Title = {
     id: "comic:hawkeye-2012",
