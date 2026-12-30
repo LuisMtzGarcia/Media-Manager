@@ -453,6 +453,7 @@ const EXTRA_RE =
 const COLLECTED_RE =
   /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
 const VOLUME_RE = /\b(?:vol(?:ume)?|book|v)\.?\s*#?0*(\d{1,4})(?!\d)/i;
+const COMPACT_V_RE = /\bv\.?\s*0*(\d{1,4})(?!\d)/i;
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
 const EXPLICIT_ISSUE_FOLDER_RE =
@@ -554,6 +555,11 @@ function parseIssueFromText(name: string): number | undefined {
     const value = Number(explicit[1] ?? explicit[2]);
     if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
   }
+  const compact = text.match(COMPACT_V_RE);
+  if (compact) {
+    const value = Number(compact[1]);
+    if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
+  }
   // A volume marker without an explicit issue marker is a volume, never issue 1.
   if (VOLUME_RE.test(text)) return undefined;
   // Trailing or standalone short number, excluding years and release years.
@@ -645,7 +651,7 @@ function candidateSeriesKey(path: string, unit: number) {
   leaf = leaf.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
   const explicit = leaf.match(
     new RegExp(
-      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d))",
+      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d)|\\bv\\.?\\s*0*" + unit + "(?!\\d))",
       "i",
     ),
   );
@@ -674,7 +680,8 @@ function issueCandidateRank(
     for (const titleKey of titleKeys) {
       const titleTokens = titleKey.split(" ");
       if (
-        titleTokens.every((token) => candidateTokens.includes(token)) ||
+        candidateTokens.length > 0 &&
+        candidateTokens.length < titleTokens.length &&
         candidateTokens.every((token) => titleTokens.includes(token))
       ) {
         seriesScore = 1;
@@ -1072,6 +1079,11 @@ export async function inspectComicContent(
     if (wanted.length === 1) {
       if (info && Number.isSafeInteger(info.Number) && info.Number !== wanted[0])
         return reject("wrong issue", "single");
+      if (candidate.path && COMPACT_V_RE.test(stripExt(leafSegment(candidate.path)))) {
+        const rank = issueCandidateRank(title, candidate.path, wanted[0]!, info);
+        if (rank.yearScore === 0 || (rank.seriesScore < 2 && titleOk !== true))
+          return reject("different work", "single");
+      }
       if (candidate.path) {
         const namedIssue = parseIssueNumber(candidate.path);
         if (namedIssue === undefined && parseVolumeNumber(candidate.path) !== undefined)
@@ -1170,11 +1182,12 @@ export async function inspectComicContent(
     if (infoTitle === false) return reject("different work", "issues");
     const leaf = stripExt(leafSegment(name));
     const issueRange = parseIssueRange(leaf);
+    const compactV = COMPACT_V_RE.test(leaf);
     const editionCandidate =
       wholeRun ||
       !!issueRange ||
       COLLECTED_RE.test(leaf) ||
-      (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf));
+      (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf) && !compactV);
     const conflict = runConflict(title, info, editionCandidate);
     if (conflict) return reject(conflict, "issues");
     if (issueRange) {
@@ -1187,7 +1200,8 @@ export async function inspectComicContent(
       continue;
     }
     const collectedMarker = COLLECTED_RE.test(leaf);
-    const numberedVolume = VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf);
+    const numberedVolume =
+      VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf) && !compactV;
     if (collectedMarker || numberedVolume) {
       const volume = parseVolumeNumber(name);
       classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
@@ -1237,15 +1251,22 @@ export async function inspectComicContent(
           entry,
           ...issueCandidateRank(title, entry.path, entry.unit, entry.candidate.info),
         }));
-        const bestYear = Math.max(...ranked.map((item) => item.yearScore));
-        let pool = ranked.filter((item) => item.yearScore === bestYear);
-        const bestSeries = Math.max(...pool.map((item) => item.seriesScore));
-        pool = pool.filter((item) => item.seriesScore === bestSeries);
+        const eligible = ranked.filter(
+          (item) => item.seriesScore > 0 && item.yearScore > 0,
+        );
+        if (!eligible.length) return reject("ambiguous series for issue " + unit, "issues");
+        const bestSeries = Math.max(...eligible.map((item) => item.seriesScore));
+        let pool = eligible.filter((item) => item.seriesScore === bestSeries);
+        const bestYear = Math.max(...pool.map((item) => item.yearScore));
+        pool = pool.filter((item) => item.yearScore === bestYear);
         if (new Set(pool.map((item) => item.key)).size > 1)
           return reject("ambiguous series for issue " + unit, "issues");
+        if (pool.length > 1 && bestYear < 2)
+          return reject("ambiguous issue copy for issue " + unit, "issues");
         let candidatesPool = pool.map((item) => item.entry);
         const explicit = candidatesPool.filter((entry) =>
-          EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)),
+          EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)) ||
+          COMPACT_V_RE.test(stripExt(leafSegment(entry.path))),
         );
         if (explicit.length === 1) {
           chosen = explicit[0]!;

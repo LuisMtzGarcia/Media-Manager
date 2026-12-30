@@ -288,6 +288,151 @@ test("explicit issue markers never bypass exact series and year ranking", async 
   }
 });
 
+test("wrong series with matching or neutral year never beats exact series", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 7,
+  };
+  const civilReport = await inspectComicContent(
+    pack({
+      "Run/Civil War II #001 (2006).cbz": zip(pages("bad", 30)),
+      "Run/Civil War 001.cbz": zip(pages("good", 4)),
+    }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(civilReport.ok, true, civilReport.reason);
+  assert.equal(civilReport.candidates[0]!.path, "Run/Civil War 001.cbz");
+
+  const civilWrongYear = await inspectComicContent(
+    pack({
+      "Run/Civil War II #001.cbz": zip(pages("bad", 30)),
+      "Run/Civil War 001 (2016).cbz": zip(pages("good", 4)),
+    }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(civilWrongYear.ok, false);
+
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const zombieReport = await inspectComicContent(
+    pack({
+      "Run/Marvel Zombies Destroy! #005 (2005).cbz": zip(pages("bad", 30)),
+      "Run/Marvel Zombies 005.cbz": zip(pages("good", 4)),
+    }),
+    zombie,
+    { units: [5] },
+  );
+  assert.equal(zombieReport.ok, true, zombieReport.reason);
+  assert.equal(zombieReport.candidates[0]!.path, "Run/Marvel Zombies 005.cbz");
+
+  const zombieWrongYear = await inspectComicContent(
+    pack({
+      "Run/Marvel Zombies Destroy! #005.cbz": zip(pages("bad", 30)),
+      "Run/Marvel Zombies 005 (2016).cbz": zip(pages("good", 4)),
+    }),
+    zombie,
+    { units: [5] },
+  );
+  assert.equal(zombieWrongYear.ok, false);
+});
+
+test("explicit markers do not break wrong-year or yearless ties", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongYears = await inspectComicContent(
+    pack({
+      "Hawkeye #001 (2016).cbz": zip(pages("bad", 30)),
+      "Hawkeye 001 (1999).cbz": zip(pages("good", 4)),
+    }),
+    hawkeye,
+    { units: [1] },
+  );
+  assert.equal(wrongYears.ok, false);
+  assert.match(wrongYears.reason ?? "", /ambiguous/);
+
+  const noYears = await inspectComicContent(
+    pack({
+      "Hawkeye #001.cbz": zip(pages("bad", 30)),
+      "Hawkeye 001.cbz": zip(pages("good", 4)),
+    }),
+    hawkeye,
+    { units: [1] },
+  );
+  assert.equal(noYears.ok, false);
+  assert.match(noYears.reason ?? "", /ambiguous/);
+});
+
+test("v01 is accepted as unit 1 only with exact series and year proof", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const withInfo = await inspectComicContent(
+    pack({
+      "Darth Vader v01.cbz": zip({
+        ...pages("p", 4),
+        "ComicInfo.xml": info("Darth Vader", 1, 4, 2017),
+      }),
+    }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(withInfo.ok, true, withInfo.reason);
+  assert.equal(withInfo.candidates[0]!.path, "Darth Vader v01.cbz");
+
+  const withoutInfo = await inspectComicContent(
+    pack({ "Darth Vader v01.cbz": zip(pages("p", 4)) }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(withoutInfo.ok, true, withoutInfo.reason);
+
+  const pair = await inspectComicContent(
+    pack({
+      "Darth Vader Dark Lord of the Sith #001 (2017).cbz": zip(pages("bad", 30)),
+      "Darth Vader v01.cbz": zip(pages("good", 4)),
+    }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(pair.ok, true, pair.reason);
+  assert.equal(pair.candidates[0]!.path, "Darth Vader v01.cbz");
+
+  const wrongYear = await inspectComicContent(
+    pack({
+      "Darth Vader Dark Lord of the Sith #001 (2017).cbz": zip(pages("bad", 30)),
+      "Darth Vader v01 (2014).cbz": zip(pages("good", 4)),
+    }),
+    vader,
+    { units: [1] },
+  );
+  assert.equal(wrongYear.ok, false);
+});
+
 test("equally good candidates from different series are refused instead of picking by size", async () => {
   const civil: Title = {
     id: "comic:civil-war-ambiguous",
