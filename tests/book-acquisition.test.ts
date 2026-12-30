@@ -10,6 +10,7 @@ import sharp from "sharp";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import type { PoolClient } from "pg";
 import { normalizeBook } from "../packages/core/book-normalize";
+import { inspectComicContent } from "../packages/core/comic-content";
 import { generateBook, inspectBook } from "../packages/core/books";
 import { catalog, type Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
@@ -7406,6 +7407,44 @@ test("comic pack with an unsupported image page is refused with rule and entry i
     assert.match(logged.detail, /entry=.*005\.gif/);
   } finally {
     await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("nested CBR wrong series with matching year loses to exact series", async () => {
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const makeCbr = (count: number) =>
+    rar4(
+      Object.fromEntries(
+        Array.from({ length: count }, (_, index) => [
+          `${String(index + 1).padStart(3, "0")}.jpg`,
+          index % 2 ? pageB : pageA,
+        ]),
+      ),
+    );
+  const archive = cbz({
+    "Marvel Zombies Destroy! #005 (2005).cbr": makeCbr(30),
+    "Marvel Zombies 005.cbr": makeCbr(4),
+  });
+  const dir = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-series-")));
+  try {
+    const report = await inspectComicContent(archive, zombie, {
+      units: [5],
+      processingDir: dir,
+    });
+    assert.equal(report.ok, true, report.reason);
+    assert.equal(report.candidates[0]!.path, "Marvel Zombies 005.cbr");
+  } finally {
+    await fspModule.rm(dir, { recursive: true, force: true });
   }
 });
 

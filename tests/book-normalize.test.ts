@@ -166,6 +166,299 @@ test("unsupported image pages are refused in zip and rar while a lone odd gif is
   }
 });
 
+test("normalizeBook recognizes every volume-label spelling for volume validation", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const wrongLabels = [
+    "volume-2",
+    "vol-2",
+    "book-2",
+    "book 2",
+    "v-2",
+    "v_2",
+    "volume 2",
+    "v02",
+    "vol#2",
+    "volume#2",
+    "vol.#2",
+    "vol_#2",
+    "volume(2)",
+    "book(2)",
+    "volume_no_2",
+    "volume no. 2",
+    "volume\u20132",
+    "volume\u20142",
+    "volume,2",
+    "volume.02",
+    "vol#002",
+    "book no. 2",
+  ];
+  for (const label of wrongLabels) {
+    await assert.rejects(
+      normalizeBook(source(label), vader, 1, true),
+      /BAD_METADATA/,
+      `wrong volume ${label}`,
+    );
+  }
+  const rightLabels = [
+    "volume-1",
+    "vol-1",
+    "book-1",
+    "v-1",
+    "vol#1",
+    "volume#1",
+    "volume(1)",
+    "volume_no_1",
+    "volume no. 1",
+    "volume\u20131",
+    "volume,1",
+  ];
+  for (const label of rightLabels) {
+    const normalized = await normalizeBook(source(label), vader, 1, true);
+    assert.equal((await inspectBook(normalized)).pages, 4, `right volume ${label}`);
+  }
+});
+
+test("normalizeBook handles arbitrary punctuation volume separators", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const separators = [
+    "",
+    " ",
+    ";",
+    ":",
+    ",",
+    ".",
+    "_",
+    "-",
+    "\u2013",
+    "\u2014",
+    "\u2011",
+    "\u2012",
+    "\u2015",
+    "\u2212",
+    "\uFF0D",
+    "\uFF0C",
+    "\uFF1B",
+    "\u3001",
+    "[",
+    "]",
+    "(",
+    ")",
+    "{",
+    "}",
+    "/",
+    "\\",
+    "|",
+    " ; [ . ] ",
+    " -- # ",
+    " _ . ",
+  ];
+  const archiveSeparators = separators.filter(
+    (separator) => !/[\\/:*?"<>|]/.test(separator),
+  );
+  const wrong = new Set<string>();
+  const right = new Set<string>();
+  for (const word of ["volume", "vol", "book", "v"]) {
+    for (const separator of archiveSeparators) {
+      wrong.add(`${word}${separator}2`);
+      wrong.add(`${word}${separator}002`);
+      right.add(`${word}${separator}1`);
+      right.add(`${word}${separator}001`);
+    }
+  }
+  for (const separator of archiveSeparators) {
+    for (const word of ["volume", "v"]) {
+      for (const connector of ["no", "no.", "number", "#"]) {
+        wrong.add(`${word}${separator}${connector}${separator}2`);
+        right.add(`${word}${separator}${connector}${separator}1`);
+      }
+    }
+  }
+  for (const separator of [";", "[", "\u2011"]) {
+    wrong.add(`VOLUME${separator}2`);
+    wrong.add(`Book${separator}No.${separator}02`);
+    right.add(`VOLUME${separator}1`);
+    right.add(`Book${separator}No.${separator}01`);
+  }
+  wrong.add("VOLUME NUMBER 2");
+  wrong.add("Book No. 02");
+  right.add("VOLUME NUMBER 1");
+  right.add("Book No. 01");
+  for (const label of wrong) {
+    await assert.rejects(
+      normalizeBook(source(label), vader, 1, true),
+      /BAD_METADATA/,
+      `wrong volume ${label}`,
+    );
+  }
+  for (const label of right) {
+    const normalized = await normalizeBook(source(label), vader, 1, true);
+    assert.equal((await inspectBook(normalized)).pages, 4, `right volume ${label}`);
+  }
+});
+
+test("normalizeBook fails closed on malformed volume labels", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  for (const base of ["volume x", "volume numbered", "volume abc", "volume issue", "volume one", "volume two"]) {
+    for (const unit of [1, 2]) {
+      await assert.rejects(
+        normalizeBook(source(`${base} ${unit}`), vader, unit, true),
+        /BAD_METADATA/,
+        `${base} ${unit}`,
+      );
+    }
+  }
+  const book: Title = {
+    id: "comic:book-of-death",
+    name: "Book of Death",
+    year: 2015,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const bookNormalized = await normalizeBook(
+    cbz({ "Book of Death #1/001.jpg": page }),
+    book,
+    1,
+    true,
+  );
+  assert.equal((await inspectBook(bookNormalized)).pages, 1);
+  const volumeOne: Title = {
+    id: "comic:volume-one",
+    name: "Volume One",
+    year: 2015,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const volumeNormalized = await normalizeBook(
+    cbz({ "Volume One #1/001.jpg": page }),
+    volumeOne,
+    1,
+    true,
+  );
+  assert.equal((await inspectBook(volumeNormalized)).pages, 1);
+});
+
+test("normalizeBook fails closed on malformed v and plural volume labels", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const words = [
+    "v",
+    "vol",
+    "volume",
+    "book",
+    "vols",
+    "volumes",
+    "books",
+    "v's",
+    "vol's",
+    "volume's",
+    "book's",
+  ];
+  const suffixes = [
+    " x",
+    " abc",
+    " one",
+    ". x",
+    "-x",
+    "_x",
+    " no x",
+    " number x",
+  ];
+  for (const word of words) {
+    for (const suffix of suffixes) {
+      for (const number of [1, 2]) {
+        const label = `${word}${suffix} ${number}`;
+        for (const unit of [1, 2]) {
+          await assert.rejects(
+            normalizeBook(source(label), vader, unit, true),
+            /BAD_METADATA/,
+            `${label} unit ${unit}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test("normalizeBook rejects invalid ZIP entry punctuation", async () => {
+  const page = await jpeg("#102030");
+  for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg"]) {
+    await assert.rejects(
+      normalizeBook(cbz({ [name]: page }), absolute, 25, true),
+      /UNSAFE_(ARCHIVE|PATH)/,
+      name,
+    );
+  }
+});
+
 test("orders nested natural page names numerically and accepts generic page names", async () => {
   const pages = [await jpeg("#111111"), await jpeg("#222222"), await jpeg("#333333")];
   const base = "Absolute Batman 025";

@@ -17,6 +17,12 @@ import {
   type ImageScanEntry,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
+import {
+  hasVolumeLabelToken,
+  hasVolumeToken,
+  maskVolumeMarkers,
+  volumeMarkers,
+} from "./volume-marker";
 
 type Page = {
   parent: string;
@@ -124,7 +130,7 @@ function validEntryPart(part: string, benign: boolean) {
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
     !part.endsWith(" ") &&
-    !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
+    !/[\p{Cc}\p{Cf}\\\\/:*?"<>|]/u.test(part) &&
     !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
   );
 }
@@ -456,22 +462,50 @@ function collectLabelNumbers(
     const value = Number(raw);
     if (Number.isSafeInteger(value) && value > 0) set.add(value);
   };
-  for (const match of text.matchAll(
-    /(?<![\p{L}\p{N}])(?:volume|vol|v)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu,
-  ))
-    add(volume, match[1]);
-  for (const match of text.matchAll(
+  const volumeMarkersFound = volumeMarkers(text);
+  for (const marker of volumeMarkersFound) add(volume, String(marker.value));
+  if (!volumeMarkersFound.length && hasVolumeToken(text)) volume.add(0);
+  const masked = maskVolumeMarkers(text);
+  for (const match of masked.matchAll(
     /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?:[x.-]\d{1,4})?(?![\p{L}\p{N}])/giu,
   ))
     add(chapter, match[1]);
-  for (const match of text.matchAll(/(?<![\p{L}\p{N}])(?:issue)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu))
+  for (const match of masked.matchAll(/(?<![\p{L}\p{N}])(?:issue)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu))
     add(issue, match[1]);
-  for (const match of text.matchAll(/(?<![\p{L}\p{N}])#\s*0*(\d{1,4})(?![\p{L}\p{N}])/gu))
+  for (const match of masked.matchAll(/(?<![\p{L}\p{N}])#\s*0*(\d{1,4})(?![\p{L}\p{N}])/gu))
     add(issue, match[1]);
 }
 
 const MANGA_VOLUME_MIN_PAGES = 40;
 const MANGA_FULL_VOLUME_PAGES = 100;
+
+function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
+  const candidates = [title.name, ...(title.aliases ?? [])]
+    .map((name) => labelTokens(name))
+    .filter((tokens) => tokens.length > 0);
+  const labels = [
+    ...(pages[0].parent ? [pages[0].parent] : []),
+    ...pages
+      .filter((page) => !page.nested)
+      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
+  ];
+  for (const raw of labels) {
+    if (volumeMarkers(raw).length) continue;
+    const tokens = labelTokens(raw);
+    const match = findTitleMatch(tokens, candidates);
+    const remainderTokens = match ? tokens.slice(match.end) : tokens;
+    const remainder = remainderTokens.join(" ");
+    if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
+    if (match) {
+      const first = remainderTokens[0] ?? "";
+      const second = remainderTokens[1] ?? "";
+      const clean =
+        /^\d+$/.test(first) ||
+        (/^(?:issue|iss|ch|chapter|chap|c)$/i.test(first) && /^\d+$/.test(second));
+      if (!clean) throw Error("BAD_METADATA");
+    }
+  }
+}
 
 function validateSourceLabels(
   pages: Page[],
@@ -654,6 +688,7 @@ export async function normalizeBook(
   const mangaVolume = title.kind === "manga" && english;
   const limits = bookLimits(data.length, mangaVolume);
   const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
+  assertNoMalformedVolumeLabels(pages, title);
   let language: string | undefined;
   const volumeContext = options.collection === true || title.volumesOnly === true;
   if (xml) {
