@@ -655,6 +655,48 @@ test("normalizeBook unit evidence, count tags, cover drift, and release groups",
   assert.equal((await inspectBook(await normalizeBook(cbz(group), batman, 1, true))).pages, 4);
 });
 
+test("normalizeBook rejects wrong series with extra title words", async () => {
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const blue: Title = {
+    id: "comic:blue-2023",
+    name: "Blue",
+    year: 2023,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  await assert.rejects(
+    normalizeBook(
+      source("Blue Book 001 (2023) (Digital) (GreenGiant)"),
+      blue,
+      1,
+      true,
+    ),
+    /BAD_METADATA/,
+  );
+  const war: Title = {
+    id: "comic:war-2006",
+    name: "War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  await assert.rejects(
+    normalizeBook(source("Uncivil War 001 (2006) (Digital)"), war, 1, true),
+    /BAD_METADATA/,
+  );
+});
+
 test("normalizeBook refuses mislabeled issue numbers with metadata parentheticals", async () => {
   const vader: Title = {
     id: "comic:darth-vader-2017",
