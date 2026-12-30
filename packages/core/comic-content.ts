@@ -650,16 +650,13 @@ function titleSeriesKeys(title: Title) {
 
 function isShorthandSeriesKey(title: Title, key: string) {
   const keyTokens = key ? key.split(" ") : [];
-  return (
-    keyTokens.length > 0 &&
-    titleSeriesKeys(title).some((titleKey) => {
-      const titleTokens = titleKey.split(" ");
-      return (
-        keyTokens.length < titleTokens.length &&
-        keyTokens.every((token) => titleTokens.includes(token))
-      );
-    })
-  );
+  if (keyTokens.length !== 1) return false;
+  const token = keyTokens[0]!;
+  if (token.length > 2) return false;
+  return titleSeriesKeys(title).some((titleKey) => {
+    const titleTokens = titleKey.split(" ");
+    return titleTokens.length > 1 && titleTokens[0] === token;
+  });
 }
 
 function compactVLabel(path: string) {
@@ -740,19 +737,31 @@ function issueCandidateRank(
   let seriesScore = 0;
   if (infoProven || (key && titleKeys.includes(key))) seriesScore = 2;
   const years = new Set<number>();
-  for (const match of stripExt(leafSegment(path)).matchAll(
-    /[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g,
+  const leaf = stripExt(leafSegment(path));
+  for (const match of leaf.matchAll(/[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g)) {
+    const value = Number(match[1]);
+    if (Number.isSafeInteger(value)) years.add(value);
+  }
+  const remainder = replaceFormatBrackets(seriesIssueRemainder(title, path).remainder);
+  for (const match of remainder.matchAll(
+    /(?<![\p{L}\p{N}])((?:19|20)\d{2})(?![\p{L}\p{N}])/gu,
   )) {
     const value = Number(match[1]);
     if (Number.isSafeInteger(value)) years.add(value);
   }
   // A year stated in the filename identifies that release's run; fall back to
-  // ComicInfo only when the filename states no year.
+  // ComicInfo only when the filename states no year. An explicit Year wins
+  // over Volume so a conflicting Year cannot be masked by Volume.
   if (!years.size && info) {
-    for (const raw of [info.Volume, info.Year]) {
-      const value = Number(raw);
-      if (Number.isSafeInteger(value) && value >= 1900 && value <= 2099) years.add(value);
-    }
+    const statedYear = Number(info.Year);
+    const volumeYear = Number(info.Volume);
+    const value =
+      Number.isSafeInteger(statedYear) && statedYear >= 1900 && statedYear <= 2099
+        ? statedYear
+        : Number.isSafeInteger(volumeYear) && volumeYear >= 1900 && volumeYear <= 2099
+          ? volumeYear
+          : undefined;
+    if (value !== undefined) years.add(value);
   }
   let yearScore = 1;
   if (years.size) {

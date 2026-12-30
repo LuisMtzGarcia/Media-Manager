@@ -467,10 +467,17 @@ test("normalizeBook accepts metadata parentheticals before or after the issue nu
     "Darth Vader (c2c) #001",
     "Darth Vader (Scan) 001",
     "Darth Vader (Scan) #001",
+    "Darth Vader (Paper) 001",
+    "Darth Vader (Paper) #001",
     "Darth Vader 001 (Digital)",
     "Darth Vader #001 (Marvel)",
     "Darth Vader 001 (c2c)",
     "Darth Vader #001 (Scan)",
+    "Darth Vader 001 (Paper)",
+    "Darth Vader #001 (Paper)",
+    "Darth Vader (2012) (Steam) #001",
+    "Darth Vader (2012) (Reprint) 001",
+    "Darth Vader (2012) (1 of 2) 001",
   ];
   for (const label of labels) {
     const folder = cbz(
@@ -493,6 +500,54 @@ test("normalizeBook accepts metadata parentheticals before or after the issue nu
     );
     const fileResult = await normalizeBook(file, vader, 1, true);
     assert.equal((await inspectBook(fileResult)).pages, 4, `file ${label}`);
+  }
+});
+
+test("normalizeBook refuses mislabeled issue numbers with metadata parentheticals", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const folder = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const pageNames = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `${label}-${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  for (const tag of ["Digital", "Marvel", "c2c", "Scan", "Paper"]) {
+    for (const [label, wrongUnit] of [
+      [`Darth Vader (${tag}) 002`, 1],
+      [`Darth Vader (${tag}) 001`, 2],
+      [`Darth Vader (${tag}) #002`, 1],
+    ] as const) {
+      await assert.rejects(
+        normalizeBook(folder(label), vader, wrongUnit, true),
+        /BAD_METADATA/,
+        `folder ${label} unit ${wrongUnit}`,
+      );
+      await assert.rejects(
+        normalizeBook(pageNames(label), vader, wrongUnit, true),
+        /BAD_METADATA/,
+        `pages ${label} unit ${wrongUnit}`,
+      );
+    }
   }
 });
 

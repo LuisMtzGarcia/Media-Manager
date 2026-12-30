@@ -46,18 +46,37 @@ export function hasVolumeLabelToken(text: string): boolean {
 }
 
 const FORMAT_BRACKET_WORD_RE =
-  /\b(?:digital|scan|scans|scanned|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|original|zone|getcomics|info|comic|comics|dcp|king|son)\b/i;
+  /\b(?:digital|scan|scans|scanned|paper|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|getcomics|comic|comics|dcp|steam|reprint)\b/i;
+
+function isReleaseGroupBracket(content: string) {
+  const trimmed = content.trim();
+  if (!trimmed || /\s/.test(trimmed) || /[!?]/.test(trimmed)) return false;
+  if (/^[A-Z]{1,3}$/.test(trimmed)) return false;
+  if (/^[A-Za-z]+$/.test(trimmed)) {
+    if (/[a-z][A-Z]/.test(trimmed)) return true;
+    return /^(?:oak|danke|glorith|minutemen|lucaz|empire|shan)$/i.test(trimmed);
+  }
+  if (/^[A-Za-z0-9._-]+$/.test(trimmed) && /[A-Za-z]/.test(trimmed) && /\d/.test(trimmed))
+    return true;
+  if (/^[A-Za-z]+(?:-[A-Za-z0-9]+)+$/.test(trimmed)) return true;
+  return false;
+}
 
 function isMetadataBracket(content: string) {
   const trimmed = content.trim();
   if (!trimmed) return true;
   if (/^(?:19|20)\d{2}(?:\s*[-\u2013\u2014~]\s*(?:(?:19|20)?\d{2,4}))?$/.test(trimmed))
     return true;
+  if (/^\d+\s*(?:of|\/)\s*\d+$/i.test(trimmed)) return true;
   const words = trimmed.match(/[\p{L}\p{N}]+/gu) ?? [];
   if (!words.length) return true;
-  return words.every(
-    (word) => /^\d+$/.test(word) || FORMAT_BRACKET_WORD_RE.test(word),
-  );
+  if (
+    words.every(
+      (word) => /^\d+$/.test(word) || FORMAT_BRACKET_WORD_RE.test(word),
+    )
+  )
+    return true;
+  return isReleaseGroupBracket(trimmed);
 }
 
 export function replaceFormatBrackets(text: string) {

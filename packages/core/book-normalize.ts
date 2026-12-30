@@ -518,7 +518,7 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot
   const chapter = new Set<number>();
   const issue = new Set<number>();
   for (const raw of labels) {
-    const tokens = labelTokens(raw);
+    const tokens = labelTokens(replaceFormatBrackets(raw));
     const match = findTitleMatch(tokens, candidates);
     if (match) {
       const next = tokens[match.end];

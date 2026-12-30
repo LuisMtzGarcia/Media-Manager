@@ -1664,10 +1664,14 @@ test("metadata parentheticals before or after the issue number are accepted", as
     "Darth Vader (c2c) #001.cbz",
     "Darth Vader (Scan) 001.cbz",
     "Darth Vader (Scan) #001.cbz",
+    "Darth Vader (Paper) 001.cbz",
+    "Darth Vader (Paper) #001.cbz",
     "Darth Vader 001 (Digital).cbz",
     "Darth Vader #001 (Marvel).cbz",
     "Darth Vader 001 (c2c).cbz",
     "Darth Vader #001 (Scan).cbz",
+    "Darth Vader 001 (Paper).cbz",
+    "Darth Vader #001 (Paper).cbz",
   ];
   for (const label of labels) {
     const report = await inspectComicContent(
@@ -1677,6 +1681,162 @@ test("metadata parentheticals before or after the issue number are accepted", as
     );
     assert.equal(report.ok, true, `${label}: ${report.reason}`);
   }
+});
+
+test("flat ComicInfo Year cannot be masked by Volume", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Hawkeye</Series><Number>5</Number><Year>2016</Year><Volume>2012</Volume><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, hawkeye, { units: [5] });
+  assert.equal(report.ok, false);
+});
+
+test("bracketed title continuation is not treated as metadata", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const derivative = await inspectComicContent(
+    pack({ "Run/Civil War (Original Sin) #5 (2006).cbz": zip(pages("bad", 4)) }),
+    civil,
+    { units: [5] },
+  );
+  assert.equal(derivative.ok, false);
+  const clean = await inspectComicContent(
+    pack({ "Run/Civil War (GreenGiant) #1 (2006).cbz": zip(pages("good", 4)) }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(clean.ok, true, clean.reason);
+});
+
+test("unbracketed trailing filename year is enforced", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongYear = await inspectComicContent(
+    pack({ "Run/Hawkeye #001 2016.cbz": zip(pages("p", 4)) }),
+    hawkeye,
+    { units: [1] },
+  );
+  assert.equal(wrongYear.ok, false);
+  const ad: Title = {
+    id: "comic:2000-ad",
+    name: "2000 AD",
+    year: 1977,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const titleWithYear = await inspectComicContent(
+    pack({ "2000 AD #001.cbz": zip(pages("p", 4)) }),
+    ad,
+    { units: [1] },
+  );
+  assert.equal(titleWithYear.ok, true, titleWithYear.reason);
+});
+
+test("neutral format and release tags are metadata while title continuations stay distinct", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Hawkeye (2012) (Steam) #001.cbz",
+    "Hawkeye (2012) (Reprint) 001.cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [`Run/${label}`]: zip(pages("good", 4)) }),
+      hawkeye,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+  const packReport = await inspectComicContent(
+    pack({
+      "Hawkeye (2012) (1 of 2) 001.cbz": zip(pages("one", 4)),
+      "Hawkeye (2012) (1 of 2) 002.cbz": zip(pages("two", 4)),
+    }),
+    hawkeye,
+    { units: [1, 2] },
+  );
+  assert.equal(packReport.ok, true, packReport.reason);
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const derivative = await inspectComicContent(
+    pack({ "Run/Civil War (Web Warriors) #001 (2006).cbz": zip(pages("bad", 4)) }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(derivative.ok, false);
+});
+
+test("folders must match the exact series rather than a token subset", async () => {
+  const civilWarII: Title = {
+    id: "comic:civil-war-ii-2016",
+    name: "Civil War II",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongFolder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    wrongFolder[`Civil War/${String(index).padStart(3, "0")}.jpg`] = strToU8("p" + index);
+  const refused = await inspectComicContent(zip(wrongFolder), civilWarII, { units: [1] });
+  assert.equal(refused.ok, false);
+  const exactFolder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    exactFolder[`Civil War II/${String(index).padStart(3, "0")}.jpg`] = strToU8("p" + index);
+  const accepted = await inspectComicContent(zip(exactFolder), civilWarII, { units: [1] });
+  assert.equal(accepted.ok, true, accepted.reason);
+});
+
+test("shorter token subset never counts as exact series shorthand", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "Run/War #001 (2006).cbz": zip(pages("p", 4)) }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
 });
 
 test("exact-title folders with numbered pages are valid single issues", async () => {
