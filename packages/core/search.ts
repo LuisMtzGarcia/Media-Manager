@@ -1120,6 +1120,25 @@ export class Searches {
       return undefined;
     }
   }
+  private anthologyRetryable(s: Search) {
+    return (
+      s.data.kind === "manga" &&
+      s.data.finished !== true &&
+      sortedUnits(s.units).length > 0
+    );
+  }
+  private anthologyRetrySummary(s: Search) {
+    const needs = s.mangaPlan?.needs ?? [];
+    return (
+      "Uncovered chapters " +
+      formatMangaUnits(s.units) +
+      ": searching weekly anthology packs for missing chapters." +
+      (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
+      " See /history " +
+      s.request.slice(0, 8) +
+      "."
+    );
+  }
   private async choose(s: Search, entries: Grant[]) {
     let choices = (
       await this.state.pool.query(
@@ -1178,7 +1197,7 @@ export class Searches {
           false,
         );
       }
-      if (s.attempt <= 1) {
+      if (s.attempt <= 1 && !this.anthologyRetryable(s)) {
         const report = await this.firstSearchReport(s);
         if (report) return this.set(s, "waiting", report, 86400);
       }
@@ -1255,6 +1274,12 @@ export class Searches {
             : uniqueLimits.length
               ? "Limited search (" + uniqueLimits.join(", ") + "). "
               : "No viable match. ";
+      const gapLimits = uniqueLimits.filter((code) =>
+        ["BUDGET", "COOLDOWN", "RATE_LIMIT", "ACCESS_REQUIRED", "LAYOUT_CHANGED"].includes(code),
+      );
+      if (this.anthologyRetryable(s) && !gapLimits.length) {
+        return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+      }
       return this.set(
         s,
         "waiting",
@@ -1407,8 +1432,6 @@ export class Searches {
         ];
       });
       if (!planned.length) {
-        const needs = s.mangaPlan?.needs ?? [];
-        const missing = formatMangaUnits(s.units);
         const recent = (
           await this.state.pool.query(
             "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
@@ -1453,18 +1476,7 @@ export class Searches {
             86400,
           );
         }
-        return this.set(
-          s,
-          "searching",
-          "Uncovered chapters " +
-            missing +
-            ": searching weekly anthology packs for missing chapters." +
-            (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
-            " See /history " +
-            s.request.slice(0, 8) +
-            ".",
-          60,
-        );
+        return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
       }
       planned.sort(
         (a, b) =>

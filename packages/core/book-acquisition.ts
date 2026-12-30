@@ -686,7 +686,6 @@ function collectionPlan(
       .filter((unit) => target.units.includes(unit))
       .sort((a, b) => a - b)[0];
   if (!unit) return;
-  const multiFile = canonicalFiles.length > 1;
   if (filesPresent && canonicalFiles.length === 0) return;
   const anthology = isMangaAnthology(release.name);
   if (
@@ -721,7 +720,7 @@ function collectionPlan(
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
     infoHash: release.infoHash,
-    ...(multiFile ? { file: entry.file } : {}),
+    ...(filesPresent && entry.file ? { file: entry.file } : {}),
     english: true,
     coverage: entry.coverage,
     ...(verifiedChapter ? { complete: true } : {}),

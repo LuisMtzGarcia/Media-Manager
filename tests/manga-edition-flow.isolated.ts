@@ -19,13 +19,14 @@ import timersPromises = require("node:timers/promises");
 import test from "node:test";
 import type { PoolClient } from "pg";
 import { Acquisition } from "../packages/core/acquire";
+import { isBookPlan } from "../packages/core/book-acquisition";
 import { bookPath, generateBook, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
 import { Discovery } from "../packages/core/discovery";
 import { MANGA_EDITION_ASSET_BASE, mangaEditionAssetUnit } from "../packages/core/manga";
 import { Requests } from "../packages/core/requests";
-import { Searches } from "../packages/core/search";
+import { Searches, type Job, type Transport } from "../packages/core/search";
 import { State } from "../packages/core/state";
 import { Storage } from "../packages/core/storage";
 import type { Library } from "../packages/core/komga";
@@ -1379,3 +1380,249 @@ for (const mode of ["gap", "download-dies", "check-fails"] as const) {
     }
   });
 }
+
+type AnthologyPack = {
+  id: number;
+  title: string;
+  hash: string;
+  seeds: number;
+  files: string[];
+};
+
+function anthologyHttp(packs: AnthologyPack[]) {
+  return (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+      const q = url.searchParams.get("q") ?? "";
+      if (q === "Weekly Viz")
+        return new Response(
+          nyaaFeed(
+            packs.map((pack) => ({
+              id: pack.id,
+              title: pack.title,
+              hash: pack.hash,
+              seeds: pack.seeds,
+            })),
+          ),
+          { status: 200 },
+        );
+      return new Response(nyaaFeed([]), { status: 200 });
+    }
+    if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+    const id = Number(url.pathname.match(/^\/view\/(\d+)$/)?.[1]);
+    const pack = packs.find((entry) => entry.id === id);
+    if (!pack) return new Response("missing", { status: 404 });
+    return new Response(detailHtml(pack.files), { status: 200 });
+  }) as typeof fetch;
+}
+
+async function seedAnthologyRequest(state: State, title: Title, units: number[]) {
+  return await state.tx(async (db) => {
+    await state.put(db, title);
+    const request = (
+      await db.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,$2::int[]) returning id",
+        [title.id, units],
+      )
+    ).rows[0].id as string;
+    await db.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary) values($1,'searching',now()-interval '1 second',now()+interval '30 days',0,0,now(),'')",
+      [request],
+    );
+    await db.query(
+      "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest($2::int[]) n on conflict do nothing",
+      [title.id, units],
+    );
+    await db.query(
+      "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values('local',$1,1,'series',null,'confirmed',$2,now()) on conflict(actor,title,season) do update set scope='series',chapter=null,status='confirmed',request=$2,updated=now()",
+      [title.id, request],
+    );
+    return request;
+  });
+}
+
+async function runNow(state: State, engine: Searches, request: string) {
+  await state.pool.query("update searches set due=now() where request=$1", [request]);
+  await engine.run(request);
+}
+
+test("isolated anthology no-candidate pass keeps short retry and later week auto-starts", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const validHash = "b".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9001,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "1".repeat(40),
+      seeds: 10,
+      files: ["Other Series 121.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9002,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "2".repeat(40),
+      seeds: 9,
+      files: ["Kagurabachi 122.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9003,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 21 2026",
+      hash: "3".repeat(40),
+      seeds: 8,
+      files: ["Other Series 122.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9004,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 22 2026",
+      hash: "4".repeat(40),
+      seeds: 7,
+      files: ["Other Series 123.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9005,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 42 2026",
+      hash: validHash,
+      seeds: 1,
+      files: ["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  await runNow(state, engine, request);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  const searchingLogs = (
+    await state.pool.query(
+      "select count(*)::int as n from search_log where request=$1 and code='SEARCHING'",
+      [request],
+    )
+  ).rows[0] as { n: number };
+  assert.equal(searchingLogs.n, 1);
+  await runNow(state, engine, request);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, validHash);
+});
+
+test("isolated single-file anthology pack auto-starts with exact file in series-collection mode", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const hash = "c".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9101,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash,
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  let row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.equal(row.phase, "transferring");
+  assert.doesNotMatch(row.summary, /Automatic approval skipped/);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, hash);
+  assert.deepEqual(plan.coverage, [121]);
+  assert.equal(plan.complete, true);
+});

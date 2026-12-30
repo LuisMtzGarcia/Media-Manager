@@ -257,14 +257,24 @@ function coveredChapterUnits(target: Target, hits: Hit[]) {
   return covered;
 }
 
+const ANTHOLOGY_GAP_WINDOW = 30;
 function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   if (kind !== "manga" || target.data.finished === true) return false;
   const missing = missingUnitNumbers(target, "manga");
   if (!missing.length) return false;
   const covered = coveredChapterUnits(target, hits);
-  // Any uncovered chapter gap needs weekly pack detail inspection, including
-  // older weeks that are more than a couple of chapters behind publication.
-  return missing.some((unit) => !covered.has(unit));
+  const uncovered = missing.filter((unit) => !covered.has(unit));
+  if (!uncovered.length) return false;
+  const publication = target.data.publication;
+  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
+    const newest = publication.through;
+    // Weekly anthology packs cover recent publication weeks, not the whole
+    // back catalogue. Search them for gaps within the recent window.
+    return uncovered.some((unit) => unit <= newest && newest - unit <= ANTHOLOGY_GAP_WINDOW);
+  }
+  // Recency unknown: anthology lookups remain available after title/number
+  // searches for the remaining missing chapters.
+  return true;
 }
 
 export function archiveQueries(t: Target) {
