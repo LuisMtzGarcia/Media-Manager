@@ -379,7 +379,7 @@ async function readArchive(
     throw unsafeError("UNSAFE_ARCHIVE", "book-directory-mismatch", directory);
   if (xml && xml.parent !== "" && xml.parent !== parent)
     throw unsafeError("UNSAFE_ARCHIVE", "book-xml-folder", parent);
-  return { pages, xml: xml?.bytes };
+  return { pages, xml: xml?.bytes, hasMetronInfo: metronInfo };
 }
 
 function existingMetadata(
@@ -398,8 +398,9 @@ function existingMetadata(
     !Number.isSafeInteger(coverYear) ||
     coverYear === title.year ||
     (title.kind === "comic" &&
-      titleBookStatus(title) === "ongoing" &&
-      coverYear > title.year);
+      (titleBookStatus(title) === "ongoing"
+        ? coverYear > title.year
+        : coverYear === title.year + 1));
   const numberMatches = allowUnusableNumber
     ? !Number.isSafeInteger(info.Number) || info.Number === unit
     : info.Number === unit;
@@ -566,6 +567,7 @@ function validateSourceLabels(
   oneShot = false,
   sourceName?: string,
   volumeContext = false,
+  hasMetronInfo = false,
 ) {
   const candidates = [title.name, ...(title.aliases ?? [])]
     .map((name) => labelTokens(name))
@@ -643,6 +645,15 @@ function validateSourceLabels(
     const chapter = new Set([...archive.chapter, ...pageChapter]);
     const issue = new Set([...archive.issue, ...pageIssue]);
     if ([volume, chapter, issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
+    if (
+      sourceVolume === undefined &&
+      !hasMetronInfo &&
+      volume.size === 0 &&
+      chapter.size === 0 &&
+      issue.size === 0 &&
+      unit !== 1
+    )
+      throw Error("BAD_METADATA");
     if (volume.size === 1) {
       if (!volume.has(unit)) throw Error("BAD_METADATA");
       return;
@@ -652,6 +663,19 @@ function validateSourceLabels(
     }
     return;
   }
+  if (
+    sourceVolume === undefined &&
+    !hasMetronInfo &&
+    archive.volume.size === 0 &&
+    pageVolume.size === 0 &&
+    chapterVolume.size === 0 &&
+    archive.chapter.size === 0 &&
+    pageChapter.size === 0 &&
+    archive.issue.size === 0 &&
+    pageIssue.size === 0 &&
+    unit !== 1
+  )
+    throw Error("BAD_METADATA");
   if (sourceVolume !== undefined && sourceVolume !== unit) throw Error("BAD_METADATA");
   if ([archive.volume, archive.issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
   if (archive.volume.size === 1 && !archive.volume.has(unit)) throw Error("BAD_METADATA");
@@ -741,7 +765,7 @@ export async function normalizeBook(
   if (title.kind === "manga" && !english) throw Error("BAD_METADATA");
   const mangaVolume = title.kind === "manga" && english;
   const limits = bookLimits(data.length, mangaVolume);
-  const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
+  const { pages, xml, hasMetronInfo } = await readArchive(data, limits, 0, options.processingDir);
   assertNoMalformedVolumeLabels(pages, title);
   let language: string | undefined;
   const volumeContext = options.collection === true || title.volumesOnly === true;
@@ -763,6 +787,7 @@ export async function normalizeBook(
       options.oneShot === true,
       typeof options.sourceName === "string" ? options.sourceName : undefined,
       volumeContext,
+      hasMetronInfo,
     );
     language = title.kind === "manga" || english ? "en" : undefined;
   }

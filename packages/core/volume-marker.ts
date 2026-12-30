@@ -50,7 +50,10 @@ const FORMAT_BRACKET_WORD_RE =
 
 function isReleaseGroupBracket(content: string) {
   const trimmed = content.trim();
-  if (!trimmed || /\s/.test(trimmed) || /[!?]/.test(trimmed)) return false;
+  if (!trimmed || /[!?]/.test(trimmed)) return false;
+  if (/\s/.test(trimmed)) {
+    return /[A-Za-z0-9]+-[A-Za-z0-9]+/.test(trimmed);
+  }
   if (/^[A-Z]{1,3}$/.test(trimmed)) return false;
   if (/^[A-Za-z]+$/.test(trimmed)) {
     if (/[a-z][A-Z]/.test(trimmed)) return true;
@@ -68,6 +71,7 @@ function isMetadataBracket(content: string) {
   if (/^(?:19|20)\d{2}(?:\s*[-\u2013\u2014~]\s*(?:(?:19|20)?\d{2,4}))?$/.test(trimmed))
     return true;
   if (/^\d+\s*(?:of|\/)\s*\d+$/i.test(trimmed)) return true;
+  if (/^of\s*#?0*\d{1,4}$/i.test(trimmed)) return true;
   // Keep bracketed volume labels for volume guards; compact parenthetical vN
   // is a release/variant tag.
   if (

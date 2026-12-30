@@ -2090,6 +2090,133 @@ test("ongoing series accepts current cover year and release-group folders are ac
   assert.equal(sagaReport.ok, true, sagaReport.reason);
 });
 
+test("ongoing stated years must agree and old title year is refused", async () => {
+  const ongoing: Title = {
+    id: "comic:something-is-killing-the-children-2019",
+    name: "Something is Killing the Children",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  for (const [label, year, expected] of [
+    ["Something is Killing the Children 030 (2023).cbz", 2020, false],
+    ["Something is Killing the Children 030 (2023).cbz", 2019, false],
+    ["Something is Killing the Children 030 (2023).cbz", 2023, true],
+    ["Something is Killing the Children 030.cbz", 2019, false],
+  ] as const) {
+    const archive = zip({
+      ...pages("p", 4),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>Something is Killing the Children</Series><Number>30</Number><Year>${year}</Year><PageCount>4</PageCount></ComicInfo>`,
+      ),
+    });
+    const report = await inspectComicContent(pack({ [label]: archive }), ongoing, {
+      units: [30],
+    });
+    assert.equal(report.ok, expected, `${label} Year ${year}: ${report.reason}`);
+  }
+});
+
+test("Blue Book title does not collapse to Blue", async () => {
+  const blueBook: Title = {
+    id: "comic:blue-book-2023",
+    name: "Blue Book",
+    year: 2023,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({ "Blue 001 (2023).cbz": zip(pages("p", 4)) }),
+    blueBook,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+});
+
+test("wrong units are refused for exact-title folders and root pages", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const folder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    folder[`Hawkeye/${String(index).padStart(3, "0")}.jpg`] = strToU8("p" + index);
+  const folderWrong = await inspectComicContent(zip(folder), hawkeye, { units: [5] });
+  assert.equal(folderWrong.ok, false);
+  const root: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    root[`${String(index).padStart(3, "0")}.jpg`] = strToU8("p" + index);
+  const rootWrong = await inspectComicContent(zip(root), hawkeye, { units: [5] });
+  assert.equal(rootWrong.ok, false);
+  const rootOne = await inspectComicContent(zip(root), hawkeye, { units: [1] });
+  assert.equal(rootOne.ok, true, rootOne.reason);
+});
+
+test("of N count tags are not treated as issue numbers", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Hawkeye 001 of 5 (2012).cbz",
+    "Hawkeye 001 (of 5) (2012).cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [label]: zip(pages("p", 4)) }),
+      hawkeye,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+});
+
+test("finished comic +1 cover-year drift is consistent and release groups with spaces accepted", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const driftFiles: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    driftFiles[`Civil War 007 (2007)/${String(index).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + index,
+    );
+  driftFiles["Civil War 007 (2007)/ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Civil War</Series><Number>7</Number><Year>2007</Year><PageCount>4</PageCount></ComicInfo>",
+  );
+  const drift = await inspectComicContent(zip(driftFiles), civil, { units: [7] });
+  assert.equal(drift.ok, true, drift.reason);
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const group = await inspectComicContent(
+    pack({
+      "Batman (2016) (Digital) (Son of Ultron-Empire) 001.cbz": zip(pages("p", 4)),
+    }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(group.ok, true, group.reason);
+});
+
 test("exact-title folders with numbered pages are valid single issues", async () => {
   const hawkeye: Title = {
     id: "comic:hawkeye-2012",
