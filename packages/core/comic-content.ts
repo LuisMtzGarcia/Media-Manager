@@ -16,6 +16,7 @@ import {
   type ImageScanEntry,
 } from "./books";
 import {
+  hasVolumeLabelToken,
   hasVolumeToken,
   maskVolumeMarkers,
   volumeMarker,
@@ -73,7 +74,7 @@ function validPart(part: string, benign: boolean) {
     part !== ".." &&
     (!part.startsWith(".") || benign) &&
     (benign || (!part.startsWith(" ") && !part.endsWith(".") && !part.endsWith(" "))) &&
-    !/[\p{Cc}\p{Cf}\\/]/u.test(part) &&
+    !/[\p{Cc}\p{Cf}\\\\/:*?"<>|]/u.test(part) &&
     (benign || !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))
   );
 }
@@ -648,6 +649,24 @@ function compactVLabel(path: string) {
   return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
 }
 
+function hasVolumeLabelAfterSeries(title: Title, path: string) {
+  let leaf = stripExt(leafSegment(path));
+  leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
+  let bestEnd = -1;
+  for (const name of [title.name, ...(title.aliases ?? [])]) {
+    const words = (name.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) =>
+      word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    );
+    if (!words.length) continue;
+    const match = leaf.match(
+      new RegExp("^\\s*" + words.join("[^\\p{L}\\p{N}]+"), "iu"),
+    );
+    if (match && match[0].length > bestEnd) bestEnd = match[0].length;
+  }
+  const remainder = bestEnd >= 0 ? leaf.slice(bestEnd) : leaf;
+  return hasVolumeLabelToken(remainder);
+}
+
 function candidateSeriesKey(path: string, unit: number) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
@@ -1079,11 +1098,8 @@ export async function inspectComicContent(
     if (wanted.length === 1) {
       if (info && Number.isSafeInteger(info.Number) && info.Number !== wanted[0])
         return reject("wrong issue", "single");
-      if (candidate.path && compactVLabel(candidate.path)) {
-        const rank = issueCandidateRank(title, candidate.path, wanted[0]!, info);
-        if (rank.yearScore === 0 || (rank.seriesScore < 2 && titleOk !== true))
-          return reject("different work", "single");
-      }
+      if (candidate.path && hasVolumeLabelAfterSeries(title, candidate.path))
+        return reject("wrong issue", "single");
       if (candidate.path) {
         const namedIssue = parseIssueNumber(candidate.path);
         const leaf = stripExt(leafSegment(candidate.path));
@@ -1215,6 +1231,11 @@ export async function inspectComicContent(
       classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
       continue;
     }
+    if (hasVolumeLabelAfterSeries(title, name)) {
+      const volume = parseVolumeNumber(name);
+      classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
+      continue;
+    }
     if (info && infoTitle === true && Number.isSafeInteger(info.Number) && info.Number > 0) {
       classified.push({ kind: "issue", candidate, unit: info.Number, path: candidate.path });
       continue;
@@ -1254,16 +1275,27 @@ export async function inspectComicContent(
       let chosen: Extract<Classified, { kind: "issue" }>;
       if (list.length === 1) {
         const entry = list[0]!;
-        if (compactVLabel(entry.path)) {
-          const rank = issueCandidateRank(
-            title,
-            entry.path,
-            entry.unit,
-            entry.candidate.info,
-          );
-          if (rank.seriesScore !== 2 || rank.yearScore === 0)
-            return reject("different work", "issues");
-        }
+        const rank = issueCandidateRank(
+          title,
+          entry.path,
+          entry.unit,
+          entry.candidate.info,
+        );
+        const keyTokens = rank.key ? rank.key.split(" ") : [];
+        const shorthand =
+          keyTokens.length > 0 &&
+          titleSeriesKeys(title).some((titleKey) => {
+            const titleTokens = titleKey.split(" ");
+            return (
+              keyTokens.length < titleTokens.length &&
+              keyTokens.every((token) => titleTokens.includes(token))
+            );
+          });
+        if (
+          (rank.seriesScore !== 2 && rank.key !== "" && !shorthand) ||
+          rank.yearScore === 0
+        )
+          return reject("different work", "issues");
         chosen = entry;
       } else {
         const ranked = list.map((entry) => ({

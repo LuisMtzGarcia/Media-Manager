@@ -287,7 +287,7 @@ test("normalizeBook handles arbitrary punctuation volume separators", async () =
     " _ . ",
   ];
   const archiveSeparators = separators.filter(
-    (separator) => !separator.includes("/") && !separator.includes("\\"),
+    (separator) => !/[\\/:*?"<>|]/.test(separator),
   );
   const wrong = new Set<string>();
   const right = new Set<string>();
@@ -327,6 +327,77 @@ test("normalizeBook handles arbitrary punctuation volume separators", async () =
   for (const label of right) {
     const normalized = await normalizeBook(source(label), vader, 1, true);
     assert.equal((await inspectBook(normalized)).pages, 4, `right volume ${label}`);
+  }
+});
+
+test("normalizeBook fails closed on malformed volume labels", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  for (const base of ["volume x", "volume numbered", "volume abc", "volume issue", "volume one", "volume two"]) {
+    for (const unit of [1, 2]) {
+      await assert.rejects(
+        normalizeBook(source(`${base} ${unit}`), vader, unit, true),
+        /BAD_METADATA/,
+        `${base} ${unit}`,
+      );
+    }
+  }
+  const book: Title = {
+    id: "comic:book-of-death",
+    name: "Book of Death",
+    year: 2015,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const bookNormalized = await normalizeBook(
+    cbz({ "Book of Death #1/001.jpg": page }),
+    book,
+    1,
+    true,
+  );
+  assert.equal((await inspectBook(bookNormalized)).pages, 1);
+  const volumeOne: Title = {
+    id: "comic:volume-one",
+    name: "Volume One",
+    year: 2015,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const volumeNormalized = await normalizeBook(
+    cbz({ "Volume One #1/001.jpg": page }),
+    volumeOne,
+    1,
+    true,
+  );
+  assert.equal((await inspectBook(volumeNormalized)).pages, 1);
+});
+
+test("normalizeBook rejects invalid ZIP entry punctuation", async () => {
+  const page = await jpeg("#102030");
+  for (const name of ["p?1.jpg", "p*1.jpg", "p|1.jpg"]) {
+    await assert.rejects(
+      normalizeBook(cbz({ [name]: page }), absolute, 25, true),
+      /UNSAFE_(ARCHIVE|PATH)/,
+      name,
+    );
   }
 });
 

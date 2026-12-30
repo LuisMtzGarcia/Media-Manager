@@ -35,6 +35,15 @@ export function hasVolumeToken(text: string): boolean {
   return new RegExp(VOLUME_TOKEN_SOURCE, "iu").test(text);
 }
 
+const VOLUME_LABEL_WORD_SOURCE = "(?<![\\p{L}\\p{N}])(?:volume|vol|book)(?![\\p{L}])";
+
+export function hasVolumeLabelToken(text: string): boolean {
+  return (
+    hasVolumeToken(text) ||
+    new RegExp(VOLUME_LABEL_WORD_SOURCE, "iu").test(text)
+  );
+}
+
 export function volumeMarker(text: string): VolumeMarker | undefined {
   return volumeMarkers(text)[0];
 }

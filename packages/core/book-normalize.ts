@@ -16,7 +16,12 @@ import {
   type ImageScanEntry,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
-import { hasVolumeToken, maskVolumeMarkers, volumeMarkers } from "./volume-marker";
+import {
+  hasVolumeLabelToken,
+  hasVolumeToken,
+  maskVolumeMarkers,
+  volumeMarkers,
+} from "./volume-marker";
 
 type Page = {
   parent: string;
@@ -124,7 +129,7 @@ function validEntryPart(part: string, benign: boolean) {
     !part.startsWith(" ") &&
     !part.endsWith(".") &&
     !part.endsWith(" ") &&
-    !/[\p{Cc}\p{Cf}\\/]/u.test(part) &&
+    !/[\p{Cc}\p{Cf}\\\\/:*?"<>|]/u.test(part) &&
     !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
   );
 }
@@ -470,6 +475,25 @@ function collectLabelNumbers(
     add(issue, match[1]);
 }
 
+function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
+  const candidates = [title.name, ...(title.aliases ?? [])]
+    .map((name) => labelTokens(name))
+    .filter((tokens) => tokens.length > 0);
+  const labels = [
+    ...(pages[0].parent ? [pages[0].parent] : []),
+    ...pages
+      .filter((page) => !page.nested)
+      .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, "")),
+  ];
+  for (const raw of labels) {
+    if (volumeMarkers(raw).length) continue;
+    const tokens = labelTokens(raw);
+    const match = findTitleMatch(tokens, candidates);
+    const remainder = (match ? tokens.slice(match.end) : tokens).join(" ");
+    if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
+  }
+}
+
 function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot = false) {
   const candidates = [title.name, ...(title.aliases ?? [])]
     .map((name) => labelTokens(name))
@@ -562,6 +586,7 @@ export async function normalizeBook(
   const mangaVolume = title.kind === "manga" && english;
   const limits = bookLimits(data.length, mangaVolume);
   const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
+  assertNoMalformedVolumeLabels(pages, title);
   let language: string | undefined;
   if (xml) {
     const allowUnusableNumber =
