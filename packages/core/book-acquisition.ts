@@ -2461,20 +2461,22 @@ export class BookAcquisition {
       )
         bound.set(entry.volume, row);
     }
+    const completeDir = await this.storage.dir(["Downloads", "Complete"]);
+    const verifiedBound = new Set<number>();
+    for (const [volume, row] of bound) {
+      if (!row.source_hash || !row.source_name) throw Error("CHECKSUM");
+      const stored = row.moved_to ?? join(completeDir, row.source_name);
+      const verified = await verifiedFileHash(stored)
+        .then((hash) => hash === row.source_hash)
+        .catch(() => false);
+      if (!verified) throw Error("CHECKSUM");
+      verifiedBound.add(volume);
+    }
     if (bound.size === entries.length) {
-      const completeDir = await this.storage.dir(["Downloads", "Complete"]);
-      for (const entry of entries) {
-        const row = bound.get(entry.volume);
-        if (!row?.source_hash || !row.source_name) throw Error("CHECKSUM");
-        const stored = row.moved_to ?? join(completeDir, row.source_name);
-        const verified = await verifiedFileHash(stored)
-          .then((hash) => hash === row.source_hash)
-          .catch(() => false);
-        if (!verified) throw Error("CHECKSUM");
-      }
       await this.forgetTorrent(plan.infoHash);
       const cleanup = new Map<number, { rawHash: string; rawRelative?: string }>();
       for (const entry of entries) {
+        if (!verifiedBound.has(entry.volume)) continue;
         const wholeEvidence = (bound.get(entry.volume)?.evidence?.wholeEdition ?? null) as
           | { rawHash?: unknown; rawRelative?: unknown }
           | null;
@@ -2539,7 +2541,6 @@ export class BookAcquisition {
         releaseDiscardedVolume();
       }
     }
-    const completeDir = await this.storage.dir(["Downloads", "Complete"]);
     const incompleteDir = await this.storage.dir(["Downloads", "Incomplete"]);
     const cleanup = new Map<number, { rawHash: string; rawRelative?: string }>();
     for (const entry of pendingEntries) {
@@ -2583,6 +2584,8 @@ export class BookAcquisition {
             )
           ).rows[0] as { volume_number?: number } | undefined;
           if (source && Number(source.volume_number) === entry.volume) {
+            if ((await verifiedFileHash(join(completeDir, name))) !== result.hash)
+              throw Error("CHECKSUM");
             cleanup.set(entry.volume, {
               rawHash: originalHash,
               ...(rawRelative ? { rawRelative } : {}),
@@ -2621,6 +2624,7 @@ export class BookAcquisition {
       }
     }
     for (const entry of entries) {
+      if (!verifiedBound.has(entry.volume)) continue;
       const row = bound.get(entry.volume);
       const wholeEvidence = (row?.evidence?.wholeEdition ?? null) as
         | { rawHash?: unknown; rawRelative?: unknown }

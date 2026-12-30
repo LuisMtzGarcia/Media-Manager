@@ -1792,6 +1792,145 @@ test("missing library copy keeps recovery files and fails closed", async (t) => 
   }
 });
 
+test("partial bind preserves recovery raw when a bound stored copy is missing", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  const { root, storage } = await tempStorage();
+  const verified: string[] = [];
+  const pipeline = makePipeline(state, storage, verified);
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  try {
+    const title: Title = {
+      id: "manga:partial-ledger",
+      name: "Partial Ledger",
+      year: 2020,
+      kind: "manga",
+      aliases: [],
+      status: "finished",
+      finished: true,
+      released: 12,
+      publication: { through: 12, finished: true, source: "test" },
+    };
+    await mkdir(join(root, ...bookPath({ ...title, volumesOnly: true }, 1).parts), {
+      recursive: true,
+    });
+    const generated = await volumeFiles(title, 6);
+    const hash = "c".repeat(40);
+    const rows: EditionHit[] = [
+      {
+        id: 1201,
+        title: "Partial Ledger Master Edition (2020-2021) (Digital) (danke-Empire)",
+        hash,
+        seeds: 150,
+        files: generated.files,
+      },
+    ];
+    const qbit = fakeQbit(generated.rawByFile);
+    qbit.packs.set(hash, { title: rows[0].title, files: generated.files });
+    const http = fakeNyaaHttp("Partial Ledger", rows);
+    const request = await createRequest(state, title);
+    await enable(state, request);
+    const engine = new Searches(
+      state,
+      new Acquisition(state, storage, qbit.qb),
+      new Discovery(state, http),
+    );
+    const originalPublish = storage.publish.bind(storage);
+    let completePublishes = 0;
+    storage.publish = async (parts: string[], name: string, bytes: Buffer) => {
+      if (parts[0] === "Downloads" && parts[1] === "Complete" && name.endsWith(".cbz")) {
+        completePublishes++;
+        if (completePublishes >= 4) throw Error("PROVIDER_TIMEOUT");
+      }
+      return originalPublish(parts, name, bytes);
+    };
+    let failed = false;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      const step = (
+        await state.pool.query(
+          "select state,error from acquisition_steps where request=$1 limit 1",
+          [request],
+        )
+      ).rows[0] as { state: string; error: string | null } | undefined;
+      if (step?.error === "PROVIDER_TIMEOUT") {
+        failed = true;
+        break;
+      }
+    }
+    assert.ok(failed);
+    const partial = (
+      await state.pool.query(
+        "select unit,state from assets where title=$1 and unit>=$2 order by unit",
+        [title.id, MANGA_EDITION_ASSET_BASE],
+      )
+    ).rows as { unit: number; state: string }[];
+    assert.deepEqual(
+      partial.slice(0, 3).map((asset) => asset.state),
+      ["queued", "queued", "queued"],
+    );
+    assert.ok(partial.slice(3).every((asset) => asset.state === "needs_source"));
+    assert.equal((await readdir(join(root, "Downloads", "Complete"))).length, 3);
+    assert.equal((await readdir(join(root, "Downloads", "Incomplete"))).length, 6);
+    const volumeOneUnit = mangaEditionAssetUnit(hash, 1);
+    const sourceName = (
+      await state.pool.query(
+        "select s.source_name from sources s join assets a on a.id=s.asset where a.title=$1 and a.unit=$2",
+        [title.id, volumeOneUnit],
+      )
+    ).rows[0] as { source_name: string } | undefined;
+    assert.ok(sourceName?.source_name);
+    await rm(join(root, "Downloads", "Complete", sourceName.source_name));
+    storage.publish = originalPublish;
+    assert.match(
+      await control(state.pool as unknown as PoolClient, "local", `/retry ${request.slice(0, 8)}`),
+      /Search queued again/,
+    );
+    let failedClosed = false;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      const step = (
+        await state.pool.query(
+          "select state,error from acquisition_steps where request=$1 limit 1",
+          [request],
+        )
+      ).rows[0] as { state: string; error: string | null } | undefined;
+      if (step?.state === "failed" && step.error === "CHECKSUM") {
+        failedClosed = true;
+        break;
+      }
+    }
+    assert.ok(failedClosed);
+    assert.equal((await readdir(join(root, "Downloads", "Incomplete"))).length, 6);
+    const after = (
+      await state.pool.query(
+        "select unit,state from assets where title=$1 and unit>=$2 order by unit",
+        [title.id, MANGA_EDITION_ASSET_BASE],
+      )
+    ).rows as { unit: number; state: string }[];
+    assert.ok(after.slice(3).every((asset) => asset.state === "needs_source"));
+    assert.equal(
+      (await listFiles(root, ".cbz")).filter((file) =>
+        file.includes(join("Library", "Manga")),
+      ).length,
+      0,
+    );
+  } finally {
+    await pipeline.close().catch(() => undefined);
+    await state.close().catch(() => undefined);
+  }
+});
+
 test("whole edition holds one large volume in memory at a time", async (t) => {
   const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
   (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;

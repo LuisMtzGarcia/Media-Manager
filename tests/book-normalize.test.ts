@@ -141,12 +141,12 @@ test("orders nested natural page names numerically and accepts generic page name
 test("preserves explicit page-label spread ranges in normalized page names", async () => {
   const pages = [await jpeg("#102030"), await jpeg("#405060"), await jpeg("#708090")];
   const entries: Record<string, Uint8Array> = {
-    "One Piece v01 c001/001.jpg": pages[0],
-    "One Piece v01 c001/002-003.jpg": pages[1],
-    "One Piece v01 c001/004.jpg": pages[2],
+    "One Piece v01/001.jpg": pages[0],
+    "One Piece v01/002-003.jpg": pages[1],
+    "One Piece v01/004.jpg": pages[2],
   };
   for (let page = 5; page <= 101; page++)
-    entries[`One Piece v01 c001/${String(page).padStart(3, "0")}.jpg`] =
+    entries[`One Piece v01/${String(page).padStart(3, "0")}.jpg`] =
       pages[page % pages.length];
   const files = unzipSync(await normalizeBook(cbz(entries), onePiece, 1, true));
   const names = Object.keys(files).sort();
@@ -546,7 +546,7 @@ test("English manga requires positive English evidence and never infers a volume
   await assert.rejects(normalizeBook(volumeTwoChapterOne, onePiece, 1, true), /BAD_METADATA/);
   const volumeOneEntries: Record<string, Uint8Array> = {};
   for (let page = 1; page <= 100; page++)
-    volumeOneEntries[`One Piece v01 c001/${String(page).padStart(3, "0")}.jpg`] =
+    volumeOneEntries[`One Piece v01/${String(page).padStart(3, "0")}.jpg`] =
       pages[page % pages.length];
   const volumeOne = cbz(volumeOneEntries);
   assert.equal((await inspectBook(await normalizeBook(volumeOne, onePiece, 1, true))).info.Number, 1);
@@ -627,6 +627,18 @@ test("refuses ambiguous page volumes, single chapters and tiny manga volumes", a
   }
   await assert.rejects(
     normalizeBook(cbz(singleChapter), onePiece, 1, true, {
+      sourceName: "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz",
+    }),
+    /BAD_METADATA/,
+  );
+  const fullLengthSingleChapter: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 100; index++) {
+    fullLengthSingleChapter[
+      `One Piece - c010 (v01) - p${String(index).padStart(3, "0")}.jpg`
+    ] = pages[index % pages.length];
+  }
+  await assert.rejects(
+    normalizeBook(cbz(fullLengthSingleChapter), onePiece, 1, true, {
       sourceName: "One Piece Master Edition v01 (2016) (Digital) (danke-Empire).cbz",
     }),
     /BAD_METADATA/,

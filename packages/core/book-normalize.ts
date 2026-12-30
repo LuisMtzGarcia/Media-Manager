@@ -519,8 +519,11 @@ function validateSourceLabels(
   }
   if (pages.length < MANGA_VOLUME_MIN_PAGES) throw Error("BAD_METADATA");
   const chapters = new Set([...archive.chapter, ...pageChapter]);
-  if (chapters.size < 2 && pages.length < MANGA_FULL_VOLUME_PAGES)
+  if (chapters.size > 0) {
+    if (chapters.size < 2) throw Error("BAD_METADATA");
+  } else if (pages.length < MANGA_FULL_VOLUME_PAGES) {
     throw Error("BAD_METADATA");
+  }
 }
 
 function comicInfoXml(
