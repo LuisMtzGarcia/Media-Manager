@@ -1152,8 +1152,10 @@ export function bookOffer(
   // A verified comic collection (TPB/omnibus/etc.) binds its exact verified
   // issue range. Uploader collection claims are ignored; unverified or
   // wrong-edition collections never fall through to single-issue matching.
+  let comicFit: ComicListingFit | undefined;
   if (target.data.kind === "comic") {
     const fit = comicListingFit(target.data, release, target.units);
+    comicFit = fit;
     if (!fit.workMatch || !fit.yearOk) return;
     const parsed = parseComicCollectionRelease(target.data, release.name);
     if (parsed) {
@@ -1235,6 +1237,7 @@ export function bookOffer(
     ...(bookEnglishEvidence(release) ? { english: true as const } : {}),
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
+    ...(comicFit ? { complete: comicFit.full } : {}),
   };
   if (isNyaa(release)) {
     if (typeof release.infoHash !== "string" || !HEX40.test(release.infoHash)) return;

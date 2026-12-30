@@ -816,7 +816,11 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
       if (comicFit.full) match = units.slice();
       else if (comicFit.covered.length)
         match = units.filter((unit) => comicFit.covered.includes(unit));
-      else if (comicFit.singleVolume || comicFit.editionLike) bad("collection instead of issues");
+      else if (
+        comicFit.singleVolume ||
+        (comicFit.editionLike && !(comicFit.volumeLessEdition && t.finished === true))
+      )
+        bad("collection instead of issues");
       else if (
         (comicFit.range || comicFit.single !== undefined) &&
         comicFit.workMatch &&
