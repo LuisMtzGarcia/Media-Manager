@@ -3,6 +3,7 @@ import test from "node:test";
 import { State } from "../packages/core/state";
 import type { Title } from "../packages/core/catalog";
 import { Pipeline } from "../packages/core/worker";
+import { control } from "../packages/core/controls";
 import {
   dispatchDailySummary,
   dispatchRequestMessages,
@@ -668,4 +669,141 @@ test("very long titles and markup in listing names stay bounded and plain", () =
   assert.match(lines[1]!, /^1\. <b>Bold<\/b> \*name\* & more 2\. Injected line \(best match\)$/);
   assert.match(lines[2]!, /^2\. Another <img src=x>$/);
   assert.ok(question.includes("Which *Monsters <script>alert(1)</script>*?"));
+});
+
+test("download progress then completion drops the pending started message before ready", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:620";
+    const request = await addRequest(state, {
+      actor,
+      title: hawkeyeTitle,
+      units: [1, 2],
+      phase: "processing",
+      notified: false,
+    });
+    await addStep(state, request, hawkeyeTitle, 1, {
+      key: "hawkeye",
+      state: "downloading",
+      progress: 512,
+    });
+    await dispatchRequestMessages(state);
+    const started = (
+      await state.pool.query("select mid from telegram_outbox where actor=$1 and state='pending'", [actor])
+    ).rows as Array<{ mid: string }>;
+    assert.equal(started.length, 1);
+    assert.match(started[0]!.mid, /^reqmsg_started_/);
+    // Download finishes: assets become available, step is gone, search complete.
+    await state.pool.query("delete from acquisition_steps where request=$1", [request]);
+    await state.pool.query("delete from discoveries where request=$1", [request]);
+    const unitOne = (
+      await state.pool.query("select id from assets where title=$1 and unit=1", [hawkeyeTitle.id])
+    ).rows[0].id as string;
+    await state.pool.query("update assets set state='available',hash=$2 where id=$1", [
+      unitOne,
+      "hash-hawkeye-1",
+    ]);
+    await addAsset(state, hawkeyeTitle, 2, "available");
+    await state.pool.query("update searches set phase='complete' where request=$1", [request]);
+    await dispatchRequestMessages(state);
+    const rows = (
+      await state.pool.query(
+        "select mid,body,state from telegram_outbox where actor=$1 and state='pending' order by id",
+        [actor],
+      )
+    ).rows as Array<{ mid: string; body: string; state: string }>;
+    assert.equal(rows.length, 1);
+    assert.match(rows[0]!.mid, /^reqmsg_ready_/);
+    assert.equal(rows[0]!.body, "*Hawkeye* #1–2 is ready in Komga. All 2 issues are there.");
+    assert.deepEqual(
+      (await state.pool.query("select mid,state,request from telegram_outbox where actor=$1 and mid like 'reqmsg_started_%'", [actor])).rows,
+      [],
+    );
+  });
+});
+
+test("worker completion drops the pending started message in its transaction", async () => {
+  await withSchema(async (state) => {
+    const actor = "local";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "processing",
+      notified: false,
+    });
+    await addStep(state, request, yTitle, 1, {
+      key: "y",
+      state: "downloading",
+      progress: 512,
+    });
+    await dispatchRequestMessages(state);
+    assert.equal(
+      (await state.pool.query("select 1 from actor_notices where actor=$1 and mid like 'reqmsg_started_%' and delivered is null", [actor])).rowCount,
+      1,
+    );
+    await state.pool.query("delete from acquisition_steps where request=$1", [request]);
+    await state.pool.query("delete from discoveries where request=$1", [request]);
+    const unitOne = (
+      await state.pool.query("select id from assets where title=$1 and unit=1", [yTitle.id])
+    ).rows[0].id as string;
+    await state.pool.query("update assets set state='available',hash=$2 where id=$1", [
+      unitOne,
+      "hash-y-1",
+    ]);
+    await state.pool.query(
+      "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,'hash-y-1','test',1,'{}'::jsonb)",
+      [unitOne],
+    );
+    await addAsset(state, yTitle, 2, "available", true);
+    const pipeline = new Pipeline(state, {} as never);
+    pipeline.storage.verify = async () => ({ free: 1e11, total: 2e11 });
+    try {
+      await pipeline.deliver();
+    } finally {
+      await pipeline.close();
+    }
+    assert.equal(
+      (await state.pool.query("select 1 from actor_notices where actor=$1 and mid like 'reqmsg_started_%' and delivered is null", [actor])).rowCount,
+      0,
+    );
+    const notices = (
+      await state.pool.query("select body from notices where request=$1", [request])
+    ).rows as Array<{ body: string }>;
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0]!.body, "*Y: The Last Man* #1–2 is ready in Komga. All 2 issues are there.");
+  });
+});
+
+test("/cancel atomically drops pending started messages before replies are delivered", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:621";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "transferring",
+    });
+    await addStep(state, request, yTitle, 1, {
+      key: "y",
+      state: "downloading",
+      progress: 512,
+    });
+    await dispatchRequestMessages(state);
+    assert.equal(
+      (await state.pool.query("select 1 from telegram_outbox where actor=$1 and mid like 'reqmsg_started_%' and state='pending'", [actor])).rowCount,
+      1,
+    );
+    const reply = await state.tx((db) => control(db, actor, "/cancel " + request.slice(0, 8)));
+    assert.match(reply, /Search cancelled/);
+    // Still inside the same transaction boundary: no stale started row can be delivered.
+    assert.equal(
+      (await state.pool.query("select 1 from telegram_outbox where actor=$1 and mid like 'reqmsg_%' and state='pending'", [actor])).rowCount,
+      0,
+    );
+    await dispatchRequestMessages(state);
+    assert.equal(
+      (await state.pool.query("select 1 from telegram_outbox where actor=$1 and state='pending'", [actor])).rowCount,
+      0,
+    );
+  });
 });

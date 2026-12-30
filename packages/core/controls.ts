@@ -15,6 +15,7 @@ import { isStagingState, STAGING, stagingUsage } from "./staging";
 import { APP_STOPPED, OWNER_PAUSED } from "./transfer";
 import { deliverReplies } from "./telegram";
 import { hasApprovalRights } from "./owner-channels";
+import { dropCancelledRequestMessages } from "./request-messages";
 
 export const instructions =
   "Use /lookup movie, /lookup manga or /lookup anime followed by a title. Use /searches, /results ID [page], /history ID, /why ID KEY, /template ID KEY UNIT, /approve ID KEY, /trust ID KEY, /revoke ID KEY, /pack ID KEY, /reject ID KEY, /retry ID, /cancel ID, /acquire ID, /unacquire ID REVISION, /stage ID KEY CONFIRM or /providers. Use /collection TITLE [season N] for read-only collection advice. Use the request ID or its first 8 characters.";
@@ -535,6 +536,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     await db.query("update discoveries set accepted=false where request=$1", [request]);
     await db.query("update requests set auto_approve=false where id=$1", [request]);
     await db.query("update search_alerts set sent=now() where request=$1 and sent is null", [request]);
+    await dropCancelledRequestMessages(db, request);
     await journal(db, request, "CANCELLED", "Search cancelled. Existing files remain intact.");
     return "Search cancelled. Active managed transfers will stop. Already imported files remain.";
   }

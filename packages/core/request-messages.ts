@@ -531,40 +531,83 @@ async function readyTopicWantedByOther(
   return false;
 }
 
-async function cleanupCancelledRequest(state: State, request: string) {
-  await state.tx(async (db) => {
-    const rows = (
-      await db.query(
-        "select actor,topic,mid,kind from request_messages where request=$1",
-        [request],
-      )
-    ).rows as Array<{ actor: string; topic: string; mid: string; kind: string }>;
-    const kept = new Set<string>();
-    for (const row of rows) {
-      if (
-        row.topic.startsWith("ready:") &&
-        (await readyTopicWantedByOther(db, row.actor, row.topic, request))
-      ) {
-        kept.add(row.mid);
-        continue;
-      }
-      await dropPending(db, row.actor, row.mid);
-      await db.query(
-        "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
-        [row.actor, row.topic],
-      );
+export async function dropPendingProgressMessages(
+  db: Queryable,
+  request: string,
+): Promise<void> {
+  // Completion removes every pending started/setback message for this request
+  // in the same transaction that marks it complete.
+  const rows = (
+    await db.query(
+      `select actor,topic,mid from request_messages
+       where request=$1 and (kind in ('started','setback') or topic='request:'||$1||':progress')`,
+      [request],
+    )
+  ).rows as Array<{ actor: string; topic: string; mid: string }>;
+  for (const row of rows) {
+    await dropPending(db, row.actor, row.mid);
+    await db.query(
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      [row.actor, row.topic],
+    );
+  }
+  await db.query(
+    `delete from telegram_outbox where request=$1 and state='pending'
+       and (mid like 'reqmsg_started_%' or mid like 'reqmsg_setback_%')`,
+    [request],
+  );
+  await db.query(
+    `delete from web_outbox where request=$1 and direction='out' and state='pending'
+       and (mid like 'reqmsg_started_%' or mid like 'reqmsg_setback_%')`,
+    [request],
+  );
+  const actor = (
+    await db.query("select actor from requests where id=$1", [request])
+  ).rows[0] as { actor?: string } | undefined;
+  if (actor?.actor)
+    await db.query(
+      `delete from actor_notices where actor=$1 and delivered is null
+         and (mid like 'reqmsg_started_%' or mid like 'reqmsg_setback_%')
+         and mid = any($2::text[])`,
+      [actor.actor, rows.map((row) => row.mid)],
+    );
+}
+
+export async function dropCancelledRequestMessages(
+  db: Queryable,
+  request: string,
+): Promise<void> {
+  const rows = (
+    await db.query(
+      "select actor,topic,mid,kind from request_messages where request=$1",
+      [request],
+    )
+  ).rows as Array<{ actor: string; topic: string; mid: string; kind: string }>;
+  const kept = new Set<string>();
+  for (const row of rows) {
+    if (
+      row.topic.startsWith("ready:") &&
+      (await readyTopicWantedByOther(db, row.actor, row.topic, request))
+    ) {
+      kept.add(row.mid);
+      continue;
     }
-    const keep = [...kept];
-    // Remove every pending request message of this request, including orphans.
+    await dropPending(db, row.actor, row.mid);
     await db.query(
-      "delete from telegram_outbox where request=$1 and mid like 'reqmsg_%' and state='pending' and not (mid=any($2::text[]))",
-      [request, keep],
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      [row.actor, row.topic],
     );
-    await db.query(
-      "delete from web_outbox where request=$1 and mid like 'reqmsg_%' and direction='out' and state='pending' and not (mid=any($2::text[]))",
-      [request, keep],
-    );
-  });
+  }
+  const keep = [...kept];
+  // Remove every pending request message of this request, including orphans.
+  await db.query(
+    "delete from telegram_outbox where request=$1 and mid like 'reqmsg_%' and state='pending' and not (mid=any($2::text[]))",
+    [request, keep],
+  );
+  await db.query(
+    "delete from web_outbox where request=$1 and mid like 'reqmsg_%' and direction='out' and state='pending' and not (mid=any($2::text[]))",
+    [request, keep],
+  );
 }
 
 export async function dispatchRequestMessages(
@@ -588,7 +631,20 @@ export async function dispatchRequestMessages(
     )
   ).rows as Array<{ request: string }>;
   for (const { request } of linked) {
-    if (await requestCancelled(state.pool, request)) await cleanupCancelledRequest(state, request);
+    if (await requestCancelled(state.pool, request)) {
+      await state.tx(async (db) => {
+        await dropCancelledRequestMessages(db, request);
+      });
+      continue;
+    }
+    const completed = (
+      await state.pool.query("select phase from searches where request=$1", [request])
+    ).rows[0] as { phase?: string } | undefined;
+    if (completed?.phase === "complete") {
+      await state.tx(async (db) => {
+        await dropPendingProgressMessages(db, request);
+      });
+    }
   }
 
   // Started and setback messages: only once a download has really received bytes.
