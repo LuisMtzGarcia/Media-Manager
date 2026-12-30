@@ -397,6 +397,30 @@ export async function emitRequestMessage(
   if (!supportedActor(input.actor)) return false;
   const request = input.request ?? null;
   const mid = messageMid(input.kind, input.topic);
+  if (request) {
+    // Lock the search row so completion/cancellation and emission serialize:
+    // either the message commits before completion (and completion drops it),
+    // or completion commits first and this emit sees the final phase.
+    const locked = (
+      await db.query("select phase from searches where request=$1 for update", [request])
+    ).rows[0] as { phase?: string } | undefined;
+    const phase = locked?.phase;
+    if (
+      (input.kind === "started" || input.kind === "setback") &&
+      (phase === "complete" || phase === "cancelled" || phase === "expired")
+    ) {
+      await dropPendingProgressMessages(db, request);
+      return false;
+    }
+    if ((input.kind === "ready" || input.kind === "daily") && (phase === "cancelled" || phase === "expired")) {
+      await dropPending(db, input.actor, mid);
+      await db.query(
+        "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+        [input.actor, input.topic],
+      );
+      return false;
+    }
+  }
   if (request && (await requestCancelled(db, request))) {
     await dropPending(db, input.actor, mid);
     await db.query(
