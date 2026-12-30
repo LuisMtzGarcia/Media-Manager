@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated": "2026-12-23",
+  "updated": "2026-12-30",
   "sources": [
     {
       "id": "viz-kagurabachi-volumes",
@@ -177,6 +177,14 @@
       "url": "https://getcomics.org/dc/y-the-last-man-omnibus-fan-made-2019/",
       "checked": "2026-12-23",
       "note": "Fan-made omnibus listing explicitly states it collects Y: The Last Man #1-60 (English, 2019, single packed file)"
+    },
+    {
+      "id": "wikipedia-marvel-zombies-collected",
+      "role": "collected-edition",
+      "publisher": "Wikipedia",
+      "url": "https://en.wikipedia.org/wiki/Marvel_Zombies_(comic_book)",
+      "checked": "2026-12-30",
+      "note": "Marvel Zombies: The Complete Collection Volume 1 (Nov. 2013) collects Marvel Zombies #1-5; Volume 2 (May 2014) and Volume 3 (Nov. 2014) collect later stories"
     }
   ],
   "series": [
@@ -971,6 +979,30 @@
           "start": 48,
           "end": 53,
           "released": "1998-12-06"
+        }
+      ]
+    },
+    {
+      "title": "getcomics:marvelzombies:2005",
+      "name": "Marvel Zombies",
+      "year": 2005,
+      "kind": "comic",
+      "provenance": [
+        "marvel-comics-publisher",
+        "wikipedia-marvel-zombies-collected"
+      ],
+      "checked": "2026-12-30",
+      "editions": [
+        {
+          "id": "marvel-zombies-complete-collection-v01",
+          "format": "collection",
+          "collection": "collection",
+          "volume": 1,
+          "language": "en",
+          "quality": 80,
+          "start": 1,
+          "end": 5,
+          "released": "2013-11-01"
         }
       ]
     }

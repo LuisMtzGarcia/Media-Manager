@@ -525,13 +525,39 @@ function canonicalComicSeries(raw: string, keepEdition = false) {
     .replace(/\b(?:18|19|20)\d{2}\b/g, " ")
     .replace(/\b(?:cbz|cbr|zip|rar|7z)\b/gi, " ")
     .replace(/[\s,;:–—-]+$/g, " ")
-    .trim();
+    .trim()
+    .replace(/\s+(?:the|a|an)$/i, "");
   return normalize(s);
 }
 export type ComicListingFitContext = {
   otherListings?: ReadonlyArray<string | { name: string }>;
   otherRunYears?: number[];
 };
+export function markerlessSingleBookWork(
+  title: Title,
+  releaseName: string,
+  requestedUnits: number[],
+): boolean {
+  if (title.kind !== "comic") return false;
+  const parsed = parseListingName({ provider: "getcomics", ref: "/", name: releaseName });
+  if (!parsed || parsed.kind !== "edition" || parsed.collected || parsed.extras) return false;
+  if (parsed.volume !== undefined || parsed.seriesVolume !== undefined) return false;
+  if (parsed.format !== "single book" || parsed.year !== title.year) return false;
+  const requested = [...new Set(requestedUnits)]
+    .map(Number)
+    .filter((unit) => Number.isSafeInteger(unit) && unit > 0)
+    .sort((a, b) => a - b);
+  if (requested.length !== 1 || requested[0] !== 1) return false;
+  const meta = title as Title & { finished?: boolean; ongoing?: boolean; status?: string };
+  if (meta.finished === false || meta.ongoing === true) return false;
+  if (meta.released !== undefined && meta.released !== 1) return false;
+  if (
+    typeof meta.status === "string" &&
+    /^(?:ongoing|continuing|running|present)$/i.test(meta.status.trim())
+  )
+    return false;
+  return true;
+}
 export type ComicListingFit = {
   parsed: ParsedListing;
   seriesKey: string;
@@ -754,6 +780,10 @@ export function comicListingFit(
       full = requested.length > 0;
       covered = requested.slice();
     }
+  } else if (markerlessSingleBookWork(title, raw, requested)) {
+    whole = true;
+    full = requested.length > 0;
+    covered = requested.slice();
   }
   let ambiguousRun = multipleComicRuns(title);
   if (!ambiguousRun && context?.otherRunYears?.some((otherYear) => otherYear !== title.year))
@@ -2383,6 +2413,22 @@ export class ComicIntakeWorker {
         }
         const code =
           e instanceof Error && /^[A-Z_]{3,40}$/.test(e.message) ? e.message : "PROVIDER_HTTP";
+        if (code === "BUDGET_SHARE") {
+          await this.state.tx(async (db) => {
+            if (!(await fenced(db))) return;
+            await db.query(
+              "update comic_intakes set state='pending',classification='none',lease_token=null,lease_until=null,last_error='BUDGET_SHARE',next_attempt=now()+interval '60 seconds',updated=now() where id=$1 and state='running' and lease_token=$2",
+              [id, token],
+            );
+            await queueIntakeMessage(
+              db,
+              claimed.actor,
+              `intake:${id}:budget-share`,
+              `The GetComics search budget is reserved for other work for "${claimed.title_text}". I'll try again shortly.`,
+            );
+          });
+          return 1;
+        }
         if (code === "BUDGET") {
           await this.state.tx(async (db) => {
             if (!(await fenced(db))) return;

@@ -1129,6 +1129,57 @@ test("daily limit retry time follows the database time zone", async () => {
   });
 });
 
+test("share-limited comic lookup retries the same day after budget frees", async () => {
+  const previousBudget = process.env.GETCOMICS_BUDGET;
+  process.env.GETCOMICS_BUDGET = "2";
+  try {
+  await withSchema(async (state) => {
+    const { bot } = botFor([msg(1, 42, "Download NYX comic (2003) #1-7")]);
+    await consume(state, bot, new Set(["42"]));
+    for (let index = 0; index < 12; index++) {
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',1,now()+interval '30 minutes',now()+interval '30 days')",
+        ["Waiting Intake " + index, "waitingintake" + index, "waiting-intake-" + index],
+      );
+    }
+    let calls = 0;
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls++;
+      const url = new URL(String(input));
+      if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+      return url.searchParams.get("feed") === "rss2"
+        ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+        : new Response("<html><body>No results</body></html>", { status: 200 });
+    }) as typeof fetch;
+    try {
+      await new ComicIntakeWorker(state).runDue();
+      const row = (
+        await state.pool.query(
+          "select last_error,extract(epoch from (next_attempt-now()))::int as delay from comic_intakes where actor='telegram:42'",
+        )
+      ).rows[0] as { last_error: string; delay: number };
+      assert.equal(row.last_error, "BUDGET_SHARE");
+      assert.ok(row.delay > 0 && row.delay <= 120, String(row.delay));
+      const body = (
+        await state.pool.query("select body from telegram_outbox where mid like 'intake:%:budget-share'")
+      ).rows[0].body as string;
+      assert.match(body, /reserved for other work/);
+      const before = calls;
+      await state.pool.query("update comic_intakes set state='ready' where actor='local'");
+      await state.pool.query("update comic_intakes set next_attempt=now() where actor='telegram:42'");
+      await new ComicIntakeWorker(state).runDue();
+      assert.ok(calls > before, "lookup should retry and query after the share frees");
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+  } finally {
+    if (previousBudget === undefined) delete process.env.GETCOMICS_BUDGET;
+    else process.env.GETCOMICS_BUDGET = previousBudget;
+  }
+});
+
 test("choosing a collected edition from the question approves that exact listing", async () => {
   await withSchema(async (state) => {
     const { bot } = botFor([msg(1, 42, "Download 30 Days of Night comic")]);

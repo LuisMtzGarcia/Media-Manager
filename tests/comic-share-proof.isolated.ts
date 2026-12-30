@@ -1483,6 +1483,319 @@ test("limited Nyaa search names Nyaa in the budget message", async () => {
   });
 });
 
+test("live MONSTERS (2021) markerless one-book starts automatically and explicit approval starts it", async () => {
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:monsters:2021",
+      name: "MONSTERS",
+      year: 2021,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1]);
+    await state.pool.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+      [request],
+    );
+    await state.pool.query(
+      "update searches set attempt=1,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    const release = {
+      provider: "getcomics",
+      ref: "/other-comics/monsters-2021/",
+      name: "MONSTERS (2021)",
+      mirrors: ["intermediate page", "pixeldrain:dygvLP19"],
+    };
+    const jobs: Job[] = [];
+    const engine = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      },
+      { collect: async () => ({ hits: [release], notes: [] }) } as never,
+      async () => [],
+    );
+    for (let round = 0; round < 3; round++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+    }
+    assert.ok(jobs.length >= 1, "markerless single book should start");
+    assert.match(String(jobs[0]?.rule.name ?? ""), /^MONSTERS \(2021\)$/);
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from search_log where request=$1 and code='AUTO_APPROVED'",
+        [request],
+      ),
+      1,
+    );
+  });
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:monsters:2021",
+      name: "MONSTERS",
+      year: 2021,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1]);
+    const key = "2c26517d8268a1477fb4aec1";
+    const release = {
+      provider: "getcomics",
+      ref: "/other-comics/monsters-2021/",
+      name: "MONSTERS (2021)",
+      mirrors: ["intermediate page", "pixeldrain:dygvLP19"],
+    };
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt) values($1,$2,$3,$4,1)",
+      [
+        request,
+        key,
+        JSON.stringify(release),
+        JSON.stringify({
+          key,
+          outcome: "review",
+          reasons: ["unknown coverage"],
+          units: [],
+        }),
+      ],
+    );
+    await state.pool.query(
+      "update searches set enabled=false,attempt=1,phase='review',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    assert.match(
+      await state.tx((db) => control(db, "local", `/approve ${request.slice(0, 8)} ${key}`)),
+      /^Approved /,
+    );
+    const jobs: Job[] = [];
+    const engine = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      },
+      { collect: async () => ({ hits: [], notes: [] }) } as never,
+      async () => [],
+    );
+    await state.pool.query("update searches set due=now() where request=$1", [request]);
+    await engine.run(request);
+    assert.ok(jobs.length >= 1, "explicit approval should start the right work");
+    assert.equal(
+      await count(state, "select count(*)::int n from discoveries where request=$1 and accepted", [request]),
+      1,
+    );
+  });
+});
+
+test("live Marvel Zombies failed chosen listing lets the next verified complete copy start", async () => {
+  await withSchema(async (state) => {
+    const title: Title = {
+      id: "getcomics:marvelzombies:2005",
+      name: "Marvel Zombies",
+      year: 2005,
+      kind: "comic",
+      aliases: [],
+    };
+    await insertTitle(state, title);
+    const request = await createRequest(state, title, [1]);
+    await state.pool.query(
+      "update requests set auto_approve=true,auto_approve_basis='comic_exact' where id=$1",
+      [request],
+    );
+    const intake = (
+      await state.pool.query(
+        "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,classification,request,attempts,next_attempt,expires) values('local','Marvel Zombies','marvelzombies','{\"kind\":\"comic\",\"year\":2005,\"issueFrom\":1,\"issueTo\":5}'::jsonb,'marvel-zombies-live','ready','exact',$1,1,now(),now()+interval '30 days') returning id",
+        [request],
+      )
+    ).rows[0].id as number;
+    const chosenName =
+      "Marvel Zombies (+Extras) (Story Arc \u2013 Chronological Order) (2005-2006)";
+    const chosenRef = "/marvel/marvel-zombies-extras-story-arc-chronological-order/";
+    await state.pool.query(
+      "insert into comic_intake_listings(intake_id,idx,provider,name,series,year,ref,kind,format,chosen) values($1,1,'getcomics',$2,'Marvel Zombies',2005,$3,'edition','Extras + Story Arc',true)",
+      [intake, chosenName, chosenRef],
+    );
+    await state.pool.query(
+      "update searches set attempt=2,phase='transferring',due=now(),expires=now()+interval '30 days' where request=$1",
+      [request],
+    );
+    const chosenRelease = {
+      provider: "getcomics",
+      ref: chosenRef,
+      name: chosenName,
+      bytes: 1700000000,
+      issuer: "The Comic Guy",
+    };
+    const completeRelease = {
+      provider: "getcomics",
+      ref: "/marvel/marvel-zombies-the-complete-collection-vol-1-2-2013-2014/",
+      name: "Marvel Zombies \u2013 The Complete Collection Vol. 1 \u2013 3 (2013-2014)",
+      bytes: 2300000000,
+      issuer: "The Comic Guy",
+    };
+    const otherRun = {
+      provider: "getcomics",
+      ref: "/marvel/marvel-zombies-war-zone-1-2026/",
+      name: "Marvel Zombies \u2013 War Zone #1 (2026)",
+      bytes: 36000000,
+      issuer: "The Comic Guy",
+    };
+    const rows: Array<[string, object, boolean, string | null, object]> = [
+      [
+        "caa2cefa5f544f6a36cb79d3",
+        chosenRelease,
+        true,
+        "auto",
+        { key: "caa2cefa5f544f6a36cb79d3", outcome: "review", reasons: ["unknown coverage"], units: [] },
+      ],
+      [
+        "4d48bf13e6a1f3a67c5b48e9",
+        completeRelease,
+        false,
+        null,
+        {
+          key: "4d48bf13e6a1f3a67c5b48e9",
+          outcome: "review",
+          reasons: [
+            "spin-off or different title",
+            "needs authorized file manifest",
+            "ranking: comic \u00b7 standard edition",
+            "edition/volume mapping uncertain; confirmation required before download",
+          ],
+          units: [],
+        },
+      ],
+      [
+        "7409289437a58eb2cfeabb20",
+        otherRun,
+        false,
+        null,
+        {
+          key: "7409289437a58eb2cfeabb20",
+          outcome: "reject",
+          reasons: ["spin-off or different title", "wrong year or run"],
+          units: [1],
+        },
+      ],
+    ];
+    for (const [key, release, rejected, source, decision] of rows)
+      await state.pool.query(
+        "insert into discoveries(request,key,release,decision,attempt,rejected,reject_source) values($1,$2,$3,$4,2,$5,$6)",
+        [request, key, JSON.stringify(release), JSON.stringify(decision), rejected, source],
+      );
+    const jobs: Job[] = [];
+    const engine = new Searches(
+      state,
+      {
+        async transfer(job) {
+          jobs.push(job);
+          return "pending";
+        },
+        async stop() {},
+      },
+      { collect: async () => ({ hits: [], notes: [] }) } as never,
+      async () => [],
+    );
+    for (let round = 0; round < 3; round++) {
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+    }
+    assert.ok(jobs.length >= 1, "replacement complete copy should start");
+    assert.match(
+      String(jobs[0]?.rule.name ?? ""),
+      /The Complete Collection Vol\. 1/,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discoveries where request=$1 and key='4d48bf13e6a1f3a67c5b48e9' and accepted",
+        [request],
+      ),
+      1,
+    );
+    assert.equal(
+      await count(
+        state,
+        "select count(*)::int n from discoveries where request=$1 and key='caa2cefa5f544f6a36cb79d3' and rejected",
+        [request],
+      ),
+      1,
+    );
+  });
+});
+
+test("budget-share waiter is scheduled again the same day and succeeds after lending", async () => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  try {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const request = await createRequest(state, yTitle, [1, 2, 3]);
+      await state.pool.query(
+        "update searches set attempt=0,phase='searching',due=now(),expires=now()+interval '30 days' where request=$1",
+        [request],
+      );
+      for (let index = 0; index < 13; index++) {
+        await state.pool.query(
+          "insert into comic_intakes(actor,title_text,normalized,scope,scope_hash,state,attempts,next_attempt,expires) values('local',$1,$2,'{\"kind\":\"comic\"}'::jsonb,$3,'pending',1,now(),now()+interval '30 days')",
+          ["Waiting Lookup " + index, "waitinglookup" + index, "waiting-share-" + index],
+        );
+      }
+      const fetched: string[] = [];
+      const http = (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        fetched.push(url.href);
+        if (url.origin !== "https://getcomics.org") throw Error("UNEXPECTED_HTTP " + url.href);
+        return url.searchParams.get("feed") === "rss2"
+          ? new Response("<rss><channel><title>GetComics</title></channel></rss>", { status: 200 })
+          : new Response("<html><body>No results</body></html>", { status: 200 });
+      }) as typeof fetch;
+      const engine = new Searches(
+        state,
+        { async transfer() { return "pending"; }, async stop() {} },
+        new Discovery(state, http),
+        async () => [],
+      );
+      await engine.run(request);
+      const waiting = (
+        await state.pool.query(
+          "select phase,summary,extract(epoch from (due-now()))::int as delay from searches where request=$1",
+          [request],
+        )
+      ).rows[0] as { phase: string; summary: string; delay: number };
+      assert.equal(waiting.phase, "waiting");
+      assert.match(waiting.summary, /reserved for other work/);
+      assert.ok(waiting.delay > 0 && waiting.delay <= 120, String(waiting.delay));
+      const before = fetched.length;
+      await state.pool.query("update comic_intakes set state='ready' where actor='local'");
+      await state.pool.query("update searches set due=now() where request=$1", [request]);
+      await engine.run(request);
+      assert.ok(fetched.length > before, "waiting lookup should retry and search same day");
+      const latest = (
+        await state.pool.query(
+          "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 1",
+          [request],
+        )
+      ).rows[0] as { detail: string } | undefined;
+      assert.ok(latest);
+      assert.doesNotMatch(latest.detail, /BUDGET(_SHARE)?$/);
+    });
+  } finally {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+  }
+});
+
 test("Y: The Last Man shared search auto-starts, checks the download and stores one book path for both open requests", async () => {
   const hits = [
     listing("Y \u2013 The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/"),

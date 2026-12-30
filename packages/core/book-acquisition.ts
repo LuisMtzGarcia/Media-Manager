@@ -66,7 +66,12 @@ import {
   selectPack,
 } from "./transfer";
 import { ACTIVE_TRANSFER_STATES, LONG_STALL_MS } from "./staging";
-import { comicListingFit, type ComicListingFit } from "./comic-intake";
+import {
+  comicListingFit,
+  markerlessSingleBookWork,
+  parseListingName,
+  type ComicListingFit,
+} from "./comic-intake";
 
 let collectGarbage: (() => void) | undefined;
 function releaseDiscardedVolume() {
@@ -711,9 +716,10 @@ function comicCollectionOffer(
   release: Hit,
   catalog?: VerifiedEditionCatalog,
   fit?: ComicListingFit,
+  parsedOverride?: ReturnType<typeof parseComicCollectionRelease>,
 ): BookOffer | undefined {
   if (target.data.kind !== "comic") return;
-  const parsed = parseComicCollectionRelease(target.data, release.name);
+  const parsed = parsedOverride ?? parseComicCollectionRelease(target.data, release.name);
   if (!parsed) return;
   if (fit && (!fit.workMatch || !fit.yearOk)) return;
   const verified = catalog ? verifiedComicCollection(catalog, target.data, parsed) : undefined;
@@ -739,8 +745,8 @@ function comicCollectionOffer(
     parsed.volume === undefined &&
     ((parsed.kind === "collection" && GRAPHIC_NOVEL_MARKER.test(release.name)) ||
       (parsed.kind === undefined &&
-        target.data.finished === true &&
-        target.data.released === 1));
+        ((target.data.finished === true && target.data.released === 1) ||
+          markerlessSingleBookWork(target.data, release.name, target.units))));
   // Owner directive 2a: a GetComics listing that states a run covering the
   // requested units is trusted as verified contents even without a catalog
   // entry, including when multiple catalog collections conflict. Extra listed
@@ -1195,6 +1201,31 @@ export function bookOffer(
         if (generic) return generic;
       }
       return;
+    }
+    const listing = parseListingName({
+      provider: release.provider,
+      ref: release.ref,
+      name: release.name,
+    });
+    if (
+      listing?.kind === "edition" &&
+      listing.collected &&
+      listing.volumeFrom === 1 &&
+      (listing.volumeTo ?? 1) > 1
+    ) {
+      const catalog = verifiedCatalog ?? defaultVerifiedCatalog();
+      const format = (listing.format ?? "").toLowerCase();
+      const kind = /omnibus/.test(format)
+        ? "omnibus"
+        : /compendium/.test(format)
+          ? "compendium"
+          : /tpb|trade/.test(format)
+            ? "tpb"
+            : /hardcover|hc/.test(format)
+              ? "hardcover"
+              : "collection";
+      const offer = comicCollectionOffer(target, release, catalog, fit, { kind, volume: 1 });
+      if (offer) return offer;
     }
     const complete = completeComicOffer(target, release, fit);
     if (complete) return complete;

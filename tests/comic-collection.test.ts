@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import { comicListingFit } from "../packages/core/comic-intake";
 import {
   loadVerifiedEditionCatalogSync,
   parseComicCollectionRelease,
@@ -1358,4 +1359,77 @@ test("Walking Dead Comics heading parses and offers the stated issue run", () =>
     "The Walking Dead Comics #1 - 193",
   ])
     assert.equal(parseComicCollectionRelease(walkingDead, name), undefined, name);
+});
+
+test("live MONSTERS (2021) markerless single-book listing starts and can be approved", () => {
+  const monsters: Title = {
+    id: "getcomics:monsters:2021",
+    name: "MONSTERS",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+  };
+  const release = getComics("MONSTERS (2021)", {
+    ref: "/other-comics/monsters-2021/",
+    mirrors: ["pixeldrain:dygvLP19"],
+    bytes: undefined,
+  });
+  const target: Target = { data: monsters, season: 1, units: [1] };
+  const fit = comicListingFit(monsters, release, [1]);
+  assert.equal(fit.workMatch, true);
+  assert.equal(fit.yearOk, true);
+  assert.equal(fit.full, true);
+  assert.equal(fit.autoSafe, true);
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict, false, loadVerifiedEditionCatalogSync());
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
+  assert.equal(offer.plan.complete, true);
+  assert.deepEqual(offer.plan.coverage, [1]);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 1,
+    edition: "listing-collection-1-1",
+  });
+});
+
+test("live Marvel Zombies Complete Collection Vol. 1-3 maps verified #1-5", () => {
+  const zombies: Title = {
+    id: "getcomics:marvelzombies:2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+  };
+  const name = "Marvel Zombies \u2013 The Complete Collection Vol. 1 \u2013 3 (2013-2014)";
+  const release = getComics(name, {
+    ref: "/marvel/marvel-zombies-the-complete-collection-vol-1-2-2013-2014/",
+    mirrors: ["pixeldrain:MarvelZombies1"],
+    bytes: 2300000000,
+  });
+  const catalog = loadVerifiedEditionCatalogSync();
+  const verified = verifiedComicCollection(
+    catalog,
+    zombies,
+    { kind: "collection", volume: 1 },
+    "2026-12-30",
+  );
+  assert.equal(verified?.edition.id, "marvel-zombies-complete-collection-v01");
+  assert.deepEqual(verified?.units, [1, 2, 3, 4, 5]);
+  const target: Target = { data: zombies, season: 1, units: [1, 2, 3, 4, 5] };
+  const fit = comicListingFit(zombies, release, target.units);
+  assert.equal(fit.workMatch, true);
+  assert.equal(fit.yearOk, true);
+  const [verdict] = decide(target, [release]);
+  const offer = bookOffer(target, release, verdict, false, catalog);
+  assert.ok(offer);
+  assert.equal(offer.plan.complete, true);
+  assert.deepEqual(offer.plan.coverage, [1, 2, 3, 4, 5]);
+  assert.deepEqual(offer.plan.volume, {
+    number: 1,
+    first: 1,
+    last: 5,
+    edition: "marvel-zombies-complete-collection-v01",
+  });
 });

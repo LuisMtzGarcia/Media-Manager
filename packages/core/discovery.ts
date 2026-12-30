@@ -387,19 +387,13 @@ export class Discovery {
       let limit = daily;
       let firstAttempt = true;
       let activeShare = daily;
-      let createdAt = new Date(0);
       if (isIntake) {
         const row = (
           await client.query("select attempts, created from comic_intakes where id=$1", [
             request.comicIntake,
           ])
-        ).rows[0] as { attempts?: number; created?: unknown } | undefined;
+        ).rows[0] as { attempts?: number } | undefined;
         firstAttempt = !row || Number(row.attempts ?? 1) <= 1;
-        if (row?.created instanceof Date) createdAt = row.created;
-        else if (typeof row?.created === "string") {
-          const parsed = new Date(row.created);
-          if (!Number.isNaN(parsed.getTime())) createdAt = parsed;
-        }
       } else {
         const active = await client.query(
           "select count(*)::int as n from searches where phase in ('waiting','searching') and expires>now()",
@@ -411,21 +405,17 @@ export class Discovery {
             `select s.attempt, ${retriedSql} as retried, r.created from searches s join requests r on r.id=s.request where s.request=$1`,
             [request],
           )
-        ).rows[0] as { attempt?: number; retried?: boolean; created?: unknown } | undefined;
+        ).rows[0] as { attempt?: number; retried?: boolean } | undefined;
         firstAttempt = !row || Number(row.attempt ?? 0) === 0 || row.retried === true;
-        if (row?.created instanceof Date) createdAt = row.created;
-        else if (typeof row?.created === "string") {
-          const parsed = new Date(row.created);
-          if (!Number.isNaN(parsed.getTime())) createdAt = parsed;
-        }
       }
-      // Reserve only for waiting new work that actually uses this provider:
-      // comic intakes use GetComics, manga/anime use Nyaa, movies/TV use
-      // archive, while Prowlarr/web may serve any kind. The reserve is capped
-      // at two thirds of the day so repeat attempts keep a real share.
+      // Count waiting work that can still run today for this provider. A
+      // lookup waiting on a share limit is included so a freed or lent share
+      // retries it today instead of reserving it for tomorrow.
+      const budgetWaitingSearchSql =
+        "exists(select 1 from search_log l where l.request=s.request and l.code='QUERY' and l.detail ~ 'BUDGET(_SHARE)?$' and l.happened>=date_trunc('day',now()))";
       const counts = (
         await client.query(
-          `select (select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.phase in ('waiting','searching') and s.expires>now() and s.due < date_trunc('day',now()) + interval '1 day' and (s.attempt=0 or ${retriedSql}) and ${providerKinds}) as pending_search, (select count(*)::int from comic_intakes where (state='pending' or state='running') and expires>now() and next_attempt < date_trunc('day',now()) + interval '1 day' and attempts<=1) as pending_intakes, (select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.phase in ('waiting','searching','transferring','review') and s.expires>now() and s.due < date_trunc('day',now()) + interval '1 day' and s.attempt>0 and not ${retriedSql} and ${providerKinds}) as pending_repeat_search, (select count(*)::int from comic_intakes where (state='pending' or state='running') and expires>now() and next_attempt < date_trunc('day',now()) + interval '1 day' and attempts>1) as pending_repeat_intakes`,
+          `select (select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.phase in ('waiting','searching') and s.expires>now() and (s.due < date_trunc('day',now()) + interval '1 day' or ${budgetWaitingSearchSql}) and (s.attempt=0 or ${retriedSql}) and ${providerKinds}) as pending_search, (select count(*)::int from comic_intakes where (state='pending' or state='running') and expires>now() and (next_attempt < date_trunc('day',now()) + interval '1 day' or last_error in ('BUDGET','BUDGET_SHARE')) and attempts<=1) as pending_intakes, (select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.phase in ('waiting','searching','transferring','review') and s.expires>now() and (s.due < date_trunc('day',now()) + interval '1 day' or ${budgetWaitingSearchSql}) and s.attempt>0 and not ${retriedSql} and ${providerKinds}) as pending_repeat_search, (select count(*)::int from comic_intakes where (state='pending' or state='running') and expires>now() and (next_attempt < date_trunc('day',now()) + interval '1 day' or last_error in ('BUDGET','BUDGET_SHARE')) and attempts>1) as pending_repeat_intakes`,
         )
       ).rows[0] as
         | {
@@ -435,37 +425,88 @@ export class Discovery {
             pending_repeat_intakes?: unknown;
           }
         | undefined;
-      const pendingSearch = Number(counts?.pending_search ?? 0);
-      const pendingIntake =
+      let pendingSearch = Number(counts?.pending_search ?? 0);
+      let pendingIntake =
         host === "getcomics" ? Number(counts?.pending_intakes ?? 0) : 0;
-      const pendingRepeats =
+      let pendingRepeats =
         Number(counts?.pending_repeat_search ?? 0) +
         (host === "getcomics" ? Number(counts?.pending_repeat_intakes ?? 0) : 0);
-      const reserveForNew = Math.min(
-        Math.floor((daily * 2) / 3),
-        Math.max(
-          FIRST_ATTEMPT_RESERVE,
-          pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET +
-            pendingIntake * COMIC_INTAKE_LOOKUP_LIMIT,
-        ),
+      if (firstAttempt && pendingSearch + pendingIntake === 0) pendingSearch = 1;
+      if (!firstAttempt && pendingRepeats === 0) pendingRepeats = 1;
+      const usageRows = (
+        await client.query(
+          "select provider,used from discovery_shared_budget where day=current_date and provider = any($1::text[])",
+          [[host, host + ":new", host + ":repeat"]],
+        )
+      ).rows as { provider?: string; used?: unknown }[];
+      const usedTotal = Number(usageRows.find((row) => row.provider === host)?.used ?? 0);
+      const usedNew = Number(usageRows.find((row) => row.provider === host + ":new")?.used ?? 0);
+      const usedRepeat = Number(
+        usageRows.find((row) => row.provider === host + ":repeat")?.used ?? 0,
       );
-      const hasRepeats = pendingRepeats > 0;
-      const newPool = hasRepeats ? reserveForNew : daily;
-      const repeatPool = hasRepeats ? daily - reserveForNew : 0;
+      const hasNew = pendingSearch + pendingIntake > 0;
+      const hasRepeat = pendingRepeats > 0;
+      let newShare = 0;
+      let repeatShare = 0;
+      if (hasNew && hasRepeat) {
+        const cap =
+          daily >= 2 ? Math.min(daily - 1, Math.max(1, Math.floor((daily * 2) / 3))) : 0;
+        newShare = Math.min(
+          cap,
+          Math.max(
+            FIRST_ATTEMPT_RESERVE,
+            pendingSearch * SEARCH_FIRST_ATTEMPT_BUDGET +
+              pendingIntake * COMIC_INTAKE_LOOKUP_LIMIT,
+          ),
+        );
+        repeatShare = daily - newShare;
+      } else if (hasNew) newShare = daily;
+      else if (hasRepeat) repeatShare = daily;
       const pendingNew = Math.max(1, pendingSearch + pendingIntake);
-      const fairShareNew = Math.max(1, Math.floor(newPool / pendingNew));
+      const fairShareNew = Math.max(1, Math.floor(newShare / pendingNew));
       const fairShareRepeat = Math.max(
         1,
-        Math.floor(repeatPool / Math.max(1, pendingRepeats)),
+        Math.floor(repeatShare / Math.max(1, pendingRepeats)),
       );
+      let hardCap: number;
+      let fairShare: number;
       if (firstAttempt) {
-        limit = isIntake
-          ? Math.min(COMIC_INTAKE_LOOKUP_LIMIT, fairShareNew)
-          : Math.min(Math.max(SEARCH_FIRST_ATTEMPT_BUDGET, activeShare), fairShareNew);
+        if (isIntake) {
+          hardCap = COMIC_INTAKE_LOOKUP_LIMIT;
+          fairShare = fairShareNew;
+        } else {
+          hardCap = Math.max(SEARCH_FIRST_ATTEMPT_BUDGET, activeShare);
+          fairShare = fairShareNew;
+        }
       } else if (isIntake) {
-        limit = Math.min(COMIC_INTAKE_LOOKUP_LIMIT, fairShareRepeat);
+        hardCap = COMIC_INTAKE_LOOKUP_LIMIT;
+        fairShare = fairShareRepeat;
       } else {
-        limit = Math.min(activeShare, fairShareRepeat);
+        hardCap = activeShare;
+        fairShare = fairShareRepeat;
+      }
+      limit = Math.min(hardCap, fairShare);
+      // Each side keeps its guaranteed share while it has runnable work today;
+      // only unused share is lent. When earlier legacy usage leaves less than
+      // both sides still need, split the remainder by remaining need so neither
+      // side is starved and the daily total never exceeds its cap.
+      const remaining = Math.max(0, daily - usedTotal);
+      const needNew = hasNew ? Math.max(0, newShare - usedNew) : 0;
+      const needRepeat = hasRepeat ? Math.max(0, repeatShare - usedRepeat) : 0;
+      let allowance = 0;
+      if (remaining > 0) {
+        if (needNew === 0 && needRepeat === 0) allowance = remaining;
+        else if (firstAttempt) {
+          if (needNew === 0) allowance = Math.max(0, remaining - needRepeat);
+          else if (needRepeat === 0) allowance = remaining;
+          else if (remaining >= needNew + needRepeat) allowance = remaining - needRepeat;
+          else allowance = Math.floor((remaining * needNew) / (needNew + needRepeat));
+        } else {
+          if (needRepeat === 0) allowance = Math.max(0, remaining - needNew);
+          else if (needNew === 0) allowance = remaining;
+          else if (remaining >= needNew + needRepeat) allowance = remaining - needNew;
+          else allowance = Math.floor((remaining * needRepeat) / (needNew + needRepeat));
+        }
       }
       const quota = isIntake
         ? await client.query(
@@ -476,39 +517,22 @@ export class Discovery {
             "insert into acquisition_budget values($1,$2,current_date,1) on conflict(provider,request,day) do update set used=acquisition_budget.used+1 where acquisition_budget.used<$3 returning used",
             [host, request, limit],
           );
-      if (!quota.rowCount) throw Error("BUDGET");
-      const older = Number(
-        (
-          await client.query(
-            `select ((select count(*)::int from searches s join requests r on r.id=s.request join titles t on t.id=r.title where s.phase in (${
-              firstAttempt
-                ? "'waiting','searching'"
-                : "'waiting','searching','transferring','review'"
-            }) and s.expires>now() and s.due < date_trunc('day',now()) + interval '1 day' and ${
-              firstAttempt
-                ? `(s.attempt=0 or ${retriedSql})`
-                : `s.attempt>0 and not ${retriedSql}`
-            } and ${providerKinds} and r.created < $1::timestamptz) + (case when $2::boolean then (select count(*)::int from comic_intakes where (state='pending' or state='running') and expires>now() and next_attempt < date_trunc('day',now()) + interval '1 day' and ${
-              firstAttempt ? "attempts<=1" : "attempts>1"
-            } and created < $1::timestamptz) else 0 end)) as n`,
-            [createdAt, host === "getcomics"],
-          )
-        ).rows[0]?.n ?? 0,
-      );
-      const pool = firstAttempt ? newPool : repeatPool;
-      const fairShare = firstAttempt ? fairShareNew : fairShareRepeat;
-      const sharedLimit = Math.max(0, pool - older * fairShare);
-      if (sharedLimit <= 0) throw Error("BUDGET");
-      const shared = await client.query(
-        "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
-        [host + (firstAttempt ? ":new" : ":repeat"), sharedLimit],
-      );
-      if (!shared.rowCount) throw Error("BUDGET");
+      if (!quota.rowCount) {
+        if (remaining > 0 && limit < hardCap) throw Error("BUDGET_SHARE");
+        throw Error("BUDGET");
+      }
+      if (remaining <= 0) throw Error("BUDGET");
+      if (allowance < 1) throw Error("BUDGET_SHARE");
       const total = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
         [host, daily],
       );
       if (!total.rowCount) throw Error("BUDGET");
+      const shared = await client.query(
+        "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
+        [host + (firstAttempt ? ":new" : ":repeat"), daily],
+      );
+      if (!shared.rowCount) throw Error("BUDGET");
       return (
         await client.query(
           "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
@@ -646,7 +670,10 @@ export class Discovery {
       } catch (e) {
         if (
           e instanceof TransientFailure ||
-          (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET"))
+          (e instanceof Error &&
+            (e.message === "COOLDOWN" ||
+              e.message === "BUDGET" ||
+              e.message === "BUDGET_SHARE"))
         )
           throw e;
         throw Error("LAYOUT_CHANGED");
@@ -666,7 +693,11 @@ export class Discovery {
       else await this.state.tx(persist);
       return hits;
     } catch (e) {
-      if (e instanceof Error && (e.message === "COOLDOWN" || e.message === "BUDGET")) throw e;
+      if (
+        e instanceof Error &&
+        (e.message === "COOLDOWN" || e.message === "BUDGET" || e.message === "BUDGET_SHARE")
+      )
+        throw e;
       const code = e instanceof TransientFailure ? e.code : failure(e);
       await this.recordFailure(
         provider,
@@ -1072,7 +1103,7 @@ export class Discovery {
               } catch (e) {
                 record(method, q, failure(e));
                 if (
-                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
+                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "BUDGET_SHARE", "COOLDOWN", "LAYOUT_CHANGED"].includes(
                     failure(e),
                   )
                 )
@@ -1105,7 +1136,7 @@ export class Discovery {
               } catch (e) {
                 record(site + "-html", q, failure(e));
                 if (
-                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "COOLDOWN", "LAYOUT_CHANGED"].includes(
+                  ["ACCESS_REQUIRED", "RATE_LIMIT", "BUDGET", "BUDGET_SHARE", "COOLDOWN", "LAYOUT_CHANGED"].includes(
                     failure(e),
                   )
                 )
@@ -1300,6 +1331,7 @@ export class Discovery {
               if (index >= 0) hits.splice(index, 1);
               const transient = [
                 "BUDGET",
+                "BUDGET_SHARE",
                 "COOLDOWN",
                 "RATE_LIMIT",
                 "ACCESS_REQUIRED",

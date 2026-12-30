@@ -842,14 +842,28 @@ export class Searches {
           : (fitContext?.otherRunYears ?? []),
       };
       const chosen = await this.chosenListings(s.request, db);
-      let approvedKeys: string[] = [];
+      let activeChosen = chosen;
       if (chosen.length) {
+        const failedRows = (
+          await db.query(
+            "select release from discoveries where request=$1 and rejected and (reject_source='auto' or reject_source is null)",
+            [s.request],
+          )
+        ).rows as { release: Hit }[];
+        if (failedRows.length)
+          activeChosen = chosen.filter(
+            (entry) => !failedRows.some((row) => chosenListingMatches(row.release, entry)),
+          );
+      }
+      const chosenFailed = chosen.length > 0 && activeChosen.length === 0;
+      let approvedKeys: string[] = [];
+      if (activeChosen.length) {
         const matched: Array<{
           key: string;
           listingCoverage: number[];
           planCoverage: number[];
         }> = [];
-        for (const entry of chosen) {
+        for (const entry of activeChosen) {
           const row = rows.find((candidate) => chosenListingMatches(candidate.release, entry));
           if (!row) return false;
           const offer =
@@ -922,7 +936,10 @@ export class Searches {
         const single = exactComicAutoApproval(s, current.release, current.decision, !!current.pack);
         if (completeOffer?.plan.complete) {
           const fit = comicListingFit(s.data, current.release, requested, effectiveContext);
-          if (!fit.workMatch || !fit.yearOk || !fit.full || !fit.autoSafe) return false;
+          if (!fit.workMatch || !fit.yearOk || !fit.full) return false;
+          if (!chosenFailed && !fit.autoSafe) return false;
+          if (completeOffer.plan.title !== s.data.id || completeOffer.plan.year !== s.data.year)
+            return false;
           approvedKeys = [discoveryKey];
         } else if (single) {
           const currentFit = comicListingFit(s.data, current.release, requested, effectiveContext);
@@ -992,7 +1009,7 @@ export class Searches {
         " " +
         discoveryKey.slice(0, 12) +
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
-        (chosen.length
+        (chosen.length && !chosenFailed
           ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
           : s.data.kind === "manga"
             ? " once automatically for this complete manga edition. No standing trust, pack or bypass is created."
@@ -1017,7 +1034,7 @@ export class Searches {
       // existing limited-search wording for that case.
       if (
         logs.some((row) =>
-          /\b(?:BUDGET|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|SEARCH_CHANGED|PROVIDER_[A-Z_]+)\b/.test(
+          /\b(?:BUDGET(?:_SHARE)?|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|SEARCH_CHANGED|PROVIDER_[A-Z_]+)\b/.test(
             String(row.detail),
           ),
         )
@@ -1185,11 +1202,11 @@ export class Searches {
         if (lower.startsWith("web")) return "Web search";
         return "search";
       };
-      if (uniqueLimits.includes("BUDGET")) {
+      if (uniqueLimits.includes("BUDGET") || uniqueLimits.includes("BUDGET_SHARE")) {
         const budgetProviders = [
           ...new Set(
             details
-              .filter((detail) => /(?:^| · )BUDGET$/.test(detail))
+              .filter((detail) => /(?:^| · )BUDGET(?:_SHARE)?$/.test(detail))
               .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
           ),
         ];
@@ -1201,6 +1218,14 @@ export class Searches {
               : s.data.kind === "manga" || s.data.kind.startsWith("anime")
                 ? "Nyaa"
                 : "search";
+        if (uniqueLimits.includes("BUDGET_SHARE") && !uniqueLimits.includes("BUDGET")) {
+          return this.set(
+            s,
+            "waiting",
+            `Limited search: ${providerLabel} search budget is reserved for other work. Will try again shortly. See /history ${s.request.slice(0, 8)}.`,
+            60,
+          );
+        }
         const reset = (
           await this.state.pool.query(
             "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
