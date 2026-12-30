@@ -26,19 +26,9 @@ SELECT r.actor, 'request:' || r.id || ':progress', 'baseline', 'reqmsg_baseline'
 FROM requests r
 WHERE r.actor IS NOT NULL AND r.actor <> ''
 ON CONFLICT(actor, topic) DO NOTHING;
+-- Every request that existed before the update is already known for ready
+-- messages too, even if it was still downloading and finishes later.
 INSERT INTO request_messages(actor, topic, kind, mid, body, request, state)
-SELECT DISTINCT r.actor,
-       'ready:' || r.actor || ':' || r.title || ':' || r.season || ':' || f.file_key,
-       'baseline', 'reqmsg_baseline', 'baseline', r.id, 'active'
+SELECT 'system', 'baseline:ready:' || r.id, 'baseline', 'reqmsg_baseline', 'baseline', r.id, 'active'
 FROM requests r
-JOIN searches s ON s.request = r.id
-CROSS JOIN LATERAL (
-  SELECT coalesce(
-    string_agg(DISTINCT coalesce(a.covered_by::text, a.id::text), ',' ORDER BY coalesce(a.covered_by::text, a.id::text)),
-    ''
-  ) AS file_key
-  FROM assets a
-  WHERE a.title = r.title AND a.season = r.season AND a.unit = ANY(r.units) AND a.state = 'available'
-) f
-WHERE s.phase = 'complete' AND r.actor IS NOT NULL AND r.actor <> ''
 ON CONFLICT(actor, topic) DO NOTHING;

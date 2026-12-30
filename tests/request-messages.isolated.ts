@@ -307,11 +307,14 @@ test("cancelled request sends no message and removes a pending one", async () =>
     // Pending message for the cancelled request is removed, never sent.
     assert.equal((await state.pool.query("select 1 from telegram_outbox where actor=$1 and state='pending'", [actor])).rowCount, 0);
     assert.equal((await bodies(state, actor)).length, 0);
-    // A new message for the cancelled request is never queued.
-    await state.pool.query("update searches set phase='transferring' where request=$1", [request]);
+    // While the current state is cancelled no new message is queued.
     await state.pool.query("insert into search_log(request,code,detail) values($1,'CANCELLED','cancelled')", [request]);
     await dispatchRequestMessages(state);
     assert.equal((await bodies(state, actor)).length, 0);
+    // A restarted request (current state searching) is not silenced by the old log.
+    await state.pool.query("update searches set phase='searching' where request=$1", [request]);
+    await dispatchRequestMessages(state);
+    assert.equal((await bodies(state, actor)).length, 1);
   });
 });
 

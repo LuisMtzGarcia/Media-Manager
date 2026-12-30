@@ -419,12 +419,6 @@ export class Pipeline {
       await notifyWebItems(this.state);
       await deliverWebAlerts(this.state);
     }
-    try {
-      await dispatchRequestMessages(this.state);
-      await dispatchDailySummary(this.state);
-    } catch {
-      log("DELIVERY_FAILED", undefined, "messaging");
-    }
     if (!this.notify && channel !== "local" && channel !== "web") channel = "local";
     const pending = (
       await this.state.pool.query(
@@ -529,20 +523,12 @@ export class Pipeline {
           collectedEdition,
         });
         await this.state.tx(async (db) => {
+          // Local chat reads completion notices; Telegram and web ready messages
+          // are queued once by the shared request-message dispatcher.
           await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
             id,
-            body,
+            readyText,
           ]);
-          if (r.actor.startsWith("telegram:"))
-            await db.query(
-              "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
-              [r.actor, "notice:" + id, readyText],
-            );
-          else if (r.actor.startsWith("web:"))
-            await db.query(
-              "insert into web_outbox(actor,mid,direction,body,request,state,next_attempt) values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
-              [r.actor, "notice:" + id, readyText, id],
-            );
           await db.query(
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
             [id],
@@ -646,6 +632,12 @@ export class Pipeline {
         );
         await this.state.event("NOTIFICATION_FAILED", id, "messaging");
       }
+    }
+    try {
+      await dispatchRequestMessages(this.state);
+      await dispatchDailySummary(this.state);
+    } catch {
+      log("DELIVERY_FAILED", undefined, "messaging");
     }
   }
   async run(once: boolean) {
