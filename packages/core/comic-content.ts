@@ -452,8 +452,16 @@ const EXTRA_RE =
   /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
 const COLLECTED_RE =
   /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
-const VOLUME_RE = /\b(?:vol(?:ume)?|book|v)\.?\s*#?0*(\d{1,4})(?!\d)/i;
-const COMPACT_V_RE = /\bv\.?\s*0*(\d{1,4})(?!\d)/i;
+const VOLUME_MARKER_RE = /\b(volume|vol|book|v)(?:[\s._-]*)#?0*(\d{1,4})(?!\d)/i;
+function volumeMarker(text: string) {
+  const match = text.match(VOLUME_MARKER_RE);
+  if (!match) return undefined;
+  const value = Number(match[2]);
+  if (!Number.isSafeInteger(value) || value <= 0 || value > 9999) return undefined;
+  const word = match[1]!.toLowerCase();
+  const kind = word === "v" ? "v" : word === "book" ? "book" : word === "vol" ? "vol" : "volume";
+  return { kind, value, index: match.index ?? 0 };
+}
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
 const EXPLICIT_ISSUE_FOLDER_RE =
@@ -555,13 +563,8 @@ function parseIssueFromText(name: string): number | undefined {
     const value = Number(explicit[1] ?? explicit[2]);
     if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
   }
-  const compact = text.match(COMPACT_V_RE);
-  if (compact) {
-    const value = Number(compact[1]);
-    if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
-  }
-  // A volume marker without an explicit issue marker is a volume, never issue 1.
-  if (VOLUME_RE.test(text)) return undefined;
+  const volume = volumeMarker(text);
+  if (volume) return volume.kind === "v" ? volume.value : undefined;
   // Trailing or standalone short number, excluding years and release years.
   const candidates = [...text.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
     .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
@@ -612,11 +615,8 @@ function parseIssueRange(name: string): [number, number] | undefined {
 
 function parseVolumeFromText(name: string): number | undefined {
   const text = stripExt(name);
-  const match = text.match(VOLUME_RE);
-  if (match) {
-    const value = Number(match[1]);
-    if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
-  }
+  const volume = volumeMarker(text);
+  if (volume) return volume.value;
   const explicit = text.match(EXPLICIT_ISSUE_RE);
   if (explicit) return undefined;
   const candidates = [...text.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
@@ -645,13 +645,17 @@ function titleSeriesKeys(title: Title) {
   return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
 }
 
+function compactVLabel(path: string) {
+  return volumeMarker(stripExt(leafSegment(path)))?.kind === "v";
+}
+
 function candidateSeriesKey(path: string, unit: number) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
   leaf = leaf.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
   const explicit = leaf.match(
     new RegExp(
-      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d)|\\bv\\.?\\s*0*" + unit + "(?!\\d))",
+      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d)|\\bv(?:[\\s._-]*)#?0*" + unit + "(?!\\d))",
       "i",
     ),
   );
@@ -1066,7 +1070,7 @@ export async function inspectComicContent(
     if (wanted.length === 1) {
       if (info && Number.isSafeInteger(info.Number) && info.Number !== wanted[0])
         return reject("wrong issue", "single");
-      if (candidate.path && COMPACT_V_RE.test(stripExt(leafSegment(candidate.path)))) {
+      if (candidate.path && compactVLabel(candidate.path)) {
         const rank = issueCandidateRank(title, candidate.path, wanted[0]!, info);
         if (rank.yearScore === 0 || (rank.seriesScore < 2 && titleOk !== true))
           return reject("different work", "single");
@@ -1169,12 +1173,14 @@ export async function inspectComicContent(
     if (infoTitle === false) return reject("different work", "issues");
     const leaf = stripExt(leafSegment(name));
     const issueRange = parseIssueRange(leaf);
-    const compactV = COMPACT_V_RE.test(leaf);
+    const marker = volumeMarker(leaf);
+    const compactV = marker?.kind === "v";
+    const volumeLabel = !!marker && !compactV;
     const editionCandidate =
       wholeRun ||
       !!issueRange ||
       COLLECTED_RE.test(leaf) ||
-      (VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf) && !compactV);
+      (volumeLabel && !EXPLICIT_ISSUE_RE.test(leaf));
     const conflict = runConflict(title, info, editionCandidate);
     if (conflict) return reject(conflict, "issues");
     if (issueRange) {
@@ -1187,8 +1193,7 @@ export async function inspectComicContent(
       continue;
     }
     const collectedMarker = COLLECTED_RE.test(leaf);
-    const numberedVolume =
-      VOLUME_RE.test(leaf) && !EXPLICIT_ISSUE_RE.test(leaf) && !compactV;
+    const numberedVolume = volumeLabel && !EXPLICIT_ISSUE_RE.test(leaf);
     if (collectedMarker || numberedVolume) {
       const volume = parseVolumeNumber(name);
       classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
@@ -1233,7 +1238,7 @@ export async function inspectComicContent(
       let chosen: Extract<Classified, { kind: "issue" }>;
       if (list.length === 1) {
         const entry = list[0]!;
-        if (COMPACT_V_RE.test(stripExt(leafSegment(entry.path)))) {
+        if (compactVLabel(entry.path)) {
           const rank = issueCandidateRank(
             title,
             entry.path,
@@ -1264,7 +1269,7 @@ export async function inspectComicContent(
         let candidatesPool = pool.map((item) => item.entry);
         const explicit = candidatesPool.filter((entry) =>
           EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)) ||
-          COMPACT_V_RE.test(stripExt(leafSegment(entry.path))),
+          compactVLabel(entry.path),
         );
         if (explicit.length === 1) {
           chosen = explicit[0]!;

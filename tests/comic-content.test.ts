@@ -513,6 +513,69 @@ test("v01 guard applies to multi-issue packs", async () => {
   assert.equal(good.pages, 8);
 });
 
+test("hyphen, underscore, dot and leading-zero volume labels refuse like volume 1", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const labels = [
+    "volume-1",
+    "vol-1",
+    "book-1",
+    "v-01",
+    "volume_01",
+    "vol_1",
+    "book_01",
+    "v_01",
+    "volume.1",
+    "vol.01",
+    "book.1",
+    "v.01",
+    "volume-001",
+    "vol-001",
+    "book-001",
+    "v-001",
+  ];
+  for (const label of labels) {
+    const wrongSeries = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 30)),
+      }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(wrongSeries.ok, false, `single wrong series ${label}`);
+    const wrongYear = await inspectComicContent(
+      pack({ [`Run/Darth Vader ${label} (2014).cbz`]: zip(pages("bad", 30)) }),
+      vader,
+      { units: [1] },
+    );
+    assert.equal(wrongYear.ok, false, `single wrong year ${label}`);
+    const packWrongSeries = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader Dark Lord of the Sith ${label}.cbz`]: zip(pages("bad", 30)),
+        "Run/Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+      }),
+      vader,
+      { units: [1, 2] },
+    );
+    assert.equal(packWrongSeries.ok, false, `pack wrong series ${label}`);
+    const packWrongYear = await inspectComicContent(
+      pack({
+        [`Run/Darth Vader ${label} (2014).cbz`]: zip(pages("bad", 30)),
+        "Run/Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+      }),
+      vader,
+      { units: [1, 2] },
+    );
+    assert.equal(packWrongYear.ok, false, `pack wrong year ${label}`);
+  }
+});
+
 test("equally good candidates from different series are refused instead of picking by size", async () => {
   const civil: Title = {
     id: "comic:civil-war-ambiguous",
