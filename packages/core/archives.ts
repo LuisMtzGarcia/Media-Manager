@@ -178,7 +178,7 @@ function parseRarListing(text: string, limits: RarLimits) {
     const parts = name.split(/[\\/]/);
     const benign = rarBenign(parts);
     if (!parts.length || parts.some((part) => !validRarPart(part, benign)))
-      throw Error("UNSAFE_ARCHIVE");
+      throw Error("UNSAFE_PATH");
     const key = name.toLowerCase().replaceAll("\\", "/");
     if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
     seen.add(key);

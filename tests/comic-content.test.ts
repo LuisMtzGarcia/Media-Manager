@@ -666,3 +666,227 @@ test("bare numbered parts with small pages and a gap are refused as missing issu
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /missing issues 51/);
 });
+
+test("single real book with extras or side folder is judged as one book", async () => {
+  const rootPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 900; page++)
+    rootPages[`${String(page).padStart(4, "0")}.jpg`] = strToU8("p" + page);
+  const withInfo = zip({
+    ...rootPages,
+    "ComicInfo.xml": info("Y: The Last Man", 1, 900),
+    "Extras/001.jpg": strToU8("e1"),
+    "Extras/002.jpg": strToU8("e2"),
+  });
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const report = await inspectComicContent(withInfo, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.equal(report.pages, 900);
+  assert.deepEqual(report.candidates.map((entry) => entry.path), [""]);
+
+  const withoutInfo = zip({ ...rootPages, "Covers/001.jpg": strToU8("cover") });
+  const bare = await inspectComicContent(withoutInfo, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(bare.ok, true, bare.reason);
+  assert.equal(bare.pages, 900);
+  assert.deepEqual(bare.candidates.map((entry) => entry.path), [""]);
+
+  const nested = pack({
+    "Y The Last Man.cbz": zip({
+      ...rootPages,
+      "ComicInfo.xml": info("Y: The Last Man", 1, 900),
+    }),
+    "Extras/001.jpg": strToU8("e1"),
+    "Covers/001.jpg": strToU8("c1"),
+  });
+  const nestedReport = await inspectComicContent(nested, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(nestedReport.ok, true, nestedReport.reason);
+  assert.equal(nestedReport.pages, 900);
+  assert.deepEqual(nestedReport.candidates.map((entry) => entry.path), ["Y The Last Man.cbz"]);
+
+  const sideFolder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 900; page++)
+    sideFolder[`${String(page).padStart(4, "0")}.jpg`] = strToU8("p" + page);
+  sideFolder["Pinup/001.jpg"] = strToU8("pin");
+  sideFolder["Pinup/002.jpg"] = strToU8("pin2");
+  const sideReport = await inspectComicContent(zip(sideFolder), title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(sideReport.ok, true, sideReport.reason);
+  assert.equal(sideReport.pages, 900);
+  assert.deepEqual(sideReport.candidates.map((entry) => entry.path), [""]);
+});
+
+test("ComicInfo Number 1 is an edition number only on a big enough whole-run book", async () => {
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const bigBook = issueCbz(1, 900);
+  const named = pack({ "Y The Last Man 001.cbz": bigBook });
+  const accepted = await inspectComicContent(named, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  assert.equal(accepted.mode, "edition");
+  assert.equal(accepted.pages, 900);
+  const small = pack({ "Y The Last Man 001.cbz": issueCbz(1, 24) });
+  const refused = await inspectComicContent(small, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man Omnibus (2002)",
+  });
+  assert.equal(refused.ok, false);
+  const volumeLess = pack({ "Y The Last Man 001.cbz": bigBook });
+  const acceptedVolumeLess = await inspectComicContent(volumeLess, title, {
+    units: wanted,
+    releaseName: "Y - The Last Man (2002)",
+  });
+  assert.equal(acceptedVolumeLess.ok, true, acceptedVolumeLess.reason);
+});
+
+test("one issue plus extras works and a wrong issue is still refused", async () => {
+  const right = pack({
+    "Y The Last Man 001.cbz": issueCbz(1, 4),
+    "Extras/001.jpg": strToU8("e1"),
+  });
+  const ok = await inspectComicContent(right, title, {
+    units: [1],
+    releaseName: "Y: The Last Man #1 (2002)",
+  });
+  assert.equal(ok.ok, true, ok.reason);
+  assert.equal(ok.mode, "single");
+  assert.equal(ok.pages, 4);
+  const wrong = pack({
+    "Y The Last Man 002.cbz": issueCbz(2, 4),
+    "Extras/001.jpg": strToU8("e1"),
+  });
+  const refused = await inspectComicContent(wrong, title, {
+    units: [1],
+    releaseName: "Y: The Last Man #1 (2002)",
+  });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason ?? "", /wrong issue/);
+});
+
+test("wrapper folder or nested TPB and volume markers follow the release name", async () => {
+  const miracle: Title = { id: "comic:mister-miracle", name: "Mister Miracle", year: 2017, kind: "comic", aliases: [], finished: true, released: 12 };
+  const miraclePages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 320; page++) miraclePages[`Mister Miracle (TPB) (2019)/${String(page).padStart(4, "0")}.jpg`] = strToU8("m");
+  const wanted12 = Array.from({ length: 12 }, (_, index) => index + 1);
+  const wrapper = await inspectComicContent(zip(miraclePages), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle (TPB) (2019)",
+  });
+  assert.equal(wrapper.ok, true, wrapper.reason);
+  assert.equal(wrapper.mode, "edition");
+  assert.equal(wrapper.pages, 320);
+  const nestedPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 320; page++) nestedPages[String(page).padStart(4, "0") + ".jpg"] = strToU8("m");
+  const nested = await inspectComicContent(
+    pack({ "Mister Miracle (TPB) (2019).cbz": zip(nestedPages) }),
+    miracle,
+    { units: wanted12, releaseName: "Mister Miracle (TPB) (2019)" },
+  );
+  assert.equal(nested.ok, true, nested.reason);
+  assert.equal(nested.pages, 320);
+
+  const days: Title = { id: "comic:30-days", name: "30 Days of Night", year: 2002, kind: "comic", aliases: [], finished: true, released: 3 };
+  const daysPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 100; page++) daysPages[`30 Days of Night/${String(page).padStart(3, "0")}.jpg`] = strToU8("d");
+  const daysReport = await inspectComicContent(zip(daysPages), days, {
+    units: [1, 2, 3],
+    releaseName: "30 Days of Night (2002)",
+  });
+  assert.equal(daysReport.ok, true, daysReport.reason);
+  assert.equal(daysReport.pages, 100);
+
+  const hawkeye: Title = { id: "comic:hawkeye-saga", name: "Hawkeye", year: 2012, kind: "comic", aliases: [], finished: true, released: 22 };
+  const sagaPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 500; page++) sagaPages[`Hawkeye Saga Edition/${String(page).padStart(3, "0")}.jpg`] = strToU8("h");
+  const saga = await inspectComicContent(zip(sagaPages), hawkeye, {
+    units: Array.from({ length: 22 }, (_, index) => index + 1),
+    releaseName: "Hawkeye Saga Edition (2012)",
+  });
+  assert.equal(saga.ok, true, saga.reason);
+  assert.equal(saga.pages, 500);
+
+  const young: Title = { id: "comic:young-avengers", name: "Young Avengers", year: 2005, kind: "comic", aliases: [], finished: true, released: 12 };
+  const youngPages: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 350; page++) youngPages[`Young Avengers Ultimate Collection/${String(page).padStart(3, "0")}.jpg`] = strToU8("y");
+  const ultimate = await inspectComicContent(zip(youngPages), young, {
+    units: wanted12,
+    releaseName: "Young Avengers Ultimate Collection (2005)",
+  });
+  assert.equal(ultimate.ok, true, ultimate.reason);
+  assert.equal(ultimate.pages, 350);
+});
+
+test("wrapper refusals: Vol 2+, declared range, too few pages, release Vol 1 for longer run", async () => {
+  const miracle: Title = { id: "comic:mister-miracle2", name: "Mister Miracle", year: 2017, kind: "comic", aliases: [], finished: true, released: 12 };
+  const wanted12 = Array.from({ length: 12 }, (_, index) => index + 1);
+  const makePages = (folder: string, pages: number) => {
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= pages; page++) files[`${folder}/${String(page).padStart(4, "0")}.jpg`] = strToU8("x");
+    return zip(files);
+  };
+  const vol2 = await inspectComicContent(makePages("Mister Miracle (TPB) Vol. 2 (2019)", 320), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle (TPB) (2019)",
+  });
+  assert.equal(vol2.ok, false);
+  const declaredRange = await inspectComicContent(makePages("Mister Miracle (TPB) (2019)", 900), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle Vol. 1-5 (2019)",
+  });
+  assert.equal(declaredRange.ok, false);
+  assert.match(declaredRange.reason ?? "", /missing volume/);
+  const tooFew = await inspectComicContent(makePages("Mister Miracle (TPB) (2019)", 100), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle (TPB) (2019)",
+  });
+  assert.equal(tooFew.ok, false);
+  assert.match(tooFew.reason ?? "", /tiny page count/);
+  const releaseVol1 = await inspectComicContent(makePages("Mister Miracle Vol. 1 (2019)", 320), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle Vol. 1 (2019)",
+  });
+  assert.equal(releaseVol1.ok, false);
+  const leafVol1Allowed = await inspectComicContent(makePages("Mister Miracle Vol. 1 (2019)", 320), miracle, {
+    units: wanted12,
+    releaseName: "Mister Miracle (2019)",
+  });
+  assert.equal(leafVol1Allowed.ok, true, leafVol1Allowed.reason);
+});
+
+test("Ultimate Fantastic Four Vol. 1-11 volume files are accepted and a missing volume refused", async () => {
+  const title: Title = { id: "comic:uff", name: "Ultimate Fantastic Four", year: 2004, kind: "comic", aliases: [], finished: true, released: 60 };
+  const wanted = Array.from({ length: 60 }, (_, index) => index + 1);
+  const members: Record<string, Buffer> = {};
+  for (let volume = 1; volume <= 11; volume++) {
+    const pages: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= 140; page++) pages[String(page).padStart(3, "0") + ".jpg"] = strToU8("v");
+    members[`Ultimate Fantastic Four Vol. ${volume}.cbz`] = zip(pages);
+  }
+  const all = await inspectComicContent(pack(members), title, {
+    units: wanted,
+    releaseName: "Ultimate Fantastic Four Vol. 1-11 (2004)",
+  });
+  assert.equal(all.ok, true, all.reason);
+  assert.equal(all.mode, "edition");
+  assert.equal(all.pages, 1540);
+  assert.deepEqual(all.volumes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  const { ["Ultimate Fantastic Four Vol. 5.cbz"]: _missing, ...rest } = members;
+  const missing = await inspectComicContent(pack(rest), title, {
+    units: wanted,
+    releaseName: "Ultimate Fantastic Four Vol. 1-11 (2004)",
+  });
+  assert.equal(missing.ok, false);
+  assert.match(missing.reason ?? "", /missing volume 5/);
+});

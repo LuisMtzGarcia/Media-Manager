@@ -1,11 +1,10 @@
 import { lstat, open, readFile, unlink } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
-import { prepareArchive } from "./archives";
 import {
   COMIC_CONTENT_REASONS,
   comicContentCode,
@@ -36,7 +35,6 @@ import { normalizeBook } from "./book-normalize";
 import { inspectBook, openBookZip, packBook, validateImagePage } from "./books";
 import { catalog, normalize, type Title } from "./catalog";
 import { discoveryDailyBudget, isMangaAnthology } from "./discovery";
-import { manifest } from "./grants";
 import { bind, validateIdentity } from "./intake";
 import { megaClient } from "./mega";
 import { mangaFileEvidence, type Hit, type Target, type Verdict } from "./selection";
@@ -2922,39 +2920,12 @@ export class BookAcquisition {
         const rar5 = Buffer.from("526172211a070100", "hex");
         if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
           throw Error("UNSAFE_ARCHIVE");
-        try {
-          report = await inspectComicContent(data, title, {
-            units: wantedUnits,
-            processingDir,
-            releaseName: plan.name,
-          });
-          input = data;
-        } catch (error) {
-          if (
-            !(error instanceof Error) ||
-            !["UNSAFE_PATH", "VOLUME_OFFLINE"].includes(error.message)
-          )
-            throw error;
-          const [grant] = manifest([
-            {
-              title: title.id,
-              year: title.year,
-              kind: "comic",
-              season: plan.season,
-              unit: number,
-              authorized: true,
-              name: title.name.slice(0, 120),
-              bytes: data.length,
-              sha256: originalHash,
-              via:
-                Array.isArray(plan.ids) && plan.ids.length
-                  ? { type: "pixeldrain" as const, ids: plan.ids }
-                  : { type: "local" as const, file: basename(downloaded.path) },
-              archive: { format: "cbr" },
-            },
-          ]);
-          input = await prepareArchive(downloaded.path, grant, title);
-        }
+        report = await inspectComicContent(data, title, {
+          units: wantedUnits,
+          processingDir,
+          releaseName: plan.name,
+        });
+        input = data;
       }
       if (title.kind === "comic") {
         report ??= await inspectComicContent(input, title, {

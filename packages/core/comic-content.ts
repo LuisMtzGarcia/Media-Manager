@@ -207,7 +207,72 @@ type Candidate = {
   info?: BookInfo;
   imageNames: string[];
   side?: boolean;
+  folder?: boolean;
+  container?: string;
 };
+
+function hasFolderStructureMarker(folderName: string) {
+  return (
+    /\d/.test(folderName) ||
+    /#/.test(folderName) ||
+    /\b(?:chapter|ch|part|pt|issue|vol(?:ume)?|book)\b/i.test(folderName)
+  );
+}
+
+function markStructuralSide(candidates: Candidate[]) {
+  const groups = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const key = candidate.container ?? "";
+    const list = groups.get(key) ?? [];
+    list.push(candidate);
+    groups.set(key, list);
+  }
+  for (const group of groups.values()) {
+    const maxPages = Math.max(...group.map((candidate) => candidate.pages));
+    if (maxPages < COMIC_CONTENT_MIN_ISSUE_PAGES) continue;
+    for (const candidate of group) {
+      if (!candidate.folder || candidate.info) continue;
+      if (hasFolderStructureMarker(leafSegment(candidate.path))) continue;
+      if (
+        candidate.pages < maxPages &&
+        candidate.pages <= Math.max(2, Math.floor(maxPages * 0.25))
+      )
+        candidate.side = true;
+    }
+  }
+}
+
+function declaredVolumeNumber(releaseName: string | undefined) {
+  const text = releaseName ?? "";
+  if (declaredRanges(text).volumeRange) return undefined;
+  const match = text.match(
+    /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function leafVolumeNumber(path: string) {
+  const leaf = stripExt(leafSegment(path));
+  const match = leaf.match(/\b(?:vol(?:ume)?|book)\b\.?\s*#?0*(\d{1,4})(?!\d)/i);
+  if (!match) return undefined;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function releaseNameAllowsEditionNumber(
+  releaseName: string | undefined,
+  wholeRun: boolean,
+) {
+  if (wholeRun) return true;
+  if (!releaseName) return true;
+  return (
+    !/\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?|deluxe|omnibus|compendium)\b\.?\s*#?\d+/i.test(
+      releaseName,
+    ) && !/#\s*\d+/.test(releaseName)
+  );
+}
 
 function parseInfoBuffer(bytes: Buffer | undefined): BookInfo | undefined {
   if (!bytes) return undefined;
@@ -489,31 +554,19 @@ function groupCandidates(
   const candidates: Candidate[] = [];
   if (!imageGroups.size) return candidates;
   const rootXml = xmlByParent.get("");
-  const maxPages = Math.max(...[...imageGroups.values()].map((group) => group.pages));
   for (const [parent, group] of imageGroups) {
     const path = [prefix, parent].filter(Boolean).join("/");
     const xml =
       xmlByParent.get(parent) ??
       (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
     const info = parseInfoBuffer(xml);
-    const folderName = leafSegment(parent || path);
-    const hasStructureMarker =
-      /\d/.test(folderName) ||
-      /#/.test(folderName) ||
-      /\b(?:chapter|ch|part|pt|issue|vol(?:ume)?|book)\b/i.test(folderName);
-    const side =
-      imageGroups.size > 1 &&
-      !info &&
-      !hasStructureMarker &&
-      maxPages >= COMIC_CONTENT_MIN_ISSUE_PAGES &&
-      group.pages < maxPages &&
-      group.pages <= Math.max(2, Math.floor(maxPages * 0.25));
     candidates.push({
       path,
       pages: group.pages,
       ...(info ? { info } : {}),
       imageNames: group.names,
-      ...(side ? { side: true } : {}),
+      folder: true,
+      container: prefix,
     });
   }
   return candidates;
@@ -550,10 +603,15 @@ async function analyzeArchive(
       if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
         if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
         const path = [prefix, page.path].filter(Boolean).join("/");
-        candidates.push(...(await analyzeArchive(page.bytes, limits, depth + 1, path, processingDir)));
+        const nested = await analyzeArchive(page.bytes, limits, depth + 1, path, processingDir);
+        for (const candidate of nested) {
+          if (candidate.path === path) candidate.container = prefix;
+          candidates.push(candidate);
+        }
       }
     }
     candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
+    markStructuralSide(candidates);
     return candidates;
   }
   const candidates: Candidate[] = [];
@@ -574,9 +632,14 @@ async function analyzeArchive(
     if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
     const path = [prefix, entry.name].filter(Boolean).join("/");
     const bytes = await entry.read();
-    candidates.push(...(await analyzeArchive(bytes, limits, depth + 1, path, processingDir)));
+    const nested = await analyzeArchive(bytes, limits, depth + 1, path, processingDir);
+    for (const candidate of nested) {
+      if (candidate.path === path) candidate.container = prefix;
+      candidates.push(candidate);
+    }
   });
   candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
+  markStructuralSide(candidates);
   return candidates;
 }
 
@@ -677,11 +740,15 @@ export async function inspectComicContent(
     candidates: [],
   });
 
+  const realCandidates = candidates.filter(
+    (candidate) => !candidate.side && !isExtraName(candidate.path),
+  );
+  if (!realCandidates.length) return reject("no requested issues", "issues");
+
   // A single flat book (or a single folder/archive) is one work. If several
   // issues are requested it is judged as an edition/omnibus.
-  if (candidates.length === 1) {
-    const candidate = candidates[0]!;
-    if (candidate.path && isExtraName(candidate.path)) return reject("no requested issues", "issues");
+  if (realCandidates.length === 1) {
+    const candidate = realCandidates[0]!;
     const info = candidate.info;
     const titleOk = infoMatchesTitle(title, info);
     if (titleOk === false) return reject("different work", wanted.length > 1 ? "edition" : "single");
@@ -729,19 +796,50 @@ export async function inspectComicContent(
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
-      const issue = parseIssueNumber(candidate.path);
-      if (issue !== undefined) {
+      const parsedIssue = parseIssueNumber(candidate.path);
+      const withoutBrackets = leaf.replace(/[\(\[][^)\]]*[\)\]]/g, " ").trim();
+      const issue =
+        parsedIssue !== undefined &&
+        (EXPLICIT_ISSUE_RE.test(leaf) ||
+          /(?:^|[\s._-])0*\d{1,4}$/.test(withoutBrackets))
+          ? parsedIssue
+          : undefined;
+      const minimumForRun =
+        COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
+      const editionNumber =
+        !!info &&
+        Number(info.Number) === 1 &&
+        candidate.pages >= minimumForRun &&
+        releaseNameAllowsEditionNumber(options.releaseName, wholeRun);
+      if (issue !== undefined && !editionNumber) {
         const missing = wanted.filter((unit) => unit !== issue);
         return reject("missing issues " + missing.join(", "), "issues");
       }
-      if (VOLUME_RE.test(leaf) || /\btpb\b/i.test(leaf)) {
-        const missing = declared.volumeRange
-          ? Array.from(
-              { length: declared.volumeRange[1] - declared.volumeRange[0] + 1 },
-              (_, index) => declared.volumeRange![0] + index,
-            ).filter((volume) => volume !== 1)
-          : wanted.slice(1);
-        return reject("missing volume " + (missing.join(", ") || "2"), "edition");
+      if (!editionNumber) {
+        const leafVolume = leafVolumeNumber(candidate.path);
+        const declaredRange = declaredRanges(options.releaseName).volumeRange;
+        const declaredSingle = declaredVolumeNumber(options.releaseName);
+        if (declaredRange) {
+          const present = leafVolume ?? declaredRange[0];
+          const missing: number[] = [];
+          for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
+            if (volume !== present) missing.push(volume);
+          if (missing.length)
+            return reject("missing volume " + missing.join(", "), "edition");
+          if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
+            return reject("missing volume 2", "edition");
+        }
+        if (declaredSingle !== undefined && wanted.length > 1) {
+          const missing = wanted
+            .slice(1)
+            .slice(0, 20)
+            .map((_, index) => index + 2);
+          return reject("missing volume " + missing.join(", "), "edition");
+        }
+        if (leafVolume !== undefined && leafVolume >= 2)
+          return reject("missing volume 1", "edition");
+        // A wrapper folder/file name decides nothing beyond the release name;
+        // the page floor below still rejects a short book.
       }
     }
     const minimum = COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
