@@ -7681,3 +7681,171 @@ test("top-level CBR files RAR4 and RAR5 handle complete runs, extras, wrong seri
     }
   }
 });
+
+test("live collected-edition titles import as one stored book across forms", async () => {
+  const page = await jpeg("#445566");
+  const colors = ["#111111", "#222222", "#333333", "#444444", "#555555", "#666666", "#777777", "#888888", "#999999", "#aaaaaa", "#bbbbbb", "#cccccc"];
+  const colorPages = await Promise.all(colors.map((color) => jpeg(color)));
+  const shapes: Array<{
+    id: string;
+    name: string;
+    year: number;
+    series: string;
+    seriesYear: number;
+    volumeYear: number;
+    pages: number;
+    issues: number;
+    isUff?: boolean;
+  }> = [
+    { id: "uff-live", name: "Ultimate Fantastic Four Vol. 1 \u2013 11 (TPB)", year: 2005, series: "Ultimate Fantastic Four", seriesYear: 2005, volumeYear: 2005, pages: 1540, issues: 11, isUff: true },
+    { id: "30-live", name: "30 Days of Night (TPB)", year: 2002, series: "30 Days of Night", seriesYear: 2002, volumeYear: 2002, pages: 100, issues: 3 },
+    { id: "ya-live", name: "Young Avengers Ultimate Collection (TPB)", year: 2010, series: "Young Avengers", seriesYear: 2005, volumeYear: 2005, pages: 350, issues: 12 },
+    { id: "hawk-live", name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)", year: 2021, series: "Hawkeye", seriesYear: 2012, volumeYear: 2012, pages: 500, issues: 22 },
+    { id: "mm-live", name: "Mister Miracle (TPB)", year: 2019, series: "Mister Miracle", seriesYear: 2017, volumeYear: 2017, pages: 320, issues: 12 },
+  ];
+  const pageMap = (prefix: string, count: number, bytes: Buffer = page) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, index) => [
+        `${prefix}${String(index + 1).padStart(4, "0")}.jpg`,
+        bytes,
+      ]),
+    ) as Record<string, Uint8Array>;
+  const infoFor = (shape: (typeof shapes)[number], pages = shape.pages) =>
+    strToU8(
+      `<ComicInfo><Series>${shape.series}</Series><Number>1</Number><Year>${shape.seriesYear}</Year><Volume>${shape.volumeYear}</Volume><PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
+    );
+  const distribute = (total: number, parts: number) =>
+    Array.from({ length: parts }, (_, index) =>
+      Math.floor(total / parts) + (index < total % parts ? 1 : 0),
+    );
+  const run = async (
+    shape: (typeof shapes)[number],
+    label: string,
+    archive: Buffer,
+    ok: boolean,
+    expectedPages = shape.pages,
+    expectedOrder?: Buffer[],
+  ) => {
+    const title: Title = {
+      id: `comic:${shape.id}`,
+      name: shape.name,
+      year: shape.year,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+      released: 60,
+    };
+    const release: Hit = {
+      provider: "getcomics",
+      ref: `/dc/${shape.id}/`,
+      name: `${shape.name} (${shape.year})`,
+      issuer: "getcomics-uploader",
+      mirrors: ["direct:https://files.example.test/live.cbz"],
+      bytes: archive.length,
+    };
+    const plan: BookPlan = {
+      book: true,
+      title: title.id,
+      year: title.year,
+      kind: "comic",
+      season: 1,
+      unit: 1,
+      name: release.name,
+      issuer: "getcomics-uploader",
+      quality: 0,
+      source: "getcomics",
+      provider: "getcomics",
+      identity: "getcomics/getcomics-uploader",
+      ref: release.ref,
+      mirrors: release.mirrors,
+      english: true,
+      coverage: [1],
+      complete: true,
+    };
+    const fixture = fakeBookState(title, release as unknown as Record<string, unknown>, {
+      unit: 1,
+      units: [1],
+    });
+    const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-live-")));
+    try {
+      const files = new Map<string, Buffer>();
+      const { storage, published, quarantine } = virtualStorage(files, root);
+      const http = async () =>
+        new Response(archive as unknown as BodyInit, {
+          status: 200,
+          headers: { "content-type": "application/octet-stream", "content-length": String(archive.length) },
+        });
+      const acquisition = newBookAcquisition(fixture.state, storage, undefined, http as unknown as typeof fetch);
+      const job = { ...bookJob(plan, fixture), rule: plan };
+      if (ok) {
+        assert.equal(await acquisition.transfer(job, async () => true), "bound", `${shape.id} ${label}`);
+        assert.equal(quarantine.length, 0, `${shape.id} ${label}`);
+        assert.equal(published.length, 1, `${shape.id} ${label}`);
+        const normalized = files.get(join(root, "Downloads", "Complete", published[0]!.name))!;
+        const entries = unzipSync(normalized);
+        const names = Object.keys(entries)
+          .filter((name) => /\.jpg$/i.test(name))
+          .sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
+        assert.equal(names.length, expectedPages, `${shape.id} ${label}`);
+        if (expectedOrder) {
+          for (let index = 0; index < expectedOrder.length; index++)
+            assert.equal(
+              Buffer.from(entries[names[index]!]!).equals(expectedOrder[index]!),
+              true,
+              `${shape.id} ${label} page ${index + 1}`,
+            );
+        }
+        assert.equal((await inspectBook(normalized)).pages, expectedPages);
+      } else {
+        await assert.rejects(acquisition.transfer(job, async () => true), `${shape.id} ${label}`);
+        assert.equal(published.length, 0, `${shape.id} ${label}`);
+        assert.equal(fixture.sources.length, 0, `${shape.id} ${label}`);
+      }
+    } finally {
+      await fspModule.rm(root, { recursive: true, force: true });
+    }
+  };
+  for (const shape of shapes) {
+    const flat = cbz(pageMap("", shape.pages));
+    const seriesInfo = cbz({ ...pageMap("", shape.pages), "ComicInfo.xml": infoFor(shape) });
+    const wrapper = cbz(pageMap(`${shape.name}/`, shape.pages));
+    await run(shape, "flat no ComicInfo", flat, true);
+    await run(shape, "flat series ComicInfo", seriesInfo, true);
+    await run(shape, "wrapper folder", wrapper, true);
+    if (shape.isUff) {
+      const members: Record<string, Uint8Array> = {};
+      const order: Buffer[] = [];
+      const perVolume = 140;
+      for (let volume = 1; volume <= 11; volume++) {
+        const bytes = colorPages[(volume - 1) % colorPages.length]!;
+        members[`Ultimate Fantastic Four Vol. ${volume}.cbz`] = cbz(pageMap("", perVolume, bytes));
+        for (let pageIndex = 0; pageIndex < perVolume; pageIndex++) order.push(bytes);
+      }
+      await run(shape, "11 volume files", cbz(members), true, 1540, order);
+      const { ["Ultimate Fantastic Four Vol. 5.cbz"]: _missing, ...rest } = members;
+      const missingArchive = cbz(rest);
+      await run(shape, "missing volume 5", missingArchive, false);
+    } else {
+      const counts = distribute(shape.pages, shape.issues);
+      const members: Record<string, Uint8Array> = {};
+      const order: Buffer[] = [];
+      for (let issue = 1; issue <= shape.issues; issue++) {
+        const bytes = colorPages[(issue - 1) % colorPages.length]!;
+        members[`#${issue}.cbz`] = cbz(pageMap("", counts[issue - 1]!, bytes));
+        for (let pageIndex = 0; pageIndex < counts[issue - 1]!; pageIndex++) order.push(bytes);
+      }
+      await run(shape, "folders per issue", cbz(members), true, shape.pages, order);
+    }
+    const cbrArchive = rar4({ ...pageMap("", shape.pages), "ComicInfo.xml": infoFor(shape) });
+    await run(shape, "top-level CBR", cbrArchive, true);
+    const wrongSeries = cbz({
+      ...pageMap("", 60),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>Avengers</Series><Number>1</Number><Year>${shape.seriesYear}</Year><Volume>${shape.volumeYear}</Volume><PageCount>60</PageCount></ComicInfo>`,
+      ),
+    });
+    await run(shape, "wrong series", wrongSeries, false);
+    const tiny = cbz(pageMap("", 24));
+    await run(shape, "24 pages", tiny, false);
+  }
+});

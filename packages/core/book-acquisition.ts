@@ -173,6 +173,8 @@ const NORMALIZE_ERRORS = new Set([
   "CONTENT_MISMATCH",
 ]);
 
+const validatedComicPage = new Map<string, Promise<string>>();
+
 async function comicPackBook(
   title: Title,
   number: number,
@@ -182,7 +184,21 @@ async function comicPackBook(
   let index = 0;
   for (const issue of extracted) {
     for (const page of issue.pages) {
-      const ext = await validateImagePage(page.bytes, page.name.toLowerCase());
+      const lowerName = page.name.toLowerCase();
+      const cacheKey = digest(page.bytes);
+      let pending = validatedComicPage.get(cacheKey);
+      if (!pending) {
+        pending = validateImagePage(page.bytes, lowerName);
+        if (validatedComicPage.size >= 4000) validatedComicPage.clear();
+        validatedComicPage.set(cacheKey, pending);
+        pending.catch(() => validatedComicPage.delete(cacheKey));
+      }
+      const ext = await pending;
+      if (
+        !lowerName.endsWith("." + ext) &&
+        !(ext === "jpeg" && lowerName.endsWith(".jpg"))
+      )
+        throw Error("BAD_PAGE");
       files[String(++index).padStart(4, "0") + "." + (ext === "jpeg" ? "jpg" : ext)] =
         page.bytes;
     }
@@ -2975,14 +2991,16 @@ export class BookAcquisition {
       await this.quarantine(originalHash, data);
       throw Error("BAD_MANIFEST");
     }
-    try {
-      const { info } = await inspectBook(normalized, {
-        mangaVolume: !!plan.volume || wholeVolume !== undefined,
-      });
-      validateIdentity(title, number, info);
-    } catch {
-      await this.quarantine(originalHash, data);
-      throw Error("BAD_METADATA");
+    if (title.kind !== "comic") {
+      try {
+        const { info } = await inspectBook(normalized, {
+          mangaVolume: !!plan.volume || wholeVolume !== undefined,
+        });
+        validateIdentity(title, number, info);
+      } catch {
+        await this.quarantine(originalHash, data);
+        throw Error("BAD_METADATA");
+      }
     }
     return {
       data: normalized,

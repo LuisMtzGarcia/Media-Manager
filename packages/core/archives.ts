@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { lstat, mkdtemp, realpath, rm, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, statfs, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { strToU8 } from "fflate";
@@ -263,18 +263,34 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
       throw Error("UNSAFE_ARCHIVE");
     }
     const entries = parseRarListing(listed, limits);
+    const extractDir = join(dir, "extract");
+    await mkdir(extractDir, { recursive: true });
+    try {
+      await run(
+        executable,
+        [
+          "x",
+          "-y",
+          `-o${extractDir}`,
+          "-sccUTF-8",
+          "-p-",
+          "-bd",
+          "-spd",
+          "-mmt=1",
+          "--",
+          path,
+        ],
+        { timeout: 120000, maxBuffer: 4 * mib, windowsHide: true },
+      );
+    } catch {
+      throw Error("UNSAFE_ARCHIVE");
+    }
     const pages: RarPage[] = [];
     let extracted = 0;
     for (const entry of entries) {
       let bytes: Buffer;
       try {
-        const result = await run(executable, ["e", "-so", ...common, entry.name], {
-          timeout: 20000,
-          maxBuffer: entry.size + 1,
-          encoding: "buffer",
-          windowsHide: true,
-        });
-        bytes = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout);
+        bytes = await readFile(join(extractDir, ...entry.path.split("/")));
       } catch {
         throw Error("UNSAFE_ARCHIVE");
       }
