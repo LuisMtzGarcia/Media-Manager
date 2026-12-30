@@ -503,6 +503,30 @@ test("normalizeBook accepts metadata parentheticals before or after the issue nu
   }
 });
 
+test("normalizeBook accepts exact-title folders with numbered pages", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const files: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    files[`Hawkeye/${String(index).padStart(3, "0")}.jpg`] = page;
+  const plain = await normalizeBook(cbz(files), hawkeye, 1, true);
+  assert.equal((await inspectBook(plain)).pages, 4);
+  const withInfo = await normalizeBook(
+    cbz({ ...files, "Hawkeye/ComicInfo.xml": comicInfo("Hawkeye", 1, 2012, 4, "en") }),
+    hawkeye,
+    1,
+    true,
+  );
+  assert.equal((await inspectBook(withInfo)).pages, 4);
+});
+
 test("normalizeBook refuses mislabeled issue numbers with metadata parentheticals", async () => {
   const vader: Title = {
     id: "comic:darth-vader-2017",

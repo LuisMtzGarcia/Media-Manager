@@ -493,7 +493,7 @@ function assertNoMalformedVolumeLabels(pages: Page[], title: Title) {
     const remainderTokens = match ? tokens.slice(match.end) : tokens;
     const remainder = remainderTokens.join(" ");
     if (hasVolumeLabelToken(remainder)) throw Error("BAD_METADATA");
-    if (match) {
+    if (match && remainderTokens.length > 0) {
       const first = remainderTokens[0] ?? "";
       const second = remainderTokens[1] ?? "";
       const clean =
@@ -518,7 +518,8 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot
   const chapter = new Set<number>();
   const issue = new Set<number>();
   for (const raw of labels) {
-    const tokens = labelTokens(replaceFormatBrackets(raw));
+    const cleaned = replaceFormatBrackets(raw);
+    const tokens = labelTokens(cleaned);
     const match = findTitleMatch(tokens, candidates);
     if (match) {
       const next = tokens[match.end];
@@ -535,7 +536,7 @@ function validateSourceLabels(pages: Page[], title: Title, unit: number, oneShot
     ) {
       throw Error("BAD_METADATA");
     }
-    collectLabelNumbers(raw, volume, chapter, issue);
+    collectLabelNumbers(cleaned, volume, chapter, issue);
   }
   if ([volume, chapter, issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
   // An explicit volume label identifies a volume. Never reinterpret it as a chapter.
