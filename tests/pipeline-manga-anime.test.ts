@@ -395,6 +395,34 @@ class MemoryDB {
     }
     if (lower.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
     if (lower.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
+    if (lower.startsWith("select phase from searches where request=$1 for update")) {
+      const search = this.searches.get(String(p[0]));
+      return search ? this.ok([{ phase: search.phase }]) : this.ok([], 0);
+    }
+    if (
+      lower.startsWith(
+        "select actor,topic,mid from request_messages where request=$1 and (kind in ('started','setback')",
+      )
+    )
+      return this.ok([], 0);
+    if (
+      lower.startsWith(
+        "delete from telegram_outbox where request=$1 and state='pending' and (mid like 'reqmsg_started_%'",
+      )
+    )
+      return this.ok([], 0);
+    if (
+      lower.startsWith(
+        "delete from web_outbox where request=$1 and direction='out' and state='pending' and (mid like 'reqmsg_started_%'",
+      )
+    )
+      return this.ok([], 0);
+    if (lower.startsWith("select actor from requests where id=$1")) {
+      const request = this.requests.find((row) => row.id === String(p[0]));
+      return request ? this.ok([{ actor: request.actor }]) : this.ok([], 0);
+    }
+    if (lower.startsWith("delete from actor_notices where actor=$1 and delivered is null"))
+      return this.ok([], 0);
 
     if (lower.startsWith("insert into follows(actor,title,season) values($1,$2,$3)")) {
       const [actor, title, season] = [String(p[0]), String(p[1]), Number(p[2])];
