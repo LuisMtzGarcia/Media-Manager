@@ -742,7 +742,7 @@ export async function splitBookCollection(
       title,
       item.unit,
       true,
-      processingDir ? { processingDir } : {},
+      processingDir ? { processingDir, collection: true } : { collection: true },
     );
     const inspected = await inspectBook(normalized);
     validateIdentity(title, item.unit, inspected.info);

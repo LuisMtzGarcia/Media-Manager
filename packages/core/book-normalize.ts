@@ -648,6 +648,7 @@ function validateSourceLabels(
     if (
       sourceVolume === undefined &&
       !hasMetronInfo &&
+      !volumeContext &&
       volume.size === 0 &&
       chapter.size === 0 &&
       issue.size === 0 &&
@@ -663,19 +664,6 @@ function validateSourceLabels(
     }
     return;
   }
-  if (
-    sourceVolume === undefined &&
-    !hasMetronInfo &&
-    archive.volume.size === 0 &&
-    pageVolume.size === 0 &&
-    chapterVolume.size === 0 &&
-    archive.chapter.size === 0 &&
-    pageChapter.size === 0 &&
-    archive.issue.size === 0 &&
-    pageIssue.size === 0 &&
-    unit !== 1
-  )
-    throw Error("BAD_METADATA");
   if (sourceVolume !== undefined && sourceVolume !== unit) throw Error("BAD_METADATA");
   if ([archive.volume, archive.issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
   if (archive.volume.size === 1 && !archive.volume.has(unit)) throw Error("BAD_METADATA");
