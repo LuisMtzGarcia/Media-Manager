@@ -7273,6 +7273,136 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   assert.match(logged.detail, /entry=tool\.exe/);
 });
 
+test("comic pack with an unsupported image page is refused with rule and entry in the log", async () => {
+  const title: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const innerCbr = rar4({
+    "001.jpg": pageA,
+    "002.jpg": pageB,
+    "003.jpg": pageA,
+    "004.jpg": pageB,
+    "005.gif": Buffer.from("GIF89a"),
+    "006.bmp": Buffer.from("BM"),
+  });
+  const archive = cbz({ "Y #1.cbr": innerCbr });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-the-last-man-1-gif/",
+    name: "Y: The Last Man #1 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-1-gif.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-gif-")));
+  try {
+    const { storage, published, quarantine } = virtualStorage(files, root);
+    const http = async () =>
+      new Response(archive, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+      });
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /CONTENT_MISMATCH/,
+    );
+    assert.equal(published.length, 0);
+    assert.equal(quarantine.length, 0);
+    const logged = fixture.logs.find((entry) => entry.code === "CONTENT_MISMATCH");
+    assert.ok(logged);
+    assert.match(logged.detail, /rule=unsupported-image-page/);
+    assert.match(logged.detail, /entry=.*005\.gif/);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("refusal logs strip control characters and bound rule and entry names", async () => {
+  const title: Title = {
+    id: "comic:y-the-last-man-2002",
+    name: "Y: The Last Man",
+    year: 2002,
+    kind: "comic",
+    aliases: ["Y The Last Man"],
+    finished: true,
+    released: 60,
+  };
+  const pageA = await jpeg("#102030");
+  const pageB = await jpeg("#405060");
+  const longName = "bad\u0007" + "x".repeat(300) + ".jpg";
+  const innerCbr = rar4({
+    "001.jpg": pageA,
+    "002.jpg": pageB,
+    "003.jpg": pageA,
+    "004.jpg": pageB,
+    [longName]: Buffer.from("x"),
+  });
+  const archive = cbz({ "Y #1.cbr": innerCbr });
+  const release: Hit = {
+    provider: "getcomics",
+    ref: "/dc/y-the-last-man-1-control/",
+    name: "Y: The Last Man #1 (2002) (Digital)",
+    issuer: "getcomics-uploader",
+    mirrors: ["direct:https://files.example.test/y-1-control.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [1] };
+  const [decision] = decide(target, [release]);
+  const offer = bookOffer(target, release, decision);
+  assert.ok(offer);
+  const fixture = fakeBookState(title, release as unknown as Record<string, unknown>);
+  const files = new Map<string, Buffer>();
+  const root = await fspModule.realpath(await fspModule.mkdtemp(join(tmpdir(), "mm-cbr-control-")));
+  try {
+    const { storage, quarantine } = virtualStorage(files, root);
+    const http = async () =>
+      new Response(archive, {
+        status: 200,
+        headers: { "content-type": "application/zip", "content-length": String(archive.length) },
+      });
+    const acquisition = newBookAcquisition(
+      fixture.state,
+      storage,
+      undefined,
+      http as unknown as typeof fetch,
+    );
+    await assert.rejects(
+      acquisition.transfer(bookJob(offer.plan, fixture), async () => true),
+      /UNSAFE_ARCHIVE/,
+    );
+    assert.equal(quarantine.length, 1);
+    const logged = fixture.logs.find((entry) => entry.code === "UNSAFE_ARCHIVE");
+    assert.ok(logged);
+    assert.equal(/[\p{Cc}\p{Cf}]/u.test(logged.detail), false);
+    assert.match(logged.detail, /rule=rar-name/);
+    const entry = logged.detail.match(/entry=(.*)$/)?.[1];
+    assert.ok(entry);
+    assert.ok(entry.length <= 240);
+  } finally {
+    await fspModule.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("comic content matrix: 30 realistic layouts through check, normalize and bind", async () => {
   const yTitle: Title = {
     id: "comic:y-matrix",

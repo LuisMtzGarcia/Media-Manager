@@ -8,8 +8,12 @@ import {
   openBookZip,
   packBook,
   parseComicInfo,
+  SUPPORTED_IMAGE_RE,
+  UNSUPPORTED_IMAGE_RE,
   unsafeError,
+  unsupportedImagePages,
   validateImagePage,
+  type ImageScanEntry,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
 
@@ -134,6 +138,7 @@ async function readArchive(
 ) {
   const zip = await openBookZip(data);
   const pages: Page[] = [];
+  const imageEntries: ImageScanEntry[] = [];
   const seen = new Set<string>();
   let xml: { parent: string; bytes: Buffer } | undefined;
   let metronInfo = false;
@@ -176,11 +181,17 @@ async function readArchive(
             const isDirectory = name.endsWith("/");
             const clean = isDirectory ? name.slice(0, -1) : name;
             const parts = clean.split("/");
+            const base = parts[parts.length - 1] ?? "";
+            const lower = base.toLowerCase();
+            const isUnsupported = UNSUPPORTED_IMAGE_RE.test(lower);
             const benign = benignEntry(parts);
-            if (!parts.length || parts.some((part) => !validEntryPart(part, benign)))
+            if (
+              !parts.length ||
+              parts.some((part) => !validEntryPart(part, benign || isUnsupported))
+            )
               throw unsafeError("UNSAFE_ARCHIVE", "book-path", clean);
             if (isDirectory) {
-              if (benign) {
+              if (benign || isUnsupported) {
                 zip.readEntry();
                 return;
               }
@@ -190,13 +201,36 @@ async function readArchive(
               zip.readEntry();
               return;
             }
-            if (benign) {
+            const size = e.uncompressedSize;
+            const compressed = e.compressedSize;
+            if (
+              !Number.isSafeInteger(size) ||
+              size < 0 ||
+              !Number.isSafeInteger(compressed) ||
+              compressed < 0
+            )
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-size", clean);
+            const isXmlEntry = lower === "comicinfo.xml";
+            if (!isXmlEntry && ++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", clean);
+            total += size;
+            if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-expanded-limit", clean);
+            if (benign || isUnsupported) {
+              if (size > Math.max(1024, compressed * limits.maxRatio))
+                throw unsafeError("UNSAFE_ARCHIVE", "book-ratio-limit", clean);
+              if (isUnsupported)
+                imageEntries.push({
+                  path: clean,
+                  base,
+                  supported: false,
+                  unsupported: true,
+                });
               zip.readEntry();
               return;
             }
             if (((e.externalFileAttributes >>> 16) & 0xf000) === 0x4000 || parts.length > 2)
               throw unsafeError("UNSAFE_ARCHIVE", "book-entry-type-or-depth", clean);
-            const base = parts[parts.length - 1];
             const parent = parts.length === 2 ? parts[0] : "";
             const key = clean.toLowerCase();
             if (seen.has(key))
@@ -204,28 +238,22 @@ async function readArchive(
             seen.add(key);
             if (base.startsWith("."))
               throw unsafeError("UNSAFE_ARCHIVE", "book-hidden-entry", clean);
-            const lower = base.toLowerCase();
             const isXml = lower === "comicinfo.xml";
-            const isImage = /\.(?:jpg|jpeg|png|webp)$/.test(lower);
+            const isImage = SUPPORTED_IMAGE_RE.test(lower);
             const isMetronInfo = parent === "" && base === "MetronInfo.xml";
             const isNested = /\.(?:cbz|cbr)$/.test(lower);
             if (!isXml && !isImage && !isMetronInfo && !isNested)
               throw unsafeError("UNSAFE_ARCHIVE", "book-entry-type", clean);
-            if (!isXml && ++count > limits.maxEntries)
-              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", clean);
             if (isNested) {
               if (depth >= 1)
                 throw unsafeError("UNSAFE_ARCHIVE", "book-nested-depth", clean);
               if (
-                !Number.isSafeInteger(e.uncompressedSize) ||
-                e.uncompressedSize <= 0 ||
-                e.uncompressedSize > MAX_NESTED_ARCHIVE_BYTES ||
-                e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+                !Number.isSafeInteger(size) ||
+                size <= 0 ||
+                size > MAX_NESTED_ARCHIVE_BYTES ||
+                size > Math.max(1024, compressed * limits.maxRatio)
               )
                 throw unsafeError("UNSAFE_ARCHIVE", "book-nested-size-or-ratio", clean);
-              total += e.uncompressedSize;
-              if (total > limits.maxExpandedBytes)
-                throw unsafeError("UNSAFE_ARCHIVE", "book-expanded-limit", clean);
               const bytes = await extractBookEntry(zip, e);
               if (lower.endsWith(".cbz")) {
                 const inner = await readArchive(bytes, limits, depth + 1, processingDir);
@@ -251,6 +279,23 @@ async function readArchive(
                   workDir: processingDir,
                 });
                 for (const page of inner) {
+                  const pageLower = page.base.toLowerCase();
+                  if (UNSUPPORTED_IMAGE_RE.test(pageLower)) {
+                    imageEntries.push({
+                      path: key + "/" + page.path,
+                      base: page.base,
+                      supported: false,
+                      unsupported: true,
+                    });
+                    continue;
+                  }
+                  if (SUPPORTED_IMAGE_RE.test(pageLower))
+                    imageEntries.push({
+                      path: key + "/" + page.path,
+                      base: page.base,
+                      supported: true,
+                      unsupported: false,
+                    });
                   pages.push({
                     parent,
                     base: page.base,
@@ -267,25 +312,21 @@ async function readArchive(
               zip.readEntry();
               return;
             }
-            total += e.uncompressedSize;
             if (
-              e.uncompressedSize <= 0 ||
-              e.uncompressedSize > limits.maxEntryBytes ||
-              total > limits.maxExpandedBytes ||
-              e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+              size <= 0 ||
+              size > limits.maxEntryBytes ||
+              size > Math.max(1024, compressed * limits.maxRatio)
             )
               throw unsafeError(
                 "UNSAFE_ARCHIVE",
-                e.uncompressedSize > limits.maxEntryBytes
+                size > limits.maxEntryBytes
                   ? "book-entry-size"
-                  : total > limits.maxExpandedBytes
-                    ? "book-expanded-limit"
-                    : e.uncompressedSize <= 0
-                      ? "book-entry-size"
-                      : "book-ratio-limit",
+                  : size <= 0
+                    ? "book-entry-size"
+                    : "book-ratio-limit",
                 clean,
               );
-            if ((isXml || isMetronInfo) && e.uncompressedSize > limits.maxXmlBytes)
+            if ((isXml || isMetronInfo) && size > limits.maxXmlBytes)
               throw Error("BAD_METADATA");
             const bytes = await extractBookEntry(zip, e);
             if (isXml) {
@@ -297,6 +338,12 @@ async function readArchive(
               metronInfo = true;
             } else {
               direct = true;
+              imageEntries.push({
+                path: clean,
+                base,
+                supported: true,
+                unsupported: false,
+              });
               pages.push({ parent, base, bytes });
             }
             zip.readEntry();
@@ -310,6 +357,10 @@ async function readArchive(
   } finally {
     zip.close();
   }
+  const unsupported = unsupportedImagePages(imageEntries);
+  const firstUnsupported = [...unsupported.values()].flat()[0];
+  if (firstUnsupported)
+    throw unsafeError("UNSAFE_ARCHIVE", "unsupported-image-page", firstUnsupported);
   if (!pages.length) throw Error("BAD_METADATA");
   if (direct && nested)
     throw unsafeError("UNSAFE_ARCHIVE", "book-mixed-layout", pages[0]?.base);

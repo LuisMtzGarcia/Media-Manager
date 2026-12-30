@@ -100,6 +100,150 @@ test("issue selection prefers the exact series over a derivative title", async (
   assert.match(report.candidates[0]!.path, /Marvel Zombies #5 of 5/);
 });
 
+test("unsupported image types inside a page sequence are refused with rule and entry", async () => {
+  const sequence: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    sequence[`00${index}.jpg`] = strToU8("j" + index);
+  sequence["005.gif"] = strToU8("GIF89a");
+  sequence["006.bmp"] = strToU8("BM");
+  const report = await inspectComicContent(
+    pack({ "Run/Y #1.cbz": zip(sequence) }),
+    title,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /unsupported image page/);
+  assert.equal(report.rule, "unsupported-image-page");
+  assert.match(report.entry ?? "", /005\.gif$/);
+
+  const majority = pack({
+    "Run/Y #2.cbz": zip({
+      "001.gif": strToU8("g1"),
+      "002.gif": strToU8("g2"),
+      "003.gif": strToU8("g3"),
+      "004.gif": strToU8("g4"),
+      "cover.jpg": strToU8("j"),
+    }),
+  });
+  const majorityReport = await inspectComicContent(majority, title, { units: [2] });
+  assert.equal(majorityReport.ok, false);
+  assert.equal(majorityReport.rule, "unsupported-image-page");
+});
+
+test("issue selection compares exact series and stated year and ignores order prefixes", async () => {
+  const civil: Title = {
+    id: "comic:civil-war",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 7,
+  };
+  const civilReport = await inspectComicContent(
+    pack({
+      "Run/Civil War II #5.cbz": zip(pages("bad", 30)),
+      "Run/Civil War (2006) #5.cbz": zip(pages("good", 4)),
+    }),
+    civil,
+    { units: [5] },
+  );
+  assert.equal(civilReport.ok, true, civilReport.reason);
+  assert.match(civilReport.candidates[0]!.path, /Civil War \(2006\) #5/);
+
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const zombieReport = await inspectComicContent(
+    pack({
+      "Run/69 - Marvel Zombies Destroy! #5 of 5.cbz": zip(pages("bad", 30)),
+      "Run/15 - Marvel Zombies (2005) #5 of 5.cbz": zip(pages("good", 4)),
+    }),
+    zombie,
+    { units: [5] },
+  );
+  assert.equal(zombieReport.ok, true, zombieReport.reason);
+  assert.match(zombieReport.candidates[0]!.path, /15 - Marvel Zombies \(2005\) #5 of 5/);
+
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const hawkeyeReport = await inspectComicContent(
+    pack({
+      "Run/Hawkeye (2016) #5.cbz": zip(pages("bad", 30)),
+      "Run/Hawkeye (2012) #5.cbz": zip(pages("good", 4)),
+    }),
+    hawkeye,
+    { units: [5] },
+  );
+  assert.equal(hawkeyeReport.ok, true, hawkeyeReport.reason);
+  assert.match(hawkeyeReport.candidates[0]!.path, /Hawkeye \(2012\) #5/);
+});
+
+test("equally good candidates from different series are refused instead of picking by size", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-ambiguous",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Run/Civil War II #5.cbz": zip(pages("bad", 30)),
+      "Run/Civil War III #5.cbz": zip(pages("good", 4)),
+    }),
+    civil,
+    { units: [5] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /ambiguous series/);
+});
+
+test("skipped zip entries count toward total size, entry count and ratio limits", async () => {
+  const archive = (extra: Record<string, Uint8Array>, level: 0 | 6) =>
+    Buffer.from(
+      zipSync(
+        { "Run/Y #1.cbz": issueCbz(1), ...extra },
+        { level, mtime: new Date(2020, 0, 1) },
+      ),
+    );
+  await assert.rejects(
+    inspectComicContent(
+      archive({ "notes.txt": new Uint8Array(1024 * 1024) }, 6),
+      title,
+      { units: [1] },
+    ),
+    /UNSAFE_ARCHIVE/,
+  );
+  await assert.rejects(
+    inspectComicContent(
+      archive({ "big.txt": new Uint8Array(65 * 1024 * 1024) }, 6),
+      title,
+      { units: [1] },
+    ),
+    /UNSAFE_ARCHIVE/,
+  );
+  const many: Record<string, Uint8Array> = {};
+  for (let index = 0; index < 6000; index++) many[`side${index}.txt`] = strToU8("x");
+  await assert.rejects(
+    inspectComicContent(archive(many, 0), title, { units: [1] }),
+    /UNSAFE_ARCHIVE/,
+  );
+});
+
 test("nested issue pack ignores TPB copies and extras and extracts only wanted issues", async () => {
   const archive = pack({
     "Y #1-60 + TPB Vol 1-10 + Extras/Y #1.cbz": issueCbz(1),

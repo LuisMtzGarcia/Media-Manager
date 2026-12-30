@@ -8,8 +8,12 @@ import {
   isUnsafeProgramName,
   openBookZip,
   parseComicInfo,
+  SUPPORTED_IMAGE_RE,
+  UNSUPPORTED_IMAGE_RE,
   unsafeError,
+  unsupportedImagePages,
   type BookInfo,
+  type ImageScanEntry,
 } from "./books";
 
 // Content checks for downloaded comic archives. An archive is opened with the
@@ -35,6 +39,8 @@ export type ComicContentIssue = {
 export type ComicContentReport = {
   ok: boolean;
   reason?: string;
+  rule?: string;
+  entry?: string;
   mode: "single" | "issues" | "edition";
   completeByEdition: boolean;
   issues: number[];
@@ -48,7 +54,7 @@ type ZipEntryMeta = {
   base: string;
   parts: string[];
   parent: string;
-  kind: "image" | "xml" | "nested";
+  kind: "image" | "xml" | "nested" | "unsupported-image";
   nestedType?: "cbz" | "cbr";
   read: () => Promise<Buffer>;
 };
@@ -116,16 +122,20 @@ async function scanZip(
             const parts = clean.split("/");
             const base = parts[parts.length - 1] ?? "";
             const lower = base.toLowerCase();
-            const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
+            const isImage = SUPPORTED_IMAGE_RE.test(lower);
+            const isUnsupported = UNSUPPORTED_IMAGE_RE.test(lower);
             const isXml = lower === "comicinfo.xml";
             const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
             const program = isUnsafeProgramName(lower);
             const benign =
               harmlessSideFile(parts) ||
-              (!isImage && !isXml && !isNested && !program);
-            if (!parts.length || parts.some((part) => !validPart(part, benign)))
+              (!isImage && !isXml && !isNested && !program && !isUnsupported);
+            if (
+              !parts.length ||
+              parts.some((part) => !validPart(part, benign || isUnsupported))
+            )
               throw unsafeError("UNSAFE_PATH", "zip-path", clean);
-            if (isDirectory || benign) {
+            if (isDirectory) {
               zip.readEntry();
               return;
             }
@@ -136,39 +146,66 @@ async function scanZip(
             if (seen.has(key))
               throw unsafeError("UNSAFE_ARCHIVE", "zip-duplicate-entry", clean);
             seen.add(key);
+            const size = e.uncompressedSize;
+            const compressed = e.compressedSize;
+            if (
+              !Number.isSafeInteger(size) ||
+              size < 0 ||
+              !Number.isSafeInteger(compressed) ||
+              compressed < 0
+            )
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-entry-size", clean);
+            if (!isXml && ++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-entry-count", clean);
+            total += size;
+            if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-expanded-limit", clean);
+            if (benign || isUnsupported) {
+              if (size > Math.max(1024, compressed * limits.maxRatio))
+                throw unsafeError("UNSAFE_ARCHIVE", "zip-skipped-ratio", clean);
+              if (isUnsupported) {
+                await onEntry({
+                  name: clean,
+                  base,
+                  parts,
+                  parent,
+                  kind: "unsupported-image",
+                  read: async () => {
+                    throw Error("UNSAFE_ARCHIVE");
+                  },
+                });
+              }
+              zip.readEntry();
+              return;
+            }
             if (!isImage && !isXml && !isNested)
               throw unsafeError(
                 "UNSAFE_ARCHIVE",
                 program ? "zip-program" : "zip-entry-type",
                 clean,
               );
-            if (!isXml && ++count > limits.maxEntries)
-              throw unsafeError("UNSAFE_ARCHIVE", "zip-entry-count", clean);
             if (isXml) {
               if (
-                e.uncompressedSize <= 0 ||
-                e.uncompressedSize > limits.maxXmlBytes ||
-                e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+                size <= 0 ||
+                size > limits.maxXmlBytes ||
+                size > Math.max(1024, compressed * limits.maxRatio)
               )
                 throw Error("BAD_METADATA");
             } else if (isNested) {
               if (
-                !Number.isSafeInteger(e.uncompressedSize) ||
-                e.uncompressedSize <= 0 ||
-                e.uncompressedSize > MAX_NESTED_ARCHIVE_BYTES ||
-                e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+                !Number.isSafeInteger(size) ||
+                size <= 0 ||
+                size > MAX_NESTED_ARCHIVE_BYTES ||
+                size > Math.max(1024, compressed * limits.maxRatio)
               )
                 throw unsafeError("UNSAFE_ARCHIVE", "zip-nested-size-or-ratio", clean);
             } else if (
-              e.uncompressedSize <= 0 ||
-              e.uncompressedSize > limits.maxEntryBytes ||
-              e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+              size <= 0 ||
+              size > limits.maxEntryBytes ||
+              size > Math.max(1024, compressed * limits.maxRatio)
             ) {
               throw unsafeError("UNSAFE_ARCHIVE", "zip-page-size-or-ratio", clean);
             }
-            total += e.uncompressedSize;
-            if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
-              throw unsafeError("UNSAFE_ARCHIVE", "zip-expanded-limit", clean);
             let cached: Promise<Buffer> | undefined;
             const read = () => {
               cached ??= extractBookEntry(zip, e);
@@ -212,6 +249,7 @@ type Candidate = {
   pages: number;
   info?: BookInfo;
   imageNames: string[];
+  unsupportedPages?: { rule: string; entry: string }[];
   side?: boolean;
   folder?: boolean;
   container?: string;
@@ -597,26 +635,72 @@ function isExtraName(name: string) {
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
-function issueTitleAffinity(title: Title, path: string) {
-  let best = 0;
-  for (const name of [title.name, ...(title.aliases ?? [])]) {
-    const words = (name.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) =>
-      word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
-    );
-    if (!words.length) continue;
-    const pattern = new RegExp(
-      "(?<![\\p{L}\\p{N}])" + words.join("[^\\p{L}\\p{N}]+") + "(?![\\p{L}\\p{N}])",
-      "giu",
-    );
-    for (const match of path.matchAll(pattern)) {
-      if (match.index === undefined) continue;
-      const after = path.slice(match.index + match[0].length);
-      if (/^\s*(?:#|issue\b)/i.test(after)) return 2;
-      if (/^\s*0*\d{1,4}\s*(?:of\b|\(|\[|$)/i.test(after)) return 2;
-      best = Math.max(best, 1);
+function titleSeriesKeys(title: Title) {
+  return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
+}
+
+function candidateSeriesKey(path: string, unit: number) {
+  let leaf = stripExt(leafSegment(path));
+  leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
+  leaf = leaf.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
+  const explicit = leaf.match(
+    new RegExp(
+      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d))",
+      "i",
+    ),
+  );
+  if (explicit && explicit.index !== undefined) {
+    leaf = leaf.slice(0, explicit.index);
+  } else {
+    const matches = [...leaf.matchAll(new RegExp("\\b0*" + unit + "(?!\\d)", "gi"))];
+    const last = matches.at(-1);
+    if (last && last.index !== undefined) leaf = leaf.slice(0, last.index);
+  }
+  return seriesKey(leaf);
+}
+
+function issueCandidateRank(
+  title: Title,
+  path: string,
+  unit: number,
+  info: BookInfo | undefined,
+) {
+  const key = candidateSeriesKey(path, unit);
+  const titleKeys = titleSeriesKeys(title);
+  let seriesScore = 0;
+  if (key && titleKeys.includes(key)) seriesScore = 2;
+  else if (key) {
+    const candidateTokens = key.split(" ");
+    for (const titleKey of titleKeys) {
+      const titleTokens = titleKey.split(" ");
+      if (
+        titleTokens.every((token) => candidateTokens.includes(token)) ||
+        candidateTokens.every((token) => titleTokens.includes(token))
+      ) {
+        seriesScore = 1;
+        break;
+      }
     }
   }
-  return best;
+  const years = new Set<number>();
+  for (const match of stripExt(leafSegment(path)).matchAll(
+    /[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g,
+  )) {
+    const value = Number(match[1]);
+    if (Number.isSafeInteger(value)) years.add(value);
+  }
+  if (info) {
+    for (const raw of [info.Volume, info.Year]) {
+      const value = Number(raw);
+      if (Number.isSafeInteger(value) && value >= 1900 && value <= 2099) years.add(value);
+    }
+  }
+  let yearScore = 1;
+  if (years.size) {
+    if (years.has(title.year)) yearScore = 2;
+    else if (![...years].some((year) => Math.abs(year - title.year) <= 1)) yearScore = 0;
+  }
+  return { key, seriesScore, yearScore };
 }
 
 function isRarData(data: Buffer) {
@@ -640,21 +724,34 @@ function groupCandidates(
   prefix: string,
   imageGroups: Map<string, { pages: number; names: string[] }>,
   xmlByParent: Map<string, Buffer>,
+  unsupportedByFolder: Map<string, string[]>,
 ): Candidate[] {
   const candidates: Candidate[] = [];
-  if (!imageGroups.size) return candidates;
+  const folders = new Set([...imageGroups.keys(), ...unsupportedByFolder.keys()]);
+  if (!folders.size) return candidates;
   const rootXml = xmlByParent.get("");
-  for (const [parent, group] of imageGroups) {
+  for (const parent of folders) {
+    const group = imageGroups.get(parent) ?? { pages: 0, names: [] };
+    const unsupported = unsupportedByFolder.get(parent) ?? [];
+    if (!group.pages && !unsupported.length) continue;
     const path = [prefix, parent].filter(Boolean).join("/");
     const xml =
       xmlByParent.get(parent) ??
-      (imageGroups.size === 1 && parent !== "" ? rootXml : undefined);
+      (folders.size === 1 && parent !== "" ? rootXml : undefined);
     const info = parseInfoBuffer(xml);
     candidates.push({
       path,
-      pages: group.pages,
+      pages: group.pages + unsupported.length,
       ...(info ? { info } : {}),
       imageNames: group.names,
+      ...(unsupported.length
+        ? {
+            unsupportedPages: unsupported.map((entry) => ({
+              rule: "unsupported-image-page",
+              entry: [prefix, entry].filter(Boolean).join("/"),
+            })),
+          }
+        : {}),
       folder: true,
       container: prefix,
     });
@@ -675,6 +772,7 @@ async function analyzeArchive(
     const candidates: Candidate[] = [];
     const imageGroups = new Map<string, { pages: number; names: string[] }>();
     const xmlByParent = new Map<string, Buffer>();
+    const imageEntries: ImageScanEntry[] = [];
     for (const page of pages) {
       const parts = page.path.split("/");
       const parent = parts.slice(0, -1).join("/");
@@ -683,11 +781,26 @@ async function analyzeArchive(
         if (!xmlByParent.has(parent)) xmlByParent.set(parent, page.bytes);
         continue;
       }
-      if (/\.(?:jpe?g|png|webp)$/.test(lower)) {
+      if (SUPPORTED_IMAGE_RE.test(lower)) {
         const group = imageGroups.get(parent) ?? { pages: 0, names: [] };
         group.pages++;
         group.names.push(page.base);
         imageGroups.set(parent, group);
+        imageEntries.push({
+          path: page.path,
+          base: page.base,
+          supported: true,
+          unsupported: false,
+        });
+        continue;
+      }
+      if (UNSUPPORTED_IMAGE_RE.test(lower)) {
+        imageEntries.push({
+          path: page.path,
+          base: page.base,
+          supported: false,
+          unsupported: true,
+        });
         continue;
       }
       if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
@@ -701,16 +814,33 @@ async function analyzeArchive(
         }
       }
     }
-    candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
+    candidates.push(
+      ...groupCandidates(
+        prefix,
+        imageGroups,
+        xmlByParent,
+        unsupportedImagePages(imageEntries),
+      ),
+    );
     markStructuralSide(candidates);
     return candidates;
   }
   const candidates: Candidate[] = [];
   const imageGroups = new Map<string, { pages: number; names: string[] }>();
   const xmlByParent = new Map<string, Buffer>();
+  const imageEntries: ImageScanEntry[] = [];
   await scanZip(data, limits, async (entry) => {
     if (entry.kind === "xml") {
       if (!xmlByParent.has(entry.parent)) xmlByParent.set(entry.parent, await entry.read());
+      return;
+    }
+    if (entry.kind === "unsupported-image") {
+      imageEntries.push({
+        path: entry.name,
+        base: entry.base,
+        supported: false,
+        unsupported: true,
+      });
       return;
     }
     if (entry.kind === "image") {
@@ -718,6 +848,12 @@ async function analyzeArchive(
       group.pages++;
       group.names.push(entry.name);
       imageGroups.set(entry.parent, group);
+      imageEntries.push({
+        path: entry.name,
+        base: entry.base,
+        supported: true,
+        unsupported: false,
+      });
       return;
     }
     if (depth >= MAX_DEPTH)
@@ -730,7 +866,14 @@ async function analyzeArchive(
       candidates.push(candidate);
     }
   });
-  candidates.push(...groupCandidates(prefix, imageGroups, xmlByParent));
+  candidates.push(
+    ...groupCandidates(
+      prefix,
+      imageGroups,
+      xmlByParent,
+      unsupportedImagePages(imageEntries),
+    ),
+  );
   markStructuralSide(candidates);
   return candidates;
 }
@@ -825,15 +968,30 @@ export async function inspectComicContent(
   if (!candidates.length)
     return { ok: false, reason: "archive has no readable comic pages", mode: "single", completeByEdition: false, issues: [], pages: 0, candidates: [] };
 
-  const reject = (reason: string, mode: ComicContentReport["mode"]): ComicContentReport => ({
+  const reject = (
+    reason: string,
+    mode: ComicContentReport["mode"],
+    detail?: { rule?: string; entry?: string },
+  ): ComicContentReport => ({
     ok: false,
     reason,
+    ...(detail?.rule ? { rule: detail.rule } : {}),
+    ...(detail?.entry ? { entry: detail.entry } : {}),
     mode,
     completeByEdition: false,
     issues: [],
     pages: candidates.reduce((sum, candidate) => sum + candidate.pages, 0),
     candidates: [],
   });
+  const rejectUnsupported = (
+    candidate: Candidate,
+    mode: ComicContentReport["mode"],
+  ): ComicContentReport | undefined => {
+    const bad = candidate.unsupportedPages?.[0];
+    return bad
+      ? reject("unsupported image page: " + bad.entry, mode, bad)
+      : undefined;
+  };
 
   const realCandidates = candidates.filter(
     (candidate) => !candidate.side && !isExtraName(candidate.path),
@@ -850,6 +1008,11 @@ export async function inspectComicContent(
     const folderRange = candidate.path ? parseIssueRange(candidate.path) : undefined;
     const conflict = runConflict(title, info, wanted.length > 1 || !!folderRange);
     if (conflict) return reject(conflict, wanted.length > 1 ? "edition" : "single");
+    const unsupported = rejectUnsupported(
+      candidate,
+      wanted.length > 1 || collectedTitle ? "edition" : "single",
+    );
+    if (unsupported) return unsupported;
     if (collectedTitle) {
       if (candidate.path) {
         const leafVolume = leafVolumeNumber(candidate.path);
@@ -1061,7 +1224,9 @@ export async function inspectComicContent(
       grouped.set(entry.unit, list);
     }
     const byUnit = new Map<number, Extract<Classified, { kind: "issue" }>>();
+    const requiredSet = new Set(requiredIssues);
     for (const [unit, list] of grouped) {
+      if (!requiredSet.has(unit)) continue;
       let chosen: Extract<Classified, { kind: "issue" }>;
       if (list.length === 1) {
         chosen = list[0]!;
@@ -1072,19 +1237,24 @@ export async function inspectComicContent(
         if (explicit.length === 1) {
           chosen = explicit[0]!;
         } else {
-          let pool = explicit.length > 1 ? explicit : list;
-          const affinities = new Map(
-            pool.map((entry) => [entry, issueTitleAffinity(title, entry.path)] as const),
-          );
-          const bestAffinity = Math.max(...affinities.values());
-          if (bestAffinity > 0)
-            pool = pool.filter((entry) => affinities.get(entry) === bestAffinity);
+          const basePool = explicit.length > 1 ? explicit : list;
+          const ranked = basePool.map((entry) => ({
+            entry,
+            ...issueCandidateRank(title, entry.path, entry.unit, entry.candidate.info),
+          }));
+          const bestYear = Math.max(...ranked.map((item) => item.yearScore));
+          let pool = ranked.filter((item) => item.yearScore === bestYear);
+          const bestSeries = Math.max(...pool.map((item) => item.seriesScore));
+          pool = pool.filter((item) => item.seriesScore === bestSeries);
+          if (new Set(pool.map((item) => item.key)).size > 1)
+            return reject("ambiguous series for issue " + unit, "issues");
+          const candidatesPool = pool.map((item) => item.entry);
           const otherIssues = [...grouped.entries()]
             .filter(([other]) => other !== unit)
             .map(([, entries]) => medianOf(entries.map((entry) => entry.candidate.pages)))
             .filter((value): value is number => value !== undefined);
           const median = medianOf(otherIssues);
-          chosen = [...pool].sort((left, right) => {
+          chosen = [...candidatesPool].sort((left, right) => {
             if (median === undefined)
               return (
                 right.candidate.pages - left.candidate.pages ||
@@ -1099,6 +1269,8 @@ export async function inspectComicContent(
           })[0]!;
         }
       }
+      const unsupported = rejectUnsupported(chosen.candidate, "issues");
+      if (unsupported) return unsupported;
       byUnit.set(unit, chosen);
     }
     const missing = requiredIssues.filter((unit) => !byUnit.has(unit));
@@ -1149,6 +1321,10 @@ export async function inspectComicContent(
   if (wholeRun) {
     const primary = classified.filter((entry) => entry.kind !== "extra");
     if (primary.length) {
+      for (const entry of primary) {
+        const unsupported = rejectUnsupported(entry.candidate, "edition");
+        if (unsupported) return unsupported;
+      }
       const explicitUnits = new Set<number>();
       for (const entry of primary) {
         const leaf = stripExt(leafSegment(entry.candidate.path));
@@ -1233,6 +1409,10 @@ export async function inspectComicContent(
   );
   let missingRange: string | undefined;
   if (rangeEntries.length) {
+    for (const entry of rangeEntries) {
+      const unsupported = rejectUnsupported(entry.candidate, "edition");
+      if (unsupported) return unsupported;
+    }
     const covered = new Set<number>();
     for (const entry of rangeEntries)
       for (let unit = entry.first; unit <= entry.last; unit++) covered.add(unit);
@@ -1303,6 +1483,10 @@ export async function inspectComicContent(
       assigned = ordered.map((entry) => ({ volume: entry.volume, candidate: entry.candidate }));
     }
     assigned.sort((left, right) => left.volume - right.volume);
+    for (const entry of assigned) {
+      const unsupported = rejectUnsupported(entry.candidate, "edition");
+      if (unsupported) return unsupported;
+    }
     const volumes = assigned.map((entry) => entry.volume);
     if (assigned.length === 1 && wanted.length > 1) {
       const leaf = stripExt(leafSegment(assigned[0]!.candidate.path));
@@ -1374,6 +1558,10 @@ export async function inspectComicContent(
     const chosen = [...usable].sort((left, right) =>
       left.candidate.path.localeCompare(right.candidate.path, "en", { numeric: true }),
     );
+    for (const entry of chosen) {
+      const unsupported = rejectUnsupported(entry.candidate, "issues");
+      if (unsupported) return unsupported;
+    }
     const selected = wanted.map((unit, index) => ({
       unit,
       path: chosen[index]!.candidate.path,
