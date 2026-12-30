@@ -603,6 +603,58 @@ test("normalizeBook accepts release-group folders after the year", async () => {
   assert.equal((await inspectBook(normalized)).pages, 4);
 });
 
+test("normalizeBook unit evidence, count tags, cover drift, and release groups", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-2012",
+    name: "Hawkeye",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const folder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    folder[`Hawkeye/${String(index).padStart(3, "0")}.jpg`] = page;
+  await assert.rejects(normalizeBook(cbz(folder), hawkeye, 5, true), /BAD_METADATA/);
+  const root: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    root[`${String(index).padStart(3, "0")}.jpg`] = page;
+  await assert.rejects(normalizeBook(cbz(root), hawkeye, 5, true), /BAD_METADATA/);
+  assert.equal((await inspectBook(await normalizeBook(cbz(root), hawkeye, 1, true))).pages, 4);
+  for (const label of ["Hawkeye 001 of 5 (2012)", "Hawkeye 001 (of 5) (2012)"]) {
+    const files: Record<string, Uint8Array> = {};
+    for (let index = 1; index <= 4; index++)
+      files[`${label}/${String(index).padStart(3, "0")}.jpg`] = page;
+    assert.equal((await inspectBook(await normalizeBook(cbz(files), hawkeye, 1, true))).pages, 4);
+  }
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const drift: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    drift[`Civil War 007 (2007)/${String(index).padStart(3, "0")}.jpg`] = page;
+  drift["Civil War 007 (2007)/ComicInfo.xml"] = comicInfo("Civil War", 7, 2007, 4, "en");
+  assert.equal((await inspectBook(await normalizeBook(cbz(drift), civil, 7, true))).pages, 4);
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const group: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    group[`Batman (2016) (Digital) (Son of Ultron-Empire) 001/${String(index).padStart(3, "0")}.jpg`] = page;
+  assert.equal((await inspectBook(await normalizeBook(cbz(group), batman, 1, true))).pages, 4);
+});
+
 test("normalizeBook refuses mislabeled issue numbers with metadata parentheticals", async () => {
   const vader: Title = {
     id: "comic:darth-vader-2017",
@@ -680,10 +732,11 @@ test("orders nested natural page names numerically and accepts generic page name
   assert.deepEqual(Buffer.from(files["0003.jpg"]), pages[2]);
   assert.equal((await inspectBook(Buffer.from(zipSync(files)))).pages, 3);
   const generic = cbz({ "001.jpg": pages[0], "002.jpg": pages[1] });
-  const normalized = await normalizeBook(generic, absolute, 25, true);
+  await assert.rejects(normalizeBook(generic, absolute, 25, true), /BAD_METADATA/);
+  const normalized = await normalizeBook(generic, absolute, 1, true);
   const inspected = await inspectBook(normalized);
   assert.equal(inspected.info.Series, "Absolute Batman");
-  assert.equal(inspected.info.Number, 25);
+  assert.equal(inspected.info.Number, 1);
   assert.equal(inspected.pages, 2);
 });
 
@@ -753,7 +806,7 @@ test("validates existing ComicInfo and rejects conflicting series, number, year,
   const conflicting = [
     comicInfo("Superman", 25, 2024, 2, "en"),
     comicInfo("Absolute Batman", 26, 2024, 2, "en"),
-    comicInfo("Absolute Batman", 25, 2025, 2, "en"),
+    comicInfo("Absolute Batman", 25, 2026, 2, "en"),
     comicInfo("Absolute Batman", 25, 2024, 3, "en"),
     comicInfo("Absolute Batman", 25, 2024, 2, "ja"),
     strToU8(
@@ -908,7 +961,7 @@ test("CBZ ComicInfo without Year uses the approved plan year while keeping serie
     missingYear("Superman", 25),
     missingYear("Absolute Batman", 26),
     strToU8(
-      "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2025</Year><PageCount>2</PageCount></ComicInfo>",
+      "<ComicInfo><Series>Absolute Batman</Series><Number>25</Number><Year>2026</Year><PageCount>2</PageCount></ComicInfo>",
     ),
   ])
     await assert.rejects(
@@ -952,7 +1005,8 @@ test("accepts later cover year in ComicInfo for an ongoing comic and normalizes 
   });
   await assert.rejects(normalizeBook(earlierYear, transformers, 2, true), /BAD_METADATA/);
   const finished = { ...transformers, finished: true };
-  await assert.rejects(normalizeBook(source, finished, 2, true), /BAD_METADATA/);
+  const finishedNormalized = await normalizeBook(source, finished, 2, true);
+  assert.equal((await inspectBook(finishedNormalized)).info.Year, 2023);
 });
 
 function corruptCentralCrc(archive: Buffer, name: string) {

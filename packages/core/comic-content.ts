@@ -363,10 +363,15 @@ function titleTokens(value: string) {
 
 function seriesKey(value: string) {
   const withoutBrackets = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
-  const text = withoutBrackets.replace(
-    /\b(?:omnibus|deluxe|edition|book|vol(?:ume)?|v|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
-    " ",
-  );
+  const text = withoutBrackets
+    .replace(
+      /\b(?:omnibus|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      " ",
+    )
+    .replace(
+      /\b(?:book|vol(?:ume)?|v)\b\.?\s*#?\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      " ",
+    );
   const tokens = titleTokens(text);
   return (tokens.length ? tokens : titleTokens(withoutBrackets)).join(" ");
 }
@@ -569,10 +574,15 @@ function parseIssueFromText(name: string): number | undefined {
   if (volume) return volume.kind === "v" ? volume.value : undefined;
   // A malformed volume marker must not fall through to trailing issue parsing.
   if (hasVolumeToken(text)) return undefined;
-  // Trailing or standalone short number, excluding years and release years.
+  // Trailing or standalone short number, excluding years, release years and
+  // "of N" total-count tags.
   const candidates = [...masked.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
     .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
-    .filter((entry) => entry.value > 0 && entry.value <= 999);
+    .filter((entry) => entry.value > 0 && entry.value <= 999)
+    .filter(
+      (entry) =>
+        !/\bof\s*#?$/i.test(masked.slice(0, entry.index)),
+    );
   if (!candidates.length) return undefined;
   const last = candidates[candidates.length - 1]!;
   const before = text.slice(0, last.index).toLowerCase();
@@ -841,27 +851,29 @@ function issueCandidateRank(
     const value = Number(match[1]);
     if (Number.isSafeInteger(value)) years.add(value);
   }
-  // A stated ComicInfo Year is always checked; Volume only fills a missing Year.
+  // All stated years (filename, ComicInfo Year and Volume) must agree.
   if (info) {
-    const statedYear = Number(info.Year);
-    const volumeYear = Number(info.Volume);
-    if (Number.isSafeInteger(statedYear) && statedYear >= 1900 && statedYear <= 2099)
-      years.add(statedYear);
-    else if (
-      !years.size &&
-      Number.isSafeInteger(volumeYear) &&
-      volumeYear >= 1900 &&
-      volumeYear <= 2099
-    )
-      years.add(volumeYear);
+    for (const raw of [info.Year, info.Volume]) {
+      const value = Number(raw);
+      if (Number.isSafeInteger(value) && value >= 1900 && value <= 2099)
+        years.add(value);
+    }
   }
+  const status = titleBookStatus(title);
   const acceptableYear = (year: number) =>
     year === title.year ||
-    Math.abs(year - title.year) <= 1 ||
-    (titleBookStatus(title) !== "finished" && year > title.year);
+    (status === "ongoing"
+      ? year > title.year
+      : status === "finished"
+        ? year === title.year + 1
+        : year > title.year && year <= title.year + 2);
   let yearScore = 1;
   if (years.size) {
-    if ([...years].every(acceptableYear))
+    if (
+      years.size === 1 &&
+      [...years].every(acceptableYear) &&
+      !(status === "ongoing" && unit > 1 && years.has(title.year))
+    )
       yearScore = years.has(title.year) ? 2 : 1;
     else yearScore = 0;
   }
@@ -1264,6 +1276,9 @@ export async function inspectComicContent(
           (typeof rootIssue === "number" && rootIssue !== wanted[0])
         )
           return reject("wrong issue", "single");
+        const hasInfoNumber = !!info && Number.isSafeInteger(info.Number) && info.Number > 0;
+        if (rootIssue === undefined && !hasInfoNumber && wanted[0] !== 1)
+          return reject("wrong issue", "single");
       }
       if (candidate.path) {
         const remainder = seriesIssueRemainder(title, candidate.path);
@@ -1276,6 +1291,9 @@ export async function inspectComicContent(
         if (namedIssue === undefined && (marker !== undefined || hasVolumeToken(leaf)))
           return reject("wrong issue", "single");
         if (namedIssue === undefined && parseVolumeNumber(candidate.path) !== undefined)
+          return reject("wrong issue", "single");
+        const hasInfoNumber = !!info && Number.isSafeInteger(info.Number) && info.Number > 0;
+        if (namedIssue === undefined && !hasInfoNumber && wanted[0] !== 1)
           return reject("wrong issue", "single");
         if (namedIssue !== undefined && namedIssue !== wanted[0])
           return reject("wrong issue", "single");
