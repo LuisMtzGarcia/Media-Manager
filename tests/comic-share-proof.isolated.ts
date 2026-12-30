@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import sharp from "sharp";
 import { State, digest } from "../packages/core/state";
 import { seedReadinessFixtures } from "./readiness-fixtures";
@@ -96,6 +97,62 @@ async function makePack(series: string, year: number, pages = 900) {
     `<ComicInfo><Series>${series}</Series><Number>1</Number><Year>${year}</Year><PageCount>${pages}</PageCount><LanguageISO>en</LanguageISO></ComicInfo>`,
   );
   return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+async function makeOmnibusWithExtras(series: string, year: number, pages = 900) {
+  const files = unzipSync(await makePack(series, year, pages));
+  const extra = await sharp({
+    create: { width: 120, height: 180, channels: 3, background: { r: 190, g: 40, b: 90 } },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  files["Extras/001.jpg"] = extra;
+  files["Extras/002.jpg"] = extra;
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+async function makeBooksPack(series: string, year: number) {
+  const files: Record<string, Uint8Array> = {};
+  for (let volume = 1; volume <= 5; volume++)
+    files[`${series} \u2013 Book ${volume}.cbz`] = await makePack(series, year, 180);
+  return Buffer.from(zipSync(files, { level: 0, mtime: new Date(2020, 0, 1) }));
+}
+
+function multiArchiveHttp(
+  routes: Array<{ ref: string; id: string; archive: Buffer }>,
+  downloads: Record<string, number>,
+) {
+  return (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.origin === "https://getcomics.org") {
+      const route = routes.find(
+        (entry) => url.pathname === entry.ref || url.pathname === entry.ref.replace(/\/$/, ""),
+      );
+      if (!route) throw Error("UNEXPECTED_HTTP " + url.href);
+      return new Response(`<a href="https://pixeldrain.com/u/${route.id}">mirror</a>`, {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (url.origin === "https://pixeldrain.com") {
+      const match = /^\/api\/file\/([^/]+)(\/info)?$/.exec(url.pathname);
+      const id = match?.[1];
+      const route = routes.find((entry) => entry.id === id);
+      const archive = route?.archive;
+      if (!id || !archive) throw Error("UNEXPECTED_HTTP " + url.href);
+      if (match?.[2])
+        return Response.json({
+          name: "pack.cbz",
+          size: archive.length,
+          hash_sha256: digest(archive),
+        });
+      downloads[id] = (downloads[id] ?? 0) + 1;
+      return new Response(new Uint8Array(archive), {
+        status: 200,
+        headers: { "content-length": String(archive.length) },
+      });
+    }
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
 }
 
 const listing = (name: string, ref: string, bytes = 2400000000) => ({
@@ -1093,6 +1150,106 @@ test("single issue starts, volume-less finished TPB starts, and five queued chos
       );
       assert.equal(result.row.phase, "transferring", name);
       assert.equal(result.accepted[0]?.name, listingName, name);
+    });
+  }
+});
+
+test("Y: The Last Man shared search auto-starts, checks the download and stores one book path for both open requests", async () => {
+  const hits = [
+    listing("Y \u2013 The Last Man Omnibus (Fan Made) (2019)", "/other-comics/y-omnibus/"),
+    listing(
+      "Y \u2013 The Last Man #1 \u2013 60 + TPB Vol. 1 \u2013 10 + Extras (2003-2008)",
+      "/other-comics/y-pack/",
+    ),
+    listing("Y \u2013 The Last Man \u2013 Book 1 \u2013 5 (2014-2015)", "/other-comics/y-books/"),
+  ];
+  const omnibusExtras = await makeOmnibusWithExtras("Y: The Last Man", 2002, 900);
+  const packArchive = await makePack("Y: The Last Man", 2002, 900);
+  const booksArchive = await makeBooksPack("Y: The Last Man", 2002);
+  for (const mode of ["omnibus-extras", "damaged-omnibus"] as const) {
+    await withSchema(async (state) => {
+      await insertTitle(state, yTitle);
+      const first = await createRequest(state, yTitle, [1, 2, 3]);
+      const second = await createRequest(state, yTitle, Array.from({ length: 57 }, (_, i) => i + 4));
+      const { base, storage } = await storageFixture([yTitle]);
+      const pipeline = new Pipeline(state, { verify: async () => true } as never);
+      (pipeline as unknown as { storage: Storage }).storage = storage;
+      const downloads: Record<string, number> = {};
+      const omnibusArchive =
+        mode === "omnibus-extras" ? omnibusExtras : Buffer.from("damaged omnibus archive");
+      const http = multiArchiveHttp(
+        [
+          { ref: "/other-comics/y-omnibus/", id: "Omni0001", archive: omnibusArchive },
+          { ref: "/other-comics/y-pack/", id: "Pack0001", archive: packArchive },
+          { ref: "/other-comics/y-books/", id: "Books001", archive: booksArchive },
+        ],
+        downloads,
+      );
+      const engine = new Searches(
+        state,
+        new Acquisition(state, storage, undefined, http),
+        discoveryFor(hits),
+        async () => [],
+      );
+      try {
+        await settle(engine, state, pipeline, [first, second]);
+        assert.equal(
+          await count(state, "select count(*)::int n from searches where phase='complete'"),
+          2,
+          mode,
+        );
+        assert.equal(
+          await count(state, "select count(*)::int n from comic_intake_questions"),
+          0,
+          mode + " must not ask a question",
+        );
+        assert.equal(downloads.Omni0001, 1, mode + " omnibus download count");
+        assert.equal(
+          downloads.Pack0001 ?? 0,
+          mode === "omnibus-extras" ? 0 : 1,
+          mode + " #1-60 download count",
+        );
+        assert.equal(downloads.Books001 ?? 0, 0, mode + " Books 1-5 download count");
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from sources where asset in (select id from assets where title=$1)",
+            [yTitle.id],
+          ),
+          1,
+          mode + " must store one copy",
+        );
+        const stored = (
+          await state.pool.query(
+            "select distinct filename from assets where title=$1 and state='available' and filename is not null",
+            [yTitle.id],
+          )
+        ).rows as { filename: string }[];
+        assert.equal(stored.length, 1, mode + " must have one stored book path");
+        assert.equal(existsSync(stored[0]!.filename), true, mode + " stored path exists");
+        assert.equal(
+          await count(
+            state,
+            "select count(*)::int n from assets where title=$1 and state='available' and covered_by is not null",
+            [yTitle.id],
+          ),
+          59,
+          mode + " covers every requested issue",
+        );
+        const accepted = (
+          await state.pool.query(
+            "select distinct release->>'ref' as ref from discoveries where accepted and not rejected order by ref",
+          )
+        ).rows as { ref: string }[];
+        assert.deepEqual(
+          accepted.map((row) => row.ref),
+          [mode === "omnibus-extras" ? "/other-comics/y-omnibus/" : "/other-comics/y-pack/"],
+          mode + " selected listing",
+        );
+      } finally {
+        await pipeline.close();
+        await rm(base, { recursive: true, force: true }).catch(() => undefined);
+      }
     });
   }
 });
