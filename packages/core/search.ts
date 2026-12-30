@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
-import { Discovery, failure, isMangaAnthology } from "./discovery";
+import { Discovery, failure, isMangaAnthology, mangaAnthologyGapEligible } from "./discovery";
 import {
   collectMangaEvidence,
   type Hit,
@@ -85,6 +85,24 @@ function sortedUnits(units: number[]) {
   return [...new Set(units.map(Number))]
     .filter((n) => Number.isSafeInteger(n) && n > 0)
     .sort((a, b) => a - b);
+}
+const ANTHOLOGY_RETRY_LIMIT = 12;
+const BENIGN_DISCOVERY_LIMITS = new Set([
+  "PROWLARR_CONFIG",
+  "WEB_CONFIG",
+  "NO_ADDITIONAL_INDEXERS",
+]);
+function discoveryLimitCodes(details: string[]) {
+  const limits = details
+    .map((detail) => detail.split(" \u00b7 ").at(-1))
+    .filter(
+      (code): code is string =>
+        typeof code === "string" &&
+        /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
+          code,
+        ),
+    );
+  return [...new Set(limits)];
 }
 function sameUnits(a: number[], b: number[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
@@ -775,7 +793,18 @@ export class Searches {
         "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision,accepted=case when (discoveries.release->>'infoHash') is distinct from (excluded.release->>'infoHash') then false else discoveries.accepted end",
         [s.request, s.attempt + 1, JSON.stringify(payload)],
       );
-      for (const n of notes) await journal(db, s.request, "QUERY", n);
+      const uniqueNotes = [...new Set(notes)];
+      if (uniqueNotes.length) {
+        const known = new Set(
+          (
+            await db.query(
+              "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 500",
+              [s.request],
+            )
+          ).rows.map((row: { detail?: unknown }) => String(row.detail ?? "")),
+        );
+        for (const n of uniqueNotes) if (!known.has(n)) await journal(db, s.request, "QUERY", n);
+      }
       return true;
     });
     if (done) s.attempt++;
@@ -1121,11 +1150,29 @@ export class Searches {
     }
   }
   private anthologyRetryable(s: Search) {
-    return (
-      s.data.kind === "manga" &&
-      s.data.finished !== true &&
-      sortedUnits(s.units).length > 0
-    );
+    return !!s.mangaCollection && mangaAnthologyGapEligible(s);
+  }
+  private async anthologyRetriesToday(s: Search) {
+    try {
+      const result = await this.state.pool.query(
+        "select count(*)::int as n from search_log where request=$1 and code='ANTHOLOGY_RETRY' and happened>=date_trunc('day',now())",
+        [s.request],
+      );
+      const count = Number(result.rows[0]?.n ?? 0);
+      return Number.isFinite(count) && count >= 0 ? count : 0;
+    } catch {
+      return s.attempt;
+    }
+  }
+  private async recordAnthologyRetry(s: Search) {
+    try {
+      await this.state.pool.query(
+        "insert into search_log(request,code,detail) values($1,'ANTHOLOGY_RETRY',$2)",
+        [s.request, this.anthologyRetrySummary(s)],
+      );
+    } catch {
+      // Bounded retry bookkeeping must not fail the search.
+    }
   }
   private anthologyRetrySummary(s: Search) {
     const needs = s.mangaPlan?.needs ?? [];
@@ -1206,16 +1253,8 @@ export class Searches {
         [s.request],
       );
       const details = result.rows.map((row) => String(row.detail));
-      const limits = details
-        .map((detail) => detail.split(" · ").at(-1))
-        .filter(
-          (c): c is string =>
-            typeof c === "string" &&
-            /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
-              c,
-            ),
-        );
-      const uniqueLimits = [...new Set(limits)];
+      const uniqueLimits = discoveryLimitCodes(details);
+      const effectiveLimits = uniqueLimits.filter((code) => !BENIGN_DISCOVERY_LIMITS.has(code));
       const providerName = (label: string) => {
         const lower = label.toLowerCase();
         if (lower.startsWith("getcomics")) return "GetComics";
@@ -1265,19 +1304,21 @@ export class Searches {
         ),
       ];
       const limitProvider = limitProviders[0] ?? "search";
-      const reason = uniqueLimits.includes("COOLDOWN") || uniqueLimits.includes("RATE_LIMIT")
+      const reason = effectiveLimits.includes("COOLDOWN") || effectiveLimits.includes("RATE_LIMIT")
         ? limitProvider + " asked us to wait before more requests. "
-        : uniqueLimits.includes("ACCESS_REQUIRED")
+        : effectiveLimits.includes("ACCESS_REQUIRED")
           ? limitProvider + " blocked access temporarily. "
-          : uniqueLimits.includes("LAYOUT_CHANGED")
+          : effectiveLimits.includes("LAYOUT_CHANGED")
             ? limitProvider + " page format changed and the provider is paused. "
-            : uniqueLimits.length
-              ? "Limited search (" + uniqueLimits.join(", ") + "). "
+            : effectiveLimits.length
+              ? "Limited search (" + effectiveLimits.join(", ") + "). "
               : "No viable match. ";
-      const gapLimits = uniqueLimits.filter((code) =>
-        ["BUDGET", "COOLDOWN", "RATE_LIMIT", "ACCESS_REQUIRED", "LAYOUT_CHANGED"].includes(code),
-      );
-      if (this.anthologyRetryable(s) && !gapLimits.length) {
+      if (
+        this.anthologyRetryable(s) &&
+        !effectiveLimits.length &&
+        (await this.anthologyRetriesToday(s)) < ANTHOLOGY_RETRY_LIMIT
+      ) {
+        await this.recordAnthologyRetry(s);
         return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
       }
       return this.set(
@@ -1432,23 +1473,17 @@ export class Searches {
         ];
       });
       if (!planned.length) {
+        const needs = s.mangaPlan?.needs ?? [];
+        const missing = formatMangaUnits(s.units);
         const recent = (
           await this.state.pool.query(
             "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
             [s.request],
           )
         ).rows.map((row: { detail?: unknown }) => String(row.detail ?? ""));
-        const limitCodes = [
-          ...new Set(
-            recent
-              .map((detail) => detail.split(" \u00b7 ").at(-1) ?? "")
-              .filter((code) =>
-                ["BUDGET", "COOLDOWN", "RATE_LIMIT", "ACCESS_REQUIRED", "LAYOUT_CHANGED"].includes(
-                  code,
-                ),
-              ),
-          ),
-        ];
+        const limitCodes = discoveryLimitCodes(recent).filter(
+          (code) => !BENIGN_DISCOVERY_LIMITS.has(code),
+        );
         if (limitCodes.includes("BUDGET")) {
           const reset = (
             await this.state.pool.query(
@@ -1476,7 +1511,25 @@ export class Searches {
             86400,
           );
         }
-        return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+        if (
+          this.anthologyRetryable(s) &&
+          (await this.anthologyRetriesToday(s)) < ANTHOLOGY_RETRY_LIMIT
+        ) {
+          await this.recordAnthologyRetry(s);
+          return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+        }
+        return this.set(
+          s,
+          "waiting",
+          "Uncovered chapters " +
+            missing +
+            ": no verified collection or file candidate." +
+            (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
+            " Retrying daily for up to 30 days. See /history " +
+            s.request.slice(0, 8) +
+            ".",
+          86400,
+        );
       }
       planned.sort(
         (a, b) =>

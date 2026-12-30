@@ -2,7 +2,7 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|raw|raws|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|\[(?:es|pt(?:-br)?|fr|de|it|jp|kr|cn|ru|raw)\]/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|jpn|raw|raws|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\[(]\s*(?:es|pt(?:-br)?|fr|de|it|jp|jpn|ja|kr|ko|cn|zh|ru|raw|raws)\s*[\])]/i;
 
 export function normalizeListing(value: string) {
   return value

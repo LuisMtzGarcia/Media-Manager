@@ -258,6 +258,21 @@ function coveredChapterUnits(target: Target, hits: Hit[]) {
 }
 
 const ANTHOLOGY_GAP_WINDOW = 30;
+export function mangaAnthologyGapEligible(target: Target) {
+  if (target.data.kind !== "manga" || target.data.finished === true) return false;
+  const missing = missingUnitNumbers(target, "manga");
+  if (!missing.length) return false;
+  const publication = target.data.publication;
+  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
+    const newest = publication.through;
+    // Weekly anthology packs cover recent publication weeks, not the whole
+    // back catalogue. Search them for gaps within the recent window.
+    return missing.some((unit) => unit <= newest && newest - unit <= ANTHOLOGY_GAP_WINDOW);
+  }
+  // Recency unknown: anthology lookups remain available after title/number
+  // searches for the remaining missing chapters.
+  return true;
+}
 function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   if (kind !== "manga" || target.data.finished === true) return false;
   const missing = missingUnitNumbers(target, "manga");
@@ -265,16 +280,7 @@ function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   const covered = coveredChapterUnits(target, hits);
   const uncovered = missing.filter((unit) => !covered.has(unit));
   if (!uncovered.length) return false;
-  const publication = target.data.publication;
-  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
-    const newest = publication.through;
-    // Weekly anthology packs cover recent publication weeks, not the whole
-    // back catalogue. Search them for gaps within the recent window.
-    return uncovered.some((unit) => unit <= newest && newest - unit <= ANTHOLOGY_GAP_WINDOW);
-  }
-  // Recency unknown: anthology lookups remain available after title/number
-  // searches for the remaining missing chapters.
-  return true;
+  return mangaAnthologyGapEligible({ ...target, units: uncovered });
 }
 
 export function archiveQueries(t: Target) {

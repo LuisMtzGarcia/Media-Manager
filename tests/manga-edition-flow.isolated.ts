@@ -1417,7 +1417,12 @@ function anthologyHttp(packs: AnthologyPack[]) {
   }) as typeof fetch;
 }
 
-async function seedAnthologyRequest(state: State, title: Title, units: number[]) {
+async function seedAnthologyRequest(
+  state: State,
+  title: Title,
+  units: number[],
+  options: { series?: boolean } = {},
+) {
   return await state.tx(async (db) => {
     await state.put(db, title);
     const request = (
@@ -1434,10 +1439,11 @@ async function seedAnthologyRequest(state: State, title: Title, units: number[])
       "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest($2::int[]) n on conflict do nothing",
       [title.id, units],
     );
-    await db.query(
-      "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values('local',$1,1,'series',null,'confirmed',$2,now()) on conflict(actor,title,season) do update set scope='series',chapter=null,status='confirmed',request=$2,updated=now()",
-      [title.id, request],
-    );
+    if (options.series !== false)
+      await db.query(
+        "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values('local',$1,1,'series',null,'confirmed',$2,now()) on conflict(actor,title,season) do update set scope='series',chapter=null,status='confirmed',request=$2,updated=now()",
+        [title.id, request],
+      );
     return request;
   });
 }
@@ -1625,4 +1631,283 @@ test("isolated single-file anthology pack auto-starts with exact file in series-
   assert.equal(plan.infoHash, hash);
   assert.deepEqual(plan.coverage, [121]);
   assert.equal(plan.complete, true);
+});
+
+test("isolated anthology retry is bounded and dedupes unchanged QUERY notes", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9201,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "d".repeat(40),
+      seeds: 5,
+      files: ["Other Series 121.cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  const queryCount = async () =>
+    Number(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from search_log where request=$1 and code='QUERY'",
+          [request],
+        )
+      ).rows[0].n,
+    );
+  await runNow(state, engine, request);
+  const firstQueries = await queryCount();
+  assert.ok(firstQueries > 0, "first pass records discovery notes");
+  for (let pass = 0; pass < 4; pass++) await runNow(state, engine, request);
+  const afterFive = await queryCount();
+  assert.equal(afterFive, firstQueries, "unchanged QUERY notes must not be journaled again");
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  for (let pass = 0; pass < 9; pass++) await runNow(state, engine, request);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Retrying daily/);
+  assert.ok(Number(row.wait) >= 80000, "bounded retry must fall back to daily wait");
+  const retries = Number(
+    (
+      await state.pool.query(
+        "select count(*)::int as n from search_log where request=$1 and code='ANTHOLOGY_RETRY'",
+        [request],
+      )
+    ).rows[0].n,
+  );
+  assert.ok(retries > 0 && retries <= 12, "rapid retry markers must stay bounded, got " + retries);
+  assert.equal(await queryCount(), firstQueries, "QUERY notes stay deduplicated across retries");
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated ordinary and non-gap manga searches keep daily waiting", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const emptyHttp = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+      return new Response(nyaaFeed([]), { status: 200 });
+    return new Response("<html><body>No results</body></html>", { status: 200 });
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const ordinaryTitle: Title = {
+    id: "mangabaka:ordinary-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const ordinary = await seedAnthologyRequest(state, ordinaryTitle, [121], { series: false });
+  const ordinaryEngine = new Searches(state, transport, new Discovery(state, emptyHttp), async () => []);
+  await runNow(state, ordinaryEngine, ordinary);
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [ordinary],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /No viable match on first full search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "ordinary manga keeps daily wait");
+
+  const oldGapTitle: Title = {
+    id: "mangabaka:old-gap-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const oldGap = await seedAnthologyRequest(state, oldGapTitle, [5]);
+  const oldGapEngine = new Searches(state, transport, new Discovery(state, emptyHttp), async () => []);
+  await runNow(state, oldGapEngine, oldGap);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [oldGap],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /No viable match on first full search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "gap outside anthology window keeps daily wait");
+});
+
+test("isolated anthology provider failure keeps daily waiting instead of 60s retry", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:provider-failure-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const failingHttp = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+      if (url.searchParams.get("q") === "Kagurabachi") throw Error("synthetic socket failure");
+      return new Response(nyaaFeed([]), { status: 200 });
+    }
+    return new Response("<html><body>No results</body></html>", { status: 200 });
+  }) as typeof fetch;
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, failingHttp), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Limited search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "provider failure backs off daily");
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated RAW (JP)/(JPN) anthology files are rejected and never auto-approved", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:raw-language-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9301,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "e".repeat(40),
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) (JP).cbz (7.1 MiB)"],
+    },
+    {
+      id: 9302,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "f".repeat(40),
+      seeds: 4,
+      files: ["Kagurabachi 121 (2026) (JPN).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  assert.doesNotMatch(row.summary, /Automatic approval skipped/);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
 });
