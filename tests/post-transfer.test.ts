@@ -445,6 +445,12 @@ class MemoryDB {
       this.logs.push({ request: String(params[0]), code: String(params[1]), detail: String(params[2]) });
       return this.ok([], 1);
     }
+    if (low.startsWith("select actor,topic,mid,kind from request_messages where request=$1"))
+      return this.ok([], 0);
+    if (low.startsWith("delete from telegram_outbox where request=$1 and mid like 'reqmsg_%'"))
+      return this.ok([], 0);
+    if (low.startsWith("delete from web_outbox where request=$1 and mid like 'reqmsg_%'"))
+      return this.ok([], 0);
     if (
       low.startsWith(
         "select 1 from search_log where request=$1 and code='acquisition_disabled' limit 1",
