@@ -466,3 +466,46 @@ test("daily summary waits for 20:00 local, skips no news and ends honestly", asy
     );
   });
 });
+
+test("first start after migration 0133 sends no late messages for old rows and first summary counts only new news", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:520";
+    const oldActive = await addRequest(state, { actor, title: yTitle, units: [1, 2, 3] });
+    await addStep(state, oldActive, yTitle, 1, { key: "old-fail", state: "failed", progress: 0, error: "CHECKSUM" });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CHECKSUM','old damage')", [oldActive]);
+    await addStep(state, oldActive, yTitle, 1, { key: "old-good", state: "downloading", progress: 900, revision: 2 });
+    const oldDone = await addRequest(state, { actor, title: hawkeyeTitle, units: [1, 2], phase: "complete" });
+    await addAsset(state, hawkeyeTitle, 1, "available");
+    await addAsset(state, hawkeyeTitle, 2, "available");
+    const past = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    await state.pool.query("update requests set created=$2 where id=any($1::uuid[])", [[oldActive, oldDone], past]);
+    await state.pool.query("update searches set changed=$2 where request=any($1::uuid[])", [[oldActive, oldDone], past]);
+    await state.pool.query("update acquisition_steps set changed=$1", [past]);
+    // Simulate old rows existing before migration 0133 is applied.
+    await state.pool.query("delete from request_messages");
+    await state.pool.query("delete from migrations where name='0133_request_messages.sql'");
+    await state.migrate();
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), []);
+    const due = new Date();
+    due.setHours(20, 0, 0, 0);
+    assert.equal(await dispatchDailySummary(state, { now: due }), 0);
+    assert.deepEqual(await bodies(state, actor), []);
+    // News after the update is reported, and the first summary counts only it.
+    const nyx: Title = { id: "test-nyx", name: "NYX", year: 2003, kind: "comic", aliases: [] };
+    const fresh = await addRequest(state, { actor, title: nyx, units: [1, 2, 3], phase: "complete" });
+    await addAsset(state, nyx, 1, "available");
+    await addAsset(state, nyx, 2, "available");
+    await addAsset(state, nyx, 3, "available");
+    await dispatchRequestMessages(state);
+    const ready = await bodies(state, actor);
+    assert.deepEqual(ready, ["*NYX* #1–3 is ready in Komga. All 3 issues are there."]);
+    await state.pool.query("update searches set changed=now()+interval '1 second' where request=$1", [fresh]);
+    assert.equal(await dispatchDailySummary(state, { now: due }), 1);
+    const all = await bodies(state, actor);
+    assert.equal(all.length, 2);
+    assert.match(all[1]!, /^Today: 1 ready, 0 downloading, 0 still searching\./);
+    assert.match(all[1]!, /Ready: \*NYX\*\./);
+    assert.doesNotMatch(all[1]!, /Hawkeye|Y: The Last Man/);
+  });
+});

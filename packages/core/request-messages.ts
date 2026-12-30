@@ -299,11 +299,13 @@ export async function emitRequestMessage(
     return false;
   }
   const existing = (
-    await db.query("select body,state from request_messages where actor=$1 and topic=$2", [
+    await db.query("select body,state,kind from request_messages where actor=$1 and topic=$2", [
       input.actor,
       input.topic,
     ])
-  ).rows[0] as { body: string; state: string } | undefined;
+  ).rows[0] as { body: string; state: string; kind: string } | undefined;
+  // Baseline rows from migration 0133 mark pre-update events as already known.
+  if (existing?.kind === "baseline") return false;
   if (existing && existing.body === input.body && existing.state === "active") return false;
   const queued = await queueMessage(db, input.actor, mid, input.body, request);
   if (queued === "deferred") return false;
@@ -608,6 +610,17 @@ export async function dispatchDailySummary(
   const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
+  // The first summary after the 0133 update counts only news since the update.
+  const baseline = (
+    await state.pool.query(
+      "select updated from request_messages where actor='system' and topic='baseline:0133'",
+    )
+  ).rows[0] as { updated?: Date | string } | undefined;
+  if (baseline?.updated) {
+    const upgraded = new Date(baseline.updated);
+    if (Number.isFinite(upgraded.getTime()) && upgraded.getTime() > start.getTime())
+      start.setTime(upgraded.getTime());
+  }
   const rows = (
     await state.pool.query(
       `select r.id,r.actor,r.title,r.season,r.units,t.data,s.phase,s.changed,
@@ -651,6 +664,7 @@ export async function dispatchDailySummary(
     const readyTitles: string[] = [];
     for (const row of list) {
       const changed = new Date(row.changed);
+      if (changed.getTime() < start.getTime()) continue;
       if (row.phase === "complete" && changed.getTime() >= start.getTime()) {
         ready++;
         const name = (row.data as unknown as TitleRow).name;
