@@ -1,5 +1,5 @@
-import { lstat, open, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, realpath, unlink } from "node:fs/promises";
+import { join, win32 } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -1985,7 +1985,12 @@ export class BookAcquisition {
         (maxFileBytes !== undefined && stat.size > maxFileBytes)
       )
         throw Error("BAD_MANIFEST");
-      const data = await readBoundedFile(path, maxFileBytes ?? MAX_BUFFERED_FILE_BYTES);
+      const safe = await this.managedFilePath(path, [["Downloads", "Incomplete"]], {
+        size: file.size,
+      });
+      if (!safe || (maxFileBytes !== undefined && safe.stat.size > maxFileBytes))
+        throw Error("BAD_MANIFEST");
+      const data = await readBoundedFile(safe.path, maxFileBytes ?? MAX_BUFFERED_FILE_BYTES);
       if (
         data.length !== file.size ||
         (maxFileBytes !== undefined && data.length > maxFileBytes)
@@ -2001,7 +2006,7 @@ export class BookAcquisition {
         const otherParts = bookPath(name);
         if (otherParts) otherSelectedPaths.push(join(dir, ...otherParts));
       }
-      return { data, bytes: data.length, path, torrentHash: hash, otherSelectedPaths };
+      return { data, bytes: data.length, path: safe.path, torrentHash: hash, otherSelectedPaths };
     }
     if (STOPPED.has(state)) {
       if (qbitStoppedByClient(t)) throw Error("STALLED");
@@ -2068,52 +2073,105 @@ export class BookAcquisition {
     const hash = plan.infoHash;
     return serialPack(hash, async () => {
       if (!(await this.claimNyaa(job, hash))) return undefined;
-      return this.nyaaWholeManaged(job, hash, expected, pendingVolumes, active, plan.name);
+      return this.nyaaWholeManaged(job, hash, expected, pendingVolumes, active);
     });
   }
 
-  private async existingWholeTargets(
-    expected: { volume: number; file: string }[],
-    pendingVolumes: Set<number>,
-    rootName?: string,
-    sizes?: Map<number, number>,
+  private async managedFilePath(
+    path: string,
+    roots: string[][],
+    options: { size?: number } = {},
   ) {
-    const dir = await this.storage.dir(["Downloads", "Incomplete"]).catch(() => undefined);
-    if (!dir) return;
-    const roots: string[] = [];
-    if (rootName) {
-      try {
-        roots.push(component(rootName));
-      } catch {
-        // The release label is not a valid directory component; flat files may
-        // still be present.
-      }
-    }
-    const targets: { volume: number; file: string; path: string; size: number }[] = [];
-    for (const entry of expected) {
-      if (!pendingVolumes.has(entry.volume)) continue;
-      const parts = bookPath(entry.file);
-      if (!parts) return;
-      let found: { path: string; size: number } | undefined;
-      for (const path of [...roots.map((root) => join(dir, root, ...parts)), join(dir, ...parts)]) {
-        const stat = await lstat(path).catch(() => null);
+    try {
+      await this.storage.verify();
+      const resolved = win32.resolve(path);
+      for (const rootParts of roots) {
+        const root = await this.storage.dir(rootParts);
+        const rootResolved = win32.resolve(root);
+        const relative = win32.relative(rootResolved, resolved);
         if (
-          !stat ||
+          !relative ||
+          relative.startsWith("..") ||
+          win32.isAbsolute(relative)
+        )
+          continue;
+        const segments = relative.split(win32.sep);
+        if (segments.some((part) => !part || part === "." || part === "..")) continue;
+        let realRoot: string | undefined;
+        try {
+          realRoot = await realpath(rootResolved);
+        } catch {
+          realRoot = undefined;
+        }
+        const rootStat = await lstat(rootResolved).catch(() => null);
+        if (realRoot && rootStat) {
+          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) continue;
+        } else if (realRoot) {
+          continue;
+        }
+        if (!realRoot || !rootStat) {
+          // Virtual test filesystems have no real parent directories.
+          const stat = await lstat(path).catch(() => null);
+          if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
+          if (options.size !== undefined && stat.size !== options.size) continue;
+          return { path, stat };
+        }
+        const walkRoot = win32.resolve(realRoot);
+        let current = walkRoot;
+        let valid = true;
+        for (let index = 0; index < segments.length; index++) {
+          current = win32.join(current, segments[index]);
+          const stat = await lstat(current).catch(() => null);
+          if (!stat || stat.isSymbolicLink()) {
+            valid = false;
+            break;
+          }
+          if (index < segments.length - 1 && !stat.isDirectory()) {
+            valid = false;
+            break;
+          }
+          const real = await realpath(current).catch(() => null);
+          if (!real || win32.resolve(real).toLowerCase() !== current.toLowerCase()) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) continue;
+        const stat = await lstat(current);
+        if (
           !stat.isFile() ||
           stat.isSymbolicLink() ||
           stat.nlink !== 1 ||
-          stat.size < 1
+          rootStat.dev !== stat.dev
         )
           continue;
-        const expectedSize = sizes?.get(entry.volume);
-        if (expectedSize !== undefined && stat.size !== expectedSize) continue;
-        found = { path, size: stat.size };
-        break;
+        if (options.size !== undefined && stat.size !== options.size) continue;
+        return { path: current, stat };
       }
-      if (!found) return;
-      targets.push({ volume: entry.volume, file: entry.file, path: found.path, size: found.size });
+    } catch {
+      // Unsafe or unavailable paths are refused.
     }
-    return targets.length === pendingVolumes.size ? targets : undefined;
+    return undefined;
+  }
+
+  private async safeUnlink(path: string, roots: string[][]) {
+    const safe = await this.managedFilePath(path, roots);
+    if (!safe) return false;
+    try {
+      await unlink(safe.path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async forgetTorrent(hash: string) {
+    if (typeof this.qb.forget !== "function") return;
+    try {
+      await this.qb.forget(this.storage, hash);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
+    }
   }
 
   private async nyaaWholeManaged(
@@ -2122,7 +2180,6 @@ export class BookAcquisition {
     expected: { volume: number; file: string }[],
     pendingVolumes: Set<number>,
     active: () => Promise<boolean>,
-    releaseRoot?: string,
   ): Promise<
     | { targets: { volume: number; file: string; path: string; size: number }[]; otherSelectedPaths: string[] }
     | undefined
@@ -2132,11 +2189,6 @@ export class BookAcquisition {
       throw e;
     });
     if (!existing) {
-      // A failed metadata check can leave complete files in Downloads/Incomplete
-      // after the torrent is gone. Reuse them instead of downloading the whole
-      // edition again; every volume is still validated and hashed on bind.
-      const reused = await this.existingWholeTargets(expected, pendingVolumes, releaseRoot);
-      if (reused) return { targets: reused, otherSelectedPaths: [] };
       if (job.state !== "planned" && stalled(0, job.progress, job.started)) throw Error("STALLED");
       if (!(await active())) throw Error("SEARCH_CHANGED");
       await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
@@ -2192,13 +2244,19 @@ export class BookAcquisition {
       await this.wait(job, job.progress, false);
       return;
     }
-    if (ERROR_STATE.test(state) && state !== "missingFiles") {
-      const reused = await this.existingWholeTargets(expected, pendingVolumes, torrentRoot ?? releaseRoot);
-      if (reused) {
-        await this.stopHash(hash);
-        return { targets: reused, otherSelectedPaths: [] };
-      }
-      throw Error("TORRENT_INVALID");
+    if (
+      state === "missingFiles" ||
+      ERROR_STATE.test(state) ||
+      (job.state === "planned" && STOPPED.has(state))
+    ) {
+      // Add the same torrent on the existing folder so qBittorrent verifies
+      // pieces and downloads only missing or damaged pieces. Name and size are
+      // never proof of content.
+      if (!(await active())) throw Error("SEARCH_CHANGED");
+      await this.forgetTorrent(hash);
+      await this.qb.stage(this.storage, "magnet:?xt=urn:btih:" + hash, true);
+      await this.mark(job, "staging", 0);
+      return;
     }
     if (!Array.isArray(files) || !files.length) {
       const changed = job.changed ? new Date(job.changed).getTime() : Number.NaN;
@@ -2220,36 +2278,30 @@ export class BookAcquisition {
     } catch {
       throw Error("BAD_MANIFEST");
     }
-    const indexes = allTargets.map((file) => file.index);
-    if (new Set(indexes).size !== indexes.length) throw Error("BAD_MANIFEST");
+    const allIndexes = allTargets.map((file) => file.index);
+    const indexes = allTargets
+      .filter((_, index) => pendingVolumes.has(expected[index].volume))
+      .map((file) => file.index);
+    if (
+      new Set(allIndexes).size !== allIndexes.length ||
+      new Set(indexes).size !== indexes.length ||
+      !indexes.length
+    )
+      throw Error("BAD_MANIFEST");
     const targets = allTargets.filter((_, index) => pendingVolumes.has(expected[index].volume));
     selectPack(files as { name: string; index: number; size: number }[], indexes);
-    const confirmed = files.every(
-      (file) =>
-        indexes.includes(file.index) === (((file as { priority?: number }).priority ?? 0) > 0),
-    );
+    const selected = (wanted: number[]) =>
+      files.every(
+        (file) =>
+          wanted.includes(file.index) === (((file as { priority?: number }).priority ?? 0) > 0),
+      );
+    const confirmed = selected(indexes) || selected(allIndexes);
     const progressBytes = targets.reduce(
       (sum, file) => sum + Math.floor((file.progress ?? 0) * file.size),
       0,
     );
     const totalBytes = targets.reduce((sum, file) => sum + file.size, 0);
     const allDone = targets.every((file) => (file.progress ?? 0) === 1);
-    if (state === "missingFiles" && !(allDone && confirmed)) throw Error("TORRENT_INVALID");
-    if (STOPPED.has(state) || state === "missingFiles") {
-      const sizes = new Map<number, number>();
-      for (let index = 0; index < expected.length; index++)
-        sizes.set(expected[index].volume, allTargets[index].size);
-      const reused = await this.existingWholeTargets(
-        expected,
-        pendingVolumes,
-        torrentRoot ?? releaseRoot,
-        sizes,
-      );
-      if (reused) {
-        await this.stopHash(hash);
-        return { targets: reused, otherSelectedPaths: [] };
-      }
-    }
     if (allDone && confirmed) {
       if (job.state === "planned") await this.mark(job, "downloading", progressBytes);
       const otherSelectedIncomplete = files.some((item) => {
@@ -2295,16 +2347,16 @@ export class BookAcquisition {
         const parts = bookPath(target.name);
         if (!parts) throw Error("BAD_MANIFEST");
         const path = join(dir, ...parts);
-        const stat = await lstat(path).catch(() => null);
-        if (
-          !stat ||
-          !stat.isFile() ||
-          stat.isSymbolicLink() ||
-          stat.nlink !== 1 ||
-          stat.size !== target.size
-        )
-          throw Error("BAD_MANIFEST");
-        wholeTargets.push({ volume: entry.volume, file: entry.file, path, size: target.size });
+        const safe = await this.managedFilePath(path, [["Downloads", "Incomplete"]], {
+          size: target.size,
+        });
+        if (!safe) throw Error("BAD_MANIFEST");
+        wholeTargets.push({
+          volume: entry.volume,
+          file: entry.file,
+          path: safe.path,
+          size: target.size,
+        });
       }
       const otherSelectedPaths: string[] = [];
       for (const item of files) {
@@ -2385,7 +2437,7 @@ export class BookAcquisition {
     });
     const rows = (
       await this.state.pool.query(
-        "select a.id,a.unit,a.state,s.hash as source_hash,s.volume_number from assets a left join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3::int[])",
+        "select a.id,a.unit,a.state,s.hash as source_hash,s.volume_number,s.source_name,s.evidence,s.moved_to from assets a left join sources s on s.asset=a.id where a.title=$1 and a.season=$2 and a.unit=any($3::int[])",
         [plan.title, plan.season, entries.map((entry) => entry.unit)],
       )
     ).rows as {
@@ -2394,6 +2446,9 @@ export class BookAcquisition {
       state: string;
       source_hash: string | null;
       volume_number: number | null;
+      source_name: string | null;
+      evidence: Record<string, unknown> | null;
+      moved_to: string | null;
     }[];
     const bound = new Map<number, (typeof rows)[number]>();
     for (const entry of entries) {
@@ -2406,7 +2461,37 @@ export class BookAcquisition {
       )
         bound.set(entry.volume, row);
     }
-    if (bound.size === entries.length) return "bound";
+    if (bound.size === entries.length) {
+      const completeDir = await this.storage.dir(["Downloads", "Complete"]);
+      for (const entry of entries) {
+        const row = bound.get(entry.volume);
+        if (!row?.source_hash || !row.source_name) throw Error("CHECKSUM");
+        const stored = row.moved_to ?? join(completeDir, row.source_name);
+        const verified = await verifiedFileHash(stored)
+          .then((hash) => hash === row.source_hash)
+          .catch(() => false);
+        if (!verified) throw Error("CHECKSUM");
+      }
+      await this.forgetTorrent(plan.infoHash);
+      const cleanup = new Map<number, { rawHash: string; rawRelative?: string }>();
+      for (const entry of entries) {
+        const wholeEvidence = (bound.get(entry.volume)?.evidence?.wholeEdition ?? null) as
+          | { rawHash?: unknown; rawRelative?: unknown }
+          | null;
+        if (
+          typeof wholeEvidence?.rawHash === "string" &&
+          HEX64.test(wholeEvidence.rawHash)
+        )
+          cleanup.set(entry.volume, {
+            rawHash: wholeEvidence.rawHash,
+            ...(typeof wholeEvidence.rawRelative === "string"
+              ? { rawRelative: wholeEvidence.rawRelative }
+              : {}),
+          });
+      }
+      await this.cleanupWholeEdition(job.request, entries, cleanup);
+      return "bound";
+    }
     const pending = new Set(entries.filter((entry) => !bound.has(entry.volume)).map((entry) => entry.volume));
     const wholeDownload = await this.nyaaWhole(job, plan, pending, active);
     if (!wholeDownload) return "pending";
@@ -2414,7 +2499,11 @@ export class BookAcquisition {
     if (targets.size !== pending.size) throw Error("BAD_MANIFEST");
     const pendingEntries = entries.filter((entry) => pending.has(entry.volume));
     const readTarget = async (target: { path: string; size: number }) => {
-      const data = await readBoundedFile(target.path);
+      const safe = await this.managedFilePath(target.path, [["Downloads", "Incomplete"]], {
+        size: target.size,
+      });
+      if (!safe) throw Error("BAD_MANIFEST");
+      const data = await readBoundedFile(safe.path);
       if (data.length !== target.size) throw Error("BAD_MANIFEST");
       return data;
     };
@@ -2451,6 +2540,8 @@ export class BookAcquisition {
       }
     }
     const completeDir = await this.storage.dir(["Downloads", "Complete"]);
+    const incompleteDir = await this.storage.dir(["Downloads", "Incomplete"]);
+    const cleanup = new Map<number, { rawHash: string; rawRelative?: string }>();
     for (const entry of pendingEntries) {
       const target = targets.get(entry.volume);
       if (!target) throw Error("BAD_MANIFEST");
@@ -2459,6 +2550,13 @@ export class BookAcquisition {
       try {
         raw = await readTarget(target);
         const originalHash = digest(raw);
+        const relative = win32
+          .relative(win32.resolve(incompleteDir), win32.resolve(target.path))
+          .replaceAll("\\", "/");
+        const rawRelative =
+          relative && !relative.startsWith("..") && !win32.isAbsolute(relative)
+            ? relative
+            : undefined;
         result = await this.normalizeDownload(
           plan,
           { data: raw, bytes: raw.length, path: target.path },
@@ -2485,8 +2583,10 @@ export class BookAcquisition {
             )
           ).rows[0] as { volume_number?: number } | undefined;
           if (source && Number(source.volume_number) === entry.volume) {
-            await this.discardQuarantine(originalHash);
-            await unlink(target.path).catch(() => undefined);
+            cleanup.set(entry.volume, {
+              rawHash: originalHash,
+              ...(rawRelative ? { rawRelative } : {}),
+            });
             continue;
           }
           throw Error("BAD_MANIFEST");
@@ -2500,27 +2600,80 @@ export class BookAcquisition {
           identity: plan.identity,
           hash: plan.infoHash,
           file: entry.file,
-          wholeEdition: { id: whole.id, volume: entry.volume, volumes: whole.volumes },
+          wholeEdition: {
+            id: whole.id,
+            volume: entry.volume,
+            volumes: whole.volumes,
+            rawHash: originalHash,
+            ...(rawRelative ? { rawRelative } : {}),
+          },
         });
         if ((await verifiedFileHash(join(completeDir, name))) !== result.hash)
           throw Error("CHECKSUM");
-        await this.discardQuarantine(originalHash);
-        await unlink(target.path).catch(() => undefined);
+        cleanup.set(entry.volume, {
+          rawHash: originalHash,
+          ...(rawRelative ? { rawRelative } : {}),
+        });
       } finally {
         raw = undefined;
         result = undefined;
         releaseDiscardedVolume();
       }
     }
-    if (typeof this.qb.forget === "function") {
-      try {
-        await this.qb.forget(this.storage, plan.infoHash);
-      } catch (error) {
-        if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
-      }
+    for (const entry of entries) {
+      const row = bound.get(entry.volume);
+      const wholeEvidence = (row?.evidence?.wholeEdition ?? null) as
+        | { rawHash?: unknown; rawRelative?: unknown }
+        | null;
+      if (
+        !cleanup.has(entry.volume) &&
+        typeof wholeEvidence?.rawHash === "string" &&
+        HEX64.test(wholeEvidence.rawHash)
+      )
+        cleanup.set(entry.volume, {
+          rawHash: wholeEvidence.rawHash,
+          ...(typeof wholeEvidence.rawRelative === "string"
+            ? { rawRelative: wholeEvidence.rawRelative }
+            : {}),
+        });
     }
+    await this.forgetTorrent(plan.infoHash);
+    await this.cleanupWholeEdition(job.request, entries, cleanup);
     await releaseAdmission(this.state, job.asset);
     return "bound";
+  }
+
+  private async cleanupWholeEdition(
+    request: string,
+    entries: { volume: number }[],
+    cleanup: Map<number, { rawHash: string; rawRelative?: string }>,
+  ) {
+    const incompleteDir = await this.storage.dir(["Downloads", "Incomplete"]).catch(() => undefined);
+    for (const entry of entries) {
+      const item = cleanup.get(entry.volume);
+      if (!item || !HEX64.test(item.rawHash)) continue;
+      if (incompleteDir && item.rawRelative) {
+        const segments = item.rawRelative.split("/");
+        if (
+          segments.length &&
+          segments.every(
+            (part) => part && part !== "." && part !== ".." && !part.includes("\\"),
+          )
+        ) {
+          const path = join(incompleteDir, ...segments);
+          const safe = await this.managedFilePath(path, [["Downloads", "Incomplete"]]);
+          if (safe) {
+            try {
+              if ((await verifiedFileHash(safe.path)) === item.rawHash)
+                await this.safeUnlink(safe.path, [["Downloads", "Incomplete"]]);
+            } catch {
+              // Keep anything uncertain.
+            }
+          }
+        }
+      }
+      await this.discardQuarantine(request, item.rawHash);
+    }
   }
 
   private async pixelInfo(id: string): Promise<PixelInfo> {
@@ -2541,6 +2694,7 @@ export class BookAcquisition {
     signal: AbortSignal,
     onProgress: (n: number) => void,
     asset?: string,
+    request?: string,
   ): Promise<Download> {
     if (
       !Array.isArray(plan.ids) ||
@@ -2645,10 +2799,8 @@ export class BookAcquisition {
           if (data.length !== total) throw Error("INTERRUPTED");
           const sha256 = digest(data);
           if (sha256 !== info.sha256) {
-            await this.quarantine(sha256, data);
-            const current = await lstat(part).catch(() => null);
-            if (current && current.isFile() && !current.isSymbolicLink() && current.nlink === 1)
-              await unlink(part).catch(() => undefined);
+            await this.quarantine(sha256, data, request);
+            await this.safeUnlink(part, [["Downloads", "Incomplete"]]);
             throw Error("CHECKSUM");
           }
           await finalizePixelDrainBudget(this.state, { key: budgetKey, usedBytes: total }).catch(
@@ -2898,6 +3050,7 @@ export class BookAcquisition {
             signal,
             onProgress,
             asset,
+            request,
           );
         }
         const downloaded = await downloadBookMirrorLink(this.http, this.storage, mirror, {
@@ -2939,21 +3092,48 @@ export class BookAcquisition {
     throw temporary ?? (last instanceof Error ? last : Error("TRANSFER_INTERRUPTED"));
   }
 
-  private async quarantine(hash: string, data: Buffer) {
+  private async quarantine(hash: string, data: Buffer, request?: string) {
+    const dir = await this.storage.dir(["Quarantine"], true).catch(() => undefined);
+    const existed = dir
+      ? !!(await lstat(join(dir, hash + ".blocked")).catch(() => null))
+      : false;
     await this.storage.publish(["Quarantine"], hash + ".blocked", data);
+    if (request && !existed && HEX64.test(hash)) {
+      await this.state.pool
+        .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+          request,
+          "QUARANTINE",
+          hash,
+        ])
+        .catch(() => undefined);
+    }
   }
 
-  private async discardQuarantine(hash: string) {
-    if (!HEX64.test(hash)) return;
+  private async quarantineOwnedBy(request: string, hash: string) {
+    try {
+      const row = (
+        await this.state.pool.query(
+          `select
+             exists(select 1 from search_log where request=$1 and code='QUARANTINE' and detail=$2) as owned,
+             exists(select 1 from search_log where request<>$1 and code='QUARANTINE' and detail=$2) as other`,
+          [request, hash],
+        )
+      ).rows[0] as { owned?: unknown; other?: unknown } | undefined;
+      return row?.owned === true && row?.other !== true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async discardQuarantine(request: string, hash: string) {
+    if (!HEX64.test(hash)) return false;
+    if (!(await this.quarantineOwnedBy(request, hash))) return false;
     const dir = await this.storage.dir(["Quarantine"]).catch(() => undefined);
-    if (!dir) return;
-    const path = join(dir, hash + ".blocked");
-    const stat = await lstat(path).catch(() => null);
-    if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1)
-      await unlink(path).catch(() => undefined);
+    if (!dir) return false;
+    return await this.safeUnlink(join(dir, hash + ".blocked"), [["Quarantine"]]);
   }
 
-  private async titleFor(plan: BookPlan, hash: string, data: Buffer) {
+  private async titleFor(plan: BookPlan, hash: string, data: Buffer, request: string) {
     const row = (await this.state.pool.query("select data from titles where id=$1", [plan.title]))
       .rows[0];
     const title = row?.data as Title | undefined;
@@ -2964,7 +3144,7 @@ export class BookAcquisition {
       title.generated ||
       title.retired
     ) {
-      await this.quarantine(hash, data);
+      await this.quarantine(hash, data, request);
       throw Error("BAD_METADATA");
     }
     return title;
@@ -2978,18 +3158,18 @@ export class BookAcquisition {
     wholeVolume?: number,
   ) {
     const data = downloaded.data;
-    const title = await this.titleFor(plan, originalHash, data);
+    const title = await this.titleFor(plan, originalHash, data, job.request);
     let english = plan.english === true;
     if (title.kind === "manga" && !english) {
       let comicInfo: boolean;
       try {
         comicInfo = await hasComicInfo(data);
       } catch {
-        await this.quarantine(originalHash, data);
+        await this.quarantine(originalHash, data, job.request);
         throw Error("QUARANTINED");
       }
       if (!comicInfo) {
-        await this.quarantine(originalHash, data);
+        await this.quarantine(originalHash, data, job.request);
         throw Error("BAD_METADATA");
       }
       english = true;
@@ -3087,7 +3267,7 @@ export class BookAcquisition {
           ])
           .catch(() => undefined);
       } else {
-        await this.quarantine(originalHash, data);
+        await this.quarantine(originalHash, data, job.request);
       }
       if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
         const error = Error(mapped);
@@ -3097,7 +3277,7 @@ export class BookAcquisition {
       throw Error(mapped);
     }
     if (normalized.length < 1) {
-      await this.quarantine(originalHash, data);
+      await this.quarantine(originalHash, data, job.request);
       throw Error("BAD_MANIFEST");
     }
     try {
@@ -3106,7 +3286,7 @@ export class BookAcquisition {
       });
       validateIdentity(title, number, info);
     } catch {
-      await this.quarantine(originalHash, data);
+      await this.quarantine(originalHash, data, job.request);
       throw Error("BAD_METADATA");
     }
     return {
@@ -3176,6 +3356,7 @@ export class BookAcquisition {
                 received = n;
               },
               job.asset,
+              job.request,
             );
           } catch (e) {
             if (cancel.signal.aborted && cancel.signal.reason instanceof Error)
@@ -3225,7 +3406,10 @@ export class BookAcquisition {
       );
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("CONTENT_") && downloaded.path && plan.source !== "nyaa") {
-        await unlink(downloaded.path).catch(() => undefined);
+        await this.safeUnlink(downloaded.path, [
+          ["Downloads", "Incomplete"],
+          ["Downloads", "Complete"],
+        ]);
       }
       throw error;
     }
@@ -3278,8 +3462,6 @@ export class BookAcquisition {
         ...(plan.volume ? { volume: plan.volume } : {}),
       });
     });
-    await this.discardQuarantine(originalHash);
-    if (stagedPath) await unlink(stagedPath).catch(() => undefined);
     if (downloaded.torrentHash) {
       let otherSelectedRemain = false;
       for (const other of downloaded.otherSelectedPaths ?? []) {
@@ -3288,14 +3470,15 @@ export class BookAcquisition {
           break;
         }
       }
-      if (!otherSelectedRemain && typeof this.qb.forget === "function") {
-        try {
-          await this.qb.forget(this.storage, downloaded.torrentHash);
-        } catch (error) {
-          if (!(error instanceof Error && error.message === "TORRENT_MISSING")) throw error;
-        }
-      }
+      if (!otherSelectedRemain) await this.forgetTorrent(downloaded.torrentHash);
     }
+    if (stagedPath) {
+      await this.safeUnlink(stagedPath, [
+        ["Downloads", "Incomplete"],
+        ["Downloads", "Complete"],
+      ]);
+    }
+    await this.discardQuarantine(job.request, originalHash);
     await releaseAdmission(this.state, job.asset);
     return "bound";
   }

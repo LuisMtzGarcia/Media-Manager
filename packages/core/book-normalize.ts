@@ -1,6 +1,7 @@
 import { strToU8 } from "fflate";
 import type { Entry } from "yauzl";
 import { harmlessSideFile, readRarPages } from "./archives";
+import { parseMangaFile } from "./book-feed-match";
 import { normalize as normalizeText, titleBookStatus, type Title } from "./catalog";
 import {
   bookLimits,
@@ -394,12 +395,16 @@ function collectLabelNumbers(
     add(issue, match[1]);
 }
 
+const MANGA_VOLUME_MIN_PAGES = 40;
+const MANGA_FULL_VOLUME_PAGES = 100;
+
 function validateSourceLabels(
   pages: Page[],
   title: Title,
   unit: number,
   oneShot = false,
   sourceName?: string,
+  volumeContext = false,
 ) {
   const candidates = [title.name, ...(title.aliases ?? [])]
     .map((name) => labelTokens(name))
@@ -407,10 +412,6 @@ function validateSourceLabels(
   const leaf = sourceName
     ? (sourceName.replaceAll("\\", "/").split("/").at(-1) ?? "")
     : "";
-  const archiveLabels = [
-    ...(leaf ? [leaf] : []),
-    ...(pages[0].parent ? [pages[0].parent] : []),
-  ];
   const pageLabels = pages
     .filter((page) => !page.nested)
     .map((page) => page.base.replace(/\.(?:jpe?g|png|webp)$/i, ""));
@@ -446,7 +447,18 @@ function validateSourceLabels(
     }
     collectLabelNumbers(raw, sets.volume, sets.chapter, sets.issue);
   };
-  for (const raw of archiveLabels) collect(raw, archive);
+  let sourceVolume: number | undefined;
+  if (leaf) {
+    const parsed = parseMangaFile(title, leaf);
+    if (parsed?.kind === "volume") sourceVolume = parsed.number;
+    const sourceLabel = {
+      volume: new Set<number>(),
+      chapter: new Set<number>(),
+      issue: new Set<number>(),
+    };
+    collect(leaf, sourceLabel);
+  }
+  if (pages[0].parent) collect(pages[0].parent, archive);
   for (const raw of pageLabels) {
     const local = {
       volume: new Set<number>(),
@@ -477,30 +489,38 @@ function validateSourceLabels(
     }
     return;
   }
-  if ([archive.volume, archive.chapter, archive.issue].some((set) => set.size > 1))
-    throw Error("BAD_METADATA");
+  if (sourceVolume !== undefined && sourceVolume !== unit) throw Error("BAD_METADATA");
+  if ([archive.volume, archive.issue].some((set) => set.size > 1)) throw Error("BAD_METADATA");
   if (archive.volume.size === 1 && !archive.volume.has(unit)) throw Error("BAD_METADATA");
   if (pageVolume.size > 1) throw Error("BAD_METADATA");
-  if (archive.volume.size === 1) {
-    for (const value of pageVolume) if (value !== unit) throw Error("BAD_METADATA");
+  if (pageVolume.size === 1 && !pageVolume.has(unit)) throw Error("BAD_METADATA");
+  const trustedVolume = sourceVolume === unit;
+  if (chapterVolume.size > 0) {
+    if (!trustedVolume) {
+      for (const value of chapterVolume) if (value !== unit) throw Error("BAD_METADATA");
+    }
+  }
+  if (archive.issue.size === 1 && !archive.issue.has(unit) && !trustedVolume)
+    throw Error("BAD_METADATA");
+  const identifiedVolume =
+    sourceVolume !== undefined ||
+    archive.volume.size === 1 ||
+    pageVolume.size === 1 ||
+    chapterVolume.size > 0 ||
+    volumeContext;
+  if (!identifiedVolume) {
+    if (archive.chapter.size > 1) throw Error("BAD_METADATA");
+    if (archive.chapter.size === 1 && !archive.chapter.has(unit)) throw Error("BAD_METADATA");
+    if (pageIssue.size > 1) throw Error("BAD_METADATA");
+    if (pageIssue.size === 1 && !pageIssue.has(unit)) throw Error("BAD_METADATA");
+    if (pageChapter.size === 1 && !pageChapter.has(unit)) throw Error("BAD_METADATA");
+    if (pageChapter.size > 1) throw Error("BAD_METADATA");
     return;
   }
-  if (pageVolume.size === 1) {
-    if (!pageVolume.has(unit)) throw Error("BAD_METADATA");
-    for (const value of chapterVolume) if (value !== unit) throw Error("BAD_METADATA");
-    return;
-  }
-  // No plain volume label: chapter-qualified volume tags are per-chapter
-  // provenance. A single consistent value still identifies the volume; multiple
-  // values are normal when one edition volume collects several original volumes.
-  if (chapterVolume.size === 1 && !chapterVolume.has(unit)) throw Error("BAD_METADATA");
-  if (archive.chapter.size === 1 && !archive.chapter.has(unit)) throw Error("BAD_METADATA");
-  if (archive.issue.size === 1 && !archive.issue.has(unit)) throw Error("BAD_METADATA");
-  if (archive.chapter.size > 0 || chapterVolume.size > 0) return;
-  if (pageIssue.size > 1) throw Error("BAD_METADATA");
-  if (pageIssue.size === 1 && !pageIssue.has(unit)) throw Error("BAD_METADATA");
-  if (pageChapter.size === 1 && !pageChapter.has(unit)) throw Error("BAD_METADATA");
-  if (pageChapter.size > 1) throw Error("BAD_METADATA");
+  if (pages.length < MANGA_VOLUME_MIN_PAGES) throw Error("BAD_METADATA");
+  const chapters = new Set([...archive.chapter, ...pageChapter]);
+  if (chapters.size < 2 && pages.length < MANGA_FULL_VOLUME_PAGES)
+    throw Error("BAD_METADATA");
 }
 
 function comicInfoXml(
@@ -557,7 +577,14 @@ export async function normalizeBook(
   const limits = bookLimits(data.length, mangaVolume);
   const { pages, xml } = await readArchive(data, limits, 0, options.processingDir);
   let language: string | undefined;
+  const volumeContext = options.collection === true || title.volumesOnly === true;
   if (xml) {
+    if (
+      title.kind === "manga" &&
+      volumeContext &&
+      pages.length < MANGA_VOLUME_MIN_PAGES
+    )
+      throw Error("BAD_METADATA");
     const allowUnusableNumber =
       title.kind === "comic" && (options.oneShot === true || options.collection === true);
     language = existingMetadata(xml, title, unit, english, pages.length, allowUnusableNumber);
@@ -568,6 +595,7 @@ export async function normalizeBook(
       unit,
       options.oneShot === true,
       typeof options.sourceName === "string" ? options.sourceName : undefined,
+      volumeContext,
     );
     language = title.kind === "manga" || english ? "en" : undefined;
   }

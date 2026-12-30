@@ -420,7 +420,13 @@ export async function bind(
     hash?: string;
     file?: string;
     volume?: { number: number; first: number; last: number; edition: string };
-    wholeEdition?: { id: string; volume: number; volumes: number };
+    wholeEdition?: {
+    id: string;
+    volume: number;
+    volumes: number;
+    rawHash?: string;
+    rawRelative?: string;
+  };
     subtitlePreference?: unknown;
   },
 ) {
@@ -696,6 +702,8 @@ export async function bind(
                 volumes: whole.volumes,
                 request: approval?.request,
                 key: approval?.key,
+                ...(whole.rawHash ? { rawHash: whole.rawHash } : {}),
+                ...(whole.rawRelative ? { rawRelative: whole.rawRelative } : {}),
               },
             }
           : (prepared.subtitleEvidence ?? proof ?? {}),
