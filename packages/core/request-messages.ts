@@ -498,6 +498,12 @@ export async function dispatchRequestMessages(
        where s.phase='complete' and cardinality(r.units)>0
          and r.actor is not null and r.actor<>''
          and not exists (
+           select 1 from telegram_outbox o where o.actor=r.actor and o.mid='notice:'||r.id
+         )
+         and not exists (
+           select 1 from web_outbox o where o.actor=r.actor and o.mid='notice:'||r.id and o.direction='out'
+         )
+         and not exists (
            select 1 from unnest(r.units) u
            where not exists (
              select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u and a.state='available'

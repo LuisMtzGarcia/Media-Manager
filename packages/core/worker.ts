@@ -18,7 +18,7 @@ import { type State, openQueue, queueName, searchQueueName, connection, digest }
 import { deliverAlerts } from "./controls";
 import { deliverWebAlerts, notifyWebItems } from "./web-outbox";
 import { notifyHeldItems, notifyRetryItems } from "./item-notices";
-import { dispatchDailySummary, dispatchRequestMessages } from "./request-messages";
+import { dispatchDailySummary, dispatchRequestMessages, readyBody } from "./request-messages";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
@@ -504,6 +504,30 @@ export class Pipeline {
           if (!this.notify) throw Error("NOTIFY_UNAVAILABLE");
           await this.notify(r.actor, body, id);
         }
+        let collectedEdition = false;
+        try {
+          const stats = (
+            await this.state.pool.query(
+              `select count(distinct coalesce(a.covered_by,a.id))::int as files,
+                      coalesce(bool_or(s.volume_number is not null or (a.report ? 'wholeEdition')),false) as collected
+               from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id)
+               where a.title=$1 and a.season=$2 and a.unit=any($3::int[]) and a.state='available'`,
+              [r.title, r.season, r.units],
+            )
+          ).rows[0] as { files?: number; collected?: boolean } | undefined;
+          collectedEdition =
+            Boolean(stats?.collected) || Number(stats?.files ?? 0) < (r.units as number[]).length;
+        } catch {
+          collectedEdition = false;
+        }
+        const readyText = readyBody({
+          title: r.data.name,
+          kind: r.data.kind,
+          season: r.season,
+          units: r.units,
+          availableCount: (r.units as number[]).length,
+          collectedEdition,
+        });
         await this.state.tx(async (db) => {
           await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
             id,
@@ -512,12 +536,12 @@ export class Pipeline {
           if (r.actor.startsWith("telegram:"))
             await db.query(
               "insert into telegram_outbox(actor,mid,update_id,body,next_attempt) values($1,$2,0,$3,now()) on conflict(actor,mid) do nothing",
-              [r.actor, "notice:" + id, body],
+              [r.actor, "notice:" + id, readyText],
             );
           else if (r.actor.startsWith("web:"))
             await db.query(
               "insert into web_outbox(actor,mid,direction,body,request,state,next_attempt) values($1,$2,'out',$3,$4,'pending',date_trunc('milliseconds',now())) on conflict(actor,mid,direction) do nothing",
-              [r.actor, "notice:" + id, body, id],
+              [r.actor, "notice:" + id, readyText, id],
             );
           await db.query(
             "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",

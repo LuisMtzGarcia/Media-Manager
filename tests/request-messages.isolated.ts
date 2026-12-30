@@ -5,6 +5,7 @@ import type { Title } from "../packages/core/catalog";
 import {
   dispatchRequestMessages,
   questionBody,
+  readyBody,
   setbackBody,
   setbackCause,
   startedBody,
@@ -348,4 +349,70 @@ test("question is numbered with the best answer first", () => {
     body,
     "Which *Monsters*?\n1. Barry Windsor-Smith, 2021, one book (best match)\n2. A different series called *Monsters*\n\nReply 1 or 2.",
   );
+});
+
+test("ready message waits for the library and uses the real count", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:507";
+    const request = await addRequest(state, {
+      actor,
+      title: hawkeyeTitle,
+      units: Array.from({ length: 22 }, (_, i) => i + 1),
+      phase: "processing",
+    });
+    for (let unit = 1; unit <= 22; unit++) await addAsset(state, hawkeyeTitle, unit, "available");
+    // Not complete yet: the library has not confirmed it.
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), []);
+    await state.pool.query("update searches set phase='complete' where request=$1", [request]);
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), [
+      "*Hawkeye* #1–22 is ready in Komga. All 22 issues are there.",
+    ]);
+  });
+});
+
+test("collected editions never get a wrong issue count", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:508";
+    await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: Array.from({ length: 60 }, (_, i) => i + 1),
+      phase: "complete",
+    });
+    const parent = await addAsset(state, yTitle, 1, "available");
+    for (let unit = 2; unit <= 60; unit++) {
+      const child = await addAsset(state, yTitle, unit, "available");
+      await state.pool.query("update assets set covered_by=$2 where id=$1", [child, parent]);
+    }
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), ["*Y: The Last Man* is ready in Komga."]);
+    assert.equal(
+      readyBody({ title: "Film", kind: "movie" }),
+      "*Film* is ready in Jellyfin.",
+    );
+    assert.equal(
+      readyBody({ title: "Show", kind: "tv", season: 1, availableCount: 8 }),
+      "*Show* is ready in Jellyfin. All 8 episodes are there.",
+    );
+  });
+});
+
+test("two requests served by one download get one ready message", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:509";
+    const first = await addRequest(state, { actor, title: hawkeyeTitle, units: [1, 2, 3], phase: "complete" });
+    const second = await addRequest(state, { actor, title: hawkeyeTitle, units: [4, 5, 6], phase: "complete" });
+    const parent = await addAsset(state, hawkeyeTitle, 1, "available");
+    for (let unit = 2; unit <= 6; unit++) {
+      const child = await addAsset(state, hawkeyeTitle, unit, "available");
+      await state.pool.query("update assets set covered_by=$2 where id=$1", [child, parent]);
+    }
+    await dispatchRequestMessages(state);
+    const sent = await bodies(state, actor);
+    // Both requests resolve to the same collected file: one message.
+    assert.deepEqual(sent, ["*Hawkeye* is ready in Komga."]);
+    assert.ok(first && second);
+  });
 });
