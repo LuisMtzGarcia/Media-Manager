@@ -1,6 +1,7 @@
 import { zipSync, strToU8 } from "fflate";
 import { fromBuffer, type Entry, type ZipFile } from "yauzl";
 import { crc32 } from "node:zlib";
+import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { Title } from "./catalog";
@@ -133,14 +134,25 @@ export function imageFormat(bytes: Buffer) {
     return "webp";
   throw Error("UNSAFE_IMAGE");
 }
+const validatedImages = new Map<string, Promise<void>>();
 export async function validateImagePage(bytes: Buffer, name?: string) {
   const ext = imageFormat(bytes);
   if (name && !name.endsWith("." + ext) && !(ext === "jpeg" && name.endsWith(".jpg")))
     throw Error("BAD_PAGE");
-  const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
-  const { format } = await image.metadata();
-  if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
-  await image.resize(64).toBuffer();
+  const key = createHash("sha256").update(bytes).digest("hex");
+  let pending = validatedImages.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const image = sharp(bytes, { limitInputPixels: 24000000, failOn: "warning" });
+      const { format } = await image.metadata();
+      if (!format || !["jpeg", "png", "webp"].includes(format)) throw Error("BAD_PAGE");
+      await image.resize(64).toBuffer();
+    })();
+    if (validatedImages.size >= 4000) validatedImages.clear();
+    validatedImages.set(key, pending);
+    pending.catch(() => validatedImages.delete(key));
+  }
+  await pending;
   return ext;
 }
 export type BookInfo = {

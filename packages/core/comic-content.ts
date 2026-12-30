@@ -261,6 +261,22 @@ function leafVolumeNumber(path: string) {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+function leafVolumeRange(path: string): [number, number] | undefined {
+  const leaf = stripExt(leafSegment(path));
+  const match = leaf.match(
+    /\b(?:vol(?:ume)?|book)\b\.?\s*#?0*(\d{1,4})\s*[-\u2013\u2014~]\s*#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!match) return undefined;
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  return Number.isSafeInteger(first) &&
+    Number.isSafeInteger(last) &&
+    first > 0 &&
+    last >= first
+    ? [first, last]
+    : undefined;
+}
+
 function releaseNameAllowsEditionNumber(
   releaseName: string | undefined,
   wholeRun: boolean,
@@ -300,12 +316,56 @@ function seriesKey(value: string) {
   return titleTokens(text).join(" ");
 }
 
+const COLLECTED_TITLE_RE =
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+const COLLECTED_EDITION_WORDING_RE =
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
+
+function isCollectedEditionTitle(title: Title) {
+  return (
+    COLLECTED_TITLE_RE.test(title.name) ||
+    /\bvol(?:ume)?\.?\s*\d+\s*[-\u2013\u2014~]\s*\d+\b/i.test(title.name)
+  );
+}
+
+function collectedSeriesKeys(title: Title) {
+  const keys = new Set<string>();
+  const add = (value: string) => {
+    const key = seriesKey(value);
+    if (key) keys.add(key);
+  };
+  const bases = [title.name, ...(title.aliases ?? [])];
+  for (const base of bases) {
+    add(base);
+    const wording = base.match(COLLECTED_EDITION_WORDING_RE);
+    const leading =
+      wording && wording.index !== undefined ? base.slice(0, wording.index) : base;
+    add(leading);
+    for (const value of [base, leading]) {
+      const withoutCreators = value.replace(
+        /\s+\bby\b\s+[^:\u2013\u2014()]+/gi,
+        " ",
+      );
+      add(withoutCreators);
+      for (const text of [value, withoutCreators]) {
+        for (const part of text.split(/\s*[:\u2013\u2014]\s*|\s+-\s+/)) {
+          add(part);
+          add(part.replace(/\s+\bby\b\s+[^:\u2013\u2014()]+/gi, " "));
+        }
+      }
+    }
+  }
+  return [...keys];
+}
+
 function infoMatchesTitle(title: Title, info: BookInfo | undefined) {
   if (!info) return undefined;
   const series = String(info.Series ?? "");
   if (!series) return undefined;
   const key = seriesKey(series);
   if (!key) return false;
+  if (isCollectedEditionTitle(title)) return collectedSeriesKeys(title).includes(key);
   const aliases = [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
   return aliases.includes(key);
 }
@@ -316,21 +376,23 @@ function runConflict(
   edition: boolean,
 ): string | undefined {
   if (!info) return undefined;
+  const collected = isCollectedEditionTitle(title);
   const volume = info.Volume;
   if (volume !== undefined && volume !== null && volume !== "") {
     const value = Number(typeof volume === "string" ? volume.trim() : volume);
-    if (
-      Number.isSafeInteger(value) &&
-      value >= 1900 &&
-      value <= 2099 &&
-      Math.abs(value - title.year) > 1
-    )
-      return "ComicInfo Volume states another run";
+    if (Number.isSafeInteger(value) && value >= 1900 && value <= 2099) {
+      if (collected) {
+        if (value > title.year + 1) return "ComicInfo Volume states another run";
+      } else if (Math.abs(value - title.year) > 1) {
+        return "ComicInfo Volume states another run";
+      }
+    }
   }
   const year = Number(info.Year);
   const number = Number(info.Number);
   if (
     !edition &&
+    !collected &&
     Number.isSafeInteger(year) &&
     year > 0 &&
     number === 1 &&
@@ -722,7 +784,8 @@ export async function inspectComicContent(
 ): Promise<ComicContentReport> {
   const limits = bookLimits(data.length);
   const declared = declaredRanges(options.releaseName);
-  const wholeRun = wholeRunEditionName(options.releaseName);
+  const collectedTitle = isCollectedEditionTitle(title);
+  const wholeRun = wholeRunEditionName(options.releaseName) || collectedTitle;
   const wanted = editionRange(options.units);
   if (!wanted.length)
     return { ok: false, reason: "no requested issues", mode: "single", completeByEdition: false, issues: [], pages: 0, candidates: [] };
@@ -755,6 +818,42 @@ export async function inspectComicContent(
     const folderRange = candidate.path ? parseIssueRange(candidate.path) : undefined;
     const conflict = runConflict(title, info, wanted.length > 1 || !!folderRange);
     if (conflict) return reject(conflict, wanted.length > 1 ? "edition" : "single");
+    if (collectedTitle) {
+      if (candidate.path) {
+        const leafVolume = leafVolumeNumber(candidate.path);
+        const leafRange = leafVolumeRange(candidate.path);
+        if (leafVolume !== undefined && leafVolume >= 2)
+          return reject("missing volume 1", "edition");
+        const declaredRange = declaredRanges(options.releaseName).volumeRange;
+        if (declaredRange && declaredRange[1] > declaredRange[0]) {
+          const covered =
+            !!leafRange &&
+            leafRange[0] <= declaredRange[0] &&
+            leafRange[1] >= declaredRange[1];
+          if (!covered && leafVolume !== undefined) {
+            const missing: number[] = [];
+            for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
+              if (volume !== leafVolume) missing.push(volume);
+            if (missing.length)
+              return reject("missing volume " + missing.join(", "), "edition");
+          }
+        }
+      }
+      const floor = Math.max(
+        COMIC_CONTENT_MIN_COLLECTED_PAGES,
+        COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length,
+      );
+      if (candidate.pages < floor) return reject("tiny page count", "edition");
+      return {
+        ok: true,
+        mode: "edition",
+        completeByEdition: true,
+        issues: wanted,
+        pages: candidate.pages,
+        candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
+        volumes: [1],
+      };
+    }
     if (folderRange) {
       const [first, last] = folderRange;
       const missing = wanted.filter((unit) => unit < first || unit > last);
@@ -922,7 +1021,7 @@ export async function inspectComicContent(
       : []),
   ]);
   let missingIssues: string | undefined;
-  if (issueEntries.length) {
+  if (!collectedTitle && issueEntries.length) {
     const grouped = new Map<number, Extract<Classified, { kind: "issue" }>[]>();
     for (const entry of issueEntries) {
       const list = grouped.get(entry.unit) ?? [];
@@ -1043,9 +1142,32 @@ export async function inspectComicContent(
           volumes = found;
         }
       }
+      if (collectedTitle && declared.volumeRange && !volumeEntries.length) {
+        const present = new Set<number>();
+        for (const entry of primary) {
+          if (entry.kind === "issue") present.add(entry.unit);
+          else if (entry.kind === "volume" && entry.volume > 0) present.add(entry.volume);
+          else if (entry.kind === "range")
+            for (let unit = entry.first; unit <= entry.last; unit++) present.add(unit);
+        }
+        if (present.size) {
+          const missing: number[] = [];
+          for (
+            let volume = declared.volumeRange[0];
+            volume <= declared.volumeRange[1];
+            volume++
+          )
+            if (!present.has(volume)) missing.push(volume);
+          if (missing.length)
+            return reject("missing volume " + missing.join(", "), "edition");
+        }
+      }
       const totalPages = primary.reduce((sum, entry) => sum + entry.candidate.pages, 0);
-      if (totalPages < COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length)
-        return reject("tiny page count", "edition");
+      const pageFloor = Math.max(
+        collectedTitle ? COMIC_CONTENT_MIN_COLLECTED_PAGES : 0,
+        COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length,
+      );
+      if (totalPages < pageFloor) return reject("tiny page count", "edition");
       const ordered = [...primary].sort((left, right) =>
         naturalOrderKey(left.candidate.path).localeCompare(
           naturalOrderKey(right.candidate.path),

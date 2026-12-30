@@ -890,3 +890,47 @@ test("Ultimate Fantastic Four Vol. 1-11 volume files are accepted and a missing 
   assert.equal(missing.ok, false);
   assert.match(missing.reason ?? "", /missing volume 5/);
 });
+
+test("collected-edition titles match their series part and allow earlier series years", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-collected",
+    name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 22,
+  };
+  const mk = (series: string, volume: number, year: number, pages: number, number = 1) => {
+    const files: Record<string, Uint8Array> = {};
+    for (let page = 1; page <= pages; page++) files[String(page).padStart(4, "0") + ".jpg"] = strToU8("p");
+    files["ComicInfo.xml"] = strToU8(
+      `<ComicInfo><Series>${series}</Series><Number>${number}</Number><Year>${year}</Year><Volume>${volume}</Volume><PageCount>${pages}</PageCount></ComicInfo>`,
+    );
+    return zip(files);
+  };
+  for (const series of ["Hawkeye", "Hawkeye: The Saga of Barton and Bishop"]) {
+    const report = await inspectComicContent(mk(series, 2012, 2012, 500), hawkeye, {
+      units: [1],
+      releaseName: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+    });
+    assert.equal(report.ok, true, `${series}: ${report.reason}`);
+    assert.equal(report.mode, "edition");
+    assert.equal(report.pages, 500);
+  }
+  for (const series of ["Avengers", "Captain Marvel"]) {
+    const report = await inspectComicContent(mk(series, 2012, 2012, 500), hawkeye, {
+      units: [1],
+      releaseName: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+    });
+    assert.equal(report.ok, false, series);
+  }
+  const laterVolume = await inspectComicContent(mk("Hawkeye", 2023, 2012, 500), hawkeye, {
+    units: [1],
+    releaseName: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+  });
+  assert.equal(laterVolume.ok, false);
+  const ordinary: Title = { id: "comic:monsters-strict", name: "Monsters", year: 2020, kind: "comic", aliases: [], finished: true, released: 4 };
+  const monsters = mk("Monsters Unleashed", 2020, 2020, 60, 1);
+  assert.equal((await inspectComicContent(monsters, ordinary, { units: [1] })).ok, false);
+});
