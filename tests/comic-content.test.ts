@@ -56,6 +56,50 @@ test("odd file name with matching ComicInfo number and title is accepted", async
   assert.equal(report.ok, true);
 });
 
+test("nested issue skips harmless unusual entries and keeps only checked pages", async () => {
+  const archive = pack({
+    "Run/Y #1.cbz": zip({
+      ...pages("p", 4),
+      "whobutdrew.gif": strToU8("GIF89a"),
+      "notes.db": strToU8("db"),
+      ".DS_Store": strToU8("mac"),
+      "__MACOSX/._001.jpg": strToU8("resource"),
+      "Extras/Deep Folder/read me.txt": strToU8("notes"),
+      ["Extras/Deep Folder/" + "x".repeat(260) + ".nfo"]: strToU8("nfo"),
+    }),
+  });
+  const report = await inspectComicContent(archive, title, { units: [1] });
+  assert.equal(report.ok, true);
+  assert.equal(report.pages, 4);
+  const extracted = await extractComicContentPages(archive, report);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0]!.pages.length, 4);
+  assert.equal(
+    extracted[0]!.pages.some((item) => !item.name.endsWith(".jpg")),
+    false,
+  );
+});
+
+test("issue selection prefers the exact series over a derivative title", async () => {
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const archive = pack({
+    "Run/15 - Marvel Zombies #5 of 5.cbz": zip(pages("good", 4)),
+    "Run/69 - Marvel Zombies - Destroy #5 of 5.cbz": zip(pages("other", 4)),
+  });
+  const report = await inspectComicContent(archive, zombie, { units: [5] });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.issues, [5]);
+  assert.match(report.candidates[0]!.path, /Marvel Zombies #5 of 5/);
+});
+
 test("nested issue pack ignores TPB copies and extras and extracts only wanted issues", async () => {
   const archive = pack({
     "Y #1-60 + TPB Vol 1-10 + Extras/Y #1.cbz": issueCbz(1),

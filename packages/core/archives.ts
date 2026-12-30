@@ -12,10 +12,14 @@ import {
   BOOK_LIMIT,
   bookArchiveLimit,
   bookLimits,
+  harmlessSideFile,
   inspectBook,
   imageFormat,
+  isUnsafeProgramName,
   packBook,
+  unsafeError,
 } from "./books";
+export { harmlessSideFile } from "./books";
 
 const run = promisify(execFile);
 const bundledExecutable = resolve(".tools/archives/Files/7-Zip/7z.exe");
@@ -33,19 +37,6 @@ export function archiveExecutable(exists: (path: string) => boolean = existsSync
 const executable = archiveExecutable();
 const mib = 1024 ** 2;
 const MAX_NESTED_ARCHIVE_BYTES = 2 * 1024 ** 3;
-export const SIDE_FILE_RE = /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?)$/i;
-export function harmlessSideFile(parts: string[]) {
-  const first = (parts[0] ?? "").toLowerCase();
-  const base = (parts[parts.length - 1] ?? "").toLowerCase();
-  return (
-    first === "__macosx" ||
-    base === ".ds_store" ||
-    base === "thumbs.db" ||
-    base === "zwater.jpg" ||
-    base.startsWith("._") ||
-    (base !== "comicinfo.xml" && SIDE_FILE_RE.test(base))
-  );
-}
 export function listing(
   text: string,
   options?: { mangaVolume?: boolean; dataLength?: number },
@@ -59,13 +50,15 @@ export function listing(
   let total = 0;
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
   // Bound raw entries while allowing benign release metadata alongside the pages.
-  if (blocks.length > BOOK_LIMIT.maxEntries * 2) throw Error("UNSAFE_ARCHIVE");
+  if (blocks.length > BOOK_LIMIT.maxEntries * 2)
+    throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-count");
   return blocks.flatMap((block) => {
     const lines = block.split(/\r?\n/);
     const fields = new Map<string, string>();
     for (const line of lines) {
       const i = line.indexOf(" = ");
-      if (i <= 0 || fields.has(line.slice(0, i))) throw Error("UNSAFE_ARCHIVE");
+      if (i <= 0 || fields.has(line.slice(0, i)))
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-listing-format", line.slice(0, 80));
       fields.set(line.slice(0, i), line.slice(i + 3));
     }
     const name = fields.get("Path") ?? "",
@@ -77,9 +70,11 @@ export function listing(
     const parts = name.split(/[\\/]/);
     for (const part of parts) component(part);
     const key = name.toLowerCase().replaceAll("\\", "/");
+    if (seen.has(key))
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-duplicate-entry", name);
+    if (/^[-@]/.test(name))
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-name", name);
     if (
-      seen.has(key) ||
-      /^[-@]/.test(name) ||
       fields.get("Encrypted") === "+" ||
       fields.get("Split Before") === "+" ||
       fields.get("Split After") === "+" ||
@@ -88,20 +83,20 @@ export function listing(
       linked("Copy Link") ||
       /^[^ ]*l[rwx-]{9}/.test(fields.get("Attributes") ?? "")
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-link-encrypted-split", name);
     seen.add(key);
     if (fields.get("Folder") === "+") return [];
-    if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
+    if (!Number.isSafeInteger(size) || size < 0)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
     // Ignore inconsequential release metadata without weakening page checks.
     if (harmlessSideFile(parts)) return [];
     total += size;
-    if (
-      size <= 0 ||
-      size > maxEntry ||
-      total > maxTotal ||
-      !/\.(?:cbz|png|jpe?g|webp)$|(?:^|[\\/])ComicInfo\.xml$/i.test(name)
-    )
-      throw Error("UNSAFE_ARCHIVE");
+    if (size <= 0 || size > maxEntry)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
+    if (total > maxTotal)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", name);
+    if (!/\.(?:cbz|png|jpe?g|webp)$|(?:^|[\\/])ComicInfo\.xml$/i.test(name))
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-type", name);
     return [{ name, size }];
   });
 }
@@ -119,26 +114,20 @@ export type RarLimits = {
 function validRarPart(part: string, benign: boolean) {
   return (
     !!part &&
-    part.length <= 200 &&
+    part.length <= 1024 &&
     part !== "." &&
     part !== ".." &&
-    (!part.startsWith(".") ||
-      (benign && (part === ".DS_Store" || part.startsWith("._")))) &&
-    !part.startsWith(" ") &&
-    !part.endsWith(".") &&
-    !part.endsWith(" ") &&
+    (!part.startsWith(".") || benign) &&
+    (benign || (!part.startsWith(" ") && !part.endsWith(".") && !part.endsWith(" "))) &&
     !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
-    !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
+    (benign || !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))
   );
-}
-
-function rarBenign(parts: string[]) {
-  return harmlessSideFile(parts);
 }
 
 function parseRarListing(text: string, limits: RarLimits) {
   const blocks = text.replace(/^[\r\n]+|[\r\n]+$/g, "").split(/\r?\n\r?\n/);
-  if (!blocks.length || blocks.length > limits.maxEntries + 1) throw Error("UNSAFE_ARCHIVE");
+  if (!blocks.length || blocks.length > limits.maxEntries + 1)
+    throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-count");
   const seen = new Set<string>();
   const entries: { name: string; base: string; size: number; path: string }[] = [];
   let total = 0;
@@ -148,19 +137,20 @@ function parseRarListing(text: string, limits: RarLimits) {
     const fields = new Map<string, string>();
     for (const line of block.split(/\r?\n/)) {
       const i = line.indexOf(" = ");
-      if (i <= 0 || fields.has(line.slice(0, i))) throw Error("UNSAFE_ARCHIVE");
+      if (i <= 0 || fields.has(line.slice(0, i)))
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-listing-format", line.slice(0, 80));
       fields.set(line.slice(0, i), line.slice(i + 3));
     }
     const name = fields.get("Path") ?? "";
     if (
       !name ||
-      name.length > 400 ||
+      name.length > 1024 ||
       name.startsWith("/") ||
       name.startsWith("\\") ||
       /[\p{Cc}\p{Cf}]/u.test(name) ||
       /^[-@]/.test(name)
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-name", name);
     const linked = (field: string) => {
       const value = fields.get(field)?.trim();
       return value !== undefined && value !== "" && value !== "-";
@@ -174,48 +164,55 @@ function parseRarListing(text: string, limits: RarLimits) {
       linked("Copy Link") ||
       /^[^ ]*l[rwx-]{9}/.test(fields.get("Attributes") ?? "")
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-link-encrypted-split", name);
     const parts = name.split(/[\\/]/);
-    const benign = rarBenign(parts);
+    const base = parts[parts.length - 1] ?? "";
+    const lower = base.toLowerCase();
+    const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
+    const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
+    const isComicInfo = lower === "comicinfo.xml";
+    const program = isUnsafeProgramName(lower);
+    const benign =
+      harmlessSideFile(parts) ||
+      (!isImage && !isNested && !isComicInfo && !program);
     if (!parts.length || parts.some((part) => !validRarPart(part, benign)))
-      throw Error("UNSAFE_PATH");
+      throw unsafeError("UNSAFE_PATH", "rar-path", name);
     const key = name.toLowerCase().replaceAll("\\", "/");
-    if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
+    if (seen.has(key)) throw unsafeError("UNSAFE_ARCHIVE", "rar-duplicate-entry", name);
     seen.add(key);
     if (fields.get("Folder") === "+") continue;
     const size = Number(fields.get("Size"));
-    if (!Number.isSafeInteger(size) || size < 0) throw Error("UNSAFE_ARCHIVE");
+    if (!Number.isSafeInteger(size) || size < 0)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
     if (benign) {
       total += size;
       if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
-        throw Error("UNSAFE_ARCHIVE");
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", name);
       continue;
     }
-    const base = parts[parts.length - 1];
-    const lower = base.toLowerCase();
-    if (lower === "comicinfo.xml") {
+    if (isComicInfo) {
       if (++xmlCount > 1 || size <= 0 || size > limits.maxXmlBytes) throw Error("BAD_METADATA");
       total += size;
       if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
-        throw Error("UNSAFE_ARCHIVE");
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", name);
       continue;
     }
-    const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
-    const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
-    if (!isImage && !isNested) throw Error("UNSAFE_ARCHIVE");
+    if (!isImage && !isNested)
+      throw unsafeError("UNSAFE_ARCHIVE", program ? "rar-program" : "rar-entry-type", name);
     if (size <= 0 || size > (isNested ? MAX_NESTED_ARCHIVE_BYTES : limits.maxEntryBytes))
-      throw Error("UNSAFE_ARCHIVE");
-    if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size", name);
+    if (++count > limits.maxEntries)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-count", name);
     total += size;
     if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", name);
     const packed = Number(fields.get("Packed Size"));
     if (
       !Number.isSafeInteger(packed) ||
       packed < 0 ||
       size > Math.max(1024, packed * limits.maxRatio)
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-ratio-limit", name);
     entries.push({ name, base, size, path: parts.join("/") });
   }
   return { entries, total };
@@ -225,8 +222,8 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
   const rar4 = Buffer.from("526172211a0700", "hex");
   const rar5 = Buffer.from("526172211a070100", "hex");
   if (!data.subarray(0, 7).equals(rar4) && !data.subarray(0, 8).equals(rar5))
-    throw Error("UNSAFE_ARCHIVE");
-  if (!limits.workDir) throw Error("UNSAFE_PATH");
+    throw unsafeError("UNSAFE_ARCHIVE", "rar-magic");
+  if (!limits.workDir) throw unsafeError("UNSAFE_PATH", "rar-workdir");
   const base = limits.workDir;
   let baseStat: Awaited<ReturnType<typeof lstat>>;
   try {
@@ -234,14 +231,16 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
   } catch {
     throw Error("VOLUME_OFFLINE");
   }
-  if (!baseStat.isDirectory() || baseStat.isSymbolicLink()) throw Error("UNSAFE_PATH");
+  if (!baseStat.isDirectory() || baseStat.isSymbolicLink())
+    throw unsafeError("UNSAFE_PATH", "rar-workdir-type");
   let real: string;
   try {
     real = await realpath(base);
   } catch {
     throw Error("VOLUME_OFFLINE");
   }
-  if (real.toLowerCase() !== base.toLowerCase()) throw Error("UNSAFE_PATH");
+  if (real.toLowerCase() !== base.toLowerCase())
+    throw unsafeError("UNSAFE_PATH", "rar-workdir-realpath");
   let space: Awaited<ReturnType<typeof statfs>>;
   try {
     space = await statfs(base);
@@ -268,7 +267,7 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
       });
       listed = result.stdout;
     } catch {
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-list");
     }
     const { entries, total: listedExpanded } = parseRarListing(listed, limits);
     capacity(space.bavail * space.bsize, Math.max(data.length * 2, data.length + listedExpanded));
@@ -296,7 +295,7 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
         { timeout: extractionTimeout, maxBuffer: 4 * mib, windowsHide: true },
       );
     } catch {
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-extract");
     }
     const pages: RarPage[] = [];
     let extracted = 0;
@@ -305,11 +304,13 @@ export async function readRarPages(data: Buffer, limits: RarLimits): Promise<Rar
       try {
         bytes = await readFile(join(extractDir, ...entry.path.split("/")));
       } catch {
-        throw Error("UNSAFE_ARCHIVE");
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-extract-entry", entry.name);
       }
-      if (bytes.length !== entry.size) throw Error("UNSAFE_ARCHIVE");
+      if (bytes.length !== entry.size)
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-extract-size", entry.name);
       extracted += bytes.length;
-      if (extracted > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
+      if (extracted > limits.maxExpandedBytes)
+        throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", entry.name);
       pages.push({ path: entry.path, base: entry.base, bytes });
     }
     return pages;
@@ -324,7 +325,8 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
   const a = g.archive;
   if (!a || (await fileHash(path)) !== g.sha256) throw Error("CHECKSUM");
   const info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink()) throw Error("UNSAFE_PATH");
+  if (!info.isFile() || info.isSymbolicLink())
+    throw unsafeError("UNSAFE_PATH", "archive-path", path);
   const mangaVolume = g.kind === "manga" && !!g.sidecar?.startsWith("volume-");
   const limits = bookLimits(info.size, mangaVolume);
   const common = ["-sccUTF-8", "-p-", "-bd", "-spd", "-mmt=1", "--", path];
@@ -337,14 +339,16 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
   let extracted = 0;
   const extract = async (file: { name: string; size: number }) => {
     extracted += file.size;
-    if (extracted > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
+    if (extracted > limits.maxExpandedBytes)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-expanded-limit", file.name);
     const { stdout } = await run(executable, ["e", "-so", ...common, file.name], {
       timeout: 20000,
       maxBuffer: file.size + 1,
       encoding: "buffer",
       windowsHide: true,
     });
-    if (stdout.length !== file.size) throw Error("UNSAFE_ARCHIVE");
+    if (stdout.length !== file.size)
+      throw unsafeError("UNSAFE_ARCHIVE", "rar-extract-size", file.name);
     return stdout;
   };
   if (a.member) {
@@ -355,12 +359,15 @@ export async function prepareArchive(path: string, g: Grant, title: Title) {
     await inspectBook(bytes, { mangaVolume });
     return bytes;
   }
-  if (entries.some((f) => f.size > 16 * mib || /\.cbz$/i.test(f.name))) throw Error("UNSAFE_ARCHIVE");
+  const badEntry = entries.find((f) => f.size > 16 * mib || /\.cbz$/i.test(f.name));
+  if (badEntry)
+    throw unsafeError("UNSAFE_ARCHIVE", "rar-entry-size-or-type", badEntry.name);
   const pages = entries
     .filter((f) => !f.name.toLowerCase().endsWith(".xml"))
     .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
   // The normalized CBZ adds ComicInfo.xml, so pages must leave room in BOOK_LIMIT.maxEntries.
-  if (!pages.length || pages.length >= BOOK_LIMIT.maxEntries) throw Error("UNSAFE_ARCHIVE");
+  if (!pages.length || pages.length >= BOOK_LIMIT.maxEntries)
+    throw unsafeError("UNSAFE_ARCHIVE", "rar-page-count", pages[0]?.name);
   const files: Record<string, Uint8Array> = {};
   for (const file of pages) {
     const bytes = await extract(file);

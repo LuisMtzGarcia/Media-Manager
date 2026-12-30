@@ -2980,6 +2980,9 @@ export class BookAcquisition {
         (e as { code?: unknown } | null)?.code === "LOW_SPACE" ? "LOW_SPACE" : code;
       if (errorCode === "VOLUME_OFFLINE" || errorCode === "LOW_SPACE") throw e;
       const mapped = NORMALIZE_ERRORS.has(errorCode) ? errorCode : "QUARANTINED";
+      const unsafe = e as { rule?: unknown; entry?: unknown };
+      const rule = typeof unsafe?.rule === "string" ? unsafe.rule : undefined;
+      const entry = typeof unsafe?.entry === "string" ? unsafe.entry : undefined;
       if (mapped.startsWith("CONTENT_")) {
         await this.state.pool
           .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
@@ -2999,6 +3002,26 @@ export class BookAcquisition {
           .catch(() => undefined);
       } else {
         await this.quarantine(originalHash, data);
+        if (mapped === "UNSAFE_ARCHIVE" || mapped === "UNSAFE_PATH" || rule) {
+          await this.state.pool
+            .query("insert into search_log(request,code,detail) values($1,$2,$3)", [
+              job.request,
+              mapped,
+              (
+                "Refused for \"" +
+                plan.name.slice(0, 100) +
+                "\": sha256=" +
+                originalHash +
+                " size=" +
+                data.length +
+                " rule=" +
+                (rule ?? "unknown") +
+                " entry=" +
+                (entry ?? "unknown")
+              ).slice(0, 600),
+            ])
+            .catch(() => undefined);
+        }
       }
       if (contentReason && COMIC_CONTENT_REASONS[mapped]) {
         const error = Error(mapped);

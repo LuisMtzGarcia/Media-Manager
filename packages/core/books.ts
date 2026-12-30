@@ -7,6 +7,39 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { Title } from "./catalog";
 import { boundedComponent } from "./storage";
 
+export type UnsafeCode = "UNSAFE_ARCHIVE" | "UNSAFE_PATH";
+export function unsafeError(code: UnsafeCode, rule: string, entry?: string) {
+  const error = Error(code) as Error & { rule?: string; entry?: string };
+  error.rule = rule;
+  if (entry !== undefined) error.entry = entry.slice(0, 240);
+  return error;
+}
+export const SIDE_FILE_RE =
+  /\.(?:nfo|txt|url|ion|sfv|xml|pdf|epub|html?|docx?|rtf|md|markdown|json|log|ini|cfg|conf|ya?ml|csv|tsv|mobi|azw3|opf|gif|bmp|tiff?|avif|heic|heif|ico|svg|psd|jfif|db|part|bak|tmp)$/i;
+export function isUnsafeProgramName(base: string) {
+  return /\.(?:exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|scr|msi|msp|dll|sys|drv|lnk|reg|hta|jar|apk|sh|bash|py|pl|rb|php|asp|aspx|jsp|cpl|inf|scf|pif|gadget|appref-ms)$/i.test(
+    base,
+  );
+}
+export function harmlessSideFile(parts: string[]) {
+  const first = (parts[0] ?? "").toLowerCase();
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  if (parts.some((part) => part === "." || part === ".." || part === "")) return false;
+  if (first === "__macosx") return true;
+  if (base === "comicinfo.xml") return false;
+  if (parts.some((part) => part.startsWith("."))) return true;
+  if (
+    base === ".ds_store" ||
+    base === "thumbs.db" ||
+    base === "zwater.jpg" ||
+    base.startsWith("._") ||
+    SIDE_FILE_RE.test(base) ||
+    !base.includes(".")
+  )
+    return true;
+  if (parts.some((part) => /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))) return true;
+  return false;
+}
 export const BOOK_MIB = 1024 ** 2;
 // Books have no compressed-size ceiling. Per-entry, entry-count and ratio limits
 // bound memory while inspecting archives; total expansion is capped at 50x the
@@ -117,10 +150,10 @@ export function openBookZip(data: Buffer) {
   return new Promise<ZipFile>((ok, no) => {
     try {
       fromBuffer(data, { lazyEntries: true, strictFileNames: true }, (err, z) =>
-        err ? no(Error("UNSAFE_ARCHIVE")) : ok(z),
+        err ? no(unsafeError("UNSAFE_ARCHIVE", "zip-open")) : ok(z),
       );
     } catch {
-      no(Error("UNSAFE_ARCHIVE"));
+      no(unsafeError("UNSAFE_ARCHIVE", "zip-open"));
     }
   });
 }
@@ -257,12 +290,36 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
       e.generalPurposeBitFlag & 1 ||
       ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
       seen.has(name) ||
-      (!isMetronInfo && !/^(?:comicinfo\.xml|[\w -]+\.(?:jpg|jpeg|png|webp))$/.test(name))
+      (!isMetronInfo &&
+        !(
+          name === "comicinfo.xml" ||
+          (!name.includes("/") &&
+            !name.includes("\\") &&
+            !/[\p{Cc}\p{Cf}]/u.test(name) &&
+            /\.(?:jpg|jpeg|png|webp)$/i.test(name))
+        ))
     )
-      throw Error("UNSAFE_ARCHIVE");
+      throw unsafeError(
+        "UNSAFE_ARCHIVE",
+        e.uncompressedSize > limits.maxEntryBytes
+          ? "book-entry-size"
+          : total > limits.maxExpandedBytes
+            ? "book-expanded-limit"
+            : e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+              ? "book-ratio-limit"
+              : e.generalPurposeBitFlag & 1
+                ? "book-encrypted"
+                : ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
+                  ? "book-symlink"
+                  : seen.has(name)
+                    ? "book-duplicate-entry"
+                    : "book-entry-type",
+        rawName,
+      );
     seen.add(name);
     if (isMetronInfo) {
-      if (metronInfo || e.uncompressedSize <= 0) throw Error("UNSAFE_ARCHIVE");
+      if (metronInfo || e.uncompressedSize <= 0)
+        throw unsafeError("UNSAFE_ARCHIVE", "book-metron-duplicate", rawName);
       if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
       metronInfo = true;
       await extractBookEntry(zip, e);
@@ -273,7 +330,8 @@ export async function inspectBook(data: Buffer, options?: { mangaVolume?: boolea
       xml = await extractBookEntry(zip, e);
       return;
     }
-    if (++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+    if (++count > limits.maxEntries)
+      throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", rawName);
     pages++;
     if (!coverName || name.localeCompare(coverName, "en", { numeric: true }) < 0) coverName = name;
   });

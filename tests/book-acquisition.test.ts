@@ -7164,6 +7164,10 @@ test("mixed CBR and CBZ issue pack imports through the bounded RAR reader and ig
     "002.jpg": pageB,
     "003.jpg": pageA,
     "004.jpg": pageB,
+    "whobutdrew.gif": Buffer.from("GIF89a"),
+    "notes.db": Buffer.from("db"),
+    ".DS_Store": Buffer.from("mac"),
+    "Extras/Deep Folder/read me.txt": strToU8("notes"),
     "ComicInfo.xml": strToU8(
       "<ComicInfo><Series>Y: The Last Man</Series><Number>1</Number><Year>2002</Year><PageCount>4</PageCount><LanguageISO>en</LanguageISO></ComicInfo>",
     ),
@@ -7263,6 +7267,10 @@ test("comic pack with an executable is refused as unsafe and quarantined", async
   assert.equal(published.length, 0);
   assert.equal(fixture.sources.length, 0);
   assert.equal(quarantine.length, 1);
+  const logged = fixture.logs.find((entry) => entry.code === "UNSAFE_ARCHIVE");
+  assert.ok(logged);
+  assert.match(logged.detail, /rule=zip-program/);
+  assert.match(logged.detail, /entry=tool\.exe/);
 });
 
 test("comic content matrix: 30 realistic layouts through check, normalize and bind", async () => {

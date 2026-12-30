@@ -5,8 +5,10 @@ import {
   BOOK_LIMIT,
   bookLimits,
   extractBookEntry,
+  isUnsafeProgramName,
   openBookZip,
   parseComicInfo,
+  unsafeError,
   type BookInfo,
 } from "./books";
 
@@ -54,21 +56,14 @@ type ZipEntryMeta = {
 function validPart(part: string, benign: boolean) {
   return (
     !!part &&
-    part.length <= 200 &&
+    part.length <= 1024 &&
     part !== "." &&
     part !== ".." &&
-    (!part.startsWith(".") ||
-      (benign && (part.toLowerCase() === ".ds_store" || part.startsWith("._")))) &&
-    !part.startsWith(" ") &&
-    !part.endsWith(".") &&
-    !part.endsWith(" ") &&
+    (!part.startsWith(".") || benign) &&
+    (benign || (!part.startsWith(" ") && !part.endsWith(".") && !part.endsWith(" "))) &&
     !/[\p{Cc}\p{Cf}\\/:*?"<>|]/u.test(part) &&
-    !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part)
+    (benign || !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))
   );
-}
-
-function benignEntry(parts: string[]) {
-  return harmlessSideFile(parts);
 }
 
 // One streaming pass over a ZIP's entries. Nested archives and pages are read
@@ -80,7 +75,7 @@ async function scanZip(
   onEntry: (entry: ZipEntryMeta) => Promise<void> | void,
 ): Promise<void> {
   const zip = await openBookZip(data).catch(() => {
-    throw Error("UNSAFE_ARCHIVE");
+    throw unsafeError("UNSAFE_ARCHIVE", "zip-open");
   });
   const seen = new Set<string>();
   let count = 0;
@@ -94,7 +89,7 @@ async function scanZip(
         settled = true;
         reject(error);
       };
-      zip.on("error", () => fail(Error("UNSAFE_ARCHIVE"))).once("end", () => {
+      zip.on("error", () => fail(unsafeError("UNSAFE_ARCHIVE", "zip-read"))).once("end", () => {
         if (settled) return;
         settled = true;
         resolve();
@@ -103,41 +98,52 @@ async function scanZip(
         if (settled) return;
         void (async () => {
           try {
-            if (++raw > limits.maxEntries * 2) throw Error("UNSAFE_ARCHIVE");
+            if (++raw > limits.maxEntries * 2)
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-entry-count", e.fileName);
             const name = e.fileName;
             if (
               !name ||
-              name.length > 400 ||
+              name.length > 1024 ||
               name.includes("\\") ||
               name.startsWith("/") ||
               /[\p{Cc}\p{Cf}]/u.test(name) ||
               e.generalPurposeBitFlag & 1 ||
               ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
             )
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-name-or-link", name);
             const isDirectory = name.endsWith("/");
             const clean = isDirectory ? name.slice(0, -1) : name;
             const parts = clean.split("/");
             const base = parts[parts.length - 1] ?? "";
-            const benign = benignEntry(parts) && base.toLowerCase() !== "comicinfo.xml";
+            const lower = base.toLowerCase();
+            const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
+            const isXml = lower === "comicinfo.xml";
+            const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
+            const program = isUnsafeProgramName(lower);
+            const benign =
+              harmlessSideFile(parts) ||
+              (!isImage && !isXml && !isNested && !program);
             if (!parts.length || parts.some((part) => !validPart(part, benign)))
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_PATH", "zip-path", clean);
             if (isDirectory || benign) {
               zip.readEntry();
               return;
             }
             if (((e.externalFileAttributes >>> 16) & 0xf000) === 0x4000)
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-symlink", clean);
             const parent = parts.slice(0, -1).join("/");
             const key = clean.toLowerCase();
-            if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
+            if (seen.has(key))
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-duplicate-entry", clean);
             seen.add(key);
-            const lower = base.toLowerCase();
-            const isImage = /\.(?:jpe?g|png|webp)$/.test(lower);
-            const isXml = lower === "comicinfo.xml";
-            const isNested = /\.(?:cbz|cbr|zip|rar)$/.test(lower);
-            if (!isImage && !isXml && !isNested) throw Error("UNSAFE_ARCHIVE");
-            if (!isXml && ++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+            if (!isImage && !isXml && !isNested)
+              throw unsafeError(
+                "UNSAFE_ARCHIVE",
+                program ? "zip-program" : "zip-entry-type",
+                clean,
+              );
+            if (!isXml && ++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-entry-count", clean);
             if (isXml) {
               if (
                 e.uncompressedSize <= 0 ||
@@ -152,17 +158,17 @@ async function scanZip(
                 e.uncompressedSize > MAX_NESTED_ARCHIVE_BYTES ||
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
-                throw Error("UNSAFE_ARCHIVE");
+                throw unsafeError("UNSAFE_ARCHIVE", "zip-nested-size-or-ratio", clean);
             } else if (
               e.uncompressedSize <= 0 ||
               e.uncompressedSize > limits.maxEntryBytes ||
               e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
             ) {
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-page-size-or-ratio", clean);
             }
             total += e.uncompressedSize;
             if (!Number.isSafeInteger(total) || total > limits.maxExpandedBytes)
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "zip-expanded-limit", clean);
             let cached: Promise<Buffer> | undefined;
             const read = () => {
               cached ??= extractBookEntry(zip, e);
@@ -193,7 +199,7 @@ async function scanZip(
       try {
         zip.readEntry();
       } catch {
-        fail(Error("UNSAFE_ARCHIVE"));
+        fail(unsafeError("UNSAFE_ARCHIVE", "zip-read"));
       }
     });
   } finally {
@@ -591,6 +597,28 @@ function isExtraName(name: string) {
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
+function issueTitleAffinity(title: Title, path: string) {
+  let best = 0;
+  for (const name of [title.name, ...(title.aliases ?? [])]) {
+    const words = (name.match(/[\p{L}\p{N}]+/gu) ?? []).map((word) =>
+      word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+    );
+    if (!words.length) continue;
+    const pattern = new RegExp(
+      "(?<![\\p{L}\\p{N}])" + words.join("[^\\p{L}\\p{N}]+") + "(?![\\p{L}\\p{N}])",
+      "giu",
+    );
+    for (const match of path.matchAll(pattern)) {
+      if (match.index === undefined) continue;
+      const after = path.slice(match.index + match[0].length);
+      if (/^\s*(?:#|issue\b)/i.test(after)) return 2;
+      if (/^\s*0*\d{1,4}\s*(?:of\b|\(|\[|$)/i.test(after)) return 2;
+      best = Math.max(best, 1);
+    }
+  }
+  return best;
+}
+
 function isRarData(data: Buffer) {
   if (data.length < 8) return false;
   const head = data.subarray(0, 8).toString("hex");
@@ -642,7 +670,7 @@ async function analyzeArchive(
   processingDir?: string,
 ): Promise<Candidate[]> {
   if (isRarData(data)) {
-    if (!processingDir) throw Error("UNSAFE_PATH");
+    if (!processingDir) throw unsafeError("UNSAFE_PATH", "rar-workdir", prefix || undefined);
     const pages = await readRarPages(data, rarLimits(limits, processingDir));
     const candidates: Candidate[] = [];
     const imageGroups = new Map<string, { pages: number; names: string[] }>();
@@ -663,7 +691,8 @@ async function analyzeArchive(
         continue;
       }
       if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
-        if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+        if (depth >= MAX_DEPTH)
+          throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", page.path);
         const path = [prefix, page.path].filter(Boolean).join("/");
         const nested = await analyzeArchive(page.bytes, limits, depth + 1, path, processingDir);
         for (const candidate of nested) {
@@ -691,7 +720,8 @@ async function analyzeArchive(
       imageGroups.set(entry.parent, group);
       return;
     }
-    if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+    if (depth >= MAX_DEPTH)
+      throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", entry.name);
     const path = [prefix, entry.name].filter(Boolean).join("/");
     const bytes = await entry.read();
     const nested = await analyzeArchive(bytes, limits, depth + 1, path, processingDir);
@@ -733,7 +763,7 @@ async function extractFromArchive(
   result: Map<number, { name: string; bytes: Buffer }[]>,
 ): Promise<void> {
   if (isRarData(data)) {
-    if (!processingDir) throw Error("UNSAFE_PATH");
+    if (!processingDir) throw unsafeError("UNSAFE_PATH", "rar-workdir", prefix || undefined);
     const pages = await readRarPages(data, rarLimits(limits, processingDir));
     for (const page of pages) {
       const parts = page.path.split("/");
@@ -748,7 +778,8 @@ async function extractFromArchive(
       if (/\.(?:cbz|cbr|zip|rar)$/.test(lower)) {
         const path = [prefix, page.path].filter(Boolean).join("/");
         if (!targetRelevant(targets, path)) continue;
-        if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+        if (depth >= MAX_DEPTH)
+          throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", page.path);
         await extractFromArchive(page.bytes, limits, targets, path, depth + 1, processingDir, result);
       }
     }
@@ -766,7 +797,8 @@ async function extractFromArchive(
     if (entry.kind !== "nested") return;
     const path = [prefix, entry.name].filter(Boolean).join("/");
     if (!targetRelevant(targets, path)) return;
-    if (depth >= MAX_DEPTH) throw Error("UNSAFE_ARCHIVE");
+    if (depth >= MAX_DEPTH)
+      throw unsafeError("UNSAFE_ARCHIVE", "nested-depth", entry.name);
     const bytes = await entry.read();
     await extractFromArchive(bytes, limits, targets, path, depth + 1, processingDir, result);
   });
@@ -1040,7 +1072,13 @@ export async function inspectComicContent(
         if (explicit.length === 1) {
           chosen = explicit[0]!;
         } else {
-          const pool = explicit.length > 1 ? explicit : list;
+          let pool = explicit.length > 1 ? explicit : list;
+          const affinities = new Map(
+            pool.map((entry) => [entry, issueTitleAffinity(title, entry.path)] as const),
+          );
+          const bestAffinity = Math.max(...affinities.values());
+          if (bestAffinity > 0)
+            pool = pool.filter((entry) => affinities.get(entry) === bestAffinity);
           const otherIssues = [...grouped.entries()]
             .filter(([other]) => other !== unit)
             .map(([, entries]) => medianOf(entries.map((entry) => entry.candidate.pages)))

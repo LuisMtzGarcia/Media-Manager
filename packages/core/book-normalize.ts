@@ -8,6 +8,7 @@ import {
   openBookZip,
   packBook,
   parseComicInfo,
+  unsafeError,
   validateImagePage,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
@@ -150,7 +151,7 @@ async function readArchive(
         settled = true;
         reject(error);
       };
-      zip.on("error", () => fail(Error("UNSAFE_ARCHIVE"))).once("end", () => {
+      zip.on("error", () => fail(unsafeError("UNSAFE_ARCHIVE", "book-zip-read"))).once("end", () => {
         if (settled) return;
         settled = true;
         resolve();
@@ -159,7 +160,8 @@ async function readArchive(
         if (settled) return;
         void (async () => {
           try {
-            if (++raw > limits.maxEntries + 1) throw Error("UNSAFE_ARCHIVE");
+            if (++raw > limits.maxEntries + 1)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", e.fileName);
             const name = e.fileName;
             if (
               !name ||
@@ -170,20 +172,20 @@ async function readArchive(
               e.generalPurposeBitFlag & 1 ||
               ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
             )
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "book-name-or-link", name);
             const isDirectory = name.endsWith("/");
             const clean = isDirectory ? name.slice(0, -1) : name;
             const parts = clean.split("/");
             const benign = benignEntry(parts);
             if (!parts.length || parts.some((part) => !validEntryPart(part, benign)))
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "book-path", clean);
             if (isDirectory) {
               if (benign) {
                 zip.readEntry();
                 return;
               }
               if (parts.length !== 1 || e.uncompressedSize !== 0 || directory !== undefined)
-                throw Error("UNSAFE_ARCHIVE");
+                throw unsafeError("UNSAFE_ARCHIVE", "book-directory", clean);
               directory = parts[0];
               zip.readEntry();
               return;
@@ -193,31 +195,37 @@ async function readArchive(
               return;
             }
             if (((e.externalFileAttributes >>> 16) & 0xf000) === 0x4000 || parts.length > 2)
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-type-or-depth", clean);
             const base = parts[parts.length - 1];
             const parent = parts.length === 2 ? parts[0] : "";
             const key = clean.toLowerCase();
-            if (seen.has(key)) throw Error("UNSAFE_ARCHIVE");
+            if (seen.has(key))
+              throw unsafeError("UNSAFE_ARCHIVE", "book-duplicate-entry", clean);
             seen.add(key);
-            if (base.startsWith(".")) throw Error("UNSAFE_ARCHIVE");
+            if (base.startsWith("."))
+              throw unsafeError("UNSAFE_ARCHIVE", "book-hidden-entry", clean);
             const lower = base.toLowerCase();
             const isXml = lower === "comicinfo.xml";
             const isImage = /\.(?:jpg|jpeg|png|webp)$/.test(lower);
             const isMetronInfo = parent === "" && base === "MetronInfo.xml";
             const isNested = /\.(?:cbz|cbr)$/.test(lower);
-            if (!isXml && !isImage && !isMetronInfo && !isNested) throw Error("UNSAFE_ARCHIVE");
-            if (!isXml && ++count > limits.maxEntries) throw Error("UNSAFE_ARCHIVE");
+            if (!isXml && !isImage && !isMetronInfo && !isNested)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-type", clean);
+            if (!isXml && ++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", clean);
             if (isNested) {
-              if (depth >= 1) throw Error("UNSAFE_ARCHIVE");
+              if (depth >= 1)
+                throw unsafeError("UNSAFE_ARCHIVE", "book-nested-depth", clean);
               if (
                 !Number.isSafeInteger(e.uncompressedSize) ||
                 e.uncompressedSize <= 0 ||
                 e.uncompressedSize > MAX_NESTED_ARCHIVE_BYTES ||
                 e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
               )
-                throw Error("UNSAFE_ARCHIVE");
+                throw unsafeError("UNSAFE_ARCHIVE", "book-nested-size-or-ratio", clean);
               total += e.uncompressedSize;
-              if (total > limits.maxExpandedBytes) throw Error("UNSAFE_ARCHIVE");
+              if (total > limits.maxExpandedBytes)
+                throw unsafeError("UNSAFE_ARCHIVE", "book-expanded-limit", clean);
               const bytes = await extractBookEntry(zip, e);
               if (lower.endsWith(".cbz")) {
                 const inner = await readArchive(bytes, limits, depth + 1, processingDir);
@@ -232,7 +240,8 @@ async function readArchive(
                 }
                 total += inner.pages.reduce((sum, page) => sum + page.bytes.length, 0);
               } else {
-                if (!processingDir) throw Error("UNSAFE_PATH");
+                if (!processingDir)
+                  throw unsafeError("UNSAFE_PATH", "book-rar-workdir", clean);
                 const inner = await readRarPages(bytes, {
                   maxEntries: limits.maxEntries,
                   maxEntryBytes: limits.maxEntryBytes,
@@ -253,7 +262,7 @@ async function readArchive(
                 total += inner.reduce((sum, page) => sum + page.bytes.length, 0);
               }
               if (pages.length > limits.maxEntries || total > limits.maxExpandedBytes)
-                throw Error("UNSAFE_ARCHIVE");
+                throw unsafeError("UNSAFE_ARCHIVE", "book-expanded-limit", clean);
               nested = true;
               zip.readEntry();
               return;
@@ -265,7 +274,17 @@ async function readArchive(
               total > limits.maxExpandedBytes ||
               e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
             )
-              throw Error("UNSAFE_ARCHIVE");
+              throw unsafeError(
+                "UNSAFE_ARCHIVE",
+                e.uncompressedSize > limits.maxEntryBytes
+                  ? "book-entry-size"
+                  : total > limits.maxExpandedBytes
+                    ? "book-expanded-limit"
+                    : e.uncompressedSize <= 0
+                      ? "book-entry-size"
+                      : "book-ratio-limit",
+                clean,
+              );
             if ((isXml || isMetronInfo) && e.uncompressedSize > limits.maxXmlBytes)
               throw Error("BAD_METADATA");
             const bytes = await extractBookEntry(zip, e);
@@ -273,7 +292,8 @@ async function readArchive(
               if (xml) throw Error("BAD_METADATA");
               xml = { parent, bytes };
             } else if (isMetronInfo) {
-              if (metronInfo) throw Error("UNSAFE_ARCHIVE");
+              if (metronInfo)
+                throw unsafeError("UNSAFE_ARCHIVE", "book-metron-duplicate", clean);
               metronInfo = true;
             } else {
               direct = true;
@@ -291,11 +311,15 @@ async function readArchive(
     zip.close();
   }
   if (!pages.length) throw Error("BAD_METADATA");
-  if (direct && nested) throw Error("UNSAFE_ARCHIVE");
+  if (direct && nested)
+    throw unsafeError("UNSAFE_ARCHIVE", "book-mixed-layout", pages[0]?.base);
   const parent = pages[0].parent;
-  if (pages.some((page) => page.parent !== parent)) throw Error("UNSAFE_ARCHIVE");
-  if (directory !== undefined && directory !== parent) throw Error("UNSAFE_ARCHIVE");
-  if (xml && xml.parent !== "" && xml.parent !== parent) throw Error("UNSAFE_ARCHIVE");
+  if (pages.some((page) => page.parent !== parent))
+    throw unsafeError("UNSAFE_ARCHIVE", "book-mixed-folders", pages[0]?.base);
+  if (directory !== undefined && directory !== parent)
+    throw unsafeError("UNSAFE_ARCHIVE", "book-directory-mismatch", directory);
+  if (xml && xml.parent !== "" && xml.parent !== parent)
+    throw unsafeError("UNSAFE_ARCHIVE", "book-xml-folder", parent);
   return { pages, xml: xml?.bytes };
 }
 
