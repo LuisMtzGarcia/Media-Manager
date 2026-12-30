@@ -673,22 +673,9 @@ function issueCandidateRank(
 ) {
   const key = candidateSeriesKey(path, unit);
   const titleKeys = titleSeriesKeys(title);
+  const infoProven = infoMatchesTitle(title, info) === true;
   let seriesScore = 0;
-  if (key && titleKeys.includes(key)) seriesScore = 2;
-  else if (key) {
-    const candidateTokens = key.split(" ");
-    for (const titleKey of titleKeys) {
-      const titleTokens = titleKey.split(" ");
-      if (
-        candidateTokens.length > 0 &&
-        candidateTokens.length < titleTokens.length &&
-        candidateTokens.every((token) => titleTokens.includes(token))
-      ) {
-        seriesScore = 1;
-        break;
-      }
-    }
-  }
+  if (infoProven || (key && titleKeys.includes(key))) seriesScore = 2;
   const years = new Set<number>();
   for (const match of stripExt(leafSegment(path)).matchAll(
     /[\(\[\{]\s*((?:19|20)\d{2})\s*[\)\]\}]/g,
@@ -1245,14 +1232,25 @@ export async function inspectComicContent(
       if (!requiredSet.has(unit)) continue;
       let chosen: Extract<Classified, { kind: "issue" }>;
       if (list.length === 1) {
-        chosen = list[0]!;
+        const entry = list[0]!;
+        if (COMPACT_V_RE.test(stripExt(leafSegment(entry.path)))) {
+          const rank = issueCandidateRank(
+            title,
+            entry.path,
+            entry.unit,
+            entry.candidate.info,
+          );
+          if (rank.seriesScore !== 2 || rank.yearScore === 0)
+            return reject("different work", "issues");
+        }
+        chosen = entry;
       } else {
         const ranked = list.map((entry) => ({
           entry,
           ...issueCandidateRank(title, entry.path, entry.unit, entry.candidate.info),
         }));
         const eligible = ranked.filter(
-          (item) => item.seriesScore > 0 && item.yearScore > 0,
+          (item) => item.seriesScore === 2 && item.yearScore > 0,
         );
         if (!eligible.length) return reject("ambiguous series for issue " + unit, "issues");
         const bestSeries = Math.max(...eligible.map((item) => item.seriesScore));

@@ -433,6 +433,86 @@ test("v01 is accepted as unit 1 only with exact series and year proof", async ()
   assert.equal(wrongYear.ok, false);
 });
 
+test("shorter derivative series never replaces exact series with wrong year", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 7,
+  };
+  for (const wrong of ["War #001 (2006).cbz", "War #001.cbz"]) {
+    const report = await inspectComicContent(
+      pack({
+        [`Run/${wrong}`]: zip(pages("bad", 30)),
+        "Run/Civil War 001 (2016).cbz": zip(pages("good", 4)),
+      }),
+      civil,
+      { units: [1] },
+    );
+    assert.equal(report.ok, false, wrong);
+  }
+  const zombie: Title = {
+    id: "comic:marvel-zombies-2005",
+    name: "Marvel Zombies",
+    year: 2005,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+    released: 5,
+  };
+  const zombieReport = await inspectComicContent(
+    pack({
+      "Run/Marvel #005 (2005).cbz": zip(pages("bad", 30)),
+      "Run/Marvel Zombies 005 (2016).cbz": zip(pages("good", 4)),
+    }),
+    zombie,
+    { units: [5] },
+  );
+  assert.equal(zombieReport.ok, false);
+});
+
+test("v01 guard applies to multi-issue packs", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wrongSeries = await inspectComicContent(
+    pack({
+      "Darth Vader Dark Lord of the Sith v01.cbz": zip(pages("bad", 30)),
+      "Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+    }),
+    vader,
+    { units: [1, 2] },
+  );
+  assert.equal(wrongSeries.ok, false);
+  const wrongYear = await inspectComicContent(
+    pack({
+      "Darth Vader v01 (2014).cbz": zip(pages("bad", 30)),
+      "Darth Vader #002 (2017).cbz": zip(pages("good", 4)),
+    }),
+    vader,
+    { units: [1, 2] },
+  );
+  assert.equal(wrongYear.ok, false);
+  const good = await inspectComicContent(
+    pack({
+      "Darth Vader v01.cbz": zip(pages("good", 4)),
+      "Darth Vader #002 (2017).cbz": zip(pages("other", 4)),
+    }),
+    vader,
+    { units: [1, 2] },
+  );
+  assert.equal(good.ok, true, good.reason);
+  assert.equal(good.pages, 8);
+});
+
 test("equally good candidates from different series are refused instead of picking by size", async () => {
   const civil: Title = {
     id: "comic:civil-war-ambiguous",
