@@ -19,9 +19,7 @@ const LANGUAGE_CODES = new Set([
   "zh",
   "ru",
 ]);
-const BARE_LANGUAGE_CODES = new Set(
-  [...LANGUAGE_CODES].filter((code) => code !== "pt" && code !== "pt-br"),
-);
+const BARE_LANGUAGE_CODES = new Set(LANGUAGE_CODES);
 const METADATA_WORD = new Set([
   "chapter",
   "chapters",
@@ -60,7 +58,7 @@ type LanguageToken = {
 };
 function languageTokens(value: string) {
   const tags: [number, number][] = [];
-  for (const match of value.matchAll(/[\[(]([^)\]]*)[\])]/g)) {
+  for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
     const start = match.index ?? 0;
     tags.push([start, start + match[0].length]);
   }
@@ -79,7 +77,7 @@ function languageTokens(value: string) {
   return tokens;
 }
 function tagHasWrongLanguage(value: string) {
-  for (const match of value.matchAll(/[\[(]([^)\]]*)[\])]/g)) {
+  for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
     if (WRONG_LANGUAGE.test(content)) return true;
@@ -112,6 +110,40 @@ function languageTokenRejected(
     : value.slice(0, current.start);
   const nextSeparator = next ? value.slice(current.end, next.start) : value.slice(current.end);
   const nextIsEnd = !next;
+  // A language-code word between ordinary title words and the issue/year is
+  // part of the title (for example "Oshi no Ko 121 (2023)").
+  let titleWordRun = 0;
+  let walkIndex = index - 1;
+  let rightBoundary = current.start;
+  while (walkIndex >= 0) {
+    if (tokens[walkIndex].insideTag) {
+      walkIndex--;
+      continue;
+    }
+    const token = tokens[walkIndex];
+    const separator = value.slice(token.end, rightBoundary);
+    if (
+      PUNCTUATION_DELIMITER.test(separator.replace(/_/g, "")) ||
+      /^\d/.test(token.lower) ||
+      VOLUME_OR_CHAPTER.test(token.lower) ||
+      METADATA_WORD.has(token.lower) ||
+      languageMetadataToken(token.lower)
+    )
+      break;
+    titleWordRun++;
+    rightBoundary = token.start;
+    walkIndex--;
+  }
+  if (titleWordRun >= 2) return false;
+  if (
+    current.lower === "pt" &&
+    current.raw !== "PT" &&
+    /^pt$/i.test(current.raw) &&
+    !!next &&
+    /^\d{1,4}$/.test(next.lower) &&
+    !STRONG_DELIMITER.test(nextSeparator)
+  )
+    return false;
   const nextNumeric = !!next && /^\d/.test(next.lower);
   const nextVolumeOrChapter =
     !!next && (VOLUME_OR_CHAPTER.test(next.lower) || next.lower === "vol" || next.lower === "volume" || next.lower === "chapter" || next.lower === "ch");
@@ -187,7 +219,7 @@ export function stripLeadingTags(value: string) {
     .trim();
 }
 
-export function wrongLanguage(value: string) {
+function wrongLanguageSegment(value: string) {
   if (WRONG_LANGUAGE.test(value)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
   if (tagHasWrongLanguage(stripped)) return true;
@@ -203,6 +235,12 @@ export function wrongLanguage(value: string) {
       return true;
   }
   return false;
+}
+
+export function wrongLanguage(value: string) {
+  const segments = value.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  if (segments.length <= 1) return wrongLanguageSegment(value);
+  return segments.some((segment) => wrongLanguageSegment(segment));
 }
 
 export function isMangaNonComic(value: string) {

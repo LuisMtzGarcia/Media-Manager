@@ -91,6 +91,13 @@ test("whole edition rejects leading non-English tags before stripping", () => {
   assert.equal(
     wholeMangaEdition(title, {
       ...master,
+      name: "【RAW】 BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    }),
+    undefined,
+  );
+  assert.equal(
+    wholeMangaEdition(title, {
+      ...master,
       files: master.files?.map((file) => "[JP] " + file),
     }),
     undefined,

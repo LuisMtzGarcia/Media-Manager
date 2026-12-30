@@ -2473,6 +2473,11 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "Raw (Rillant).cbz",
     "Raw Rillant.cbz",
     "[JP] BLAME! Master Edition v01-v06 (Complete)",
+    "RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT-BR/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) PT-BR.cbz",
+    "【RAW】 BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
   ])
     assert.equal(wrongLanguage(value), true, value);
   for (const value of [
@@ -2483,6 +2488,8 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "The_Raw_Hero",
     "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
     "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko 121 (2023) (Digital) (Rillant).cbz",
+    "Oshi no Ko (2023).cbz",
     "Oshi no Ko Vol 1 (2023) (Digital).cbz",
     "Oshi no Ko Volume 1.cbz",
     "Oshi no Ko Chapter 121.cbz",
@@ -2492,6 +2499,7 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "[Oshi no Ko] v01 (2023) (Digital).cbz",
     "It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
     "Kagurabachi - Pt 1.cbz",
+    "Kagurabachi Pt 1.cbz",
     "Ko v01 (2023) (Digital).cbz",
   ])
     assert.equal(wrongLanguage(value), false, value);
