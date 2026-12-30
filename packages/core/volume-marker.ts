@@ -46,7 +46,7 @@ export function hasVolumeLabelToken(text: string): boolean {
 }
 
 const FORMAT_BRACKET_WORD_RE =
-  /\b(?:digital|scan|scans|scanned|paper|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|getcomics|comic|comics|dcp|steam|reprint)\b/i;
+  /\b(?:digital|scan|scans|scanned|paper|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|cover|variant|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|getcomics|comic|comics|dcp|steam|reprint|group|release|team)\b/i;
 
 function isReleaseGroupBracket(content: string) {
   const trimmed = content.trim();
@@ -93,13 +93,28 @@ function isMetadataBracket(content: string) {
   return isReleaseGroupBracket(trimmed);
 }
 
+function hasIssueBefore(prefix: string) {
+  return /(?:#\s*0*\d{1,4}|(?<![\p{L}\p{N}])0*\d{1,3}(?![\p{L}\p{N}]))/u.test(prefix);
+}
+
 export function replaceFormatBrackets(text: string) {
   return text.normalize("NFKC").replace(
     /[\(\[\{]([^)\]\}]*)[\)\]\}]/g,
     (_whole, content: string, offset: number, full: string) => {
       const prefix = full.slice(0, offset);
+      const trimmed = content.trim();
       if (
-        /^\d+$/.test(content.trim()) &&
+        /^v(?:[^\p{L}\p{N}]*)(?:(?:no\.?|number|#)(?:[^\p{L}\p{N}]*)?)?0*\d{1,4}$/iu.test(
+          trimmed,
+        )
+      ) {
+        // A parenthetical vN after the issue number is a release/variant tag;
+        // otherwise it is a volume label and must stay visible to guards.
+        return hasIssueBefore(prefix) ? " " : ` ${content} `;
+      }
+      if (
+        /^\d+$/.test(trimmed) &&
+        !/^(?:19|20)\d{2}$/.test(trimmed) &&
         /(?:volume|vol|book)(?:[^\p{L}\p{N}]*)(?:(?:no\.?|number|#)(?:[^\p{L}\p{N}]*)?)?$/iu.test(
           prefix,
         )

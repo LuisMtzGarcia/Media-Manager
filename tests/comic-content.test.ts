@@ -1993,6 +1993,103 @@ test("root-level page names enforce issue labels", async () => {
   assert.equal(report.ok, false);
 });
 
+test("parenthetical volume label is refused as a single issue", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const unit of [1, 2]) {
+    const report = await inspectComicContent(
+      pack({ "Civil War (v01) (2006).cbz": zip(pages("p", 4)) }),
+      civil,
+      { units: [unit] },
+    );
+    assert.equal(report.ok, false, `unit ${unit}`);
+  }
+});
+
+test("wrong filename series is rejected despite matching ComicInfo", async () => {
+  const civil: Title = {
+    id: "comic:civil-war-2006",
+    name: "Civil War",
+    year: 2006,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Superman 001 (2006).cbz": zip({
+        ...pages("p", 4),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Civil War</Series><Number>1</Number><Year>2006</Year><PageCount>4</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    civil,
+    { units: [1] },
+  );
+  assert.equal(report.ok, false);
+});
+
+test("exact series titles Book and Volume are accepted", async () => {
+  for (const name of ["Book", "Volume"]) {
+    const title: Title = {
+      id: `comic:${name.toLowerCase()}-2023`,
+      name,
+      year: 2023,
+      kind: "comic",
+      aliases: [],
+      finished: true,
+    };
+    const report = await inspectComicContent(
+      pack({ [`${name} 001 (2023).cbz`]: zip(pages("p", 4)) }),
+      title,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${name}: ${report.reason}`);
+  }
+});
+
+test("ongoing series accepts current cover year and release-group folders are accepted", async () => {
+  const ongoing: Title = {
+    id: "comic:something-is-killing-the-children-2019",
+    name: "Something is Killing the Children",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  const cover = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Something is Killing the Children</Series><Number>30</Number><Year>2023</Year><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  const ongoingReport = await inspectComicContent(cover, ongoing, { units: [30] });
+  assert.equal(ongoingReport.ok, true, ongoingReport.reason);
+
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const folder: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 4; index++)
+    folder[`Saga (2012) (Digital) (Group)/${String(index).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + index,
+    );
+  const sagaReport = await inspectComicContent(zip(folder), saga, { units: [1] });
+  assert.equal(sagaReport.ok, true, sagaReport.reason);
+});
+
 test("exact-title folders with numbered pages are valid single issues", async () => {
   const hawkeye: Title = {
     id: "comic:hawkeye-2012",
