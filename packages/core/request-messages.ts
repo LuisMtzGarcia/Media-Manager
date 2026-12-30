@@ -1,0 +1,677 @@
+import { createHash } from "node:crypto";
+import type { PoolClient } from "pg";
+import type { State } from "./state";
+import type { Title } from "./catalog";
+import { queueWebOutbound } from "./web-outbox";
+
+type Queryable = Pick<PoolClient, "query">;
+export type SetbackCause = "damaged" | "incomplete" | "wrong book" | "source gone";
+
+const FAILURE_CODES = [
+  "BAD_METADATA",
+  "CHECKSUM",
+  "BAD_MAGIC",
+  "BAD_MAGIC_WRONG_TYPE",
+  "BAD_MAGIC_NO_LENGTH",
+  "BAD_MAGIC_HTML",
+  "INTERRUPTED",
+  "BAD_MANIFEST",
+  "CORRUPT_ARCHIVE",
+  "SOURCE_GONE",
+  "PROVIDER_TEMPORARY",
+];
+const FAILURE_SQL = `(code like 'CONTENT_%' or code in (${FAILURE_CODES.map((c) => `'${c}'`).join(",")}))`;
+
+export function setbackCause(code: string): SetbackCause {
+  if (/GONE|MISSING|NOT_FOUND|REMOVED|UNAVAILABLE|PROVIDER_TEMPORARY/.test(code))
+    return "source gone";
+  if (/INTERRUPTED|INCOMPLETE|TINY_PAGES|NO_LENGTH/.test(code)) return "incomplete";
+  if (/CONTENT_|BAD_METADATA|WRONG/.test(code)) return "wrong book";
+  return "damaged";
+}
+
+export function formatIssues(units: number[]): string {
+  const sorted = [...new Set(units.filter((n) => Number.isSafeInteger(n) && n > 0))].sort(
+    (a, b) => a - b,
+  );
+  if (!sorted.length) return "";
+  const parts: string[] = [];
+  let start = sorted[0]!;
+  let prev = start;
+  for (let i = 1; i <= sorted.length; i++) {
+    const current = sorted[i];
+    if (current === prev + 1) {
+      prev = current;
+      continue;
+    }
+    parts.push(start === prev ? String(start) : `${start}–${prev}`);
+    if (current !== undefined) {
+      start = current;
+      prev = current;
+    }
+  }
+  return parts.join(", ");
+}
+
+export function formatIssueRef(units: number[]): string {
+  const text = formatIssues(units);
+  return text ? `#${text}` : "";
+}
+
+export function formatSize(bytes: unknown): string {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(1).replace(/\.0$/, "") + " GB";
+  if (value >= 1024 ** 2) return Math.max(1, Math.round(value / 1024 ** 2)) + " MB";
+  return "";
+}
+
+export function setbackBody(input: {
+  title: string;
+  cause: SetbackCause;
+  replacement?: { units?: number[]; kind?: string; label?: string };
+  nextSearch?: string;
+}): string {
+  const name = `*${input.title}*`;
+  const prefix =
+    input.cause === "wrong book"
+      ? `The copy of ${name} was the wrong book.`
+      : input.cause === "source gone"
+        ? `The first copy of ${name} came from a source that is gone.`
+        : `The first copy of ${name} was ${input.cause}.`;
+  if (input.replacement) {
+    const units = input.replacement.units ?? [];
+    const kind = input.replacement.kind ?? "";
+    const video = ["movie", "tv", "anime"].includes(kind);
+    const label =
+      input.replacement.label ??
+      (video
+        ? units.length > 1
+          ? "the full set"
+          : "it"
+        : units.length > 1
+          ? `the ${formatIssueRef(units)} set`
+          : units.length === 1
+            ? `the ${formatIssueRef(units)} issue`
+            : "it");
+    return `${prefix} I'm downloading ${label} instead. You don't need to do anything.`;
+  }
+  const next = input.nextSearch ? ` I'll search again ${input.nextSearch}.` : "";
+  return `${prefix} No other copy is available.${next} You don't need to do anything.`;
+}
+
+export function startedBody(input: {
+  title: string;
+  kind?: string;
+  complete?: boolean;
+  bytes?: unknown;
+  units?: number[];
+}): string {
+  const video = ["movie", "tv", "anime"].includes(input.kind ?? "");
+  const size = formatSize(input.bytes);
+  const detail = input.complete
+    ? "complete"
+    : input.units && input.units.length > 1
+      ? formatIssueRef(input.units)
+      : "";
+  const extras = [detail, size].filter(Boolean);
+  const name = `*${input.title}*`;
+  const verb = video ? "watch" : "read";
+  return `Getting ${name}${extras.length ? ": " + extras.join(", ") : ""}. I'll tell you when it's ready to ${verb}. Reply "cancel" to stop.`;
+}
+
+export function readyBody(input: {
+  title: string;
+  kind?: string;
+  season?: number;
+  units?: number[];
+  availableCount?: number;
+  collectedEdition?: boolean;
+}): string {
+  const name = `*${input.title}*`;
+  const video = ["movie", "tv", "anime"].includes(input.kind ?? "");
+  const library = video ? "Jellyfin" : "Komga";
+  if (input.kind === "movie" || input.kind === "anime") {
+    return `${name} is ready in ${library}.`;
+  }
+  if (input.kind === "tv") {
+    const count = input.availableCount ?? 0;
+    const season = input.season && input.season > 1 ? ` season ${input.season}` : "";
+    const there =
+      count > 0
+        ? count === 1
+          ? " The episode is there."
+          : ` All ${count} episodes are there.`
+        : "";
+    return `${name}${season} is ready in ${library}.${there}`;
+  }
+  if (input.collectedEdition) {
+    // A collected edition is one file; never claim a per-issue count or range.
+    return `${name} is ready in ${library}.`;
+  }
+  const units = input.units ?? [];
+  const count = input.availableCount ?? units.length;
+  const ref = formatIssueRef(units);
+  const there =
+    count > 0
+      ? count === 1
+        ? " The issue is there."
+        : ` All ${count} issues are there.`
+      : "";
+  return `${name}${ref ? " " + ref : ""} is ready in ${library}.${there}`;
+}
+
+export function questionBody(input: {
+  title: string;
+  choices: Array<{ label: string; best?: boolean }>;
+  notes?: string[];
+}): string {
+  const lines = input.choices.map(
+    (choice, index) => `${index + 1}. ${choice.label}${choice.best ? " (best match)" : ""}`,
+  );
+  const notes = input.notes?.length ? ` ${input.notes.join(" ")}` : "";
+  const reply =
+    input.choices.length === 1 ? "Reply 1 or yes." : `Reply 1 or ${input.choices.length}.`;
+  return `Which *${input.title}*?${notes}\n${lines.join("\n")}\n\n${reply}`;
+}
+
+export function dailySummaryBody(input: {
+  ready: number;
+  downloading: number;
+  searching: number;
+  readyTitles?: string[];
+  needsAnswer: boolean;
+}): string {
+  const lines = [
+    `Today: ${input.ready} ready, ${input.downloading} downloading, ${input.searching} still searching.`,
+  ];
+  if (input.readyTitles?.length)
+    lines.push(`Ready: ${input.readyTitles.map((name) => `*${name}*`).join(", ")}.`);
+  if (!input.needsAnswer) lines.push("Nothing needs an answer from you.");
+  return lines.join("\n");
+}
+
+export function messageMid(kind: string, topic: string): string {
+  const slug = kind.replace(/[^a-z]/g, "") || "msg";
+  const hash = createHash("sha256").update(topic).digest("hex").slice(0, 24);
+  return `reqmsg_${slug}_${hash}`;
+}
+
+function supportedActor(actor: string) {
+  return actor === "local" || /^telegram:\d+$/.test(actor) || actor.startsWith("web:");
+}
+
+async function requestCancelled(db: Queryable, request: string): Promise<boolean> {
+  const row = await db.query(
+    `select 1 from searches where request=$1 and phase='cancelled'
+     union all select 1 from search_log where request=$1 and code='CANCELLED'
+     union all select 1 from comic_intakes where request=$1 and (last_error='CANCELLED' or classification='cancelled')
+     limit 1`,
+    [request],
+  );
+  return !!row.rowCount;
+}
+
+async function dropPending(db: Queryable, actor: string, mid: string) {
+  await db.query("delete from telegram_outbox where actor=$1 and mid=$2 and state='pending'", [
+    actor,
+    mid,
+  ]);
+  await db.query(
+    "delete from web_outbox where actor=$1 and mid=$2 and direction='out' and state='pending'",
+    [actor, mid],
+  );
+  await db.query("delete from actor_notices where actor=$1 and mid=$2 and delivered is null", [
+    actor,
+    mid,
+  ]);
+}
+
+async function queueMessage(
+  db: Queryable,
+  actor: string,
+  mid: string,
+  body: string,
+  request: string | null,
+): Promise<"queued" | "exists" | "deferred"> {
+  if (/^telegram:\d+$/.test(actor)) {
+    const inserted = await db.query(
+      `insert into telegram_outbox(actor,mid,update_id,body,request,next_attempt)
+       values($1,$2,0,$3,$4,date_trunc('milliseconds',now()))
+       on conflict(actor,mid) do update set body=excluded.body
+       where telegram_outbox.state='pending' and telegram_outbox.body<>excluded.body
+       returning id`,
+      [actor, mid, body, request],
+    );
+    if (inserted.rowCount) return "queued";
+    const existing = await db.query("select 1 from telegram_outbox where actor=$1 and mid=$2", [
+      actor,
+      mid,
+    ]);
+    return existing.rowCount ? "exists" : "deferred";
+  }
+  if (actor === "local") {
+    const inserted = await db.query(
+      `insert into actor_notices(actor,mid,body) values($1,$2,$3)
+       on conflict(actor,mid) do update set body=excluded.body
+       where actor_notices.delivered is null and actor_notices.body<>excluded.body
+       returning id`,
+      [actor, mid, body],
+    );
+    if (inserted.rowCount) return "queued";
+    const existing = await db.query("select 1 from actor_notices where actor=$1 and mid=$2", [
+      actor,
+      mid,
+    ]);
+    return existing.rowCount ? "exists" : "deferred";
+  }
+  if (actor.startsWith("web:")) {
+    const inserted = await queueWebOutbound(db, actor, mid, body, request);
+    if (inserted) return "queued";
+    const existing = await db.query(
+      "select state from web_outbox where actor=$1 and mid=$2 and direction='out'",
+      [actor, mid],
+    );
+    if (!existing.rowCount) return "deferred";
+    if (existing.rows[0]?.state === "pending")
+      await db.query(
+        "update web_outbox set body=$3 where actor=$1 and mid=$2 and direction='out' and state='pending' and body<>$3",
+        [actor, mid, body],
+      );
+    return "exists";
+  }
+  return "deferred";
+}
+
+export async function emitRequestMessage(
+  db: Queryable,
+  input: { actor: string; topic: string; kind: string; body: string; request?: string | null },
+): Promise<boolean> {
+  if (!supportedActor(input.actor)) return false;
+  const request = input.request ?? null;
+  const mid = messageMid(input.kind, input.topic);
+  if (request && (await requestCancelled(db, request))) {
+    await dropPending(db, input.actor, mid);
+    await db.query(
+      "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+      [input.actor, input.topic],
+    );
+    return false;
+  }
+  const existing = (
+    await db.query("select body,state from request_messages where actor=$1 and topic=$2", [
+      input.actor,
+      input.topic,
+    ])
+  ).rows[0] as { body: string; state: string } | undefined;
+  if (existing && existing.body === input.body && existing.state === "active") return false;
+  const queued = await queueMessage(db, input.actor, mid, input.body, request);
+  if (queued === "deferred") return false;
+  await db.query(
+    `insert into request_messages(actor,topic,kind,mid,body,request,state,updated)
+     values($1,$2,$3,$4,$5,$6,'active',now())
+     on conflict(actor,topic) do update set kind=excluded.kind,mid=excluded.mid,body=excluded.body,
+       request=excluded.request,state='active',updated=now()`,
+    [input.actor, input.topic, input.kind, mid, input.body, request],
+  );
+  return true;
+}
+
+type TitleRow = { id: string; name: string; kind?: string; year?: number };
+
+function clock(at: Date, now: Date): string {
+  const time = at.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const sameDay = at.toDateString() === now.toDateString();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  if (sameDay) return `at ${time}`;
+  if (at.toDateString() === tomorrow.toDateString()) return `tomorrow at ${time}`;
+  return `at ${time}`;
+}
+
+function nextSearchText(phase: string, due: unknown, now: Date): string {
+  if (phase !== "waiting") return "shortly";
+  const at = due ? new Date(due as string | Date) : undefined;
+  if (at && Number.isFinite(at.getTime()) && at.getTime() > now.getTime()) return clock(at, now);
+  return "tomorrow";
+}
+
+export async function dispatchRequestMessages(
+  state: State,
+  options: { now?: Date; limit?: number } = {},
+): Promise<number> {
+  const now = options.now ?? new Date();
+  const limit = Math.min(200, Math.max(1, options.limit ?? 100));
+  let sent = 0;
+
+  // Remove pending messages for cancelled requests and mark them superseded.
+  const cancelled = (
+    await state.pool.query(
+      `select rm.actor,rm.mid,rm.topic from request_messages rm
+       where rm.state='active' and rm.request is not null and (
+         exists(select 1 from searches s where s.request=rm.request and s.phase='cancelled')
+         or exists(select 1 from search_log l where l.request=rm.request and l.code='CANCELLED')
+         or exists(select 1 from comic_intakes i where i.request=rm.request and (i.last_error='CANCELLED' or i.classification='cancelled'))
+       ) limit 200`,
+    )
+  ).rows as Array<{ actor: string; mid: string; topic: string }>;
+  for (const row of cancelled)
+    await state.tx(async (db) => {
+      await dropPending(db, row.actor, row.mid);
+      await db.query(
+        "update request_messages set state='superseded',updated=now() where actor=$1 and topic=$2",
+        [row.actor, row.topic],
+      );
+    });
+
+  // Started and setback messages: only once a download has really received bytes.
+  const steps = (
+    await state.pool.query(
+      `select a.request,a.asset,a.key,a.state,a.progress,a.changed,a.revision,
+              r.actor,r.title,r.season,r.units,t.data,s.phase,s.due,d.release
+       from acquisition_steps a
+       join requests r on r.id=a.request
+       join titles t on t.id=r.title
+       join searches s on s.request=r.id
+       left join discoveries d on d.request=a.request and d.key=a.key
+       where s.phase not in ('cancelled','expired','complete')
+         and r.actor is not null and r.actor<>''
+         and a.state in ('downloading','checking','staging','bound')
+         and a.progress > 0 and a.revision >= s.revision
+       order by a.changed desc limit 400`,
+    )
+  ).rows as Array<{
+    request: string;
+    asset: string;
+    state: string;
+    progress: string | number;
+    revision: number;
+    actor: string;
+    title: string;
+    season: number;
+    units: number[];
+    data: Title;
+    phase: string;
+    due: unknown;
+    release: { bytes?: unknown; coverage?: unknown } | null;
+  }>;
+  const seen = new Set<string>();
+  for (const row of steps) {
+    if (seen.has(row.request)) continue;
+    seen.add(row.request);
+    const data = row.data as unknown as TitleRow;
+    const units = Array.isArray(row.units) ? row.units.map(Number) : [];
+    const failed = (
+      await state.pool.query(
+        `select code from search_log where request=$1 and ${FAILURE_SQL} order by id desc limit 1`,
+        [row.request],
+      )
+    ).rows[0] as { code: string } | undefined;
+    const topic = `request:${row.request}:progress`;
+    let body: string;
+    let kind: string;
+    if (failed) {
+      kind = "setback";
+      body = setbackBody({
+        title: data.name,
+        cause: setbackCause(String(failed.code)),
+        replacement: { units, kind: data.kind ?? String((row.data as Title).kind ?? "") },
+      });
+    } else {
+      kind = "started";
+      const coverage = Array.isArray(row.release?.coverage)
+        ? (row.release.coverage as unknown[]).map(Number)
+        : [];
+      const complete = units.length > 0 && units.every((unit) => coverage.includes(unit));
+      body = startedBody({
+        title: data.name,
+        kind: data.kind ?? String((row.data as Title).kind ?? ""),
+        complete,
+        bytes: row.release?.bytes,
+        units,
+      });
+    }
+    await state.tx(async (db) => {
+      if (await emitRequestMessage(db, { actor: row.actor, topic, kind, body, request: row.request }))
+        sent++;
+    });
+  }
+
+  // No other copy exists after a failed copy: say so and when the next search is.
+  const failedSteps = (
+    await state.pool.query(
+      `select a.request,a.asset,a.state,a.error,a.changed,a.revision,
+              r.actor,r.title,r.season,r.units,t.data,s.phase,s.due
+       from acquisition_steps a
+       join requests r on r.id=a.request
+       join titles t on t.id=r.title
+       join searches s on s.request=r.id
+       where s.phase in ('waiting','searching','review')
+         and r.actor is not null and r.actor<>''
+         and a.state='failed' and (a.error like 'CONTENT_%' or a.error in (${FAILURE_CODES.map((c) => `'${c}'`).join(",")}))
+         and a.revision >= s.revision
+         and not exists (
+           select 1 from acquisition_steps b
+           where b.request=a.request and b.state in ('downloading','checking','staging','bound') and b.progress > 0
+             and b.changed > a.changed
+         )
+       order by a.changed desc limit 200`,
+    )
+  ).rows as Array<{
+    request: string;
+    error: string;
+    actor: string;
+    units: number[];
+    data: Title;
+    phase: string;
+    due: unknown;
+  }>;
+  const seenFail = new Set<string>();
+  for (const row of failedSteps) {
+    if (seenFail.has(row.request)) continue;
+    seenFail.add(row.request);
+    const data = row.data as unknown as TitleRow;
+    const body = setbackBody({
+      title: data.name,
+      cause: setbackCause(String(row.error)),
+      nextSearch: nextSearchText(row.phase, row.due, now),
+    });
+    await state.tx(async (db) => {
+      if (
+        await emitRequestMessage(db, {
+          actor: row.actor,
+          topic: `request:${row.request}:progress`,
+          kind: "setback",
+          body,
+          request: row.request,
+        })
+      )
+        sent++;
+    });
+  }
+
+  // Ready: only after the library verified every requested unit.
+  const ready = (
+    await state.pool.query(
+      `select r.id,r.actor,r.title,r.season,r.units,t.data
+       from requests r join titles t on t.id=r.title join searches s on s.request=r.id
+       where s.phase='complete' and cardinality(r.units)>0
+         and r.actor is not null and r.actor<>''
+         and not exists (
+           select 1 from unnest(r.units) u
+           where not exists (
+             select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u and a.state='available'
+           )
+         )
+       order by r.created limit ${limit}`,
+    )
+  ).rows as Array<{
+    id: string;
+    actor: string;
+    title: string;
+    season: number;
+    units: number[];
+    data: Title;
+  }>;
+  type ReadyGroup = {
+    actor: string;
+    title: string;
+    season: number;
+    fileKey: string;
+    request: string;
+    data: TitleRow;
+    units: Set<number>;
+    available: Set<number>;
+    collected: boolean;
+  };
+  const groups = new Map<string, ReadyGroup>();
+  for (const row of ready) {
+    const data = row.data as unknown as TitleRow;
+    const stats = (
+      await state.pool.query(
+        `select count(distinct a.unit)::int as units,
+                count(distinct coalesce(a.covered_by,a.id))::int as files,
+                coalesce(string_agg(distinct coalesce(a.covered_by::text,a.id::text),',' order by coalesce(a.covered_by::text,a.id::text)),'') as file_key,
+                coalesce(bool_or(s.volume_number is not null or (a.report ? 'wholeEdition')),false) as collected
+         from assets a left join sources s on s.asset=coalesce(a.covered_by,a.id)
+         where a.title=$1 and a.season=$2 and a.unit=any($3::int[]) and a.state='available'`,
+        [row.title, row.season, row.units],
+      )
+    ).rows[0] as { units: number; files: number; file_key: string; collected: boolean };
+    const key = [row.actor, row.title, row.season, stats.file_key].join("|");
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        actor: row.actor,
+        title: row.title,
+        season: row.season,
+        fileKey: stats.file_key,
+        request: row.id,
+        data,
+        units: new Set(),
+        available: new Set(),
+        collected: false,
+      };
+      groups.set(key, group);
+    }
+    for (const unit of row.units) group.units.add(Number(unit));
+    if (Boolean(stats.collected) || Number(stats.files) < Number(stats.units))
+      group.collected = true;
+  }
+  for (const group of groups.values()) {
+    // Real available count for the grouped request units.
+    const units = [...group.units].sort((a, b) => a - b);
+    const available = (
+      await state.pool.query(
+        "select count(distinct unit)::int as n from assets where title=$1 and season=$2 and unit=any($3::int[]) and state='available'",
+        [group.title, group.season, units],
+      )
+    ).rows[0] as { n: number };
+    const body = readyBody({
+      title: group.data.name,
+      kind: group.data.kind ?? String((group.data as Title).kind ?? ""),
+      season: group.season,
+      units,
+      availableCount: Number(available.n),
+      collectedEdition: group.collected,
+    });
+    await state.tx(async (db) => {
+      if (
+        await emitRequestMessage(db, {
+          actor: group.actor,
+          topic: `ready:${group.actor}:${group.title}:${group.season}:${group.fileKey}`,
+          kind: "ready",
+          body,
+          request: group.request,
+        })
+      )
+        sent++;
+    });
+  }
+
+  return sent;
+}
+
+export async function dispatchDailySummary(
+  state: State,
+  options: { now?: Date; hour?: number; force?: boolean } = {},
+): Promise<number> {
+  const now = options.now ?? new Date();
+  const hour = options.hour ?? 20;
+  if (!options.force && now.getHours() < hour) return 0;
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const rows = (
+    await state.pool.query(
+      `select r.id,r.actor,r.title,r.season,r.units,t.data,s.phase,s.changed,
+         exists(
+           select 1 from acquisition_steps a
+           where a.request=r.id and a.state in ('downloading','checking','staging','bound')
+             and a.progress > 0 and a.revision >= s.revision
+         ) as downloading
+       from requests r join titles t on t.id=r.title join searches s on s.request=r.id
+       where r.actor is not null and r.actor<>''
+       order by r.created limit 1000`,
+    )
+  ).rows as Array<{
+    id: string;
+    actor: string;
+    title: string;
+    units: number[];
+    data: Title;
+    phase: string;
+    changed: Date | string;
+    downloading: boolean;
+  }>;
+  const byActor = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const list = byActor.get(row.actor) ?? [];
+    list.push(row);
+    byActor.set(row.actor, list);
+  }
+  let sent = 0;
+  for (const [actor, list] of byActor) {
+    if (!supportedActor(actor)) continue;
+    const topic = `daily:${actor}:${day}`;
+    const already = await state.pool.query(
+      "select 1 from request_messages where actor=$1 and topic=$2",
+      [actor, topic],
+    );
+    if (already.rowCount) continue;
+    let ready = 0;
+    let downloading = 0;
+    let searching = 0;
+    const readyTitles: string[] = [];
+    for (const row of list) {
+      const changed = new Date(row.changed);
+      if (row.phase === "complete" && changed.getTime() >= start.getTime()) {
+        ready++;
+        const name = (row.data as unknown as TitleRow).name;
+        if (!readyTitles.includes(name)) readyTitles.push(name);
+      } else if (row.downloading) downloading++;
+      else if (row.phase === "searching" || row.phase === "waiting") searching++;
+    }
+    if (ready + downloading + searching === 0) continue;
+    const pending = await state.pool.query(
+      `select 1 from comic_intake_questions q join comic_intakes i on i.id=q.intake_id
+       where q.actor=$1 and q.asked_at is not null and i.state='ambiguous' and i.expires>now()
+       union all
+       select 1 from comic_intake_questions q join comic_intakes i on i.id=q.intake_id
+       where q.actor=$1 and q.asked_at is null and i.state='ambiguous' and i.expires>now()
+       limit 1`,
+      [actor],
+    );
+    const body = dailySummaryBody({
+      ready,
+      downloading,
+      searching,
+      readyTitles: readyTitles.slice(0, 6),
+      needsAnswer: !!pending.rowCount,
+    });
+    await state.tx(async (db) => {
+      if (await emitRequestMessage(db, { actor, topic, kind: "daily", body })) sent++;
+    });
+  }
+  return sent;
+}

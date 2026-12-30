@@ -18,6 +18,7 @@ import { type State, openQueue, queueName, searchQueueName, connection, digest }
 import { deliverAlerts } from "./controls";
 import { deliverWebAlerts, notifyWebItems } from "./web-outbox";
 import { notifyHeldItems, notifyRetryItems } from "./item-notices";
+import { dispatchDailySummary, dispatchRequestMessages } from "./request-messages";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
@@ -417,6 +418,12 @@ export class Pipeline {
     if (channel === "web" || channel === "all") {
       await notifyWebItems(this.state);
       await deliverWebAlerts(this.state);
+    }
+    try {
+      await dispatchRequestMessages(this.state);
+      await dispatchDailySummary(this.state);
+    } catch {
+      log("DELIVERY_FAILED", undefined, "messaging");
     }
     if (!this.notify && channel !== "local" && channel !== "web") channel = "local";
     const pending = (

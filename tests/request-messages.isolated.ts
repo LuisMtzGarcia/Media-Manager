@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { State } from "../packages/core/state";
+import type { Title } from "../packages/core/catalog";
+import {
+  dispatchRequestMessages,
+  setbackBody,
+  setbackCause,
+} from "../packages/core/request-messages";
+
+async function withSchema<T>(fn: (state: State, reopen: () => Promise<State>) => Promise<T>) {
+  const parent = new State();
+  const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  let current: State | undefined;
+  try {
+    await parent.pool.query("create schema " + schema);
+    const state = new State(schema);
+    await state.migrate();
+    current = state;
+    const adopt = (s: State) => {
+      current = s;
+      const close = s.close.bind(s);
+      let done = false;
+      s.close = async () => {
+        if (done) return;
+        done = true;
+        await close();
+      };
+    };
+    adopt(state);
+    const reopen = async () => {
+      await current?.close();
+      const next = new State(schema);
+      await next.migrate();
+      adopt(next);
+      return next;
+    };
+    return await fn(state, reopen);
+  } finally {
+    try {
+      if (current) await current.close();
+    } finally {
+      try {
+        await parent.pool.query("drop schema if exists " + schema + " cascade");
+      } finally {
+        await parent.close();
+      }
+    }
+  }
+}
+
+const yTitle: Title = {
+  id: "test-y-last-man",
+  name: "Y: The Last Man",
+  year: 2002,
+  kind: "comic",
+  aliases: [],
+};
+const blameTitle: Title = {
+  id: "test-blame-master",
+  name: "Blame!: Master Edition",
+  year: 2016,
+  kind: "manga",
+  aliases: [],
+};
+const hawkeyeTitle: Title = {
+  id: "test-hawkeye",
+  name: "Hawkeye",
+  year: 2012,
+  kind: "comic",
+  aliases: [],
+};
+
+async function seedTitle(state: State, title: Title) {
+  await state.tx(async (db) => state.put(db, title));
+}
+
+async function addRequest(
+  state: State,
+  input: {
+    id?: string;
+    actor: string;
+    title: Title;
+    units: number[];
+    phase?: string;
+    due?: string;
+    revision?: number;
+  },
+) {
+  const id = input.id ?? crypto.randomUUID();
+  await seedTitle(state, input.title);
+  await state.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,$2,$3,1,$4)",
+    [id, input.actor, input.title.id, input.units],
+  );
+  await state.pool.query(
+    "insert into searches(request,phase,revision,summary,changed) values($1,$2,$3,'',$4)",
+    [id, input.phase ?? "transferring", input.revision ?? 1, new Date().toISOString()],
+  );
+  if (input.due)
+    await state.pool.query("update searches set due=$2 where request=$1", [id, input.due]);
+  return id;
+}
+
+async function addAsset(state: State, title: Title, unit: number, stateName = "needs_source") {
+  const row = await state.pool.query(
+    "insert into assets(title,season,unit,state) values($1,1,$2,$3) returning id",
+    [title.id, unit, stateName],
+  );
+  return row.rows[0].id as string;
+}
+
+async function addStep(
+  state: State,
+  request: string,
+  title: Title,
+  unit: number,
+  input: {
+    key?: string;
+    state: string;
+    progress: number;
+    error?: string | null;
+    revision?: number;
+    changed?: string;
+    release?: Record<string, unknown>;
+  },
+) {
+  const found = await state.pool.query(
+    "select id from assets where title=$1 and season=1 and unit=$2",
+    [title.id, unit],
+  );
+  const asset =
+    found.rows[0]?.id ?? (await addAsset(state, title, unit));
+  const key = input.key ?? `candidate-${asset}`;
+  await state.pool.query(
+    "insert into discoveries(request,key,release,decision,attempt,accepted) values($1,$2,$3,$4,1,true) on conflict do nothing",
+    [request, key, JSON.stringify(input.release ?? { bytes: 5_900_000_000, coverage: [1] }), "{}"],
+  );
+  await state.pool.query(
+    `insert into acquisition_steps(asset,request,key,state,progress,error,revision,changed)
+     values($1,$2,$3,$4,$5,$6,$7,coalesce($8::timestamptz,now()))
+     on conflict(asset) do update set request=excluded.request,key=excluded.key,state=excluded.state,
+       progress=excluded.progress,error=excluded.error,revision=excluded.revision,changed=excluded.changed`,
+    [
+      asset,
+      request,
+      key,
+      input.state,
+      input.progress,
+      input.error ?? null,
+      input.revision ?? 1,
+      input.changed ?? null,
+    ],
+  );
+  return asset;
+}
+
+async function bodies(state: State, actor: string) {
+  return (
+    await state.pool.query(
+      "select body from telegram_outbox where actor=$1 order by id",
+      [actor],
+    )
+  ).rows.map((row) => row.body as string);
+}
+
+test("setback is sent only after the replacement download has really started", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:501";
+    const request = await addRequest(state, { actor, title: yTitle, units: Array.from({ length: 60 }, (_, i) => i + 1) });
+    await addStep(state, request, yTitle, 1, {
+      key: "first-copy",
+      state: "failed",
+      progress: 0,
+      error: "CHECKSUM",
+    });
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'CHECKSUM','damaged')",
+      [request],
+    );
+    // Replacement planned, but no bytes yet: still nothing.
+    await addStep(state, request, yTitle, 1, {
+      key: "replacement",
+      state: "planned",
+      progress: 0,
+      revision: 2,
+      release: { bytes: 2_000_000_000, coverage: Array.from({ length: 60 }, (_, i) => i + 1) },
+    });
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), []);
+    // Bytes arrive: now the setback is true and sent once.
+    await state.pool.query(
+      "update acquisition_steps set state='downloading',progress=4096,changed=now() where request=$1 and key='replacement'",
+      [request],
+    );
+    await dispatchRequestMessages(state);
+    assert.deepEqual(await bodies(state, actor), [
+      "The first copy of *Y: The Last Man* was damaged. I'm downloading the #1–60 set instead. You don't need to do anything.",
+    ]);
+  });
+});
+
+test("setback states each true cause in plain words", () => {
+  assert.equal(setbackCause("CHECKSUM"), "damaged");
+  assert.equal(setbackCause("BAD_MAGIC"), "damaged");
+  assert.equal(setbackCause("INTERRUPTED"), "incomplete");
+  assert.equal(setbackCause("CONTENT_INCOMPLETE"), "incomplete");
+  assert.equal(setbackCause("CONTENT_WRONG_WORK"), "wrong book");
+  assert.equal(setbackCause("BAD_METADATA"), "wrong book");
+  assert.equal(setbackCause("SOURCE_GONE"), "source gone");
+  assert.match(
+    setbackBody({ title: "X", cause: "incomplete", replacement: { units: [1, 2, 3], kind: "comic" } }),
+    /The first copy of \*X\* was incomplete\. I'm downloading the #1–3 set instead\. You don't need to do anything\./,
+  );
+  assert.match(
+    setbackBody({ title: "X", cause: "wrong book", replacement: { units: [1], kind: "comic" } }),
+    /The copy of \*X\* was the wrong book\. I'm downloading the #1 issue instead\./,
+  );
+  assert.match(
+    setbackBody({ title: "X", cause: "source gone", replacement: { units: [1, 2], kind: "comic" } }),
+    /came from a source that is gone\./,
+  );
+});
+
+test("setback without another copy says so and when the next search is", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:502";
+    const request = await addRequest(state, {
+      actor,
+      title: yTitle,
+      units: [1, 2],
+      phase: "waiting",
+      due: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(),
+    });
+    await addStep(state, request, yTitle, 1, {
+      key: "only-copy",
+      state: "failed",
+      progress: 0,
+      error: "CONTENT_INCOMPLETE",
+    });
+    await state.pool.query(
+      "insert into search_log(request,code,detail) values($1,'CONTENT_INCOMPLETE','incomplete')",
+      [request],
+    );
+    await dispatchRequestMessages(state);
+    const sent = await bodies(state, actor);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /^The first copy of \*Y: The Last Man\* was incomplete\. No other copy is available\. I'll search again .+\. You don't need to do anything\.$/);
+  });
+});
+
+test("several failures close together make one message that replaces the older one", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:503";
+    const request = await addRequest(state, { actor, title: yTitle, units: [1, 2, 3, 4] });
+    await addStep(state, request, yTitle, 1, { key: "bad-1", state: "failed", progress: 0, error: "CHECKSUM" });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CHECKSUM','damaged')", [request]);
+    await addStep(state, request, yTitle, 1, { key: "bad-2", state: "failed", progress: 0, error: "INTERRUPTED" });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'INTERRUPTED','cut off')", [request]);
+    await addStep(state, request, yTitle, 1, { key: "good", state: "downloading", progress: 100, revision: 2 });
+    await dispatchRequestMessages(state);
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CHECKSUM','damaged again')", [request]);
+    await dispatchRequestMessages(state);
+    const sent = await bodies(state, actor);
+    assert.equal(sent.length, 1);
+    assert.equal(
+      sent[0],
+      "The first copy of *Y: The Last Man* was damaged. I'm downloading the #1–4 set instead. You don't need to do anything.",
+    );
+  });
+});
+
+test("worker restart never sends a request message twice", async () => {
+  await withSchema(async (state, reopen) => {
+    const actor = "telegram:504";
+    const request = await addRequest(state, { actor, title: yTitle, units: [1, 2, 3] });
+    await addStep(state, request, yTitle, 1, { key: "bad", state: "failed", progress: 0, error: "CHECKSUM" });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CHECKSUM','damaged')", [request]);
+    await addStep(state, request, yTitle, 1, { key: "good", state: "downloading", progress: 512, revision: 2 });
+    await dispatchRequestMessages(state);
+    assert.equal((await bodies(state, actor)).length, 1);
+    const next = await reopen();
+    await dispatchRequestMessages(next);
+    await dispatchRequestMessages(next);
+    assert.equal((await bodies(next, actor)).length, 1);
+  });
+});
+
+test("cancelled request sends no message and removes a pending one", async () => {
+  await withSchema(async (state) => {
+    const actor = "telegram:505";
+    const request = await addRequest(state, { actor, title: yTitle, units: [1, 2, 3] });
+    await addStep(state, request, yTitle, 1, { key: "bad", state: "failed", progress: 0, error: "CHECKSUM" });
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CHECKSUM','damaged')", [request]);
+    await addStep(state, request, yTitle, 1, { key: "good", state: "downloading", progress: 512, revision: 2 });
+    await dispatchRequestMessages(state);
+    assert.equal((await bodies(state, actor)).length, 1);
+    await state.pool.query("update searches set phase='cancelled' where request=$1", [request]);
+    await dispatchRequestMessages(state);
+    // Pending message for the cancelled request is removed, never sent.
+    assert.equal((await state.pool.query("select 1 from telegram_outbox where actor=$1 and state='pending'", [actor])).rowCount, 0);
+    assert.equal((await bodies(state, actor)).length, 0);
+    // A new message for the cancelled request is never queued.
+    await state.pool.query("update searches set phase='transferring' where request=$1", [request]);
+    await state.pool.query("insert into search_log(request,code,detail) values($1,'CANCELLED','cancelled')", [request]);
+    await dispatchRequestMessages(state);
+    assert.equal((await bodies(state, actor)).length, 0);
+  });
+});
