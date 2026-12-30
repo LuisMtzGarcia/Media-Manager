@@ -16,6 +16,7 @@ import {
   type ImageScanEntry,
 } from "./books";
 import { parseMangaPageLabelRange } from "./manga-quality-measure";
+import { maskVolumeMarkers, volumeMarkers } from "./volume-marker";
 
 type Page = {
   parent: string;
@@ -455,17 +456,15 @@ function collectLabelNumbers(
     const value = Number(raw);
     if (Number.isSafeInteger(value) && value > 0) set.add(value);
   };
-  for (const match of text.matchAll(
-    /(?<![\p{L}\p{N}])(?:volume|vol|v)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu,
-  ))
-    add(volume, match[1]);
-  for (const match of text.matchAll(
+  for (const marker of volumeMarkers(text)) add(volume, String(marker.value));
+  const masked = maskVolumeMarkers(text);
+  for (const match of masked.matchAll(
     /(?<![\p{L}\p{N}])(?:chapter|chap|ch|c)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu,
   ))
     add(chapter, match[1]);
-  for (const match of text.matchAll(/(?<![\p{L}\p{N}])(?:issue)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu))
+  for (const match of masked.matchAll(/(?<![\p{L}\p{N}])(?:issue)\.?\s*#?0*(\d{1,4})(?![\p{L}\p{N}])/giu))
     add(issue, match[1]);
-  for (const match of text.matchAll(/(?<![\p{L}\p{N}])#\s*0*(\d{1,4})(?![\p{L}\p{N}])/gu))
+  for (const match of masked.matchAll(/(?<![\p{L}\p{N}])#\s*0*(\d{1,4})(?![\p{L}\p{N}])/gu))
     add(issue, match[1]);
 }
 

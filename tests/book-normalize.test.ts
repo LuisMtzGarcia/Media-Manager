@@ -166,6 +166,75 @@ test("unsupported image pages are refused in zip and rar while a lone odd gif is
   }
 });
 
+test("normalizeBook recognizes every volume-label spelling for volume validation", async () => {
+  const vader: Title = {
+    id: "comic:darth-vader-2017",
+    name: "Darth Vader",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  const source = (label: string) =>
+    cbz(
+      Object.fromEntries(
+        Array.from({ length: 4 }, (_, index) => [
+          `Darth Vader ${label}/${String(index + 1).padStart(3, "0")}.jpg`,
+          page,
+        ]),
+      ),
+    );
+  const wrongLabels = [
+    "volume-2",
+    "vol-2",
+    "book-2",
+    "book 2",
+    "v-2",
+    "v_2",
+    "volume 2",
+    "v02",
+    "vol#2",
+    "volume#2",
+    "vol.#2",
+    "vol_#2",
+    "volume(2)",
+    "book(2)",
+    "volume_no_2",
+    "volume no. 2",
+    "volume\u20132",
+    "volume\u20142",
+    "volume,2",
+    "volume.02",
+    "vol#002",
+    "book no. 2",
+  ];
+  for (const label of wrongLabels) {
+    await assert.rejects(
+      normalizeBook(source(label), vader, 1, true),
+      /BAD_METADATA/,
+      `wrong volume ${label}`,
+    );
+  }
+  const rightLabels = [
+    "volume-1",
+    "vol-1",
+    "book-1",
+    "v-1",
+    "vol#1",
+    "volume#1",
+    "volume(1)",
+    "volume_no_1",
+    "volume no. 1",
+    "volume\u20131",
+    "volume,1",
+  ];
+  for (const label of rightLabels) {
+    const normalized = await normalizeBook(source(label), vader, 1, true);
+    assert.equal((await inspectBook(normalized)).pages, 4, `right volume ${label}`);
+  }
+});
+
 test("orders nested natural page names numerically and accepts generic page names", async () => {
   const pages = [await jpeg("#111111"), await jpeg("#222222"), await jpeg("#333333")];
   const base = "Absolute Batman 025";

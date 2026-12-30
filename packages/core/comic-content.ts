@@ -15,6 +15,11 @@ import {
   type BookInfo,
   type ImageScanEntry,
 } from "./books";
+import {
+  maskVolumeMarkers,
+  volumeMarker,
+  volumeMarkers,
+} from "./volume-marker";
 
 // Content checks for downloaded comic archives. An archive is opened with the
 // same bounded ZIP reader used for normalization; no page bytes are decoded
@@ -452,16 +457,6 @@ const EXTRA_RE =
   /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
 const COLLECTED_RE =
   /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
-const VOLUME_MARKER_RE = /\b(volume|vol|book|v)(?:[\s._-]*)#?0*(\d{1,4})(?!\d)/i;
-function volumeMarker(text: string) {
-  const match = text.match(VOLUME_MARKER_RE);
-  if (!match) return undefined;
-  const value = Number(match[2]);
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 9999) return undefined;
-  const word = match[1]!.toLowerCase();
-  const kind = word === "v" ? "v" : word === "book" ? "book" : word === "vol" ? "vol" : "volume";
-  return { kind, value, index: match.index ?? 0 };
-}
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
 const EXPLICIT_ISSUE_FOLDER_RE =
@@ -558,7 +553,8 @@ function leafSegment(name: string) {
 
 function parseIssueFromText(name: string): number | undefined {
   const text = stripExt(name);
-  const explicit = text.match(EXPLICIT_ISSUE_RE);
+  const masked = maskVolumeMarkers(text);
+  const explicit = masked.match(EXPLICIT_ISSUE_RE);
   if (explicit) {
     const value = Number(explicit[1] ?? explicit[2]);
     if (Number.isSafeInteger(value) && value > 0 && value <= 9999) return value;
@@ -566,7 +562,7 @@ function parseIssueFromText(name: string): number | undefined {
   const volume = volumeMarker(text);
   if (volume) return volume.kind === "v" ? volume.value : undefined;
   // Trailing or standalone short number, excluding years and release years.
-  const candidates = [...text.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
+  const candidates = [...masked.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
     .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
     .filter((entry) => entry.value > 0 && entry.value <= 999);
   if (!candidates.length) return undefined;
@@ -617,7 +613,7 @@ function parseVolumeFromText(name: string): number | undefined {
   const text = stripExt(name);
   const volume = volumeMarker(text);
   if (volume) return volume.value;
-  const explicit = text.match(EXPLICIT_ISSUE_RE);
+  const explicit = maskVolumeMarkers(text).match(EXPLICIT_ISSUE_RE);
   if (explicit) return undefined;
   const candidates = [...text.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
     .map((match) => Number(match[1]))
@@ -653,18 +649,28 @@ function candidateSeriesKey(path: string, unit: number) {
   let leaf = stripExt(leafSegment(path));
   leaf = leaf.replace(/^\s*\d{1,4}\s*[-\u2013\u2014._)]\s*/, "");
   leaf = leaf.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
-  const explicit = leaf.match(
+  const masked = maskVolumeMarkers(leaf);
+  const explicit = masked.match(
     new RegExp(
-      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d)|\\bv(?:[\\s._-]*)#?0*" + unit + "(?!\\d))",
+      "(?:#\\s*0*" + unit + "(?!\\d)|\\b(?:issue|iss|ch|chapter)\\.?\\s*#?0*" + unit + "(?!\\d))",
       "i",
     ),
   );
   if (explicit && explicit.index !== undefined) {
     leaf = leaf.slice(0, explicit.index);
   } else {
-    const matches = [...leaf.matchAll(new RegExp("\\b0*" + unit + "(?!\\d)", "gi"))];
-    const last = matches.at(-1);
-    if (last && last.index !== undefined) leaf = leaf.slice(0, last.index);
+    const marker = volumeMarkers(leaf)[0];
+    if (marker) {
+      leaf = leaf.slice(0, marker.index);
+    } else {
+      const matches = [...leaf.matchAll(new RegExp("\\b0*" + unit + "(?!\\d)", "gi"))];
+      const last = matches.at(-1);
+      if (last && last.index !== undefined) leaf = leaf.slice(0, last.index);
+    }
+  }
+  if (!leaf.trim()) {
+    const parts = path.split("/").filter(Boolean);
+    if (parts.length > 1) leaf = stripExt(parts[parts.length - 2]!);
   }
   return seriesKey(leaf);
 }
@@ -1176,11 +1182,12 @@ export async function inspectComicContent(
     const marker = volumeMarker(leaf);
     const compactV = marker?.kind === "v";
     const volumeLabel = !!marker && !compactV;
+    const hasExplicitIssue = EXPLICIT_ISSUE_RE.test(maskVolumeMarkers(leaf));
     const editionCandidate =
       wholeRun ||
       !!issueRange ||
       COLLECTED_RE.test(leaf) ||
-      (volumeLabel && !EXPLICIT_ISSUE_RE.test(leaf));
+      (volumeLabel && !hasExplicitIssue);
     const conflict = runConflict(title, info, editionCandidate);
     if (conflict) return reject(conflict, "issues");
     if (issueRange) {
@@ -1193,7 +1200,7 @@ export async function inspectComicContent(
       continue;
     }
     const collectedMarker = COLLECTED_RE.test(leaf);
-    const numberedVolume = volumeLabel && !EXPLICIT_ISSUE_RE.test(leaf);
+    const numberedVolume = volumeLabel && !hasExplicitIssue;
     if (collectedMarker || numberedVolume) {
       const volume = parseVolumeNumber(name);
       classified.push({ kind: "volume", candidate, volume: volume ?? 0 });
@@ -1512,6 +1519,16 @@ export async function inspectComicContent(
     for (const entry of assigned) {
       const unsupported = rejectUnsupported(entry.candidate, "edition");
       if (unsupported) return unsupported;
+      if (!collectedTitle && !wholeRun) {
+        const rank = issueCandidateRank(
+          title,
+          entry.candidate.path,
+          entry.volume,
+          entry.candidate.info,
+        );
+        if (rank.seriesScore !== 2 || rank.yearScore === 0)
+          return reject("different work", "edition");
+      }
     }
     const volumes = assigned.map((entry) => entry.volume);
     if (assigned.length === 1 && wanted.length > 1) {

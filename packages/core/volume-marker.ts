@@ -1,0 +1,47 @@
+export type VolumeKind = "v" | "vol" | "volume" | "book";
+
+export type VolumeMarker = {
+  kind: VolumeKind;
+  value: number;
+  index: number;
+  length: number;
+};
+
+const VOLUME_MARKER_SOURCE =
+  "(?<![\\p{L}\\p{N}])(volume|vol|book|v)(?:[\\s._\\-\\u2013\\u2014,#()]*)(?:no\\.?[\\s._\\-\\u2013\\u2014,#()]*)?0*(\\d{1,4})(?![\\p{L}\\p{N}])";
+
+export function volumeMarkers(text: string): VolumeMarker[] {
+  const markers: VolumeMarker[] = [];
+  for (const match of text.matchAll(new RegExp(VOLUME_MARKER_SOURCE, "giu"))) {
+    const value = Number(match[2]);
+    if (!Number.isSafeInteger(value) || value <= 0 || value > 9999) continue;
+    const word = match[1]!.toLowerCase();
+    const kind: VolumeKind =
+      word === "v" ? "v" : word === "book" ? "book" : word === "vol" ? "vol" : "volume";
+    markers.push({
+      kind,
+      value,
+      index: match.index ?? 0,
+      length: match[0].length,
+    });
+  }
+  return markers;
+}
+
+export function volumeMarker(text: string): VolumeMarker | undefined {
+  return volumeMarkers(text)[0];
+}
+
+// Preserve character positions while removing volume labels so explicit #issue
+// detection never sees a # that belongs to a volume marker.
+export function maskVolumeMarkers(text: string): string {
+  const markers = volumeMarkers(text);
+  if (!markers.length) return text;
+  const chars = text.split("");
+  for (const marker of markers) {
+    for (let index = marker.index; index < marker.index + marker.length; index++) {
+      if (index < chars.length) chars[index] = " ";
+    }
+  }
+  return chars.join("");
+}
