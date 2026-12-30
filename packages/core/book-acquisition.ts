@@ -1150,7 +1150,7 @@ export function bookOffer(
   if (
     target.data.kind === "manga" &&
     ((release.language !== undefined && release.language !== "en") ||
-      /(?:\(|\[)[^)\]]*\b(?:japanese|jpn|raws?|spanish|french|german|italian|portuguese|russian|chinese|korean)\b[^)\]]*(?:\)|\])/i.test(
+      /(?:\(|\[)[^)\]]*\b(?:japanese|jpn|jp|ja|raws?|spanish|french|german|italian|portuguese|russian|chinese|korean|kr|ko|cn|zh)\b[^)\]]*(?:\)|\])/i.test(
         release.name,
       ))
   )

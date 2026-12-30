@@ -80,6 +80,23 @@ const movie: Hit = {
   files: ["BLAME! Movie Edition v01 (2019) (Digital) (XRA-Empire).cbz (500.0 MiB)"],
 };
 
+test("whole edition rejects leading non-English tags before stripping", () => {
+  assert.equal(
+    wholeMangaEdition(title, {
+      ...master,
+      name: "[JP] BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    }),
+    undefined,
+  );
+  assert.equal(
+    wholeMangaEdition(title, {
+      ...master,
+      files: master.files?.map((file) => "[JP] " + file),
+    }),
+    undefined,
+  );
+});
+
 test("finished manga whole edition is selected without a chapter map and ranks Master before Tokyopop", () => {
   const verdicts = decide(target, [partial, academy, movie, tokyopop, master]);
   const masterVerdict = verdicts.find((entry) => entry.hit === master);

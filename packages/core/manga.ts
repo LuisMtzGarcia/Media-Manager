@@ -732,6 +732,7 @@ function siblingSupport(
   let blocked = false;
   for (const name of siblingNames) {
     if (typeof name !== "string" || name === ownName) continue;
+    if (wrongLanguage(name)) continue;
     const split = editionSplit(t, name);
     if (!split) continue;
     if (wrongLanguage(split.restText) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
@@ -774,6 +775,7 @@ export function wholeMangaEdition(
   const infoHash = release.infoHash ?? "";
   if (!/^[a-f0-9]{40}$/i.test(infoHash)) return;
   const name = release.name;
+  if (wrongLanguage(name)) return;
   const own = editionSplit(t, name);
   if (!own) return;
   if (wrongLanguage(own.restText) || WHOLE_EDITION_REJECT.test(own.restText)) return;
@@ -784,6 +786,7 @@ export function wholeMangaEdition(
     if (!canonical) return;
     const isArchive = /\.(?:cbz|cbr|zip|rar|7z|pdf|epub)$/i.test(canonical);
     const leaf = canonical.split("/").at(-1) ?? canonical;
+    if (wrongLanguage(leaf)) return;
     const fileSplit = editionSplit(t, leaf);
     if (!fileSplit) {
       if (isArchive) return;

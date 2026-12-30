@@ -2304,13 +2304,36 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) RAW v2.cbz",
     "Kagurabachi 121 (2026) RAW Web.cbz",
     "Kagurabachi.121.RAW.cbz",
+    "RAW/Kagurabachi 121 (2026) (Digital).cbz",
+    "JP/Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW!Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW#1 Kagurabachi 121.cbz",
+    "Kagurabachi JP 121.cbz",
+    "Kagurabachi_Raw_121.cbz",
+    "Kagurabachi 121 (2026) (Rillant) JA 1080p.cbz",
+    "Raw (Rillant).cbz",
+    "Raw Rillant.cbz",
+    "[JP] BLAME! Master Edition v01-v06 (Complete)",
   ])
     assert.equal(wrongLanguage(value), true, value);
   for (const value of [
     "Raw Hero v01 (2023) (Digital) (Yen Press)",
     "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "RAW HERO",
+    "Raw_Hero_v01",
+    "The_Raw_Hero",
     "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
     "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko Vol 1 (2023) (Digital).cbz",
+    "Oshi no Ko Volume 1.cbz",
+    "Oshi no Ko Chapter 121.cbz",
+    "Oshi no Ko (Digital) v01.cbz",
+    "Oshi no Ko - v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko - Vol 1.cbz",
+    "[Oshi no Ko] v01 (2023) (Digital).cbz",
+    "It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "Kagurabachi - Pt 1.cbz",
+    "Ko v01 (2023) (Digital).cbz",
   ])
     assert.equal(wrongLanguage(value), false, value);
   const title: Title = {
@@ -2372,7 +2395,7 @@ test("isolated RAW followed by group tokens is rejected and never auto-approved"
       title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
       hash: "44".repeat(20),
       seeds: 4,
-      files: ["Kagurabachi.121.RAW.cbz (7.1 MiB)"],
+      files: ["RAW/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)"],
     },
   ];
   const transfers: Job[] = [];
