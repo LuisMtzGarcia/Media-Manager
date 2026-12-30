@@ -217,6 +217,12 @@ class MemoryDB {
     }
     if (low.startsWith("select intake_id from comic_intake_questions")) return this.ok([], 0);
     if (low.startsWith("delete from comic_intake_questions")) return this.ok([], 0);
+    if (low.startsWith("select actor,topic,mid,kind from request_messages where request=$1"))
+      return this.ok([], 0);
+    if (low.startsWith("delete from telegram_outbox where request=$1 and mid like 'reqmsg_%'"))
+      return this.ok([], 0);
+    if (low.startsWith("delete from web_outbox where request=$1 and mid like 'reqmsg_%'"))
+      return this.ok([], 0);
     if (low.startsWith("insert into events")) return this.ok([], 1);
     if (low.startsWith("select data from titles where id=$1")) {
       const title = this.titles.get(String(params[0]));
