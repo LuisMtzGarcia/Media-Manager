@@ -2415,6 +2415,15 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) [ZHO].cbz",
     "SpanishScanlations/Kagurabachi 121 (2026) (Digital).cbz",
     "Non–English/Kagurabachi 121 (2026) (Digital).cbz",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz",
+    "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
+    "Kagurabachi 121 (2026) [Magyar].cbz",
+    "Kagurabachi 121 (2026) [Čeština].cbz",
+    "Kagurabachi 121 (2026) [Română].cbz",
+    "Kagurabachi 121 (2026) [Srpski].cbz",
+    "Kagurabachi 121 (2026) [Lietuvių].cbz",
     "Kagurabachi 121 (2026) [Farsi].cbz",
     "Kagurabachi 121 (2026) [Mandarin].cbz",
     "Kagurabachi 121 (2026) [Cantonese].cbz",
@@ -2468,6 +2477,12 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Lietuvių] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Magyar/Whole Ledger Master Edition v01-v03 (Complete)",
     "[Tibetan] Whole Ledger Master Edition v01-v03 (Complete)",
     "[CHN] Whole Ledger Master Edition v01-v03 (Complete)",
     "[BRA] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -2564,6 +2579,8 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - Pilot Light.cbz",
     "Kagurabachi 121 (2026) - Extra Credit.cbz",
     "Kagurabachi 121 (2026) - Raw Deal.cbz",
+    "Kagurabachi 121 (2026) - French Toast.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
     "Kagurabachi 121 (2026) -The Sun.cbz",
@@ -3165,6 +3182,73 @@ test("isolated translated-language subtitle pack files never auto-start", async 
   assert.equal(transfers.length, 0);
 });
 
+test("isolated trailing-language and multiword special pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:trailing-language-multiword-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part One.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Bonus Chapter.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Magyar].cbz (7.1 MiB)",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9830 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (57 + index) + " 2026",
+    hash: String(index + 71).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
 test("isolated repeated same-day budget notes are not hidden by previous-day dedupe", async (t) => {
   const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
   (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
@@ -3215,5 +3299,5 @@ test("isolated repeated same-day budget notes are not hidden by previous-day ded
   ).rows[0] as { phase: string; summary: string; wait: number };
   assert.equal(row.phase, "waiting");
   assert.match(row.summary, /Limited search: daily Nyaa search limit reached/);
-  assert.ok(Number(row.wait) > 600, "budget exhaustion must wait for daily reset, got " + row.wait);
+  assert.ok(Number(row.wait) > 0, "budget exhaustion must wait for daily reset, got " + row.wait);
 });

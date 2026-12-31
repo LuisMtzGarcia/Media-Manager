@@ -24,6 +24,7 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
     "espanhol espanhola latam farsi mandarin cantonese tieng viet " +
+    "magyar cestina romana srpski lietuviu latviesu eesti hrvatski slovencina slovenscina turkce " +
     "malayalam kannada marathi punjabi panjabi gujarati bengali tamil telugu urdu nepali sinhala odia oriya assamese sanskrit konkani maithili dogri manipuri bodo santali kashmiri sindhi " +
     "dutch nederlands neerlandes neerlandesa holandes holandesa " +
     "swedish svenska norwegian norsk danish dansk finnish suomi icelandic " +
@@ -473,18 +474,39 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
     const subtitleTokens = tokens.filter(
       (token) => !token.insideTag && token.start >= subtitleStart,
     );
+    const isSuffixToken = (token: LanguageToken) =>
+      METADATA_SUBTITLE_WORDS.has(token.lower) ||
+      /^\d+(?:\.\d+)?p?$/i.test(token.lower) ||
+      /^v\d+$/i.test(token.lower) ||
+      /^(?:hq|hd|fhd|uhd|4k|8k|sd)$/i.test(token.lower);
+    const languageWordsInSubtitle = subtitleTokens.filter((token) =>
+      languageMetadataWord(token.raw),
+    );
+    if (languageWordsInSubtitle.length) {
+      const nonLanguage = subtitleTokens.filter(
+        (token) => !languageMetadataWord(token.raw),
+      );
+      const englishTwoWordTitle =
+        subtitleTokens.length === 2 &&
+        nonLanguage.length === 1 &&
+        !isMetadataToken(nonLanguage[0].raw) &&
+        !isSuffixToken(nonLanguage[0]) &&
+        /^[A-Za-z][A-Za-z'-]*$/.test(nonLanguage[0].raw);
+      if (!englishTwoWordTitle) return true;
+    }
+    const lastSubtitle = subtitleTokens.at(-1);
     if (
-      subtitleTokens.length &&
-      languageMetadataWord(subtitleTokens[0].raw)
+      subtitleTokens.length > 1 &&
+      lastSubtitle &&
+      lastSubtitle.raw.length <= 3 &&
+      lastSubtitle.raw === lastSubtitle.raw.toUpperCase() &&
+      isMetadataToken(lastSubtitle.raw)
     )
       return true;
     if (
       subtitleTokens.some((token) => isMetadataToken(token.raw)) &&
       subtitleTokens.every(
-        (token) =>
-          isMetadataToken(token.raw) ||
-          METADATA_SUBTITLE_WORDS.has(token.lower) ||
-          /^\d+(?:\.\d+)?p?$/i.test(token.lower),
+        (token) => isMetadataToken(token.raw) || isSuffixToken(token),
       )
     )
       return true;
@@ -816,6 +838,59 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
 
 const SPECIAL_SUBTITLE_ONLY =
   /^(?:(?:part|parts|partes?|pt|pts)\s*\.?\s*(?:\d+|[ivxlcdm]+)?|(?:omakes?|bonus(?:es)?|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon|volumes?)\s*\.?\s*(?:\d+|[ivxlcdm]+)?)$/i;
+const SUBTITLE_NUMBER_WORDS = new Set([
+  "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+  "ten", "eleven", "twelve", "first", "second", "third", "fourth", "fifth",
+  "uno", "dos", "tres", "cuatro", "cinco", "un", "deux", "trois", "eins",
+  "zwei", "drei",
+]);
+const SPECIAL_SUBTITLE_WORDS = new Set([
+  "part", "parts", "parte", "partes", "pt", "pts", "volume", "vol", "volumes",
+  "book", "books", "tome", "tomes", "tomo", "tomos", "chapter", "chapters",
+  "ch", "side", "story", "stories", "spin", "off", "offs", "omake", "omakes",
+  "bonus", "bonuses", "extra", "extras", "special", "specials", "sp",
+  "variant", "variants", "omnibus", "omnibuses", "split", "splits",
+  "prologue", "prologues", "epilogue", "epilogues", "interlude", "interludes",
+  "afterword", "afterwords", "gaiden", "gaidens", "pilot", "pilots", "art",
+  "one", "shot", "shots", "databook", "databooks", "fanbook", "fanbooks",
+  "tankobon",
+]);
+function specialSubtitleRejected(subtitle: string) {
+  if (SPECIAL_SUBTITLE_ONLY.test(subtitle)) return true;
+  const words = spacedMetadata(subtitle).split(" ").filter(Boolean);
+  if (!words.length) return false;
+  if (
+    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art\s+books?|one[\s._-]*shots?|databooks?|fanbooks?)\b/i.test(
+      spacedMetadata(subtitle),
+    )
+  )
+    return true;
+  const first = words[0] ?? "";
+  const rest = words.slice(1);
+  const metadataRest = rest.every(
+    (word) =>
+      SUBTITLE_NUMBER_WORDS.has(word) ||
+      /^\d+$/.test(word) ||
+      SPECIAL_SUBTITLE_WORDS.has(word),
+  );
+  if (metadataRest && SPECIAL_SUBTITLE_WORDS.has(first)) {
+    if (
+      ["part", "parts", "parte", "partes", "pt", "pts", "volume", "vol", "volumes", "book", "books", "tome", "tomes", "tomo", "tomos", "chapter", "chapters", "ch"].includes(
+        first,
+      ) ||
+      rest.length === 0 ||
+      rest.every(
+        (word) =>
+          SUBTITLE_NUMBER_WORDS.has(word) || /^\d+$/.test(word),
+      ) ||
+      ["omake", "omakes", "bonus", "bonuses", "extra", "extras", "special", "specials", "sp"].includes(
+        first,
+      )
+    )
+      return true;
+  }
+  return false;
+}
 function specialMarkerCore(spaced: string) {
   if (/\b(?:part|parts|partes?|pt|pts)(?=$|[\s._)\]}>,;:-]|\d)/i.test(spaced))
     return true;
@@ -838,7 +913,7 @@ export function specialChapterMarker(text: string) {
       .slice(metadata.length)
       .replace(/^[\s_.\-:–—]+/u, "")
       .trim();
-    if (subtitle && SPECIAL_SUBTITLE_ONLY.test(subtitle)) return true;
+    if (subtitle && specialSubtitleRejected(subtitle)) return true;
   }
   return false;
 }

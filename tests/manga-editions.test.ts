@@ -262,6 +262,11 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Lietuvių] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Tibetan] Whole Ledger Master Edition v01-v03 (Complete)",
     "[CHN] Whole Ledger Master Edition v01-v03 (Complete)",
     "[BRA] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -283,6 +288,7 @@ test("whole edition rejects extra language tags and paths", () => {
     "SpanishScanlations/Whole Ledger Master Edition v01-v03 (Complete)",
     "EspanolScan/Whole Ledger Master Edition v01-v03 (Complete)",
     "FrenchScan/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Magyar/Whole Ledger Master Edition v01-v03 (Complete)",
     "FrTome01/Whole Ledger Master Edition v01-v03 (Complete)",
     "DeBand01/Whole Ledger Master Edition v01-v03 (Complete)",
     ".JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
@@ -312,6 +318,7 @@ test("whole edition rejects extra language tags and paths", () => {
     "SpanishScan/",
     "SpanishScanlations/",
     "FrenchScan/",
+    "Magyar/",
     "FrTome01/",
     "DeBand01/",
     ".JpVol.01/",
@@ -418,7 +425,16 @@ test("dash special and partial chapter tails are rejected", () => {
     aliases: [],
   };
   const target: Target = { data: manga, season: 1, units: [121] };
-  for (const suffix of ["Part 2", "Omake", "Split", "Bonus"]) {
+  for (const suffix of [
+    "Part 2",
+    "Part One",
+    "Volume One",
+    "Bonus Chapter",
+    "Side Story - The Sun",
+    "Omake",
+    "Split",
+    "Bonus",
+  ]) {
     const file = `Kagurabachi 121 (2026) - ${suffix}.cbz`;
     assert.equal(parseMangaFile(manga, file), undefined, file);
     assert.equal(fileChapter(manga, file), undefined, file);
@@ -491,8 +507,17 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - Spanish v2.cbz",
     "Kagurabachi 121 (2026) - Spanish HQ.cbz",
     "Kagurabachi 121 (2026): Spanish v2.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz",
+    "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
     "Kagurabachi 121 (2026) – Non–English.cbz",
     "Kagurabachi 121 (2026) [Latino].cbz",
+    "Kagurabachi 121 (2026) [Magyar].cbz",
+    "Kagurabachi 121 (2026) [Čeština].cbz",
+    "Kagurabachi 121 (2026) [Română].cbz",
+    "Kagurabachi 121 (2026) [Srpski].cbz",
+    "Kagurabachi 121 (2026) [Lietuvių].cbz",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) [Tibetan].cbz",
     "Kagurabachi 121 (2026) [CHN].cbz",
     "Kagurabachi 121 (2026) [BRA].cbz",
@@ -613,6 +638,8 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) (Digital) - Pilot Light.cbz",
     "Kagurabachi 121 (2026) (Digital) - Extra Credit.cbz",
     "Kagurabachi 121 (2026) - Raw Deal.cbz",
+    "Kagurabachi 121 (2026) - French Toast.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
     "Kagurabachi 121 (2026) -The Sun.cbz",
