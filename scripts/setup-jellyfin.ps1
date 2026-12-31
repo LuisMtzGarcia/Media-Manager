@@ -1,12 +1,14 @@
 $ErrorActionPreference='Stop'
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
+. "$PSScriptRoot\jellyfin-network.ps1"
 & "$PSScriptRoot\volume.ps1" | Out-Null
 $jellyfinPath=Join-Path $PWD '.tools\jellyfin\jellyfin.exe'
 if(!(Test-Path -LiteralPath $jellyfinPath -PathType Leaf)){throw 'Unexpected server'}
 $jellyfinPath=Get-RecoveryCanonicalPathOrFull $jellyfinPath
+$jellyfinAllowed=@(Get-JellyfinAllowedAddresses -LanAddress (Get-JellyfinLanAddress -RepositoryRoot $PWD -EnvironmentValue $env:JELLYFIN_LAN_ADDRESS))
 try{
-    $null=Assert-RecoveryServiceListener -Name 'Jellyfin' -Port 18096 -PidFile (Join-Path $PWD '.runtime\jellyfin.pid') -ExpectedPath $jellyfinPath -RequiredTokens @('--datadir','--configdir','--nonetchange')
+    $null=Assert-RecoveryServiceListener -Name 'Jellyfin' -Port 18096 -PidFile (Join-Path $PWD '.runtime\jellyfin.pid') -ExpectedPath $jellyfinPath -RequiredTokens @('--datadir','--configdir','--nonetchange') -AllowedListenerAddresses $jellyfinAllowed
 }catch{throw 'Unexpected server'}
 $j='http://127.0.0.1:18096'
 $h=@{Authorization='MediaBrowser Client="MediaManager", Device="Local", DeviceId="mm-dev", Version="1.0"'}
