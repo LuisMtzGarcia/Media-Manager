@@ -49,10 +49,12 @@ function findPowerShell(): string {
 }
 
 function findPwsh7(): string {
+  const tools = process.env.MM_SUPERVISION_TOOLS?.trim();
   const candidates = [
     process.env.SERVICE_SUPERVISION_SHELL,
     process.env.SERVICE_RECOVERY_SHELL,
     process.env.MM_SUPERVISION_PWSH,
+    tools ? join(tools, "pwsh", "pwsh.exe") : undefined,
     join(projectRoot, ".tools", "pwsh", "pwsh.exe"),
     "pwsh.exe",
   ].filter((candidate): candidate is string => Boolean(candidate));
