@@ -1,12 +1,29 @@
 import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
+const SMALL_CAP_LETTERS: Record<string, string> = {
+  "\uA730": "f", "\uA731": "s",
+  "\u1D00": "a", "\u1D03": "b", "\u1D04": "c", "\u1D05": "d",
+  "\u1D07": "e", "\u1D0A": "j", "\u1D0B": "k", "\u1D0D": "m",
+  "\u1D0E": "n", "\u1D0F": "o", "\u1D18": "p", "\u1D1B": "t",
+  "\u1D1C": "u", "\u1D20": "v", "\u1D21": "w", "\u1D22": "z",
+  "\u026A": "i", "\u029C": "h", "\u0280": "r", "\u028F": "y",
+  "\u0274": "n", "\u0261": "g", "\u0251": "a",
+};
+function normalizeSmallCaps(value: string) {
+  return value.replace(
+    /[\uA730\uA731\u1D00-\u1D2B\u026A\u029C\u0280\u028F\u0274\u0261\u0251]/g,
+    (char) => SMALL_CAP_LETTERS[char] ?? char,
+  );
+}
 function foldMetadata(value: string) {
-  return value
-    .normalize("NFKC")
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "");
+  return normalizeSmallCaps(
+    value
+      .normalize("NFKC")
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/\p{M}/gu, ""),
+  );
 }
 const LANGUAGE_METADATA_WORDS = new Set(
   (
@@ -24,6 +41,7 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
     "espanhol espanhola espagnol espagnole espagnols espagnoles spagnolo spagnola spagnoli spagnole " +
+    "melayu catala " +
     "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
     "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
     "allemand allemande allemands allemandes tedesco tedesca tedeschi tedesche " +
@@ -157,6 +175,26 @@ const METADATA_SUBTITLE_WORDS = new Set([
   "web", "webrip", "rip", "quality", "vol", "volume", "chapter", "ch",
   "book", "books", "tome", "tomes", "tomo", "tomos", "tankobon", "part",
   "parts", "pt", "pts",
+]);
+const GROUP_WORDS = new Set([
+  "rillant", "scans", "scan", "team", "teams", "group", "groups",
+  "translation", "translations", "scanlation", "scanlations", "release",
+  "releases",
+]);
+const COUNTRY_NAMES = new Set([
+  "japan", "japon", "fr", "france", "francia", "germany", "deutschland",
+  "italy", "italia", "spain", "espana", "brazil", "brasil", "russia",
+  "rossiya", "poland", "polska", "turkey", "turkiye", "thailand", "vietnam",
+  "china", "korea", "netherlands", "holland", "nederland", "sweden",
+  "sverige", "norway", "norge", "denmark", "danmark", "finland", "mexico",
+  "argentina", "portugal", "belgium", "switzerland", "schweiz", "suisse",
+  "austria", "osterreich", "canada", "england", "britain", "usa", "india",
+  "indonesia", "malaysia", "singapore", "australia", "ireland", "scotland",
+  "wales", "greece", "egypt", "morocco", "israel", "iran", "iraq",
+  "pakistan", "bangladesh", "nepal", "myanmar", "cambodia", "laos",
+  "mongolia", "kazakhstan", "ukraine", "belarus", "romania", "bulgaria",
+  "serbia", "croatia", "bosnia", "albania", "georgia", "armenia",
+  "azerbaijan", "uzbekistan", "iceland", "luxembourg", "malta",
 ]);
 function spacedMetadata(value: string) {
   return foldMetadata(value).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -331,9 +369,11 @@ function isTitleWord(
   return false;
 }
 function normalizeLanguageText(value: string) {
-  return value
-    .normalize("NFKC")
-    .replace(/[\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, "")
+  return normalizeSmallCaps(
+    value
+      .normalize("NFKC")
+      .replace(/[\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, ""),
+  )
     .replace(/【/g, "[")
     .replace(/】/g, "]");
 }
@@ -506,10 +546,15 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
         languageWordsInSubtitle.length !== 1 ||
         subtitleTokens.some((token) =>
           ["by", "translated", "translation"].includes(token.lower),
+        ) ||
+        subtitleTokens.some(
+          (token) =>
+            !languageMetadataWord(token.raw) && GROUP_WORDS.has(token.lower),
         )
       )
         return true;
       const languageIndex = subtitleTokens.indexOf(languageWordsInSubtitle[0]);
+      const languageLower = languageWordsInSubtitle[0].lower;
       let englishTitle = false;
       if (subtitleTokens.length === 2) {
         const other = subtitleTokens[languageIndex === 0 ? 1 : 0];
@@ -519,10 +564,11 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
           englishTitle = plainSubtitleWord(subtitleTokens[1]);
         } else if (languageIndex === subtitleTokens.length - 1) {
           const previous = subtitleTokens[languageIndex - 1];
-          englishTitle = [
-            "in", "from", "of", "at", "on", "for", "to", "under", "over",
-            "about",
-          ].includes(previous.lower);
+          englishTitle = ["in", "from"].includes(previous.lower)
+            ? COUNTRY_NAMES.has(languageLower)
+            : [
+                "of", "at", "on", "for", "to", "under", "over", "about",
+              ].includes(previous.lower);
         } else {
           const previous = subtitleTokens[languageIndex - 1];
           const next = subtitleTokens[languageIndex + 1];
@@ -899,7 +945,7 @@ function specialSubtitleRejected(subtitle: string) {
   if (!spaced) return false;
   if (/\b(?:omakes?|bonus(?:es)?)\b/i.test(spaced)) return true;
   if (
-    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art\s+books?|one[\s._-]*shots?|databooks?|fanbooks?)\b/i.test(
+    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art\s+books?|one[\s._-]*shots?|databooks?|fanbooks?|illustrations?|gaidens?|prologues?|epilogues?|interludes?|afterwords?|omnibuses?|variants?)\b/i.test(
       spaced,
     )
   )

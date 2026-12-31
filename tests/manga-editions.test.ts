@@ -267,6 +267,9 @@ test("whole edition rejects extra language tags and paths", () => {
     "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
     "[Française] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Italienne] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Melayu] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Català] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ꜱᴘᴀɴɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -342,17 +345,20 @@ test("whole edition rejects extra language tags and paths", () => {
       prefix,
     );
   }
-  assert.equal(
-    wholeMangaEdition(finished, {
-      provider: "nyaa",
-      name: "Whole Ledger Master Edition v01-v03 (Complete) (Art Book)",
-      infoHash: "a".repeat(40),
-      seeds: 5,
-      language: "en",
-      files: editionFiles,
-    }),
-    undefined,
-  );
+  for (const marker of ["Art Book", "Art-Book", "Extras", "Special"]) {
+    assert.equal(
+      wholeMangaEdition(finished, {
+        provider: "nyaa",
+        name: `Whole Ledger Master Edition v01-v03 (Complete) (${marker})`,
+        infoHash: "a".repeat(40),
+        seeds: 5,
+        language: "en",
+        files: editionFiles,
+      }),
+      undefined,
+      marker,
+    );
+  }
   for (const suffix of [
     "(Bonus1)",
     "(SP1)",
@@ -456,6 +462,9 @@ test("dash special and partial chapter tails are rejected", () => {
     "Bonus Chapter",
     "Bonus Chapter - The Sun",
     "Omake - The Sun",
+    "Gaiden - The Sun",
+    "Illustration Book",
+    "Prologue Chapter",
     "Side Story - The Sun",
     "Omake",
     "Split",
@@ -542,6 +551,8 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - The Sun - fr.cbz",
     "Kagurabachi 121 (2026) - The Sun - jp.cbz",
     "Kagurabachi 121 (2026) - The Sun - de.cbz",
+    "Kagurabachi 121 (2026) - The Sun in Spanish.cbz",
+    "Kagurabachi 121 (2026) - Spanish Rillant.cbz",
     "Kagurabachi 121 (2026) – Non–English.cbz",
     "Kagurabachi 121 (2026) Non–English.cbz",
     "Kagurabachi 121 (2026) Non—English.cbz",
@@ -551,6 +562,9 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
     "Kagurabachi 121 (2026) [Française].cbz",
     "Kagurabachi 121 (2026) [Italienne].cbz",
+    "Kagurabachi 121 (2026) [Melayu].cbz",
+    "Kagurabachi 121 (2026) [Català].cbz",
+    "Kagurabachi 121 (2026) [ꜱᴘᴀɴɪꜱʜ].cbz",
     "Kagurabachi 121 (2026) [Čeština].cbz",
     "Kagurabachi 121 (2026) [Română].cbz",
     "Kagurabachi 121 (2026) [Srpski].cbz",
