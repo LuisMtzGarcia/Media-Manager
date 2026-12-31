@@ -519,7 +519,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   }
   const refresh = async (message: string, scan = false) => {
     await db.query(
-      "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
+      "update searches set phase=$2,due=now(),changed=now(),revision=revision+1,summary=$3,expires=case when expires<=clock_timestamp() then clock_timestamp()+interval '30 days' else expires end where request=$1",
       [request, scan ? "searching" : "transferring", message],
     );
     await journal(db, request, "REVIEW", message);

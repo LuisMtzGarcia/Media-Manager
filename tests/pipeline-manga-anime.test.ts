@@ -1086,12 +1086,13 @@ class MemoryDB {
       const title = String(p[0]);
       const season = Number(p[1]);
       const units = (p[2] as number[]).map(Number);
+      const allowGenerated = Boolean(p[3]);
       const sourced = (id: string, hash: string | null) =>
         !!hash && this.sources.some((source) => source.asset === id && source.hash === hash);
       const ready = units.every((unit) => {
         const asset = this.asset(title, season, unit);
         if (!asset || asset.state !== "available") return false;
-        if (sourced(asset.id, asset.hash)) return true;
+        if (allowGenerated || sourced(asset.id, asset.hash)) return true;
         if (!asset.covered_by) return false;
         const parent = this.assetById(asset.covered_by);
         return (
