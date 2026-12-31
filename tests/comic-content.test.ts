@@ -4602,3 +4602,88 @@ test("flat root release range must cover requested units and ComicInfo issue", a
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /wrong issue|missing issues/);
 });
+
+test("flat root release issue number must match requested unit", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const releaseName of [
+    "Batman #2 (2016)",
+    "Batman 002 (2016)",
+    "Batman Issue 2 (2016)",
+  ]) {
+    const report = await inspectComicContent(zip(pages("p", 22)), batman, {
+      units: [1],
+      releaseName,
+    });
+    assert.equal(report.ok, false, releaseName);
+    assert.match(report.reason ?? "", /wrong issue/);
+  }
+});
+
+test("flat root release volume two is not issue one", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(zip(pages("p", 22)), batman, {
+    units: [1],
+    releaseName: "Batman Vol. 2 (2017)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});
+
+test("verified volume range archive covers its volumes", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman Vol. 1-3 (2016).cbz": zip(pages("p", 360)),
+    }),
+    batman,
+    {
+      units: Array.from({ length: 12 }, (_, index) => index + 1),
+      releaseName: "Batman Vol. 1-3 (2016)",
+    },
+  );
+  assert.equal(report.ok, true, report.reason);
+  assert.equal(report.mode, "edition");
+  assert.deepEqual(report.volumes, [1, 2, 3]);
+});
+
+test("variant cover duplicate does not make issue copy ambiguous", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman #1.cbz": zip(pages("a", 4)),
+      "Batman #1 (Cover B).cbz": zip(pages("b", 4)),
+    }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+  assert.deepEqual(report.issues, [1]);
+});

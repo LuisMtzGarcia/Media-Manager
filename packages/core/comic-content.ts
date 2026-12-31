@@ -856,6 +856,11 @@ function isExtraName(name: string) {
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
+function isVariantCoverName(name: string) {
+  const leaf = leafSegment(name);
+  return stripVariantCoverMetadata(leaf) !== leaf;
+}
+
 function titleSeriesKeys(title: Title) {
   return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
 }
@@ -2089,6 +2094,25 @@ export async function inspectComicContent(
           );
           if (releaseYear.score === 0)
             return reject("wrong issue", "single");
+          const releaseRemainder = seriesIssueRemainder(
+            title,
+            options.releaseName,
+          );
+          const releaseIssue = releaseRemainder.matched
+            ? parseIssueFromText(
+                replaceFormatBrackets(releaseRemainder.remainder).trim(),
+              )
+            : undefined;
+          if (
+            releaseIssue !== undefined &&
+            releaseIssue !== wanted[0]
+          )
+            return reject("wrong issue", "single");
+          if (releaseIssue === undefined) {
+            const releaseVolume = collectedVolumeNumber(options.releaseName);
+            if (releaseVolume !== undefined && releaseVolume >= 2)
+              return reject("wrong issue", "single");
+          }
         }
         if (info) {
           const rank = issueCandidateRank(title, "", wanted[0]!, info);
@@ -2239,17 +2263,24 @@ export async function inspectComicContent(
       }
       if (!editionNumber) {
         const leafVolume = leafVolumeNumber(candidate.path);
+        const leafRange = leafVolumeRange(candidate.path);
         const declaredRange = declaredRanges(options.releaseName).volumeRange;
         const declaredSingle = declaredVolumeNumber(options.releaseName);
         if (declaredRange) {
-          const present = leafVolume ?? declaredRange[0];
-          const missing: number[] = [];
-          for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
-            if (volume !== present) missing.push(volume);
-          if (missing.length)
-            return reject("missing volume " + missing.join(", "), "edition");
-          if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
-            return reject("missing volume 2", "edition");
+          const covered =
+            !!leafRange &&
+            leafRange[0] <= declaredRange[0] &&
+            leafRange[1] >= declaredRange[1];
+          if (!covered) {
+            const present = leafVolume ?? declaredRange[0];
+            const missing: number[] = [];
+            for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
+              if (volume !== present) missing.push(volume);
+            if (missing.length)
+              return reject("missing volume " + missing.join(", "), "edition");
+            if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
+              return reject("missing volume 2", "edition");
+          }
         }
         const tpbRelease =
           !!options.releaseName &&
@@ -2287,6 +2318,20 @@ export async function inspectComicContent(
           "issues",
         );
     }
+    const coveredRange = candidate.path
+      ? leafVolumeRange(candidate.path)
+      : undefined;
+    const declaredVolumeRange = declaredRanges(options.releaseName).volumeRange;
+    const rangeVolumes =
+      coveredRange &&
+      (!declaredVolumeRange ||
+        (coveredRange[0] <= declaredVolumeRange[0] &&
+          coveredRange[1] >= declaredVolumeRange[1]))
+        ? Array.from(
+            { length: coveredRange[1] - coveredRange[0] + 1 },
+            (_, index) => coveredRange[0] + index,
+          )
+        : undefined;
     const minimum = COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
     if (candidate.pages < minimum) return reject("tiny page count", "edition");
     return {
@@ -2296,7 +2341,7 @@ export async function inspectComicContent(
       issues: wanted,
       pages: candidate.pages,
       candidates: [{ unit: 1, path: candidate.path, pages: candidate.pages }],
-      volumes: [1],
+      volumes: rangeVolumes ?? [1],
     };
   }
 
@@ -2456,8 +2501,24 @@ export async function inspectComicContent(
         pool = pool.filter((item) => item.yearScore === bestYear);
         if (new Set(pool.map((item) => item.key)).size > 1)
           return reject("ambiguous series for issue " + unit, "issues");
-        if (pool.length > 1 && bestYear < 2)
-          return reject("ambiguous issue copy for issue " + unit, "issues");
+        if (pool.length > 1 && bestYear < 2) {
+          const nonVariants = pool.filter(
+            (item) => !isVariantCoverName(item.entry.path),
+          );
+          if (nonVariants.length === 1) {
+            pool = nonVariants;
+          } else if (nonVariants.length === 0) {
+            pool = [
+              [...pool].sort((left, right) =>
+                left.entry.path.localeCompare(right.entry.path, "en", {
+                  numeric: true,
+                }),
+              )[0]!,
+            ];
+          } else {
+            return reject("ambiguous issue copy for issue " + unit, "issues");
+          }
+        }
         let candidatesPool = pool.map((item) => item.entry);
         const explicit = candidatesPool.filter((entry) =>
           EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)) ||
