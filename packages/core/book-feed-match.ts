@@ -55,6 +55,20 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "japonaise japonaises russe russes chinois chinoise chinoises " +
     "coreen coreenne coreens coreennes vietnamien vietnamienne vietnamiens vietnamiennes " +
     "turc turque turques polonais polonaise polonaises " +
+    "latinoamerica latinoamericana latinoamericano latinoamericanos latinoamericanas " +
+    "franzosisch franzosische franzosischer franzosisches franzosischen " +
+    "japanisch japanische japanischer japanisches japanischen " +
+    "chinesisch chinesische chinesischer chinesisches chinesischen " +
+    "koreanisch koreanische koreanischer koreanisches koreanischen " +
+    "russisch russische russischer russisches russischen " +
+    "polnisch polnische polnischer polnisches polnischen " +
+    "turkisch turkische turkischer turkisches turkischen " +
+    "portugiesisch portugiesische portugiesischer portugiesisches portugiesischen " +
+    "giapponese giapponesi russo russa russi russe cinese cinesi " +
+    "olandese olandesi svedese svedesi norvegese norvegesi danese danesi finlandese finlandesi " +
+    "polacco polacca polacchi polacche greco greca greci greche ebraico ebraica arabo araba " +
+    "persiano persiana indiano indiana ceco ceca ungherese ungheresi rumeno rumena " +
+    "bulgaro bulgara croato croata serbo serba ucraino ucraina " +
     "vostfr vostf vosta vost " +
     "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
     "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
@@ -941,17 +955,35 @@ export function fileChapter(t: Title, file: string) {
       joined = normalize(joined + " " + tokens[i]);
       if (!joined || !alias.startsWith(joined)) break;
       if (joined !== alias) continue;
-      const next = tokens[i + 1];
+      let markerIndex = i + 1;
+      while (markerIndex < tokens.length) {
+        const value = tokens[markerIndex]
+          .replace(/^[()[\]{}]+|[()[\]{}]+$/g, "")
+          .replace(/[.,;:]+$/g, "");
+        if (
+          !value ||
+          /^[-\u2013\u2014:]+$/.test(value) ||
+          /^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by|digital|scan|scanlation)$/i.test(
+            value,
+          ) ||
+          /^\d{4}$/.test(value)
+        ) {
+          markerIndex++;
+          continue;
+        }
+        break;
+      }
+      const next = tokens[markerIndex];
       if (!next || /^v(?:ol(?:ume)?)?\.?\s*\d/i.test(next)) return undefined;
       if (/^v(?:ol(?:ume)?)?\.?$/i.test(next)) return undefined;
       let unit: number | undefined;
-      let end = i + 2;
+      let end = markerIndex + 1;
       const marker = next.match(/^(?:c|ch|chap|chaps|chapter|chapters)\.?\s*(\d+)$/i);
       if (marker) {
         unit = Number(marker[1]);
-      } else if (/^(?:c|ch|chap|chaps|chapter|chapters)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
-        unit = Number(tokens[i + 2]);
-        end = i + 3;
+      } else if (/^(?:c|ch|chap|chaps|chapter|chapters)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[markerIndex + 1] ?? "")) {
+        unit = Number(tokens[markerIndex + 1]);
+        end = markerIndex + 2;
       } else {
         const bare = next.match(/^#?(\d{1,5})$/);
         if (!bare || /^(?:19|20)\d{2}$/.test(bare[1])) return undefined;
@@ -1127,21 +1159,31 @@ function specialMarkerCore(spaced: string) {
   return false;
 }
 export function stripTrailingRevision(text: string) {
-  const match = text.match(/\s+v\d+\.?\s*$/i);
+  const match = text.match(/\s+(\(v\d+\)|\[v\d+\]|v\d+\.?)\s*$/i);
   if (!match || match.index === undefined) return text;
+  const token = match[1] ?? "";
   const before = text.slice(0, match.index);
-  const tags = [...before.matchAll(/\(([^)]*)\)/g)].map((item) =>
-    (item[1] ?? "").trim(),
+  if (/^[\(\[]/.test(token)) return before;
+  const tags = [...before.matchAll(/\(([^)]*)\)|\[([^\]]*)\]/g)].map((item) =>
+    (item[1] ?? item[2] ?? "").trim(),
   );
   if (tags.length > 0) return before;
   return text;
 }
 function trimRevisionTail(tokens: readonly string[]) {
   const last = tokens.at(-1)?.replace(/\.+$/g, "");
-  if (!last || !/^v\d+$/i.test(last)) return tokens;
+  if (!last) return tokens;
+  const wrapped = last.match(/^[\(\[]\s*v\d+\s*[\)\]]$/i);
+  const bare = /^v\d+$/i.test(last);
+  if (!wrapped && !bare) return tokens;
   const earlier = tokens.slice(0, -1);
+  if (wrapped) return earlier;
   const tags = earlier
-    .map((token) => token.match(/^\(([^)]*)\)$/)?.[1]?.trim())
+    .map(
+      (token) =>
+        token.match(/^\(([^)]*)\)$/)?.[1]?.trim() ??
+        token.match(/^\[([^\]]*)\]$/)?.[1]?.trim(),
+    )
     .filter((tag): tag is string => !!tag);
   if (tags.length > 0) return earlier;
   return tokens;

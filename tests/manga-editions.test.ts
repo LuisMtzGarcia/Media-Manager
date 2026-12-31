@@ -266,6 +266,9 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
     "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latinoamérica] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Französisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Giapponese] Whole Ledger Master Edition v01-v03 (Complete)",
     "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -466,6 +469,39 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
     const [verdict] = decide(target, [hit]);
     assert.equal(bookOffer(target, hit, verdict), undefined, file);
   }
+});
+
+test("mixed pack dash-separated scan-group chapter remains offerable", () => {
+  const title: Title = {
+    id: "manga:kagura-mixed-group",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const packName = "Kagurabachi v08-09 + 120-122 (2026) (Digital) (Rillant)";
+  const file = "[TitanScans] Kagurabachi - Chapter 121 [English].cbz";
+  const plainFile = "Kagurabachi - Chapter 121 [English].cbz";
+  assert.equal(nyaaMixedPack(packName, title), true);
+  assert.equal(fileChapter(title, file), 121);
+  assert.equal(fileChapter(title, plainFile), 121);
+  assert.equal(packChapters(title, [file]).get(121)?.[0], file);
+  const hit: Hit = {
+    provider: "nyaa",
+    ref: "/view/9918",
+    name: packName,
+    infoHash: "1".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: [file, "Kagurabachi v09.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  const [verdict] = decide(target, [hit]);
+  const offer = bookOffer(target, hit, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 121);
 });
 
 test("scan-group tagged chapter files remain offerable", () => {
@@ -759,6 +795,14 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) [Chichewa].cbz",
     "Kagurabachi 121 (2026) [Oromo].cbz",
     "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Latinoamérica].cbz",
+    "Kagurabachi 121 (2026) [Französisch].cbz",
+    "Kagurabachi 121 (2026) [Giapponese].cbz",
+    "Kagurabachi 121 (2026) [Japanisch].cbz",
+    "Kagurabachi 121 (2026) [Chinesisch].cbz",
+    "Kagurabachi 121 (2026) [Russisch].cbz",
+    "Kagurabachi 121 (2026) [Polnisch].cbz",
+    "Kagurabachi 121 (2026) [Türkisch].cbz",
     "Kagurabachi 121 (2026) [Version Russe].cbz",
     "Kagurabachi 121 (2026) [Version Chinoise].cbz",
     "Kagurabachi 121 (2026) [Version Coréen].cbz",
@@ -924,6 +968,9 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
     "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
+    "[Rillant] Kagurabachi 121 [English] v2.cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) (v2).cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) [v2].cbz",
     "Kagurabachi 121 (2026) v2.cbz",
     "Kagurabachi - Chap. 121 [English].cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",

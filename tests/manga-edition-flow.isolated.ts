@@ -1662,7 +1662,7 @@ test("isolated scan-group tagged anthology pack file auto-starts in series-colle
       title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 23 2026",
       hash,
       seeds: 5,
-      files: ["[Rillant] Kagurabachi 121 [English].cbz (7.1 MiB)"],
+      files: ["[Rillant] Kagurabachi 121 [English] v2.cbz (7.1 MiB)"],
     },
   ];
   const transfers: Job[] = [];
@@ -1694,7 +1694,7 @@ test("isolated scan-group tagged anthology pack file auto-starts in series-colle
   const plan = transfers[0].rule;
   assert.ok(isBookPlan(plan));
   assert.equal(plan.unit, 121);
-  assert.equal(plan.file, "[Rillant] Kagurabachi 121 [English].cbz");
+  assert.equal(plan.file, "[Rillant] Kagurabachi 121 [English] v2.cbz");
   assert.equal(plan.infoHash, hash);
   assert.deepEqual(plan.coverage, [121]);
   assert.equal(plan.complete, true);
@@ -2524,6 +2524,14 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) [Chichewa].cbz",
     "Kagurabachi 121 (2026) [Oromo].cbz",
     "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Latinoamérica].cbz",
+    "Kagurabachi 121 (2026) [Französisch].cbz",
+    "Kagurabachi 121 (2026) [Giapponese].cbz",
+    "Kagurabachi 121 (2026) [Japanisch].cbz",
+    "Kagurabachi 121 (2026) [Chinesisch].cbz",
+    "Kagurabachi 121 (2026) [Russisch].cbz",
+    "Kagurabachi 121 (2026) [Polnisch].cbz",
+    "Kagurabachi 121 (2026) [Türkisch].cbz",
     "Kagurabachi 121 (2026) [Version Russe].cbz",
     "Kagurabachi 121 (2026) [Version Chinoise].cbz",
     "Kagurabachi 121 (2026) [Version Coréen].cbz",
@@ -2603,6 +2611,9 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
     "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latinoamérica] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Französisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Giapponese] Whole Ledger Master Edition v01-v03 (Complete)",
     "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -2739,6 +2750,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
     "[Rillant] Kagurabachi 121 [English].cbz",
+    "[Rillant] Kagurabachi 121 [English] v2.cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) (v2).cbz",
+    "Kagurabachi - Chapter 121 [English].cbz",
+    "[TitanScans] Kagurabachi - Chapter 121 [English].cbz",
     "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
     "Kagurabachi 121 (2026) v2.cbz",
     "Kagurabachi - Chap. 121 [English].cbz",
