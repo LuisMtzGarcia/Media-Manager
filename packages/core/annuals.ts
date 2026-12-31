@@ -1,3 +1,5 @@
+import { lstat, unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { Client, type PoolClient } from "pg";
 import { annualBookPath, repackAnnualBook } from "./books";
 import { normalize, type Title, titleBookStatus } from "./catalog";
@@ -211,10 +213,34 @@ async function withAnnualOperationLock<T>(
   return await withAnnualSeriesLock(parentTitle, async () => {
     const lockClient = new Client(dedicatedClientConfig(state));
     const key = "book_annuals_sync:" + parentTitle;
+    let lockError: Error | undefined;
+    let rejectLock: (error: Error) => void = () => {};
+    const lockLost = new Promise<never>((_, reject) => {
+      rejectLock = reject;
+    });
+    // Mark the rejection handled even if connect fails before the race starts.
+    lockLost.catch(() => undefined);
+    lockClient.on("error", (error: unknown) => {
+      if (!lockError)
+        lockError =
+          error instanceof Error ? error : new Error(String(error ?? "ANNUAL_LOCK_LOST"));
+      rejectLock(Error("ANNUAL_LOCK_LOST"));
+    });
     try {
-      await lockClient.connect();
-      await lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [key]);
-      return await fn();
+      await Promise.race([
+        lockClient
+          .connect()
+          .then(() =>
+            lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [key]),
+          ),
+        lockLost,
+      ]);
+      return await Promise.race([fn(), lockLost]);
+    } catch (error) {
+      if (lockError || (error instanceof Error && error.message === "ANNUAL_LOCK_LOST"))
+        throw Error("ANNUAL_LOCK_LOST");
+      if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message)) throw error;
+      throw Error("ANNUAL_LOCK_LOST");
     } finally {
       await lockClient
         .query("select pg_advisory_unlock(hashtextextended($1,0))", [key])
@@ -589,6 +615,41 @@ function computeSortKeys(annuals: AnnualRecord[]) {
   return keys;
 }
 
+function validateRankKeyOrder(group: AnnualRecord[]) {
+  if (group.length <= 1) return;
+  const explicitValues = new Set<number>();
+  const effectiveRanks = new Map<string, number>();
+  for (const annual of group) {
+    if (annual.orderRank === null || annual.orderRank === undefined) continue;
+    if (!positiveInt(annual.orderRank) || explicitValues.has(annual.orderRank))
+      throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+    explicitValues.add(annual.orderRank);
+    effectiveRanks.set(annual.id, annual.orderRank);
+  }
+  const nullRanked = group.filter(
+    (annual) => annual.orderRank === null || annual.orderRank === undefined,
+  );
+  if (nullRanked.length > 1) throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+  if (nullRanked.length === 1) {
+    let candidate = 1;
+    while (explicitValues.has(candidate)) candidate++;
+    effectiveRanks.set((nullRanked[0] as AnnualRecord).id, candidate);
+  }
+  const ordered = [...group].sort(
+    (left, right) =>
+      (effectiveRanks.get(left.id) as number) - (effectiveRanks.get(right.id) as number) ||
+      left.id.localeCompare(right.id),
+  );
+  for (let index = 1; index < ordered.length; index++) {
+    const previous = ordered[index - 1] as AnnualRecord;
+    const current = ordered[index] as AnnualRecord;
+    const previousKey = previous.sortKey ?? previous.placementKey ?? null;
+    const currentKey = current.sortKey ?? current.placementKey ?? null;
+    if (previousKey === null || currentKey === null || previousKey >= currentKey)
+      throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+  }
+}
+
 async function allocateTargetKey(db: Db, parentTitle: string, targetId: string) {
   const annuals = await seriesAnnuals(db, parentTitle, true);
   const keys = computeSortKeys(annuals);
@@ -800,27 +861,39 @@ export async function placeAnnual(
         throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
       const currentKey = record.sortKey;
       const all = await seriesAnnuals(db, found.parent_title, true);
-      const siblings = all.filter((annual) => {
-        if (annual.id === id || annual.state !== "active" || annual.sortKey === null)
-          return false;
-        return (
-          normalizeAnnualAnchor({
+      const siblings = all
+        .map((annual) => {
+          if (annual.id === id) return undefined;
+          const gap = normalizeAnnualAnchor({
             afterIssue: annual.afterIssue,
             beforeIssue: annual.beforeIssue,
-          }).gap === currentGap
-        );
-      });
-      if (siblings.some((annual) => annual.orderRank === null || !positiveInt(annual.orderRank)))
+          }).gap;
+          if (gap !== currentGap) return undefined;
+          if (annual.state === "active" && annual.sortKey !== null)
+            return { annual, key: annual.sortKey };
+          if (
+            annual.state !== "active" &&
+            annual.placementLocked === true &&
+            annual.placementKey !== null &&
+            annual.placementKey !== undefined
+          )
+            return { annual, key: annual.placementKey };
+          return undefined;
+        })
+        .filter((entry): entry is { annual: AnnualRecord; key: number } => !!entry);
+      if (
+        siblings.some(
+          (entry) => entry.annual.orderRank === null || !positiveInt(entry.annual.orderRank),
+        )
+      )
         throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
-      if (siblings.some((annual) => annual.orderRank === nextRank))
+      if (siblings.some((entry) => entry.annual.orderRank === nextRank))
         throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
       if (
         siblings.some(
-          (annual) =>
-            ((annual.orderRank as number) < nextRank &&
-              (annual.sortKey as number) > currentKey) ||
-            ((annual.orderRank as number) > nextRank &&
-              (annual.sortKey as number) < currentKey),
+          ({ annual, key }) =>
+            ((annual.orderRank as number) < nextRank && key > currentKey) ||
+            ((annual.orderRank as number) > nextRank && key < currentKey),
         )
       )
         throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
@@ -869,9 +942,31 @@ export async function setAnnualState(
     if (!current) throw Error("ANNUAL_NOT_FOUND");
     const record = mapRow(current);
     if (record.state === next) return record;
-    await seriesAnnuals(db, found.parent_title, true);
+    const all = await seriesAnnuals(db, found.parent_title, true);
     if (next === "active") {
       if (record.placementLocked === true && record.placementKey !== null && record.placementKey !== undefined) {
+        const gap = normalizeAnnualAnchor({
+          afterIssue: record.afterIssue,
+          beforeIssue: record.beforeIssue,
+        }).gap;
+        if (gap !== null) {
+          const group = all
+            .map((annual) =>
+              annual.id === id
+                ? { ...annual, state: "active" as const, sortKey: record.placementKey as number }
+                : annual,
+            )
+            .filter((annual) => {
+              if (annual.state !== "active" || annual.sortKey === null) return false;
+              return (
+                normalizeAnnualAnchor({
+                  afterIssue: annual.afterIssue,
+                  beforeIssue: annual.beforeIssue,
+                }).gap === gap
+              );
+            });
+          validateRankKeyOrder(group);
+        }
         await db.query(
           "update book_annuals set state='active',sort_key=$2,updated_at=now() where annual_id=$1",
           [id, record.placementKey],
@@ -1331,31 +1426,57 @@ export async function bindAnnual(
         [id],
       );
       if (stillActive.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+      let existedBefore = false;
+      if (typeof (storage as unknown as { dir?: unknown }).dir === "function") {
+        try {
+          const folder = await (
+            storage as unknown as { dir(parts: string[], create?: boolean): Promise<string> }
+          ).dir(destination.parts, false);
+          await lstat(join(folder, destination.name));
+          existedBefore = true;
+        } catch {
+          existedBefore = false;
+        }
+      }
       const published = await storage.publish(destination.parts, destination.name, book);
       if (published.length > 1024) throw Error("ANNUAL_INVALID");
-      bound = await state.tx(async (db) => {
-        await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-          ADVISORY_NAMESPACE + found.parent_title,
-        ]);
-        const row = (
-          await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
-        ).rows[0] as Row | undefined;
-        if (!row) throw Error("ANNUAL_NOT_FOUND");
-        const latest = mapRow(row);
-        if (latest.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-        if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
-        if (latest.fileHash !== null || latest.fileName !== null || latest.komgaBookId !== null) {
-          if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
-          return latest;
+      const discardJustPublished = async () => {
+        if (existedBefore) return;
+        try {
+          const written = await readBoundedFile(published);
+          if (digest(written) === hash) await unlink(published);
+        } catch {
+          // Best-effort cleanup of the managed CBZ just generated by this bind.
         }
-        await db.query(
-          "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,last_error=null,updated_at=now() where annual_id=$1",
-          [id, hash, published, inputLabel, latest.sortKey],
-        );
-        const updated = await readAnnual(db, id);
-        if (!updated) throw Error("ANNUAL_NOT_FOUND");
-        return updated;
-      });
+      };
+      try {
+        bound = await state.tx(async (db) => {
+          await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+            ADVISORY_NAMESPACE + found.parent_title,
+          ]);
+          const row = (
+            await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
+          ).rows[0] as Row | undefined;
+          if (!row) throw Error("ANNUAL_NOT_FOUND");
+          const latest = mapRow(row);
+          if (latest.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+          if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
+          if (latest.fileHash !== null || latest.fileName !== null || latest.komgaBookId !== null) {
+            if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+            return latest;
+          }
+          await db.query(
+            "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,last_error=null,updated_at=now() where annual_id=$1",
+            [id, hash, published, inputLabel, latest.sortKey],
+          );
+          const updated = await readAnnual(db, id);
+          if (!updated) throw Error("ANNUAL_NOT_FOUND");
+          return updated;
+        });
+      } catch (error) {
+        await discardJustPublished();
+        throw error;
+      }
     }
     const fresh = await state.pool.query("select state from book_annuals where annual_id=$1", [id]);
     if (fresh.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");

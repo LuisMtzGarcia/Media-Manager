@@ -115,6 +115,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
   missing = new Set<string>();
   createDelayMs = 0;
   latencyMs = 0;
+  onResolve?: () => Promise<void>;
 
   constructor(protected readonly prefix = "book:") {}
 
@@ -125,6 +126,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
   async resolveBookIds(_collection: string, filenames: string[]) {
     if (this.latencyMs > 0)
       await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
+    if (this.onResolve) await this.onResolve();
     const found = new Map<string, string>();
     for (const filename of filenames)
       if (!this.missing.has(filename)) found.set(filename, this.prefix + filename);
@@ -1231,6 +1233,7 @@ test("cancelling during paused bind prevents committing file facts", async () =>
       const publishGate = new Promise<void>((resolve) => {
         releasePublish = resolve;
       });
+      let publishedPath = "";
       const storage = {
         async intake(name: string) {
           const path = join(downloads, name);
@@ -1243,6 +1246,7 @@ test("cancelling during paused bind prevents committing file facts", async () =>
           await mkdir(folder, { recursive: true });
           const path = join(folder, name);
           await writeFile(path, bytes);
+          publishedPath = path;
           return path;
         },
       };
@@ -1259,9 +1263,142 @@ test("cancelling during paused bind prevents committing file facts", async () =>
       assert.equal(row?.fileHash, null);
       assert.equal(row?.fileName, null);
       assert.equal(row?.komgaBookId, null);
+      assert.ok(publishedPath.length > 0);
+      await assert.rejects(() => readFile(publishedPath), "managed orphan CBZ removed");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+test("terminated advisory-lock backend rejects sync cleanly without crashing process", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "lock-loss-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Lock Loss.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const komga = new FakeKomga();
+    komga.onResolve = async () => {
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+    };
+    await assert.rejects(
+      () => syncAnnualReadingState(state, komga, series.id),
+      /ANNUAL_LOCK_LOST/,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const alive = await state.pool.query("select 1 as ok");
+    assert.equal(alive.rows[0].ok, 1);
+    // A later sync still works because the dead lock client was cleaned up.
+    komga.onResolve = undefined;
+    const synced = await syncAnnualReadingState(state, komga, series.id);
+    assert.ok(["created", "unchanged"].includes(synced.readList?.action ?? ""));
+    assert.equal(komga.lists.length, 1);
+  });
+});
+
+test("cancelled reserved siblings block rank collisions and inconsistent null-rank reactivation", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "rank-a",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+      fileName: "Rank A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    await createAnnual(state, {
+      id: "rank-b",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 2,
+      source: "guide",
+      fileName: "Rank B.cbz",
+      fileHash: "b".repeat(64),
+    });
+    await setAnnualState(state, "rank-b", "cancelled");
+    await assert.rejects(
+      () => placeAnnual(state, "rank-a", { afterIssue: 12 }, { orderRank: 2 }),
+      /ANNUAL_AMBIGUOUS_PLACEMENT/,
+    );
+    const revivedB = await setAnnualState(state, "rank-b", "active");
+    assert.equal(revivedB.sortKey, 12.75);
+    const resolved = await resolveSeriesOrder(state, series.id);
+    assert.deepEqual(
+      resolved.annuals.map((slot) => slot.id),
+      ["rank-a", "rank-b"],
+    );
+
+    // Null-rank reactivation must not contradict explicit rank ordering.
+    const second: Title = {
+      id: "test-null-rank-order",
+      name: "Null Rank Order",
+      year: 2018,
+      kind: "comic",
+      aliases: [],
+    };
+    await seedSeries(state, second, [12, 13]);
+    await createAnnual(state, {
+      id: "nr-a",
+      parentTitle: second.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 2,
+      source: "guide",
+      fileName: "nr-a.cbz",
+      fileHash: "c".repeat(64),
+    });
+    const nrB = await createAnnual(state, {
+      id: "nr-b",
+      parentTitle: second.id,
+      annualNumber: 2,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "nr-b.cbz",
+      fileHash: "d".repeat(64),
+    });
+    assert.equal(nrB.sortKey, 12.25);
+    await setAnnualState(state, "nr-b", "cancelled");
+    const nrC = await createAnnual(state, {
+      id: "nr-c",
+      parentTitle: second.id,
+      annualNumber: 3,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+      fileName: "nr-c.cbz",
+      fileHash: "e".repeat(64),
+    });
+    assert.equal(nrC.sortKey, 12.125);
+    await assert.rejects(
+      () => setAnnualState(state, "nr-b", "active"),
+      /ANNUAL_AMBIGUOUS_PLACEMENT/,
+    );
+    assert.equal(
+      (await listAnnuals(state, second.id)).find((entry) => entry.id === "nr-b")?.state,
+      "cancelled",
+    );
   });
 });
 
