@@ -65,6 +65,7 @@ class MemoryState {
   readonly trustedSources = new Set<string>();
   readonly searchLog: { id: number; request: string; code: string; detail: string }[] = [];
   readonly searchAlerts: { request: string; body: string }[] = [];
+  readonly sharedBudget = new Map<string, number>();
   private nextLog = 0;
 
   readonly pool = {
@@ -264,6 +265,17 @@ class MemoryState {
     if (lower.startsWith("insert into search_alerts")) {
       this.searchAlerts.push({ request: String(p[0]), body: String(p[1]) });
       return this.ok([], 1);
+    }
+    if (lower.startsWith("select provider,used from discovery_shared_budget")) {
+      const hosts = Array.isArray(p[0]) ? p[0].map(String) : [];
+      return this.ok(
+        hosts
+          .filter((host) => this.sharedBudget.has(host))
+          .map((provider) => ({ provider, used: this.sharedBudget.get(provider) })),
+      );
+    }
+    if (lower.startsWith("select to_char(date_trunc('day', now()) + interval '1 day'")) {
+      return this.ok([{ at: "2027-01-01 00:00 UTC", seconds: 3600 }], 1);
     }
     if (
       lower.startsWith(
@@ -835,7 +847,11 @@ for (const code of ["QUALITY_REVIEW", "CHECKSUM"]) {
     assert.equal(step.state, "failed");
     assert.equal(step.error, code);
     assert.equal(state.searchAlerts.length, 1);
-    assert.match(state.searchAlerts[0].body, /held\. Evaluating alternatives/);
+    assert.match(
+      state.searchAlerts[0].body,
+      /rejected; not added to the Library\. Evaluating alternatives/,
+    );
+    assert.doesNotMatch(state.searchAlerts[0].body, /File held/);
     assert.ok(state.searchLog.some((entry) => entry.code === code));
     assert.ok(state.searchLog.some((entry) => entry.detail.includes("Evaluating alternatives")));
 
@@ -851,6 +867,102 @@ for (const code of ["QUALITY_REVIEW", "CHECKSUM"]) {
     assert.match(state.searches.get(request)?.summary ?? "", /Verified unit 1 queued for publication/);
   });
 }
+
+test("content rejection message does not claim the rejected file is held", async () => {
+  const topRule = movieGrant(
+    "Transformers 2007 2160p HDR10",
+    "top.mkv",
+    20 * 1024 ** 3,
+    "a".repeat(64),
+  );
+  const lowerRule = movieGrant(
+    "Transformers 2007 1080p WEB-DL",
+    "lower.mkv",
+    40 * 1024 ** 3,
+    "b".repeat(64),
+  );
+  const { state, request, searches, failNext } = setup([topRule, lowerRule], [], {
+    trusted: true,
+  });
+  failNext("CONTENT_WRONG_WORK");
+  await searches.run(request);
+  const logged = state.searchLog.find((entry) => entry.code === "CONTENT_WRONG_WORK");
+  assert.ok(logged);
+  assert.match(logged.detail, /contains another work/);
+  assert.match(logged.detail, /File rejected; not added to the Library\. Evaluating alternatives/);
+  assert.doesNotMatch(logged.detail, /File held/);
+});
+
+async function runBudgetSearch(details: string[], shared: Record<string, number> = {}) {
+  const state = new MemoryState();
+  const request = state.seedRequest("tmdb:1858", 1, 1, true);
+  const search = state.searches.get(request);
+  assert.ok(search);
+  search.attempt = 5;
+  for (const detail of details) {
+    state.searchLog.push({ id: 0, request, code: "QUERY", detail });
+  }
+  for (const [host, used] of Object.entries(shared)) state.sharedBudget.set(host, used);
+  const engine = new Searches(
+    state as unknown as State,
+    {
+      async transfer() {
+        return "pending";
+      },
+      async stop() {},
+    },
+    { collect: async () => ({ hits: [], notes: [] }) } as never,
+    async () => [],
+  );
+  await engine.run(request);
+  return { state, request, search };
+}
+
+test("BUDGET_SHARE summary describes this request's daily share, not the provider daily limit", async () => {
+  const { search } = await runBudgetSearch(["nyaa-rss · BLAME! · BUDGET_SHARE"]);
+  assert.equal(search.phase, "waiting");
+  assert.match(
+    search.summary,
+    /Limited search: this request's daily share of Nyaa searches is reserved for other work\./,
+  );
+  assert.doesNotMatch(search.summary, /daily Nyaa search limit reached/);
+});
+
+test("per-request quota recorded as BUDGET stays a share while shared usage is below daily budget", async () => {
+  const { search } = await runBudgetSearch(["nyaa-rss · BLAME! · BUDGET"], { nyaa: 59 });
+  assert.equal(search.phase, "waiting");
+  assert.match(
+    search.summary,
+    /Limited search: this request's daily share of Nyaa searches is reserved for other work\./,
+  );
+  assert.doesNotMatch(search.summary, /daily Nyaa search limit reached/);
+});
+
+test("mixed provider budgets keep daily and per-request share exhaustion distinct", async () => {
+  const { search } = await runBudgetSearch(
+    [
+      "prowlarr · Transformers 2007 · BUDGET",
+      "getcomics · Y: The Last Man · BUDGET_SHARE",
+    ],
+    { prowlarr: 30 },
+  );
+  assert.equal(search.phase, "waiting");
+  assert.match(search.summary, /Limited search: daily Prowlarr search limit reached\./);
+  assert.match(
+    search.summary,
+    /This request's daily share of GetComics searches is reserved for other work\./,
+  );
+  assert.doesNotMatch(search.summary, /daily Prowlarr and GetComics/);
+  assert.doesNotMatch(search.summary, /daily GetComics/);
+});
+
+test("provider-wide BUDGET at the shared daily limit keeps the reset message", async () => {
+  const { search } = await runBudgetSearch(["nyaa-rss · BLAME! · BUDGET"], { nyaa: 90 });
+  assert.equal(search.phase, "waiting");
+  assert.match(search.summary, /Limited search: daily Nyaa search limit reached\./);
+  assert.match(search.summary, /Will try again at 2027-01-01 00:00 UTC when the limit resets\./);
+  assert.doesNotMatch(search.summary, /this request's daily share/i);
+});
 
 test("explicit rejection of the preferred movie release allows the next approved candidate", async () => {
   const topRule = movieGrant("Transformers 2007 2160p HDR10", "top.mkv", 20 * 1024 ** 3, "a".repeat(64));

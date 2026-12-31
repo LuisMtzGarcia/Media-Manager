@@ -1,6 +1,12 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
-import { Discovery, failure, isMangaAnthology, mangaAnthologyGapEligible } from "./discovery";
+import {
+  Discovery,
+  discoveryDailyBudget,
+  failure,
+  isMangaAnthology,
+  mangaAnthologyGapEligible,
+} from "./discovery";
 import {
   collectMangaEvidence,
   type Hit,
@@ -106,6 +112,39 @@ function discoveryLimitCodes(details: string[]) {
         ),
     );
   return [...new Set(limits)];
+}
+function budgetProviderName(label: string) {
+  const lower = label.toLowerCase();
+  if (lower.startsWith("getcomics")) return "GetComics";
+  if (lower.startsWith("nyaa")) return "Nyaa";
+  if (lower.startsWith("prowlarr")) return "Prowlarr";
+  if (lower.startsWith("archive")) return "Archive";
+  if (lower.startsWith("web")) return "Web search";
+  return "search";
+}
+function budgetHost(label: string) {
+  const lower = label.trim().toLowerCase();
+  if (!lower) return "search";
+  if (lower.startsWith("nyaa")) return "nyaa";
+  if (lower.startsWith("getcomics")) return "getcomics";
+  if (lower.startsWith("prowlarr")) return "prowlarr";
+  if (lower.startsWith("archive")) return "archive";
+  if (lower.startsWith("web")) return "web";
+  return lower.split("-")[0] || "search";
+}
+function budgetEntries(details: string[]) {
+  const entries: Array<{ provider: string; host: string; code: "BUDGET" | "BUDGET_SHARE" }> = [];
+  for (const detail of details) {
+    const match = detail.match(/(?:^| · )(BUDGET(?:_SHARE)?)$/);
+    if (!match) continue;
+    const label = detail.split(" · ")[0] ?? "";
+    entries.push({
+      provider: budgetProviderName(label),
+      host: budgetHost(label),
+      code: match[1] as "BUDGET" | "BUDGET_SHARE",
+    });
+  }
+  return entries;
 }
 function sameUnits(a: number[], b: number[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
@@ -1275,6 +1314,94 @@ export class Searches {
       "."
     );
   }
+  private async budgetSummary(s: Search, details: string[]) {
+    const entries = budgetEntries(details);
+    if (!entries.length) return undefined;
+    const groups = new Map<string, { provider: string; host: string; budget: boolean; share: boolean }>();
+    for (const entry of entries) {
+      const group = groups.get(entry.provider) ?? {
+        provider: entry.provider,
+        host: entry.host,
+        budget: false,
+        share: false,
+      };
+      if (entry.code === "BUDGET") group.budget = true;
+      else group.share = true;
+      groups.set(entry.provider, group);
+    }
+    const dailyHosts = [
+      ...new Set(
+        [...groups.values()].filter((group) => group.budget).map((group) => group.host),
+      ),
+    ];
+    const sharedUsed = new Map<string, number>();
+    if (dailyHosts.length) {
+      try {
+        const rows = (
+          await this.state.pool.query(
+            "select provider,used from discovery_shared_budget where day=current_date and provider = any($1::text[])",
+            [dailyHosts],
+          )
+        ).rows as { provider?: unknown; used?: unknown }[];
+        for (const row of rows) {
+          if (typeof row.provider !== "string") continue;
+          const used = Number(row.used);
+          if (Number.isFinite(used)) sharedUsed.set(row.provider, used);
+        }
+      } catch {
+        // Fall back to recorded detail codes when shared usage cannot be read.
+      }
+    }
+    const dailyProviders: string[] = [];
+    const shareProviders: string[] = [];
+    for (const group of groups.values()) {
+      const used = sharedUsed.get(group.host);
+      // A per-request quota can be recorded as BUDGET when the request hits its
+      // hard cap before the provider total does. Shared usage below the daily
+      // budget proves the provider limit was not reached.
+      const providerWide =
+        group.budget && (used === undefined || used >= discoveryDailyBudget(group.host));
+      if (providerWide) dailyProviders.push(group.provider);
+      else if (group.share || group.budget) shareProviders.push(group.provider);
+    }
+    if (!dailyProviders.length && shareProviders.length) {
+      return {
+        text:
+          "Limited search: this request's daily share of " +
+          shareProviders.join(" and ") +
+          " searches is reserved for other work. Will try again shortly. See /history " +
+          s.request.slice(0, 8) +
+          ".",
+        delay: 60,
+      };
+    }
+    if (!dailyProviders.length) return undefined;
+    const reset = (
+      await this.state.pool.query(
+        "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
+      )
+    ).rows[0] as { at?: string; seconds?: number } | undefined;
+    const at = reset?.at ?? "00:00";
+    const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
+    const shareText = shareProviders.length
+      ? " This request's daily share of " +
+        shareProviders.join(" and ") +
+        " searches is reserved for other work."
+      : "";
+    return {
+      text:
+        "Limited search: daily " +
+        dailyProviders.join(" and ") +
+        " search limit reached." +
+        shareText +
+        " Will try again at " +
+        at +
+        " when the limit resets. See /history " +
+        s.request.slice(0, 8) +
+        ".",
+      delay,
+    };
+  }
   private async choose(s: Search, entries: Grant[], recentNotes: string[] = []) {
     let choices = (
       await this.state.pool.query(
@@ -1341,52 +1468,9 @@ export class Searches {
       const details = [...result.rows.map((row) => String(row.detail)), ...recentNotes];
       const uniqueLimits = discoveryLimitCodes(details);
       const effectiveLimits = uniqueLimits.filter((code) => !BENIGN_DISCOVERY_LIMITS.has(code));
-      const providerName = (label: string) => {
-        const lower = label.toLowerCase();
-        if (lower.startsWith("getcomics")) return "GetComics";
-        if (lower.startsWith("nyaa")) return "Nyaa";
-        if (lower.startsWith("prowlarr")) return "Prowlarr";
-        if (lower.startsWith("archive")) return "Archive";
-        if (lower.startsWith("web")) return "Web search";
-        return "search";
-      };
       if (uniqueLimits.includes("BUDGET") || uniqueLimits.includes("BUDGET_SHARE")) {
-        const budgetProviders = [
-          ...new Set(
-            details
-              .filter((detail) => /(?:^| · )BUDGET(?:_SHARE)?$/.test(detail))
-              .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
-          ),
-        ];
-        const providerLabel =
-          budgetProviders.length > 0
-            ? budgetProviders.join(" and ")
-            : s.data.kind === "comic"
-              ? "GetComics"
-              : s.data.kind === "manga" || s.data.kind.startsWith("anime")
-                ? "Nyaa"
-                : "search";
-        if (uniqueLimits.includes("BUDGET_SHARE") && !uniqueLimits.includes("BUDGET")) {
-          return this.set(
-            s,
-            "waiting",
-            `Limited search: ${providerLabel} search budget is reserved for other work. Will try again shortly. See /history ${s.request.slice(0, 8)}.`,
-            60,
-          );
-        }
-        const reset = (
-          await this.state.pool.query(
-            "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
-          )
-        ).rows[0] as { at?: string; seconds?: number } | undefined;
-        const at = reset?.at ?? "00:00";
-        const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
-        return this.set(
-          s,
-          "waiting",
-          `Limited search: daily ${providerLabel} search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
-          delay,
-        );
+        const budget = await this.budgetSummary(s, details);
+        if (budget) return this.set(s, "waiting", budget.text, budget.delay);
       }
       const limitProviders = [
         ...new Set(
@@ -1394,7 +1478,7 @@ export class Searches {
             .filter((detail) =>
               / · (?:COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED)$/.test(detail),
             )
-            .map((detail) => providerName(detail.split(" · ")[0] ?? "")),
+            .map((detail) => budgetProviderName(detail.split(" · ")[0] ?? "")),
         ),
       ];
       const limitProvider = limitProviders[0] ?? "search";
@@ -1572,23 +1656,13 @@ export class Searches {
         const recent = (
           await this.state.pool.query(CURRENT_LIMIT_DETAILS_SQL, [s.request])
         ).rows.map((row: { detail?: unknown }) => String(row.detail ?? ""));
-        const limitCodes = discoveryLimitCodes(recent).filter(
+        const recentDetails = [...recent, ...recentNotes];
+        const limitCodes = discoveryLimitCodes(recentDetails).filter(
           (code) => !BENIGN_DISCOVERY_LIMITS.has(code),
         );
-        if (limitCodes.includes("BUDGET")) {
-          const reset = (
-            await this.state.pool.query(
-              "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
-            )
-          ).rows[0] as { at?: string; seconds?: number } | undefined;
-          const at = reset?.at ?? "00:00";
-          const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
-          return this.set(
-            s,
-            "waiting",
-            `Limited search: daily Nyaa search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
-            delay,
-          );
+        if (limitCodes.includes("BUDGET") || limitCodes.includes("BUDGET_SHARE")) {
+          const budget = await this.budgetSummary(s, recentDetails);
+          if (budget) return this.set(s, "waiting", budget.text, budget.delay);
         }
         if (limitCodes.length) {
           return this.set(
@@ -2215,7 +2289,7 @@ export class Searches {
         "\": " +
         (droppedReason[code] ?? code) +
         (contentDetail ? " (" + contentDetail + ")" : "") +
-        ". File held. Evaluating alternatives. Use /results " +
+        ". File rejected; not added to the Library. Evaluating alternatives. Use /results " +
         s.request.slice(0, 8) +
         " or /retry " +
         s.request.slice(0, 8) +
