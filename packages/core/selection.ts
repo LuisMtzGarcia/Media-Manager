@@ -6,6 +6,7 @@ import {
   packChapters,
   parseMangaFile,
   parseMangaRelease,
+  untagTitleName,
   wrongLanguage,
 } from "./book-feed-match";
 import {
@@ -423,7 +424,7 @@ export function mangaFileEvidence(
   const parsedFiles = files.length
     ? files.flatMap((file) => {
         const canonical = canonicalBookFile(file);
-        if (!canonical || wrongLanguage(canonical)) return [];
+        if (!canonical || wrongLanguage(canonical, t)) return [];
         const parsed = parseMangaFile(t, canonical);
         return parsed ? [parsed] : [];
       })
@@ -660,13 +661,18 @@ function inspect(
   fitContext?: ComicListingFitContext,
 ): Verdict {
   const { data: t, season, units } = target;
-  const name = h.name
+  const cleanedName = h.name
     .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
     .replace(/[–—−]/g, "-")
     .replace(/[._]/g, " ")
-    .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "")
     .trim();
+  const name =
+    untagTitleName(t, cleanedName) ??
+    cleanedName
+      .replace(/^(?:\s*\[[^\]]{1,100}\]\s*)+/, "")
+      .replace(/^(?:\s*【[^】]{1,100}】\s*)+/, "")
+      .trim();
   const aliases = [t.name, ...t.aliases].map(normalize).filter(Boolean);
   const reasons: string[] = [];
   let reject = false;
@@ -916,7 +922,7 @@ function inspect(
         if (!h.language) reasons.push("verify English pages");
         const prefix = name
           .split(
-            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
+            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:ap(?:ter)?)?)?s?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
           )[0]
           .replace(/\([^)]*\b(?:ver(?:sion)?|edition)\b[^)]*\)/gi, " ")
           .replace(/\b(?:master|deluxe|omnibus|complete|full|perfect|ultimate|collector'?s?|library)\s+edition\b/gi, " ")

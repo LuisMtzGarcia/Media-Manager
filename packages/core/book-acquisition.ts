@@ -28,6 +28,13 @@ import {
   matchSeriesPrefix,
   nyaaMixedPack,
   packChapters,
+  cutSubtitleText,
+  parseMangaFile,
+  specialChapterMarker,
+  stripLeadingTags,
+  stripTrailingRevision,
+  untagTitleName,
+  validMangaYear,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -379,8 +386,8 @@ function titleBoundary(kind: Title["kind"], series: string, alias: string) {
       /^(?:digital|edition|colored)(?:issue|part|no|number|\d)/.test(rest)
     );
   return (
-    /^(?:c|ch|chapter|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
-    /^(?:digital|edition|colored)(?:c|ch|chapter|v|vol|volume|issue|part|no|number|\d)/.test(rest)
+    /^(?:c|ch|chap|chaps|chapter|chapters|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
+    /^(?:digital|edition|colored)(?:c|ch|chap|chaps|chapter|chapters|v|vol|volume|issue|part|no|number|\d)/.test(rest)
   );
 }
 
@@ -392,11 +399,13 @@ const MANGA_NON_SINGLE =
 
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
-  if (/\b(?:bonus|extra|extras|special|variant|omnibus)\b/i.test(rest)) return false;
-  if (/\bv\d+\b/i.test(rest)) return false;
-  if (isMultiUnitTail(rest, allowedYear) || MANGA_CHAPTER_MARKER.test(rest)) return false;
-  const stripped = rest
+  const cleanRest = stripTrailingRevision(rest);
+  if (specialChapterMarker(cleanRest)) return false;
+  const metadataRest = cutSubtitleText(cleanRest);
+  if (/\bv\d+\b/i.test(metadataRest)) return false;
+  if (isMultiUnitTail(metadataRest, allowedYear) || MANGA_CHAPTER_MARKER.test(metadataRest))
+    return false;
+  const stripped = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ");
   return !/\d/.test(stripped);
@@ -406,7 +415,7 @@ function bareMangaChapter(target: Target, raw: string) {
   const title = target.data;
   if (title.kind !== "manga") return;
   const cleaned = cleanReleaseName(raw);
-  if (!cleaned || wrongLanguage(raw) || wrongLanguage(cleaned)) return;
+  if (!cleaned || wrongLanguage(raw, title) || wrongLanguage(cleaned, title)) return;
   if (MANGA_NON_SINGLE.test(cleaned)) return;
   for (const token of cleaned.matchAll(BARE_MANGA_CHAPTER)) {
     if (token.index === undefined) continue;
@@ -417,7 +426,7 @@ function bareMangaChapter(target: Target, raw: string) {
     if (!prefix) continue;
     const series = matchSeriesPrefix(prefix, title);
     if (!series) continue;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     const digits = token[1].replace(/^0+(?=\d)/, "");
     if (MANGA_YEAR_NUMBER.test(digits)) continue;
     const unit = validUnit(digits);
@@ -433,7 +442,13 @@ function matchesTitle(target: Target, name: string) {
   // Known weekly anthologies never carry the series title. Acceptance is
   // deferred to exact chapter-file evidence for the requested units.
   if (target.data.kind === "manga" && isMangaAnthology(name)) return true;
-  const cleaned = cleanReleaseName(name);
+  const effective =
+    target.data.kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
+  const tagged =
+    target.data.kind === "manga"
+      ? (untagTitleName(target.data, effective) ?? stripLeadingTags(effective))
+      : undefined;
+  const cleaned = cleanReleaseName(tagged ?? effective);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
     .map(normalize)
@@ -441,8 +456,8 @@ function matchesTitle(target: Target, name: string) {
     .sort((a, b) => b.length - a.length);
   if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
-    if (bareMangaChapter(target, name)) return true;
-    const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
+    if (bareMangaChapter(target, tagged ?? effective)) return true;
+    const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:ap(?:ter)?)?)?s?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
   if (target.data.kind === "comic" && !yearAllowed(target, cleaned)) return false;
@@ -451,16 +466,30 @@ function matchesTitle(target: Target, name: string) {
 
 function exactIssueUnit(target: Target, name: string): number | undefined {
   const kind = target.data.kind;
-  const cleaned = cleanReleaseName(name);
+  const leafName = kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
+  const tagged = kind === "manga" ? untagTitleName(target.data, leafName) : undefined;
+  const effective =
+    tagged ?? (kind === "manga" ? stripLeadingTags(leafName) : leafName);
+  const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
-    const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
+    if (/\b(?:c|ch|chap|chaps|chapter|chapters)\.?\s*#?\s*0*\d+\s*\.\s*\d+/i.test(effective))
+      return;
+    const pattern = /\b(?:c|ch|chap|chaps|chapter|chapters)\.?\s*#?\s*0*(\d+)(\.\d+)?/gi;
     const matches = [...cleaned.matchAll(pattern)];
     if (matches.length > 1) return;
-    if (!matches.length) return bareMangaChapter(target, name)?.unit;
+    if (!matches.length) return bareMangaChapter(target, effective)?.unit;
     const match = matches[0];
     if (match[2] !== undefined) return;
     const unit = Number(match[1]);
-    return Number.isSafeInteger(unit) && unit > 0 ? unit : undefined;
+    if (!Number.isSafeInteger(unit) || unit <= 0) return;
+    const end = (match.index ?? 0) + match[0].length;
+    if (
+      /^\s*(?:[-~+&,/]|\band\b)\s*(?:(?:c|ch|chap|chaps|chapter|chapters)\.?\s*)?#?\s*\d/i.test(
+        cleaned.slice(end),
+      )
+    )
+      return;
+    return unit;
   }
   if (/(?:^|[^\p{L}\p{N}])\d{1,4}\s*-\s*\d{1,4}(?=$|[^\p{L}\p{N}])/u.test(cleaned)) return;
   const explicit = [...cleaned.matchAll(/#\s*0*(\d{1,5})(?!\d)/g)];
@@ -574,6 +603,21 @@ function canonicalReleaseFiles(release: Hit) {
   });
 }
 
+function explicitYearList(value: string) {
+  return [...value.matchAll(/\b((?:19|20)\d{2})\b/g)].map((match) => Number(match[1]));
+}
+
+// Weekly anthology packs name their year; an individual chapter file that also
+// states a year must agree with the pack's year. Files without a year remain
+// acceptable (many real files omit it).
+function anthologyFileYearConsistent(releaseName: string, file: string) {
+  const releaseYears = explicitYearList(releaseName);
+  if (!releaseYears.length) return true;
+  const fileYears = explicitYearList(file.split("/").at(-1) ?? file);
+  if (!fileYears.length) return true;
+  return fileYears.some((year) => releaseYears.includes(year));
+}
+
 function positiveUnitList(value: unknown, max = 500) {
   if (!Array.isArray(value) || !value.length || value.length > max) return;
   const units: number[] = [];
@@ -678,8 +722,26 @@ function collectionPlan(
       .filter((unit) => target.units.includes(unit))
       .sort((a, b) => a - b)[0];
   if (!unit) return;
-  const multiFile = canonicalFiles.length > 1;
   if (filesPresent && canonicalFiles.length === 0) return;
+  const anthology = isMangaAnthology(release.name);
+  if (
+    anthology &&
+    entry.file &&
+    entry.kind === "chapter" &&
+    !anthologyFileYearConsistent(release.name, entry.file)
+  )
+    return;
+  const verifiedChapter =
+    anthology &&
+    entry.kind === "chapter" &&
+    entry.number === unit &&
+    entry.coverage.length === 1 &&
+    entry.coverage[0] === unit &&
+    !!entry.file &&
+    !available.has(unit) &&
+    target.units.includes(unit) &&
+    bookEnglishEvidence(release) &&
+    !wrongLanguage(entry.file, target.data);
   const plan: BookPlan = {
     book: true,
     title: target.data.id,
@@ -694,9 +756,10 @@ function collectionPlan(
     provider: release.provider,
     ...(release.issuer ? { identity: release.provider + "/" + release.issuer } : {}),
     infoHash: release.infoHash,
-    ...(multiFile ? { file: entry.file } : {}),
+    ...(filesPresent && entry.file ? { file: entry.file } : {}),
     english: true,
     coverage: entry.coverage,
+    ...(verifiedChapter ? { complete: true } : {}),
     ...(entry.kind === "volume" && entry.editionId && entry.editionFirst && entry.editionLast
       ? {
           volume: {
@@ -1034,10 +1097,15 @@ function collectionBookOffer(
 ): BookOffer | undefined {
   const stored = decisionPlanFiles(decision);
   if (stored?.length) {
+    const available = new Set(target.availableUnits ?? []);
+    const missing = new Set(
+      target.units.filter((unit) => Number.isSafeInteger(unit) && unit > 0 && !available.has(unit)),
+    );
     const ordered = [...stored].sort(
       (a, b) => a.coverage[0] - b.coverage[0] || b.quality - a.quality || b.coverage.length - a.coverage.length,
     );
     for (const entry of ordered) {
+      if (!entry.coverage.some((unit) => missing.has(unit))) continue;
       const offer = collectionPlan(target, release, entry);
       if (offer) return offer;
     }
@@ -1128,9 +1196,7 @@ export function bookOffer(
   if (
     target.data.kind === "manga" &&
     ((release.language !== undefined && release.language !== "en") ||
-      /(?:\(|\[)[^)\]]*\b(?:japanese|jpn|raws?|spanish|french|german|italian|portuguese|russian|chinese|korean)\b[^)\]]*(?:\)|\])/i.test(
-        release.name,
-      ))
+      wrongLanguage(release.name, target.data))
   )
     return;
   if (
@@ -1294,17 +1360,42 @@ export function bookOffer(
     // duplicate chapter files never become candidates.
     if (!isNyaa(release)) return;
     if (!Array.isArray(release.files) || release.files.length < (anthology ? 1 : 2)) return;
-    const chapters = packChapters(target.data, release.files);
     const requested = [...new Set(target.units.map(Number))]
       .filter((n) => Number.isSafeInteger(n) && n > 0)
       .sort((a, b) => a - b);
-    for (const n of requested) {
-      const files = chapters.get(n);
-      if (!files || files.length !== 1) continue;
-      if (!bookPath(files[0])) continue;
-      unit = n;
-      selectedFile = files[0];
-      break;
+    const available = new Set(target.availableUnits ?? []);
+    if (anthology) {
+      if (!bookEnglishEvidence(release)) return;
+      const chapters = new Map<number, string[]>();
+      for (const raw of release.files) {
+        const canonical = canonicalBookFile(raw);
+        if (!canonical || !bookPath(canonical) || wrongLanguage(canonical, target.data)) continue;
+        if (!anthologyFileYearConsistent(release.name, canonical)) continue;
+        const parsed = parseMangaFile(target.data, canonical);
+        if (!parsed || parsed.kind !== "chapter") continue;
+        const list = chapters.get(parsed.number) ?? [];
+        if (!list.includes(canonical)) list.push(canonical);
+        chapters.set(parsed.number, list);
+      }
+      for (const n of requested) {
+        if (available.has(n)) continue;
+        const files = chapters.get(n);
+        if (!files || files.length !== 1) continue;
+        unit = n;
+        selectedFile = files[0];
+        break;
+      }
+    } else {
+      const chapters = packChapters(target.data, release.files);
+      for (const n of requested) {
+        if (available.has(n)) continue;
+        const files = chapters.get(n);
+        if (!files || files.length !== 1) continue;
+        if (!bookPath(files[0])) continue;
+        unit = n;
+        selectedFile = files[0];
+        break;
+      }
     }
     if (!unit || !selectedFile) return;
   } else if (!unit || !target.units.includes(unit)) return;
@@ -1328,13 +1419,23 @@ export function bookOffer(
     if (release.files !== undefined && !mixedPack) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
       if (!bookPath(release.files[0])) return;
+      if (target.data.kind === "manga" && wrongLanguage(release.files[0], target.data)) return;
     }
+    if (
+      selectedFile &&
+      target.data.kind === "manga" &&
+      wrongLanguage(selectedFile, target.data)
+    )
+      return;
     return {
       plan: {
         ...base,
         source: "nyaa",
         infoHash: release.infoHash,
         ...(selectedFile ? { file: selectedFile } : {}),
+        ...(anthology && selectedFile && bookEnglishEvidence(release)
+          ? { coverage: [unit], complete: true }
+          : {}),
       },
       unit,
     };

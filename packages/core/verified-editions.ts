@@ -407,7 +407,7 @@ export function parseComicCollectionRelease(
   const cleaned = stripLeadingTags(raw)
     .replace(/\.(?:cbz|cbr|zip|rar|7z)$/i, "")
     .trim();
-  if (!cleaned || cleaned.length > 600 || wrongLanguage(cleaned)) return;
+  if (!cleaned || cleaned.length > 600 || wrongLanguage(cleaned, title)) return;
   const tokens = normalizeListing(cleaned)
     .replace(/[._]/g, " ")
     .split(/\s+/)

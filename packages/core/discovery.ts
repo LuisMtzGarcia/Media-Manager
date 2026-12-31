@@ -257,6 +257,22 @@ function coveredChapterUnits(target: Target, hits: Hit[]) {
   return covered;
 }
 
+const ANTHOLOGY_GAP_WINDOW = 30;
+export function mangaAnthologyGapEligible(target: Target) {
+  if (target.data.kind !== "manga" || target.data.finished === true) return false;
+  const missing = missingUnitNumbers(target, "manga");
+  if (!missing.length) return false;
+  const publication = target.data.publication;
+  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
+    const newest = publication.through;
+    // Weekly anthology packs cover recent publication weeks, not the whole
+    // back catalogue. Search them for gaps within the recent window.
+    return missing.some((unit) => unit <= newest && newest - unit <= ANTHOLOGY_GAP_WINDOW);
+  }
+  // Recency unknown: anthology lookups remain available after title/number
+  // searches for the remaining missing chapters.
+  return true;
+}
 function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   if (kind !== "manga" || target.data.finished === true) return false;
   const missing = missingUnitNumbers(target, "manga");
@@ -264,14 +280,7 @@ function anthologyNeeded(target: Target, hits: Hit[], kind: string) {
   const covered = coveredChapterUnits(target, hits);
   const uncovered = missing.filter((unit) => !covered.has(unit));
   if (!uncovered.length) return false;
-  const publication = target.data.publication;
-  if (publication && Number.isSafeInteger(publication.through) && publication.through > 0) {
-    const newest = publication.through;
-    return uncovered.some((unit) => unit <= newest && newest - unit <= 2);
-  }
-  // Recency unknown: anthology queries run last, after title and number
-  // searches failed to cover the remaining missing chapters.
-  return true;
+  return mangaAnthologyGapEligible({ ...target, units: uncovered });
 }
 
 export function archiveQueries(t: Target) {
@@ -354,6 +363,7 @@ class TransientFailure extends Error {
 }
 export class Discovery {
   private providerRequestCounts = new Map<string, number>();
+  private readonly budgetLeft = new Map<string, number>();
   constructor(
     readonly state: State,
     private http: typeof fetch = fetch,
@@ -371,12 +381,16 @@ export class Discovery {
     const key = this.requestKey(request);
     this.providerRequestCounts.set(key, (this.providerRequestCounts.get(key) ?? 0) + 1);
   }
+  private budgetKey(request: string | { comicIntake: number }, host: string) {
+    return (typeof request === "string" ? request : "intake:" + request.comicIntake) + ":" + host;
+  }
   private async reserve(
     request: string | { comicIntake: number },
     provider: string,
     db?: PoolClient,
   ) {
     const host = provider === "nyaa-via-prowlarr" ? "nyaa" : provider.split("-")[0];
+    const budgetKey = this.budgetKey(request, host);
     const run = async (client: PoolClient) => {
       const state = await client.query(
         "select 1 from discovery_health where (provider=$1 or (split_part(provider,'-',1)=$2 and last_error in ('RATE_LIMIT','ACCESS_REQUIRED'))) and paused_until>now()",
@@ -532,21 +546,44 @@ export class Discovery {
             [host, request, limit],
           );
       if (!quota.rowCount) {
+        this.budgetLeft.set(budgetKey, 0);
         if (remaining > 0 && limit < hardCap) throw Error("BUDGET_SHARE");
         throw Error("BUDGET");
       }
-      if (remaining <= 0) throw Error("BUDGET");
-      if (allowance < 1) throw Error("BUDGET_SHARE");
+      if (remaining <= 0) {
+        this.budgetLeft.set(budgetKey, 0);
+        throw Error("BUDGET");
+      }
+      if (allowance < 1) {
+        this.budgetLeft.set(budgetKey, 0);
+        throw Error("BUDGET_SHARE");
+      }
       const total = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
         [host, daily],
       );
-      if (!total.rowCount) throw Error("BUDGET");
+      if (!total.rowCount) {
+        this.budgetLeft.set(budgetKey, 0);
+        throw Error("BUDGET");
+      }
       const shared = await client.query(
         "insert into discovery_shared_budget(provider,day,used) values($1,current_date,1) on conflict(provider,day) do update set used=discovery_shared_budget.used+1 where discovery_shared_budget.used<$2 returning used",
         [host + (firstAttempt ? ":new" : ":repeat"), daily],
       );
-      if (!shared.rowCount) throw Error("BUDGET");
+      if (!shared.rowCount) {
+        this.budgetLeft.set(budgetKey, 0);
+        throw Error("BUDGET");
+      }
+      const quotaUsed = Number((quota.rows[0] as { used?: unknown } | undefined)?.used ?? 0);
+      const totalUsed = Number((total.rows[0] as { used?: unknown } | undefined)?.used ?? 0);
+      const remainingAfter = Math.min(
+        limit - (Number.isFinite(quotaUsed) ? quotaUsed : 0),
+        daily - (Number.isFinite(totalUsed) ? totalUsed : 0),
+      );
+      this.budgetLeft.set(
+        budgetKey,
+        Math.max(0, Number.isFinite(remainingAfter) ? remainingAfter : 0),
+      );
       return (
         await client.query(
           "insert into discovery_clock values($1,clock_timestamp()+$2*interval '1 millisecond') on conflict(host) do update set next_at=greatest(discovery_clock.next_at,clock_timestamp())+$2*interval '1 millisecond' returning extract(epoch from (next_at-clock_timestamp()))*1000-$2 delay",
@@ -833,6 +870,10 @@ export class Discovery {
     target: Target & { attempt?: number },
     stillActive: () => Promise<boolean>,
   ) {
+    if (typeof request === "string") {
+      this.budgetLeft.delete(request + ":nyaa");
+      this.budgetLeft.delete(request + ":getcomics");
+    }
     const hits: Hit[] = [],
       notes: string[] = [];
     const kind = target.data.kind;
@@ -873,7 +914,37 @@ export class Discovery {
         : queries(queryTarget);
     const anthologyNames: string[] =
       kind === "manga" && target.data.finished !== true ? mangaAnthologyQueries() : [];
-    const names = kind === "manga" ? [...new Set([...baseNames, ...anthologyNames])] : baseNames;
+    const unitBase =
+      kind === "manga"
+        ? new Set(mangaUnitQueries(queryTarget))
+        : new Set<string>();
+    const titleBase = kind === "manga" ? baseNames.filter((q) => !unitBase.has(q)) : baseNames;
+    const unitNames = kind === "manga" ? baseNames.filter((q) => unitBase.has(q)) : [];
+    const gapAnthology =
+      kind === "manga" &&
+      target.data.finished !== true &&
+      mangaAnthologyGapEligible(target);
+    // Exact title and unit/chapter queries must get their own search slots, but
+    // gap requests also need anthology listings and detail within a tight
+    // fair-share budget, so interleave unit and anthology lookups.
+    let names: string[];
+    if (kind === "manga") {
+      const ordered: string[] = [];
+      if (titleBase.length) ordered.push(titleBase[0]);
+      if (gapAnthology) {
+        const max = Math.max(unitNames.length, anthologyNames.length);
+        for (let index = 0; index < max; index++) {
+          if (unitNames[index]) ordered.push(unitNames[index]);
+          if (anthologyNames[index]) ordered.push(anthologyNames[index]);
+        }
+        ordered.push(...titleBase.slice(1));
+      } else {
+        ordered.push(...unitNames, ...anthologyNames, ...titleBase.slice(1));
+      }
+      names = [...new Set(ordered)];
+    } else {
+      names = baseNames;
+    }
     const record = (id: string, q: string, outcome: string) =>
       notes.push([id, q.slice(0, 160), outcome].join(" · "));
     const check = async () => {
@@ -1003,6 +1074,9 @@ export class Discovery {
     const runSite = async () => {
       if (site) {
         let empty = true;
+        const persistedDetail = await this.storedDetails(request);
+        const persistedKey = (hit: Hit) => hit.provider + "\u0000" + hit.ref;
+        let earlyDetailCount = 0;
         // Manga anthology titles list chapters only inside weekly pack detail
         // files and never match the series name. Give those queries dedicated,
         // bounded listing slots first so base queries cannot consume the shared
@@ -1030,18 +1104,68 @@ export class Discovery {
           : Math.max(0, baseListingLimit - unitListingLimit);
         const searchedThisPass = new Set<number>();
         let generalSucceeded = false;
-        // Title and unit queries run before shared anthology queries. A tight
-        // budget must spend its first lookups on the requested series, never on
-        // unrelated weekly anthology packs.
-        const listingNames =
-          anthologySet.size > 0
-            ? [
-                ...new Set([
-                  ...baseNames.filter((q) => !anthologySet.has(q)),
-                  ...anthologyNames,
-                ]),
-              ]
-            : baseNames;
+        // Exact title and unit queries stay first, then gap-needed anthology
+        // lookups, then remaining variants within the same bounded caps.
+        const listingNames = names;
+        const budgetKey = typeof request === "string" ? request + ":nyaa" : "";
+        const gapReserve = gapAnthology && site === "nyaa" && typeof request === "string";
+        const budgetRemaining = () => (gapReserve ? this.budgetLeft.get(budgetKey) : undefined);
+        const primaryTitle = titleBase[0];
+        const criticalNames = gapReserve
+          ? [primaryTitle, unitNames[0], anthologyNames[0]].filter(
+              (q): q is string => typeof q === "string" && q.length > 0,
+            )
+          : [];
+        const lastCritical = criticalNames.at(-1);
+        let earlyDetailDone = false;
+        const earlyAnthologyDetail = async () => {
+          if (earlyDetailDone) return;
+          earlyDetailDone = true;
+          if (target.attempt && Number(target.attempt) > 0) return;
+          let candidate: Hit | undefined;
+          for (const hit of hits) {
+            if (
+              hit.provider !== "nyaa" ||
+              !/^\/view\/\d+$/.test(hit.ref) ||
+              !isMangaAnthology(hit.name) ||
+              (Array.isArray(hit.files) && hit.files.length)
+            )
+              continue;
+            const key = persistedKey(hit);
+            if (persistedDetail.has(key)) continue;
+            const [fromCache] =
+              (await this.cachedPage(site + "-detail", page(site, hit.ref))) ?? [];
+            if (fromCache) continue;
+            candidate = hit;
+            break;
+          }
+          if (!candidate) return;
+          earlyDetailCount++;
+          try {
+            const [enriched] = await this.fetchPage(
+              request,
+              site + "-detail",
+              page(site, candidate.ref),
+              async (s) => [
+                await this.resolvePixeldrain(
+                  details(candidate as Hit, s),
+                  (outcome) => record(site, "pixeldrain", outcome),
+                  { request, provider: site + "-detail" },
+                ),
+              ],
+            );
+            const index = hits.indexOf(candidate);
+            if (index >= 0)
+              hits[index] = {
+                ...candidate,
+                files: enriched.files,
+                issuer: enriched.issuer || candidate.issuer,
+                mirrors: enriched.mirrors,
+              };
+          } catch (e) {
+            record(site, "detail", failure(e));
+          }
+        };
         if (!seededListings) {
           let generalListingCount = 0;
           let unitListingCount = 0;
@@ -1049,6 +1173,10 @@ export class Discovery {
           const queryListingCounts = new Map<string, number>();
           listing: for (const q of listingNames) {
             await check();
+            if (gapReserve) {
+              const left = budgetRemaining();
+              if (left !== undefined && left <= 1) break listing;
+            }
             const anthology = anthologySet.has(q);
             const unit = !anthology && unitSet.has(q);
             if (anthology && !anthologyNeeded(target, hits, kind)) continue;
@@ -1068,10 +1196,19 @@ export class Discovery {
             } else if (generalListingCount >= generalListingLimit) continue;
             let first: Hit[] | undefined;
             let cutOff = false;
-            for (const feed of unit ? [true] : [true, false]) {
+            const rssOnly =
+              gapReserve && (q === primaryTitle || q === anthologyNames[0]);
+            for (const feed of unit ? [true] : rssOnly ? [true] : [true, false]) {
               const method = site + (feed ? "-rss" : "-html");
               try {
                 for (let p = 1; p <= 3; p++) {
+                  if (gapReserve) {
+                    const left = budgetRemaining();
+                    if (left !== undefined) {
+                      if (left <= 1) break listing;
+                      if (!feed && q === primaryTitle && left <= 3) break;
+                    }
+                  }
                   if (unit) {
                     if (p > unitQueryListingLimit || unitListingCount >= unitListingLimit) break;
                     unitListingCount++;
@@ -1133,6 +1270,9 @@ export class Discovery {
               // Nyaa RSS ignores sorting and stops at 75 rows. Follow a cut-off
               // page with one seeder-sorted HTML query; missing chapters are
               // still searched later by title + number within the unit limits.
+              // Under a tight gap share, keep slots for unit/anthology/detail.
+              const left = gapReserve ? budgetRemaining() : undefined;
+              if (gapReserve && (rssOnly || (left !== undefined && left <= 1))) continue;
               await check();
               try {
                 const method = site + "-html";
@@ -1161,6 +1301,7 @@ export class Discovery {
                   break listing;
               }
             }
+            if (gapReserve && q === lastCritical) await earlyAnthologyDetail();
           }
           if (typeof request === "string" && (kind === "comic" || kind === "manga")) {
             const merged = new Set(progress?.searched ?? []);
@@ -1191,8 +1332,6 @@ export class Discovery {
           }
 
         }
-        const persistedDetail = await this.storedDetails(request);
-        const persistedKey = (hit: Hit) => hit.provider + "\u0000" + hit.ref;
         // Rehydrate inspected detail files before ranking so review packs keep
         // their file evidence after the one-hour detail cache expires.
         for (let index = 0; index < hits.length; index++) {
@@ -1318,7 +1457,7 @@ export class Discovery {
           }
         };
         choose(unseenPacks, packDetailLimit);
-        choose(unseenAnthologies, anthologyDetailLimit);
+        choose(unseenAnthologies, Math.max(0, anthologyDetailLimit - earlyDetailCount));
         choose(accepted, 4);
         for (const v of best) {
           await check();

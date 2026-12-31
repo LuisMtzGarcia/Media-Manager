@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
+import { wrongLanguage } from "../packages/core/book-feed-match";
 import { curatedComicTitles } from "../packages/core/book-catalog";
 import { catalog, type Title } from "../packages/core/catalog";
 import { Discovery } from "../packages/core/discovery";
@@ -2345,4 +2346,660 @@ test("unused share is lent and a budget-share waiter succeeds after the share fr
     freed.calls.find((call) => call.sql.startsWith("insert into discovery_shared_budget"))?.params?.[1],
     90,
   );
+});
+test("manga chapter gaps trigger weekly anthology discovery for older missing chapters", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    const packs = [
+      {
+        id: 2108511,
+        hash: "a".repeat(40),
+        name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+        unit: 121,
+      },
+      {
+        id: 2175799,
+        hash: "b".repeat(40),
+        name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 42 2026",
+        unit: 135,
+      },
+    ];
+    const requests: string[] = [];
+    const mock = fakeDiscoveryState();
+    const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url.href);
+      if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(anthologyRss(packs), { status: 200 });
+        return new Response(anthologyRss([]), { status: 200 });
+      }
+      if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+      const pack = packs.find((entry) => url.pathname === "/view/" + entry.id);
+      if (pack)
+        return new Response(
+          '<div class="torrent-file-list"><ul>' +
+            `<li>Kagurabachi ${pack.unit} (2026) (Digital) (Rillant).cbz (7.1 MiB)</li>` +
+            "<li>Other Series " + pack.unit + ".cbz (7.0 MiB)</li></ul></div>",
+          { status: 200 },
+        );
+      throw Error("UNEXPECTED_URL " + url.href);
+    }) as typeof fetch);
+    const target = { data: title, season: 1, units: [121, 135], attempt: 0 };
+    const result = await d.collect("gap-anthology", target, async () => true);
+    const queries = requests
+      .filter((href) => new URL(href).pathname === "/")
+      .map((href) => new URL(href).searchParams.get("q"));
+    assert.ok(queries.includes("Kagurabachi"));
+    assert.ok(queries.includes("Weekly Viz"), "older chapter gap must enqueue anthology queries");
+    for (const pack of packs) {
+      const hit = result.hits.find((entry) => entry.provider === "nyaa" && entry.ref === "/view/" + pack.id);
+      assert.ok(hit);
+      assert.ok(hit.files?.some((file) => file.includes(`Kagurabachi ${pack.unit} (2026)`)));
+      const [verdict] = decide(target, [hit]);
+      const offer = bookOffer(target, hit, verdict);
+      assert.ok(offer, String(pack.id));
+      assert.equal(offer.unit, pack.unit);
+      assert.equal(offer.plan.complete, true);
+      assert.equal(offer.plan.file, `Kagurabachi ${pack.unit} (2026) (Digital) (Rillant).cbz`);
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("anthology gap discovery stays within strict Nyaa daily and shared budget caps", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    for (const { options, cap } of [
+      { options: { budgetAfter: 6 }, cap: 6 },
+      { options: { sharedBudget: 5 }, cap: 5 },
+    ]) {
+      const requests: string[] = [];
+      const mock = fakeDiscoveryState(options);
+      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        requests.push(url.href);
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          if (url.searchParams.get("q") === "Weekly Viz")
+            return new Response(
+              anthologyRss([
+                {
+                  id: 2108511,
+                  hash: "a".repeat(40),
+                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                },
+              ]),
+              { status: 200 },
+            );
+          return new Response(anthologyRss([]), { status: 200 });
+        }
+        if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+        if (url.pathname === "/view/2108511")
+          return new Response(
+            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
+            { status: 200 },
+          );
+        throw Error("UNEXPECTED_URL " + url.href);
+      }) as typeof fetch);
+      const result = await d.collect(
+        "gap-budget-" + cap,
+        { data: title, season: 1, units: [121, 135], attempt: 0 },
+        async () => true,
+      );
+      const queried = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("q"));
+      assert.ok(queried.includes("Kagurabachi"));
+      assert.ok(queried.includes("Weekly Viz"));
+      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+      assert.ok(result.notes.some((note) => /BUDGET/.test(note)), "budget stop recorded");
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("tight fair-share caps reach exact unit query, Weekly Viz listing and detail", async () => {
+  const previousProwlarr = process.env.PROWLARR_KEY;
+  delete process.env.PROWLARR_KEY;
+  try {
+    const title: Title = {
+      ...series("Kagurabachi", 2023, "manga"),
+      publication: { through: 143, finished: false, source: "mangabaka" },
+    };
+    for (const { units, cap } of [
+      { units: [121, 135], cap: 4 },
+      { units: [121, 122, 123, 124, 125, 126, 127], cap: 6 },
+    ]) {
+      const requests: string[] = [];
+      const mock = fakeDiscoveryState({ budgetAfter: cap });
+      const packId = 2190000 + cap;
+      const d = new Discovery(mock.state as never, (async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        requests.push(url.href);
+        if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+        if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+          if (url.searchParams.get("q") === "Weekly Viz")
+            return new Response(
+              anthologyRss([
+                {
+                  id: packId,
+                  hash: String(cap).repeat(40),
+                  name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                },
+              ]),
+              { status: 200 },
+            );
+          return new Response(anthologyRss([]), { status: 200 });
+        }
+        if (url.pathname === "/")
+          return new Response("<html><body>No results</body></html>", { status: 200 });
+        if (url.pathname === "/view/" + packId)
+          return new Response(
+            '<div class="torrent-file-list"><ul><li>Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)</li></ul></div>',
+            { status: 200 },
+          );
+        throw Error("UNEXPECTED_URL " + url.href);
+      }) as typeof fetch);
+      const target = { data: title, season: 1, units, mangaCollection: true, attempt: 0 };
+      const result = await d.collect("tight-share-" + cap, target, async () => true);
+      const queried = requests
+        .filter((href) => new URL(href).pathname === "/")
+        .map((href) => new URL(href).searchParams.get("q"));
+      assert.ok(queried.includes("Kagurabachi 121"), "missing unit query: " + queried.join(","));
+      assert.ok(queried.includes("Weekly Viz"), "missing Weekly Viz: " + queried.join(","));
+      assert.ok(requests.length <= cap, `HTTP requests ${requests.length} exceeded cap ${cap}`);
+      const pack = result.hits.find(
+        (entry) => entry.provider === "nyaa" && entry.ref === "/view/" + packId,
+      );
+      assert.ok(pack);
+      assert.ok(pack.files?.some((file) => file.includes("Kagurabachi 121 (2026)")));
+      const [verdict] = decide(target, [pack]);
+      const offer = bookOffer(target, pack, verdict);
+      assert.ok(offer);
+      assert.equal(offer.unit, 121);
+      assert.equal(offer.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+    }
+  } finally {
+    if (previousProwlarr === undefined) delete process.env.PROWLARR_KEY;
+    else process.env.PROWLARR_KEY = previousProwlarr;
+  }
+});
+
+test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero title", () => {
+  for (const value of [
+    "Kagurabachi_121_(2026)_JP_RAW.cbz",
+    "Kagurabachi 121 (2026) [JP_RAW].cbz",
+    "Raw",
+    "(RAW)",
+    "[RAW]",
+    "Kagurabachi 121 RAW.cbz",
+    "Kagurabachi 121 (2026) JP.cbz",
+    "Kagurabachi 121 (2026) RAW Rillant.cbz",
+    "Kagurabachi 121 (2026) - RAW - Rillant.cbz",
+    "Kagurabachi 121 (2026) RAW 1080p.cbz",
+    "Kagurabachi 121 (2026) RAW v2.cbz",
+    "Kagurabachi 121 (2026) RAW Web.cbz",
+    "Kagurabachi.121.RAW.cbz",
+    "RAW/Kagurabachi 121 (2026) (Digital).cbz",
+    "JP/Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW!Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW#1 Kagurabachi 121.cbz",
+    "Kagurabachi JP 121.cbz",
+    "Kagurabachi_Raw_121.cbz",
+    "Kagurabachi 121 (2026) (Rillant) JA 1080p.cbz",
+    "Raw (Rillant).cbz",
+    "Raw Rillant.cbz",
+    "[JP] BLAME! Master Edition v01-v06 (Complete)",
+    "RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT-BR/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) PT-BR.cbz",
+    "【RAW】 BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "PT BR/Kagurabachi 121 (2026) (Digital).cbz",
+    "ES LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp-Rillant",
+    "Jp-Rillant Kagurabachi 121 (2026).cbz",
+    "Chainsaw Man 121 (2018) [Japan].cbz",
+    "Chainsaw Man 121 (2018) [Japan Rillant].cbz",
+    "Japan/Kagurabachi 121 (2026).cbz",
+    "Japanese/Kagurabachi 121 (2026).cbz",
+    "Chainsaw Man Jp.cbz",
+    "Chainsaw Man Es.cbz",
+    "Chainsaw Man Pt.cbz",
+    "Chainsaw Man JP 121.cbz",
+    "Chainsaw Man JP Rillant 121.cbz",
+    "Kagurabachi 121 (2026) AR.cbz",
+    "Kagurabachi 121 (2026) [AR].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Arabic).cbz",
+    "Kagurabachi 121 (2026) (Digital) (عربي).cbz",
+    "Kagurabachi 121 (2026) Japan.cbz",
+    "Kagurabachi 121 (2026) JAP.cbz",
+    "Kagurabachi 121 (2026) PTBR.cbz",
+    "Kagurabachi 121 (2026) ESP.cbz",
+    "Kagurabachi 121 (2026) FRA.cbz",
+    "Kagurabachi 121 (2026) GER.cbz",
+    "Kagurabachi 121 (2026) ITA.cbz",
+    "Kagurabachi 121 (2026) RUS.cbz",
+    "Kagurabachi 121 (2026) KOR.cbz",
+    "Kagurabachi 121 (2026) CHI.cbz",
+    "Kagurabachi 121 (2026) [ITA].cbz",
+    "Kagurabachi 121 (2026) [CHS].cbz",
+    "Kagurabachi 121 (2026) [CHT].cbz",
+    "Kagurabachi 121 (2026) [POR].cbz",
+    "Kagurabachi 121 (2026) [SPA].cbz",
+    "ESLATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) [日本語].cbz",
+    "Kagurabachi 121 (2026) (Digital) [ไทย].cbz",
+    "Kagurabachi 121 (2026) (Digital) [Русский].cbz",
+    "Kagurabachi 121 (2026) (Digital) [हिन्दी].cbz",
+    "Kagurabachi 121 (2026) [TH].cbz",
+    "Kagurabachi 121 (2026) [VI].cbz",
+    "Kagurabachi 121 (2026) [PL].cbz",
+    "Kagurabachi 121 (2026) [NL].cbz",
+    "Kagurabachi 121 (2026) [Brazil].cbz",
+    "Kagurabachi 121 (2026) (Spain).cbz",
+    "Kagurabachi 121 (2026) [Spanisch].cbz",
+    "Kagurabachi 121 (2026) (Japonesa).cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz",
+    "Thai/Kagurabachi 121 (2026) (Digital).cbz",
+    "France/Kagurabachi 121 (2026) (Digital).cbz",
+    "Русский/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpV01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsTomo01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi_c121_Spanish.cbz",
+    "Espanol_LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Español_Scan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi c121 (2026) [Spanish_Scan].cbz",
+    "Omake/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variant/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variants/Kagurabachi 121 (2026) (Digital).cbz",
+    "Tome 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Omnibus/Kagurabachi 121 (2026) (Digital).cbz",
+    "SpanishScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "EspanolScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrenchScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non_English/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrTome01/Kagurabachi 121 (2026) (Digital).cbz",
+    "DeBand01/Kagurabachi 121 (2026) (Digital).cbz",
+    ".JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) Non_English.cbz",
+    "Kagurabachi 121 (2026) - Spanish.cbz",
+    "Kagurabachi 121 (2026) - Español Scan.cbz",
+    "Kagurabachi 121 (2026) - Non_English.cbz",
+    "Kagurabachi 121 (2026): Non_English.cbz",
+    "Kagurabachi 121 (2026) -_ Non_English.cbz",
+    "Kagurabachi 121 (2026) - Non-English.cbz",
+    "Kagurabachi 121 (2026) - Multi_Language.cbz",
+    "Kagurabachi 121 (2026): Multi Language.cbz",
+    "Kagurabachi 121 (2026) - Spanish by Rillant.cbz",
+    "Kagurabachi 121 (2026) - Español by Rillant.cbz",
+    "Kagurabachi 121 (2026) - By Rillant Spanish.cbz",
+    "Kagurabachi 121 (2026) - Translated by Rillant Spanish.cbz",
+    "Kagurabachi 121 (2026) - Spanish The Sun.cbz",
+    "Kagurabachi 121 (2026) - Spanish v2.cbz",
+    "Kagurabachi 121 (2026) - Spanish HQ.cbz",
+    "Kagurabachi 121 (2026): Spanish v2.cbz",
+    "Kagurabachi 121 (2026) – Non–English.cbz",
+    "Kagurabachi 121 (2026) Non–English.cbz",
+    "Kagurabachi 121 (2026) Non—English.cbz",
+    "Kagurabachi 121 (2026) [Latino].cbz",
+    "Kagurabachi 121 (2026) [Tibetan].cbz",
+    "Kagurabachi 121 (2026) [CHN].cbz",
+    "Kagurabachi 121 (2026) [BRA].cbz",
+    "Kagurabachi 121 (2026) [ZHO].cbz",
+    "SpanishScanlations/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non–English/Kagurabachi 121 (2026) (Digital).cbz",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz",
+    "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - jp.cbz",
+    "Kagurabachi 121 (2026) - The Sun - de.cbz",
+    "Kagurabachi 121 (2026) - The Sun - spa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTV.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTVRip.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es DDP5.1 TrueHD Atmos AV1.cbz",
+    "Kagurabachi 121 (2026) - The Sun - pt 1080p.cbz",
+    "Kagurabachi 121 (2026) - it 1080p.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p Blu-Ray.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
+    "Kagurabachi 121 (2026) - The Sun - afr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - amh.cbz",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz",
+    "Kagurabachi 121 (2026) - The Sun - xho.cbz",
+    "Kagurabachi 121 (2026) - The Sun - yid.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ltz.cbz",
+    "Kagurabachi 121 (2026) - The Sun - swa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Chichewa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Oromo.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es-419.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz",
+    "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun in Spanish.cbz",
+    "Kagurabachi 121 (2026) - Spanish Rillant.cbz",
+    "Kagurabachi 121 (2026) - French Danke.cbz",
+    "Kagurabachi 121 (2026) [VF].cbz",
+    "Kagurabachi 121 (2026) [Indo].cbz",
+    "Kagurabachi 121 (2026) [afr].cbz",
+    "Kagurabachi 121 (2026) [Chichewa].cbz",
+    "Kagurabachi 121 (2026) [Oromo].cbz",
+    "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Latinoamérica].cbz",
+    "Kagurabachi 121 (2026) [Französisch].cbz",
+    "Kagurabachi 121 (2026) [Giapponese].cbz",
+    "Kagurabachi 121 (2026) [Japanisch].cbz",
+    "Kagurabachi 121 (2026) [Chinesisch].cbz",
+    "Kagurabachi 121 (2026) [Russisch].cbz",
+    "Kagurabachi 121 (2026) [Polnisch].cbz",
+    "Kagurabachi 121 (2026) [Türkisch].cbz",
+    "Kagurabachi 121 (2026) [Version Russe].cbz",
+    "Kagurabachi 121 (2026) [Version Chinoise].cbz",
+    "Kagurabachi 121 (2026) [Version Coréen].cbz",
+    "Kagurabachi 121 (2026) [Version Vietnamien].cbz",
+    "Kagurabachi 121 (2026) [Version Turc].cbz",
+    "Kagurabachi 121 (2026) [Version Polonais].cbz",
+    "Kagurabachi 121 (2026) [VOSTFR].cbz",
+    "Kagurabachi 121 (2026) [Magyar].cbz",
+    "Kagurabachi 121 (2026) [Espagnol].cbz",
+    "Kagurabachi 121 (2026) (Version Espagnole).cbz",
+    "Kagurabachi 121 (2026) [Française].cbz",
+    "Kagurabachi 121 (2026) [Italienne].cbz",
+    "Kagurabachi 121 (2026) [Melayu].cbz",
+    "Kagurabachi 121 (2026) [Català].cbz",
+    "Kagurabachi 121 (2026) [ꜱᴘᴀɴɪꜱʜ].cbz",
+    "Kagurabachi 121 (2026) [ɢᴇʀᴍᴀɴ].cbz",
+    "Kagurabachi 121 (2026) [ᴘᴏʟɪꜱʜ].cbz",
+    "Illustration Book/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) [Čeština].cbz",
+    "Kagurabachi 121 (2026) [Română].cbz",
+    "Kagurabachi 121 (2026) [Srpski].cbz",
+    "Kagurabachi 121 (2026) [Lietuvių].cbz",
+    "Kagurabachi 121 (2026) [Farsi].cbz",
+    "Kagurabachi 121 (2026) [Mandarin].cbz",
+    "Kagurabachi 121 (2026) [Cantonese].cbz",
+    "Kagurabachi 121 (2026) [Tiếng Việt].cbz",
+    "Kagurabachi 121 (2026) [Non_English].cbz",
+    "Kagurabachi 121 (2026) [Francês].cbz",
+    "Kagurabachi 121 (2026) [Espanhol].cbz",
+    "Kagurabachi 121 (2026) [Alemão].cbz",
+    "Kagurabachi 121 (2026) [LATAM].cbz",
+    "Kagurabachi 121 (2026) (Malayalam).cbz",
+    "Kagurabachi 121 (2026) (Kannada).cbz",
+    "Kagurabachi 121 (2026) (Marathi).cbz",
+    "Kagurabachi 121 (2026) (Punjabi).cbz",
+    "Kagurabachi 121 (2026) (Gujarati).cbz",
+    "Kagurabachi 121 (2026) [THA].cbz",
+    "Kagurabachi 121 (2026) [Arab].cbz",
+    "Kagurabachi 121 (2026) (Italiana).cbz",
+    "Kagurabachi 121 (2026) (Deutsche).cbz",
+    "Kagurabachi 121 (2026) (Francés).cbz",
+    "Kagurabachi 121 (2026) (Digital) (Japonês).cbz",
+    "Kagurabachi 121 (2026) (Japonés).cbz",
+    "Kagurabachi 121 (2026) Japones.cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u200bAW.cbz",
+    "Kagurabachi 121 (2026) [R\u200bAW].cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\u200bP].cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u00adAW.cbz",
+    "Kagurabachi 121 (2026) (Digital) RA\u200cW.cbz",
+    "Jp-Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "【ＲＡＷ】 Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ＲＡＷ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[AR] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Arabic] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japonesa] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Brazil] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Spain) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Spanisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ไทย] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Русский] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[हिन्दी] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[J\uFE0FP] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non_English] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Francês] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espanhol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[LATAM] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Farsi] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Mandarin] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VF] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latinoamérica] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Französisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Giapponese] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Française] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Italienne] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Melayu] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Català] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ꜱᴘᴀɴɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ɢᴇʀᴍᴀɴ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ᴘᴏʟɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Illustration Book/Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Lietuvių] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Magyar/Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tibetan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[CHN] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[BRA] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ZHO] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non–English] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omake/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Non_English/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Non–English/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Variant/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Tome 1/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omnibus/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScan/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScanlations/Whole Ledger Master Edition v01-v03 (Complete)",
+    "FrTome01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "DeBand01/Whole Ledger Master Edition v01-v03 (Complete)",
+    ".JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (AR)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Italiana)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Deutsche)",
+    "Kagurabachi 121 (2026) Master Edition ES.cbz",
+    "Kagurabachi 121 (2026) Deluxe Edition FR.cbz",
+    "Kagurabachi 121 (2026) Official Release JP.cbz",
+    "Kagurabachi 121 (2026) [JP Rillant].cbz",
+    "Kagurabachi 121 (2026) [JP-Rillant].cbz",
+    "Kagurabachi 121 (2026) [RAW Rillant].cbz",
+    "Kagurabachi 121 (2026) [Raw Rillant].cbz",
+    "Kagurabachi 121 (2026) [Jp Rillant].cbz",
+    "Chainsaw Man 121 (2018) [RAW RILLANT].cbz",
+    "Chainsaw Man 121 (2018) [Viz Media JP].cbz",
+    "Chainsaw Man 121 [Chainsaw Man 121 JP]",
+    "[JP Rillant] BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "Jp Rillant/Kagurabachi 121 (2026).cbz",
+    "raw manga/Kagurabachi 121 (2026).cbz",
+    "raw-rillant/Kagurabachi 121 (2026).cbz",
+    "es latam/Kagurabachi 121 (2026).cbz",
+    "pt-br/Kagurabachi 121 (2026).cbz",
+  ])
+    assert.equal(wrongLanguage(value), true, value);
+  for (const value of [
+    "Raw Hero",
+    "Raw Hero.cbz",
+    "Raw Hero v01 (2023) (Digital) (Yen Press)",
+    "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "(RAW HERO)",
+    "(RAW HERO) v01.cbz",
+    "Raw Hero/Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "RAW HERO",
+    "Raw_Hero_v01",
+    "The_Raw_Hero",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko 121 (2023) (Digital) (Rillant).cbz",
+    "Oshi no Ko (2023).cbz",
+    "Oshi no Ko Vol 1 (2023) (Digital).cbz",
+    "Oshi no Ko Volume 1.cbz",
+    "Oshi no Ko Chapter 121.cbz",
+    "Oshi no Ko (Digital) v01.cbz",
+    "Oshi no Ko - v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko - Vol 1.cbz",
+    "[Oshi no Ko] v01 (2023) (Digital).cbz",
+    "It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "It Seems the Hero Is Dead v01",
+    "It Seems the Hero Is Dead v01.cbz",
+    "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01.cbz",
+    "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz",
+    "Oshi no Ko.cbz",
+    "Kagurabachi - Pt 1.cbz",
+    "Kagurabachi Pt 1.cbz",
+    "Ko v01 (2023) (Digital).cbz",
+    "It 121 (2026) (Digital) (Rillant).cbz",
+    "It c121 (2026) (Digital) (Rillant).cbz",
+    "It v01 (2023) (Digital) (Rillant).cbz",
+    "[Rillant] It 121 (2026) (Digital).cbz",
+    "Oshi no Ko 121 (2026) - It Ends Here.cbz",
+    "Raw Hero 121 (2026) - It Ends Here.cbz",
+    "Kagurabachi 121 (2026) [UK].cbz",
+    "Kagurabachi 121 (2026) EN-UK.cbz",
+    "UK/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) (Digital) - The Sun.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Cat and Mouse.cbz",
+    "Kagurabachi 121 (2026) - Under the Sun.cbz",
+    "Kagurabachi 121 (2026) - The Ice Queen.cbz",
+    "Kagurabachi 121 (2026) - May Showers.cbz",
+    "KAGURABACHI 121 (2026) - IT ENDS HERE.cbz",
+    "KAGURABACHI 121 (2026) - NO WAY BACK.cbz",
+    "KAGURABACHI 121 (2026) - TO THE TOP.cbz",
+    "KAGURABACHI 121 (2026) - AS IT WAS.cbz",
+    "Kagurabachi 121 (2026) - Part of Me.cbz",
+    "Kagurabachi 121 (2026) - Book of Days.cbz",
+    "Kagurabachi 121 (2026) - Special Delivery.cbz",
+    "Kagurabachi 121 (2026) - Pilot Light.cbz",
+    "Kagurabachi 121 (2026) - Extra Credit.cbz",
+    "Kagurabachi 121 (2026) - Raw Deal.cbz",
+    "Kagurabachi 121 (2026) - French Toast.cbz",
+    "Kagurabachi 121 (2026) - Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - The Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - Made in Japan.cbz",
+    "Kagurabachi 121 (2026) - The French Dispatch.cbz",
+    "Kagurabachi 121 (2026) - My French Toast.cbz",
+    "Kagurabachi 121 (2026) - The Spanish Princess.cbz",
+    "Kagurabachi 121 (2026) - Split Second.cbz",
+    "Kagurabachi 121 (2026) - Special One.cbz",
+    "Kagurabachi 121 (2026) - Pilot One.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice 1080p.cbz",
+    "Kagurabachi 121 (2026) - The Sun - sun.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Fin.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Pan.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Arm.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Lit.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Per.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Nor.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
+    "[Rillant] Kagurabachi 121 [English].cbz",
+    "[Rillant] Kagurabachi 121 [English] v2.cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) (v2).cbz",
+    "Kagurabachi - Chapter 121 [English].cbz",
+    "[TitanScans] Kagurabachi - Chapter 121 [English].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
+    "Kagurabachi 121 (2026) v2.cbz",
+    "Kagurabachi - Chap. 121 [English].cbz",
+    "One Piece 1130 (2026) - The Sun - Straw Hat.cbz",
+    "One Piece 1130 (2026) - Next of Kin.cbz",
+    "Kagurabachi_121_(2026)_-_The_Sun.cbz",
+    "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
+    "Kagurabachi 121 (2026) -The Sun.cbz",
+    "Kagurabachi 121 (2026): The Sun.cbz",
+    "Kagurabachi 121 (2026): No Way Back.cbz",
+    "Kagurabachi 121 (2026): Nail Polish.cbz",
+    "Raw Hero [Full]",
+    "Raw Hero [Full] v01-v03 (Complete)",
+    "Raw Hero Complete Edition",
+    "Raw Hero Complete Edition v01-v03 (Complete)",
+    "[Oshi no Ko Chapter 121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero 121] (2023) (Digital) (Rillant).cbz",
+    "[It Seems the Hero Is Dead Ch. 121] (2023) (Digital) (Rillant).cbz",
+    "[Oshi no Ko v121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero v01] (2023) (Digital).cbz",
+    "[Oshi no Ko v01] (2023) (Digital) (Yen Press).cbz",
+    "[Oshi no Ko - Vol. 1] (2023) (Digital) (Yen Press).cbz",
+    "[It Seems the Hero Is Dead v01] (2023) (Digital).cbz",
+  ])
+    assert.equal(wrongLanguage(value), false, value);
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "It Seems the Hero Is Dead",
+      aliases: [],
+    }),
+    false,
+  );
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "Chainsaw Man",
+      aliases: [],
+    }),
+    true,
+  );
+  const title: Title = {
+    id: "manga:raw-hero",
+    name: "Raw Hero",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/9901",
+    name: "Raw Hero 1 (2023) (Digital) (Yen Press)",
+    infoHash: "a".repeat(40),
+    seeds: 5,
+    issuer: "Yen Press",
+    language: "en",
+    files: ["Raw Hero 1 (2023) (Digital) (Yen Press).cbz"],
+    bytes: 1024,
+  };
+  const target = { data: title, season: 1, units: [1] };
+  const [verdict] = decide(target, [release]);
+  assert.equal(verdict.outcome, "review");
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
 });

@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { type State, digest } from "./state";
-import { Discovery, failure } from "./discovery";
+import { Discovery, failure, isMangaAnthology, mangaAnthologyGapEligible } from "./discovery";
 import {
   collectMangaEvidence,
   type Hit,
@@ -86,6 +86,26 @@ function sortedUnits(units: number[]) {
   return [...new Set(units.map(Number))]
     .filter((n) => Number.isSafeInteger(n) && n > 0)
     .sort((a, b) => a - b);
+}
+const ANTHOLOGY_RETRY_LIMIT = 12;
+const CURRENT_LIMIT_DETAILS_SQL =
+  "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) and detail ~ '(BUDGET(?:_SHARE)?|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|CONFIG|INDEXERS|REQUIRED|CONTROL|PROVIDER_[A-Z_]+)$' order by id desc limit 100";
+const BENIGN_DISCOVERY_LIMITS = new Set([
+  "PROWLARR_CONFIG",
+  "WEB_CONFIG",
+  "NO_ADDITIONAL_INDEXERS",
+]);
+function discoveryLimitCodes(details: string[]) {
+  const limits = details
+    .map((detail) => detail.split(" \u00b7 ").at(-1))
+    .filter(
+      (code): code is string =>
+        typeof code === "string" &&
+        /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
+          code,
+        ),
+    );
+  return [...new Set(limits)];
 }
 function sameUnits(a: number[], b: number[]) {
   return a.length === b.length && a.every((value, index) => value === b[index]);
@@ -183,6 +203,18 @@ function chosenListingMatches(release: Hit, chosen: ChosenListingRow) {
   if (chosen.kind === "single") return parsed.kind === "single" && parsed.issue === chosen.issue;
   if (chosen.kind === "edition") return parsed.kind === "edition";
   return false;
+}
+function anthologyChapterOffer(s: Search, release: Hit, offer: BookOffer) {
+  if (s.data.kind !== "manga" || !offer.plan.complete || offer.plan.wholeEdition) return false;
+  if (!isMangaAnthology(release.name) || !isMangaAnthology(offer.plan.name)) return false;
+  if (offer.plan.source !== "nyaa" || offer.plan.provider !== "nyaa") return false;
+  if (typeof offer.plan.infoHash !== "string" || !/^[a-f0-9]{40}$/i.test(offer.plan.infoHash))
+    return false;
+  if (typeof offer.plan.file !== "string" || !offer.plan.file) return false;
+  if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
+  const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
+  if (!coverage.length || !sameUnits(coverage, [offer.unit])) return false;
+  return sortedUnits(s.units).includes(offer.unit);
 }
 function bookOfferForUnits(
   s: Search,
@@ -806,7 +838,20 @@ export class Searches {
         "insert into discoveries(request,key,release,decision,priority,attempt) select $1,key,release,decision,priority,$2 from jsonb_to_recordset($3) as r(key text,release jsonb,decision jsonb,priority integer) on conflict(request,key) do update set attempt=$2,priority=excluded.priority,release=excluded.release,decision=excluded.decision,accepted=case when (discoveries.release->>'infoHash') is distinct from (excluded.release->>'infoHash') then false else discoveries.accepted end",
         [s.request, s.attempt + increment, JSON.stringify(payload)],
       );
-      if (logNotes) for (const n of notes) await journal(db, s.request, "QUERY", n);
+      if (logNotes) {
+        const uniqueNotes = [...new Set(notes)];
+        if (uniqueNotes.length) {
+          const known = new Set(
+            (
+              await db.query(
+                "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) order by id desc limit 500",
+                [s.request],
+              )
+            ).rows.map((row: { detail?: unknown }) => String(row.detail ?? "")),
+          );
+          for (const n of uniqueNotes) if (!known.has(n)) await journal(db, s.request, "QUERY", n);
+        }
+      }
       return true;
     });
     if (done && increment) s.attempt++;
@@ -866,6 +911,7 @@ export class Searches {
       };
       const chosen = await this.chosenListings(s.request, db);
       let activeChosen = chosen;
+      let approvalScope: "comic" | "mangaEdition" | "mangaChapter" = "comic";
       if (chosen.length) {
         const failedRows = (
           await db.query(
@@ -935,11 +981,17 @@ export class Searches {
           undefined,
           effectiveContext,
         );
-        if (!offer?.plan.complete || !offer.plan.wholeEdition) return false;
+        if (!offer?.plan.complete) return false;
         if (offer.plan.title !== s.data.id || offer.plan.year !== s.data.year) return false;
         const requested = sortedUnits(s.requested ?? s.units);
         const coverage = sortedUnits(offer.plan.coverage ?? [offer.unit]);
-        if (!requested.length || !requested.every((unit) => coverage.includes(unit))) return false;
+        if (offer.plan.wholeEdition) {
+          if (!requested.length || !requested.every((unit) => coverage.includes(unit))) return false;
+          approvalScope = "mangaEdition";
+        } else if (anthologyChapterOffer(s, current.release, offer)) {
+          if (!coverage.length || !coverage.every((unit) => s.units.includes(unit))) return false;
+          approvalScope = "mangaChapter";
+        } else return false;
         approvedKeys = [discoveryKey];
       } else {
         const candidate = (row: (typeof rows)[number]) => {
@@ -1060,9 +1112,11 @@ export class Searches {
         (approvedKeys.length > 1 ? " and " + (approvedKeys.length - 1) + " more" : "") +
         (chosen.length && !chosenFailed
           ? " once automatically for the chosen comic listing. No standing trust, pack or bypass is created."
-          : s.data.kind === "manga"
+          : approvalScope === "mangaEdition"
             ? " once automatically for this complete manga edition. No standing trust, pack or bypass is created."
-            : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
+            : approvalScope === "mangaChapter"
+              ? " once automatically for this verified chapter file. No standing trust, pack or bypass is created."
+              : " once automatically for this exact comic request. No standing trust, pack or bypass is created.");
       await db.query(
         "update searches set phase='transferring',due=now(),changed=now(),revision=revision+1,summary=$2,expires=case when expires<=now() then now()+interval '30 days' else expires end where request=$1",
         [s.request, summary],
@@ -1078,7 +1132,7 @@ export class Searches {
     try {
       const logs = (
         await this.state.pool.query(
-          "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 80",
+          "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) order by id desc limit 80",
           [s.request],
         )
       ).rows as { detail: string }[];
@@ -1168,6 +1222,43 @@ export class Searches {
       return undefined;
     }
   }
+  private anthologyRetryable(s: Search) {
+    return !!s.mangaCollection && mangaAnthologyGapEligible(s);
+  }
+  private async anthologyRetriesToday(s: Search) {
+    try {
+      const result = await this.state.pool.query(
+        "select count(*)::int as n from search_log where request=$1 and code='ANTHOLOGY_RETRY' and happened>=date_trunc('day',now())",
+        [s.request],
+      );
+      const count = Number(result.rows[0]?.n ?? 0);
+      return Number.isFinite(count) && count >= 0 ? count : 0;
+    } catch {
+      return s.attempt;
+    }
+  }
+  private async recordAnthologyRetry(s: Search) {
+    try {
+      await this.state.pool.query(
+        "insert into search_log(request,code,detail) values($1,'ANTHOLOGY_RETRY',$2)",
+        [s.request, this.anthologyRetrySummary(s)],
+      );
+    } catch {
+      // Bounded retry bookkeeping must not fail the search.
+    }
+  }
+  private anthologyRetrySummary(s: Search) {
+    const needs = s.mangaPlan?.needs ?? [];
+    return (
+      "Uncovered chapters " +
+      formatMangaUnits(s.units) +
+      ": searching weekly anthology packs for missing chapters." +
+      (needs.length ? " " + needs.slice(0, 2).join(" ") : "") +
+      " See /history " +
+      s.request.slice(0, 8) +
+      "."
+    );
+  }
   private async choose(s: Search, entries: Grant[], recentNotes: string[] = []) {
     let choices = (
       await this.state.pool.query(
@@ -1226,25 +1317,14 @@ export class Searches {
           false,
         );
       }
-      if (s.attempt <= 1) {
+      if (s.attempt <= 1 && !this.anthologyRetryable(s)) {
         const report = await this.firstSearchReport(s, recentNotes);
         if (report) return this.set(s, "waiting", report, 86400);
       }
-      const result = await this.state.pool.query(
-        "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
-        [s.request],
-      );
+      const result = await this.state.pool.query(CURRENT_LIMIT_DETAILS_SQL, [s.request]);
       const details = [...result.rows.map((row) => String(row.detail)), ...recentNotes];
-      const limits = details
-        .map((detail) => detail.split(" · ").at(-1))
-        .filter(
-          (c): c is string =>
-            typeof c === "string" &&
-            /CONFIG|INDEXERS|REQUIRED|LAYOUT|COOLDOWN|RATE_LIMIT|BUDGET|CONTROL|PROVIDER_HTTP|PROVIDER_TEMPORARY|PROVIDER_AUTH|PROVIDER_TIMEOUT|PROVIDER_DNS/.test(
-              c,
-            ),
-        );
-      const uniqueLimits = [...new Set(limits)];
+      const uniqueLimits = discoveryLimitCodes(details);
+      const effectiveLimits = uniqueLimits.filter((code) => !BENIGN_DISCOVERY_LIMITS.has(code));
       const providerName = (label: string) => {
         const lower = label.toLowerCase();
         if (lower.startsWith("getcomics")) return "GetComics";
@@ -1302,15 +1382,23 @@ export class Searches {
         ),
       ];
       const limitProvider = limitProviders[0] ?? "search";
-      const reason = uniqueLimits.includes("COOLDOWN") || uniqueLimits.includes("RATE_LIMIT")
+      const reason = effectiveLimits.includes("COOLDOWN") || effectiveLimits.includes("RATE_LIMIT")
         ? limitProvider + " asked us to wait before more requests. "
-        : uniqueLimits.includes("ACCESS_REQUIRED")
+        : effectiveLimits.includes("ACCESS_REQUIRED")
           ? limitProvider + " blocked access temporarily. "
-          : uniqueLimits.includes("LAYOUT_CHANGED")
+          : effectiveLimits.includes("LAYOUT_CHANGED")
             ? limitProvider + " page format changed and the provider is paused. "
-            : uniqueLimits.length
-              ? "Limited search (" + uniqueLimits.join(", ") + "). "
+            : effectiveLimits.length
+              ? "Limited search (" + effectiveLimits.join(", ") + "). "
               : "No viable match. ";
+      if (
+        this.anthologyRetryable(s) &&
+        !effectiveLimits.length &&
+        (await this.anthologyRetriesToday(s)) < ANTHOLOGY_RETRY_LIMIT
+      ) {
+        await this.recordAnthologyRetry(s);
+        return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+      }
       return this.set(
         s,
         "waiting",
@@ -1465,6 +1553,46 @@ export class Searches {
       if (!planned.length) {
         const needs = s.mangaPlan?.needs ?? [];
         const missing = formatMangaUnits(s.units);
+        const recent = (
+          await this.state.pool.query(CURRENT_LIMIT_DETAILS_SQL, [s.request])
+        ).rows.map((row: { detail?: unknown }) => String(row.detail ?? ""));
+        const limitCodes = discoveryLimitCodes(recent).filter(
+          (code) => !BENIGN_DISCOVERY_LIMITS.has(code),
+        );
+        if (limitCodes.includes("BUDGET")) {
+          const reset = (
+            await this.state.pool.query(
+              "select to_char(date_trunc('day', now()) + interval '1 day', 'YYYY-MM-DD HH24:MI TZ') as at, extract(epoch from (date_trunc('day', now()) + interval '1 day' - now())) as seconds",
+            )
+          ).rows[0] as { at?: string; seconds?: number } | undefined;
+          const at = reset?.at ?? "00:00";
+          const delay = Math.max(1, Math.ceil(Number(reset?.seconds ?? 3600)));
+          return this.set(
+            s,
+            "waiting",
+            `Limited search: daily Nyaa search limit reached. Will try again at ${at} when the limit resets. See /history ${s.request.slice(0, 8)}.`,
+            delay,
+          );
+        }
+        if (limitCodes.length) {
+          return this.set(
+            s,
+            "waiting",
+            "Limited search (" +
+              limitCodes.join(", ") +
+              "). Retrying daily for up to 30 days. See /history " +
+              s.request.slice(0, 8) +
+              ".",
+            86400,
+          );
+        }
+        if (
+          this.anthologyRetryable(s) &&
+          (await this.anthologyRetriesToday(s)) < ANTHOLOGY_RETRY_LIMIT
+        ) {
+          await this.recordAnthologyRetry(s);
+          return this.set(s, "searching", this.anthologyRetrySummary(s), 60);
+        }
         return this.set(
           s,
           "waiting",
@@ -1588,7 +1716,8 @@ export class Searches {
           // A complete form of the right work is selected without asking even
           // when another complete form (e.g. #1-6 vs #1-5) is also offered.
           // Ask only when another offer points at a different work/run.
-          if (!offer.plan.wholeEdition && (await workConflict())) {
+          const verifiedAnthology = anthologyChapterOffer(s, h, offer);
+          if (!offer.plan.wholeEdition && !verifiedAnthology && (await workConflict())) {
             autoNote = "Automatic approval skipped: another offer differs in series, year or coverage. ";
           } else {
             const approved = await this.autoApprove(s, option.key, fitContext);

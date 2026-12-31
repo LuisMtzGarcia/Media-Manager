@@ -591,7 +591,7 @@ export function isMangaEditionAssetUnit(unit: number) {
 }
 
 const WHOLE_EDITION_REJECT =
-  /\b(?:movie|film|live[- ]action|academy|gaiden|side[- ]?story|spin[- ]?off|prequel|sequel|anthology|one[- ]?shot|artbook|databook|guidebook|novel|novels|light\s+novel|audiobook|audio\s+book|soundtrack|magazine)\b/i;
+  /\b(?:movie|film|live[- ]action|academy|gaiden|side[- ]?story|spin[- ]?off|prequel|sequel|anthology|one[- ]?shot|art[\s_-]*books?|data[\s_-]*books?|fan[\s_-]*books?|guide[\s_-]*books?|illustrations?|artworks?|art[\s_-]*works?|character[\s_-]*books?|picture[\s_-]*books?|artbook|databook|guidebook|omakes?|bonus(?:es)?|extras?|specials?|pilots?|variants?|splits?|novel|novels|light\s+novel|audiobook|audio\s+book|soundtrack|magazine)\b|\(\s*(?:sp|specials?|extras?|bonus(?:es)?|omakes?|books?|illustrations?|art[\s_-]*books?)\s*\)/i;
 const EDITION_WORD =
   /^(?:master|deluxe|omnibus|complete|completed|full|edition|official|perfect|ultimate|collector|collectors|collector's|library|hardcover|paperback|revised|remastered|kanzenban|digital|scan|scanlation|ver|version|by)$/i;
 const COMPLETE_MARKER = /\b(?:complete|completed|full|entire|all[-\s]?in[-\s]?one)\b|\[\s*full\s*\]|\[\s*complete\s*\]/i;
@@ -732,9 +732,10 @@ function siblingSupport(
   let blocked = false;
   for (const name of siblingNames) {
     if (typeof name !== "string" || name === ownName) continue;
+    if (wrongLanguage(name, t)) continue;
     const split = editionSplit(t, name);
     if (!split) continue;
-    if (wrongLanguage(split.restText) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
+    if (wrongLanguage(split.restText, t) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
     const label = editionLabel(split.restText);
     const max = maxVolumeNumber(split.restCheck);
     const range = explicitRange(split.restCheck);
@@ -774,9 +775,10 @@ export function wholeMangaEdition(
   const infoHash = release.infoHash ?? "";
   if (!/^[a-f0-9]{40}$/i.test(infoHash)) return;
   const name = release.name;
+  if (wrongLanguage(name, t)) return;
   const own = editionSplit(t, name);
   if (!own) return;
-  if (wrongLanguage(own.restText) || WHOLE_EDITION_REJECT.test(own.restText)) return;
+  if (wrongLanguage(own.restText, t) || WHOLE_EDITION_REJECT.test(own.restText)) return;
   const files: { volume: number; file: string }[] = [];
   const seen = new Set<number>();
   for (const raw of release.files) {
@@ -784,12 +786,13 @@ export function wholeMangaEdition(
     if (!canonical) return;
     const isArchive = /\.(?:cbz|cbr|zip|rar|7z|pdf|epub)$/i.test(canonical);
     const leaf = canonical.split("/").at(-1) ?? canonical;
+    if (wrongLanguage(canonical, t)) return;
     const fileSplit = editionSplit(t, leaf);
     if (!fileSplit) {
       if (isArchive) return;
       continue;
     }
-    if (wrongLanguage(fileSplit.restText) || WHOLE_EDITION_REJECT.test(fileSplit.restText)) return;
+    if (wrongLanguage(fileSplit.restText, t) || WHOLE_EDITION_REJECT.test(fileSplit.restText)) return;
     const parsed = parseMangaFile(t, canonical);
     if (!parsed) {
       if (isArchive) return;

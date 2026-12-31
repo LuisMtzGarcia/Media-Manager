@@ -4,10 +4,14 @@ import { html, rss } from "./listings";
 import type { Hit } from "./selection";
 import type { Title } from "./catalog";
 import {
+  cutSubtitleText,
   isMultiUnitTail,
   matchSeriesPrefix,
   normalizeListing,
+  specialChapterMarker,
   stripLeadingTags,
+  stripTrailingRevision,
+  validMangaYear,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -20,10 +24,11 @@ const NON_SINGLE =
 
 function singleChapterTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
-  if (/\b(?:bonus|extra|extras|special|variant|omnibus)\b/i.test(rest)) return false;
-  if (isMultiUnitTail(rest, allowedYear) || CHAPTER.test(rest)) return false;
-  const cleaned = rest
+  const cleanRest = stripTrailingRevision(rest);
+  if (specialChapterMarker(cleanRest)) return false;
+  const metadataRest = cutSubtitleText(cleanRest);
+  if (isMultiUnitTail(metadataRest, allowedYear) || CHAPTER.test(metadataRest)) return false;
+  const cleaned = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
     .replace(/\bv\d+\b/gi, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ");
@@ -125,8 +130,8 @@ export function parseNyaaPage(body: string): Hit[] {
 
 export function nyaaUnit(raw: string, title: Title): number | undefined {
   const full = normalizeListing(raw);
-  if (!full || wrongLanguage(full) || NON_SINGLE.test(full)) return;
-  const name = stripLeadingTags(raw);
+  if (!full || wrongLanguage(full, title) || NON_SINGLE.test(full)) return;
+  const name = stripLeadingTags(raw).replace(/_/g, " ");
   if (!name) return;
   const explicit = CHAPTER.exec(name);
   if (explicit && explicit.index !== undefined) {
@@ -138,7 +143,7 @@ export function nyaaUnit(raw: string, title: Title): number | undefined {
       .trim();
     const series = matchSeriesPrefix(prefix, title);
     if (!series) return;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     const rest = name.slice(explicit.index + explicit[0].length);
     if (!singleChapterTail(rest, title.year)) return;
     return unit;
@@ -151,7 +156,7 @@ export function nyaaUnit(raw: string, title: Title): number | undefined {
       .trim();
     const series = matchSeriesPrefix(prefix, title);
     if (!series) continue;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     if (YEAR_NUMBER.test(token[1])) continue;
     const unit = validUnit(token[1]);
     if (unit === undefined) return;

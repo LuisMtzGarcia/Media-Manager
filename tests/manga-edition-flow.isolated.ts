@@ -20,14 +20,17 @@ import timersPromises = require("node:timers/promises");
 import test from "node:test";
 import type { PoolClient } from "pg";
 import { Acquisition } from "../packages/core/acquire";
+import { bookOffer, isBookPlan } from "../packages/core/book-acquisition";
+import { wrongLanguage } from "../packages/core/book-feed-match";
 import { normalizeBook } from "../packages/core/book-normalize";
+import { decide, type Hit } from "../packages/core/selection";
 import { bookPath, generateBook, inspectBook } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { control } from "../packages/core/controls";
 import { Discovery } from "../packages/core/discovery";
 import { MANGA_EDITION_ASSET_BASE, mangaEditionAssetUnit } from "../packages/core/manga";
 import { Requests } from "../packages/core/requests";
-import { Searches } from "../packages/core/search";
+import { Searches, type Job, type Transport } from "../packages/core/search";
 import { digest, State } from "../packages/core/state";
 import { Storage } from "../packages/core/storage";
 import type { Library } from "../packages/core/komga";
@@ -2175,3 +2178,2706 @@ for (const mode of ["gap", "download-dies", "check-fails"] as const) {
     }
   });
 }
+
+type AnthologyPack = {
+  id: number;
+  title: string;
+  hash: string;
+  seeds: number;
+  files: string[];
+};
+
+function anthologyHttp(packs: AnthologyPack[]) {
+  return (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+      const q = url.searchParams.get("q") ?? "";
+      if (q === "Weekly Viz")
+        return new Response(
+          nyaaFeed(
+            packs.map((pack) => ({
+              id: pack.id,
+              title: pack.title,
+              hash: pack.hash,
+              seeds: pack.seeds,
+            })),
+          ),
+          { status: 200 },
+        );
+      return new Response(nyaaFeed([]), { status: 200 });
+    }
+    if (url.pathname === "/") return new Response("<html><body>No results</body></html>", { status: 200 });
+    const id = Number(url.pathname.match(/^\/view\/(\d+)$/)?.[1]);
+    const pack = packs.find((entry) => entry.id === id);
+    if (!pack) return new Response("missing", { status: 404 });
+    return new Response(detailHtml(pack.files), { status: 200 });
+  }) as typeof fetch;
+}
+
+async function seedAnthologyRequest(
+  state: State,
+  title: Title,
+  units: number[],
+  options: { series?: boolean } = {},
+) {
+  return await state.tx(async (db) => {
+    await state.put(db, title);
+    const request = (
+      await db.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,$2::int[]) returning id",
+        [title.id, units],
+      )
+    ).rows[0].id as string;
+    await db.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary) values($1,'searching',now()-interval '1 second',now()+interval '30 days',0,0,now(),'')",
+      [request],
+    );
+    await db.query(
+      "insert into assets(title,season,unit,state) select $1,1,n,'needs_source' from unnest($2::int[]) n on conflict do nothing",
+      [title.id, units],
+    );
+    if (options.series !== false)
+      await db.query(
+        "insert into manga_intents(actor,title,season,scope,chapter,status,request,updated) values('local',$1,1,'series',null,'confirmed',$2,now()) on conflict(actor,title,season) do update set scope='series',chapter=null,status='confirmed',request=$2,updated=now()",
+        [title.id, request],
+      );
+    return request;
+  });
+}
+
+async function runNow(state: State, engine: Searches, request: string) {
+  await state.pool.query("update searches set due=now() where request=$1", [request]);
+  await engine.run(request);
+}
+
+test("isolated anthology no-candidate pass keeps short retry and later week auto-starts", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const validHash = "b".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9001,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "1".repeat(40),
+      seeds: 10,
+      files: ["Other Series 121.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9002,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "2".repeat(40),
+      seeds: 9,
+      files: ["Kagurabachi 122.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9003,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 21 2026",
+      hash: "3".repeat(40),
+      seeds: 8,
+      files: ["Other Series 122.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9004,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 22 2026",
+      hash: "4".repeat(40),
+      seeds: 7,
+      files: ["Other Series 123.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9005,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 42 2026",
+      hash: validHash,
+      seeds: 1,
+      files: ["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  await runNow(state, engine, request);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  const searchingLogs = (
+    await state.pool.query(
+      "select count(*)::int as n from search_log where request=$1 and code='SEARCHING'",
+      [request],
+    )
+  ).rows[0] as { n: number };
+  assert.equal(searchingLogs.n, 1);
+  await runNow(state, engine, request);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, validHash);
+});
+
+test("isolated single-file anthology pack auto-starts with exact file in series-collection mode", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const hash = "c".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9101,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash,
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  let row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.equal(row.phase, "transferring");
+  assert.doesNotMatch(row.summary, /Automatic approval skipped/);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, hash);
+  assert.deepEqual(plan.coverage, [121]);
+  assert.equal(plan.complete, true);
+});
+
+test("isolated scan-group tagged anthology pack file auto-starts in series-collection mode", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:group-tag-anthology",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const hash = "d".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9105,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 23 2026",
+      hash,
+      seeds: 5,
+      files: ["[Rillant] Kagurabachi 121 [English] v2.cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.equal(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "[Rillant] Kagurabachi 121 [English] v2.cbz");
+  assert.equal(plan.infoHash, hash);
+  assert.deepEqual(plan.coverage, [121]);
+  assert.equal(plan.complete, true);
+});
+
+test("isolated anthology retry is bounded and dedupes unchanged QUERY notes", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9201,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "d".repeat(40),
+      seeds: 5,
+      files: ["Other Series 121.cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  const queryCount = async () =>
+    Number(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from search_log where request=$1 and code='QUERY'",
+          [request],
+        )
+      ).rows[0].n,
+    );
+  await runNow(state, engine, request);
+  const firstQueries = await queryCount();
+  assert.ok(firstQueries > 0, "first pass records discovery notes");
+  for (let pass = 0; pass < 4; pass++) await runNow(state, engine, request);
+  const afterFive = await queryCount();
+  assert.equal(afterFive, firstQueries, "unchanged QUERY notes must not be journaled again");
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121: searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected ~60s retry, got " + row.wait);
+  for (let pass = 0; pass < 9; pass++) await runNow(state, engine, request);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Retrying daily/);
+  assert.ok(Number(row.wait) >= 80000, "bounded retry must fall back to daily wait");
+  const retries = Number(
+    (
+      await state.pool.query(
+        "select count(*)::int as n from search_log where request=$1 and code='ANTHOLOGY_RETRY'",
+        [request],
+      )
+    ).rows[0].n,
+  );
+  assert.ok(retries > 0 && retries <= 12, "rapid retry markers must stay bounded, got " + retries);
+  assert.equal(await queryCount(), firstQueries, "QUERY notes stay deduplicated across retries");
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated ordinary and non-gap manga searches keep daily waiting", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const emptyHttp = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+      return new Response(nyaaFeed([]), { status: 200 });
+    return new Response("<html><body>No results</body></html>", { status: 200 });
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const ordinaryTitle: Title = {
+    id: "mangabaka:ordinary-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const ordinary = await seedAnthologyRequest(state, ordinaryTitle, [121], { series: false });
+  const ordinaryEngine = new Searches(state, transport, new Discovery(state, emptyHttp), async () => []);
+  await runNow(state, ordinaryEngine, ordinary);
+  let row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [ordinary],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /No viable match on first full search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "ordinary manga keeps daily wait");
+
+  const oldGapTitle: Title = {
+    id: "mangabaka:old-gap-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const oldGap = await seedAnthologyRequest(state, oldGapTitle, [5]);
+  const oldGapEngine = new Searches(state, transport, new Discovery(state, emptyHttp), async () => []);
+  await runNow(state, oldGapEngine, oldGap);
+  row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [oldGap],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /No viable match on first full search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "gap outside anthology window keeps daily wait");
+});
+
+test("isolated anthology provider failure keeps daily waiting instead of 60s retry", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:provider-failure-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const failingHttp = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss") {
+      if (url.searchParams.get("q") === "Kagurabachi") throw Error("synthetic socket failure");
+      return new Response(nyaaFeed([]), { status: 200 });
+    }
+    return new Response("<html><body>No results</body></html>", { status: 200 });
+  }) as typeof fetch;
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, failingHttp), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Limited search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "provider failure backs off daily");
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated RAW (JP)/(JPN) anthology files are rejected and never auto-approved", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:raw-language-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9301,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "e".repeat(40),
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) (JP).cbz (7.1 MiB)"],
+    },
+    {
+      id: 9302,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "f".repeat(40),
+      seeds: 4,
+      files: ["Kagurabachi 121 (2026) (JPN).cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  assert.doesNotMatch(row.summary, /Automatic approval skipped/);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated ordinary chapter gets its own unit query before anthology under fair-share budget", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:fair-share-chapter",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121], { series: false });
+  for (let index = 0; index < 9; index++) {
+    const pending = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,$2::int[]) returning id",
+        [title.id, [121]],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary) values($1,'searching',now()-interval '1 second',now()+interval '30 days',0,0,now(),'')",
+      [pending],
+    );
+  }
+  const queries: string[] = [];
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") queries.push(url.searchParams.get("q") ?? "");
+    if (url.pathname === "/" && url.searchParams.get("page") === "rss")
+      return new Response(nyaaFeed([]), { status: 200 });
+    return new Response("<html><body>No results</body></html>", { status: 200 });
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const unitIndex = queries.indexOf("Kagurabachi 121");
+  assert.ok(
+    unitIndex >= 0,
+    "unit query must be issued within the fair-share budget; got " + queries.join(","),
+  );
+  const anthologyIndex = queries.findIndex((q) => /Weekly Viz|MangaPlus|ShonenJump/.test(q));
+  assert.ok(
+    anthologyIndex === -1 || unitIndex < anthologyIndex,
+    "unit query must run before anthology calls; got " + queries.join(","),
+  );
+});
+
+test("isolated bare JP and RAW anthology files are rejected and never auto-approved", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:bare-language-retry",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9401,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "a1".repeat(20),
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) JP.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9402,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "b2".repeat(20),
+      seeds: 4,
+      files: ["Kagurabachi 121 (2026) RAW.cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  assert.doesNotMatch(row.summary, /Automatic approval skipped/);
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
+});
+
+async function seedPendingNewSearches(state: State, title: Title, count: number) {
+  for (let index = 0; index < count; index++) {
+    const pending = (
+      await state.pool.query(
+        "insert into requests(actor,title,season,units) values('local',$1,1,array[121]) returning id",
+        [title.id],
+      )
+    ).rows[0].id as string;
+    await state.pool.query(
+      "insert into searches(request,phase,due,expires,attempt,revision,changed,summary) values($1,'searching',now()-interval '1 second',now()+interval '30 days',0,0,now(),'')",
+      [pending],
+    );
+  }
+}
+
+test("isolated tight fair-share share 4 reaches exact unit query, Weekly Viz listing and detail", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:tight-share-4",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121, 135]);
+  await seedPendingNewSearches(state, title, 19);
+  const queries: string[] = [];
+  const requests: string[] = [];
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    requests.push(url.href);
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      queries.push(url.searchParams.get("q") ?? "");
+      if (url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9501,
+                title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                hash: "c".repeat(40),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    if (url.pathname === "/view/9501")
+      return new Response(
+        detailHtml(["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"]),
+        { status: 200 },
+      );
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  assert.ok(queries.includes("Kagurabachi 121"), "unit query within share: " + queries.join(","));
+  assert.ok(queries.includes("Weekly Viz"), "Weekly Viz listing within share: " + queries.join(","));
+  assert.ok(
+    requests.length <= 4,
+    "HTTP requests exceeded share 4: " + requests.length + " " + requests.join(" | "),
+  );
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+});
+
+test("isolated tight fair-share cap 6 reaches exact unit query, Weekly Viz listing and detail", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:tight-share-6",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121, 122, 123, 124, 125, 126, 127]);
+  await seedPendingNewSearches(state, title, 14);
+  const queries: string[] = [];
+  const requests: string[] = [];
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    requests.push(url.href);
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      queries.push(url.searchParams.get("q") ?? "");
+      if (url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9502,
+                title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+                hash: "d".repeat(40),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    if (url.pathname === "/view/9502")
+      return new Response(
+        detailHtml(["Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)"]),
+        { status: 200 },
+      );
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  assert.ok(queries.includes("Kagurabachi 121"), "unit query within share: " + queries.join(","));
+  assert.ok(queries.includes("Weekly Viz"), "Weekly Viz listing within share: " + queries.join(","));
+  assert.ok(
+    requests.length <= 6,
+    "HTTP requests exceeded cap 6: " + requests.length + " " + requests.join(" | "),
+  );
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+});
+
+test("isolated underscore and bracket JP_RAW anthology files are rejected", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:underscore-language",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9601,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "11".repeat(20),
+      seeds: 5,
+      files: ["Kagurabachi_121_(2026)_JP_RAW.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9602,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "22".repeat(20),
+      seeds: 4,
+      files: ["Kagurabachi 121 (2026) [JP_RAW].cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero title", () => {
+  for (const value of [
+    "Kagurabachi_121_(2026)_JP_RAW.cbz",
+    "Kagurabachi 121 (2026) [JP_RAW].cbz",
+    "Raw",
+    "(RAW)",
+    "[RAW]",
+    "Kagurabachi 121 RAW.cbz",
+    "Kagurabachi 121 (2026) JP.cbz",
+    "Kagurabachi 121 (2026) RAW Rillant.cbz",
+    "Kagurabachi 121 (2026) - RAW - Rillant.cbz",
+    "Kagurabachi 121 (2026) RAW 1080p.cbz",
+    "Kagurabachi 121 (2026) RAW v2.cbz",
+    "Kagurabachi 121 (2026) RAW Web.cbz",
+    "Kagurabachi.121.RAW.cbz",
+    "RAW/Kagurabachi 121 (2026) (Digital).cbz",
+    "JP/Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW!Kagurabachi 121 (2026) (Digital).cbz",
+    "RAW#1 Kagurabachi 121.cbz",
+    "Kagurabachi JP 121.cbz",
+    "Kagurabachi_Raw_121.cbz",
+    "Kagurabachi 121 (2026) (Rillant) JA 1080p.cbz",
+    "Raw (Rillant).cbz",
+    "Raw Rillant.cbz",
+    "[JP] BLAME! Master Edition v01-v06 (Complete)",
+    "RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT/Kagurabachi 121 (2026) (Digital).cbz",
+    "PT-BR/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) PT-BR.cbz",
+    "【RAW】 BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "PT BR/Kagurabachi 121 (2026) (Digital).cbz",
+    "ES LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp-Rillant",
+    "Jp-Rillant Kagurabachi 121 (2026).cbz",
+    "Chainsaw Man 121 (2018) [Japan].cbz",
+    "Chainsaw Man 121 (2018) [Japan Rillant].cbz",
+    "Japan/Kagurabachi 121 (2026).cbz",
+    "Japanese/Kagurabachi 121 (2026).cbz",
+    "Chainsaw Man Jp.cbz",
+    "Chainsaw Man Es.cbz",
+    "Chainsaw Man Pt.cbz",
+    "Chainsaw Man JP 121.cbz",
+    "Chainsaw Man JP Rillant 121.cbz",
+    "Kagurabachi 121 (2026) AR.cbz",
+    "Kagurabachi 121 (2026) [AR].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Arabic).cbz",
+    "Kagurabachi 121 (2026) (Digital) (عربي).cbz",
+    "Kagurabachi 121 (2026) Japan.cbz",
+    "Kagurabachi 121 (2026) JAP.cbz",
+    "Kagurabachi 121 (2026) PTBR.cbz",
+    "Kagurabachi 121 (2026) ESP.cbz",
+    "Kagurabachi 121 (2026) FRA.cbz",
+    "Kagurabachi 121 (2026) GER.cbz",
+    "Kagurabachi 121 (2026) ITA.cbz",
+    "Kagurabachi 121 (2026) RUS.cbz",
+    "Kagurabachi 121 (2026) KOR.cbz",
+    "Kagurabachi 121 (2026) CHI.cbz",
+    "Kagurabachi 121 (2026) [ITA].cbz",
+    "Kagurabachi 121 (2026) [CHS].cbz",
+    "Kagurabachi 121 (2026) [CHT].cbz",
+    "Kagurabachi 121 (2026) [POR].cbz",
+    "Kagurabachi 121 (2026) [SPA].cbz",
+    "ESLATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) [日本語].cbz",
+    "Kagurabachi 121 (2026) (Digital) [ไทย].cbz",
+    "Kagurabachi 121 (2026) (Digital) [Русский].cbz",
+    "Kagurabachi 121 (2026) (Digital) [हिन्दी].cbz",
+    "Kagurabachi 121 (2026) [TH].cbz",
+    "Kagurabachi 121 (2026) [VI].cbz",
+    "Kagurabachi 121 (2026) [PL].cbz",
+    "Kagurabachi 121 (2026) [NL].cbz",
+    "Kagurabachi 121 (2026) [Brazil].cbz",
+    "Kagurabachi 121 (2026) (Spain).cbz",
+    "Kagurabachi 121 (2026) [Spanisch].cbz",
+    "Kagurabachi 121 (2026) (Japonesa).cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz",
+    "Thai/Kagurabachi 121 (2026) (Digital).cbz",
+    "France/Kagurabachi 121 (2026) (Digital).cbz",
+    "Русский/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "JpV01/Kagurabachi 121 (2026) (Digital).cbz",
+    "EsTomo01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi_c121_Spanish.cbz",
+    "Espanol_LATAM/Kagurabachi 121 (2026) (Digital).cbz",
+    "Español_Scan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi c121 (2026) [Spanish_Scan].cbz",
+    "Omake/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variant/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variants/Kagurabachi 121 (2026) (Digital).cbz",
+    "Tome 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Omnibus/Kagurabachi 121 (2026) (Digital).cbz",
+    "SpanishScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "EspanolScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrenchScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non_English/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrTome01/Kagurabachi 121 (2026) (Digital).cbz",
+    "DeBand01/Kagurabachi 121 (2026) (Digital).cbz",
+    ".JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) Non_English.cbz",
+    "Kagurabachi 121 (2026) - Spanish.cbz",
+    "Kagurabachi 121 (2026) - Español Scan.cbz",
+    "Kagurabachi 121 (2026) - Non_English.cbz",
+    "Kagurabachi 121 (2026): Non_English.cbz",
+    "Kagurabachi 121 (2026) -_ Non_English.cbz",
+    "Kagurabachi 121 (2026) - Non-English.cbz",
+    "Kagurabachi 121 (2026) - Multi_Language.cbz",
+    "Kagurabachi 121 (2026): Multi Language.cbz",
+    "Kagurabachi 121 (2026) - Spanish by Rillant.cbz",
+    "Kagurabachi 121 (2026) - Español by Rillant.cbz",
+    "Kagurabachi 121 (2026) - By Rillant Spanish.cbz",
+    "Kagurabachi 121 (2026) - Translated by Rillant Spanish.cbz",
+    "Kagurabachi 121 (2026) - Spanish The Sun.cbz",
+    "Kagurabachi 121 (2026) - Spanish v2.cbz",
+    "Kagurabachi 121 (2026) - Spanish HQ.cbz",
+    "Kagurabachi 121 (2026): Spanish v2.cbz",
+    "Kagurabachi 121 (2026) – Non–English.cbz",
+    "Kagurabachi 121 (2026) Non–English.cbz",
+    "Kagurabachi 121 (2026) Non—English.cbz",
+    "Kagurabachi 121 (2026) [Latino].cbz",
+    "Kagurabachi 121 (2026) [Tibetan].cbz",
+    "Kagurabachi 121 (2026) [CHN].cbz",
+    "Kagurabachi 121 (2026) [BRA].cbz",
+    "Kagurabachi 121 (2026) [ZHO].cbz",
+    "SpanishScanlations/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non–English/Kagurabachi 121 (2026) (Digital).cbz",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz",
+    "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - jp.cbz",
+    "Kagurabachi 121 (2026) - The Sun - de.cbz",
+    "Kagurabachi 121 (2026) - The Sun - spa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTV.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTVRip.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es DDP5.1 TrueHD Atmos AV1.cbz",
+    "Kagurabachi 121 (2026) - The Sun - pt 1080p.cbz",
+    "Kagurabachi 121 (2026) - it 1080p.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p Blu-Ray.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
+    "Kagurabachi 121 (2026) - The Sun - afr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - amh.cbz",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz",
+    "Kagurabachi 121 (2026) - The Sun - xho.cbz",
+    "Kagurabachi 121 (2026) - The Sun - yid.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ltz.cbz",
+    "Kagurabachi 121 (2026) - The Sun - swa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Chichewa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Oromo.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es-419.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz",
+    "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun in Spanish.cbz",
+    "Kagurabachi 121 (2026) - Spanish Rillant.cbz",
+    "Kagurabachi 121 (2026) - French Danke.cbz",
+    "Kagurabachi 121 (2026) [VF].cbz",
+    "Kagurabachi 121 (2026) [Indo].cbz",
+    "Kagurabachi 121 (2026) [afr].cbz",
+    "Kagurabachi 121 (2026) [Chichewa].cbz",
+    "Kagurabachi 121 (2026) [Oromo].cbz",
+    "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Latinoamérica].cbz",
+    "Kagurabachi 121 (2026) [Französisch].cbz",
+    "Kagurabachi 121 (2026) [Giapponese].cbz",
+    "Kagurabachi 121 (2026) [Japanisch].cbz",
+    "Kagurabachi 121 (2026) [Chinesisch].cbz",
+    "Kagurabachi 121 (2026) [Russisch].cbz",
+    "Kagurabachi 121 (2026) [Polnisch].cbz",
+    "Kagurabachi 121 (2026) [Türkisch].cbz",
+    "Kagurabachi 121 (2026) [Version Russe].cbz",
+    "Kagurabachi 121 (2026) [Version Chinoise].cbz",
+    "Kagurabachi 121 (2026) [Version Coréen].cbz",
+    "Kagurabachi 121 (2026) [Version Vietnamien].cbz",
+    "Kagurabachi 121 (2026) [Version Turc].cbz",
+    "Kagurabachi 121 (2026) [Version Polonais].cbz",
+    "Kagurabachi 121 (2026) [VOSTFR].cbz",
+    "Kagurabachi 121 (2026) [Magyar].cbz",
+    "Kagurabachi 121 (2026) [Espagnol].cbz",
+    "Kagurabachi 121 (2026) (Version Espagnole).cbz",
+    "Kagurabachi 121 (2026) [Française].cbz",
+    "Kagurabachi 121 (2026) [Italienne].cbz",
+    "Kagurabachi 121 (2026) [Melayu].cbz",
+    "Kagurabachi 121 (2026) [Català].cbz",
+    "Kagurabachi 121 (2026) [ꜱᴘᴀɴɪꜱʜ].cbz",
+    "Kagurabachi 121 (2026) [ɢᴇʀᴍᴀɴ].cbz",
+    "Kagurabachi 121 (2026) [ᴘᴏʟɪꜱʜ].cbz",
+    "Illustration Book/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) [Čeština].cbz",
+    "Kagurabachi 121 (2026) [Română].cbz",
+    "Kagurabachi 121 (2026) [Srpski].cbz",
+    "Kagurabachi 121 (2026) [Lietuvių].cbz",
+    "Kagurabachi 121 (2026) [Farsi].cbz",
+    "Kagurabachi 121 (2026) [Mandarin].cbz",
+    "Kagurabachi 121 (2026) [Cantonese].cbz",
+    "Kagurabachi 121 (2026) [Tiếng Việt].cbz",
+    "Kagurabachi 121 (2026) [Non_English].cbz",
+    "Kagurabachi 121 (2026) [Francês].cbz",
+    "Kagurabachi 121 (2026) [Espanhol].cbz",
+    "Kagurabachi 121 (2026) [Alemão].cbz",
+    "Kagurabachi 121 (2026) [LATAM].cbz",
+    "Kagurabachi 121 (2026) (Malayalam).cbz",
+    "Kagurabachi 121 (2026) (Kannada).cbz",
+    "Kagurabachi 121 (2026) (Marathi).cbz",
+    "Kagurabachi 121 (2026) (Punjabi).cbz",
+    "Kagurabachi 121 (2026) (Gujarati).cbz",
+    "Kagurabachi 121 (2026) [THA].cbz",
+    "Kagurabachi 121 (2026) [Arab].cbz",
+    "Kagurabachi 121 (2026) (Italiana).cbz",
+    "Kagurabachi 121 (2026) (Deutsche).cbz",
+    "Kagurabachi 121 (2026) (Francés).cbz",
+    "Kagurabachi 121 (2026) (Digital) (Japonês).cbz",
+    "Kagurabachi 121 (2026) (Japonés).cbz",
+    "Kagurabachi 121 (2026) Japones.cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u200bAW.cbz",
+    "Kagurabachi 121 (2026) [R\u200bAW].cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\u200bP].cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u00adAW.cbz",
+    "Kagurabachi 121 (2026) (Digital) RA\u200cW.cbz",
+    "Jp-Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "【ＲＡＷ】 Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ＲＡＷ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[AR] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Arabic] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japonesa] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Brazil] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Spain) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Spanisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ไทย] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Русский] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[हिन्दी] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[J\uFE0FP] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non_English] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Francês] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espanhol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[LATAM] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Farsi] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Mandarin] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VF] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Latinoamérica] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Französisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Giapponese] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Française] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Italienne] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Melayu] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Català] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ꜱᴘᴀɴɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ɢᴇʀᴍᴀɴ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ᴘᴏʟɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Illustration Book/Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Lietuvių] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Magyar/Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tibetan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[CHN] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[BRA] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ZHO] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Non–English] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omake/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Non_English/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Non–English/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Variant/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Tome 1/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omnibus/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScan/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScanlations/Whole Ledger Master Edition v01-v03 (Complete)",
+    "FrTome01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "DeBand01/Whole Ledger Master Edition v01-v03 (Complete)",
+    ".JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (AR)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Italiana)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Deutsche)",
+    "Kagurabachi 121 (2026) Master Edition ES.cbz",
+    "Kagurabachi 121 (2026) Deluxe Edition FR.cbz",
+    "Kagurabachi 121 (2026) Official Release JP.cbz",
+    "Kagurabachi 121 (2026) [JP Rillant].cbz",
+    "Kagurabachi 121 (2026) [JP-Rillant].cbz",
+    "Kagurabachi 121 (2026) [RAW Rillant].cbz",
+    "Kagurabachi 121 (2026) [Raw Rillant].cbz",
+    "Kagurabachi 121 (2026) [Jp Rillant].cbz",
+    "Chainsaw Man 121 (2018) [RAW RILLANT].cbz",
+    "Chainsaw Man 121 (2018) [Viz Media JP].cbz",
+    "Chainsaw Man 121 [Chainsaw Man 121 JP]",
+    "[JP Rillant] BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "Jp Rillant/Kagurabachi 121 (2026).cbz",
+    "raw manga/Kagurabachi 121 (2026).cbz",
+    "raw-rillant/Kagurabachi 121 (2026).cbz",
+    "es latam/Kagurabachi 121 (2026).cbz",
+    "pt-br/Kagurabachi 121 (2026).cbz",
+  ])
+    assert.equal(wrongLanguage(value), true, value);
+  for (const value of [
+    "Raw Hero",
+    "Raw Hero.cbz",
+    "Raw Hero v01 (2023) (Digital) (Yen Press)",
+    "Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "(RAW HERO)",
+    "(RAW HERO) v01.cbz",
+    "Raw Hero/Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
+    "RAW HERO",
+    "Raw_Hero_v01",
+    "The_Raw_Hero",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press)",
+    "Oshi no Ko v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko 121 (2023) (Digital) (Rillant).cbz",
+    "Oshi no Ko (2023).cbz",
+    "Oshi no Ko Vol 1 (2023) (Digital).cbz",
+    "Oshi no Ko Volume 1.cbz",
+    "Oshi no Ko Chapter 121.cbz",
+    "Oshi no Ko (Digital) v01.cbz",
+    "Oshi no Ko - v01 (2023) (Digital) (Yen Press).cbz",
+    "Oshi no Ko - Vol 1.cbz",
+    "[Oshi no Ko] v01 (2023) (Digital).cbz",
+    "It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "It Seems the Hero Is Dead v01",
+    "It Seems the Hero Is Dead v01.cbz",
+    "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01.cbz",
+    "It Seems the Hero Is Dead/It Seems the Hero Is Dead v01 (2023) (Digital).cbz",
+    "[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz",
+    "Oshi no Ko.cbz",
+    "Kagurabachi - Pt 1.cbz",
+    "Kagurabachi Pt 1.cbz",
+    "Ko v01 (2023) (Digital).cbz",
+    "It 121 (2026) (Digital) (Rillant).cbz",
+    "It c121 (2026) (Digital) (Rillant).cbz",
+    "It v01 (2023) (Digital) (Rillant).cbz",
+    "[Rillant] It 121 (2026) (Digital).cbz",
+    "Oshi no Ko 121 (2026) - It Ends Here.cbz",
+    "Raw Hero 121 (2026) - It Ends Here.cbz",
+    "Kagurabachi 121 (2026) [UK].cbz",
+    "Kagurabachi 121 (2026) EN-UK.cbz",
+    "UK/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) (Digital) - The Sun.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) (Digital) - Cat and Mouse.cbz",
+    "Kagurabachi 121 (2026) - Under the Sun.cbz",
+    "Kagurabachi 121 (2026) - The Ice Queen.cbz",
+    "Kagurabachi 121 (2026) - May Showers.cbz",
+    "KAGURABACHI 121 (2026) - IT ENDS HERE.cbz",
+    "KAGURABACHI 121 (2026) - NO WAY BACK.cbz",
+    "KAGURABACHI 121 (2026) - TO THE TOP.cbz",
+    "KAGURABACHI 121 (2026) - AS IT WAS.cbz",
+    "Kagurabachi 121 (2026) - Part of Me.cbz",
+    "Kagurabachi 121 (2026) - Book of Days.cbz",
+    "Kagurabachi 121 (2026) - Special Delivery.cbz",
+    "Kagurabachi 121 (2026) - Pilot Light.cbz",
+    "Kagurabachi 121 (2026) - Extra Credit.cbz",
+    "Kagurabachi 121 (2026) - Raw Deal.cbz",
+    "Kagurabachi 121 (2026) - French Toast.cbz",
+    "Kagurabachi 121 (2026) - Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - The Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - Made in Japan.cbz",
+    "Kagurabachi 121 (2026) - The French Dispatch.cbz",
+    "Kagurabachi 121 (2026) - My French Toast.cbz",
+    "Kagurabachi 121 (2026) - The Spanish Princess.cbz",
+    "Kagurabachi 121 (2026) - Split Second.cbz",
+    "Kagurabachi 121 (2026) - Special One.cbz",
+    "Kagurabachi 121 (2026) - Pilot One.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice 1080p.cbz",
+    "Kagurabachi 121 (2026) - The Sun - sun.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Fin.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Pan.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Arm.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Lit.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Per.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Nor.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
+    "[Rillant] Kagurabachi 121 [English].cbz",
+    "[Rillant] Kagurabachi 121 [English] v2.cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) (v2).cbz",
+    "Kagurabachi - Chapter 121 [English].cbz",
+    "[TitanScans] Kagurabachi - Chapter 121 [English].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
+    "Kagurabachi 121 (2026) v2.cbz",
+    "Kagurabachi - Chap. 121 [English].cbz",
+    "One Piece 1130 (2026) - The Sun - Straw Hat.cbz",
+    "One Piece 1130 (2026) - Next of Kin.cbz",
+    "Kagurabachi_121_(2026)_-_The_Sun.cbz",
+    "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
+    "Kagurabachi 121 (2026) -The Sun.cbz",
+    "Kagurabachi 121 (2026): The Sun.cbz",
+    "Kagurabachi 121 (2026): No Way Back.cbz",
+    "Kagurabachi 121 (2026): Nail Polish.cbz",
+    "Raw Hero [Full]",
+    "Raw Hero [Full] v01-v03 (Complete)",
+    "Raw Hero Complete Edition",
+    "Raw Hero Complete Edition v01-v03 (Complete)",
+    "[Oshi no Ko Chapter 121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero 121] (2023) (Digital) (Rillant).cbz",
+    "[It Seems the Hero Is Dead Ch. 121] (2023) (Digital) (Rillant).cbz",
+    "[Oshi no Ko v121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero v01] (2023) (Digital).cbz",
+    "[Oshi no Ko v01] (2023) (Digital) (Yen Press).cbz",
+    "[Oshi no Ko - Vol. 1] (2023) (Digital) (Yen Press).cbz",
+    "[It Seems the Hero Is Dead v01] (2023) (Digital).cbz",
+  ])
+    assert.equal(wrongLanguage(value), false, value);
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "It Seems the Hero Is Dead",
+      aliases: [],
+    }),
+    false,
+  );
+  assert.equal(
+    wrongLanguage("[It Seems the Hero Is Dead] v01 (2023) (Digital).cbz", {
+      name: "Chainsaw Man",
+      aliases: [],
+    }),
+    true,
+  );
+  assert.equal(
+    wrongLanguage("カグラバチ 121 (2026) (Digital).cbz", {
+      name: "Kagurabachi",
+      aliases: ["カグラバチ"],
+    }),
+    true,
+  );
+  const title: Title = {
+    id: "manga:raw-hero",
+    name: "Raw Hero",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/9901",
+    name: "Raw Hero 1 (2023) (Digital) (Yen Press)",
+    infoHash: "a".repeat(40),
+    seeds: 5,
+    issuer: "Yen Press",
+    language: "en",
+    files: ["Raw Hero 1 (2023) (Digital) (Yen Press).cbz"],
+    bytes: 1024,
+  };
+  const target = { data: title, season: 1, units: [1] };
+  const [verdict] = decide(target, [release]);
+  assert.equal(verdict.outcome, "review");
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 1);
+});
+
+test("isolated RAW followed by group tokens is rejected and never auto-approved", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:raw-group-language",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9701,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+      hash: "33".repeat(20),
+      seeds: 5,
+      files: ["Kagurabachi 121 (2026) RAW Rillant.cbz (7.1 MiB)"],
+    },
+    {
+      id: 9702,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
+      hash: "44".repeat(20),
+      seeds: 4,
+      files: ["Kagurabachi 121 (2026) [RAW RILLANT].cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, 2);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated anthology midnight rollover ignores previous-day BUDGET notes", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:midnight-rollover",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121, 135]);
+  await seedPendingNewSearches(state, title, 19);
+  await state.pool.query(
+    "insert into search_log(request,code,detail,happened) values($1,'QUERY',$2,now()-interval '1 day')",
+    [request, "nyaa-rss · Kagurabachi 135 · BUDGET"],
+  );
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      if (url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9801,
+                title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                hash: "98".repeat(20),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    if (url.pathname === "/view/9801")
+      return new Response(detailHtml(["Other Series 121.cbz (7.1 MiB)"]), { status: 200 });
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121, ?135: searching weekly anthology packs/);
+  assert.doesNotMatch(row.summary, /daily Nyaa search limit reached/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected 60s retry, got " + row.wait);
+});
+
+test("isolated buried Weekly Viz provider failure forces daily backoff", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:buried-provider-failure",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      if (url.searchParams.get("page") === "rss") {
+        const q = url.searchParams.get("q");
+        if (q === "Weekly Viz") throw Error("synthetic socket failure");
+        if (q === "One Piece")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9901,
+                title: "One Piece 1 (2026)",
+                hash: "91".repeat(20),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Limited search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "provider failure must back off daily");
+});
+
+test("isolated language and special-chapter pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:language-special-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [SPA].cbz (7.1 MiB)",
+    "ESLATAM/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [日本語].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Part 1).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Bonus).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Spin-Off).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9750 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (19 + index) + " 2026",
+    hash: String(index + 51).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated script unicode dot-dir and special pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:script-unicode-special-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [ไทย].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz (7.1 MiB)",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Japonesa).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Omake).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Part-1).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9780 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (31 + index) + " 2026",
+    hash: String(index + 71).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated underscore merged-prefix and special pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:underscore-merged-prefix-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [Non_English].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Francês).cbz (7.1 MiB)",
+    "JpVol.01/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Omake/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (SP).cbz (7.1 MiB)",
+    "Kagurabachi c121 (2026) [Spanish_Scan].cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9790 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (41 + index) + " 2026",
+    hash: String(index + 81).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated residual folder special and subtitle pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:residual-folder-special-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Variant/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "SpanishScan/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Book_1).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Bonus1).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Farsi].cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9810 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (45 + index) + " 2026",
+    hash: String(index + 91).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated translated-language subtitle pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:translated-language-subtitle-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - Non_English.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026): Multi Language.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) -_ Non_English.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Non-English.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Spanish by Rillant.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Español by Rillant.cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9820 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (51 + index) + " 2026",
+    hash: String(index + 61).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated trailing-language and multiword special pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:trailing-language-multiword-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - The Sun - Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part One.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Bonus Chapter.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Magyar].cbz (7.1 MiB)",
+    "Magyar/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9830 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (57 + index) + " 2026",
+    hash: String(index + 71).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated translated-by and en-dash and part-of pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:translated-by-endash-partof-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - By Rillant Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Translated by Rillant Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) Non–English.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) Non—English.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part 2 of 2.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part 2 (Final).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9840 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (63 + index) + " 2026",
+    hash: String(index + 81).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated native-name and special-followup pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:native-name-special-followup-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [Espagnol].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Version Espagnole).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part 2 (Finale).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Omake - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Bonus Chapter - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Italienne].cbz (7.1 MiB)",
+  ];
+  const hashes = ["c1", "c2", "c3", "c4", "c5", "c6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9850 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (69 + index) + " 2026",
+    hash: (hashes[index] ?? "c7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated trailing-code and final-part pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:trailing-code-final-part-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - Part 2 - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Volume One - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Final Part.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - es.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - jp.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - de.cbz (7.1 MiB)",
+  ];
+  const hashes = ["d1", "d2", "d3", "d4", "d5", "d6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9860 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (75 + index) + " 2026",
+    hash: (hashes[index] ?? "d7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated in-language gaiden and small-caps pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:in-language-gaiden-smallcaps-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - The Sun in Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Spanish Rillant.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Gaiden - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Illustration Book.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Melayu].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [ꜱᴘᴀɴɪꜱʜ].cbz (7.1 MiB)",
+  ];
+  const hashes = ["e1", "e2", "e3", "e4", "e5", "e6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9870 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (81 + index) + " 2026",
+    hash: (hashes[index] ?? "e7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated combined-decimal trailing-spa artbook pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:combined-decimal-artbook-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi c120+121.cbz (7.1 MiB)",
+    "Kagurabachi c120.5.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - spa.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - Artbook Deluxe.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - Art Book.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [ɢᴇʀᴍᴀɴ].cbz (7.1 MiB)",
+  ];
+  const hashes = ["f1", "f2", "f3", "f4", "f5", "f6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9880 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (87 + index) + " 2026",
+    hash: (hashes[index] ?? "f7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated danke smallcap collection illustration pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:danke-smallcap-collection-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - French Danke.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [ᴘᴏʟɪꜱʜ].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Extras Collection.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Artbook Collection.cbz (7.1 MiB)",
+    "Illustration Book/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - Artbook Deluxe.cbz (7.1 MiB)",
+  ];
+  const hashes = ["a1", "a2", "a3", "a4", "a5", "a6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9890 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (93 + index) + " 2026",
+    hash: (hashes[index] ?? "a7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated trailing language code region and HD pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:trailing-code-region-hd-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - The Sun - es HD.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - es-419.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz (7.1 MiB)",
+  ];
+  const hashes = ["11", "12", "13", "14", "15", "16"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9900 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (99 + index) + " 2026",
+    hash: (hashes[index] ?? "16").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated VF and Indo anthology packs never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:vf-indo-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [VF].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Indo].cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9910 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (21 + index) + " 2026",
+    hash: (index === 0 ? "21" : "22").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated ISO3 and artwork/book pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:iso3-artwork-book-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [afr].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Chichewa].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Artwork.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Character Book.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Picture Book.cbz (7.1 MiB)",
+  ];
+  const hashes = ["31", "32", "33", "34", "35", "36"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9920 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (27 + index) + " 2026",
+    hash: (hashes[index] ?? "37").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated repeated same-day budget notes are not hidden by previous-day dedupe", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:same-day-budget",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  await state.pool.query(
+    "insert into discovery_shared_budget(provider,day,used) values('nyaa',current_date,90) on conflict(provider,day) do update set used=90",
+  );
+  for (const detail of [
+    "nyaa-rss · Kagurabachi · BUDGET",
+    "nyaa · control · BUDGET",
+  ])
+    await state.pool.query(
+      "insert into search_log(request,code,detail,happened) values($1,'QUERY',$2,now()-interval '1 day')",
+      [request, detail],
+    );
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    return new Response(nyaaFeed([]), { status: 200 });
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Limited search: daily Nyaa search limit reached/);
+  assert.ok(Number(row.wait) > 0, "budget exhaustion must wait for daily reset, got " + row.wait);
+});

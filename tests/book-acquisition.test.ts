@@ -2162,27 +2162,29 @@ function weeklyVizHit(week: number, chapter: number, hash: string): Hit {
   };
 }
 
-test("manga collection gaps select accepted later chapters and advance after each is acquired", async () => {
+test("manga collection gaps auto-start weekly anthology chapters and advance after each is acquired", async () => {
   const { state, request, transfers, searches, title } = kaguraGapSearch([
     weeklyVizHit(47, 140, "1".repeat(40)),
     weeklyVizHit(49, 142, "2".repeat(40)),
   ]);
   await searches.run(request);
-  assert.equal(state.searches.get(request)?.phase, "review");
-  assert.match(state.searches.get(request)?.summary ?? "", /Approve once with \/approve/);
-  assert.doesNotMatch(state.searches.get(request)?.summary ?? "", /Uncovered chapters/);
-  for (const discovery of state.discoveries.values()) discovery.accepted = true;
-  state.searches.get(request)!.enabled = true;
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  assert.ok(state.logs.some((row) => row.request === request && row.code === "AUTO_APPROVED"));
+  assert.equal(transfers.length, 0);
   await searches.run(request);
   assert.equal(transfers.length, 1);
   let plan = transfers[0].rule;
   assert.ok(isBookPlan(plan));
   assert.equal(plan.unit, 140);
   assert.equal(plan.file, "Kagurabachi 140 (2026) (Digital) (Rillant).cbz");
+  assert.deepEqual(plan.coverage, [140]);
+  assert.equal(plan.complete, true);
   assert.equal(state.searches.get(request)?.phase, "transferring");
-  // Once 140 is installed it leaves the missing set; the next later approved
+  // Once 140 is installed it leaves the missing set; the next later verified
   // chapter (142) is selected even though 121-139 remain missing.
   state.assets.get(`${title.id}|1|140`)!.state = "available";
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
   await searches.run(request);
   assert.equal(transfers.length, 2);
   plan = transfers[1].rule;
@@ -2197,11 +2199,289 @@ test("manga collection gaps still prefer a candidate covering the earliest missi
     weeklyVizHit(45, 121, "3".repeat(40)),
   ]);
   await searches.run(request);
-  for (const discovery of state.discoveries.values()) discovery.accepted = true;
-  state.searches.get(request)!.enabled = true;
+  assert.equal(state.searches.get(request)?.phase, "transferring");
   await searches.run(request);
   assert.equal(transfers.length, 1);
   const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+});
+
+test("weekly anthology exact English chapter auto-starts one unit without downloading the pack", async () => {
+  const valid = weeklyVizHit(19, 121, "4".repeat(40));
+  const { state, request, transfers, searches } = kaguraGapSearch([valid]);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  assert.ok(state.logs.some((row) => row.request === request && row.code === "AUTO_APPROVED"));
+  assert.equal(transfers.length, 0);
+  const accepted = [...state.discoveries.values()].filter((row) => row.accepted);
+  assert.equal(accepted.length, 1);
+  assert.equal(accepted[0].decision.outcome, "review");
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.deepEqual(plan.coverage, [121]);
+  assert.equal(plan.complete, true);
+  assert.equal(plan.infoHash, valid.infoHash);
+});
+
+test("weekly anthology combined 126+127 pack starts one unit at a time and never duplicates a unit", async () => {
+  const combined: Hit = {
+    provider: "nyaa",
+    ref: "/view/2109001",
+    name: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 30+31 2026",
+    infoHash: "6".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: [
+      "Kagurabachi 126 (2026) (Digital) (Rillant).cbz (7.1 MiB)",
+      "Kagurabachi 127 (2026) (Digital) (Rillant).cbz (7.2 MiB)",
+      "Other Series 126.cbz (7.0 MiB)",
+    ],
+    bytes: 2048,
+  };
+  const { state, request, transfers, searches, title } = kaguraGapSearch([combined]);
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  assert.equal(transfers.length, 0);
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  let plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 126);
+  assert.equal(plan.file, "Kagurabachi 126 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, combined.infoHash);
+  state.assets.get(`${title.id}|1|126`)!.state = "available";
+  await searches.run(request);
+  assert.equal(transfers.length, 2);
+  plan = transfers[1].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 127);
+  assert.equal(plan.file, "Kagurabachi 127 (2026) (Digital) (Rillant).cbz");
+  assert.equal(plan.infoHash, combined.infoHash);
+  assert.deepEqual(plan.coverage, [127]);
+  state.assets.get(`${title.id}|1|127`)!.state = "available";
+  await searches.run(request);
+  assert.equal(transfers.length, 2);
+  assert.equal(state.searches.get(request)?.phase, "searching");
+  assert.match(state.searches.get(request)?.summary ?? "", /Uncovered chapters 121/);
+});
+
+test("weekly anthology offers reject wrong series, spin-offs, wrong year, RAW, missing and duplicate files", () => {
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const target: Target = { data: title, season: 1, units: [121, 135] };
+  const pack = (
+    files: string[],
+    name = "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+  ): Hit => ({
+    provider: "nyaa",
+    ref: "/view/2108511",
+    name,
+    infoHash: "5".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files,
+    bytes: 1024,
+  });
+  const valid121 = pack([
+    "Kagurabachi 121 (2026) (Digital) (Rillant).cbz (7.1 MiB)",
+    "Other Series 121.cbz (7.0 MiB)",
+  ]);
+  const single121: Target = { ...target, units: [121] };
+  const [d121] = decide(single121, [valid121]);
+  const o121 = bookOffer(single121, valid121, d121);
+  assert.ok(o121);
+  assert.equal(o121.unit, 121);
+  assert.equal(o121.plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
+  assert.equal(o121.plan.complete, true);
+  assert.deepEqual(o121.plan.coverage, [121]);
+
+  const valid135 = pack(
+    ["Kagurabachi 135 (2026) (Digital) (Rillant).cbz (7.1 MiB)"],
+    "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 42 2026",
+  );
+  const single135: Target = { ...target, units: [135] };
+  const [d135] = decide(single135, [valid135]);
+  const o135 = bookOffer(single135, valid135, d135);
+  assert.ok(o135);
+  assert.equal(o135.unit, 135);
+  assert.equal(o135.plan.file, "Kagurabachi 135 (2026) (Digital) (Rillant).cbz");
+  assert.equal(o135.plan.complete, true);
+
+  const combined = pack(
+    [
+      "Kagurabachi 126 (2026) (Digital) (Rillant).cbz",
+      "Kagurabachi 127 (2026) (Digital) (Rillant).cbz",
+    ],
+    "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 30+31 2026",
+  );
+  const both: Target = { ...target, units: [126, 127] };
+  const [dBoth] = decide(both, [combined]);
+  const oBoth = bookOffer(both, combined, dBoth);
+  assert.ok(oBoth);
+  assert.equal(oBoth.unit, 126);
+  assert.equal(oBoth.plan.file, "Kagurabachi 126 (2026) (Digital) (Rillant).cbz");
+  const after126: Target = { ...both, availableUnits: [126] };
+  const [dAfter] = decide(after126, [combined]);
+  const oAfter = bookOffer(after126, combined, dAfter);
+  assert.ok(oAfter);
+  assert.equal(oAfter.unit, 127);
+  assert.equal(oAfter.plan.file, "Kagurabachi 127 (2026) (Digital) (Rillant).cbz");
+  const only127: Target = { ...target, units: [127] };
+  const [d127] = decide(only127, [combined]);
+  const o127 = bookOffer(only127, combined, d127);
+  assert.ok(o127);
+  assert.equal(o127.unit, 127);
+
+  const unsafe = [
+    pack(["Other Series 121.cbz", "Kagurabachi 122.cbz"]),
+    pack(["Kagurabachi Gaiden 121.cbz"]),
+    pack(["Kagurabachi (2024) 121.cbz"]),
+    pack(["Kagurabachi 121 (2025) (Digital) (Rillant).cbz"]),
+    pack(["Kagurabachi 121 (2026) [RAW].cbz"]),
+    pack(["Kagurabachi 121 (2026) (JP).cbz"]),
+    pack(["Kagurabachi 121 (2026) (JPN).cbz"]),
+    pack(["Kagurabachi 121 (2026) JP.cbz"]),
+    pack(["Kagurabachi_121_(2026)_JP_RAW.cbz"]),
+    pack(["Kagurabachi 121 (2026) [JP_RAW].cbz"]),
+    pack(["Kagurabachi 121 (2026) RAW.cbz"]),
+    pack(["Kagurabachi 121 (2026) RAW Rillant.cbz"]),
+    pack(["Kagurabachi 121 (2026) - RAW - Rillant.cbz"]),
+    pack(["Kagurabachi 121 (2026) RAW 1080p.cbz"]),
+    pack(["Kagurabachi 121 (2026) RAW v2.cbz"]),
+    pack(["Kagurabachi 121 (2026) RAW Web.cbz"]),
+    pack(["Kagurabachi.121.RAW.cbz"]),
+    pack(["RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["RAW/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["PT/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["PT-BR/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["PT BR/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["ES LATAM/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["Kagurabachi 121 (2026) Master Edition ES.cbz"]),
+    pack(["Kagurabachi 121 (2026) [JP Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) [JP-Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) [RAW Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) [Raw Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) [Jp Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) [RAW RILLANT].cbz"]),
+    pack(["Kagurabachi 121 (2026) [Japan Rillant].cbz"]),
+    pack(["Kagurabachi 121 (2026) Jp.cbz"]),
+    pack(["Kagurabachi 121 (2026) Es.cbz"]),
+    pack(["Kagurabachi 121 (2026) Pt.cbz"]),
+    pack(["Kagurabachi 121 (2026) JP Rillant 121.cbz"]),
+    pack(["Kagurabachi 121 (2026) [Viz Media JP].cbz"]),
+    pack(["Kagurabachi 121 (2026) [Chainsaw Man 121 JP].cbz"]),
+    pack(["Jp Rillant/Kagurabachi 121 (2026).cbz"]),
+    pack(["raw manga/Kagurabachi 121 (2026).cbz"]),
+    pack(["raw-rillant/Kagurabachi 121 (2026).cbz"]),
+    pack(["es latam/Kagurabachi 121 (2026).cbz"]),
+    pack(["pt-br/Kagurabachi 121 (2026).cbz"]),
+    pack(["【RAW】 Kagurabachi 121 (2026).cbz"]),
+    pack(["JP/Kagurabachi 121 (2026) (Digital).cbz"]),
+    pack(["Kagurabachi JP 121.cbz"]),
+    pack(["Kagurabachi 121 (2026) [JP].cbz"]),
+    pack(["Kagurabachi 121 (2026) [Spanish].cbz"]),
+    pack(["Kagurabachi 121 (Digital) (A).cbz", "Kagurabachi 121 (Digital) (B).cbz"]),
+    pack(["Kagurabachi 121-122.cbz"]),
+  ];
+  for (const candidate of unsafe) {
+    const [verdict] = decide(single121, [candidate]);
+    assert.equal(
+      bookOffer(single121, candidate, verdict),
+      undefined,
+      JSON.stringify(candidate.files),
+    );
+  }
+  const noLanguage = { ...valid121 };
+  delete noLanguage.language;
+  const [dNoLanguage] = decide(single121, [noLanguage]);
+  assert.equal(bookOffer(single121, noLanguage, dNoLanguage), undefined);
+  const nonEnglish = { ...valid121, language: "ja" };
+  const [dNonEnglish] = decide(single121, [nonEnglish]);
+  assert.equal(bookOffer(single121, nonEnglish, dNonEnglish), undefined);
+});
+
+test("disabled and cancelled manga requests never auto-start anthology chapters", async () => {
+  const disabled = kaguraGapSearch([weeklyVizHit(19, 121, "7".repeat(40))]);
+  disabled.state.logs.push({
+    request: disabled.request,
+    code: "ACQUISITION_DISABLED",
+    detail: "Acquisition disabled",
+  });
+  await disabled.searches.run(disabled.request);
+  assert.equal(disabled.transfers.length, 0);
+  assert.equal(disabled.state.searches.get(disabled.request)?.phase, "review");
+  assert.ok(!disabled.state.logs.some((row) => row.code === "AUTO_APPROVED"));
+  assert.ok([...disabled.state.discoveries.values()].every((row) => !row.accepted));
+
+  const cancelled = kaguraGapSearch([weeklyVizHit(19, 121, "8".repeat(40))]);
+  cancelled.state.searches.get(cancelled.request)!.phase = "cancelled";
+  await cancelled.searches.run(cancelled.request);
+  assert.equal(cancelled.transfers.length, 0);
+  assert.equal(cancelled.state.searches.get(cancelled.request)?.phase, "cancelled");
+  assert.ok(!cancelled.state.logs.some((row) => row.code === "AUTO_APPROVED"));
+});
+
+test("manga chapter gaps resume anthology discovery instead of parking for a day", async () => {
+  const state = new SearchMemory();
+  const title: Title = {
+    id: "mangabaka:708",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const units = [121, 140];
+  const request = state.seed(title, "local", units);
+  state.mangaIntents.set(`local|${title.id}|1`, "series");
+  const discovery = new Discovery(state as unknown as State);
+  const calls: Hit[][] = [[weeklyVizHit(47, 140, "1".repeat(40))], [weeklyVizHit(45, 121, "3".repeat(40))]];
+  let collected = 0;
+  discovery.collect = async () => {
+    const hits = calls[Math.min(collected, calls.length - 1)];
+    collected++;
+    return { hits: hits.map((hit) => structuredClone(hit)), notes: [] };
+  };
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const searches = new Searches(state as unknown as State, transport, discovery, async () => []);
+  await searches.run(request);
+  assert.equal(collected, 1);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  await searches.run(request);
+  assert.equal(transfers.length, 1);
+  state.assets.get(`${title.id}|1|140`)!.state = "available";
+  await searches.run(request);
+  assert.equal(state.searches.get(request)?.phase, "searching");
+  assert.match(state.searches.get(request)?.summary ?? "", /Uncovered chapters 121/);
+  assert.doesNotMatch(state.searches.get(request)?.summary ?? "", /Retrying daily/);
+  await searches.run(request);
+  assert.equal(collected, 2);
+  assert.equal(state.searches.get(request)?.phase, "transferring");
+  await searches.run(request);
+  assert.equal(transfers.length, 2);
+  const plan = transfers[1].rule;
   assert.ok(isBookPlan(plan));
   assert.equal(plan.unit, 121);
   assert.equal(plan.file, "Kagurabachi 121 (2026) (Digital) (Rillant).cbz");
