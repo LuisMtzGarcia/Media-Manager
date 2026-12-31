@@ -51,7 +51,7 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
     "espanhol espanhola espagnol espagnole espagnols espagnoles spagnolo spagnola spagnoli spagnole " +
-    "melayu catala indo " +
+    "melayu catala indo chichewa oromo " +
     "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
     "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
     "allemand allemande allemands allemandes tedesco tedesca tedeschi tedesche " +
@@ -118,6 +118,17 @@ const LANGUAGE_CODES = new Set([
   "sqi", "alb", "mkd", "mac", "kat", "geo", "hye", "arm", "aze", "kaz", "uzb",
   "tuk", "kir", "tgk", "mon", "nep", "sin", "sun", "jav", "ceb", "epo", "lat",
   "lit", "lav", "est",
+  "afr", "aka", "amh", "arg", "asm", "ava", "ave", "aym", "bak", "bam",
+  "bis", "bod", "tib", "bre", "cha", "che", "chu", "cor", "cos", "cre",
+  "div", "dsb", "dzo", "ewe", "fao", "fij", "fry", "ful", "grn", "gsw",
+  "hat", "hau", "hbs", "her", "hmo", "hsb", "ibo", "ido", "iii", "iku",
+  "ile", "ina", "ipk", "kau", "kik", "kin", "kom", "kon", "kua", "kur",
+  "lim", "lin", "lub", "lug", "mah", "mlg", "mri", "mao", "nau", "nav",
+  "ndo", "nno", "nob", "nya", "oci", "oji", "ori", "orm", "oss", "pli",
+  "que", "roh", "run", "sag", "san", "sme", "smi", "smo", "sna", "snd",
+  "som", "sot", "srd", "ssw", "swa", "tah", "tat", "tir", "ton", "tsn",
+  "tso", "twi", "uig", "ven", "wln", "wol", "xho", "yid", "yor",
+  "zha", "zul", "ltz",
 ]);
 const COUNTRY_CODES = new Set([
   "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw", "ax", "az",
@@ -175,7 +186,7 @@ const WORD_TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
 const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "uk", "au", "nz", "ie"]);
 const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
 const SPECIAL_PATH_RE =
-  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|illustrations?|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|partes?|pt|pts|book|books|tomo|tomos?|tomes?|tankobon)(?=$|[\s._-]|\d)/i;
+  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|illustrations?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|partes?|pt|pts|book|books|tomo|tomos?|tomes?|tankobon)(?=$|[\s._-]|\d)/i;
 const VOLUME_SUFFIX_RE =
   /^(?:(?:v|vol|volume|tomos?|tomes?|book|books|ch|chapter|issue|tankobon|band|bands)|scan(?:s|lation(?:s)?)?|raws?|translations?|translated|subs?|edition|version|release|manga|comics?)$/i;
 const METADATA_SUBTITLE_WORDS = new Set([
@@ -558,7 +569,9 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       METADATA_SUBTITLE_WORDS.has(token.lower) ||
       /^\d+(?:\.\d+)?p?$/i.test(token.lower) ||
       /^v\d+$/i.test(token.lower) ||
-      /^(?:hq|hd|fhd|uhd|4k|8k|sd)$/i.test(token.lower);
+      /^(?:hq|hd|fhd|uhd|4k|8k|sd|bluray|bdrip|brrip|webrip|webdl|hdrip|dvdrip|x264|x265|h264|h265|hevc|avc|xvid|divx|aac|flac|opus|ac3|eac3|dts|10bit|8bit|hdr|hdr10|dv|remux|proper|repack|dual|audio|h|x)$/i.test(
+        token.lower,
+      );
     const plainSubtitleWord = (token: LanguageToken) =>
       /^[A-Za-z][A-Za-z'-]*$/.test(token.raw) &&
       !isSuffixToken(token) &&
@@ -577,16 +590,18 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       .filter(Boolean);
     for (const part of subtitleParts) {
       const partTokens = languageTokens(part).filter((token) => !token.insideTag);
+      const nonSuffixTokens = partTokens.filter(
+        (token) =>
+          !isSuffixToken(token) &&
+          !/^\d+(?:\.\d+)?p?$/i.test(token.lower),
+      );
       if (
-        partTokens.length > 0 &&
-        partTokens.some((token) => isMetadataToken(token.raw)) &&
-        partTokens.every(
-          (token) =>
-            isMetadataToken(token.raw) ||
-            isSuffixToken(token) ||
-            /^\d+(?:\.\d+)?p?$/i.test(token.lower),
-        ) &&
-        !(partTokens.length === 1 && isEnglishSubtitleCodeWord(partTokens[0]))
+        nonSuffixTokens.length > 0 &&
+        nonSuffixTokens.every((token) => isMetadataToken(token.raw)) &&
+        !(
+          nonSuffixTokens.length === 1 &&
+          isEnglishSubtitleCodeWord(nonSuffixTokens[0])
+        )
       )
         return true;
     }
@@ -1001,7 +1016,7 @@ function specialSubtitleRejected(subtitle: string) {
   if (!spaced) return false;
   if (/\b(?:omakes?|bonus(?:es)?)\b/i.test(spaced)) return true;
   if (
-    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art[\s._-]*books?|one[\s._-]*shots?|data[\s._-]*books?|fan[\s._-]*books?|guide[\s._-]*books?|illustrations?|gaidens?|prologues?|epilogues?|interludes?|afterwords?|omnibuses?|variants?)\b/i.test(
+    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art[\s._-]*books?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|one[\s._-]*shots?|data[\s._-]*books?|fan[\s._-]*books?|guide[\s._-]*books?|illustrations?|gaidens?|prologues?|epilogues?|interludes?|afterwords?|omnibuses?|variants?)\b/i.test(
       spaced,
     )
   )
@@ -1034,7 +1049,7 @@ function specialMarkerCore(spaced: string) {
   if (/\b(?:part|parts|partes?|pt|pts)(?=$|[\s._)\]}>,;:-]|\d)/i.test(spaced))
     return true;
   if (
-    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibuses?|omnibus|splits?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon|volumes?)(?=$|[\s._)\]}>,;:-]|\d)/i.test(
+    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibuses?|omnibus|splits?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon|volumes?)(?=$|[\s._)\]}>,;:-]|\d)/i.test(
       spaced,
     )
   )
@@ -1146,11 +1161,13 @@ export function nyaaMixedPack(raw: string, title: Title) {
   const restRaw = name.slice(volume.index + volume[0].length);
   const rest = restRaw.replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
   const restWithoutParens = restRaw.replace(/\([^)]*\)/g, " ");
+  const volumeIsRange = volume[0].includes("-");
+  const chapterSearch = volumeIsRange ? restRaw : restWithoutParens;
   if (/^\s*(?:,|\+|&)\s*(?:(?:c|ch|chapter)s?\.?\s*)?#?\d{1,5}(?=$|\s|[-,])/i.test(rest))
     return true;
   if (
-    /\b(?:c|ch|chapter)s?\.?\s*\d{1,5}(?:\s*-\s*(?:(?:c|ch|chapter)s?\.?\s*)?\d{1,5})?/i.test(
-      restWithoutParens,
+    /\b(?:c|ch|chapter)s?\.?\s*#?\s*\d{1,5}(?:\s*-\s*(?:(?:c|ch|chapter)s?\.?\s*)?#?\s*\d{1,5})?/i.test(
+      chapterSearch,
     )
   )
     return true;

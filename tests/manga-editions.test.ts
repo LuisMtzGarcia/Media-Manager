@@ -463,24 +463,29 @@ test("bracketed chapter range mixed volumes detect and offer exact chapter", () 
     kind: "manga",
     aliases: [],
   };
-  const name = "Kagurabachi v01-v03 [Ch 121-130] (2026)";
-  assert.equal(nyaaMixedPack(name, manga), true);
-  const hit: Hit = {
-    provider: "nyaa",
-    ref: "/view/9915",
-    name,
-    infoHash: "4".repeat(40),
-    seeds: 5,
-    issuer: "Rillant",
-    language: "en",
-    files: ["Kagurabachi c121.cbz", "Kagurabachi c122.cbz"],
-    bytes: 2048,
-  };
-  const target: Target = { data: manga, season: 1, units: [121] };
-  const [verdict] = decide(target, [hit]);
-  const offer = bookOffer(target, hit, verdict);
-  assert.ok(offer);
-  assert.equal(offer.unit, 121);
+  for (const name of [
+    "Kagurabachi v01-v03 [Ch 121-130] (2026)",
+    "Kagurabachi v01-v03 (Ch. 121-130) (2026)",
+    "Kagurabachi v01-v03 [Ch #121-130] (2026)",
+  ]) {
+    assert.equal(nyaaMixedPack(name, manga), true, name);
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9915",
+      name,
+      infoHash: "4".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: ["Kagurabachi c121.cbz", "Kagurabachi c122.cbz"],
+      bytes: 2048,
+    };
+    const target: Target = { data: manga, season: 1, units: [121] };
+    const [verdict] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, name);
+    assert.equal(offer.unit, 121, name);
+  }
 });
 
 test("combined and decimal chapter markers never offer an exact chapter", () => {
@@ -539,6 +544,12 @@ test("dash special and partial chapter tails are rejected", () => {
     "Gaiden - The Sun",
     "Illustration Book",
     "Prologue Chapter",
+    "Split",
+    "Pilot",
+    "Special",
+    "Artwork",
+    "Character Book",
+    "Picture Book",
     "Extras Collection",
     "Artbook Collection",
     "The Sun - Artbook Deluxe",
@@ -631,6 +642,18 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - The Sun - de.cbz",
     "Kagurabachi 121 (2026) - The Sun - spa.cbz",
     "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
+    "Kagurabachi 121 (2026) - The Sun - afr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - amh.cbz",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz",
+    "Kagurabachi 121 (2026) - The Sun - xho.cbz",
+    "Kagurabachi 121 (2026) - The Sun - yid.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ltz.cbz",
+    "Kagurabachi 121 (2026) - The Sun - swa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Chichewa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Oromo.cbz",
     "Kagurabachi 121 (2026) - The Sun - es-419.cbz",
     "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz",
     "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz",
@@ -643,6 +666,9 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) [Latino].cbz",
     "Kagurabachi 121 (2026) [VF].cbz",
     "Kagurabachi 121 (2026) [Indo].cbz",
+    "Kagurabachi 121 (2026) [afr].cbz",
+    "Kagurabachi 121 (2026) [Chichewa].cbz",
+    "Kagurabachi 121 (2026) [Oromo].cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
     "Kagurabachi 121 (2026) [Espagnol].cbz",
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
@@ -790,6 +816,7 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) - Special One.cbz",
     "Kagurabachi 121 (2026) - Pilot One.cbz",
     "Kagurabachi 121 (2026) - The Sun - ice.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice 1080p.cbz",
     "Kagurabachi 121 (2026) - The Sun - sun.cbz",
     "Kagurabachi 121 (2026) - The Sun - Fin.cbz",
     "Kagurabachi 121 (2026) - The Sun - Pan.cbz",

@@ -2429,6 +2429,18 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - The Sun - de.cbz",
     "Kagurabachi 121 (2026) - The Sun - spa.cbz",
     "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
+    "Kagurabachi 121 (2026) - The Sun - afr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - amh.cbz",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz",
+    "Kagurabachi 121 (2026) - The Sun - xho.cbz",
+    "Kagurabachi 121 (2026) - The Sun - yid.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ltz.cbz",
+    "Kagurabachi 121 (2026) - The Sun - swa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Chichewa.cbz",
+    "Kagurabachi 121 (2026) - The Sun - Oromo.cbz",
     "Kagurabachi 121 (2026) - The Sun - es-419.cbz",
     "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz",
     "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz",
@@ -2437,6 +2449,9 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - French Danke.cbz",
     "Kagurabachi 121 (2026) [VF].cbz",
     "Kagurabachi 121 (2026) [Indo].cbz",
+    "Kagurabachi 121 (2026) [afr].cbz",
+    "Kagurabachi 121 (2026) [Chichewa].cbz",
+    "Kagurabachi 121 (2026) [Oromo].cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
     "Kagurabachi 121 (2026) [Espagnol].cbz",
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
@@ -2631,6 +2646,7 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - Special One.cbz",
     "Kagurabachi 121 (2026) - Pilot One.cbz",
     "Kagurabachi 121 (2026) - The Sun - ice.cbz",
+    "Kagurabachi 121 (2026) - The Sun - ice 1080p.cbz",
     "Kagurabachi 121 (2026) - The Sun - sun.cbz",
     "Kagurabachi 121 (2026) - The Sun - Fin.cbz",
     "Kagurabachi 121 (2026) - The Sun - Pan.cbz",
@@ -3741,9 +3757,10 @@ test("isolated trailing language code region and HD pack files never auto-start"
     "Kagurabachi 121 (2026) - The Sun - es-419.cbz (7.1 MiB)",
     "Kagurabachi 121 (2026) - Nail Polish - es-419.cbz (7.1 MiB)",
     "Kagurabachi 121 (2026) - Made in Japan - es HD.cbz (7.1 MiB)",
-    "Kagurabachi 121 (2026) - The Sun - spa.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz (7.1 MiB)",
   ];
-  const hashes = ["11", "12", "13", "14", "15"];
+  const hashes = ["11", "12", "13", "14", "15", "16"];
   const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
     id: 9900 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (99 + index) + " 2026",
@@ -3811,6 +3828,74 @@ test("isolated VF and Indo anthology packs never auto-start", async (t) => {
     id: 9910 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (21 + index) + " 2026",
     hash: (index === 0 ? "21" : "22").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated ISO3 and artwork/book pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:iso3-artwork-book-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [afr].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Chichewa].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - zul.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Artwork.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Character Book.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Picture Book.cbz (7.1 MiB)",
+  ];
+  const hashes = ["31", "32", "33", "34", "35", "36"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9920 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (27 + index) + " 2026",
+    hash: (hashes[index] ?? "37").repeat(20),
     seeds: 5,
     files: [file],
   }));

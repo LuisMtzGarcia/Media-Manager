@@ -591,7 +591,7 @@ export function isMangaEditionAssetUnit(unit: number) {
 }
 
 const WHOLE_EDITION_REJECT =
-  /\b(?:movie|film|live[- ]action|academy|gaiden|side[- ]?story|spin[- ]?off|prequel|sequel|anthology|one[- ]?shot|art[\s_-]*books?|data[\s_-]*books?|fan[\s_-]*books?|guide[\s_-]*books?|illustrations?|artbook|databook|guidebook|omakes?|bonus(?:es)?|extras?|specials?|pilots?|variants?|splits?|novel|novels|light\s+novel|audiobook|audio\s+book|soundtrack|magazine)\b|\(\s*(?:sp|specials?|extras?|bonus(?:es)?|omakes?|books?|illustrations?|art[\s_-]*books?)\s*\)/i;
+  /\b(?:movie|film|live[- ]action|academy|gaiden|side[- ]?story|spin[- ]?off|prequel|sequel|anthology|one[- ]?shot|art[\s_-]*books?|data[\s_-]*books?|fan[\s_-]*books?|guide[\s_-]*books?|illustrations?|artworks?|character[\s_-]*books?|picture[\s_-]*books?|artbook|databook|guidebook|omakes?|bonus(?:es)?|extras?|specials?|pilots?|variants?|splits?|novel|novels|light\s+novel|audiobook|audio\s+book|soundtrack|magazine)\b|\(\s*(?:sp|specials?|extras?|bonus(?:es)?|omakes?|books?|illustrations?|art[\s_-]*books?)\s*\)/i;
 const EDITION_WORD =
   /^(?:master|deluxe|omnibus|complete|completed|full|edition|official|perfect|ultimate|collector|collectors|collector's|library|hardcover|paperback|revised|remastered|kanzenban|digital|scan|scanlation|ver|version|by)$/i;
 const COMPLETE_MARKER = /\b(?:complete|completed|full|entire|all[-\s]?in[-\s]?one)\b|\[\s*full\s*\]|\[\s*complete\s*\]/i;
