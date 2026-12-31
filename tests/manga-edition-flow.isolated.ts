@@ -2423,6 +2423,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - The Sun - Spanish.cbz",
     "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
     "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es.cbz",
+    "Kagurabachi 121 (2026) - The Sun - fr.cbz",
+    "Kagurabachi 121 (2026) - The Sun - jp.cbz",
+    "Kagurabachi 121 (2026) - The Sun - de.cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
     "Kagurabachi 121 (2026) [Espagnol].cbz",
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
@@ -2596,6 +2600,12 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - Turkey Shoot.cbz",
     "Kagurabachi 121 (2026) - The Turkey Shoot.cbz",
     "Kagurabachi 121 (2026) - Made in Japan.cbz",
+    "Kagurabachi 121 (2026) - The French Dispatch.cbz",
+    "Kagurabachi 121 (2026) - My French Toast.cbz",
+    "Kagurabachi 121 (2026) - The Spanish Princess.cbz",
+    "Kagurabachi 121 (2026) - Split Second.cbz",
+    "Kagurabachi 121 (2026) - Special One.cbz",
+    "Kagurabachi 121 (2026) - Pilot One.cbz",
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
@@ -3365,6 +3375,74 @@ test("isolated native-name and special-followup pack files never auto-start", as
     id: 9850 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (69 + index) + " 2026",
     hash: (hashes[index] ?? "c7").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated trailing-code and final-part pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:trailing-code-final-part-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) - Part 2 - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Volume One - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Final Part.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - es.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - jp.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - The Sun - de.cbz (7.1 MiB)",
+  ];
+  const hashes = ["d1", "d2", "d3", "d4", "d5", "d6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9860 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (75 + index) + " 2026",
+    hash: (hashes[index] ?? "d7").repeat(20),
     seeds: 5,
     files: [file],
   }));
