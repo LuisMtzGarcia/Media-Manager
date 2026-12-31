@@ -3686,3 +3686,158 @@ test("root edition scanning a year earlier than launch is refused", async () => 
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /year does not match|wrong issue/);
 });
+
+test("collected release story must match title story", async () => {
+  const hush: Title = {
+    id: "comic:batman-hush-tpb",
+    name: "Batman: Hush (TPB)",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 368),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>1988</Year><PageCount>368</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, hush, {
+    units: Array.from({ length: 12 }, (_, index) => index + 1),
+    releaseName: "Batman - The Long Halloween (2019)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("TPB release is refused for a single-issue request", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 176),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2017</Year><PageCount>176</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, batman, {
+    units: [1],
+    releaseName: "Batman Vol. 1 - I Am Gotham (TPB) (2017)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});
+
+test("collected title explicit volume mismatch is refused", async () => {
+  const owls: Title = {
+    id: "comic:batman-city-of-owls-tpb",
+    name: "Batman Vol. 2: The City of Owls (TPB)",
+    year: 2013,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 120),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2013</Year><PageCount>120</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, owls, {
+    units: [1],
+    releaseName: "Batman Vol. 1 - The Court of Owls (2012)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});
+
+test("root declared range cannot claim unproven units", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 60; page++)
+    files[`Batman 001-${String(page).padStart(2, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  files["ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2016</Year><PageCount>60</PageCount></ComicInfo>",
+  );
+  const report = await inspectComicContent(zip(files), batman, {
+    units: [1, 2, 3],
+    releaseName: "Batman #1-3 (2016)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing issues 2/);
+});
+
+test("leading The on exact title is optional but partial titles still refuse", async () => {
+  const amazing: Title = {
+    id: "comic:amazing-spider-man-2018",
+    name: "The Amazing Spider-Man",
+    year: 2018,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const root = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Amazing Spider-Man</Series><Number>1</Number><Year>2018</Year><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  assert.equal(
+    (await inspectComicContent(root, amazing, { units: [1] })).ok,
+    true,
+  );
+  const file = await inspectComicContent(
+    pack({ "Amazing Spider-Man 001 (2018).cbz": zip(pages("p", 4)) }),
+    amazing,
+    { units: [1] },
+  );
+  assert.equal(file.ok, true, file.reason);
+  const partial = await inspectComicContent(
+    pack({ "Spider-Man 001 (2018).cbz": zip(pages("p", 4)) }),
+    amazing,
+    { units: [1] },
+  );
+  assert.equal(partial.ok, false);
+});
+
+test("root multi-issue edition later relaunch year is refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const [year, span] of [
+    [2018, "2018-2019"],
+    [2020, "2020-2021"],
+  ] as const) {
+    const archive = zip({
+      ...pages("p", 60),
+      "ComicInfo.xml": strToU8(
+        `<ComicInfo><Series>Batman</Series><Number>1</Number><Year>${year}</Year><PageCount>60</PageCount></ComicInfo>`,
+      ),
+    });
+    const report = await inspectComicContent(archive, batman, {
+      units: [1, 2, 3],
+      releaseName: `Batman #1-3 (${span})`,
+    });
+    assert.equal(report.ok, false, `${year}`);
+    assert.match(report.reason ?? "", /year does not match|wrong issue/);
+  }
+});
