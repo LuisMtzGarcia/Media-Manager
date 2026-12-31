@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS book_annuals(
   hash text CHECK (hash IS NULL OR hash ~ '^[a-f0-9]{64}$'),
   filename text CHECK (filename IS NULL OR length(btrim(filename)) BETWEEN 1 AND 1024),
   komga_book_id text,
+  bind_token text,
   komga_number_sort numeric(12,6) CHECK (komga_number_sort IS NULL OR (komga_number_sort > 0 AND komga_number_sort <= 1000000)),
   komga_number_sort_locked boolean NOT NULL DEFAULT false,
   last_error text,

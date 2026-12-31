@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { lstat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Client, type PoolClient } from "pg";
@@ -1549,10 +1550,45 @@ export async function bindAnnual(
           }
         }
         throwIfAborted(signal);
+        const bindToken = randomUUID();
+        await db.query("begin");
+        try {
+          await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+            ADVISORY_NAMESPACE + found.parent_title,
+          ]);
+          const claim = (
+            await db.query("select state,hash,filename from book_annuals where annual_id=$1 for update", [
+              id,
+            ])
+          ).rows[0] as { state: string; hash: string | null; filename: string | null } | undefined;
+          if (!claim) throw Error("ANNUAL_NOT_FOUND");
+          if (claim.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+          if (claim.hash !== null || claim.filename !== null)
+            throw Error("ANNUAL_DUPLICATE_FILE");
+          await db.query("update book_annuals set bind_token=$2 where annual_id=$1", [
+            id,
+            bindToken,
+          ]);
+          throwIfAborted(signal);
+          await db.query("commit");
+        } catch (error) {
+          await db.query("rollback").catch(() => {});
+          throw error;
+        }
         const published = await storage.publish(destination.parts, destination.name, book);
         if (published.length > 1024) throw Error("ANNUAL_INVALID");
+        const captureIdentity = async (path: string) => {
+          try {
+            const info = await lstat(path, { bigint: true });
+            if (!info.isFile() || info.isSymbolicLink()) return null;
+            return `${String(info.dev)}:${String(info.ino)}:${String(info.birthtimeNs)}:${String(info.ctimeNs)}:${String(info.mtimeNs)}:${String(info.size)}`;
+          } catch {
+            return null;
+          }
+        };
+        const identity = await captureIdentity(published);
         const discardJustPublished = async () => {
-          if (!provenNewFile) return;
+          if (!provenNewFile || !identity) return;
           try {
             await state.tx(async (cleanupDb) => {
               await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
@@ -1560,14 +1596,25 @@ export async function bindAnnual(
               ]);
               const owner = (
                 await cleanupDb.query(
-                  "select hash,filename from book_annuals where annual_id=$1 for update",
+                  "select hash,filename,bind_token from book_annuals where annual_id=$1 for update",
                   [id],
                 )
-              ).rows[0] as { hash: string | null; filename: string | null } | undefined;
+              ).rows[0] as
+                | { hash: string | null; filename: string | null; bind_token: string | null }
+                | undefined;
               if (owner && (owner.hash !== null || owner.filename !== null)) return;
+              if (!owner || owner.bind_token !== bindToken) return;
+              const currentIdentity = await captureIdentity(published);
+              if (currentIdentity !== identity) return;
               const written = await readBoundedFile(published);
               if (digest(written) !== hash) return;
+              const current = await captureIdentity(published);
+              if (current !== identity) return;
               await unlink(published);
+              await cleanupDb.query(
+                "update book_annuals set bind_token=null where annual_id=$1 and bind_token=$2",
+                [id, bindToken],
+              );
             });
           } catch {
             // Best-effort cleanup; never delete a newer/committed owner's file.
@@ -1588,6 +1635,11 @@ export async function bindAnnual(
             if (latest.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
             if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
             if (latest.sortKey !== record.sortKey) throw Error("ANNUAL_PLACEMENT_CHANGED");
+            const tokenRow = (
+              await db.query("select bind_token from book_annuals where annual_id=$1", [id])
+            ).rows[0] as { bind_token: string | null } | undefined;
+            if (!tokenRow || tokenRow.bind_token !== bindToken)
+              throw Error("ANNUAL_DUPLICATE_FILE");
             if (
               latest.fileHash !== null ||
               latest.fileName !== null ||
@@ -1597,7 +1649,7 @@ export async function bindAnnual(
               bound = latest;
             } else {
               await db.query(
-                "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,last_error=null,updated_at=now() where annual_id=$1",
+                "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,bind_token=null,last_error=null,updated_at=now() where annual_id=$1",
                 [id, hash, published, inputLabel, latest.sortKey],
               );
               const updated = await readAnnual(db, id);

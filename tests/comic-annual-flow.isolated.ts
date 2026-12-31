@@ -1583,6 +1583,95 @@ test("bind fails cleanly when placement changes during publish", async () => {
   });
 });
 
+test("stale bind cleanup preserves fresh bind file published before fresh DB commit", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "uncommitted-overlap-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-uncommitted-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "overlap.cbz"), sourceBytes);
+      let calls = 0;
+      let staleStartedResolve: () => void = () => {};
+      const staleStarted = new Promise<void>((resolve) => {
+        staleStartedResolve = resolve;
+      });
+      let releaseStale: () => void = () => {};
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStale = resolve;
+      });
+      let freshWrittenResolve: () => void = () => {};
+      const freshWritten = new Promise<void>((resolve) => {
+        freshWrittenResolve = resolve;
+      });
+      let releaseFresh: () => void = () => {};
+      const freshGate = new Promise<void>((resolve) => {
+        releaseFresh = resolve;
+      });
+      const storage = {
+        async dir(parts: string[]) {
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          const call = ++calls;
+          if (call === 1) {
+            staleStartedResolve();
+            await staleGate;
+            await writeFile(path, bytes);
+            return path;
+          }
+          await writeFile(path, bytes);
+          freshWrittenResolve();
+          await freshGate;
+          return path;
+        },
+      };
+      const stale = bindAnnual(state, storage, {
+        id: "uncommitted-overlap-annual",
+        source: "overlap.cbz",
+      });
+      await staleStarted;
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await assert.rejects(stale, /ANNUAL_LOCK_LOST/);
+      const fresh = bindAnnual(state, storage, {
+        id: "uncommitted-overlap-annual",
+        source: "overlap.cbz",
+      });
+      await freshWritten;
+      releaseStale();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      releaseFresh();
+      const freshResult = await fresh;
+      assert.ok(freshResult.fileName && freshResult.fileHash);
+      assert.equal(digest(await readFile(freshResult.fileName)), freshResult.fileHash);
+      const row = (await listAnnuals(state, series.id))[0];
+      assert.equal(row?.fileHash, freshResult.fileHash);
+      assert.equal(row?.fileName, freshResult.fileName);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("stale bind cleanup preserves a fresh bind's committed file after lock loss", async () => {
   await withSchema(async (state) => {
     await seedSeries(state);
@@ -2328,6 +2417,7 @@ test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserve
       "filename",
       "edition_id",
       "komga_book_id",
+      "bind_token",
       "komga_number_sort",
       "komga_number_sort_locked",
     ])
