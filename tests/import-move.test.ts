@@ -433,6 +433,157 @@ test("download admission without a database checks needed bytes, reserve and pla
   }
 });
 
+function fakeAdmissionState(options: {
+  currentChanged: Date;
+  older: {
+    asset: string;
+    request?: string;
+    total: number;
+    bypasses?: number;
+    kind?: string;
+  }[];
+}) {
+  let admittedUpdates = 0;
+  const state = {
+    pool: { query: async () => ({ rows: [] }) },
+    tx: async (
+      fn: (db: {
+        query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[] }>;
+      }) => Promise<unknown>,
+    ) =>
+      fn({
+        query: async (sql: string) => {
+          if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
+          if (sql.includes("set admitted_at=null")) return { rows: [] };
+          if (sql.includes("select a.asset,a.progress,a.reserved_bytes")) return { rows: [] };
+          if (sql.includes("from acquisition_steps where asset=$1"))
+            return {
+              rows: [
+                {
+                  admitted_at: null,
+                  changed: options.currentChanged,
+                  progress: 0,
+                  reserved_bytes: null,
+                },
+              ],
+            };
+          if (sql.includes("left join discoveries"))
+            return {
+              rows: options.older.map((row) => ({
+                asset: row.asset,
+                request: row.request,
+                changed: new Date(options.currentChanged.getTime() - 60_000),
+                progress: 0,
+                admission_bypasses: row.bypasses ?? 0,
+                total: row.total,
+                kind: row.kind ?? "movie",
+              })),
+            };
+          if (sql.includes("update acquisition_steps set admitted_at=now()")) {
+            admittedUpdates++;
+            return { rows: [] };
+          }
+          return { rows: [] };
+        },
+      }),
+  } as unknown as State;
+  return { state, admittedUpdates: () => admittedUpdates };
+}
+
+test("download fairness wait reports older queued transfer instead of low space", async () => {
+  const previousFree = process.env.MIN_FREE_GIB;
+  const previousBypasses = process.env.MM_ADMISSION_MAX_BYPASSES;
+  try {
+    process.env.MIN_FREE_GIB = "20";
+    delete process.env.MM_ADMISSION_MAX_BYPASSES;
+    const currentChanged = new Date("2026-12-31T13:00:00Z");
+    const storage = {
+      verify: async () => ({ free: 100 * 2 ** 30, total: 200 * 2 ** 30 }),
+    } as unknown as Storage;
+    const olderRequest = "c72c77fc-0000-4000-8000-000000000001";
+    const queued = fakeAdmissionState({
+      currentChanged,
+      older: [{ asset: "older-asset", request: olderRequest, total: 50 * 2 ** 30 }],
+    });
+    await assert.rejects(
+      admitDownload(storage, queued.state, {
+        asset: "younger-asset",
+        kind: "movie",
+        bytes: 50 * 2 ** 30,
+      }),
+      (error: Error & {
+        code?: string;
+        reason?: string;
+        older?: string;
+        olderRequest?: string;
+        olderBytes?: number;
+        free?: number;
+      }) => {
+        assert.notEqual(error.code, "LOW_SPACE");
+        assert.equal(error.code, "TRANSFER_BUSY");
+        assert.equal(error.reason, "WAITING_FOR_OLDER");
+        assert.equal(error.older, "older-asset");
+        assert.equal(error.olderRequest, olderRequest);
+        assert.equal(error.olderBytes, 50 * 2 ** 30);
+        assert.equal(error.free, 100 * 2 ** 30);
+        assert.match(error.message, /Waiting for older queued transfer c72c77fc/);
+        assert.match(error.message, /50\.0 GB remaining/);
+        assert.match(error.message, /free space 100\.0 GB/);
+        assert.doesNotMatch(error.message, /Not enough free space/);
+        return true;
+      },
+    );
+    assert.equal(queued.admittedUpdates(), 0, "younger transfer was not admitted");
+    const limited = fakeAdmissionState({
+      currentChanged,
+      older: [{ asset: "older-asset", request: "older-r2", total: 50 * 2 ** 30, bypasses: 3 }],
+    });
+    const tight = {
+      verify: async () => ({ free: 40 * 2 ** 30, total: 80 * 2 ** 30 }),
+    } as unknown as Storage;
+    await assert.rejects(
+      admitDownload(tight, limited.state, {
+        asset: "younger-asset",
+        kind: "movie",
+        bytes: 10 * 2 ** 30,
+      }),
+      (error: Error & { code?: string; reason?: string }) => {
+        assert.equal(error.code, "TRANSFER_BUSY");
+        assert.equal(error.reason, "WAITING_FOR_OLDER");
+        assert.match(error.message, /Waiting for older queued transfer older-r2/);
+        assert.match(error.message, /free space 40\.0 GB/);
+        assert.doesNotMatch(error.message, /Not enough free space/);
+        return true;
+      },
+    );
+    assert.equal(limited.admittedUpdates(), 0, "bypass-capped younger transfer was not admitted");
+    const empty = fakeAdmissionState({ currentChanged, older: [] });
+    const tooSmall = {
+      verify: async () => ({ free: 25 * 2 ** 30, total: 50 * 2 ** 30 }),
+    } as unknown as Storage;
+    await assert.rejects(
+      admitDownload(tooSmall, empty.state, {
+        asset: "younger-asset",
+        kind: "movie",
+        bytes: 10 * 2 ** 30,
+      }),
+      (error: Error & { code?: string; reason?: string }) => {
+        assert.equal(error.code, "LOW_SPACE");
+        assert.equal(error.reason, undefined);
+        assert.match(error.message, /Not enough free space/);
+        assert.match(error.message, /need 30\.0 GB/);
+        assert.match(error.message, /25\.0 GB free/);
+        return true;
+      },
+    );
+  } finally {
+    if (previousFree === undefined) delete process.env.MIN_FREE_GIB;
+    else process.env.MIN_FREE_GIB = previousFree;
+    if (previousBypasses === undefined) delete process.env.MM_ADMISSION_MAX_BYPASSES;
+    else process.env.MM_ADMISSION_MAX_BYPASSES = previousBypasses;
+  }
+});
+
 test("failed space or database queries refuse instead of returning zero needed", async () => {
   const previous = process.env.MIN_FREE_GIB;
   try {
