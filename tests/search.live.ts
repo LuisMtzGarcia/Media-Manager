@@ -195,11 +195,16 @@ test("search reconcile completes only fulfilled stale processing, once, skipping
     try {
       await lock.query("begin");
       await lock.query("select request from searches where request=any($1::uuid[]) for update", [
-        [fulfilled, disabled],
+        [fulfilled, disabled, expired],
       ]);
       assert.equal(await s.reconcile(), 0);
       assert.equal(
         (await state.pool.query("select phase from searches where request=$1", [fulfilled])).rows[0]
+          .phase,
+        "processing",
+      );
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [expired])).rows[0]
           .phase,
         "processing",
       );
@@ -212,15 +217,19 @@ test("search reconcile completes only fulfilled stale processing, once, skipping
       0,
     );
     assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
-    // Two concurrent runs sharing the two eligible rows.
+    // Two concurrent runs sharing the eligible rows.
     const [a, b] = await Promise.all([s.reconcile(), s.reconcile()]);
-    assert.equal(a + b, 2);
+    assert.equal(a + b, 3);
     for (const id of [fulfilled, disabled])
       assert.equal(
         (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
         "complete",
       );
-    for (const id of [missing, nonready, needsSource, noEvidence, badHash, expired])
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [expired])).rows[0].phase,
+      "expired",
+    );
+    for (const id of [missing, nonready, needsSource, noEvidence, badHash])
       assert.equal(
         (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
         "processing",
@@ -230,7 +239,13 @@ test("search reconcile completes only fulfilled stale processing, once, skipping
       (await state.pool.query("select count(*)::int n from search_log where code='COMPLETE'")).rows[0].n,
       2,
     );
-    assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_log where code='EXPIRED'")).rows[0].n,
+      1,
+    );
+    const alerts = await state.pool.query("select request from search_alerts");
+    assert.equal(alerts.rowCount, 1);
+    assert.equal(alerts.rows[0].request, expired);
   } finally {
     await state.close();
     await parent.pool.query("drop schema " + schema + " cascade");
@@ -1065,6 +1080,107 @@ test("expired searching becomes terminal expired before processing and gets no c
         )).rows[0].n,
         0,
       );
+    } finally {
+      await pipeline.close();
+    }
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("expired processing searches settle terminal expired for enabled, disabled and partial-held", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const data = { kind: "comic", name: "Probe", year: 2024, aliases: [] };
+    const ready = { unit: 1, state: "available", source: true };
+    const enabledExpired = await reconcileFixture(state, [1], [ready], {
+      actor: "telegram:probe",
+      data,
+      phase: "processing",
+      expires: "-1 hour",
+    });
+    const disabledExpired = await reconcileFixture(state, [1], [ready], {
+      actor: "telegram:probe",
+      data,
+      phase: "processing",
+      enabled: false,
+      expires: "-1 hour",
+    });
+    const partialHeld = await reconcileFixture(
+      state,
+      [1, 2],
+      [ready, { unit: 2, state: "held" }],
+      {
+        actor: "telegram:probe",
+        data,
+        phase: "processing",
+        expires: "-1 hour",
+      },
+    );
+    const ids = [enabledExpired, disabledExpired, partialHeld];
+    const sent: { actor: string; body: string; id: string }[] = [];
+    const pipeline = reconcilePipeline(state, sent);
+    try {
+      const s = new Searches(state, undefined as never);
+      assert.equal(await s.reconcile(), 3);
+      for (const id of ids) {
+        assert.equal(
+          (await state.pool.query("select phase from searches where request=$1", [id])).rows[0]
+            .phase,
+          "expired",
+        );
+        assert.equal(
+          (await state.pool.query("select notified from requests where id=$1", [id])).rows[0].notified,
+          false,
+        );
+        assert.equal(
+          (await state.pool.query("select count(*)::int n from notices where request=$1", [id])).rows[0]
+            .n,
+          0,
+        );
+        assert.equal(
+          (await state.pool.query(
+            "select count(*)::int n from search_log where request=$1 and code='COMPLETE'",
+            [id],
+          )).rows[0].n,
+          0,
+        );
+        assert.equal(
+          (await state.pool.query(
+            "select count(*)::int n from search_log where request=$1 and code='EXPIRED'",
+            [id],
+          )).rows[0].n,
+          1,
+        );
+      }
+      assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 3);
+      assert.equal(await s.reconcile(), 0);
+      await pipeline.deliver();
+      assert.equal(sent.length, 3);
+      assert.ok(sent.every((item) => /Search expired/.test(item.body)));
+      assert.ok(sent.every((item) => !/available/.test(item.body)));
+      assert.equal((await state.pool.query("select count(*)::int n from notices")).rows[0].n, 0);
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where code='COMPLETE'",
+        )).rows[0].n,
+        0,
+      );
+      assert.equal(
+        (await state.pool.query(
+          "select count(*)::int n from search_log where code='EXPIRED'",
+        )).rows[0].n,
+        3,
+      );
+      await pipeline.deliver();
+      assert.equal(sent.length, 3);
     } finally {
       await pipeline.close();
     }

@@ -57,6 +57,8 @@ function storedSeedsConfirmed(release: unknown) {
   if (typeof h.provider !== "string") return !!h.grant;
   return hasConfirmedSeeders({ provider: h.provider, seeds: h.seeds, grant: h.grant });
 }
+const expirySummary = (id: string) =>
+  "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.";
 export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
@@ -78,6 +80,8 @@ export class Searches {
       )
     ).rows as { request: string }[];
   }
+  // Expired `processing` searches settle to terminal `expired` first, just
+  // like run() expires active searches, so they can never stick in processing.
   // Stale `processing` searches are excluded from due()/current(), so without
   // this they never reach `complete`. Fulfillment is positive, not the absence
   // of `needs_source`: every distinct requested unit must have a verified-ready
@@ -99,6 +103,25 @@ export class Searches {
   async reconcile() {
     return this.state.tx(async (db) => {
       await db.query("set local statement_timeout = '5s'");
+      const expired = (
+        await db.query(
+          `select s.request from searches s
+           where s.phase='processing' and s.expires<=now()
+           order by s.due, s.request limit 50 for update of s skip locked`,
+        )
+      ).rows as { request: string }[];
+      let count = 0;
+      for (const { request } of expired) {
+        const summary = expirySummary(request);
+        const done = await db.query(
+          "update searches set phase='expired',summary=$2,due=now(),changed=now() where request=$1 and phase='processing'",
+          [request, summary],
+        );
+        if (done.rowCount) {
+          count++;
+          await journal(db, request, "EXPIRED", summary, true);
+        }
+      }
       const rows = (
         await db.query(
           `select s.request from searches s join requests r on r.id=s.request
@@ -124,7 +147,6 @@ export class Searches {
            order by s.due, s.request limit 50 for update of s skip locked`,
         )
       ).rows as { request: string }[];
-      let count = 0;
       for (const { request } of rows) {
         const done = await db.query(
           "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing'",
@@ -734,13 +756,7 @@ export class Searches {
       }
       const s = await this.current(id);
       if (!s) return;
-      if (s.expired)
-        return await this.set(
-          s,
-          "expired",
-          "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
-          0,
-        );
+      if (s.expired) return await this.set(s, "expired", expirySummary(id), 0);
       if (!s.units.length)
         return await this.set(s, "processing", "Waiting for library verification.", 0, false);
       const staged = await client.query(
