@@ -197,6 +197,9 @@ type Selection = {
 };
 
 const STOPPED_TORRENT = /^(?:stoppedDL|stoppedUP|pausedDL|pausedUP)$/;
+// Deterministic compatibility holds cannot heal on their own. Wait for the owner
+// to choose another release or explicitly /retry instead of retrying hourly.
+const TERMINAL_OWNER_REVIEW = new Set(["DV_REVIEW", "AUDIO_REVIEW"]);
 const VIDEO_KINDS = new Set(["movie", "tv", "anime", "animeMovie"]);
 const HEX40 = /^[a-f0-9]{40}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -834,17 +837,13 @@ export class PostTransfer {
   }
 
   private async held(asset: string, request: string, code: string, clear = false) {
-    if (clear) {
-      await this.state.pool.query(
-        "update post_transfers set state='held',error=$2,hash=null,evidence=null,attempts=attempts+1,next_attempt_at=now()+interval '30 seconds'*least(120,power(2,least(attempts,7))),changed=now() where asset=$1 and state not in ('handed','stopped')",
-        [asset, code],
-      );
-    } else {
-      await this.state.pool.query(
-        "update post_transfers set state='held',error=$2,attempts=attempts+1,next_attempt_at=now()+interval '30 seconds'*least(120,power(2,least(attempts,7))),changed=now() where asset=$1 and state not in ('handed','stopped')",
-        [asset, code],
-      );
-    }
+    const schedule = TERMINAL_OWNER_REVIEW.has(code)
+      ? "next_attempt_at='infinity'"
+      : "next_attempt_at=now()+interval '30 seconds'*least(120,power(2,least(attempts,7)))";
+    await this.state.pool.query(
+      `update post_transfers set state='held',error=$2,${clear ? "hash=null,evidence=null," : ""}attempts=attempts+1,${schedule},changed=now() where asset=$1 and state not in ('handed','stopped')`,
+      [asset, code],
+    );
     await dismissPostAlerts(this.state, asset, { state: "held", code });
     await insertPostAlert(this.state, asset, request, "held", code);
   }

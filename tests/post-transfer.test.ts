@@ -1250,8 +1250,9 @@ class MemoryDB {
         row.evidence = null;
       }
       row.attempts = oldAttempts + 1;
-      row.next_attempt_at =
-        this.time + Math.min(3_600_000, 30_000 * 2 ** Math.min(oldAttempts, 7));
+      row.next_attempt_at = low.includes("next_attempt_at='infinity'")
+        ? Number.POSITIVE_INFINITY
+        : this.time + Math.min(3_600_000, 30_000 * 2 ** Math.min(oldAttempts, 7));
       row.changed = this.tick();
       return this.ok([], 1);
     }
@@ -3930,6 +3931,83 @@ test("DV_REVIEW and failed validations hold the staged item untouched without mo
   assert.equal(env.storage.copies.length, 0);
   assert.deepEqual(env.files.get(INCOMPLETE), MOVIE);
   assert.equal(env.files.has("virtual/Downloads/Complete/" + MOVIE_HASH + ".mkv"), false);
+});
+
+test("held DV_REVIEW waits for owner /retry without hourly retries, alerts or DB churn", async (t) => {
+  let report = { action: "review enhancement-layer loss" };
+  const env = fixture(t, { probe: () => report });
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "DV_REVIEW");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.next_attempt_at, Number.POSITIVE_INFINITY);
+  const heldChanged = row.changed;
+  const alertsBefore = env.db.alerts.length;
+  const pendingAlerts = () =>
+    env.db.alerts.filter((alert) => alert.asset === ASSET && alert.sent === null).length;
+  assert.equal(pendingAlerts(), 1);
+  const inspectCalls = env.runtime.inspectCalls.length;
+  const reads = env.runtime.reads.bytes;
+  const postUpdates = () =>
+    env.db.queries.filter((query) => query.startsWith("update post_transfers")).length;
+  const updatesBefore = postUpdates();
+
+  // Compatibility metadata cannot repair itself. Even after the probe would pass,
+  // the held row must not be retried, alerted or rewritten until the owner asks.
+  report = { action: "preserve" };
+  for (let hour = 0; hour < 48; hour++) {
+    env.db.advance(3_600_000);
+    assert.equal(await env.post.reconcile(), 0);
+  }
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "DV_REVIEW");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.changed, heldChanged);
+  assert.equal(row.next_attempt_at, Number.POSITIVE_INFINITY);
+  assert.equal(pendingAlerts(), 1);
+  assert.equal(env.db.alerts.length, alertsBefore);
+  assert.equal(postUpdates(), updatesBefore);
+  assert.equal(env.runtime.inspectCalls.length, inspectCalls);
+  assert.equal(env.runtime.reads.bytes, reads);
+  assert.equal(env.db.sources.length, 0);
+
+  // Explicit owner /retry re-enables processing; repaired compatibility hands off.
+  assert.match(await env.db.control(ACTOR, `/retry ${SHORT}`), /Search queued again/);
+  await env.post.reconcile();
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "handed", row.error ?? "no error");
+  assert.equal(row.error, null);
+  assert.equal(env.db.sources.length, 1);
+  assert.equal(env.db.sources[0].hash, MOVIE_HASH);
+});
+
+test("owner /retry on a still-incompatible DV_REVIEW makes one attempt and waits again", async (t) => {
+  const env = fixture(t, {
+    probe: () => ({ action: "review enhancement-layer loss" }),
+  });
+  await env.post.reconcile();
+  assert.equal(env.db.post.get(ASSET)!.error, "DV_REVIEW");
+  assert.match(await env.db.control(ACTOR, `/retry ${SHORT}`), /Search queued again/);
+  await env.post.reconcile();
+  let row = env.db.post.get(ASSET)!;
+  assert.equal(row.state, "held");
+  assert.equal(row.error, "DV_REVIEW");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.next_attempt_at, Number.POSITIVE_INFINITY);
+  assert.equal(
+    env.db.alerts.filter((alert) => alert.asset === ASSET && alert.sent === null).length,
+    1,
+  );
+  const changed = row.changed;
+  const inspectCalls = env.runtime.inspectCalls.length;
+  env.db.advance(3_600_000);
+  assert.equal(await env.post.reconcile(), 0);
+  row = env.db.post.get(ASSET)!;
+  assert.equal(row.attempts, 1);
+  assert.equal(row.changed, changed);
+  assert.equal(env.runtime.inspectCalls.length, inspectCalls);
 });
 
 test("finished single-file torrent is forgotten without deleting published files", async (t) => {
