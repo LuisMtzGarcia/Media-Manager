@@ -2327,7 +2327,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) [JP Rillant].cbz",
     "Kagurabachi 121 (2026) [JP-Rillant].cbz",
     "Kagurabachi 121 (2026) [RAW Rillant].cbz",
+    "Kagurabachi 121 (2026) [Raw Rillant].cbz",
+    "Kagurabachi 121 (2026) [Jp Rillant].cbz",
     "[JP Rillant] BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "Jp Rillant/Kagurabachi 121 (2026).cbz",
     "raw manga/Kagurabachi 121 (2026).cbz",
     "raw-rillant/Kagurabachi 121 (2026).cbz",
     "es latam/Kagurabachi 121 (2026).cbz",
@@ -2425,7 +2428,7 @@ test("isolated RAW followed by group tokens is rejected and never auto-approved"
       title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 20 2026",
       hash: "44".repeat(20),
       seeds: 4,
-      files: ["RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)"],
+      files: ["Kagurabachi 121 (2026) [Raw Rillant].cbz (7.1 MiB)"],
     },
   ];
   const transfers: Job[] = [];

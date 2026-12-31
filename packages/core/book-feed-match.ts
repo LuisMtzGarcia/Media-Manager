@@ -57,9 +57,13 @@ function pathPrefixTag(segment: string) {
   const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s_\-])/);
   if (!match) return false;
   const token = match[1];
-  if (!languageMetadataToken(token.toLowerCase())) return false;
+  const lower = token.toLowerCase();
+  if (!languageMetadataToken(lower)) return false;
   const titleCase = token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
-  return token !== titleCase;
+  if (lower === "raw" || lower === "raws") return token !== titleCase;
+  if (token !== titleCase) return true;
+  const rest = segment.trim().slice(match[0].length).trim();
+  return !/^(?:\d|v\d|vol|volume|ch|chapter)\b/i.test(rest);
 }
 const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
 type LanguageToken = {
@@ -112,28 +116,46 @@ function tagHasWrongLanguage(value: string) {
     if (!meaningful.length) return true;
     if (meaningful.every((word) => languageMetadataToken(word) || /^raws?$/.test(word)))
       return true;
-    const upperCodes = rawWords.filter(
-      (word) =>
-        /^[A-Z]{2,3}$/.test(word) &&
-        LANGUAGE_CODES.has(word.toLowerCase()),
-    );
-    if (upperCodes.length) return true;
+    const codeIndices: number[] = [];
+    for (let index = 0; index < rawWords.length; index++)
+      if (LANGUAGE_CODES.has(rawWords[index].toLowerCase())) codeIndices.push(index);
+    if (codeIndices.length > 1) return true;
+    if (codeIndices.length === 1) {
+      const index = codeIndices[0];
+      const priorTitleWords = rawWords
+        .slice(0, index)
+        .filter(
+          (word) =>
+            !METADATA_WORD.has(word.toLowerCase()) &&
+            !EDITION_WORD.has(word.toLowerCase()) &&
+            !/^\d+$/.test(word) &&
+            !/^\d{3,4}[pi]$/i.test(word),
+        );
+      const afterCode = rawWords.slice(index + 1).every(
+        (word) =>
+          METADATA_WORD.has(word.toLowerCase()) ||
+          EDITION_WORD.has(word.toLowerCase()) ||
+          /^\d+$/.test(word) ||
+          /^\d{3,4}[pi]$/i.test(word),
+      );
+      if (!(afterCode && priorTitleWords.length >= 2)) return true;
+    }
     const rawWordIndex = rawWords.findIndex((word) => /^raws?$/i.test(word));
     if (rawWordIndex >= 0) {
-      const rawWord = rawWords[rawWordIndex];
-      if (/^raws?$/.test(rawWord)) return true;
-      if (/^RAWs?$/.test(rawWord)) {
-        const titleWords = rawWords.filter(
-          (word, index) =>
-            index !== rawWordIndex &&
-            /^[A-Za-z]+$/.test(word) &&
-            !METADATA_WORD.has(word.toLowerCase()) &&
-            !EDITION_WORD.has(word.toLowerCase()),
-        );
-        const allUpperTitle =
-          titleWords.length > 0 && titleWords.every((word) => word === word.toUpperCase());
-        if (!allUpperTitle) return true;
-      }
+      const otherWords = rawWords.filter((_, index) => index !== rawWordIndex);
+      const titleWords = otherWords.filter(
+        (word) =>
+          /^[A-Za-z]+$/.test(word) &&
+          !METADATA_WORD.has(word.toLowerCase()) &&
+          !EDITION_WORD.has(word.toLowerCase()),
+      );
+      const allUpperTitle =
+        titleWords.length > 0 && titleWords.every((word) => word === word.toUpperCase());
+      const nextTitleWord = rawWords
+        .slice(rawWordIndex + 1)
+        .find((word) => /^[A-Za-z]+$/.test(word));
+      const rawHeroShape = !!nextTitleWord && nextTitleWord.toLowerCase() === "hero";
+      if (!allUpperTitle && !rawHeroShape) return true;
     }
   }
   return false;
