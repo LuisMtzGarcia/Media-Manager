@@ -369,11 +369,11 @@ function seriesKey(value: string) {
   const withoutBrackets = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
   const text = withoutBrackets
     .replace(
-      /\b(?:omnibus|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /\b(?:omnibus|deluxe\s+edition|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|hc|collection|collected|complete|book\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty)|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     )
     .replace(
-      /(?:\b(?:book|vol(?:ume)?)\b\.?\s*#?|\bv\s*#?)\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /(?:\b(?:book|vol(?:ume)?)\b\.?\s*#?|\bv\.?\s*#?)\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     );
   const tokens = titleTokens(text);
@@ -382,10 +382,16 @@ function seriesKey(value: string) {
   return keyTokens.join(" ");
 }
 
-const COLLECTED_TITLE_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
-const COLLECTED_EDITION_WORDING_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+const BOOK_NUMBER_WORDING =
+  "book\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|\\d{1,4})";
+const COLLECTED_TITLE_RE = new RegExp(
+  `\\b(?:tpb|trade\\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|hc|saga\\s+edition|edition|${BOOK_NUMBER_WORDING})\\b`,
+  "i",
+);
+const COLLECTED_EDITION_WORDING_RE = new RegExp(
+  `\\b(?:tpb|trade\\s*paperbacks?|omnibus|compendium|ultimate\\s+collection|epic\\s+collection|collection|collected|complete|deluxe|hardcover|hc|saga\\s+edition|edition|${BOOK_NUMBER_WORDING})\\b`,
+  "i",
+);
 const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
 
 function isCollectedEditionTitle(title: Title) {
@@ -425,12 +431,43 @@ function collectedSeriesKeys(title: Title) {
   return [...keys];
 }
 
+function collectedVolumeRange(value: string) {
+  const match = value.match(
+    /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})\s*[-\u2013\u2014~]\s*#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!match) return undefined;
+  const first = Number(match[1]);
+  const last = Number(match[2]);
+  return Number.isSafeInteger(first) &&
+    Number.isSafeInteger(last) &&
+    first > 0 &&
+    last >= first
+    ? ([first, last] as const)
+    : undefined;
+}
+
 function collectedVolumeNumber(value: string) {
+  if (collectedVolumeRange(value)) return undefined;
+  const wordBook = value.match(
+    /\b(?:book|vol(?:ume)?)\s+([a-z]+|\d{1,4})\b/i,
+  );
+  if (wordBook) {
+    const raw = wordBook[1]!.toLowerCase();
+    const number = /^\d+$/.test(raw) ? Number(raw) : NUMBER_WORDS[raw];
+    if (Number.isSafeInteger(number) && number > 0) return number;
+  }
   const match = value.match(
     /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
   );
-  if (!match) return undefined;
-  const number = Number(match[1]);
+  if (match) {
+    const number = Number(match[1]);
+    if (Number.isSafeInteger(number) && number > 0) return number;
+  }
+  const editionNumber = value.match(
+    /\b(?:compendium|omnibus|collection|collected|deluxe(?:\s+edition)?|edition|hardcover|hc|tpb|trade\s*paperbacks?)\s+#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!editionNumber) return undefined;
+  const number = Number(editionNumber[1]);
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
@@ -448,14 +485,24 @@ function volumeOnlyReleaseName(releaseName: string) {
 
 function collectedVolumeConflict(title: Title, releaseName?: string) {
   if (!releaseName || !isCollectedEditionTitle(title)) return undefined;
-  const titleVolume = collectedVolumeNumber(title.name);
+  const titleRange = collectedVolumeRange(title.name);
   const releaseVolume = collectedVolumeNumber(releaseName);
-  if (
-    titleVolume !== undefined &&
-    releaseVolume !== undefined &&
-    titleVolume !== releaseVolume
-  )
-    return "wrong issue" as const;
+  if (titleRange) {
+    if (
+      releaseVolume !== undefined &&
+      (releaseVolume < titleRange[0] || releaseVolume > titleRange[1])
+    )
+      return "wrong issue" as const;
+    return undefined;
+  }
+  const titleVolume = collectedVolumeNumber(title.name);
+  if (releaseVolume === undefined)
+    return titleVolume !== undefined && titleVolume >= 2
+      ? ("wrong issue" as const)
+      : undefined;
+  if (titleVolume === undefined)
+    return releaseVolume >= 2 ? ("missing volume 1" as const) : undefined;
+  if (releaseVolume !== titleVolume) return "wrong issue" as const;
   return undefined;
 }
 
@@ -495,6 +542,44 @@ function collectedReleaseConflict(title: Title, releaseName?: string) {
       return undefined;
   }
   return "different work" as const;
+}
+
+function collectedPlanStoryConflict(
+  candidate: Candidate,
+  info: BookInfo | undefined,
+  releaseName?: string,
+) {
+  if (!releaseName || !COLLECTED_TITLE_RE.test(releaseName))
+    return undefined;
+  const releaseText = releaseName
+    .replace(/\u00e2\u20ac[\u2018-\u201d\u2022\u00a6]?/g, " ")
+    .replace(
+      /#\s*0*\d{1,4}\s*[-\u2013\u2014~]\s*#?0*\d{1,4}(?!\d)/g,
+      " ",
+    )
+    .replace(/#\s*0*\d{1,4}(?!\d)/g, " ");
+  const releaseKey = seriesKey(releaseText);
+  if (!releaseKey) return undefined;
+  if (candidate.path) {
+    const normalizedPath = candidate.path.replace(
+      /\s+[a-z0-9-]+\.(?:com|net|org|info|io|xyz)\b.*$/i,
+      "",
+    );
+    const leaf = replaceFormatBrackets(
+      stripExt(leafSegment(normalizedPath)),
+    ).replace(/(?:#\s*|[\s._-]+)0*\d{1,4}$/u, "");
+    const key = seriesKey(leaf);
+    if (key && !sameKeyIgnoringThe(key, releaseKey))
+      return "different work" as const;
+  }
+  const embedded =
+    typeof info?.Title === "string" ? info.Title.trim() : "";
+  if (embedded) {
+    const key = seriesKey(embedded);
+    if (key && !sameKeyIgnoringThe(key, releaseKey))
+      return "different work" as const;
+  }
+  return undefined;
 }
 
 function infoMatchesTitle(title: Title, info: BookInfo | undefined) {
@@ -545,7 +630,7 @@ const SIDE_RE =
 const EXTRA_RE =
   /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
 const COLLECTED_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe\s+edition|hardcover|hc|collection|collected)\b/i;
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
 const EXPLICIT_ISSUE_FOLDER_RE =
@@ -743,13 +828,78 @@ function parseVolumeNumber(name: string): number | undefined {
   return undefined;
 }
 
+function stripVariantCoverMetadata(value: string) {
+  return value
+    .replace(
+      /[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi,
+      " ",
+    )
+    .replace(/[\(\[\{]([^)\]\}]*)[\)\]\}]/g, (whole, content: string) => {
+      const text = content.trim();
+      if (!text) return whole;
+      if (/\bcover\s+gallery\b/i.test(text)) return whole;
+      if (/\bcombined\s+covers?\b/i.test(text)) return " ";
+      if (/\bvariants?\b/i.test(text)) return " ";
+      if (/^\s*covers?\b/i.test(text)) return " ";
+      return whole;
+    })
+    .replace(/\bcombined\s+covers?\b/gi, " ")
+    .replace(
+      /\b(?:variant\s+)?covers?\s+(?!gallery\b)[a-z]\b/gi,
+      " ",
+    )
+    .replace(/\bvariant\s+covers?\b/gi, " ");
+}
+
 function isExtraName(name: string) {
-  const leaf = leafSegment(name);
+  const leaf = stripVariantCoverMetadata(leafSegment(name));
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
+}
+
+function isVariantCoverName(name: string) {
+  const leaf = leafSegment(name);
+  return stripVariantCoverMetadata(leaf) !== leaf;
 }
 
 function titleSeriesKeys(title: Title) {
   return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
+}
+
+function pathMentionsSeries(title: Title, path: string) {
+  const parts = path.split("/").filter(Boolean);
+  const titleKeys = titleSeriesKeys(title);
+  const exactWrapper = parts.slice(0, -1).some((part) => {
+    const key = seriesKey(replaceFormatBrackets(stripExt(part)));
+    return (
+      !!key && titleKeys.some((titleKey) => sameKeyIgnoringThe(titleKey, key))
+    );
+  });
+  if (exactWrapper) return false;
+  const pathTokens = new Set(titleTokens(path));
+  return [title.name, ...(title.aliases ?? [])].some((name) => {
+    const tokens = titleTokens(name);
+    if (!tokens.length) return false;
+    const matches = (candidateTokens: string[]) =>
+      candidateTokens.every((token) => pathTokens.has(token));
+    if (matches(tokens)) return true;
+    return tokens[0] === "the" && matches(tokens.slice(1));
+  });
+}
+
+function foreignFolderUnderSeries(title: Title, path: string) {
+  const parts = path.split("/").filter(Boolean);
+  const titleKeys = titleSeriesKeys(title);
+  let inTitleFolder = false;
+  for (const parent of parts.slice(0, -1)) {
+    const key = seriesKey(replaceFormatBrackets(stripExt(parent)));
+    if (!key) continue;
+    if (titleKeys.some((titleKey) => sameKeyIgnoringThe(titleKey, key))) {
+      inTitleFolder = true;
+      continue;
+    }
+    if (inTitleFolder && !isPlaceholderSeriesKey(key)) return true;
+  }
+  return false;
 }
 
 function isShorthandSeriesKey(title: Title, key: string) {
@@ -1012,6 +1162,24 @@ function rootPageProof(
   }
   if (issues.size > 1) return "ambiguous" as const;
   if (issues.size === 1) return [...issues][0]!;
+  if (releaseName) {
+    const releaseRemainder = seriesIssueRemainder(title, releaseName);
+    if (releaseRemainder.matched) {
+      const releaseIssue = parseIssueFromText(
+        replaceFormatBrackets(releaseRemainder.remainder).trim(),
+      );
+      if (releaseIssue === unit) {
+        const releaseYear = statedYearEvidence(
+          title,
+          [releaseName],
+          releaseName,
+          info,
+          unit,
+        );
+        if (releaseYear.score > 0) return unit;
+      }
+    }
+  }
   if (matchedPages > 0) return unit === 1 ? 1 : ("unproven" as const);
   if (info && Number.isSafeInteger(info.Number) && info.Number > 0)
     return info.Number;
@@ -1304,6 +1472,7 @@ const EDITION_EXTRA_TOKENS = new Set([
   "compendium",
   "deluxe",
   "hardcover",
+  "hc",
   "tpb",
   "trade",
   "paperback",
@@ -1798,12 +1967,42 @@ export async function inspectComicContent(
         const titleConflict = collectedReleaseConflict(title, embeddedTitle);
         if (titleConflict) return reject(titleConflict, "edition");
       }
+      const expectedBookVolume = collectedVolumeNumber(title.name);
+      for (const raw of [info?.Series, info?.Title]) {
+        if (typeof raw !== "string") continue;
+        const value = collectedVolumeNumber(raw);
+        if (value === undefined) continue;
+        if (expectedBookVolume === undefined) {
+          if (value >= 2) return reject("wrong issue", "edition");
+        } else if (value !== expectedBookVolume) {
+          return reject("wrong issue", "edition");
+        }
+      }
+      if (candidate.path) {
+        const memberLeaf = replaceFormatBrackets(
+          stripExt(leafSegment(candidate.path)),
+        );
+        const memberVolumeConflict = collectedVolumeConflict(
+          title,
+          memberLeaf,
+        );
+        if (memberVolumeConflict)
+          return reject(memberVolumeConflict, "edition");
+        const memberStoryConflict = collectedReleaseConflict(
+          title,
+          memberLeaf,
+        );
+        if (memberStoryConflict)
+          return reject(memberStoryConflict, "edition");
+      }
       const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
       if (yearConflict) return reject(yearConflict, "edition");
       const titleVolume = collectedVolumeNumber(title.name);
-      const declaredSingle = declaredVolumeNumber(options.releaseName);
+      const declaredSingle = options.releaseName
+        ? collectedVolumeNumber(options.releaseName)
+        : undefined;
       if (
         declaredSingle !== undefined &&
         declaredSingle >= 2 &&
@@ -1904,6 +2103,36 @@ export async function inspectComicContent(
         if (pathConflict)
           return reject(pathConflict, "single");
       } else {
+        if (options.releaseName) {
+          const releaseYear = statedYearEvidence(
+            title,
+            [options.releaseName],
+            options.releaseName,
+            info,
+            wanted[0]!,
+          );
+          if (releaseYear.score === 0)
+            return reject("wrong issue", "single");
+          const releaseRemainder = seriesIssueRemainder(
+            title,
+            options.releaseName,
+          );
+          const releaseIssue = releaseRemainder.matched
+            ? parseIssueFromText(
+                replaceFormatBrackets(releaseRemainder.remainder).trim(),
+              )
+            : undefined;
+          if (
+            releaseIssue !== undefined &&
+            releaseIssue !== wanted[0]
+          )
+            return reject("wrong issue", "single");
+          if (releaseIssue === undefined) {
+            const releaseVolume = collectedVolumeNumber(options.releaseName);
+            if (releaseVolume !== undefined && releaseVolume >= 2)
+              return reject("wrong issue", "single");
+          }
+        }
         if (info) {
           const rank = issueCandidateRank(title, "", wanted[0]!, info);
           if (rank.yearScore === 0) return reject("wrong issue", "single");
@@ -1965,7 +2194,10 @@ export async function inspectComicContent(
         if (candidate.pages < COMIC_CONTENT_MIN_COLLECTED_PAGES)
           return reject("tiny page count", "single");
       }
-      if (candidate.pages < COMIC_CONTENT_MIN_SPECIAL_PAGES)
+      const singleFloor = /\bdeluxe\b/i.test(title.name)
+        ? COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE
+        : COMIC_CONTENT_MIN_SPECIAL_PAGES;
+      if (candidate.pages < singleFloor)
         return reject("tiny page count", "single");
       return {
         ok: true,
@@ -1981,6 +2213,57 @@ export async function inspectComicContent(
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
       if (yearConflict) return reject(yearConflict, "edition");
+      const storyConflict = collectedPlanStoryConflict(
+        candidate,
+        info,
+        options.releaseName,
+      );
+      if (storyConflict) return reject(storyConflict, "edition");
+    }
+    if (
+      info &&
+      Number.isSafeInteger(Number(info.Number)) &&
+      Number(info.Number) > 0 &&
+      !wanted.includes(Number(info.Number))
+    )
+      return reject("wrong issue", "edition");
+    if (declared.issueRange) {
+      const [first, last] = declared.issueRange;
+      const missing = wanted.filter(
+        (unit) => unit < first || unit > last,
+      );
+      if (missing.length)
+        return reject("missing issues " + missing.join(", "), "edition");
+    }
+    const releaseVolume = options.releaseName
+      ? collectedVolumeNumber(options.releaseName)
+      : undefined;
+    if (releaseVolume !== undefined) {
+      const titleVolume = collectedVolumeNumber(title.name);
+      if (titleVolume !== undefined) {
+        if (releaseVolume !== titleVolume)
+          return reject("wrong issue", "edition");
+      } else if (releaseVolume >= 2) {
+        return reject("missing volume 1", "edition");
+      } else if (releaseVolume === 1 && wanted.length > 1) {
+        const hasWholeRunMarker =
+          /\b(?:tpb|trade\s*paperbacks?)\b/i.test(
+            options.releaseName ?? "",
+          ) || wholeRun;
+        const enoughPages =
+          candidate.pages >=
+          COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
+        if (!(hasWholeRunMarker && enoughPages)) {
+          const missing = wanted
+            .slice(1)
+            .slice(0, 20)
+            .map((_, index) => index + 2);
+          return reject(
+            "missing volume " + missing.join(", "),
+            "edition",
+          );
+        }
+      }
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
@@ -2005,19 +2288,38 @@ export async function inspectComicContent(
       }
       if (!editionNumber) {
         const leafVolume = leafVolumeNumber(candidate.path);
+        const leafRange = leafVolumeRange(candidate.path);
         const declaredRange = declaredRanges(options.releaseName).volumeRange;
         const declaredSingle = declaredVolumeNumber(options.releaseName);
         if (declaredRange) {
-          const present = leafVolume ?? declaredRange[0];
-          const missing: number[] = [];
-          for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
-            if (volume !== present) missing.push(volume);
-          if (missing.length)
-            return reject("missing volume " + missing.join(", "), "edition");
-          if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
-            return reject("missing volume 2", "edition");
+          const covered =
+            !!leafRange &&
+            leafRange[0] <= declaredRange[0] &&
+            leafRange[1] >= declaredRange[1];
+          if (!covered) {
+            const present = leafVolume ?? declaredRange[0];
+            const missing: number[] = [];
+            for (let volume = declaredRange[0]; volume <= declaredRange[1]; volume++)
+              if (volume !== present) missing.push(volume);
+            if (missing.length)
+              return reject("missing volume " + missing.join(", "), "edition");
+            if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
+              return reject("missing volume 2", "edition");
+          }
         }
-        if (declaredSingle !== undefined && wanted.length > 1) {
+        const tpbRelease =
+          !!options.releaseName &&
+          /\b(?:tpb|trade\s*paperbacks?)\b/i.test(options.releaseName);
+        const tpbVol1Coverage =
+          tpbRelease &&
+          declaredSingle === 1 &&
+          candidate.pages >=
+            COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
+        if (
+          declaredSingle !== undefined &&
+          wanted.length > 1 &&
+          !tpbVol1Coverage
+        ) {
           const missing = wanted
             .slice(1)
             .slice(0, 20)
@@ -2041,6 +2343,20 @@ export async function inspectComicContent(
           "issues",
         );
     }
+    const coveredRange = candidate.path
+      ? leafVolumeRange(candidate.path)
+      : undefined;
+    const declaredVolumeRange = declaredRanges(options.releaseName).volumeRange;
+    const rangeVolumes =
+      coveredRange &&
+      (!declaredVolumeRange ||
+        (coveredRange[0] <= declaredVolumeRange[0] &&
+          coveredRange[1] >= declaredVolumeRange[1]))
+        ? Array.from(
+            { length: coveredRange[1] - coveredRange[0] + 1 },
+            (_, index) => coveredRange[0] + index,
+          )
+        : undefined;
     const minimum = COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
     if (candidate.pages < minimum) return reject("tiny page count", "edition");
     return {
@@ -2050,7 +2366,7 @@ export async function inspectComicContent(
       issues: wanted,
       pages: candidate.pages,
       candidates: [{ unit: 1, path: candidate.path, pages: candidate.pages }],
-      volumes: [1],
+      volumes: rangeVolumes ?? [1],
     };
   }
 
@@ -2136,6 +2452,18 @@ export async function inspectComicContent(
       if (pageIssues.length === 1) issue = pageIssues[0];
     }
     if (issue !== undefined) {
+      if (!info && !collectedTitle && !wholeRun) {
+        if (foreignFolderUnderSeries(title, name))
+          return reject("different work", "issues");
+        const rank = issueCandidateRank(title, name, issue, info);
+        if (
+          rank.seriesScore !== 2 &&
+          rank.key !== "" &&
+          !isShorthandSeriesKey(title, rank.key) &&
+          !pathMentionsSeries(title, name)
+        )
+          return reject("different work", "issues");
+      }
       classified.push({ kind: "issue", candidate, unit: issue, path: candidate.path });
       continue;
     }
@@ -2198,8 +2526,24 @@ export async function inspectComicContent(
         pool = pool.filter((item) => item.yearScore === bestYear);
         if (new Set(pool.map((item) => item.key)).size > 1)
           return reject("ambiguous series for issue " + unit, "issues");
-        if (pool.length > 1 && bestYear < 2)
-          return reject("ambiguous issue copy for issue " + unit, "issues");
+        if (pool.length > 1) {
+          const nonVariants = pool.filter(
+            (item) => !isVariantCoverName(item.entry.path),
+          );
+          if (nonVariants.length === 1) {
+            pool = nonVariants;
+          } else if (nonVariants.length === 0) {
+            pool = [
+              [...pool].sort((left, right) =>
+                left.entry.path.localeCompare(right.entry.path, "en", {
+                  numeric: true,
+                }),
+              )[0]!,
+            ];
+          } else {
+            return reject("ambiguous issue copy for issue " + unit, "issues");
+          }
+        }
         let candidatesPool = pool.map((item) => item.entry);
         const explicit = candidatesPool.filter((entry) =>
           EXPLICIT_ISSUE_RE.test(leafSegment(entry.path)) ||
@@ -2299,6 +2643,13 @@ export async function inspectComicContent(
             unit > 0 ? unit : 1,
           );
           if (conflict) return reject(conflict, "edition");
+          const memberLeaf = replaceFormatBrackets(
+            stripExt(leafSegment(entry.candidate.path)),
+          );
+          const memberVolume = collectedVolumeConflict(title, memberLeaf);
+          if (memberVolume) return reject(memberVolume, "edition");
+          const memberStory = collectedReleaseConflict(title, memberLeaf);
+          if (memberStory) return reject(memberStory, "edition");
         }
       }
       const explicitUnits = new Set<number>();
