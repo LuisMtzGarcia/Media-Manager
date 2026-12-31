@@ -8,6 +8,11 @@ const message = (update_id: number, actor: number, text: string): Update => ({
   message: { text, from: { id: actor }, chat: { id: actor, type: "private" } },
 });
 
+const signalListeners = () => ({
+  SIGINT: process.listenerCount("SIGINT"),
+  SIGTERM: process.listenerCount("SIGTERM"),
+});
+
 async function withSchema<T>(fn: (state: State) => Promise<T>): Promise<T> {
   const parent = new State();
   const schema = "test_" + crypto.randomUUID().replaceAll("-", "");
@@ -166,8 +171,9 @@ test("crash after action commit but before reply persistence loses no request an
   });
 });
 
-test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it can restart", async () => {
+test("listen starts, consumes one update, and shuts down cleanly on SIGINT or SIGTERM so it can restart", async () => {
   await withSchema(async (state) => {
+    const baseline = signalListeners();
     const sends: { actor: string; body: string }[] = [];
     let release!: () => void;
     const blocked = new Promise<void>((r) => (release = r));
@@ -191,21 +197,101 @@ test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it
       },
     };
     process.env.TELEGRAM_TOKEN = "synthetic";
+    let running: Promise<void> | undefined;
     try {
-      const first = listen(state, bot as never);
+      running = listen(state, bot as never);
       await polled;
+      assert.deepEqual(signalListeners(), {
+        SIGINT: baseline.SIGINT + 1,
+        SIGTERM: baseline.SIGTERM + 1,
+      });
       process.emit("SIGINT");
       release();
-      await first;
+      await running;
+      running = undefined;
       assert.equal(sends.length, 1);
       assert.equal(sends[0].body, "No requests yet.");
+      assert.deepEqual(signalListeners(), baseline);
       // Advisory lock released: a second listener can start and stop.
       polled = new Promise<void>((r) => (markPolled = r));
-      const second = listen(state, bot as never);
+      running = listen(state, bot as never);
       await polled;
-      process.emit("SIGINT");
-      await second;
+      assert.deepEqual(signalListeners(), {
+        SIGINT: baseline.SIGINT + 1,
+        SIGTERM: baseline.SIGTERM + 1,
+      });
+      process.emit("SIGTERM");
+      await running;
+      running = undefined;
+      assert.deepEqual(signalListeners(), baseline);
     } finally {
+      if (running) {
+        process.emit("SIGINT");
+        release();
+        await running.catch(() => {});
+      }
+      delete process.env.TELEGRAM_TOKEN;
+    }
+  });
+});
+
+test("listen failure paths leave no signal handlers behind", async () => {
+  await withSchema(async (state) => {
+    const baseline = signalListeners();
+    let release!: () => void;
+    const blocked = new Promise<void>((r) => (release = r));
+    let markPolled!: () => void;
+    const polled = new Promise<void>((r) => (markPolled = r));
+    const rejecting: Messenger & { allowed: Set<string>; identify: () => Promise<string> } = {
+      allowed: new Set(["42"]),
+      async identify() {
+        throw Error("IDENTIFY_FAILED");
+      },
+      async poll() {
+        throw Error("UNEXPECTED_POLL");
+      },
+      async send() {},
+    };
+    const active: Messenger & { allowed: Set<string>; identify: () => Promise<string> } = {
+      allowed: new Set(["42"]),
+      async identify() {
+        return "syntheticbot";
+      },
+      async poll() {
+        markPolled();
+        await blocked;
+        return [];
+      },
+      async send() {},
+    };
+    process.env.TELEGRAM_TOKEN = "synthetic";
+    let running: Promise<void> | undefined;
+    try {
+      await assert.rejects(listen(state, rejecting as never), /IDENTIFY_FAILED/);
+      assert.deepEqual(signalListeners(), baseline);
+      running = listen(state, active as never);
+      await polled;
+      assert.deepEqual(signalListeners(), {
+        SIGINT: baseline.SIGINT + 1,
+        SIGTERM: baseline.SIGTERM + 1,
+      });
+      // A duplicate listener fails on the advisory lock before registering handlers.
+      await assert.rejects(listen(state, active as never), /BOT_ACTIVE/);
+      assert.deepEqual(signalListeners(), {
+        SIGINT: baseline.SIGINT + 1,
+        SIGTERM: baseline.SIGTERM + 1,
+      });
+      process.emit("SIGINT");
+      release();
+      await running;
+      running = undefined;
+      assert.deepEqual(signalListeners(), baseline);
+    } finally {
+      if (running) {
+        process.emit("SIGINT");
+        release();
+        await running.catch(() => {});
+      }
       delete process.env.TELEGRAM_TOKEN;
     }
   });
