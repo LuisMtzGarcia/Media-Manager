@@ -457,14 +457,23 @@ function exactIssueUnit(target: Target, name: string): number | undefined {
   const effective = tagged ?? leafName;
   const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
-    const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
+    if (/\b(?:c|ch|chapter)\.?\s*#?\s*0*\d+\s*\.\s*\d+/i.test(effective)) return;
+    const pattern = /\b(?:c|ch|chapter)\.?\s*#?\s*0*(\d+)(\.\d+)?/gi;
     const matches = [...cleaned.matchAll(pattern)];
     if (matches.length > 1) return;
     if (!matches.length) return bareMangaChapter(target, effective)?.unit;
     const match = matches[0];
     if (match[2] !== undefined) return;
     const unit = Number(match[1]);
-    return Number.isSafeInteger(unit) && unit > 0 ? unit : undefined;
+    if (!Number.isSafeInteger(unit) || unit <= 0) return;
+    const end = (match.index ?? 0) + match[0].length;
+    if (
+      /^\s*(?:[-~+&,/]|\band\b)\s*(?:(?:c|ch|chapter)\.?\s*)?#?\s*\d/i.test(
+        cleaned.slice(end),
+      )
+    )
+      return;
+    return unit;
   }
   if (/(?:^|[^\p{L}\p{N}])\d{1,4}\s*-\s*\d{1,4}(?=$|[^\p{L}\p{N}])/u.test(cleaned)) return;
   const explicit = [...cleaned.matchAll(/#\s*0*(\d{1,5})(?!\d)/g)];

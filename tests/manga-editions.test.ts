@@ -3,7 +3,7 @@ import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
-import { fileChapter, packChapters, parseMangaFile, parseMangaRelease, wrongLanguage } from "../packages/core/book-feed-match";
+import { fileChapter, nyaaMixedPack, packChapters, parseMangaFile, parseMangaRelease, wrongLanguage } from "../packages/core/book-feed-match";
 import { extractMangaClaims, rankMangaListing } from "../packages/core/manga-quality";
 import { parseMangaResults } from "../packages/core/book-catalog";
 import { wholeMangaEdition } from "../packages/core/manga";
@@ -270,6 +270,9 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Melayu] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Català] Whole Ledger Master Edition v01-v03 (Complete)",
     "[ꜱᴘᴀɴɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ɢᴇʀᴍᴀɴ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ᴘᴏʟɪꜱʜ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Illustration Book/Whole Ledger Master Edition v01-v03 (Complete)",
     "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -328,6 +331,7 @@ test("whole edition rejects extra language tags and paths", () => {
     "SpanishScanlations/",
     "FrenchScan/",
     "Magyar/",
+    "Illustration Book/",
     "FrTome01/",
     "DeBand01/",
     ".JpVol.01/",
@@ -345,7 +349,17 @@ test("whole edition rejects extra language tags and paths", () => {
       prefix,
     );
   }
-  for (const marker of ["Art Book", "Art-Book", "Extras", "Special"]) {
+  for (const marker of [
+    "Art Book",
+    "Art-Book",
+    "Illustration Book",
+    "Extras",
+    "Special",
+    "Special Edition",
+    "SP",
+    "Bonus",
+    "Omake",
+  ]) {
     assert.equal(
       wholeMangaEdition(finished, {
         provider: "nyaa",
@@ -439,6 +453,64 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
   }
 });
 
+test("bracketed chapter range mixed volumes detect and offer exact chapter", () => {
+  const manga: Title = {
+    id: "manga:kagura-bracket-mixed",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const name = "Kagurabachi v01-v03 [Ch 121-130] (2026)";
+  assert.equal(nyaaMixedPack(name, manga), true);
+  const hit: Hit = {
+    provider: "nyaa",
+    ref: "/view/9915",
+    name,
+    infoHash: "4".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: ["Kagurabachi c121.cbz", "Kagurabachi c122.cbz"],
+    bytes: 2048,
+  };
+  const target: Target = { data: manga, season: 1, units: [121] };
+  const [verdict] = decide(target, [hit]);
+  const offer = bookOffer(target, hit, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 121);
+});
+
+test("combined and decimal chapter markers never offer an exact chapter", () => {
+  const manga: Title = {
+    id: "manga:kagura-combined",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: manga, season: 1, units: [120] };
+  for (const file of [
+    "Kagurabachi c120+121.cbz",
+    "Kagurabachi c120.5.cbz",
+    "Kagurabachi c120 - 121.cbz",
+  ]) {
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9914",
+      name: file.replace(/\.cbz$/, ""),
+      infoHash: "5".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(bookOffer(target, hit, verdict), undefined, file);
+  }
+});
+
 test("dash special and partial chapter tails are rejected", () => {
   const manga: Title = {
     id: "manga:kagura-dash-special",
@@ -465,6 +537,10 @@ test("dash special and partial chapter tails are rejected", () => {
     "Gaiden - The Sun",
     "Illustration Book",
     "Prologue Chapter",
+    "Extras Collection",
+    "Artbook Collection",
+    "The Sun - Artbook Deluxe",
+    "The Sun - Art Book",
     "Side Story - The Sun",
     "Omake",
     "Split",
@@ -551,8 +627,10 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - The Sun - fr.cbz",
     "Kagurabachi 121 (2026) - The Sun - jp.cbz",
     "Kagurabachi 121 (2026) - The Sun - de.cbz",
+    "Kagurabachi 121 (2026) - The Sun - spa.cbz",
     "Kagurabachi 121 (2026) - The Sun in Spanish.cbz",
     "Kagurabachi 121 (2026) - Spanish Rillant.cbz",
+    "Kagurabachi 121 (2026) - French Danke.cbz",
     "Kagurabachi 121 (2026) – Non–English.cbz",
     "Kagurabachi 121 (2026) Non–English.cbz",
     "Kagurabachi 121 (2026) Non—English.cbz",
@@ -565,6 +643,9 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) [Melayu].cbz",
     "Kagurabachi 121 (2026) [Català].cbz",
     "Kagurabachi 121 (2026) [ꜱᴘᴀɴɪꜱʜ].cbz",
+    "Kagurabachi 121 (2026) [ɢᴇʀᴍᴀɴ].cbz",
+    "Kagurabachi 121 (2026) [ᴘᴏʟɪꜱʜ].cbz",
+    "Illustration Book/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) [Čeština].cbz",
     "Kagurabachi 121 (2026) [Română].cbz",
     "Kagurabachi 121 (2026) [Srpski].cbz",
