@@ -188,7 +188,7 @@ node --env-file=.env dist/guide/store/check.js fcbe73c4
 node --env-file=.env dist/guide/store/check.js fcbe73c4 pan
 ```
 
-Use `proof` in place of `pan` in the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js ee2565fe-eeae-4b10-b46c-088ba65ffe9e` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
+Use `proof` in place of `pan` in the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. To rebuild the baked lighting atlas, run `node --env-file=.env dist/guide/store/stage.js bake-store <original stage>` (Blender required), then package with `ee2565fe-eeae-4b10-b46c-088ba65ffe9e` and lighting stage `4a40376d-f3c9-4c4d-84cf-0f9cc694553c` (or `--original`). For runtime changes use `node --env-file=.env dist/guide/store/package.js ee2565fe-eeae-4b10-b46c-088ba65ffe9e` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
 
 December 14. Blender generated 122 shop nodes. The four GLBs had zero Khronos errors or warnings. Measured width, height and depth in mm including the outermost surfaces and staples were 135.05 × 190 × 14.04 for the DVD, 168.8 × 260.4 × 2.04 for the single and 127.35 × 190.5 × 18.06 for manga. The volume is a representative paperback, including when an omnibus jacket is shown. Cycles produced two 1280 × 720 proofs and two 384 × 576 floor light maps. The browser uses those floor bakes with approximate overhead lighting.
 
@@ -249,3 +249,15 @@ Actual results: `.tools/pwsh/pwsh.exe -NoProfile -File scripts/indexer-setup.ps1
 ## 1337x seam verification (December 18)
 
 `tests/indexers.live.ts` also covers TV now: `The Dick Van Dyke Show` S01E01 resolves a 1337x episodic hash. Both live indexer tests passed (movie ~65 s, TV ~30 s). A one-off seam check used the already-downloaded Night of the Living Dead (1968) file: `/lookup movie` → confirm (wikidata:Q623051) → real 1337x discovery matched hash `50b7dafb7137cbecf045f78e8efbe4ac1a90d139` → verified grant → `/approve` → `/acquire` → the worker selected, verified and staged the exact bytes to Downloads/Complete (`8dab3f…`), then held at the subtitle-evidence gate as expected. Video publication still needs a real `.json` sidecar with measured English + Spanish subtitle evidence (OpenSubtitles key or owner SRTs + ALASS); that is the next owner/credential step.
+
+## Master integration checks (December 31, C: only)
+
+```powershell
+pnpm check
+pnpm build
+node --test dist/tests/diagnostics.test.js
+node --env-file=.env --test dist/tests/telegram.persistence.isolated.js
+node --env-file=.env --test dist/tests/search.live.js
+```
+
+LocalAI diagnostics use mocked fetch only (13/13; no live `:8080` call). Telegram listener shutdown/restart uses a synthetic bot, isolated PostgreSQL schema and local Redis (5/5; no external Telegram traffic). `search.live` passes the 20 reconcile/race/expiry/evidence tests; its "search creation" test fails identically on base `5433323` because `Download Superior Spider-Man 2013` is classified as a movie (unrelated pre-existing failure). `pipeline-manga-anime` SQL mocks were updated; its remaining "synthetic anime season" failure also reproduces on base. D:/ExtHDD tests and live Komga/LocalAI checks were not run while the drive was disconnected and supervision paused.

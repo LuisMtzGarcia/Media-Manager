@@ -123,6 +123,7 @@ The After Hours Store is a walkable **two-department preview** of an evening sce
 
 - Sound begins after your first interaction. Near the front windows you hear rain and passing traffic; inside you hear ventilation and footsteps that change between carpet and tile.
 - `M` or the speaker button toggles sound. Controls has a **Store volume** slider and a separate **Counter radio** switch; the radio is on by default and plays an original locally synthesized electric-piano loop.
+- In the baked-lighting build, press `L` or use the lighting button to switch between **Baked** and **Original** lighting for comparison.
 - The same Controls dialog includes the shared motion tuning fields: mouse and touch sensitivity, look smoothing, horizontal view, stick radius, inverted vertical look, left/right thumb swap and `Defaults`. The settings persist locally.
 - All sound is synthesized in the browser. No microphone, external stream, or library media is played.
 - The sample uses 36 published display images, repeated only to evaluate shelf density. It has no access to your live library, requests, playback or transfers.
