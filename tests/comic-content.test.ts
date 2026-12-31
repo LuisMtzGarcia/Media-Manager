@@ -4545,3 +4545,60 @@ test("wrapped derivative Batman titles under series folders are refused", async 
     }
   }
 });
+
+test("flat root collected release volume two requires volume one", async () => {
+  const walking: Title = {
+    id: "comic:walking-dead-2003",
+    name: "The Walking Dead",
+    year: 2003,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(zip(pages("p", 180)), walking, {
+    units: [1, 2, 3, 4, 5, 6],
+    releaseName: "The Walking Dead (2003) TPB Vol. 2 (Digital)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing volume 1/);
+});
+
+test("flat root plain Vol 1 does not cover a multi-unit run", async () => {
+  const miracle: Title = {
+    id: "comic:mister-miracle-2017",
+    name: "Mister Miracle",
+    year: 2017,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(zip(pages("p", 320)), miracle, {
+    units: Array.from({ length: 12 }, (_, index) => index + 1),
+    releaseName: "Mister Miracle Vol. 1 (2019)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing volume 2/);
+});
+
+test("flat root release range must cover requested units and ComicInfo issue", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 100),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>7</Number><Year>2016</Year><PageCount>100</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, batman, {
+    units: [1, 2, 3, 4, 5, 6],
+    releaseName: "Batman #7-12 (2016) (Digital)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue|missing issues/);
+});

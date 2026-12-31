@@ -2171,6 +2171,51 @@ export async function inspectComicContent(
       );
       if (storyConflict) return reject(storyConflict, "edition");
     }
+    if (
+      info &&
+      Number.isSafeInteger(Number(info.Number)) &&
+      Number(info.Number) > 0 &&
+      !wanted.includes(Number(info.Number))
+    )
+      return reject("wrong issue", "edition");
+    if (declared.issueRange) {
+      const [first, last] = declared.issueRange;
+      const missing = wanted.filter(
+        (unit) => unit < first || unit > last,
+      );
+      if (missing.length)
+        return reject("missing issues " + missing.join(", "), "edition");
+    }
+    const releaseVolume = options.releaseName
+      ? collectedVolumeNumber(options.releaseName)
+      : undefined;
+    if (releaseVolume !== undefined) {
+      const titleVolume = collectedVolumeNumber(title.name);
+      if (titleVolume !== undefined) {
+        if (releaseVolume !== titleVolume)
+          return reject("wrong issue", "edition");
+      } else if (releaseVolume >= 2) {
+        return reject("missing volume 1", "edition");
+      } else if (releaseVolume === 1 && wanted.length > 1) {
+        const hasWholeRunMarker =
+          /\b(?:tpb|trade\s*paperbacks?)\b/i.test(
+            options.releaseName ?? "",
+          ) || wholeRun;
+        const enoughPages =
+          candidate.pages >=
+          COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
+        if (!(hasWholeRunMarker && enoughPages)) {
+          const missing = wanted
+            .slice(1)
+            .slice(0, 20)
+            .map((_, index) => index + 2);
+          return reject(
+            "missing volume " + missing.join(", "),
+            "edition",
+          );
+        }
+      }
+    }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
       const parsedIssue = parseIssueNumber(candidate.path);
