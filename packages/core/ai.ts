@@ -11,7 +11,14 @@ export class LocalAI {
       });
       if (!health.ok) return null;
       const slots = (await health.json()) as { is_processing: boolean; n_ctx: number }[];
-      if (slots.length !== 1 || slots[0].is_processing !== false || slots[0].n_ctx < 8192)
+      const slot = Array.isArray(slots) && slots.length === 1 ? slots[0] : null;
+      if (
+        !slot ||
+        slot.is_processing !== false ||
+        typeof slot.n_ctx !== "number" ||
+        !Number.isFinite(slot.n_ctx) ||
+        slot.n_ctx < 8192
+      )
         return null;
       const models = await this.request(base + "/v1/models", {
         signal: AbortSignal.timeout(5000),
