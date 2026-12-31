@@ -9,11 +9,11 @@ The lead reads `~/.agents/skills/agent-orchestrator/SKILL.md` at the start of a 
 - `master` is canonical: the lead owns integration and recovery notes and accepts work as the skill describes, reading the full diff for media, security, private data, migrations, deletions and live rollout.
 - Reuse T3 area chats/worktrees: `mm/store` owns `guide/`, `mm/backend` owns `apps/` and `packages/`, `mm/qa` owns `tests/` and `browser/`; other paths are read-only unless assigned.
 - Before writing, verify worktree, branch, committed base and status. Uncommitted `master` work is absent; block dependent edits until the lead confirms the base. Avoid overlapping writers, shared runtime state, shared builds and duplicate services.
-- Workers report branch, base, changed paths, checks, blockers and recovery notes. Commit locally only when assigned, stage only assigned paths, preserve unrelated edits; never merge or push from an area chat. The lead integrates one change at a time.
+- Workers report branch, base, changed paths, checks, blockers and recovery notes. Commit only when assigned, stage only assigned paths, preserve unrelated edits; never merge from an area chat. Push each assigned commit to `origin` on the same branch right after it passes checks so the remote is backed up; never force-push or push unrelated branches. The lead integrates one change at a time and pushes `master` to `origin` after every accepted integration.
 
 # Media Manager
 
-Read `docs/RESUME.md`, `docs/MILESTONES.md` and relevant `docs/REQUIREMENTS.md` sections; update recovery notes at verified steps and before lengthy operations. Use Conventional Commits locally, never push, verify staged paths, and keep credentials, runtime state, media and private logs out of git. Commits and pull requests carry no AI co-author or attribution lines.
+Read `docs/RESUME.md`, `docs/MILESTONES.md` and relevant `docs/REQUIREMENTS.md` sections; update recovery notes at verified steps and before lengthy operations. Use Conventional Commits, verify staged paths, and push every verified commit promptly to `origin` (never force-push) so the remote stays up to date and backed up. The GitHub repository is public: keep credentials, runtime state, media and private logs out of git. Commits and pull requests carry no AI co-author or attribution lines.
 
 Use strict TypeScript with pnpm and Nest: thin Controllers/Jobs, transactional Actions, replaceable Services, explicit Models. PostgreSQL owns state; Redis/BullMQ handles disposable delivery; design for redelivery and restart. Keep diagnostics bounded read-only and services private.
 
@@ -35,7 +35,7 @@ These override earlier routing, review and Pro defaults while keeping privacy, a
 
 ## Worker rules
 
-Workers load this file themselves, so briefs repeat only two rules: do not delegate or push, and no private data.
+Workers load this file themselves, so briefs repeat only two rules: do not delegate, and no private data. Push assigned verified commits to `origin` (same branch) promptly; never force-push.
 
 - Work directly. Give every command a timeout; start services detached without piping output; never end the turn with a command still running.
 - Before reporting, try to break your own work with tests, starting from the brief's list of what could go wrong. Fix what you find inside the assignment. Report side issues, do not fix them.
