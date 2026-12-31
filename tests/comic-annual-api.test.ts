@@ -128,6 +128,25 @@ test("POST /v1/annuals returns HTTP 400 for domain anchor validation errors", as
       }),
     });
     assert.equal(nulSource.status, 400);
+
+    const nulSelected = await fetch(
+      `http://127.0.0.1:${port}/v1/annuals?parent=missing-parent&selected=%00`,
+      { headers: { authorization: "Bearer " + dashboard } },
+    );
+    assert.equal(nulSelected.status, 400);
+
+    for (const body of [
+      { action: "place", id: "\u0000", afterIssue: 12 },
+      { action: "required", id: "\u0000", required: true },
+      { action: "state", id: "\u0000", state: "cancelled" },
+    ]) {
+      const response = await fetch(`http://127.0.0.1:${port}/v1/annuals`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + operator, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.equal(response.status, 400, JSON.stringify(body));
+    }
   } finally {
     await app.close();
     if (previousOperator === undefined) delete process.env.OPERATOR_TOKEN;

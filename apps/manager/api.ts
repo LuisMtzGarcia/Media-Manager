@@ -47,11 +47,12 @@ class Dashboard {
   @Get("annuals")
   async annuals(@Headers("authorization") header: string, @Query() input: unknown) {
     if (!authorized(header)) throw new UnauthorizedException();
+    const controlFree = (value: string) => !/[\p{Cc}\p{Cf}]/u.test(value);
     const parsed = z
       .object({
-        parent: z.string().trim().min(1).max(200),
+        parent: z.string().trim().min(1).max(200).refine(controlFree),
         complete: z.enum(["true", "false"]).optional(),
-        selected: z.string().max(2000).optional(),
+        selected: z.string().max(2000).refine(controlFree).optional(),
       })
       .strict()
       .safeParse(input);
@@ -72,6 +73,14 @@ class Dashboard {
       process.env.OPERATOR_TOKEN === process.env.DASHBOARD_TOKEN
     )
       throw new UnauthorizedException();
+    const controlFree = (value: string) => !/[\p{Cc}\p{Cf}]/u.test(value);
+    const annualId = z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .regex(/^[A-Za-z0-9._-]+$/)
+      .refine(controlFree);
     const anchor = {
       afterIssue: z.number().int().positive().max(100000).nullable().optional(),
       beforeIssue: z.number().int().positive().max(100000).nullable().optional(),
@@ -81,8 +90,8 @@ class Dashboard {
         z
           .object({
             action: z.literal("create"),
-            id: z.string().trim().min(1).max(120),
-            parent: z.string().trim().min(1).max(200),
+            id: annualId,
+            parent: z.string().trim().min(1).max(200).refine(controlFree),
             annualNumber: z.number().int().positive().max(100000),
             year: z.number().int().min(1800).max(2100),
             required: z.boolean().optional(),
@@ -90,22 +99,22 @@ class Dashboard {
             editionId: z.string().trim().min(1).max(120).nullable().optional(),
             fileName: z.string().trim().min(1).max(260).nullable().optional(),
             fileHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
-            source: z.string().trim().min(1).max(240).optional(),
+            source: z.string().trim().min(1).max(240).refine(controlFree).optional(),
             ...anchor,
           })
           .strict(),
         z
           .object({
             action: z.literal("bind"),
-            id: z.string().trim().min(1).max(120),
-            source: z.string().trim().min(1).max(260),
+            id: annualId,
+            source: z.string().trim().min(1).max(260).refine(controlFree),
             expectedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
           })
           .strict(),
         z
           .object({
             action: z.literal("place"),
-            id: z.string().trim().min(1).max(120),
+            id: annualId,
             orderRank: z.number().int().positive().max(100000).nullable().optional(),
             ...anchor,
           })
@@ -113,14 +122,14 @@ class Dashboard {
         z
           .object({
             action: z.literal("required"),
-            id: z.string().trim().min(1).max(120),
+            id: annualId,
             required: z.boolean(),
           })
           .strict(),
         z
           .object({
             action: z.literal("state"),
-            id: z.string().trim().min(1).max(120),
+            id: annualId,
             state: z.enum(["active", "cancelled", "stopped"]),
           })
           .strict(),
