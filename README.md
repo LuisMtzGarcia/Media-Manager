@@ -47,6 +47,16 @@ For a fresh machine, follow the full preparation steps in [Operations](docs/OPER
 3. Start the local services and build with `./scripts/start.ps1 -Build`.
 4. Open Media Manager with `./mm.ps1`.
 
+## After Hours
+
+After Hours is the offline visual side of the project: interactive mock studies and art tools that have no access to your live library or requests. Connect the external drive before opening the launchers.
+
+- **After Hours Store.cmd** — walkable sample media store with shelves, a Staff Picks spinner and inspectable mock covers.
+- **After Hours Guide.cmd** — offline art-direction field guide with finishes, plates and lighting controls.
+- **After Hours Motion.cmd** — standalone first-person movement and camera test space.
+
+The studies are development/demo tools; they do not read, play or change your managed media.
+
 ## Common Commands
 
 ```powershell
