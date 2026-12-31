@@ -2471,6 +2471,7 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "Kagurabachi_Raw_121.cbz",
     "Kagurabachi 121 (2026) (Rillant) JA 1080p.cbz",
     "Raw (Rillant).cbz",
+    "Raw Rillant.cbz",
     "[JP] BLAME! Master Edition v01-v06 (Complete)",
     "RAW Kagurabachi/Kagurabachi 121 (2026) (Digital).cbz",
     "PT/Kagurabachi 121 (2026) (Digital).cbz",
@@ -2482,6 +2483,14 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "Kagurabachi 121 (2026) Master Edition ES.cbz",
     "Kagurabachi 121 (2026) Deluxe Edition FR.cbz",
     "Kagurabachi 121 (2026) Official Release JP.cbz",
+    "Kagurabachi 121 (2026) [JP Rillant].cbz",
+    "Kagurabachi 121 (2026) [JP-Rillant].cbz",
+    "Kagurabachi 121 (2026) [RAW Rillant].cbz",
+    "[JP Rillant] BLAME! Master Edition (2016-2017) (Digital) (danke-Empire)",
+    "raw manga/Kagurabachi 121 (2026).cbz",
+    "raw-rillant/Kagurabachi 121 (2026).cbz",
+    "es latam/Kagurabachi 121 (2026).cbz",
+    "pt-br/Kagurabachi 121 (2026).cbz",
   ])
     assert.equal(wrongLanguage(value), true, value);
   for (const value of [
@@ -2492,7 +2501,6 @@ test("language gate rejects RAW metadata tokens but keeps legitimate Raw Hero ti
     "(RAW HERO)",
     "(RAW HERO) v01.cbz",
     "Raw Hero/Raw Hero v01 (2023) (Digital) (Yen Press).cbz",
-    "Raw Rillant.cbz",
     "RAW HERO",
     "Raw_Hero_v01",
     "The_Raw_Hero",

@@ -53,8 +53,14 @@ const EDITION_WORD = new Set([
 const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
 const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
-const PATH_PREFIX_TAG =
-  /^(?:RAW|RAWS|JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)(?:$|[\s_\-])/;
+function pathPrefixTag(segment: string) {
+  const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s_\-])/);
+  if (!match) return false;
+  const token = match[1];
+  if (!languageMetadataToken(token.toLowerCase())) return false;
+  const titleCase = token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
+  return token !== titleCase;
+}
 const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
 type LanguageToken = {
   raw: string;
@@ -93,10 +99,9 @@ function tagHasWrongLanguage(value: string) {
     if (!content.trim()) continue;
     if (WRONG_LANGUAGE.test(content)) return true;
     if (TAG_REGION.test(content)) return true;
-    const words = (content.match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?/g) ?? []).map((word) =>
-      word.toLowerCase(),
-    );
-    if (!words.some((word) => languageMetadataToken(word))) continue;
+    const rawWords = content.match(/[A-Za-z0-9]+/g) ?? [];
+    const words = rawWords.map((word) => word.toLowerCase());
+    if (!words.some((word) => languageMetadataToken(word) || /^raws?$/.test(word))) continue;
     const meaningful = words.filter(
       (word) =>
         !METADATA_WORD.has(word) &&
@@ -105,7 +110,31 @@ function tagHasWrongLanguage(value: string) {
         !/^\d{3,4}[pi]$/i.test(word),
     );
     if (!meaningful.length) return true;
-    if (meaningful.every((word) => languageMetadataToken(word))) return true;
+    if (meaningful.every((word) => languageMetadataToken(word) || /^raws?$/.test(word)))
+      return true;
+    const upperCodes = rawWords.filter(
+      (word) =>
+        /^[A-Z]{2,3}$/.test(word) &&
+        LANGUAGE_CODES.has(word.toLowerCase()),
+    );
+    if (upperCodes.length) return true;
+    const rawWordIndex = rawWords.findIndex((word) => /^raws?$/i.test(word));
+    if (rawWordIndex >= 0) {
+      const rawWord = rawWords[rawWordIndex];
+      if (/^raws?$/.test(rawWord)) return true;
+      if (/^RAWs?$/.test(rawWord)) {
+        const titleWords = rawWords.filter(
+          (word, index) =>
+            index !== rawWordIndex &&
+            /^[A-Za-z]+$/.test(word) &&
+            !METADATA_WORD.has(word.toLowerCase()) &&
+            !EDITION_WORD.has(word.toLowerCase()),
+        );
+        const allUpperTitle =
+          titleWords.length > 0 && titleWords.every((word) => word === word.toUpperCase());
+        if (!allUpperTitle) return true;
+      }
+    }
   }
   return false;
 }
@@ -200,7 +229,7 @@ function languageTokenRejected(
 }
 function rawTokenRejected(value: string, tokens: LanguageToken[], index: number): boolean {
   const current = tokens[index];
-  const { previous, next } = outsideNeighbors(tokens, index);
+  const { previous, next, nextIndex } = outsideNeighbors(tokens, index);
   const previousSeparator = previous
     ? value.slice(previous.end, current.start)
     : value.slice(0, current.start);
@@ -216,7 +245,26 @@ function rawTokenRejected(value: string, tokens: LanguageToken[], index: number)
   if (/^v\d+$/i.test(next.lower)) return true;
   if (METADATA_WORD.has(next.lower)) return true;
   if (languageMetadataToken(next.lower)) return true;
-  return false;
+  if (previous && ["the", "a", "an"].includes(previous.lower)) return false;
+  const later = value.slice(next.end);
+  if (/(?:v|vol|volume|ch|chapter|c)\.?\s*\d+|\d{1,4}/i.test(later)) return false;
+  const remaining = tokens.slice(nextIndex + 1);
+  if (
+    remaining.length > 0 &&
+    remaining.every(
+      (token) =>
+        token.insideTag ||
+        EDITION_WORD.has(token.lower) ||
+        /^\d{1,4}$/.test(token.lower) ||
+        VOLUME_OR_CHAPTER.test(token.lower),
+    )
+  )
+    return false;
+  const words = tokens.slice(index).filter((token) => /^[A-Za-z]+$/.test(token.raw));
+  if (words.length >= 2 && words.every((token) => token.raw === token.raw.toUpperCase()))
+    return false;
+  if (next.lower === "hero") return false;
+  return true;
 }
 export function normalizeListing(value: string) {
   return value
@@ -273,7 +321,7 @@ export function wrongLanguage(value: string) {
   if (segments.length <= 1) return wrongLanguageSegment(value);
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
-    if (index < segments.length - 1 && PATH_PREFIX_TAG.test(segment.trim())) return true;
+    if (index < segments.length - 1 && pathPrefixTag(segment)) return true;
     if (wrongLanguageSegment(segment)) return true;
   }
   return false;
