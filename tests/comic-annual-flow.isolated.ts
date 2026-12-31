@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import type { PoolClient } from "pg";
 import { unzipSync, strFromU8 } from "fflate";
 import {
   type AnnualKomgaMetadataPatch,
@@ -3839,6 +3840,220 @@ test("hard-killed sync recovers a pending managed Komga read-list create without
       } catch {
         // Already released.
       }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("hard-killed pending recovery persists updated order before remote update", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "update-crash-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const schema = (await state.pool.query("select current_schema() as schema")).rows[0]
+      .schema as string;
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-update-crash-"));
+    const store = join(dir, "remote-lists.json");
+    let blocker: PoolClient | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+    let stopChild: () => Promise<void> = async () => {};
+    const releaseBlocker = async () => {
+      if (!blocker) return;
+      await blocker.query("rollback").catch(() => undefined);
+      try {
+        blocker.release();
+      } catch {
+        // Already released.
+      }
+      blocker = undefined;
+    };
+    try {
+      const childScript = `
+        const fs = require("node:fs");
+        const { State } = require("./dist/packages/core/state.js");
+        const { syncAnnualReadingState } = require("./dist/packages/core/annuals.js");
+        const store = process.env.REMOTE_STORE;
+        const load = () => (fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, "utf8")) : []);
+        const save = (lists) => fs.writeFileSync(store, JSON.stringify(lists));
+        class FileKomga {
+          async libraryId(collection) { return "lib-" + collection.toLowerCase(); }
+          async resolveBookIds(_collection, names) { return new Map(names.map((name) => [name, "book:" + name])); }
+          async updateBookMetadata() {}
+          async listReadLists() { return load(); }
+          async createReadList(input) { const lists = load(); const id = "rl-" + (lists.length + 1); lists.push({ id, name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] }); save(lists); return { id }; }
+          async updateReadList(id, input) { const lists = load(); const found = lists.find((entry) => entry.id === id); if (found) { found.ordered = input.ordered; found.bookIds = [...input.bookIds]; save(lists); } }
+          async deleteReadList(id) { const lists = load(); const index = lists.findIndex((entry) => entry.id === id); if (index >= 0) { lists.splice(index, 1); save(lists); } }
+        }
+        (async () => {
+          const state = new State(process.env.SCHEMA);
+          try { await syncAnnualReadingState(state, new FileKomga(), process.env.SERIES); }
+          catch (error) { console.error(error && error.message); process.exitCode = 1; }
+          finally { await state.close().catch(() => {}); }
+        })();
+      `;
+      const startChild = () =>
+        spawn(
+          process.execPath,
+          ["--import=./scripts/readiness-isolation.cjs", "-e", childScript],
+          {
+            cwd: process.cwd(),
+            env: {
+              ...process.env,
+              SCHEMA: schema,
+              SERIES: series.id,
+              REMOTE_STORE: store,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          },
+        );
+      stopChild = async () => {
+        if (!child) return;
+        if (child.exitCode === null) child.kill();
+        await new Promise<void>((resolve) => {
+          if (child!.exitCode !== null) resolve();
+          else child!.once("exit", () => resolve());
+        });
+        child = undefined;
+      };
+      const lockTrackedTable = async () => {
+        blocker = await state.pool.connect();
+        blocker.on("error", () => undefined);
+        await blocker.query("begin");
+        await blocker.query("lock table komga_readlists in exclusive mode");
+      };
+      const remoteLists = async () =>
+        (existsSync(store)
+          ? (JSON.parse(await readFile(store, "utf8")) as {
+              id: string;
+              name: string;
+              ordered?: boolean;
+              bookIds?: string[];
+            }[])
+          : []);
+      // Stage 1: crash after createReadList while tracking is blocked.
+      await lockTrackedTable();
+      child = startChild();
+      for (let i = 0; i < 200; i++) {
+        if ((await remoteLists()).length > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal((await remoteLists()).length, 1);
+      await stopChild();
+      await releaseBlocker();
+      const firstRemote = await remoteLists();
+      assert.equal(firstRemote[0]?.bookIds?.length, 3);
+      assert.equal(
+        JSON.parse(
+          JSON.stringify(
+            (
+              await state.pool.query(
+                "select book_ids from komga_readlist_create where title=$1 and season=1",
+                [series.id],
+              )
+            ).rows[0]?.book_ids,
+          ),
+        ).length,
+        3,
+      );
+      // O = E plus issue 11, so recovery must update the remote list.
+      await state.pool.query(
+        "insert into assets(title,season,unit,state,filename) values($1,1,11,'available','11.cbz')",
+        [series.id],
+      );
+      // Stage 2: recovery updates pending intent + remote list, then crashes
+      // while the tracking insert remains blocked.
+      await lockTrackedTable();
+      child = startChild();
+      for (let i = 0; i < 240; i++) {
+        const current = await remoteLists();
+        if (current[0]?.bookIds?.length === 4) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal((await remoteLists())[0]?.bookIds?.length, 4);
+      await stopChild();
+      await releaseBlocker();
+      const updatedRemote = await remoteLists();
+      const pendingAfterCrash = (
+        await state.pool.query(
+          "select book_ids from komga_readlist_create where title=$1 and season=1",
+          [series.id],
+        )
+      ).rows[0] as { book_ids: string[] } | undefined;
+      assert.ok(pendingAfterCrash);
+      assert.deepEqual(pendingAfterCrash.book_ids, updatedRemote[0]?.bookIds);
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from komga_readlists where title=$1",
+            [series.id],
+          )
+        ).rows[0].n,
+        0,
+      );
+      // Stage 3: fresh sync adopts the matching pending list without mutating
+      // the remote server again.
+      const readOnlyKomga = {
+        async libraryId(collection: string) {
+          return "lib-" + collection.toLowerCase();
+        },
+        async resolveBookIds(_collection: string, names: string[]) {
+          return new Map(names.map((name) => [name, "book:" + name]));
+        },
+        async updateBookMetadata() {},
+        async listReadLists() {
+          return remoteLists();
+        },
+        async createReadList() {
+          throw Error("UNEXPECTED_CREATE");
+        },
+        async updateReadList() {
+          throw Error("UNEXPECTED_UPDATE");
+        },
+        async deleteReadList() {
+          throw Error("UNEXPECTED_DELETE");
+        },
+      };
+      const fresh = await syncAnnualReadingState(state, readOnlyKomga, series.id);
+      assert.equal(fresh.readList?.action, "created");
+      assert.deepEqual(fresh.readList?.bookIds, updatedRemote[0]?.bookIds);
+      const second = await syncAnnualReadingState(state, readOnlyKomga, series.id);
+      assert.equal(second.readList?.action, "unchanged");
+      assert.equal((await remoteLists()).length, 1);
+      assert.equal(
+        (
+          await state.pool.query("select komga_id from komga_readlists where title=$1", [
+            series.id,
+          ])
+        ).rows[0]?.komga_id,
+        "rl-1",
+      );
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from komga_readlist_create where title=$1",
+            [series.id],
+          )
+        ).rows[0].n,
+        0,
+      );
+    } finally {
+      await stopChild();
+      await releaseBlocker();
       await rm(dir, { recursive: true, force: true });
     }
   });

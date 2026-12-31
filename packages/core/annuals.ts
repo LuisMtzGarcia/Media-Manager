@@ -2587,14 +2587,11 @@ async function syncAnnualReadingStateLocked(
     if (!tracked || !tracked.komga_id || tracked.komga_id !== remote.id) {
       const expected = pendingCreate ? stringArray(pendingCreate.book_ids) : undefined;
       const remoteIds = (remote.bookIds ?? []).map(String);
-      if (
-        pendingCreate &&
-        expected &&
-        remote.ordered === true &&
-        sameIds(remoteIds, expected)
-      ) {
-        // A prior sync crashed after creating this exact list intent before
-        // tracking committed. Adopt or delete only the proven pending list.
+      if (pendingCreate && expected && remote.ordered === true) {
+        // A prior sync crashed while this pending intent owned the list name
+        // before tracking committed. Persist the desired order to the pending
+        // intent BEFORE mutating the remote list so a crash after the update
+        // still leaves a matching pending provenance record.
         if (orderedBookIds.length === 0) {
           throwIfAborted(signal);
           await komga.deleteReadList(remote.id);
@@ -2612,6 +2609,16 @@ async function syncAnnualReadingStateLocked(
             metadataSkipped,
             readList: { id: remote.id, name, bookIds: [], action: "deleted" },
           };
+        }
+        if (!sameIds(expected, orderedBookIds)) {
+          throwIfAborted(signal);
+          await runGuardedMutation(db, parentTitle, signal, async () => {
+            await db.query(
+              "update komga_readlist_create set book_ids=$3::jsonb, token=$4, created_at=now() where title=$1 and season=1 and name=$2",
+              [parentTitle, name, JSON.stringify(orderedBookIds), randomUUID()],
+            );
+          });
+          throwIfAborted(signal);
         }
         if (!sameIds(remoteIds, orderedBookIds)) {
           throwIfAborted(signal);
