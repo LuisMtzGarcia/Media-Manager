@@ -329,6 +329,14 @@ class MemoryState {
       });
       return this.ok([], 1);
     }
+    if (lower.startsWith("select detail from search_log")) {
+      const rows = this.searchLog
+        .filter((row) => row.request === String(p[0]) && row.code === "QUERY")
+        .sort((a, b) => b.id - a.id)
+        .slice(0, 500)
+        .map((row) => ({ detail: row.detail }));
+      return this.ok(rows);
+    }
     if (lower.startsWith("insert into search_alerts")) {
       this.searchAlerts.push({ request: String(p[0]), body: String(p[1]) });
       return this.ok([], 1);
@@ -652,6 +660,7 @@ test("natural Telegram movie request reaches review via real Searches.run withou
   assert.equal(state.discoveries.get(`${requestId}|${topKey}`)?.priority, 0);
   assert.equal(state.searchAlerts.length, 1);
   assert.equal(state.searchLog.filter((row) => row.code === "REVIEW").length, 1);
+  assert.equal(state.searchLog.filter((row) => row.code === "QUERY").length, 2);
   assert.deepEqual(transportCalls, []);
   assert.equal(state.acquisitionSteps.length, 0);
   assert.equal(state.sources.length, 0);
