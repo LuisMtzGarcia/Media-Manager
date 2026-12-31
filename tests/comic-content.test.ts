@@ -3877,3 +3877,123 @@ test("matching collected volume and optional The subtitle are accepted", async (
   );
   assert.equal(file.ok, true, file.reason);
 });
+
+test("compact run marker before explicit issue is accepted", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const issue = () =>
+    zip({
+      ...pages("p", 4),
+      "ComicInfo.xml": strToU8(
+        "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2016</Year><PageCount>4</PageCount></ComicInfo>",
+      ),
+    });
+  const nested = await inspectComicContent(
+    pack({ "Batman v3 #1 (2016) (Digital).cbz": issue() }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(nested.ok, true, nested.reason);
+  const folderFiles: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    folderFiles[`Batman v3 #1 (2016) (Digital)/${String(page).padStart(3, "0")}.jpg`] =
+      strToU8("p" + page);
+  folderFiles["Batman v3 #1 (2016) (Digital)/ComicInfo.xml"] = strToU8(
+    "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2016</Year><PageCount>4</PageCount></ComicInfo>",
+  );
+  const folder = await inspectComicContent(zip(folderFiles), batman, {
+    units: [1],
+  });
+  assert.equal(folder.ok, true, folder.reason);
+});
+
+test("root edition rejects wrong year for any ComicInfo issue in range", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 60),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>2</Number><Year>2011</Year><PageCount>60</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, batman, {
+    units: [1, 2, 3],
+    releaseName: "Batman #1-3 (2016)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /year does not match|wrong issue/);
+});
+
+test("deluxe collected release with optional The matches title", async () => {
+  const killing: Title = {
+    id: "comic:killing-joke-deluxe",
+    name: "Batman: The Killing Joke Deluxe Edition",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip(pages("p", 70));
+  const report = await inspectComicContent(archive, killing, {
+    units: [1],
+    releaseName: "Batman: The Killing Joke - The Deluxe Edition (2019) (Digital)",
+  });
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("ComicInfo Title contradicting collected story is refused", async () => {
+  const hush: Title = {
+    id: "comic:batman-hush-tpb",
+    name: "Batman: Hush (TPB)",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 200),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Title>Batman: Year One</Title><Number>1</Number><Year>2019</Year><PageCount>200</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, hush, {
+    units: [1],
+    releaseName: "Batman: Hush (2019) (Digital)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("collected folder may use series start year instead of edition year", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-collected-short",
+    name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 350; page++)
+    files[`Hawkeye (2012) (TPB)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const report = await inspectComicContent(zip(files), hawkeye, {
+    units: [1],
+    releaseName:
+      "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB) (2021)",
+  });
+  assert.equal(report.ok, true, report.reason);
+});

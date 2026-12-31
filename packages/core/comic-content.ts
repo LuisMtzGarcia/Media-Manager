@@ -373,7 +373,7 @@ function seriesKey(value: string) {
       " ",
     )
     .replace(
-      /\b(?:book|vol(?:ume)?|v)\b\.?\s*#?\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /(?:\b(?:book|vol(?:ume)?)\b\.?\s*#?|\bv\s*#?)\d+(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     );
   const tokens = titleTokens(text);
@@ -1352,7 +1352,10 @@ function editionPathYearConflict(title: Title, candidate: Candidate) {
     for (const year of bracketYearValues(segment)) years.add(year);
     for (const year of bareYearValues(segment)) years.add(year);
   }
-  if ([...years].some((year) => year < title.year))
+  if (
+    !isCollectedEditionTitle(title) &&
+    [...years].some((year) => year < title.year)
+  )
     return "wrong issue" as const;
   return undefined;
 }
@@ -1743,7 +1746,8 @@ export async function inspectComicContent(
       wanted.length > 1 &&
       !collectedTitle &&
       info &&
-      Number(info.Number) === 1 &&
+      Number.isSafeInteger(Number(info.Number)) &&
+      Number(info.Number) > 0 &&
       Number.isSafeInteger(Number(info.Year)) &&
       Number(info.Year) > 0 &&
       Math.abs(Number(info.Year) - title.year) > 1
@@ -1769,6 +1773,12 @@ export async function inspectComicContent(
     );
     if (unsupported) return unsupported;
     if (collectedTitle) {
+      const embeddedTitle =
+        typeof info?.Title === "string" ? info.Title.trim() : "";
+      if (embeddedTitle) {
+        const titleConflict = collectedReleaseConflict(title, embeddedTitle);
+        if (titleConflict) return reject(titleConflict, "edition");
+      }
       const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
