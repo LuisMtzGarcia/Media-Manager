@@ -15,7 +15,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { downloadXkcd } from "./xkcd";
 import { isPlaceholderTitle, isXkcd, type Title } from "./catalog";
 import { type State, openQueue, queueName, searchQueueName, connection, digest } from "./state";
-import { deliverAlerts } from "./controls";
+import { deliverAlerts, journal } from "./controls";
 import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
@@ -286,10 +286,11 @@ export class Pipeline {
             id,
             body,
           ]);
-          await db.query(
-            "update searches set phase='complete',summary='Library verified',changed=now() where request=$1",
+          const completed = await db.query(
+            "update searches set phase='complete',summary='Library verified',changed=now() where request=$1 and phase<>'complete'",
             [id],
           );
+          if (completed.rowCount) await journal(db, id, "COMPLETE", "Library verified");
           await db.query("update requests set notified=true where id=$1", [id]);
           await db.query("insert into events(trace,code) values($1,'NOTIFIED')", [id]);
         })

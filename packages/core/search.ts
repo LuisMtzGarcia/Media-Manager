@@ -92,7 +92,9 @@ export class Searches {
   // limit and local statement timeout bound each worker iteration.
   // Completion notification stays with deliver(): reconcile records a COMPLETE
   // journal entry without alerting so an unnotified request gets exactly one
-  // normal availability notice and an already-notified one gets none.
+  // normal availability notice and an already-notified one gets none. Deliver
+  // journals COMPLETE when it owns the processing-to-complete transition, and
+  // skips it if reconcile already completed the search.
   async reconcile() {
     return this.state.tx(async (db) => {
       await db.query("set local statement_timeout = '5s'");
