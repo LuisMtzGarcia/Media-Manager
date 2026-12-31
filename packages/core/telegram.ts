@@ -1,9 +1,9 @@
 import { setTimeout as wait } from "node:timers/promises";
-import type { State } from "./state";
-import { Requests } from "./requests";
 import { storage } from "./diagnostics";
-import { Pipeline } from "./worker";
 import { log } from "./log";
+import { Requests } from "./requests";
+import type { State } from "./state";
+import { Pipeline } from "./worker";
 export type Update = {
   update_id: number;
   message?: {
@@ -91,11 +91,7 @@ export type DeliveryOptions = {
   now?: () => Date;
 };
 const retrySeconds = (attempts: number) => Math.min(3600, 5 * 2 ** Math.max(0, attempts - 1));
-export async function deliverReplies(
-  state: State,
-  bot: Messenger,
-  options: DeliveryOptions = {},
-) {
+export async function deliverReplies(state: State, bot: Messenger, options: DeliveryOptions = {}) {
   let clock = options.now;
   if (!clock) {
     const row = (await state.pool.query("select now() as now")).rows[0];
@@ -203,43 +199,47 @@ export async function listen(state: State, bot = new Telegram()) {
       "Connected to @" + username + ". Send /help in your private chat. Keep this window open.",
     );
     let done = false;
-    process.once("SIGINT", () => {
+    const stop = () => {
       done = true;
-    });
-    process.once("SIGTERM", () => {
-      done = true;
-    });
-    // A previously started worker may have no access to the bot token.
-    // Claim only Telegram notices here. Row locks also protect manual deployments.
-    const pipeline = new Pipeline(state, undefined, (actor, body) => bot.send(actor, body));
-    const delivery = (async () => {
-      while (!done) {
-        try {
-          await pipeline.deliver("telegram");
-        } catch {
-          log("DELIVERY_FAILED", undefined, "messaging");
-        }
-        try {
-          await deliverReplies(state, bot);
-        } catch {
-          log("DELIVERY_FAILED", undefined, "messaging");
-        }
-        await wait(3000);
-      }
-    })();
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
     try {
-      while (!done) {
-        try {
-          await consume(state, bot, bot.allowed);
-        } catch {
-          log("POLL_FAILED", undefined, "messaging");
-          await wait(5000);
+      // A previously started worker may have no access to the bot token.
+      // Claim only Telegram notices here. Row locks also protect manual deployments.
+      const pipeline = new Pipeline(state, undefined, (actor, body) => bot.send(actor, body));
+      const delivery = (async () => {
+        while (!done) {
+          try {
+            await pipeline.deliver("telegram");
+          } catch {
+            log("DELIVERY_FAILED", undefined, "messaging");
+          }
+          try {
+            await deliverReplies(state, bot);
+          } catch {
+            log("DELIVERY_FAILED", undefined, "messaging");
+          }
+          await wait(3000);
         }
+      })();
+      try {
+        while (!done) {
+          try {
+            await consume(state, bot, bot.allowed);
+          } catch {
+            log("POLL_FAILED", undefined, "messaging");
+            await wait(5000);
+          }
+        }
+      } finally {
+        done = true;
+        await delivery;
+        await pipeline.close();
       }
     } finally {
-      done = true;
-      await delivery;
-      await pipeline.close();
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
     }
   } finally {
     client.release(true);
