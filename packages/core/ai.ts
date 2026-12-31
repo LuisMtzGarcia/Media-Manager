@@ -11,17 +11,26 @@ export class LocalAI {
       });
       if (!health.ok) return null;
       const slots = (await health.json()) as { is_processing: boolean; n_ctx: number }[];
-      if (slots.length !== 1 || slots[0].is_processing !== false || slots[0].n_ctx !== 16384)
+      if (slots.length !== 1 || slots[0].is_processing !== false || slots[0].n_ctx < 8192)
         return null;
+      const models = await this.request(base + "/v1/models", {
+        signal: AbortSignal.timeout(5000),
+        redirect: "error",
+      });
+      if (!models.ok) return null;
+      const model = z
+        .object({ data: z.array(z.object({ id: z.string().min(1) })).min(1) })
+        .parse(await models.json()).data[0].id;
       const res = await this.request(base + "/v1/chat/completions", {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(25000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "fast",
+          model,
           temperature: 0,
-          max_tokens: 160,
+          max_tokens: 512,
+          chat_template_kwargs: { reasoning_effort: "low" },
           messages: [
             {
               role: "system",
@@ -36,9 +45,17 @@ export class LocalAI {
       });
       if (!res.ok) return null;
       const data = z
-        .object({ choices: z.array(z.object({ message: z.object({ content: z.string().max(1000) }) })) })
+        .object({
+          choices: z.array(
+            z.object({
+              finish_reason: z.string(),
+              message: z.object({ content: z.string().max(4000) }),
+            }),
+          ),
+        })
         .parse(await res.json());
-      const value = data.choices[0]?.message.content.trim();
+      if (data.choices[0]?.finish_reason !== "stop") return null;
+      const value = data.choices[0].message.content.trim();
       if (!value || (task === "title" && (value.length > 100 || /[\r\n]/.test(value)))) return null;
       return value;
     } catch {
