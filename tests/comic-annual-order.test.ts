@@ -506,6 +506,25 @@ test("Annual ComicInfo uses decimal Number, Title, SeriesGroup and StoryArc only
   const parsedLong = parseAnnualComicInfo(longParentXml);
   assert.ok(parsedLong.seriesGroup.length <= 220);
   assert.match(parsedLong.seriesGroup, /\(2018\)$/);
+  for (const specialName of [
+    "A".repeat(100) + " & " + "B".repeat(111),
+    "A".repeat(100) + " < " + "B".repeat(111),
+    "A".repeat(100) + " > " + "B".repeat(111),
+    "&".repeat(40),
+    "A".repeat(210) + "&".repeat(10),
+    "<&>\"'".repeat(40),
+    "'".repeat(200) + " & " + '"'.repeat(10),
+  ]) {
+    assert.ok(specialName.length <= 220);
+    const specialParent = { ...series, name: specialName };
+    const specialXml = annualComicInfoXml(specialParent, placed, 3, "en");
+    const groupContent = specialXml.match(/<SeriesGroup>([\s\S]*?)<\/SeriesGroup>/)?.[1] ?? "";
+    assert.ok(groupContent.length <= 220, "raw SeriesGroup XML must stay <=220");
+    const parsedSpecial = parseAnnualComicInfo(specialXml);
+    assert.equal(parsedSpecial.parentSeries, specialName);
+    assert.ok(parsedSpecial.seriesGroup.length <= 220);
+    assert.match(parsedSpecial.seriesGroup, /\(2018\)$/);
+  }
   const labelXml = annualComicInfoXml(series, placed, 3, "en", {
     label: "Annual #1 (2019)",
   });

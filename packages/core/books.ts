@@ -199,20 +199,28 @@ function boundedAnnualSeriesGroup(parent: Title) {
   const suffix = " (" + parent.year + ")";
   const name = parent.name.trim();
   const full = name + suffix;
-  if (full.length <= 220) return full;
+  if (full.length <= 220 && escapeXml(full).length <= 220) return full;
   const digest = createHash("sha256")
     .update(parent.id + "|" + parent.name + "|" + parent.year)
     .digest("hex")
     .slice(0, 8);
   const hashPart = " [" + digest + "]";
-  const maxName = 220 - suffix.length - hashPart.length;
+  const tailLength = escapeXml(hashPart + suffix).length;
+  const budget = Math.max(0, 220 - tailLength);
   let body = "";
+  let escapedLength = 0;
   for (const character of name) {
-    if (body.length + character.length > maxName) break;
+    const charEscaped = escapeXml(character).length;
+    if (body.length + character.length > 220 || escapedLength + charEscaped > budget) break;
     body += character;
+    escapedLength += charEscaped;
   }
-  body = body.trimEnd() || "Series";
-  return body + hashPart + suffix;
+  body = body.trimEnd();
+  if (!body) body = "Series";
+  const result = body + hashPart + suffix;
+  return result.length <= 220 && escapeXml(result).length <= 220
+    ? result
+    : "Series" + hashPart + suffix;
 }
 function unescapeXmlText(value: string) {
   return value.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|amp|quot|apos));/g, (_, hex, dec, named) => {
@@ -444,21 +452,23 @@ export function parseAnnualComicInfo(
     throw Error("BAD_METADATA");
   let seriesGroup = "";
   if (info.SeriesGroup !== undefined) {
-    if (typeof info.SeriesGroup !== "string" || info.SeriesGroup.length > 220)
-      throw Error("BAD_METADATA");
-    seriesGroup = unescapeXmlText(info.SeriesGroup);
+    if (typeof info.SeriesGroup !== "string") throw Error("BAD_METADATA");
+    const decodedGroup = unescapeXmlText(info.SeriesGroup);
+    if (!decodedGroup || decodedGroup.length > 220) throw Error("BAD_METADATA");
+    seriesGroup = decodedGroup;
   }
   if (info.LanguageISO !== undefined && typeof info.LanguageISO !== "string")
     throw Error("BAD_METADATA");
   let crossover: AnnualCrossover | undefined;
   if (info.StoryArc !== undefined) {
-    if (typeof info.StoryArc !== "string" || !info.StoryArc.trim() || info.StoryArc.length > 120)
-      throw Error("BAD_METADATA");
+    if (typeof info.StoryArc !== "string") throw Error("BAD_METADATA");
+    const storyArc = unescapeXmlText(info.StoryArc);
+    if (!storyArc.trim() || storyArc.length > 120) throw Error("BAD_METADATA");
     const order = info.StoryArcNumber === undefined ? 1 : Number(info.StoryArcNumber);
     if (typeof info.StoryArcNumber !== "undefined" && !Number.isSafeInteger(Number(info.StoryArcNumber)))
       throw Error("BAD_METADATA");
     if (!Number.isSafeInteger(order) || order <= 0 || order > 100000) throw Error("BAD_METADATA");
-    crossover = { name: unescapeXmlText(info.StoryArc), order };
+    crossover = { name: storyArc, order };
   }
   const label = title || "Annual #" + annualNumber;
   return {
@@ -717,10 +727,12 @@ export function parseComicInfo(
     !info ||
     typeof info !== "object" ||
     Array.isArray(info) ||
-    typeof info.Series !== "string" ||
-    info.Series.length > 220
+    typeof info.Series !== "string"
   )
     throw Error("BAD_METADATA");
+  const decodedSeries = unescapeXmlText(info.Series);
+  if (!decodedSeries || decodedSeries.length > 220) throw Error("BAD_METADATA");
+  info.Series = decodedSeries;
   if (info.Year === undefined || info.Year === "") {
     if (!options?.allowMissingYear) throw Error("BAD_METADATA");
     info.Year = Number.NaN;
@@ -736,8 +748,6 @@ export function parseComicInfo(
     if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
     info.Number = Number.NaN;
   }
-  info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-  if (!info.Series) throw Error("BAD_METADATA");
   if (
     info.LanguageISO !== undefined &&
     (typeof info.LanguageISO !== "string" || info.LanguageISO.length > 35)
