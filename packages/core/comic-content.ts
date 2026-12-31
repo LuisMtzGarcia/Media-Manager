@@ -383,7 +383,7 @@ function seriesKey(value: string) {
 const COLLECTED_TITLE_RE =
   /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
 const COLLECTED_EDITION_WORDING_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
 const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
 
 function isCollectedEditionTitle(title: Title) {
@@ -1611,6 +1611,14 @@ export async function inspectComicContent(
       : undefined;
   };
 
+  if (
+    options.releaseName &&
+    hasSpecialIssueMarker(title, options.releaseName)
+  )
+    return reject(
+      "wrong issue",
+      wanted.length > 1 ? "edition" : "single",
+    );
   const realCandidates = candidates.filter(
     (candidate) => !candidate.side && !isExtraName(candidate.path),
   );
@@ -1626,6 +1634,18 @@ export async function inspectComicContent(
     const folderRange = candidate.path ? parseIssueRange(candidate.path) : undefined;
     const conflict = runConflict(title, info, wanted.length > 1 || !!folderRange);
     if (conflict) return reject(conflict, wanted.length > 1 ? "edition" : "single");
+    if (
+      !folderRange &&
+      wanted.length > 1 &&
+      !collectedTitle &&
+      info &&
+      Number(info.Number) === 1 &&
+      Number.isSafeInteger(Number(info.Year)) &&
+      Number(info.Year) > 0 &&
+      Number(info.Year) < title.year &&
+      Math.abs(Number(info.Year) - title.year) > 1
+    )
+      return reject("issue 1 year does not match the run", "edition");
     const unsupported = rejectUnsupported(
       candidate,
       wanted.length > 1 || collectedTitle ? "edition" : "single",
@@ -1636,6 +1656,9 @@ export async function inspectComicContent(
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
       if (yearConflict) return reject(yearConflict, "edition");
+      const declaredSingle = declaredVolumeNumber(options.releaseName);
+      if (declaredSingle !== undefined && declaredSingle >= 2)
+        return reject("missing volume 1", "edition");
       if (candidate.path) {
         const leafVolume = leafVolumeNumber(candidate.path);
         const leafRange = leafVolumeRange(candidate.path);

@@ -3598,3 +3598,91 @@ test("shortened collected title omitting creators matches series part", async ()
   );
   assert.equal(report.ok, true, report.reason);
 });
+
+test("annual release names reject root CBZ issues", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 4),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2017</Year><PageCount>4</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, batman, {
+    units: [1],
+    releaseName: "Batman Annual #1 (2017)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});
+
+test("collected root CBZ with release volume two requires volume one", async () => {
+  const walking: Title = {
+    id: "comic:walking-dead-compendium",
+    name: "The Walking Dead Compendium (TPB)",
+    year: 2009,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 1060),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>The Walking Dead</Series><Number>2</Number><Year>2012</Year><PageCount>1060</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, walking, {
+    units: [1, 2, 3, 4],
+    releaseName: "Vol. 2",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing volume 1/);
+});
+
+test("Epic Collection root CBZ matches its series part", async () => {
+  const amazing: Title = {
+    id: "comic:amazing-spider-man-epic",
+    name: "Amazing Spider-Man Epic Collection Vol. 1: Great Power",
+    year: 2014,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 400),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Amazing Spider-Man</Series><Number>1</Number><Year>2014</Year><Volume>1</Volume><PageCount>400</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, amazing, { units: [1] });
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("root edition scanning a year earlier than launch is refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = zip({
+    ...pages("p", 60),
+    "ComicInfo.xml": strToU8(
+      "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2011</Year><PageCount>60</PageCount></ComicInfo>",
+    ),
+  });
+  const report = await inspectComicContent(archive, batman, {
+    units: [1, 2, 3],
+    releaseName: "Batman #1-3 (2011-2012)",
+  });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /year does not match|wrong issue/);
+});
