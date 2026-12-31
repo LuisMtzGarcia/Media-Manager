@@ -1,6 +1,62 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
+function Get-JellyfinManagedLibraries {
+    param([string]$LibraryRoot='D:\MediaManager\Library')
+    $root=([string]$LibraryRoot).Trim().TrimEnd([char[]]@('\','/'))
+    return @(
+        [pscustomobject]@{Name='Movies';CollectionType='movies';Path=(Join-Path $root 'Movies')}
+        [pscustomobject]@{Name='TV Shows';CollectionType='tvshows';Path=(Join-Path $root 'TV Shows')}
+        [pscustomobject]@{Name='Anime Movies';CollectionType='movies';Path=(Join-Path $root 'Anime Movies')}
+        [pscustomobject]@{Name='Anime Shows';CollectionType='tvshows';Path=(Join-Path $root 'Anime Shows')}
+    )
+}
+function Get-JellyfinLibraryState {
+    param($Libraries,[string]$LibraryRoot='D:\MediaManager\Library')
+    $expected=@(Get-JellyfinManagedLibraries -LibraryRoot $LibraryRoot)
+    $problems=@()
+    $missing=@()
+    $seen=@{}
+    foreach($library in @($Libraries)){
+        if($null -eq $library){continue}
+        $name=[string]$library.Name
+        $match=$expected | Where-Object { $_.Name -ieq $name } | Select-Object -First 1
+        if($null -eq $match){
+            $problems+="Unexpected Jellyfin library: $name"
+            continue
+        }
+        if($seen.ContainsKey($match.Name)){
+            $problems+="Duplicate Jellyfin library: $name"
+            continue
+        }
+        $seen[$match.Name]=$true
+        $locations=@($library.Locations | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_).Trim().TrimEnd([char[]]@('\','/')) })
+        if($locations.Count -ne 1 -or -not [string]::Equals($locations[0],$match.Path,[StringComparison]::OrdinalIgnoreCase)){
+            $problems+="Unsafe Jellyfin library root: $name"
+        }
+        $collection=$library.PSObject.Properties['CollectionType']
+        if($null -ne $collection -and -not [string]::IsNullOrWhiteSpace([string]$collection.Value) -and -not [string]::Equals([string]$collection.Value,$match.CollectionType,[StringComparison]::OrdinalIgnoreCase)){
+            $problems+="Unsafe Jellyfin library type: $name"
+        }
+        $options=$library.LibraryOptions
+        if($null -ne $options){
+            $watch=$options.PSObject.Properties['EnableRealtimeMonitor']
+            if($null -ne $watch -and [bool]$watch.Value){
+                $problems+="Unsafe Jellyfin library watch setting: $name"
+            }
+        }
+    }
+    foreach($item in $expected){
+        if(-not $seen.ContainsKey($item.Name)){ $missing+=$item.Name }
+    }
+    return [pscustomobject]@{
+        Problems=@($problems)
+        Missing=@($missing)
+        Safe=($problems.Count -eq 0)
+        Complete=(($problems.Count -eq 0) -and ($missing.Count -eq 0))
+    }
+}
+if($MyInvocation.InvocationName -eq '.'){ return }
 Set-Location "$PSScriptRoot\.."
 . "$PSScriptRoot\service-recovery.ps1"
 Assert-RecoveryRehearsalUnsupported -Script 'setup-jellyfin.ps1' -Reason 'it uses live port 18096; use scripts/service-supervisor.ps1 -Run -DeploymentRoot <rehearsal root> instead'
@@ -45,15 +101,20 @@ foreach($task in $tasks){
 $tasks=Invoke-RestMethod "$j/ScheduledTasks" -Headers $h
 $scan=$tasks | Where-Object Key -Match 'RefreshLibrary|ScanMediaLibrary'
 if(!$scan -or $scan.Triggers.Count){throw 'Scan schedule unsafe'}
-$libs=Invoke-RestMethod "$j/Library/VirtualFolders" -Headers $h
-foreach($name in 'Movies','TV Shows','Anime Movies','Anime Shows'){
-    $type=if($name.EndsWith('Movies')){'movies'}else{'tvshows'}
-    $path=[Uri]::EscapeDataString("D:\MediaManager\Library\$name")
-    $slug=[Uri]::EscapeDataString($name)
-    if($name -notin $libs.Name){
-        Invoke-LibraryPost "Library/VirtualFolders?name=$slug&collectionType=$type&paths=$path&refreshLibrary=false" @{LibraryOptions=@{EnableRealtimeMonitor=$false;EnableInternetProviders=$false;AutomaticRefreshIntervalDays=0;EnableChapterImageExtraction=$false;EnableTrickplayImageExtraction=$false;EnableLUFSScan=$false}} | Out-Null
-    }
+$libs=@(Invoke-RestMethod "$j/Library/VirtualFolders" -Headers $h)
+$state=Get-JellyfinLibraryState -Libraries $libs
+if($state.Problems.Count -gt 0){throw ('Unsafe Jellyfin libraries: '+($state.Problems -join '; '))}
+foreach($entry in @(Get-JellyfinManagedLibraries)){
+    if($entry.Name -notin $state.Missing){continue}
+    $type=$entry.CollectionType
+    $path=[Uri]::EscapeDataString($entry.Path)
+    $slug=[Uri]::EscapeDataString($entry.Name)
+    Invoke-LibraryPost "Library/VirtualFolders?name=$slug&collectionType=$type&paths=$path&refreshLibrary=false" @{LibraryOptions=@{EnableRealtimeMonitor=$false;EnableInternetProviders=$false;AutomaticRefreshIntervalDays=0;EnableChapterImageExtraction=$false;EnableTrickplayImageExtraction=$false;EnableLUFSScan=$false}} | Out-Null
 }
+$libs=@(Invoke-RestMethod "$j/Library/VirtualFolders" -Headers $h)
+$final=Get-JellyfinLibraryState -Libraries $libs
+if($final.Problems.Count -gt 0){throw ('Unsafe Jellyfin libraries: '+($final.Problems -join '; '))}
+if($final.Missing.Count -gt 0){throw ('Jellyfin libraries missing: '+($final.Missing -join ', '))}
 if(!(Get-Content .env | Where-Object {$_ -like 'JELLY_KEY=*'})){
     Invoke-LibraryPost 'Auth/Keys?app=MediaManager' @{} | Out-Null
     $keys=(Invoke-RestMethod "$j/Auth/Keys" -Headers $h).Items

@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { lstat, statfs, readFile, mkdir, realpath, open, unlink } from "node:fs/promises";
-import { join, dirname, win32 } from "node:path";
+import { join, dirname, resolve, win32 } from "node:path";
 import { digest } from "./state";
 export const MAX_BUFFERED_FILE_BYTES = 4 * 1024 ** 3;
 export async function fileHash(path: string) {
@@ -228,6 +228,20 @@ export function capacity(
   )
     throw lowSpace(need + reserved + min, free);
 }
+export function resolvePwsh(env: NodeJS.ProcessEnv = process.env, baseDir = process.cwd()) {
+  const candidates: string[] = [];
+  const explicit = env.MM_SUPERVISION_PWSH?.trim();
+  if (explicit) candidates.push(resolve(baseDir, explicit));
+  const tools = env.MM_SUPERVISION_TOOLS?.trim();
+  if (tools) candidates.push(resolve(baseDir, tools, "pwsh", "pwsh.exe"));
+  candidates.push(resolve(baseDir, ".tools", "pwsh", "pwsh.exe"));
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return "pwsh.exe";
+}
 export class Storage {
   private checked = 0;
   constructor(readonly base = root) {}
@@ -235,7 +249,7 @@ export class Storage {
     if (process.platform !== "win32") throw Error("VOLUME_OFFLINE");
     try {
       if (Date.now() - this.checked > 60000) {
-        await run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", "scripts/volume.ps1"], {
+        await run(resolvePwsh(), ["-NoProfile", "-NonInteractive", "-File", "scripts/volume.ps1"], {
           windowsHide: true,
           timeout: 20000,
         });
@@ -722,7 +736,7 @@ export class Storage {
   private async move(tmp: string, target: string) {
     // File.Move is same-volume, fails if destination exists. No shell interpolation.
     await run(
-      "pwsh.exe",
+      resolvePwsh(),
       ["-NoProfile", "-NonInteractive", "-Command", "[IO.File]::Move($env:MM_SRC,$env:MM_DEST)"],
       { windowsHide: true, env: { SystemRoot: process.env.SystemRoot, MM_SRC: tmp, MM_DEST: target } },
     );

@@ -190,3 +190,80 @@ test("Jellyfin startup uses the opt-in helper and setup accepts only the configu
   assert.match(docs, /JELLYFIN_LAN_ADDRESS/);
   assert.match(docs, /loopback-only by default/);
 });
+
+test("Jellyfin setup rejects unexpected libraries and unsafe roots while allowing only missing managed libraries", () => {
+  const setup = readFileSync(setupPath, "utf8");
+  assert.match(setup, /Get-JellyfinLibraryState/);
+  assert.match(setup, /Unsafe Jellyfin libraries/);
+  const result = runDriver<{
+    safe: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    live: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    wrongRoot: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    wrongWatch: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    wrongType: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    missing: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+    empty: { problems: string[]; missing: string[]; safe: boolean; complete: boolean };
+  }>(`
+. ${psQuote(setupPath)}
+$root='D:\\MediaManager\\Library'
+$downloads='D:\\MediaManager\\Downloads\\Incomplete'
+function New-JellyfinFixtureLibrary($name,$type,$path,$watch=$false){
+  [pscustomobject]@{Name=$name;CollectionType=$type;Locations=@($path);LibraryOptions=[pscustomobject]@{EnableRealtimeMonitor=$watch}}
+}
+function Get-StateSummary($state){
+  [ordered]@{problems=@($state.Problems);missing=@($state.Missing);safe=[bool]$state.Safe;complete=[bool]$state.Complete}
+}
+$expected=@(
+  New-JellyfinFixtureLibrary 'Movies' 'movies' (Join-Path $root 'Movies')
+  New-JellyfinFixtureLibrary 'TV Shows' 'tvshows' (Join-Path $root 'TV Shows')
+  New-JellyfinFixtureLibrary 'Anime Movies' 'movies' (Join-Path $root 'Anime Movies')
+  New-JellyfinFixtureLibrary 'Anime Shows' 'tvshows' (Join-Path $root 'Anime Shows')
+)
+$out=[ordered]@{}
+$out.safe=Get-StateSummary (Get-JellyfinLibraryState -Libraries $expected)
+$out.live=Get-StateSummary (Get-JellyfinLibraryState -Libraries (@($expected)+(New-JellyfinFixtureLibrary 'Playback Tests' 'movies' $downloads)))
+$out.wrongRoot=Get-StateSummary (Get-JellyfinLibraryState -Libraries @($expected | ForEach-Object { if($_.Name -eq 'Movies'){New-JellyfinFixtureLibrary 'Movies' 'movies' $downloads}else{$_} }))
+$out.wrongWatch=Get-StateSummary (Get-JellyfinLibraryState -Libraries @($expected | ForEach-Object { if($_.Name -eq 'TV Shows'){New-JellyfinFixtureLibrary 'TV Shows' 'tvshows' (Join-Path $root 'TV Shows') $true}else{$_} }))
+$out.wrongType=Get-StateSummary (Get-JellyfinLibraryState -Libraries @($expected | ForEach-Object { if($_.Name -eq 'Anime Movies'){New-JellyfinFixtureLibrary 'Anime Movies' 'tvshows' (Join-Path $root 'Anime Movies')}else{$_} }))
+$out.missing=Get-StateSummary (Get-JellyfinLibraryState -Libraries @($expected[0],$expected[1]))
+$out.empty=Get-StateSummary (Get-JellyfinLibraryState -Libraries @())
+Write-Output ('RESULT:'+($out | ConvertTo-Json -Depth 8 -Compress))
+`);
+  assert.deepEqual(result.safe, { problems: [], missing: [], safe: true, complete: true });
+  assert.deepEqual(result.live, {
+    problems: ["Unexpected Jellyfin library: Playback Tests"],
+    missing: [],
+    safe: false,
+    complete: false,
+  });
+  assert.deepEqual(result.wrongRoot, {
+    problems: ["Unsafe Jellyfin library root: Movies"],
+    missing: [],
+    safe: false,
+    complete: false,
+  });
+  assert.deepEqual(result.wrongWatch, {
+    problems: ["Unsafe Jellyfin library watch setting: TV Shows"],
+    missing: [],
+    safe: false,
+    complete: false,
+  });
+  assert.deepEqual(result.wrongType, {
+    problems: ["Unsafe Jellyfin library type: Anime Movies"],
+    missing: [],
+    safe: false,
+    complete: false,
+  });
+  assert.deepEqual(result.missing, {
+    problems: [],
+    missing: ["Anime Movies", "Anime Shows"],
+    safe: true,
+    complete: false,
+  });
+  assert.deepEqual(result.empty, {
+    problems: [],
+    missing: ["Movies", "TV Shows", "Anime Movies", "Anime Shows"],
+    safe: true,
+    complete: false,
+  });
+});

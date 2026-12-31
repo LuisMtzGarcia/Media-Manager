@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { resolvePwsh } from "../packages/core/storage";
 
 const projectRoot = typeof __dirname === "string" ? resolve(__dirname, "../..") : process.cwd();
 const scriptsRoot = resolve(projectRoot, "scripts");
@@ -1365,6 +1366,30 @@ Write-Output ('RESULT:' + (ConvertTo-Json $result -Compress -Depth 8))
   assert.equal(output.invalid.length, 2);
   assert.match(output.invalid[0], /WaitSeconds cannot be negative/);
   assert.match(output.invalid[1], /IntervalSeconds must be at least 1/);
+});
+
+test("storage resolves bundled pwsh when pwsh.exe is absent from PATH", () => {
+  const base = mkdtempSync(join(tmpdir(), "mm-resolve-pwsh-"));
+  try {
+    const tools = join(base, "external-tools");
+    mkdirSync(join(tools, "pwsh"), { recursive: true });
+    const external = join(tools, "pwsh", "pwsh.exe");
+    writeFileSync(external, "");
+    const project = join(base, "project");
+    mkdirSync(join(project, ".tools", "pwsh"), { recursive: true });
+    const bundled = join(project, ".tools", "pwsh", "pwsh.exe");
+    writeFileSync(bundled, "");
+    assert.equal(resolvePwsh({ MM_SUPERVISION_TOOLS: tools }, project), external);
+    assert.equal(resolvePwsh({}, project), bundled);
+    assert.equal(
+      resolvePwsh({ MM_SUPERVISION_PWSH: external, MM_SUPERVISION_TOOLS: tools }, base),
+      external,
+    );
+    assert.equal(resolvePwsh({ MM_SUPERVISION_TOOLS: join(base, "missing") }, project), bundled);
+    assert.equal(resolvePwsh({}, base), "pwsh.exe");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test("user identity, script invocation and role availability helpers reject spoofed or conflicting processes", () => {
