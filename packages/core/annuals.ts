@@ -1720,6 +1720,67 @@ export async function setAnnualStateAndSync(
   return updated;
 }
 
+async function recordReadListCleanup(
+  poolDb: Db,
+  parentTitle: string,
+  name: string,
+  komgaId: string,
+) {
+  try {
+    await poolDb.query(
+      "insert into komga_readlist_cleanup(title,season,name,komga_id) values($1,1,$2,$3) on conflict(komga_id) do nothing",
+      [parentTitle, name, komgaId],
+    );
+  } catch {
+    // Tombstone is best-effort if the database itself is unavailable.
+  }
+}
+
+async function compensateCreatedReadList(
+  poolDb: Db,
+  komga: AnnualKomgaSyncClient,
+  parentTitle: string,
+  name: string,
+  createdId: string,
+) {
+  let trackedId: string | null | undefined;
+  try {
+    const tracked = await poolDb.query(
+      "select komga_id from komga_readlists where title=$1 and season=1 and name=$2",
+      [parentTitle, name],
+    );
+    trackedId = tracked.rows[0]?.komga_id as string | null | undefined;
+  } catch {
+    trackedId = undefined;
+  }
+  if (trackedId === createdId) return;
+  try {
+    await komga.deleteReadList(createdId);
+  } catch {
+    await recordReadListCleanup(poolDb, parentTitle, name, createdId);
+  }
+}
+
+async function cleanupPendingReadLists(
+  db: Db,
+  komga: AnnualKomgaSyncClient,
+  parentTitle: string,
+  signal?: AbortSignal,
+) {
+  const rows = (
+    await db.query(
+      "select komga_id from komga_readlist_cleanup where title=$1 and season=1 order by created_at",
+      [parentTitle],
+    )
+  ).rows as { komga_id: string }[];
+  for (const row of rows) {
+    throwIfAborted(signal);
+    await komga.deleteReadList(row.komga_id);
+    throwIfAborted(signal);
+    await db.query("delete from komga_readlist_cleanup where komga_id=$1", [row.komga_id]);
+  }
+}
+
 async function resolveSeriesOrderDb(db: Db, parentTitle: string): Promise<ResolvedSeriesState> {
   const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
     ?.data as Title | undefined;
@@ -1771,6 +1832,8 @@ async function syncAnnualReadingStateLocked(
   const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
     ?.data as Title | undefined;
   if (!title) throw Error("ANNUAL_WRONG_SERIES");
+  await cleanupPendingReadLists(db, komga, parentTitle, signal);
+  throwIfAborted(signal);
   const resolved = await resolveSeriesOrderDb(db, parentTitle);
   throwIfAborted(signal);
   const records = resolved.records;
@@ -1984,26 +2047,23 @@ async function syncAnnualReadingStateLocked(
   }
   throwIfAborted(signal);
   const created = await komga.createReadList({ name, ordered: true, bookIds: orderedBookIds });
+  const cleanupDb = poolDb ?? db;
   if (signal?.aborted) {
     // Lock was lost while createReadList was in flight. Compensate best-effort:
     // delete only the list this call just created if still untracked, then abort.
-    try {
-      const trackedAfter = await (poolDb ?? db).query(
-        "select komga_id from komga_readlists where title=$1 and season=1 and name=$2",
-        [parentTitle, name],
-      );
-      const trackedId = trackedAfter.rows[0]?.komga_id as string | null | undefined;
-      if (!trackedId || trackedId !== created.id) await komga.deleteReadList(created.id);
-    } catch {
-      // Best-effort compensation; never leave an untracked stale list when possible.
-    }
+    await compensateCreatedReadList(cleanupDb, komga, parentTitle, name, created.id);
     throw Error("ANNUAL_LOCK_LOST");
   }
-  throwIfAborted(signal);
-  await db.query(
-    "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
-    [parentTitle, name, created.id, JSON.stringify(orderedBookIds)],
-  );
+  try {
+    throwIfAborted(signal);
+    await db.query(
+      "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
+      [parentTitle, name, created.id, JSON.stringify(orderedBookIds)],
+    );
+  } catch (error) {
+    await compensateCreatedReadList(cleanupDb, komga, parentTitle, name, created.id);
+    throw error;
+  }
   return {
     skipped: false,
     collection,

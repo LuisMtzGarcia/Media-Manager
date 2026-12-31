@@ -43,6 +43,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS book_annuals_sort_unique
 CREATE INDEX IF NOT EXISTS book_annuals_parent_order
   ON book_annuals(parent_title, sort_key, annual_number, annual_id);
 
+-- Persistent retry tombstones for remote read lists created just before a
+-- failed/aborted local tracking insert or failed compensation delete.
+CREATE TABLE IF NOT EXISTS komga_readlist_cleanup(
+  title text NOT NULL REFERENCES titles(id),
+  season int NOT NULL DEFAULT 1 CHECK (season > 0),
+  name text NOT NULL,
+  komga_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (komga_id)
+);
+
 -- Managed ordered Komga read-list bookkeeping. Titles without annuals never
 -- create a row or touch Komga read lists.
 CREATE TABLE IF NOT EXISTS komga_readlists(

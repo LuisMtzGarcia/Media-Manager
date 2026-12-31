@@ -1806,6 +1806,129 @@ test("terminating operation lock during blocked bind transaction commits no file
   });
 });
 
+test("lock loss with blocked read-list INSERT compensates created remote list", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "blocked-insert-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const blocker = await state.pool.connect();
+    let blockerReleased = false;
+    const releaseBlocker = async () => {
+      if (blockerReleased) return;
+      blockerReleased = true;
+      await blocker.query("rollback").catch(() => {});
+      blocker.release();
+    };
+    t.after(releaseBlocker);
+    await blocker.query("begin");
+    await blocker.query("lock table komga_readlists in exclusive mode");
+    const komga = new FakeKomga();
+    const syncing = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(komga.lists.length, 1);
+    await state.pool.query(
+      "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+    );
+    await assert.rejects(syncing, /ANNUAL_LOCK_LOST/);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(komga.lists.length, 0, "untracked created list is compensated");
+    await releaseBlocker();
+    const fresh = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(fresh.readList?.action, "created");
+    assert.equal(komga.lists.length, 1);
+    const tracked = await state.pool.query(
+      "select komga_id from komga_readlists where title=$1",
+      [series.id],
+    );
+    assert.equal(tracked.rows.length, 1);
+    assert.equal(tracked.rows[0]?.komga_id, komga.lists[0]?.id);
+  });
+});
+
+test("failed compensation delete records tombstone and fresh sync retries cleanup", async (t) => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "tombstone-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Tombstone.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const blocker = await state.pool.connect();
+    let blockerReleased = false;
+    const releaseBlocker = async () => {
+      if (blockerReleased) return;
+      blockerReleased = true;
+      await blocker.query("rollback").catch(() => {});
+      blocker.release();
+    };
+    t.after(releaseBlocker);
+    await blocker.query("begin");
+    await blocker.query("lock table komga_readlists in exclusive mode");
+    const komga = new FakeKomga();
+    const originalDelete = komga.deleteReadList.bind(komga);
+    let failCompensation = true;
+    komga.deleteReadList = async (id: string) => {
+      if (failCompensation) {
+        failCompensation = false;
+        throw Error("KOMGA_HTTP");
+      }
+      return originalDelete(id);
+    };
+    const syncing = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await state.pool.query(
+      "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+    );
+    await assert.rejects(syncing, /ANNUAL_LOCK_LOST/);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(komga.lists.length, 1, "orphan list waits for retry");
+    const tombstones = await state.pool.query(
+      "select komga_id from komga_readlist_cleanup where title=$1",
+      [series.id],
+    );
+    assert.equal(tombstones.rows.length, 1);
+    assert.equal(tombstones.rows[0]?.komga_id, komga.lists[0]?.id);
+    await releaseBlocker();
+    const fresh = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(fresh.readList?.action, "created");
+    assert.equal(komga.lists.length, 1);
+    assert.notEqual(komga.lists[0]?.id, tombstones.rows[0]?.komga_id);
+    const tracked = await state.pool.query(
+      "select komga_id from komga_readlists where title=$1",
+      [series.id],
+    );
+    assert.equal(tracked.rows.length, 1);
+    assert.equal(tracked.rows[0]?.komga_id, komga.lists[0]?.id);
+    const remaining = await state.pool.query(
+      "select count(*)::int as n from komga_readlist_cleanup where title=$1",
+      [series.id],
+    );
+    assert.equal(remaining.rows[0].n, 0);
+  });
+});
+
 test("failed bind preserves pre-existing destination file when dir cannot prove absence", async () => {
   for (const variant of ["missing-dir", "throwing-dir", "enoent-dir"] as const) {
     await withSchema(async (state) => {
