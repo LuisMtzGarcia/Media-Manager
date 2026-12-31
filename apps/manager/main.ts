@@ -5,6 +5,21 @@ import { megaBook } from "../../packages/core/mega";
 import { QBittorrent } from "../../packages/core/transfer";
 import { readFile } from "node:fs/promises";
 import { Releases, readingList, recordProgress } from "../../packages/core/releases";
+import {
+  annualRequestPlan,
+  annualsOverview,
+  bindAnnual,
+  configuredKomga,
+  createAnnual,
+  listAnnuals,
+  parseAnnualPosition,
+  placeAnnual,
+  setAnnualRequired,
+  setAnnualStateAndSync,
+  syncAnnualReadingState,
+  type AnnualState,
+} from "../../packages/core/annuals";
+import { Komga } from "../../packages/core/komga";
 import { align, OpenSubtitles } from "../../packages/core/sync";
 import { bind, preview } from "../../packages/core/intake";
 import { authorizedBook, PixelDrain, Prowlarr } from "../../packages/core/transfer";
@@ -40,6 +55,81 @@ class Command {
       if (verb === "refresh") return await new Releases(state).refresh(args[0], Number(args[1]));
       if (verb === "feed") return await new Releases(state).local();
       if (verb === "reading") return await readingList(state, args[0]);
+      if (verb === "annuals") return await listAnnuals(state, args[0]);
+      if (verb === "annual-overview")
+        return await annualsOverview(state, args[0], {
+          complete: args[1] === "complete",
+          selectedAnnualIds: args[2] ? args[2].split(",").filter(Boolean) : [],
+        });
+      if (verb === "annual-plan")
+        return await annualRequestPlan(state, args[0], {
+          complete: args.includes("complete"),
+          selectedAnnualIds: (args.find((arg) => arg.startsWith("select="))?.slice(7) ?? "")
+            .split(",")
+            .filter(Boolean),
+        });
+      if (verb === "annual-add") {
+        const [
+          parent,
+          id,
+          annualNumber,
+          year,
+          position,
+          issue,
+          flag,
+          editionId,
+          fileName,
+          fileHash,
+        ] = args;
+        return await createAnnual(state, {
+          id,
+          parentTitle: parent,
+          annualNumber: Number(annualNumber),
+          year: Number(year),
+          ...parseAnnualPosition(position, issue),
+          required: flag === "required",
+          ...(editionId ? { editionId } : {}),
+          ...(fileName ? { fileName } : {}),
+          ...(fileHash ? { fileHash } : {}),
+          source: "cli",
+        });
+      }
+      if (verb === "annual-bind") {
+        const [id, source, expectedHash] = args;
+        const storage = new Storage();
+        const komga = configuredKomga(storage);
+        return await bindAnnual(
+          state,
+          storage,
+          {
+            id,
+            source,
+            ...(expectedHash ? { expectedHash } : {}),
+          },
+          komga ? { komga } : {},
+        );
+      }
+      if (verb === "annual-place") {
+        const [id, position, issue, rank] = args;
+        return await placeAnnual(
+          state,
+          id,
+          parseAnnualPosition(position, issue),
+          rank ? { orderRank: Number(rank) } : {},
+        );
+      }
+      if (verb === "annual-required")
+        return await setAnnualRequired(state, args[0], args[1] === "required" || args[1] === "true");
+      if (verb === "annual-state") {
+        return await setAnnualStateAndSync(
+          state,
+          configuredKomga(new Storage()),
+          args[0],
+          args[1] as AnnualState,
+        );
+      }
+      if (verb === "annual-sync")
+        return await syncAnnualReadingState(state, new Komga(new Storage()), args[0]);
       if (verb === "progress")
         return await recordProgress(state, args[0], Number(args[1]), args[2] === "complete");
       if (verb === "library")

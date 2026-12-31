@@ -1,4 +1,5 @@
 import { command, control, instructions } from "./controls";
+import { annualPlanForDb } from "./annuals";
 import {
   Releases,
   assetSummary,
@@ -62,7 +63,22 @@ type Offer = {
   follow: boolean;
   preference?: MoviePreference;
   manga?: MangaIntent;
+  complete?: boolean;
 };
+async function requiredAnnualNote(db: PoolClient, title: Title, complete: boolean) {
+  if (title.kind !== "comic" || !complete) return "";
+  try {
+    const plan = await annualPlanForDb(db, title.id, { complete: true });
+    if (!plan.annuals.length) return "";
+    return (
+      " Required annuals: " +
+      plan.annuals.map((annual) => "Annual #" + annual.annualNumber).join(", ") +
+      "."
+    );
+  } catch {
+    return "";
+  }
+}
 type RestartOffer = {
   request: string;
   title: string;
@@ -1164,11 +1180,21 @@ export class Requests {
           );
       }
       if (!units.length && manga?.scope !== "future") continue;
+      const fullUnits = t.kind === "comic" ? sample(t, season, true) : [];
+      const completeRun =
+        t.kind === "comic" &&
+        !manga &&
+        !one &&
+        units.length > 0 &&
+        (more ||
+          next ||
+          (units.length === fullUnits.length && units.length > sample(t, season, false).length));
       choices.push({
         id: t.id,
         season,
         units,
         follow,
+        ...(completeRun ? { complete: true } : {}),
         ...(manga ? { manga } : {}),
         ...(preference ? { preference } : {}),
       });
@@ -1272,6 +1298,7 @@ export class Requests {
         };
       }
       const scheduled = await scheduleUnits(db, t, actor, season, sample(t, season, true), false, true);
+      const annualNote = await requiredAnnualNote(db, t, true);
       await db.query(
         "update follows set enabled=false,checked=now() where actor=$1 and title=$2 and season=$3",
         key,
@@ -1289,7 +1316,8 @@ export class Requests {
         text:
           (scheduled.units.length ? "Complete request queued. " : "Already requested. ") +
           label(t) +
-          " is finished; monitoring is not needed.",
+          " is finished; monitoring is not needed." +
+          annualNote,
       };
     }
     if (status === "cancelled") {
@@ -1354,6 +1382,7 @@ export class Requests {
     const state = catalog ? "active" : "pending";
     if (complete) {
       const scheduled = await scheduleUnits(db, t, actor, season, sample(t, season, true), true, true);
+      const annualNote = await requiredAnnualNote(db, t, true);
       await db.query(
         "update follows set enabled=true,checked=null where actor=$1 and title=$2 and season=$3",
         key,
@@ -1373,7 +1402,8 @@ export class Requests {
           "Monitoring enabled. Following " +
           label(t) +
           "." +
-          statusNote,
+          statusNote +
+          annualNote,
       };
     }
     if (current?.enabled && (monitor?.state === "active" || monitor?.state === "pending")) {
@@ -1570,6 +1600,7 @@ export class Requests {
     const notes = scheduled.preferences
       ? preferenceNotesFromLanguages(scheduled.preferences)
       : preferenceNotes(o.preference);
+    const annualNote = await requiredAnnualNote(db, t, o.complete === true);
     let confirmedRequest: string | undefined;
     if (o.manga) {
       if (
@@ -1654,7 +1685,8 @@ export class Requests {
         (scheduled.available.length === scheduled.units.length ? "already in library" : state) +
         " · " +
         step +
-        notes,
+        notes +
+        annualNote,
     };
   }
   async reconcile() {

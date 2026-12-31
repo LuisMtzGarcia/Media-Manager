@@ -28,6 +28,7 @@ import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
+import { annualSyncNeeded, syncAnnualReadingState } from "./annuals";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { DbMoveJournal } from "./import-move";
@@ -347,6 +348,14 @@ export class Pipeline {
           [a.title, a.season, a.unit],
         );
       });
+      if (!video && ["comic", "manga"].includes(t.kind) && this.library instanceof Komga) {
+        try {
+          if (await annualSyncNeeded(this.state, a.title))
+            await syncAnnualReadingState(this.state, this.library, a.title);
+        } catch {
+          await this.state.event("ANNUAL_SYNC_FAILED", id, "komga").catch(() => {});
+        }
+      }
       if (t.kind === "manga" && !t.generated && !isXkcd(t) && source) {
         try {
           await recordMangaQualityForAsset(db, {

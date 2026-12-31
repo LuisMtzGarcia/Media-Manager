@@ -186,8 +186,423 @@ export function bookPath(t: Title, n: number) {
     stem,
   };
 }
+export type AnnualBookRecord = {
+  id: string;
+  annualNumber: number;
+  year: number;
+  sortKey: number | null;
+  parentTitle?: string;
+  required?: boolean;
+  label?: string | null;
+};
+function boundedAnnualSeriesGroup(parent: Title) {
+  const suffix = " (" + parent.year + ")";
+  const name = parent.name.trim();
+  const full = name + suffix;
+  if (full.length <= 220 && escapeXml(full).length <= 220) return full;
+  const digest = createHash("sha256")
+    .update(parent.id + "|" + parent.name + "|" + parent.year)
+    .digest("hex")
+    .slice(0, 8);
+  const hashPart = " [" + digest + "]";
+  const tailLength = escapeXml(hashPart + suffix).length;
+  const budget = Math.max(0, 220 - tailLength);
+  let body = "";
+  let escapedLength = 0;
+  for (const character of name) {
+    const charEscaped = escapeXml(character).length;
+    if (body.length + character.length > 220 || escapedLength + charEscaped > budget) break;
+    body += character;
+    escapedLength += charEscaped;
+  }
+  body = body.trimEnd();
+  if (!body) body = "Series";
+  const result = body + hashPart + suffix;
+  return result.length <= 220 && escapeXml(result).length <= 220
+    ? result
+    : "Series" + hashPart + suffix;
+}
+function unescapeXmlText(value: string) {
+  return value.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|amp|quot|apos));/g, (_, hex, dec, named) => {
+    if (named === "lt") return "<";
+    if (named === "gt") return ">";
+    if (named === "amp") return "&";
+    if (named === "quot") return '"';
+    if (named === "apos") return "'";
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    }
+    const code = Number.parseInt(dec, 10);
+    return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+  });
+}
+export type AnnualCrossover = { name: string; order: number };
+export function annualSortKey(annual: AnnualBookRecord) {
+  if (
+    typeof annual.sortKey !== "number" ||
+    !Number.isFinite(annual.sortKey) ||
+    annual.sortKey <= 0 ||
+    annual.sortKey > 1_000_000
+  )
+    throw Error("ANNUAL_UNPLACED");
+  return annual.sortKey;
+}
+function validateAnnualBookIdentity(parent: Title, annual: AnnualBookRecord) {
+  if (!["comic", "manga"].includes(parent.kind)) throw Error("WRONG_KIND");
+  if (annual.parentTitle !== undefined && annual.parentTitle !== parent.id)
+    throw Error("ANNUAL_WRONG_SERIES");
+  if (
+    !Number.isSafeInteger(annual.annualNumber) ||
+    annual.annualNumber <= 0 ||
+    annual.annualNumber > 100000
+  )
+    throw Error("ANNUAL_WRONG_ANNUAL");
+  if (
+    !Number.isSafeInteger(annual.year) ||
+    annual.year < 1800 ||
+    annual.year > 2100 ||
+    (Number.isSafeInteger(parent.year) && annual.year < parent.year)
+  )
+    throw Error("ANNUAL_WRONG_YEAR");
+  return annualSortKey(annual);
+}
+// Annuals live in the same parent-series folder as ordinary issues and volumes
+// so Komga keeps one series identity; the filename stays collision-free.
+export function annualBookPath(t: Title, annual: AnnualBookRecord) {
+  const sortKey = validateAnnualBookIdentity(t, annual);
+  void sortKey;
+  const folder = bookPath(t, 1).parts[2];
+  const yearLabel = annual.year === t.year ? "" : " (" + annual.year + ")";
+  const suffix = " Annual #" + String(annual.annualNumber).padStart(4, "0") + yearLabel;
+  const stem = boundedComponent(
+    folder + suffix,
+    116,
+    [t.id, t.kind, t.name, t.year, annual.id, annual.year, annual.annualNumber].join("|"),
+  );
+  return {
+    parts: ["Library", t.kind === "comic" ? "Comics" : "Manga", folder],
+    name: stem + ".cbz",
+    stem,
+  };
+}
+export type AnnualComicInfo = {
+  parentSeries: string;
+  parentTitle: string;
+  seriesGroup: string;
+  title: string;
+  label: string;
+  annualNumber: number;
+  year: number;
+  number: number;
+  numberSort: number;
+  sortKey: number;
+  pageCount: number;
+  language?: string;
+  crossover?: AnnualCrossover;
+};
+export function annualComicInfoFields(
+  parent: Title,
+  annual: AnnualBookRecord,
+  pages: number,
+  language?: string,
+  options: { crossover?: { name: string; order?: number }; label?: string } = {},
+): AnnualComicInfo {
+  if (!Number.isSafeInteger(pages) || pages <= 0) throw Error("BAD_METADATA");
+  const sortKey = validateAnnualBookIdentity(parent, annual);
+  if (
+    typeof parent.name !== "string" ||
+    !parent.name.trim() ||
+    parent.name.length > 220 ||
+    /[\p{Cc}\p{Cf}]/u.test(parent.name)
+  )
+    throw Error("BAD_METADATA");
+  if (language !== undefined && (typeof language !== "string" || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language)))
+    throw Error("BAD_METADATA");
+  const label = options.label ?? annual.label ?? "Annual #" + annual.annualNumber;
+  if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label))
+    throw Error("BAD_METADATA");
+  const canonicalLabel = new RegExp("\\bAnnual\\s*#\\s*" + annual.annualNumber + "\\b", "i");
+  if (!canonicalLabel.test(label))
+    throw Error("BAD_METADATA");
+  const seriesGroup = boundedAnnualSeriesGroup(parent);
+  let crossover: AnnualCrossover | undefined;
+  if (options.crossover !== undefined) {
+    const name = options.crossover.name?.trim();
+    const order = options.crossover.order ?? 1;
+    if (
+      !name ||
+      name.length > 120 ||
+      /[\p{Cc}\p{Cf}]/u.test(name) ||
+      !Number.isSafeInteger(order) ||
+      order <= 0 ||
+      order > 100000
+    )
+      throw Error("BAD_METADATA");
+    crossover = { name, order };
+  }
+  const number = Number(sortKey.toFixed(6));
+  return {
+    parentSeries: parent.name,
+    parentTitle: parent.id,
+    seriesGroup,
+    title: label,
+    label,
+    annualNumber: annual.annualNumber,
+    year: annual.year,
+    number,
+    numberSort: number,
+    sortKey: number,
+    pageCount: pages,
+    ...(language ? { language } : {}),
+    ...(crossover ? { crossover } : {}),
+  };
+}
+// Managed annual ComicInfo uses parent Series and decimal Number (the fractional
+// reading position) so Komga imports the same series and fractional numberSort;
+// StoryArc is emitted only for explicit crossover/event entries.
+export function annualComicInfoXml(
+  parent: Title,
+  annual: AnnualBookRecord,
+  pages: number,
+  language?: string,
+  options: { crossover?: { name: string; order?: number }; label?: string } = {},
+) {
+  const fields = annualComicInfoFields(parent, annual, pages, language, options);
+  let xml =
+    "<ComicInfo><Series>" +
+    escapeXml(fields.parentSeries) +
+    "</Series><Number>" +
+    String(fields.number) +
+    "</Number><Title>" +
+    escapeXml(fields.title) +
+    "</Title><AnnualNumber>" +
+    fields.annualNumber +
+    "</AnnualNumber><Year>" +
+    fields.year +
+    "</Year><PageCount>" +
+    fields.pageCount +
+    "</PageCount>";
+  if (fields.language) xml += "<LanguageISO>" + escapeXml(fields.language) + "</LanguageISO>";
+  xml += "<SeriesGroup>" + escapeXml(fields.seriesGroup) + "</SeriesGroup>";
+  if (fields.crossover) {
+    xml +=
+      "<StoryArc>" +
+      escapeXml(fields.crossover.name) +
+      "</StoryArc><StoryArcNumber>" +
+      fields.crossover.order +
+      "</StoryArcNumber>";
+  }
+  return xml + "</ComicInfo>";
+}
+export function parseAnnualComicInfo(
+  xml: string,
+  options: { parent?: Pick<Title, "id"> } = {},
+): AnnualComicInfo {
+  const info = parseComicInfo(xml);
+  if (!Number.isSafeInteger(info.Year) || info.Year < 1800 || info.Year > 2100)
+    throw Error("BAD_METADATA");
+  if (info.AnnualNumber !== undefined) {
+    if (
+      typeof info.AnnualNumber !== "number" ||
+      !Number.isSafeInteger(info.AnnualNumber) ||
+      info.AnnualNumber <= 0 ||
+      info.AnnualNumber > 100000
+    )
+      throw Error("BAD_METADATA");
+  }
+  if (info.SortKey !== undefined) {
+    if (
+      typeof info.SortKey !== "number" ||
+      !Number.isFinite(info.SortKey) ||
+      info.SortKey <= 0 ||
+      info.SortKey > 1_000_000
+    )
+      throw Error("BAD_METADATA");
+  }
+  const rawNumber = Number(info.Number);
+  if (!Number.isFinite(rawNumber) || rawNumber <= 0 || rawNumber > 1_000_000)
+    throw Error("BAD_METADATA");
+  const title = typeof info.Title === "string" ? unescapeXmlText(info.Title).trim() : "";
+  if (title.length > 220) throw Error("BAD_METADATA");
+  const titleMatches = [...title.matchAll(/\bAnnual\s*#?\s*(\d{1,6})\b/gi)].map((match) =>
+    Number(match[1]),
+  );
+  let annualNumber: number;
+  if (info.AnnualNumber !== undefined) {
+    annualNumber = Number(info.AnnualNumber);
+  } else if (titleMatches.length === 1) {
+    annualNumber = titleMatches[0] as number;
+  } else {
+    annualNumber = Number.NaN;
+  }
+  if (!Number.isSafeInteger(annualNumber) || annualNumber <= 0 || annualNumber > 100000)
+    throw Error("BAD_METADATA");
+  if (
+    info.AnnualNumber !== undefined &&
+    titleMatches.length > 0 &&
+    !titleMatches.includes(annualNumber)
+  )
+    throw Error("BAD_METADATA");
+  const sortKey =
+    info.SortKey !== undefined && Number.isInteger(rawNumber)
+      ? Number(info.SortKey)
+      : rawNumber;
+  if (!Number.isFinite(sortKey) || sortKey <= 0 || sortKey > 1_000_000)
+    throw Error("BAD_METADATA");
+  let seriesGroup = "";
+  if (info.SeriesGroup !== undefined) {
+    if (typeof info.SeriesGroup !== "string") throw Error("BAD_METADATA");
+    const decodedGroup = unescapeXmlText(info.SeriesGroup);
+    if (!decodedGroup || decodedGroup.length > 220) throw Error("BAD_METADATA");
+    seriesGroup = decodedGroup;
+  }
+  if (info.LanguageISO !== undefined && typeof info.LanguageISO !== "string")
+    throw Error("BAD_METADATA");
+  let crossover: AnnualCrossover | undefined;
+  if (info.StoryArc !== undefined) {
+    if (typeof info.StoryArc !== "string") throw Error("BAD_METADATA");
+    const storyArc = unescapeXmlText(info.StoryArc);
+    if (!storyArc.trim() || storyArc.length > 120) throw Error("BAD_METADATA");
+    const order = info.StoryArcNumber === undefined ? 1 : Number(info.StoryArcNumber);
+    if (typeof info.StoryArcNumber !== "undefined" && !Number.isSafeInteger(Number(info.StoryArcNumber)))
+      throw Error("BAD_METADATA");
+    if (!Number.isSafeInteger(order) || order <= 0 || order > 100000) throw Error("BAD_METADATA");
+    crossover = { name: storyArc, order };
+  }
+  const label = title || "Annual #" + annualNumber;
+  return {
+    parentSeries: info.Series,
+    parentTitle: options.parent?.id ?? "",
+    seriesGroup,
+    title: label,
+    label,
+    annualNumber,
+    year: info.Year,
+    number: rawNumber,
+    numberSort: sortKey,
+    sortKey,
+    pageCount: Number.isSafeInteger(Number(info.PageCount)) ? Number(info.PageCount) : 0,
+    ...(typeof info.LanguageISO === "string" ? { language: info.LanguageISO } : {}),
+    ...(crossover ? { crossover } : {}),
+  };
+}
 const escapeXml = (x: string) =>
   x.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+// Repacks flat CBZ pages with managed annual ComicInfo metadata (decimal
+// Number, parent Series, Title and SeriesGroup). Original staging bytes are
+// read only; callers publish the returned archive once.
+export async function repackAnnualBook(
+  source: Buffer,
+  parent: Title,
+  annual: AnnualBookRecord,
+  options: {
+    language?: string;
+    crossover?: { name: string; order?: number };
+    label?: string;
+  } = {},
+) {
+  if (!Buffer.isBuffer(source) || !source.length) throw Error("UNSAFE_ARCHIVE");
+  const limits = bookLimits(source.length, false);
+  const pages: { name: string; bytes: Buffer }[] = [];
+  const seen = new Set<string>();
+  let total = 0;
+  let count = 0;
+  const zip = await openBookZip(source);
+  try {
+    await new Promise<void>((ok, no) => {
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        no(error);
+      };
+      zip.on("error", fail).once("end", () => {
+        if (settled) return;
+        settled = true;
+        ok();
+      });
+      zip.on("entry", (e: Entry) => {
+        if (settled) return;
+        void Promise.resolve()
+          .then(async () => {
+            const rawName = e.fileName;
+            const lower = rawName.toLowerCase();
+            total += e.uncompressedSize;
+            if (
+              e.uncompressedSize > limits.maxEntryBytes ||
+              total > limits.maxExpandedBytes ||
+              e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
+              e.generalPurposeBitFlag & 1 ||
+              ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
+              seen.has(lower)
+            )
+              throw unsafeError(
+                "UNSAFE_ARCHIVE",
+                e.uncompressedSize > limits.maxEntryBytes
+                  ? "book-entry-size"
+                  : total > limits.maxExpandedBytes
+                    ? "book-expanded-limit"
+                    : e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+                      ? "book-ratio-limit"
+                      : e.generalPurposeBitFlag & 1
+                        ? "book-encrypted"
+                        : ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
+                          ? "book-symlink"
+                          : seen.has(lower)
+                            ? "book-duplicate-entry"
+                            : "book-entry-type",
+                rawName,
+              );
+            seen.add(lower);
+            if (lower === "comicinfo.xml") {
+              if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
+              return;
+            }
+            if (
+              rawName.includes("/") ||
+              rawName.includes("\\") ||
+              /[\p{Cc}\p{Cf}]/u.test(rawName) ||
+              !/\.(?:jpg|jpeg|png|webp)$/i.test(rawName)
+            )
+              throw unsafeError("UNSAFE_ARCHIVE", "annual-entry-type", rawName);
+            if (++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", rawName);
+            const bytes = await extractBookEntry(zip, e);
+            await validateImagePage(bytes, lower);
+            pages.push({ name: rawName, bytes });
+          })
+          .then(() => {
+            if (!settled) zip.readEntry();
+          })
+          .catch(fail);
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
+  if (!pages.length) throw Error("BAD_METADATA");
+  pages.sort(
+    (left, right) =>
+      left.name.localeCompare(right.name, "en", { numeric: true }) ||
+      left.name.localeCompare(right.name),
+  );
+  const entries: Record<string, Uint8Array> = {};
+  for (let index = 0; index < pages.length; index++) {
+    const page = pages[index] as { name: string; bytes: Buffer };
+    const ext = imageFormat(page.bytes);
+    const suffix = ext === "jpeg" ? "jpg" : ext;
+    entries[String(index + 1).padStart(4, "0") + "." + suffix] = page.bytes;
+  }
+  entries["ComicInfo.xml"] = strToU8(
+    annualComicInfoXml(parent, annual, pages.length, options.language ?? "en", {
+      ...(options.crossover ? { crossover: options.crossover } : {}),
+      ...(options.label ? { label: options.label } : {}),
+    }),
+  );
+  return packBook(entries);
+}
 export async function generateBook(t: Title, n: number) {
   if (!t.generated || !["demo", "demo-manga"].includes(t.id)) throw Error("NEEDS_SOURCE");
   const entries: Record<string, Uint8Array> = {};
@@ -294,7 +709,11 @@ export type BookInfo = {
 };
 export function parseComicInfo(
   xml: string,
-  options?: { allowUnusableNumber?: boolean; allowMissingYear?: boolean },
+  options?: {
+    allowUnusableNumber?: boolean;
+    allowMissingYear?: boolean;
+    allowDecimalNumber?: boolean;
+  },
 ): BookInfo {
   if (
     !xml ||
@@ -308,22 +727,27 @@ export function parseComicInfo(
     !info ||
     typeof info !== "object" ||
     Array.isArray(info) ||
-    typeof info.Series !== "string" ||
-    info.Series.length > 220
+    typeof info.Series !== "string"
   )
     throw Error("BAD_METADATA");
+  const decodedSeries = unescapeXmlText(info.Series);
+  if (!decodedSeries || decodedSeries.length > 220) throw Error("BAD_METADATA");
+  info.Series = decodedSeries;
   if (info.Year === undefined || info.Year === "") {
     if (!options?.allowMissingYear) throw Error("BAD_METADATA");
     info.Year = Number.NaN;
   } else if (typeof info.Year !== "number" || !Number.isSafeInteger(info.Year)) {
     throw Error("BAD_METADATA");
   }
-  if (typeof info.Number !== "number" || !Number.isSafeInteger(info.Number)) {
+  const decimalAllowed = options?.allowDecimalNumber !== false;
+  if (
+    typeof info.Number !== "number" ||
+    !Number.isFinite(info.Number) ||
+    (!decimalAllowed && !Number.isSafeInteger(info.Number))
+  ) {
     if (!options?.allowUnusableNumber) throw Error("BAD_METADATA");
     info.Number = Number.NaN;
   }
-  info.Series = info.Series.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-  if (!info.Series) throw Error("BAD_METADATA");
   if (
     info.LanguageISO !== undefined &&
     (typeof info.LanguageISO !== "string" || info.LanguageISO.length > 35)
