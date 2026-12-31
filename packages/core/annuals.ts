@@ -2587,11 +2587,18 @@ async function syncAnnualReadingStateLocked(
     if (!tracked || !tracked.komga_id || tracked.komga_id !== remote.id) {
       const expected = pendingCreate ? stringArray(pendingCreate.book_ids) : undefined;
       const remoteIds = (remote.bookIds ?? []).map(String);
-      if (pendingCreate && expected && remote.ordered === true) {
-        // A prior sync crashed while this pending intent owned the list name
-        // before tracking committed. Persist the desired order to the pending
-        // intent BEFORE mutating the remote list so a crash after the update
-        // still leaves a matching pending provenance record.
+      if (
+        pendingCreate &&
+        expected &&
+        remote.ordered === true &&
+        sameIds(remoteIds, expected)
+      ) {
+        // A prior sync crashed after creating this exact pending list intent
+        // before tracking committed. Only adopt when the remote content still
+        // matches the persisted pending provenance; otherwise preserve the
+        // untracked/user list as a conflict. Persist desired order to pending
+        // BEFORE mutating the remote list so a crash after the update leaves
+        // matching provenance for the next recovery pass.
         if (orderedBookIds.length === 0) {
           throwIfAborted(signal);
           await komga.deleteReadList(remote.id);

@@ -927,6 +927,42 @@ test("Komga metadata and read-list sync is idempotent, updates and refuses user 
     assert.equal(komga.updateCalls.length, 1);
     assert.equal(komga.createCalls.length, 1);
 
+    // Pending provenance never authorizes overwriting a same-named untracked
+    // list whose current content does not match the persisted intent.
+    const managedName = komga.lists[0]!.name;
+    await state.pool.query(
+      "insert into komga_readlist_create(title,season,name,book_ids,token) values($1,1,$2,$3::jsonb,'pending-user-conflict')",
+      [
+        series.id,
+        managedName,
+        JSON.stringify(["book:12.cbz", "book:Annual 1.cbz", "book:13.cbz"]),
+      ],
+    );
+    komga.lists[0]!.bookIds = ["user:x"];
+    const pendingConflict = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(pendingConflict.readList?.action, "conflict");
+    assert.deepEqual(komga.lists[0]?.bookIds, ["user:x"]);
+    assert.equal(komga.updateCalls.length, 1);
+    assert.equal(komga.createCalls.length, 1);
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlists where title=$1",
+          [series.id],
+        )
+      ).rows[0].n,
+      0,
+    );
+    assert.equal(
+      (
+        await state.pool.query(
+          "select count(*)::int as n from komga_readlist_create where title=$1 and name=$2",
+          [series.id, managedName],
+        )
+      ).rows[0].n,
+      1,
+    );
+
     komga.missing.add("12.cbz");
     await assert.rejects(() => syncAnnualReadingState(state, komga, series.id), /SCAN_PENDING/);
   });
