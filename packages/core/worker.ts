@@ -278,19 +278,33 @@ export class Pipeline {
             const audio = evaluateMovieAudioPreference(requestedAudio, { probed });
             if (audio.state !== "none") body += " · Audio preference: " + audio.label;
           }
-          if (r.actor !== "local") {
-            if (!this.notify) return;
-            await this.notify(r.actor, body, id);
+          const notify = this.notify;
+          if (r.actor !== "local" && !notify) return;
+          // Lock the search before completing it so a concurrent /cancel cannot
+          // be overwritten. Cancelled/expired searches stay terminal; a search
+          // reconcile already completed still gets its single normal notice,
+          // but must not get a second COMPLETE journal entry.
+          const current = (
+            await db.query<{ phase: string }>(
+              "select phase from searches where request=$1 for update",
+              [id],
+            )
+          ).rows[0];
+          const active = ["waiting", "searching", "transferring", "review", "processing"];
+          if (current && current.phase !== "complete" && !active.includes(current.phase)) return;
+          if (current && active.includes(current.phase)) {
+            const completed = await db.query(
+              "update searches set phase='complete',summary='Library verified',changed=now() where request=$1 and phase=$2",
+              [id, current.phase],
+            );
+            if (!completed.rowCount) return;
+            await journal(db, id, "COMPLETE", "Library verified");
           }
+          if (notify && r.actor !== "local") await notify(r.actor, body, id);
           await db.query("insert into notices(request,body) values($1,$2) on conflict do nothing", [
             id,
             body,
           ]);
-          const completed = await db.query(
-            "update searches set phase='complete',summary='Library verified',changed=now() where request=$1 and phase<>'complete'",
-            [id],
-          );
-          if (completed.rowCount) await journal(db, id, "COMPLETE", "Library verified");
           await db.query("update requests set notified=true where id=$1", [id]);
           await db.query("insert into events(trace,code) values($1,'NOTIFIED')", [id]);
         })
