@@ -941,10 +941,10 @@ test("disabled search queued for work does not call providers until re-enabled",
       "insert into searches(request,phase,enabled,due,expires) values($1,'searching',true,now()-interval '1 minute',now()+interval '30 days')",
       [id],
     );
-    assert.match(
-      await state.tx((db) => control(db, "local", "/unacquire " + id.slice(0, 8) + " 0")),
-      /Acquisition disabled/,
+    const disabled = await state.tx((db) =>
+      control(db, "local", "/unacquire " + id.slice(0, 8) + " 0"),
     );
+    assert.match(disabled, /Acquisition disabled and discovery stopped/);
     let calls = 0;
     const searches = new Searches(
       state,
@@ -960,11 +960,25 @@ test("disabled search queued for work does not call providers until re-enabled",
     await searches.run(id);
     assert.equal(calls, 0);
     const row = (
-      await state.pool.query("select phase,summary from searches where request=$1", [id])
+      await state.pool.query("select phase,summary,enabled from searches where request=$1", [id])
     ).rows[0];
-    assert.equal(row.phase, "review");
-    assert.match(row.summary, /Discovery only.*\/acquire/);
-    await state.tx((db) => control(db, "local", "/acquire " + id.slice(0, 8)));
+    assert.equal(row.phase, "cancelled");
+    assert.equal(row.enabled, false);
+    assert.equal(row.summary, disabled);
+    assert.doesNotMatch(row.summary, /Discovery only|discovery remains active/i);
+    assert.match(
+      await state.tx((db) => control(db, "local", "/acquire " + id.slice(0, 8))),
+      /closed.*\/retry/i,
+    );
+    assert.equal(
+      (await state.pool.query("select enabled from searches where request=$1", [id])).rows[0]
+        .enabled,
+      false,
+    );
+    assert.match(
+      await state.tx((db) => control(db, "local", "/retry " + id.slice(0, 8))),
+      /Search queued again/,
+    );
     await searches.run(id);
     assert.equal(calls, 1);
   });
