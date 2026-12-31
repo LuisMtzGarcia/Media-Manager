@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { zipSync } from "fflate";
 import {
   type AnnualRecord,
   planAnnualRequests,
@@ -13,6 +14,7 @@ import {
   bookPath,
   parseAnnualComicInfo,
   parseComicInfo,
+  repackAnnualBook,
 } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import {
@@ -441,7 +443,8 @@ test("Annual ComicInfo uses decimal Number, Title, SeriesGroup and StoryArc only
   assert.match(xml, /<Title>Annual #1<\/Title>/);
   assert.match(xml, /<SeriesGroup>The Amazing Spider-Man \(2018\)<\/SeriesGroup>/);
   assert.doesNotMatch(xml, /<StoryArc>/);
-  assert.doesNotMatch(xml, /<SortKey>|<ReadList>|<AnnualNumber>/);
+  assert.doesNotMatch(xml, /<SortKey>|<ReadList>/);
+  assert.match(xml, /<AnnualNumber>1<\/AnnualNumber>/);
   const parsed = parseComicInfo(xml);
   assert.equal(parsed.Series, series.name);
   assert.equal(parsed.Number, 12.5);
@@ -485,6 +488,12 @@ test("Annual ComicInfo uses decimal Number, Title, SeriesGroup and StoryArc only
     annualComicInfoXml(series, placed, 3, "en", { label: "Annual #1 (2019)" }),
     /<Title>Annual #1 \(2019\)<\/Title>/,
   );
+  const multiTokenXml = annualComicInfoXml(series, placed, 3, "en", {
+    label: "Annual #2 / Annual #1",
+  });
+  assert.match(multiTokenXml, /<AnnualNumber>1<\/AnnualNumber>/);
+  assert.equal(parseAnnualComicInfo(multiTokenXml).annualNumber, 1);
+  assert.equal(parseAnnualComicInfo(multiTokenXml).title, "Annual #2 / Annual #1");
   const crossoverXml = annualComicInfoXml(series, placed, 3, "en", {
     crossover: { name: "Infinite Destinies", order: 3 },
   });
@@ -526,6 +535,13 @@ test("Komga mappings keep parent folder and fractional sort with optional defaul
   });
   assert.ok(longName.length <= 240);
   assert.match(longName, /\(2018\) — Reading Order$/);
+  const unicodeName = annualReadListName({ ...series, name: "N".repeat(216) + "😀" });
+  assert.ok(unicodeName.length <= 240);
+  assert.doesNotMatch(unicodeName, /[\uD800-\uDFFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  const longA = annualReadListName({ ...series, name: "L".repeat(217) + "AAA" });
+  const longB = annualReadListName({ ...series, name: "L".repeat(217) + "BBB" });
+  assert.notEqual(longA, longB);
+  assert.ok(longA.length <= 240 && longB.length <= 240);
   assert.throws(
     () => komgaAnnualMapping(series, { ...placed, parentTitle: "comic:batman" }),
     /ANNUAL_WRONG_SERIES/,
@@ -546,4 +562,25 @@ test("Komga mappings keep parent folder and fractional sort with optional defaul
     ],
   );
   assert.equal(readList.ordered, true);
+});
+
+test("repackAnnualBook enforces the archive entry-count limit", async () => {
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const entries: Record<string, Uint8Array> = {};
+  for (let index = 1; index <= 6001; index++)
+    entries[String(index).padStart(4, "0") + ".png"] = png;
+  const oversized = Buffer.from(zipSync(entries, { level: 0 }));
+  await assert.rejects(
+    () =>
+      repackAnnualBook(oversized, series, {
+        id: "annual-entry-limit",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      }),
+    /UNSAFE_ARCHIVE/,
+  );
 });

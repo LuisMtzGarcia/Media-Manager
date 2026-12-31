@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { annualBookPath, annualSortKey, type AnnualBookRecord } from "./books";
 import type {
@@ -60,18 +61,32 @@ export type KomgaReadListMapping = {
   entries: KomgaReadListEntry[];
 };
 
-// Bounded readable name used by mapper and sync so Komga and PostgreSQL agree
-// before any remote write; never exceeds the 240-character storage limit.
+// Bounded code-point-safe readable name used by mapper and sync so Komga and
+// PostgreSQL agree before any remote write; long names receive a stable hash
+// suffix so distinct truncated series never collide, and no surrogate pair is
+// ever split.
 export function annualReadListName(parent: Pick<Title, "name" | "year">) {
   const suffix = " (" + parent.year + ") \u2014 Reading Order";
-  const max = 240 - suffix.length;
-  let base = String(parent.name ?? "")
+  const clean = String(parent.name ?? "")
     .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (base.length > max) base = base.slice(0, max).trimEnd();
-  if (!base) base = "Series";
-  return base + suffix;
+  const full = (clean || "Series") + suffix;
+  if (full.length <= 240) return full;
+  const digest = createHash("sha256")
+    .update(String(parent.name ?? "") + "|" + String(parent.year))
+    .digest("hex")
+    .slice(0, 8);
+  const hashPart = " [" + digest + "]";
+  const bodyMax = 240 - suffix.length - hashPart.length;
+  let body = "";
+  for (const character of clean) {
+    if (body.length + character.length > bodyMax) break;
+    body += character;
+  }
+  body = body.trimEnd();
+  if (!body) body = "Series";
+  return body + hashPart + suffix;
 }
 
 export type KomgaAnnualMapping = {

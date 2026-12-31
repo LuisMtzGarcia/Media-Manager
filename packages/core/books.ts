@@ -332,7 +332,9 @@ export function annualComicInfoXml(
     String(fields.number) +
     "</Number><Title>" +
     escapeXml(fields.title) +
-    "</Title><Year>" +
+    "</Title><AnnualNumber>" +
+    fields.annualNumber +
+    "</AnnualNumber><Year>" +
     fields.year +
     "</Year><PageCount>" +
     fields.pageCount +
@@ -379,16 +381,25 @@ export function parseAnnualComicInfo(
     throw Error("BAD_METADATA");
   const title = typeof info.Title === "string" ? info.Title.trim() : "";
   if (title.length > 220) throw Error("BAD_METADATA");
-  const titleMatch = title.match(/\bAnnual\s*#?\s*(\d{1,6})\b/i);
-  const annualNumber =
-    info.AnnualNumber !== undefined
-      ? Number(info.AnnualNumber)
-      : titleMatch
-        ? Number(titleMatch[1])
-        : Number.NaN;
+  const titleMatches = [...title.matchAll(/\bAnnual\s*#?\s*(\d{1,6})\b/gi)].map((match) =>
+    Number(match[1]),
+  );
+  let annualNumber: number;
+  if (info.AnnualNumber !== undefined) {
+    annualNumber = Number(info.AnnualNumber);
+  } else if (titleMatches.length === 1) {
+    annualNumber = titleMatches[0] as number;
+  } else {
+    annualNumber = Number.NaN;
+  }
   if (!Number.isSafeInteger(annualNumber) || annualNumber <= 0 || annualNumber > 100000)
     throw Error("BAD_METADATA");
-  if (titleMatch && Number(titleMatch[1]) !== annualNumber) throw Error("BAD_METADATA");
+  if (
+    info.AnnualNumber !== undefined &&
+    titleMatches.length > 0 &&
+    !titleMatches.includes(annualNumber)
+  )
+    throw Error("BAD_METADATA");
   const sortKey =
     info.SortKey !== undefined && Number.isInteger(rawNumber)
       ? Number(info.SortKey)
@@ -450,6 +461,7 @@ export async function repackAnnualBook(
   const pages: { name: string; bytes: Buffer }[] = [];
   const seen = new Set<string>();
   let total = 0;
+  let count = 0;
   const zip = await openBookZip(source);
   try {
     await new Promise<void>((ok, no) => {
@@ -508,6 +520,8 @@ export async function repackAnnualBook(
               !/\.(?:jpg|jpeg|png|webp)$/i.test(rawName)
             )
               throw unsafeError("UNSAFE_ARCHIVE", "annual-entry-type", rawName);
+            if (++count > limits.maxEntries)
+              throw unsafeError("UNSAFE_ARCHIVE", "book-entry-count", rawName);
             const bytes = await extractBookEntry(zip, e);
             await validateImagePage(bytes, lower);
             pages.push({ name: rawName, bytes });

@@ -28,7 +28,7 @@ import { suppressStalePostAlerts } from "./post-alerts";
 import { Requests } from "./requests";
 import { ComicIntakeWorker } from "./comic-intake";
 import { recordMangaQualityForAsset } from "./manga-quality-store";
-import { syncAnnualReadingState } from "./annuals";
+import { annualSyncNeeded, syncAnnualReadingState } from "./annuals";
 import { bookPath, generateBook, inspectBook } from "./books";
 import { Storage, capacity } from "./storage";
 import { DbMoveJournal } from "./import-move";
@@ -350,11 +350,7 @@ export class Pipeline {
       });
       if (!video && ["comic", "manga"].includes(t.kind) && this.library instanceof Komga) {
         try {
-          const hasAnnuals = await this.state.pool.query(
-            "select 1 from book_annuals where parent_title=$1 and state='active' and (filename is not null or komga_book_id is not null) limit 1",
-            [a.title],
-          );
-          if (hasAnnuals.rowCount)
+          if (await annualSyncNeeded(this.state, a.title))
             await syncAnnualReadingState(this.state, this.library, a.title);
         } catch {
           await this.state.event("ANNUAL_SYNC_FAILED", id, "komga").catch(() => {});

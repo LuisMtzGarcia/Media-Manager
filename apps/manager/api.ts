@@ -22,7 +22,9 @@ import {
   createAnnual,
   placeAnnual,
   setAnnualRequired,
+  setAnnualStateAndSync,
 } from "../../packages/core/annuals";
+import { Komga } from "../../packages/core/komga";
 import { Storage } from "../../packages/core/storage";
 
 export function annualApiError(error: unknown): never {
@@ -115,17 +117,31 @@ class Dashboard {
             required: z.boolean(),
           })
           .strict(),
+        z
+          .object({
+            action: z.literal("state"),
+            id: z.string().trim().min(1).max(120),
+            state: z.enum(["active", "cancelled", "stopped"]),
+          })
+          .strict(),
       ])
       .safeParse(input);
     if (!parsed.success) throw new BadRequestException();
     const data = parsed.data;
     try {
-      if (data.action === "bind")
-        return await bindAnnual(this.state, new Storage(), {
-          id: data.id,
-          source: data.source,
-          ...(data.expectedHash ? { expectedHash: data.expectedHash } : {}),
-        });
+      if (data.action === "bind") {
+        const storage = new Storage();
+        return await bindAnnual(
+          this.state,
+          storage,
+          {
+            id: data.id,
+            source: data.source,
+            ...(data.expectedHash ? { expectedHash: data.expectedHash } : {}),
+          },
+          { komga: new Komga(storage) },
+        );
+      }
       if (data.action === "create")
         return await createAnnual(this.state, {
           id: data.id,
@@ -151,6 +167,10 @@ class Dashboard {
           },
           data.orderRank !== undefined ? { orderRank: data.orderRank } : {},
         );
+      if (data.action === "state") {
+        const komga = process.env.KOMGA_PASSWORD ? new Komga(new Storage()) : undefined;
+        return await setAnnualStateAndSync(this.state, komga, data.id, data.state);
+      }
       return await setAnnualRequired(this.state, data.id, data.required);
     } catch (error) {
       annualApiError(error);

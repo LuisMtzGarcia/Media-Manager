@@ -13,7 +13,7 @@ import {
   listAnnuals,
   placeAnnual,
   setAnnualRequired,
-  setAnnualState,
+  setAnnualStateAndSync,
   syncAnnualReadingState,
   type AnnualState,
 } from "../../packages/core/annuals";
@@ -96,11 +96,17 @@ class Command {
       }
       if (verb === "annual-bind") {
         const [id, source, expectedHash] = args;
-        return await bindAnnual(state, new Storage(), {
-          id,
-          source,
-          ...(expectedHash ? { expectedHash } : {}),
-        });
+        const storage = new Storage();
+        return await bindAnnual(
+          state,
+          storage,
+          {
+            id,
+            source,
+            ...(expectedHash ? { expectedHash } : {}),
+          },
+          { komga: new Komga(storage) },
+        );
       }
       if (verb === "annual-place") {
         const [id, position, issue, rank] = args;
@@ -113,8 +119,15 @@ class Command {
       }
       if (verb === "annual-required")
         return await setAnnualRequired(state, args[0], args[1] === "required" || args[1] === "true");
-      if (verb === "annual-state")
-        return await setAnnualState(state, args[0], args[1] as AnnualState);
+      if (verb === "annual-state") {
+        const komga = process.env.KOMGA_PASSWORD ? new Komga(new Storage()) : undefined;
+        return await setAnnualStateAndSync(
+          state,
+          komga,
+          args[0],
+          args[1] as AnnualState,
+        );
+      }
       if (verb === "annual-sync")
         return await syncAnnualReadingState(state, new Komga(new Storage()), args[0]);
       if (verb === "progress")
