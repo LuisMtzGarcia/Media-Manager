@@ -2,14 +2,14 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|francés|frances|german|deutsch|deutsche|italian|italiano|italiana|japanese|japonais|japonês|japones|japonés|japan|arabic|arab|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
-const NON_LATIN_SCRIPT =
-  /[\u0600-\u06FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+  /\b(?:spanish|español|espanol|española|espanola|españolas|espanolas|españoles|espanoles|castellano|castellana|spanisch|portuguese|português|portugues|portuguesa|portuguesas|portugueses|french|français|francais|francés|frances|francesa|francesas|franceses|german|deutsch|deutsche|deutsch(?:e|er|es|en)?|aleman|alemán|alemana|alemanas|alemanes|italian|italiano|italiana|italianos|italianas|japanese|japonais|japon(?:es|ês|és|esa|esas|eses)|japonesa|japonesas|japoneses|japan|arabic|arab|arabe|árabe|arabes|árabes|non[-\s]?english|multi(?:language)?|chinese|chino|chinos|korean|coreano|coreana|coreanos|coreanas|russian|ruso|rusa|rusos|rusas|polish|polaco|polaca|polacos|polacas|turkish|turco|turca|turcos|turcas|indonesian|indonesio|indonesia|vietnamese|vietnamita|thai|tailandes|tailandés|tailandesa|hindi|hindustani|hindú|hindu|dutch|nederlands|neerlandes|neerlandés|neerlandesa|holandes|holandés|holandesa|swedish|svenska|norwegian|norsk|danish|dansk|finnish|suomi|czech|hungarian|romanian|greek|hebrew|ukrainian|persian|urdu|bengali|tamil|telugu|malay|filipino|tagalog|catalan|basque|galician|welsh|irish|icelandic|croatian|serbian|bosnian|bulgarian|slovak|slovenian|lithuanian|latvian|estonian|albanian|macedonian|georgian|armenian|azerbaijani|kazakh|uzbek|mongolian|nepali|sinhala|khmer|laotian|burmese|brazil|brasil|brazilian|spain|españa|espana|france|francia|germany|deutschland|italy|italia|japon|japón|russia|rossiya|polska|poland|turkey|türkiye|turkiye|thailand|vietnam|china|korea|netherlands|holland|nederland|sweden|sverige|norway|norge|denmark|danmark|finland|mexico|méxico|argentina|portugal|belgium|switzerland|schweiz|suisse|austria|österreich|canada)\b/i;
+const NON_LATIN_SCRIPT = /(?:(?!\p{Script=Latin})\p{L})/u;
 function titleScriptRemainder(value: string, title?: LanguageTitle) {
   let remaining = value;
   for (const phrase of title ? [title.name, ...(title.aliases ?? [])] : []) {
-    if (phrase && NON_LATIN_SCRIPT.test(phrase))
-      remaining = remaining.split(phrase).join(" ");
+    const normalizedPhrase = phrase ? normalizeLanguageText(phrase) : "";
+    if (normalizedPhrase && NON_LATIN_SCRIPT.test(normalizedPhrase))
+      remaining = remaining.split(normalizedPhrase).join(" ");
   }
   return remaining;
 }
@@ -17,39 +17,70 @@ function hasWrongScript(value: string, title?: LanguageTitle) {
   return NON_LATIN_SCRIPT.test(titleScriptRemainder(value, title));
 }
 const LANGUAGE_CODES = new Set([
-  "es",
-  "pt",
-  "pt-br",
-  "ptbr",
-  "eslatam",
-  "fr",
-  "de",
-  "it",
-  "jp",
-  "jpn",
-  "ja",
-  "kr",
-  "ko",
-  "cn",
-  "zh",
-  "ru",
-  "ar",
-  "ara",
-  "jap",
-  "esp",
-  "spa",
-  "fra",
-  "fre",
-  "ger",
-  "deu",
-  "ita",
-  "rus",
-  "kor",
-  "chi",
-  "chs",
-  "cht",
-  "por",
-  "tha",
+  "aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az",
+  "ba", "be", "bg", "bh", "bi", "bm", "bn", "bo", "br", "bs",
+  "ca", "ce", "ch", "co", "cr", "cs", "cu", "cv", "cy",
+  "da", "de", "dv", "dz",
+  "ee", "el", "en", "eo", "es", "et", "eu",
+  "fa", "ff", "fi", "fj", "fo", "fr", "fy",
+  "ga", "gd", "gl", "gn", "gu", "gv",
+  "ha", "he", "hi", "ho", "hr", "ht", "hu", "hy", "hz",
+  "ia", "id", "ie", "ig", "ii", "ik", "io", "is", "it", "iu",
+  "ja", "jv",
+  "ka", "kg", "ki", "kj", "kk", "kl", "km", "kn", "ko", "kr", "ks", "ku", "kv", "kw", "ky",
+  "la", "lb", "lg", "li", "ln", "lo", "lt", "lu", "lv",
+  "mg", "mh", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my",
+  "na", "nb", "nd", "ne", "ng", "nl", "nn", "no", "nr", "nv", "ny",
+  "oc", "oj", "om", "or", "os",
+  "pa", "pi", "pl", "ps", "pt",
+  "qu",
+  "rm", "rn", "ro", "ru", "rw",
+  "sa", "sc", "sd", "se", "sg", "si", "sk", "sl", "sm", "sn", "so", "sq", "sr", "ss", "st", "su", "sv", "sw",
+  "ta", "te", "tg", "th", "ti", "tk", "tl", "tn", "to", "tr", "ts", "tt", "tw", "ty",
+  "ug", "uk", "ur", "uz",
+  "ve", "vi", "vo",
+  "wa", "wo",
+  "xh",
+  "yi", "yo",
+  "za", "zh", "zu",
+  "pt-br", "ptbr", "eslatam",
+  "ara", "jap", "jpn", "esp", "spa", "fra", "fre", "ger", "deu", "ita", "rus",
+  "kor", "chi", "chs", "cht", "por", "tha", "eng", "vie", "pol", "nld", "dut",
+  "swe", "nor", "dan", "fin", "hun", "ces", "cze", "slk", "slo", "slv", "hrv",
+  "srp", "bos", "bul", "ron", "rum", "ell", "gre", "heb", "ukr", "bel", "tur",
+  "ind", "hin", "ben", "tam", "tel", "mar", "guj", "kan", "mal", "pan", "urd",
+  "fas", "per", "pus", "khm", "lao", "mya", "bur", "msa", "may", "fil", "tgl",
+  "cat", "eus", "baq", "glg", "wel", "cym", "gle", "gla", "isl", "ice", "mlt",
+  "sqi", "alb", "mkd", "mac", "kat", "geo", "hye", "arm", "aze", "kaz", "uzb",
+  "tuk", "kir", "tgk", "mon", "nep", "sin", "sun", "jav", "ceb", "epo", "lat",
+  "lit", "lav", "est",
+]);
+const COUNTRY_CODES = new Set([
+  "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar", "as", "at", "au", "aw", "ax", "az",
+  "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi", "bj", "bl", "bm", "bn", "bo", "bq", "br", "bs",
+  "bt", "bv", "bw", "by", "bz", "ca", "cc", "cd", "cf", "cg", "ch", "ci", "ck", "cl", "cm", "cn",
+  "co", "cr", "cu", "cv", "cw", "cx", "cy", "cz", "de", "dj", "dk", "dm", "do", "dz", "ec", "ee",
+  "eg", "eh", "er", "es", "et", "fi", "fj", "fk", "fm", "fo", "fr", "ga", "gb", "gd", "ge", "gf",
+  "gg", "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt", "gu", "gw", "gy", "hk", "hm",
+  "hn", "hr", "ht", "hu", "id", "ie", "il", "im", "in", "io", "iq", "ir", "is", "it", "je", "jm",
+  "jo", "jp", "ke", "kg", "kh", "ki", "km", "kn", "kp", "kr", "kw", "ky", "kz", "la", "lb", "lc",
+  "li", "lk", "lr", "ls", "lt", "lu", "lv", "ly", "ma", "mc", "md", "me", "mf", "mg", "mh", "mk",
+  "ml", "mm", "mn", "mo", "mp", "mq", "mr", "ms", "mt", "mu", "mv", "mw", "mx", "my", "mz", "na",
+  "nc", "ne", "nf", "ng", "ni", "nl", "no", "np", "nr", "nu", "nz", "om", "pa", "pe", "pf", "pg",
+  "ph", "pk", "pl", "pm", "pn", "pr", "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw",
+  "sa", "sb", "sc", "sd", "se", "sg", "sh", "si", "sj", "sk", "sl", "sm", "sn", "so", "sr", "ss",
+  "st", "sv", "sx", "sy", "sz", "tc", "td", "tf", "tg", "th", "tj", "tk", "tl", "tm", "tn", "to",
+  "tr", "tt", "tv", "tw", "tz", "ua", "ug", "um", "us", "uy", "uz", "va", "vc", "ve", "vg", "vi",
+  "vn", "vu", "wf", "ws", "ye", "yt", "za", "zm", "zw", "uk",
+]);
+// Common English words and technical tokens that coincide with ISO language or
+// country codes (for example Italian "it" in the subtitle "It Ends Here").
+const SAFE_TITLE_WORDS = new Set([
+  "am", "an", "as", "at", "be", "by", "do", "he", "hi", "id", "if", "in", "is",
+  "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "yo",
+  "om", "os", "pa", "ta", "te", "ti", "si", "su", "tv", "la", "fa", "ja", "sa",
+  "et", "fi", "se", "ne", "ha", "ho", "lo", "ma", "mi", "mo", "nu", "re", "wo",
+  "yi", "za", "zu",
 ]);
 const METADATA_WORD = new Set([
   "chapter",
@@ -86,7 +117,7 @@ const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
 const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
 function pathPrefixTag(segment: string, title?: LanguageTitle) {
-  const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s_\-])/);
+  const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s._\-])/);
   if (!match) return false;
   const token = match[1];
   const lower = token.toLowerCase();
@@ -98,6 +129,7 @@ function pathPrefixTag(segment: string, title?: LanguageTitle) {
   }
   if (lower === "raw" || lower === "raws") return !segmentKey.startsWith("rawhero");
   if (lower === "it" && token === "It") return false;
+  if (SAFE_TITLE_WORDS.has(lower) && token !== token.toUpperCase()) return false;
   return true;
 }
 const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
@@ -108,9 +140,16 @@ type LanguageToken = {
   end: number;
   insideTag: boolean;
 };
+const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "au", "nz", "ie"]);
+const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
 function languageMetadataToken(value: string) {
   const lower = value.toLowerCase();
-  return LANGUAGE_CODES.has(lower) || /^raws?$/.test(lower);
+  if (ALLOWED_ENGLISH_METADATA.has(lower) || IGNORED_METADATA_CODES.has(lower)) return false;
+  return (
+    LANGUAGE_CODES.has(lower) ||
+    COUNTRY_CODES.has(lower) ||
+    /^raws?$/.test(lower)
+  );
 }
 function languageTokens(value: string) {
   const tags: [number, number][] = [];
@@ -230,7 +269,7 @@ function isTitleWord(
 function normalizeLanguageText(value: string) {
   return value
     .normalize("NFKC")
-    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/[\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, "")
     .replace(/【/g, "[")
     .replace(/】/g, "]");
 }
@@ -277,7 +316,7 @@ export function normalizeListing(value: string) {
   return value
     .replace(/\u00e2\u20ac\u201c/g, "–")
     .normalize("NFKC")
-    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/[\p{Cc}\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, " ")
     .replace(/[–—−]/g, "-")
     .replace(/[‘’`]/g, "'")
     .replace(/\u00d7/g, "x")
@@ -328,6 +367,12 @@ export function untagTitleName(title: Title, value: string) {
   return rest ? content + " " + rest : content;
 }
 
+function isSafeTitleWord(token: LanguageToken) {
+  return (
+    SAFE_TITLE_WORDS.has(token.lower) &&
+    token.raw !== token.raw.toUpperCase()
+  );
+}
 function wrongLanguageSegment(value: string, title?: LanguageTitle) {
   if (WRONG_LANGUAGE.test(value)) return true;
   if (hasWrongScript(value, title)) return true;
@@ -341,8 +386,9 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       if (rawTokenRejected(stripped, tokens, index)) return true;
       continue;
     }
-    if (LANGUAGE_CODES.has(current.lower)) {
+    if (languageMetadataToken(current.lower)) {
       if (isTitleWord(tokens, index, title)) continue;
+      if (isSafeTitleWord(current)) continue;
       if (index === 0 && /^[A-Z][a-z]+$/.test(current.raw)) {
         const next = outsideNeighbors(tokens, index).next;
         if (
@@ -479,7 +525,7 @@ export function canonicalBookFile(value: unknown) {
   if (typeof value !== "string" || !value || value.length > 600) return "";
   const text = value
     .normalize("NFKC")
-    .replace(/[\p{Cc}\p{Cf}]/gu, "")
+    .replace(/[\p{Cc}\p{Cf}\p{Mn}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]/gu, "")
     .replace(/\\/g, "/")
     .trim();
   return text.replace(FILE_SIZE_SUFFIX, "").trim();
@@ -539,16 +585,7 @@ export function fileChapter(t: Title, file: string) {
         unit = Number(bare[1]);
       }
       if (!Number.isSafeInteger(unit) || unit < 1 || unit > 100000) return undefined;
-      const tail = tokens.slice(end);
-      if (
-        tail.some(
-          (token) =>
-            isUnsupportedTail(token) ||
-            (/^#?\d{1,6}$/.test(token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "")) &&
-              !/^(?:19|20)\d{2}$/.test(token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, ""))),
-        )
-      )
-        return undefined;
+      if (unsupportedChapterTail(tokens.slice(end))) return undefined;
       return unit;
     }
   }
@@ -648,28 +685,33 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
           decimal: numeric[2].slice(1),
           canonical,
         };
-      if (tokens.slice(tailStart).some(isUnsupportedTail)) return;
-      if (
-        tokens
-          .slice(tailStart)
-          .some(
-            (token) =>
-              /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
-          )
-      )
-        return;
+      if (unsupportedChapterTail(tokens.slice(tailStart))) return;
       return { kind: marker, number: whole, canonical };
     }
   }
   return undefined;
 }
 
-function isUnsupportedTail(token: string) {
-  const value = token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
-  return (
-    /^(?:part|pt)\.?$/i.test(value) ||
-    /^(?:part|pt)\.?\d+/i.test(value) ||
-    /^(?:bonus|extra|extras|special|variant|omnibus|spin[- ]?off)$/i.test(value)
+function unsupportedChapterTail(tokens: readonly string[]) {
+  const cleaned = tokens
+    .map((token) =>
+      token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "").replace(/\.+$/g, ""),
+    )
+    .filter(Boolean);
+  if (!cleaned.length) return false;
+  const text = cleaned.join(" ");
+  if (/\b(?:part|parts|pt|pts)(?=[\s._-]|\d|$)/i.test(text)) return true;
+  if (
+    /\b(?:omake|bonus|extras?|specials?|variants?|omnibus|spin[\s._-]*off|side[\s._-]*story|prologue|epilogue|interlude|afterword|gaiden|one[\s._-]*shot|artbook|databook|fanbook|illustrations?)\b/i.test(
+      text,
+    )
+  )
+    return true;
+  if (/\b(?:chapters?|chaps?|ch|c)\.?\s*#?\s*\d/i.test(text)) return true;
+  if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(text)) return true;
+  return cleaned.some(
+    (token) =>
+      /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
   );
 }
 

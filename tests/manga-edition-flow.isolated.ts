@@ -2353,6 +2353,25 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) [SPA].cbz",
     "ESLATAM/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) [日本語].cbz",
+    "Kagurabachi 121 (2026) (Digital) [ไทย].cbz",
+    "Kagurabachi 121 (2026) (Digital) [Русский].cbz",
+    "Kagurabachi 121 (2026) (Digital) [हिन्दी].cbz",
+    "Kagurabachi 121 (2026) [TH].cbz",
+    "Kagurabachi 121 (2026) [VI].cbz",
+    "Kagurabachi 121 (2026) [PL].cbz",
+    "Kagurabachi 121 (2026) [NL].cbz",
+    "Kagurabachi 121 (2026) [Brazil].cbz",
+    "Kagurabachi 121 (2026) (Spain).cbz",
+    "Kagurabachi 121 (2026) [Spanisch].cbz",
+    "Kagurabachi 121 (2026) (Japonesa).cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz",
+    "Thai/Kagurabachi 121 (2026) (Digital).cbz",
+    "France/Kagurabachi 121 (2026) (Digital).cbz",
+    "Русский/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.v1/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) [THA].cbz",
     "Kagurabachi 121 (2026) [Arab].cbz",
     "Kagurabachi 121 (2026) (Italiana).cbz",
@@ -2375,6 +2394,15 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[AR] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Arabic] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Japan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japonesa] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Brazil] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Spain) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Spanisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ไทย] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Русский] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[हिन्दी] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[J\uFE0FP] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "Whole Ledger Master Edition v01-v03 (Complete) (AR)",
     "Whole Ledger Master Edition v01-v03 (Complete) (Italiana)",
     "Whole Ledger Master Edition v01-v03 (Complete) (Deutsche)",
@@ -2432,6 +2460,8 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "It 121 (2026) (Digital) (Rillant).cbz",
     "It c121 (2026) (Digital) (Rillant).cbz",
     "It v01 (2023) (Digital) (Rillant).cbz",
+    "Oshi no Ko 121 (2026) - It Ends Here.cbz",
+    "Raw Hero 121 (2026) - It Ends Here.cbz",
     "Raw Hero [Full]",
     "Raw Hero [Full] v01-v03 (Complete)",
     "Raw Hero Complete Edition",
@@ -2717,6 +2747,73 @@ test("isolated language and special-chapter pack files never auto-start", async 
     id: 9750 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (19 + index) + " 2026",
     hash: String(index + 51).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated script unicode dot-dir and special pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:script-unicode-special-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [ไทย].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz (7.1 MiB)",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Japonesa).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Omake).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Part-1).cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9780 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (31 + index) + " 2026",
+    hash: String(index + 71).padStart(2, "0").repeat(20),
     seeds: 5,
     files: [file],
   }));

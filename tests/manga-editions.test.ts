@@ -3,7 +3,7 @@ import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
-import { fileChapter, parseMangaFile, parseMangaRelease, wrongLanguage } from "../packages/core/book-feed-match";
+import { fileChapter, packChapters, parseMangaFile, parseMangaRelease, wrongLanguage } from "../packages/core/book-feed-match";
 import { extractMangaClaims, rankMangaListing } from "../packages/core/manga-quality";
 import { parseMangaResults } from "../packages/core/book-catalog";
 import { wholeMangaEdition } from "../packages/core/manga";
@@ -245,6 +245,16 @@ test("whole edition rejects extra language tags and paths", () => {
     "[SPA] Whole Ledger Master Edition v01-v03 (Complete)",
     "ESLATAM/Whole Ledger Master Edition v01-v03 (Complete)",
     "[日本語] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japonesa] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Brazil] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Spain) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Spanisch] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ไทย] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Русский] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[हिन्दी] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[J\uFE0FP] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Jp.v1/Whole Ledger Master Edition v01-v03 (Complete)",
   ]) {
     assert.equal(wrongLanguage(name, finished), true, name);
     assert.equal(
@@ -260,6 +270,17 @@ test("whole edition rejects extra language tags and paths", () => {
       name,
     );
   }
+  assert.equal(
+    wholeMangaEdition(finished, {
+      provider: "nyaa",
+      name: "Whole Ledger Master Edition v01-v03 (Complete)",
+      infoHash: "a".repeat(40),
+      seeds: 5,
+      language: "en",
+      files: editionFiles.map((file) => "Jp.Vol.01/" + file),
+    }),
+    undefined,
+  );
 });
 
 test("parenthesized part bonus and spin-off chapter files are rejected", () => {
@@ -270,10 +291,21 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
     kind: "manga",
     aliases: [],
   };
-  for (const suffix of ["(Part 1)", "(Bonus)", "(Spin-Off)"]) {
+  for (const suffix of [
+    "(Part 1)",
+    "(Part-1)",
+    "(Bonus)",
+    "(Spin-Off)",
+    "(Spin Off)",
+    "(Spin_Off)",
+    "(Omake)",
+    "(Side Story)",
+    "(Prologue)",
+  ]) {
     const file = `Kagurabachi 121 (2026) ${suffix}.cbz`;
     assert.equal(parseMangaFile(manga, file), undefined, file);
     assert.equal(fileChapter(manga, file), undefined, file);
+    assert.equal(packChapters(manga, [file]).size, 0, file);
     const release = file.replace(/\.cbz$/, "");
     const hit: Hit = {
       provider: "nyaa",
@@ -305,9 +337,28 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Jp-Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
     "Jp v1/Kagurabachi 121 (2026) (Digital).cbz",
     "Es vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp.v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es.v1/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi 121 (2026) FRA.cbz",
     "Kagurabachi 121 (2026) [AR].cbz",
     "Kagurabachi 121 (2026) (Digital) (Japonês).cbz",
+    "Kagurabachi 121 (2026) (Japonesa).cbz",
+    "Kagurabachi 121 (2026) (Digital) [ไทย].cbz",
+    "Kagurabachi 121 (2026) (Digital) [Русский].cbz",
+    "Kagurabachi 121 (2026) (Digital) [हिन्दी].cbz",
+    "Kagurabachi 121 (2026) [TH].cbz",
+    "Kagurabachi 121 (2026) [VI].cbz",
+    "Kagurabachi 121 (2026) [PL].cbz",
+    "Kagurabachi 121 (2026) [NL].cbz",
+    "Kagurabachi 121 (2026) [Brazil].cbz",
+    "Kagurabachi 121 (2026) (Spain).cbz",
+    "Kagurabachi 121 (2026) [Spanisch].cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\uFE0FP].cbz",
+    "Thai/Kagurabachi 121 (2026) (Digital).cbz",
+    "France/Kagurabachi 121 (2026) (Digital).cbz",
+    "Русский/Kagurabachi 121 (2026) (Digital).cbz",
   ]) {
     assert.equal(wrongLanguage(file, title), true, file);
     const release: Hit = {
@@ -323,6 +374,40 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     };
     const [verdict] = decide(target, [release]);
     assert.equal(bookOffer(target, release, verdict), undefined, file);
+  }
+});
+
+test("title subtitle It words remain offerable in English", () => {
+  for (const [releaseName, titleName] of [
+    ["Oshi no Ko 121 (2026) - It Ends Here", "Oshi no Ko"],
+    ["Raw Hero 121 (2026) - It Ends Here", "Raw Hero"],
+  ] as const) {
+    const title: Title = {
+      id: "manga:" + titleName.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name: titleName,
+      year: 2023,
+      kind: "manga",
+      aliases: [],
+    };
+    const file = releaseName + ".cbz";
+    assert.equal(wrongLanguage(file, title), false, file);
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9909",
+      name: releaseName,
+      infoHash: "f".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const target: Target = { data: title, season: 1, units: [121] };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(verdict.outcome, "review", releaseName);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, releaseName);
+    assert.equal(offer.unit, 121, releaseName);
   }
 });
 
