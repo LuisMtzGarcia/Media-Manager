@@ -150,7 +150,7 @@ async function refresh() {
 async function sendMessage(text, mid) {
   const value = String(text ?? "").trim();
   if (!value || state.sending) return;
-  const messageMid = mid || state.pending?.mid || newMid();
+  const messageMid = mid || newMid();
   state.sending = true;
   sendButton.disabled = true;
   retryButton.hidden = true;
