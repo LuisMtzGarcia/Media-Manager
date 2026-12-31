@@ -57,8 +57,23 @@ function storedSeedsConfirmed(release: unknown) {
   if (typeof h.provider !== "string") return !!h.grant;
   return hasConfirmedSeeders({ provider: h.provider, seeds: h.seeds, grant: h.grant });
 }
-const expirySummary = (id: string) =>
+export const expirySummary = (id: string) =>
   "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.";
+export const readyUnitsSql = (title: string, season: string, units: string) =>
+  `not exists(
+    select 1 from unnest(${units}) u
+    where not exists(
+      select 1 from assets a where a.title=${title} and a.season=${season} and a.unit=u
+        and a.state='available'
+        and (
+          (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
+          or (a.covered_by is not null and exists(
+                select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
+                where p.id=a.covered_by and p.title=a.title and p.season=a.season
+                  and p.state='available' and p.hash is not null))
+        )
+    )
+  )`;
 export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
@@ -127,19 +142,7 @@ export class Searches {
           `select s.request from searches s join requests r on r.id=s.request
            where s.phase='processing' and s.due<=now() and s.expires>now()
              and cardinality(array(select distinct u from unnest(r.units) u))>0
-             and not exists(
-               select 1 from unnest(r.units) u
-               where not exists(
-                 select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u
-                   and a.state='available'
-                   and (
-                     (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
-                     or (a.covered_by is not null and exists(
-                           select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
-                           where p.id=a.covered_by and p.title=a.title and p.season=a.season
-                             and p.state='available' and p.hash is not null))
-                   )
-               ))
+             and ${readyUnitsSql("r.title", "r.season", "r.units")}
              and not exists(select 1 from acquisition_steps a where a.request=s.request
                and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
              and not exists(select 1 from post_transfers pt where pt.request=s.request
