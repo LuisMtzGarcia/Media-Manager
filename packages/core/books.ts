@@ -186,6 +186,147 @@ export function bookPath(t: Title, n: number) {
     stem,
   };
 }
+export type AnnualBookRecord = {
+  id: string;
+  annualNumber: number;
+  year: number;
+  sortKey: number | null;
+  parentTitle?: string;
+  required?: boolean;
+};
+export function annualSortKey(annual: AnnualBookRecord) {
+  if (
+    typeof annual.sortKey !== "number" ||
+    !Number.isFinite(annual.sortKey) ||
+    annual.sortKey <= 0 ||
+    annual.sortKey > 1_000_000
+  )
+    throw Error("ANNUAL_UNPLACED");
+  return annual.sortKey;
+}
+// Annuals live in the same parent-series folder as ordinary issues and volumes
+// so Komga keeps one series identity; the filename stays collision-free.
+export function annualBookPath(t: Title, annual: AnnualBookRecord) {
+  if (!["comic", "manga"].includes(t.kind)) throw Error("WRONG_KIND");
+  if (!Number.isSafeInteger(annual.annualNumber) || annual.annualNumber <= 0)
+    throw Error("ANNUAL_WRONG_ANNUAL");
+  if (!Number.isSafeInteger(annual.year) || annual.year < 1800 || annual.year > 2200)
+    throw Error("ANNUAL_WRONG_YEAR");
+  annualSortKey(annual);
+  const folder = bookPath(t, 1).parts[2];
+  const suffix = " Annual #" + String(annual.annualNumber).padStart(4, "0") + " (" + annual.year + ")";
+  const stem = boundedComponent(
+    folder + suffix,
+    116,
+    [t.id, t.kind, t.name, t.year, annual.id, annual.year, annual.annualNumber].join("|"),
+  );
+  return {
+    parts: ["Library", t.kind === "comic" ? "Comics" : "Manga", folder],
+    name: stem + ".cbz",
+    stem,
+  };
+}
+export type AnnualComicInfo = {
+  parentSeries: string;
+  parentTitle: string;
+  annualNumber: number;
+  year: number;
+  sortKey: number;
+  readList: string;
+  pageCount: number;
+  language?: string;
+};
+export function annualComicInfoFields(
+  parent: Title,
+  annual: AnnualBookRecord,
+  pages: number,
+  language?: string,
+): AnnualComicInfo {
+  if (!Number.isSafeInteger(pages) || pages <= 0) throw Error("BAD_METADATA");
+  const sortKey = annualSortKey(annual);
+  if (!Number.isSafeInteger(annual.annualNumber) || annual.annualNumber <= 0)
+    throw Error("ANNUAL_WRONG_ANNUAL");
+  if (!Number.isSafeInteger(annual.year) || annual.year < 1800 || annual.year > 2200)
+    throw Error("ANNUAL_WRONG_YEAR");
+  if (
+    typeof parent.name !== "string" ||
+    !parent.name.trim() ||
+    parent.name.length > 220 ||
+    /[\p{Cc}\p{Cf}]/u.test(parent.name)
+  )
+    throw Error("BAD_METADATA");
+  return {
+    parentSeries: parent.name,
+    parentTitle: parent.id,
+    annualNumber: annual.annualNumber,
+    year: annual.year,
+    sortKey,
+    readList: parent.id,
+    pageCount: pages,
+    ...(language ? { language } : {}),
+  };
+}
+// ComicInfo keeps the parent Series and integer annual Number so ordinary
+// issue parsing still accepts the file, while SortKey/ReadList carry the
+// fractional reading position (for example 12.5) inside the parent series.
+export function annualComicInfoXml(
+  parent: Title,
+  annual: AnnualBookRecord,
+  pages: number,
+  language?: string,
+) {
+  const fields = annualComicInfoFields(parent, annual, pages, language);
+  let xml =
+    "<ComicInfo><Series>" +
+    escapeXml(fields.parentSeries) +
+    "</Series><Number>" +
+    fields.annualNumber +
+    "</Number><Year>" +
+    fields.year +
+    "</Year><PageCount>" +
+    fields.pageCount +
+    "</PageCount>";
+  if (fields.language) xml += "<LanguageISO>" + escapeXml(fields.language) + "</LanguageISO>";
+  xml +=
+    "<AnnualNumber>" +
+    fields.annualNumber +
+    "</AnnualNumber><ParentSeries>" +
+    escapeXml(fields.parentTitle) +
+    "</ParentSeries><SortKey>" +
+    String(Number(fields.sortKey.toFixed(6))) +
+    "</SortKey><ReadList>" +
+    escapeXml(fields.readList) +
+    "</ReadList>";
+  return xml + "</ComicInfo>";
+}
+export function parseAnnualComicInfo(xml: string): AnnualComicInfo {
+  const info = parseComicInfo(xml);
+  const annualNumber = Number(info.AnnualNumber);
+  const sortKey = Number(info.SortKey);
+  const parentTitle =
+    info.ParentSeries === undefined || info.ParentSeries === null ? "" : String(info.ParentSeries);
+  const readList =
+    info.ReadList === undefined || info.ReadList === null ? parentTitle : String(info.ReadList);
+  if (
+    info.AnnualNumber === undefined ||
+    !Number.isSafeInteger(annualNumber) ||
+    annualNumber <= 0 ||
+    !Number.isFinite(sortKey) ||
+    sortKey <= 0 ||
+    !parentTitle
+  )
+    throw Error("BAD_METADATA");
+  return {
+    parentSeries: info.Series,
+    parentTitle,
+    annualNumber,
+    year: info.Year,
+    sortKey,
+    readList,
+    pageCount: Number.isSafeInteger(Number(info.PageCount)) ? Number(info.PageCount) : 0,
+    ...(typeof info.LanguageISO === "string" ? { language: info.LanguageISO } : {}),
+  };
+}
 const escapeXml = (x: string) =>
   x.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 export async function generateBook(t: Title, n: number) {

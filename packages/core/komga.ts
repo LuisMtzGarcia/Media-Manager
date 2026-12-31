@@ -1,4 +1,7 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { annualBookPath, annualSortKey, type AnnualBookRecord } from "./books";
+import type { ResolvedSlot } from "./annuals";
+import type { Title } from "./catalog";
 import type { Storage } from "./storage";
 
 export interface Library {
@@ -34,6 +37,137 @@ export interface SeriesArtLibrary {
   readSeriesThumbnail(seriesId: string): Promise<Buffer>;
   addSeriesPoster(seriesId: string, bytes: Buffer, selected?: boolean): Promise<KomgaSeriesPoster>;
   deleteSeriesPoster(seriesId: string, posterId: string): Promise<void>;
+}
+
+export type KomgaReadListEntry = {
+  kind: "issue" | "annual";
+  id: string;
+  title: string;
+  numberSort: number;
+  seriesName: string;
+  year?: number;
+  annualNumber?: number;
+  required?: boolean;
+};
+
+export type KomgaReadListMapping = {
+  name: string;
+  ordered: true;
+  entries: KomgaReadListEntry[];
+};
+
+export type KomgaAnnualMapping = {
+  collection: string;
+  folder: string;
+  filename: string;
+  book: {
+    title: string;
+    seriesName: string;
+    seriesTitle: string;
+    seriesYear: number;
+    number: number;
+    numberSort: number;
+    year: number;
+    metadata: {
+      series: string;
+      number: number;
+      numberSort: number;
+      year: number;
+      annualNumber: number;
+      parentTitle: string;
+    };
+  };
+  readList: KomgaReadListMapping;
+};
+
+// Pure mapping for an anchored annual: same parent series identity and folder,
+// with the fractional reading position exposed as Komga numberSort and a
+// read-list entry. No Komga request is made here.
+export function komgaAnnualMapping(
+  parent: Title,
+  annual: AnnualBookRecord,
+  options: { collection?: string } = {},
+): KomgaAnnualMapping {
+  const path = annualBookPath(parent, annual);
+  const numberSort = Number(annualSortKey(annual).toFixed(6));
+  const title = parent.name + " Annual #" + annual.annualNumber + " (" + annual.year + ")";
+  return {
+    collection: options.collection ?? path.parts[1],
+    folder: path.parts[2],
+    filename: path.name,
+    book: {
+      title,
+      seriesName: parent.name,
+      seriesTitle: parent.name,
+      seriesYear: parent.year,
+      number: annual.annualNumber,
+      numberSort,
+      year: annual.year,
+      metadata: {
+        series: parent.name,
+        number: annual.annualNumber,
+        numberSort,
+        year: annual.year,
+        annualNumber: annual.annualNumber,
+        parentTitle: parent.id,
+      },
+    },
+    readList: {
+      name: parent.name + " (" + parent.year + ")",
+      ordered: true,
+      entries: [
+        {
+          kind: "annual",
+          id: annual.id,
+          title,
+          numberSort,
+          seriesName: parent.name,
+          year: annual.year,
+          annualNumber: annual.annualNumber,
+          required: annual.required ?? true,
+        },
+      ],
+    },
+  };
+}
+
+// Converts resolved issue/annual slots into one ordered parent-series read list
+// whose issue rows keep integer sort keys and annual rows keep fractional ones.
+export function komgaSeriesReadList(
+  parent: Title,
+  slots: ResolvedSlot[],
+): KomgaReadListMapping {
+  const entries = slots
+    .map((slot): KomgaReadListEntry => {
+      if (slot.kind === "annual") {
+        if (slot.annualNumber === undefined || slot.year === undefined)
+          throw Error("ANNUAL_INVALID");
+        return {
+          kind: "annual",
+          id: slot.id,
+          title: parent.name + " Annual #" + slot.annualNumber + " (" + slot.year + ")",
+          numberSort: slot.sortKey,
+          seriesName: parent.name,
+          year: slot.year,
+          annualNumber: slot.annualNumber,
+          required: slot.required ?? true,
+        };
+      }
+      if (slot.unit === null) throw Error("INVALID_ISSUE_UNIT");
+      return {
+        kind: "issue",
+        id: slot.id,
+        title: parent.name + " #" + slot.unit,
+        numberSort: slot.unit,
+        seriesName: parent.name,
+      };
+    })
+    .sort((left, right) => left.numberSort - right.numberSort || left.id.localeCompare(right.id));
+  return {
+    name: parent.name + " (" + parent.year + ")",
+    ordered: true,
+    entries,
+  };
 }
 
 const BASE = "http://127.0.0.1:25601/api/v1/";
