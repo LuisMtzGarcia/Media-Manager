@@ -447,12 +447,14 @@ function matchesTitle(target: Target, name: string) {
 
 function exactIssueUnit(target: Target, name: string): number | undefined {
   const kind = target.data.kind;
-  const cleaned = cleanReleaseName(name);
+  const tagged = kind === "manga" ? untagTitleName(target.data, name) : undefined;
+  const effective = tagged ?? name;
+  const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
     const pattern = /\b(?:c|ch|chapter)\.?\s*(\d+)(?:\s*-\s*(?:c|ch|chapter)?\.?\s*(\d+))?/gi;
     const matches = [...cleaned.matchAll(pattern)];
     if (matches.length > 1) return;
-    if (!matches.length) return bareMangaChapter(target, name)?.unit;
+    if (!matches.length) return bareMangaChapter(target, effective)?.unit;
     const match = matches[0];
     if (match[2] !== undefined) return;
     const unit = Number(match[1]);

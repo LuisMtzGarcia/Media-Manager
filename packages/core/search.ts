@@ -87,6 +87,8 @@ function sortedUnits(units: number[]) {
     .sort((a, b) => a - b);
 }
 const ANTHOLOGY_RETRY_LIMIT = 12;
+const CURRENT_LIMIT_DETAILS_SQL =
+  "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) and detail ~ '(BUDGET|COOLDOWN|RATE_LIMIT|ACCESS_REQUIRED|LAYOUT_CHANGED|CONFIG|INDEXERS|REQUIRED|CONTROL|PROVIDER_[A-Z_]+)$' order by id desc limit 100";
 const BENIGN_DISCOVERY_LIMITS = new Set([
   "PROWLARR_CONFIG",
   "WEB_CONFIG",
@@ -1059,7 +1061,7 @@ export class Searches {
     try {
       const logs = (
         await this.state.pool.query(
-          "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 80",
+          "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) order by id desc limit 80",
           [s.request],
         )
       ).rows as { detail: string }[];
@@ -1248,10 +1250,7 @@ export class Searches {
         const report = await this.firstSearchReport(s);
         if (report) return this.set(s, "waiting", report, 86400);
       }
-      const result = await this.state.pool.query(
-        "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
-        [s.request],
-      );
+      const result = await this.state.pool.query(CURRENT_LIMIT_DETAILS_SQL, [s.request]);
       const details = result.rows.map((row) => String(row.detail));
       const uniqueLimits = discoveryLimitCodes(details);
       const effectiveLimits = uniqueLimits.filter((code) => !BENIGN_DISCOVERY_LIMITS.has(code));
@@ -1476,10 +1475,7 @@ export class Searches {
         const needs = s.mangaPlan?.needs ?? [];
         const missing = formatMangaUnits(s.units);
         const recent = (
-          await this.state.pool.query(
-            "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 10",
-            [s.request],
-          )
+          await this.state.pool.query(CURRENT_LIMIT_DETAILS_SQL, [s.request])
         ).rows.map((row: { detail?: unknown }) => String(row.detail ?? ""));
         const limitCodes = discoveryLimitCodes(recent).filter(
           (code) => !BENIGN_DISCOVERY_LIMITS.has(code),

@@ -2332,6 +2332,40 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Chainsaw Man Pt.cbz",
     "Chainsaw Man JP 121.cbz",
     "Chainsaw Man JP Rillant 121.cbz",
+    "Kagurabachi 121 (2026) AR.cbz",
+    "Kagurabachi 121 (2026) [AR].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Arabic).cbz",
+    "Kagurabachi 121 (2026) (Digital) (عربي).cbz",
+    "Kagurabachi 121 (2026) Japan.cbz",
+    "Kagurabachi 121 (2026) JAP.cbz",
+    "Kagurabachi 121 (2026) PTBR.cbz",
+    "Kagurabachi 121 (2026) ESP.cbz",
+    "Kagurabachi 121 (2026) FRA.cbz",
+    "Kagurabachi 121 (2026) GER.cbz",
+    "Kagurabachi 121 (2026) ITA.cbz",
+    "Kagurabachi 121 (2026) RUS.cbz",
+    "Kagurabachi 121 (2026) KOR.cbz",
+    "Kagurabachi 121 (2026) CHI.cbz",
+    "Kagurabachi 121 (2026) (Italiana).cbz",
+    "Kagurabachi 121 (2026) (Deutsche).cbz",
+    "Kagurabachi 121 (2026) (Francés).cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u200bAW.cbz",
+    "Kagurabachi 121 (2026) [R\u200bAW].cbz",
+    "Kagurabachi 121 (2026) (Digital) [J\u200bP].cbz",
+    "Kagurabachi 121 (2026) (Digital) R\u00adAW.cbz",
+    "Kagurabachi 121 (2026) (Digital) RA\u200cW.cbz",
+    "Jp-Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "【ＲＡＷ】 Whole Ledger Master Edition v01-v03 (Complete)",
+    "[ＲＡＷ] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[AR] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Arabic] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Japan] Whole Ledger Master Edition v01-v03 (Complete)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (AR)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Italiana)",
+    "Whole Ledger Master Edition v01-v03 (Complete) (Deutsche)",
     "Kagurabachi 121 (2026) Master Edition ES.cbz",
     "Kagurabachi 121 (2026) Deluxe Edition FR.cbz",
     "Kagurabachi 121 (2026) Official Release JP.cbz",
@@ -2387,6 +2421,14 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Raw Hero [Full] v01-v03 (Complete)",
     "Raw Hero Complete Edition",
     "Raw Hero Complete Edition v01-v03 (Complete)",
+    "[Oshi no Ko Chapter 121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero 121] (2023) (Digital) (Rillant).cbz",
+    "[It Seems the Hero Is Dead Ch. 121] (2023) (Digital) (Rillant).cbz",
+    "[Oshi no Ko v121] (2023) (Digital) (Rillant).cbz",
+    "[Raw Hero v01] (2023) (Digital).cbz",
+    "[Oshi no Ko v01] (2023) (Digital) (Yen Press).cbz",
+    "[Oshi no Ko - Vol. 1] (2023) (Digital) (Yen Press).cbz",
+    "[It Seems the Hero Is Dead v01] (2023) (Digital).cbz",
   ])
     assert.equal(wrongLanguage(value), false, value);
   assert.equal(
@@ -2495,4 +2537,135 @@ test("isolated RAW followed by group tokens is rejected and never auto-approved"
   );
   assert.equal(rejected.rowCount, 2);
   assert.equal(transfers.length, 0);
+});
+
+test("isolated anthology midnight rollover ignores previous-day BUDGET notes", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:midnight-rollover",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121, 135]);
+  await seedPendingNewSearches(state, title, 19);
+  await state.pool.query(
+    "insert into search_log(request,code,detail,happened) values($1,'QUERY',$2,now()-interval '1 day')",
+    [request, "nyaa-rss · Kagurabachi 135 · BUDGET"],
+  );
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      if (url.searchParams.get("page") === "rss") {
+        if (url.searchParams.get("q") === "Weekly Viz")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9801,
+                title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 19 2026",
+                hash: "98".repeat(20),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    if (url.pathname === "/view/9801")
+      return new Response(detailHtml(["Other Series 121.cbz (7.1 MiB)"]), { status: 200 });
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "searching");
+  assert.match(row.summary, /Uncovered chapters 121, ?135: searching weekly anthology packs/);
+  assert.doesNotMatch(row.summary, /daily Nyaa search limit reached/);
+  assert.ok(Number(row.wait) >= 50 && Number(row.wait) <= 70, "expected 60s retry, got " + row.wait);
+});
+
+test("isolated buried Weekly Viz provider failure forces daily backoff", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:buried-provider-failure",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const http = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.origin !== "https://nyaa.si") throw Error("UNEXPECTED_HTTP " + url.href);
+    if (url.pathname === "/") {
+      if (url.searchParams.get("page") === "rss") {
+        const q = url.searchParams.get("q");
+        if (q === "Weekly Viz") throw Error("synthetic socket failure");
+        if (q === "One Piece")
+          return new Response(
+            nyaaFeed([
+              {
+                id: 9901,
+                title: "One Piece 1 (2026)",
+                hash: "91".repeat(20),
+                seeds: 5,
+              },
+            ]),
+            { status: 200 },
+          );
+        return new Response(nyaaFeed([]), { status: 200 });
+      }
+      return new Response("<html><body>No results</body></html>", { status: 200 });
+    }
+    throw Error("UNEXPECTED_HTTP " + url.href);
+  }) as typeof fetch;
+  const transport: Transport = {
+    transfer: async () => "bound",
+    stop: async () => {},
+  };
+  const engine = new Searches(state, transport, new Discovery(state, http), async () => []);
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query(
+      "select phase,summary,extract(epoch from (due-now())) as wait from searches where request=$1",
+      [request],
+    )
+  ).rows[0] as { phase: string; summary: string; wait: number };
+  assert.equal(row.phase, "waiting");
+  assert.match(row.summary, /Limited search/);
+  assert.doesNotMatch(row.summary, /searching weekly anthology packs/);
+  assert.ok(Number(row.wait) >= 80000, "provider failure must back off daily");
 });

@@ -2,11 +2,12 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|german|deutsch|italian|italiano|japanese|japonais|japan|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|francés|frances|german|deutsch|deutsche|italian|italiano|italiana|japanese|japonais|japan|arabic|arab|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\u0600-\u06FF]/i;
 const LANGUAGE_CODES = new Set([
   "es",
   "pt",
   "pt-br",
+  "ptbr",
   "fr",
   "de",
   "it",
@@ -18,6 +19,15 @@ const LANGUAGE_CODES = new Set([
   "cn",
   "zh",
   "ru",
+  "ar",
+  "jap",
+  "esp",
+  "fra",
+  "ger",
+  "ita",
+  "rus",
+  "kor",
+  "chi",
 ]);
 const METADATA_WORD = new Set([
   "chapter",
@@ -66,10 +76,7 @@ function pathPrefixTag(segment: string, title?: LanguageTitle) {
   }
   if (lower === "raw" || lower === "raws") return !segmentKey.startsWith("rawhero");
   if (lower === "it" && token === "It") return false;
-  const titleCase = token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
-  if (token !== titleCase) return true;
-  const rest = segment.trim().slice(match[0].length).trim();
-  return !/^(?:\d|v\d|vol|volume|ch|chapter)\b/i.test(rest);
+  return true;
 }
 const TAG_REGION = /\b(?:JP|JPN|JA|KR|KO|CN|ZH|RU|ES|PT(?:-BR)?|FR|DE|IT)\s*[-_\s]\s*[A-Z]{2,5}\b/;
 type LanguageToken = {
@@ -104,18 +111,29 @@ function languageTokens(value: string) {
   return tokens;
 }
 type LanguageTitle = Pick<Title, "name" | "aliases">;
+const KNOWN_TITLE_PHRASES = ["Oshi no Ko", "Raw Hero", "It Seems the Hero Is Dead"];
+function titlePhrases(title?: LanguageTitle) {
+  return title ? [title.name, ...(title.aliases ?? [])] : KNOWN_TITLE_PHRASES;
+}
+function phraseWords(phrase: string) {
+  return (phrase.match(/[A-Za-z0-9]+/g) ?? []).map((word) => word.toLowerCase());
+}
 function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
-  const key = normalize(content);
-  if (!key) return false;
-  if (title) {
-    const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
-    return aliases.includes(key);
+  const contentWords = phraseWords(content);
+  if (!contentWords.length) return false;
+  for (const phrase of titlePhrases(title)) {
+    const words = phraseWords(phrase);
+    if (!words.length || contentWords.length < words.length) continue;
+    if (!words.every((word, index) => contentWords[index] === word)) continue;
+    const rest = contentWords.slice(words.length);
+    if (
+      rest.every(
+        (word) => !languageMetadataToken(word) && !/^raws?$/.test(word),
+      )
+    )
+      return true;
   }
-  return (
-    key === "oshinoko" ||
-    key === "rawhero" ||
-    key === "itseemstheheroisdead"
-  );
+  return false;
 }
 function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
@@ -160,29 +178,32 @@ function languageTokenRejected(
     return false;
   return true;
 }
-const KNOWN_TITLE_PHRASES = ["Oshi no Ko", "Raw Hero", "It Seems the Hero Is Dead"];
 function isTitleWord(
   tokens: LanguageToken[],
   index: number,
   title?: LanguageTitle,
 ) {
   const words = tokens.map((token) => token.lower);
-  const phrases = title ? [title.name, ...(title.aliases ?? [])] : KNOWN_TITLE_PHRASES;
-  for (const phrase of phrases) {
-    const phraseWords = (phrase.match(/[A-Za-z0-9]+/g) ?? []).map((word) =>
-      word.toLowerCase(),
-    );
-    if (!phraseWords.length) continue;
-    for (let start = 0; start + phraseWords.length <= words.length; start++) {
+  for (const phrase of titlePhrases(title)) {
+    const wordsInPhrase = phraseWords(phrase);
+    if (!wordsInPhrase.length) continue;
+    for (let start = 0; start + wordsInPhrase.length <= words.length; start++) {
       if (
-        phraseWords.every((word, offset) => words[start + offset] === word) &&
+        wordsInPhrase.every((word, offset) => words[start + offset] === word) &&
         index >= start &&
-        index < start + phraseWords.length
+        index < start + wordsInPhrase.length
       )
         return true;
     }
   }
   return false;
+}
+function normalizeLanguageText(value: string) {
+  return value
+    .normalize("NFKC")
+    .replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/【/g, "[")
+    .replace(/】/g, "]");
 }
 function rawTokenRejected(value: string, tokens: LanguageToken[], index: number): boolean {
   const current = tokens[index];
@@ -249,8 +270,31 @@ export function untagTitleName(title: Title, value: string) {
   if (!match) return;
   const content = (match[1] ?? match[2] ?? "").trim();
   if (!content) return;
-  const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
-  if (!aliases.includes(normalize(content))) return;
+  const contentWords = phraseWords(content);
+  if (!contentWords.length) return;
+  let matchesTitle = false;
+  for (const alias of [title.name, ...(title.aliases ?? [])]) {
+    const words = phraseWords(alias);
+    if (
+      words.length &&
+      words.length <= contentWords.length &&
+      words.every((word, index) => contentWords[index] === word)
+    ) {
+      const restWords = contentWords.slice(words.length);
+      if (
+        restWords.every(
+          (word) =>
+            (/^(?:(?:chapters?|ch|vol(?:ume)?|v|c)\.?)?\d+$/i.test(word) ||
+              /^(?:chapters?|ch|vol(?:ume)?)$/i.test(word)) &&
+            !languageMetadataToken(word),
+        )
+      ) {
+        matchesTitle = true;
+        break;
+      }
+    }
+  }
+  if (!matchesTitle) return;
   const rest = value.slice(match[0].length).trimStart();
   return rest ? content + " " + rest : content;
 }
@@ -285,8 +329,9 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
 }
 
 export function wrongLanguage(value: string, title?: LanguageTitle) {
-  const segments = value.split(/[\\/]+/).filter((segment) => segment.length > 0);
-  if (segments.length <= 1) return wrongLanguageSegment(value, title);
+  const normalizedValue = normalizeLanguageText(value);
+  const segments = normalizedValue.split(/[\\/]+/).filter((segment) => segment.length > 0);
+  if (segments.length <= 1) return wrongLanguageSegment(normalizedValue, title);
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
     if (index < segments.length - 1 && pathPrefixTag(segment, title)) return true;

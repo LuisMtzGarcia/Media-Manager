@@ -196,6 +196,40 @@ test("bracketed title release is accepted as English in selection", () => {
   assert.equal(offer.plan.volume?.edition, "oshi-v1");
 });
 
+test("bracket-wrapped title chapter releases remain offerable in English", () => {
+  for (const [releaseName, titleName] of [
+    ["Oshi no Ko Chapter 121", "Oshi no Ko"],
+    ["Raw Hero 121", "Raw Hero"],
+    ["It Seems the Hero Is Dead Ch. 121", "It Seems the Hero Is Dead"],
+  ] as const) {
+    const title: Title = {
+      id: "manga:" + titleName.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name: titleName,
+      year: 2023,
+      kind: "manga",
+      aliases: [],
+    };
+    const fullName = `[${releaseName}] (2023) (Digital) (Rillant)`;
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9905",
+      name: fullName,
+      infoHash: "b".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [fullName + ".cbz"],
+      bytes: 1024,
+    };
+    const target: Target = { data: title, season: 1, units: [121] };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(verdict.outcome, "review", releaseName);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, releaseName);
+    assert.equal(offer.unit, 121, releaseName);
+  }
+});
+
 test("whole edition accepts It Seems title-particle release", () => {
   const title: Title = {
     id: "manga:it-seems",
