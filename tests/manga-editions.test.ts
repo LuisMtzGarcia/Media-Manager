@@ -455,6 +455,39 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
   }
 });
 
+test("English subtitle Straw Hat and Next of Kin remain offerable", () => {
+  const title: Title = {
+    id: "manga:one-piece",
+    name: "One Piece",
+    year: 1997,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: title, season: 1, units: [1130] };
+  for (const releaseName of [
+    "One Piece 1130 (2026) - The Sun - Straw Hat",
+    "One Piece 1130 (2026) - Next of Kin",
+  ]) {
+    const file = releaseName + ".cbz";
+    assert.equal(wrongLanguage(file, title), false, file);
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9916",
+      name: releaseName,
+      infoHash: "3".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const [verdict] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, verdict);
+    assert.ok(offer, releaseName);
+    assert.equal(offer.unit, 1130, releaseName);
+  }
+});
+
 test("bracketed chapter range mixed volumes detect and offer exact chapter", () => {
   const manga: Title = {
     id: "manga:kagura-bracket-mixed",
@@ -467,6 +500,8 @@ test("bracketed chapter range mixed volumes detect and offer exact chapter", () 
     "Kagurabachi v01-v03 [Ch 121-130] (2026)",
     "Kagurabachi v01-v03 (Ch. 121-130) (2026)",
     "Kagurabachi v01-v03 [Ch #121-130] (2026)",
+    "Kagurabachi v01-v03 [Chap. 121-130] (2026)",
+    "Kagurabachi v01-v03 [Chaps. 121-130] (2026)",
   ]) {
     assert.equal(nyaaMixedPack(name, manga), true, name);
     const hit: Hit = {
@@ -544,6 +579,8 @@ test("dash special and partial chapter tails are rejected", () => {
     "Gaiden - The Sun",
     "Illustration Book",
     "Prologue Chapter",
+    "Official Art Works",
+    "Jump Festa Special",
     "Split",
     "Pilot",
     "Special",
@@ -643,6 +680,8 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - The Sun - spa.cbz",
     "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTV.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p Blu-Ray.cbz",
     "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
     "Kagurabachi 121 (2026) - The Sun - afr.cbz",
@@ -826,6 +865,7 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) - The Sun - Nor.cbz",
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
+    "Kagurabachi 121 (2026) v2.cbz",
     "Kagurabachi - Chap. 121 [English].cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",

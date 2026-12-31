@@ -186,7 +186,7 @@ const WORD_TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
 const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "uk", "au", "nz", "ie"]);
 const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
 const SPECIAL_PATH_RE =
-  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|illustrations?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|partes?|pt|pts|book|books|tomo|tomos?|tomes?|tankobon)(?=$|[\s._-]|\d)/i;
+  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|illustrations?|artworks?|art[\s._-]*works?|character[\s._-]*books?|picture[\s._-]*books?|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|partes?|pt|pts|book|books|tomo|tomos?|tomes?|tankobon)(?=$|[\s._-]|\d)/i;
 const VOLUME_SUFFIX_RE =
   /^(?:(?:v|vol|volume|tomos?|tomes?|book|books|ch|chapter|issue|tankobon|band|bands)|scan(?:s|lation(?:s)?)?|raws?|translations?|translated|subs?|edition|version|release|manga|comics?)$/i;
 const METADATA_SUBTITLE_WORDS = new Set([
@@ -219,6 +219,7 @@ const ENGLISH_SUBTITLE_3 = new Set([
   "low", "map", "mix", "net", "oil", "own", "pay", "pen", "pet", "pig",
   "pin", "pop", "pot", "row", "sad", "sat", "set", "sit", "son", "tax",
   "tea", "tie", "tip", "ton", "try", "van", "vet", "wet", "wit", "won",
+  "hat", "kin", "sag", "sot", "tat", "ewe", "fry", "ave", "lug",
 ]);
 function isEnglishSubtitleCodeWord(token: LanguageToken) {
   if (token.raw.length === 2) return ENGLISH_SUBTITLE_2.has(token.lower);
@@ -569,7 +570,7 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       METADATA_SUBTITLE_WORDS.has(token.lower) ||
       /^\d+(?:\.\d+)?p?$/i.test(token.lower) ||
       /^v\d+$/i.test(token.lower) ||
-      /^(?:hq|hd|fhd|uhd|4k|8k|sd|bluray|bdrip|brrip|webrip|webdl|hdrip|dvdrip|x264|x265|h264|h265|hevc|avc|xvid|divx|aac|flac|opus|ac3|eac3|dts|10bit|8bit|hdr|hdr10|dv|remux|proper|repack|dual|audio|h|x)$/i.test(
+      /^(?:hq|hd|fhd|uhd|4k|8k|sd|hdtv|pdtv|sdtv|uhdtv|bluray|blu|ray|bd|bdrip|brrip|webrip|webdl|web|dl|hdrip|dvdrip|x264|x265|h264|h265|hevc|avc|xvid|divx|aac|flac|opus|ac3|eac3|dts|10bit|8bit|bit|hdr|hdr10|dv|remux|proper|repack|dual|audio|h|x)$/i.test(
         token.lower,
       );
     const plainSubtitleWord = (token: LanguageToken) =>
@@ -1016,9 +1017,18 @@ function specialSubtitleRejected(subtitle: string) {
   if (!spaced) return false;
   if (/\b(?:omakes?|bonus(?:es)?)\b/i.test(spaced)) return true;
   if (
-    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art[\s._-]*books?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|one[\s._-]*shots?|data[\s._-]*books?|fan[\s._-]*books?|guide[\s._-]*books?|illustrations?|gaidens?|prologues?|epilogues?|interludes?|afterwords?|omnibuses?|variants?)\b/i.test(
+    /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art[\s._-]*books?|art[\s._-]*works?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|one[\s._-]*shots?|data[\s._-]*books?|fan[\s._-]*books?|guide[\s._-]*books?|illustrations?|gaidens?|prologues?|epilogues?|interludes?|afterwords?|omnibuses?|variants?)\b/i.test(
       spaced,
     )
+  )
+    return true;
+  const lastSubtitleWord = spaced.split(" ").filter(Boolean).at(-1) ?? "";
+  if (
+    [
+      "special", "specials", "pilot", "pilots", "split", "splits",
+      "extra", "extras", "bonus", "bonuses", "omake", "omakes", "artwork",
+      "artworks",
+    ].includes(lastSubtitleWord)
   )
     return true;
   if (
@@ -1049,7 +1059,7 @@ function specialMarkerCore(spaced: string) {
   if (/\b(?:part|parts|partes?|pt|pts)(?=$|[\s._)\]}>,;:-]|\d)/i.test(spaced))
     return true;
   if (
-    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibuses?|omnibus|splits?|artworks?|character[\s._-]*books?|picture[\s._-]*books?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon|volumes?)(?=$|[\s._)\]}>,;:-]|\d)/i.test(
+    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibuses?|omnibus|splits?|artworks?|art[\s._-]*works?|character[\s._-]*books?|picture[\s._-]*books?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon|volumes?)(?=$|[\s._)\]}>,;:-]|\d)/i.test(
       spaced,
     )
   )
@@ -1065,7 +1075,7 @@ export function stripTrailingRevision(text: string) {
   const tags = [...before.matchAll(/\(([^)]*)\)/g)].map((item) =>
     (item[1] ?? "").trim(),
   );
-  if (tags.some((tag) => tag && !/^(?:19|20)\d{2}$/.test(tag))) return before;
+  if (tags.length > 0) return before;
   return text;
 }
 function trimRevisionTail(tokens: readonly string[]) {
@@ -1075,7 +1085,7 @@ function trimRevisionTail(tokens: readonly string[]) {
   const tags = earlier
     .map((token) => token.match(/^\(([^)]*)\)$/)?.[1]?.trim())
     .filter((tag): tag is string => !!tag);
-  if (tags.some((tag) => !/^(?:19|20)\d{2}$/.test(tag))) return earlier;
+  if (tags.length > 0) return earlier;
   return tokens;
 }
 export function specialChapterMarker(text: string) {
@@ -1163,10 +1173,10 @@ export function nyaaMixedPack(raw: string, title: Title) {
   const restWithoutParens = restRaw.replace(/\([^)]*\)/g, " ");
   const volumeIsRange = volume[0].includes("-");
   const chapterSearch = volumeIsRange ? restRaw : restWithoutParens;
-  if (/^\s*(?:,|\+|&)\s*(?:(?:c|ch|chapter)s?\.?\s*)?#?\d{1,5}(?=$|\s|[-,])/i.test(rest))
+  if (/^\s*(?:,|\+|&)\s*(?:(?:c|ch|chap|chaps|chapter|chapters)s?\.?\s*)?#?\d{1,5}(?=$|\s|[-,])/i.test(rest))
     return true;
   if (
-    /\b(?:c|ch|chapter)s?\.?\s*#?\s*\d{1,5}(?:\s*-\s*(?:(?:c|ch|chapter)s?\.?\s*)?#?\s*\d{1,5})?/i.test(
+    /\b(?:c|ch|chap|chaps|chapter|chapters)s?\.?\s*#?\s*\d{1,5}(?:\s*-\s*(?:(?:c|ch|chap|chaps|chapter|chapters)s?\.?\s*)?#?\s*\d{1,5})?/i.test(
       chapterSearch,
     )
   )
