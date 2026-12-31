@@ -383,7 +383,7 @@ function seriesKey(value: string) {
 }
 
 const COLLECTED_TITLE_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|saga\s+edition|edition)\b/i;
 const COLLECTED_EDITION_WORDING_RE =
   /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
 const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
@@ -744,7 +744,10 @@ function parseVolumeNumber(name: string): number | undefined {
 }
 
 function isExtraName(name: string) {
-  const leaf = leafSegment(name);
+  const leaf = leafSegment(name).replace(
+    /[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi,
+    " ",
+  );
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
@@ -1779,6 +1782,23 @@ export async function inspectComicContent(
         const titleConflict = collectedReleaseConflict(title, embeddedTitle);
         if (titleConflict) return reject(titleConflict, "edition");
       }
+      if (candidate.path) {
+        const memberLeaf = replaceFormatBrackets(
+          stripExt(leafSegment(candidate.path)),
+        );
+        const memberVolumeConflict = collectedVolumeConflict(
+          title,
+          memberLeaf,
+        );
+        if (memberVolumeConflict)
+          return reject(memberVolumeConflict, "edition");
+        const memberStoryConflict = collectedReleaseConflict(
+          title,
+          memberLeaf,
+        );
+        if (memberStoryConflict)
+          return reject(memberStoryConflict, "edition");
+      }
       const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
@@ -1885,6 +1905,17 @@ export async function inspectComicContent(
         if (pathConflict)
           return reject(pathConflict, "single");
       } else {
+        if (options.releaseName) {
+          const releaseYear = statedYearEvidence(
+            title,
+            [options.releaseName],
+            options.releaseName,
+            info,
+            wanted[0]!,
+          );
+          if (releaseYear.score === 0)
+            return reject("wrong issue", "single");
+        }
         if (info) {
           const rank = issueCandidateRank(title, "", wanted[0]!, info);
           if (rank.yearScore === 0) return reject("wrong issue", "single");
@@ -1992,7 +2023,19 @@ export async function inspectComicContent(
           if (wanted.length > 1 && declaredRange[1] === declaredRange[0])
             return reject("missing volume 2", "edition");
         }
-        if (declaredSingle !== undefined && wanted.length > 1) {
+        const tpbRelease =
+          !!options.releaseName &&
+          /\b(?:tpb|trade\s*paperbacks?)\b/i.test(options.releaseName);
+        const tpbVol1Coverage =
+          tpbRelease &&
+          declaredSingle === 1 &&
+          candidate.pages >=
+            COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE * wanted.length;
+        if (
+          declaredSingle !== undefined &&
+          wanted.length > 1 &&
+          !tpbVol1Coverage
+        ) {
           const missing = wanted
             .slice(1)
             .slice(0, 20)
