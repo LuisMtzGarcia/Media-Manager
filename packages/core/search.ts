@@ -84,6 +84,22 @@ export interface Transport {
   transfer(job: Job, active: () => Promise<boolean>): Promise<"pending" | "bound">;
   stop(job: Job): Promise<void>;
 }
+export function shouldReplacePlannedStep(
+  step:
+    | { request: string; key: string; state: string; revision: number | string }
+    | undefined,
+  request: string,
+  key: string,
+  revision: number,
+): boolean {
+  return (
+    !!step &&
+    step.state === "planned" &&
+    step.request === request &&
+    (step.key !== key || Number(step.revision) !== revision)
+  );
+}
+
 export class Searches {
   constructor(
     readonly state: State,
@@ -636,9 +652,19 @@ export class Searches {
       if (!result.rowCount) return;
       const asset = result.rows[0].id;
       const step = (
-        await db.query("select state from acquisition_steps where asset=$1 for update", [asset])
-      ).rows[0];
+        await db.query(
+          "select state,error,request,key,revision from acquisition_steps where asset=$1 for update",
+          [asset],
+        )
+      ).rows[0] as
+        | { request: string; key: string; state: string; revision: number | string }
+        | undefined;
       if (step && isStagingState(step.state)) return;
+      if (shouldReplacePlannedStep(step, s.request, option.key, Number(s.revision)))
+        await db.query(
+          "update acquisition_steps set key=$3,revision=$4,state='planned',failures=0,changed=now(),progress_at=now(),progress=0,error=null where asset=$1 and request=$2",
+          [asset, s.request, option.key, s.revision],
+        );
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
         const busy = await db.query(
