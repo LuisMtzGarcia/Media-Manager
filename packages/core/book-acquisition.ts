@@ -28,6 +28,7 @@ import {
   matchSeriesPrefix,
   nyaaMixedPack,
   packChapters,
+  cutSubtitleText,
   parseMangaFile,
   specialChapterMarker,
   untagTitleName,
@@ -387,10 +388,12 @@ const MANGA_NON_SINGLE =
 
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (specialChapterMarker(rest)) return false;
-  if (/\bv\d+\b/i.test(rest)) return false;
-  if (isMultiUnitTail(rest, allowedYear) || MANGA_CHAPTER_MARKER.test(rest)) return false;
-  const stripped = rest
+  const metadataRest = cutSubtitleText(rest);
+  if (specialChapterMarker(metadataRest)) return false;
+  if (/\bv\d+\b/i.test(metadataRest)) return false;
+  if (isMultiUnitTail(metadataRest, allowedYear) || MANGA_CHAPTER_MARKER.test(metadataRest))
+    return false;
+  const stripped = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ");
   return !/\d/.test(stripped);

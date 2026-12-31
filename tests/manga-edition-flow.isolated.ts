@@ -2381,6 +2381,24 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Español_Scan/Kagurabachi 121 (2026) (Digital).cbz",
     "Kagurabachi c121 (2026) [Spanish_Scan].cbz",
     "Omake/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variant/Kagurabachi 121 (2026) (Digital).cbz",
+    "Variants/Kagurabachi 121 (2026) (Digital).cbz",
+    "Tome 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Omnibus/Kagurabachi 121 (2026) (Digital).cbz",
+    "SpanishScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "EspanolScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrenchScan/Kagurabachi 121 (2026) (Digital).cbz",
+    "Non_English/Kagurabachi 121 (2026) (Digital).cbz",
+    "FrTome01/Kagurabachi 121 (2026) (Digital).cbz",
+    "DeBand01/Kagurabachi 121 (2026) (Digital).cbz",
+    ".JpVol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) Non_English.cbz",
+    "Kagurabachi 121 (2026) - Spanish.cbz",
+    "Kagurabachi 121 (2026) - Español Scan.cbz",
+    "Kagurabachi 121 (2026) [Farsi].cbz",
+    "Kagurabachi 121 (2026) [Mandarin].cbz",
+    "Kagurabachi 121 (2026) [Cantonese].cbz",
+    "Kagurabachi 121 (2026) [Tiếng Việt].cbz",
     "Kagurabachi 121 (2026) [Non_English].cbz",
     "Kagurabachi 121 (2026) [Francês].cbz",
     "Kagurabachi 121 (2026) [Espanhol].cbz",
@@ -2425,9 +2443,21 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[Francês] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Espanhol] Whole Ledger Master Edition v01-v03 (Complete)",
     "[LATAM] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Farsi] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Mandarin] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Cantonese] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
     "Jp.Vol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "Omake/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Non_English/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Variant/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Tome 1/Whole Ledger Master Edition v01-v03 (Complete)",
+    "Omnibus/Whole Ledger Master Edition v01-v03 (Complete)",
+    "SpanishScan/Whole Ledger Master Edition v01-v03 (Complete)",
+    "FrTome01/Whole Ledger Master Edition v01-v03 (Complete)",
+    "DeBand01/Whole Ledger Master Edition v01-v03 (Complete)",
+    ".JpVol.01/Whole Ledger Master Edition v01-v03 (Complete)",
     "Whole Ledger Master Edition v01-v03 (Complete) (AR)",
     "Whole Ledger Master Edition v01-v03 (Complete) (Italiana)",
     "Whole Ledger Master Edition v01-v03 (Complete) (Deutsche)",
@@ -2485,6 +2515,7 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "It 121 (2026) (Digital) (Rillant).cbz",
     "It c121 (2026) (Digital) (Rillant).cbz",
     "It v01 (2023) (Digital) (Rillant).cbz",
+    "[Rillant] It 121 (2026) (Digital).cbz",
     "Oshi no Ko 121 (2026) - It Ends Here.cbz",
     "Raw Hero 121 (2026) - It Ends Here.cbz",
     "Kagurabachi 121 (2026) [UK].cbz",
@@ -2500,6 +2531,17 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "KAGURABACHI 121 (2026) - NO WAY BACK.cbz",
     "KAGURABACHI 121 (2026) - TO THE TOP.cbz",
     "KAGURABACHI 121 (2026) - AS IT WAS.cbz",
+    "Kagurabachi 121 (2026) - Part of Me.cbz",
+    "Kagurabachi 121 (2026) - Book of Days.cbz",
+    "Kagurabachi 121 (2026) - Special Delivery.cbz",
+    "Kagurabachi 121 (2026) - Pilot Light.cbz",
+    "Kagurabachi 121 (2026) - Extra Credit.cbz",
+    "Kagurabachi_121_(2026)_-_The_Sun.cbz",
+    "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
+    "Kagurabachi 121 (2026) -The Sun.cbz",
+    "Kagurabachi 121 (2026): The Sun.cbz",
+    "Kagurabachi 121 (2026): No Way Back.cbz",
+    "Kagurabachi 121 (2026): Nail Polish.cbz",
     "Raw Hero [Full]",
     "Raw Hero [Full] v01-v03 (Complete)",
     "Raw Hero Complete Edition",
@@ -2926,6 +2968,73 @@ test("isolated underscore merged-prefix and special pack files never auto-start"
     id: 9790 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (41 + index) + " 2026",
     hash: String(index + 81).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated residual folder special and subtitle pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:residual-folder-special-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Variant/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "SpanishScan/Kagurabachi 121 (2026) (Digital).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Spanish.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Digital) (Book_1).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Bonus1).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Farsi].cbz (7.1 MiB)",
+  ];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9810 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (45 + index) + " 2026",
+    hash: String(index + 91).padStart(2, "0").repeat(20),
     seeds: 5,
     files: [file],
   }));

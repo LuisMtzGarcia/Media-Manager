@@ -4,6 +4,7 @@ import { html, rss } from "./listings";
 import type { Hit } from "./selection";
 import type { Title } from "./catalog";
 import {
+  cutSubtitleText,
   isMultiUnitTail,
   matchSeriesPrefix,
   normalizeListing,
@@ -21,9 +22,10 @@ const NON_SINGLE =
 
 function singleChapterTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (specialChapterMarker(rest)) return false;
-  if (isMultiUnitTail(rest, allowedYear) || CHAPTER.test(rest)) return false;
-  const cleaned = rest
+  const metadataRest = cutSubtitleText(rest);
+  if (specialChapterMarker(metadataRest)) return false;
+  if (isMultiUnitTail(metadataRest, allowedYear) || CHAPTER.test(metadataRest)) return false;
+  const cleaned = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
     .replace(/\bv\d+\b/gi, " ")
     .replace(/\b(?:19|20)\d{2}\b/g, " ");
@@ -126,7 +128,7 @@ export function parseNyaaPage(body: string): Hit[] {
 export function nyaaUnit(raw: string, title: Title): number | undefined {
   const full = normalizeListing(raw);
   if (!full || wrongLanguage(full, title) || NON_SINGLE.test(full)) return;
-  const name = stripLeadingTags(raw);
+  const name = stripLeadingTags(raw).replace(/_/g, " ");
   if (!name) return;
   const explicit = CHAPTER.exec(name);
   if (explicit && explicit.index !== undefined) {

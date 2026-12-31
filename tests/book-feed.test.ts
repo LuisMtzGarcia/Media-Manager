@@ -82,6 +82,10 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     ["Kagurabachi (2023) 121", 121],
     ["Kagurabachi - Chapter 121 [English]", 121],
     ["Kagurabachi c121 [English]", 121],
+    ["Kagurabachi_121_(2026)_-_The_Sun", 121],
+    ["Kagurabachi 121 (2026) -The Sun", 121],
+    ["Kagurabachi 121 (2026) - Part of Me", 121],
+    ["Kagurabachi 121 (2026): The Sun", 121],
   ] as const)
     assert.equal(nyaaUnit(name, kagurabachi), unit, name);
   for (const name of [
@@ -104,6 +108,17 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     "Kagurabachi 121 (2026) (Digital) (Art Book)",
     "Kagurabachi 121 (2026) (Digital) (Pilot)",
     "Kagurabachi 121 (2026) (Digital) (Book 1)",
+    "Kagurabachi 121 (2026) (Digital) (Book_1)",
+    "Kagurabachi 121 (2026) (Digital) (Omake_1)",
+    "Kagurabachi 121 (2026) (Digital) (SP_1)",
+    "Kagurabachi 121 (2026) (Digital) (Tome_1)",
+    "Kagurabachi 121 (2026) (Digital) (Art_Book_1)",
+    "Kagurabachi 121 (2026) (Digital) (Bonus1)",
+    "Kagurabachi 121 (2026) (Digital) (SP1)",
+    "Kagurabachi 121 (2026) (Digital) (Spin_Off1)",
+    "Kagurabachi 121 (2026) (Digital) (Parte Uno)",
+    "Kagurabachi 121 (2026) (Digital) (Split)",
+    "Kagurabachi 121 (2026) - Spanish",
     "Kagurabachi v01",
     "Kagurabachi v08-09",
     "Kagurabachi v01-07,066-120",

@@ -23,7 +23,7 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "turkish turco turca turcos turcas turk turkiye " +
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
-    "espanhol espanhola latam " +
+    "espanhol espanhola latam farsi mandarin cantonese tieng viet " +
     "malayalam kannada marathi punjabi panjabi gujarati bengali tamil telugu urdu nepali sinhala odia oriya assamese sanskrit konkani maithili dogri manipuri bodo santali kashmiri sindhi " +
     "dutch nederlands neerlandes neerlandesa holandes holandesa " +
     "swedish svenska norwegian norsk danish dansk finnish suomi icelandic " +
@@ -140,8 +140,21 @@ const WORD_TOKEN = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
 const ALLOWED_ENGLISH_METADATA = new Set(["en", "eng", "us", "gb", "uk", "au", "nz", "ie"]);
 const IGNORED_METADATA_CODES = new Set(["ch", "gn"]);
 const SPECIAL_PATH_RE =
-  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|pt|pts|book|books|tomo|tomes|tankobon)(?=$|[\s._-]|\d)/i;
-const VOLUME_SUFFIX_RE = /^(?:v|vol|volume|tomo|tomos|book|books|ch|chapter|issue|tankobon)$/i;
+  /^(?:omake|omakes|bonus|bonuses|extras?|specials?|sp|variants?|omnibuses?|omnibus|splits?|side[\s._-]*stor(?:y|ies)|spin[\s._-]*offs?|prologue|prologues|epilogue|epilogues|interlude|interludes|afterword|afterwords|gaiden|gaidens|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|pilots?|part|parts|partes?|pt|pts|book|books|tomo|tomos?|tomes?|tankobon)(?=$|[\s._-]|\d)/i;
+const VOLUME_SUFFIX_RE =
+  /^(?:(?:v|vol|volume|tomos?|tomes?|book|books|ch|chapter|issue|tankobon|band|bands)|scan(?:s|lation)?|raws?|translations?|translated|subs?|edition|version|release|manga|comics?)$/i;
+const METADATA_SUBTITLE_WORDS = new Set([
+  "scan", "scans", "scanlation", "scanlations", "raw", "raws", "translation",
+  "translations", "translated", "sub", "subs", "subtitle", "subtitles",
+  "edition", "version", "release", "manga", "comic", "comics", "digital",
+  "web", "webrip", "rip", "quality", "vol", "volume", "chapter", "ch",
+  "book", "books", "tome", "tomes", "tomo", "tomos", "tankobon", "part",
+  "parts", "pt", "pts",
+]);
+function nonEnglishPhrase(value: string) {
+  const spaced = foldMetadata(value).replace(/[_./\\-]+/g, " ");
+  return /\b(?:non[\s._-]?english|multi(?:[\s._-]?language)?)\b/i.test(spaced);
+}
 function languageMetadataToken(value: string) {
   const lower = foldMetadata(value);
   if (ALLOWED_ENGLISH_METADATA.has(lower) || IGNORED_METADATA_CODES.has(lower)) return false;
@@ -164,11 +177,12 @@ function pathPrefixTag(segment: string, title?: LanguageTitle) {
   const phrases = titlePhrases(title).map(normalize).filter(Boolean);
   if (phrases.some((phrase) => segmentKey.startsWith(phrase))) return false;
   const folded = foldMetadata(trimmed);
+  if (nonEnglishPhrase(trimmed)) return true;
   const spaced = folded.replace(/[_./\\-]+/g, " ").trim();
   if (SPECIAL_PATH_RE.test(spaced)) return true;
-  const firstMatch = folded.match(/^[\p{L}]+/u);
+  const firstMatch = folded.match(/^[^\p{L}]*([\p{L}]+)/u);
   if (!firstMatch) return false;
-  const firstWord = firstMatch[0];
+  const firstWord = firstMatch[1] ?? "";
   if (firstWord === "raw" || firstWord === "raws")
     return !segmentKey.startsWith("rawhero");
   if (isMetadataToken(firstWord)) return true;
@@ -247,8 +261,7 @@ function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
-    const spaced = foldMetadata(content).replace(/[_./\\-]+/g, " ");
-    if (/\b(?:non[\s._-]?english|multi(?:[\s._-]?language)?)\b/i.test(spaced)) return true;
+    if (nonEnglishPhrase(content)) return true;
     if (hasWrongScript(content, title)) return true;
     if (TAG_REGION.test(content)) return true;
     const words = content.match(WORD_TOKEN) ?? [];
@@ -298,12 +311,6 @@ function isTitleWord(
     const wordsInPhrase = phraseWords(phrase);
     if (!wordsInPhrase.length) continue;
     for (let start = 0; start + wordsInPhrase.length <= words.length; start++) {
-      if (
-        wordsInPhrase.length === 1 &&
-        wordsInPhrase[0] === "it" &&
-        start !== 0
-      )
-        continue;
       if (
         wordsInPhrase.every((word, offset) => words[start + offset] === word) &&
         index >= start &&
@@ -415,10 +422,38 @@ export function untagTitleName(title: Title, value: string) {
   return rest ? content + " " + rest : content;
 }
 
-function subtitleStartIndex(value: string) {
-  for (const match of value.matchAll(/\s[-–—]\s|[–—]|\.{2,}|…/g)) {
+export function cutSubtitleText(text: string) {
+  for (const match of text.matchAll(/[-–—]|\.{2,}|…|:/g)) {
     const index = match.index ?? 0;
-    if (/\d/.test(value.slice(0, index))) return index;
+    const separator = match[0];
+    const before = text[index - 1] ?? "";
+    if (separator === "-" && /[\p{L}\p{N}]/u.test(before)) continue;
+    const after = text
+      .slice(index + separator.length)
+      .replace(/^[\s_.\-:]+/u, "");
+    if (!/^\p{L}/u.test(after)) continue;
+    return text.slice(0, index);
+  }
+  return text;
+}
+function subtitleStartIndex(value: string) {
+  for (const match of value.matchAll(/[-–—]|\.{2,}|…|:/g)) {
+    const index = match.index ?? 0;
+    const prefix = value.slice(0, index);
+    if (!/\d/.test(prefix)) continue;
+    const separator = match[0];
+    const before = prefix.at(-1) ?? "";
+    if (
+      separator === "-" &&
+      /\p{L}/u.test(before) &&
+      !/[\s_]/.test(before)
+    )
+      continue;
+    const after = value
+      .slice(index + separator.length)
+      .replace(/^[\s_.\-:]+/u, "");
+    if (!/^\p{L}/u.test(after)) continue;
+    return index;
   }
   return Infinity;
 }
@@ -426,8 +461,25 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
   if (hasWrongScript(value, title)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
   if (tagHasWrongLanguage(stripped, title)) return true;
-  const tokens = languageTokens(stripped);
   const subtitleStart = subtitleStartIndex(stripped);
+  const metadataText = stripped.slice(0, Number.isFinite(subtitleStart) ? subtitleStart : undefined);
+  if (nonEnglishPhrase(metadataText)) return true;
+  const tokens = languageTokens(stripped);
+  if (Number.isFinite(subtitleStart)) {
+    const subtitleTokens = tokens.filter(
+      (token) => !token.insideTag && token.start >= subtitleStart,
+    );
+    if (
+      subtitleTokens.some((token) => isMetadataToken(token.raw)) &&
+      subtitleTokens.every(
+        (token) =>
+          isMetadataToken(token.raw) ||
+          METADATA_SUBTITLE_WORDS.has(token.lower) ||
+          /^\d+(?:\.\d+)?p?$/i.test(token.lower),
+      )
+    )
+      return true;
+  }
   for (let index = 0; index < tokens.length; index++) {
     const current = tokens[index];
     if (current.insideTag) continue;
@@ -742,15 +794,17 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
 }
 
 export function specialChapterMarker(text: string) {
-  if (/\b(?:part|parts|pt|pts)(?=[\s._-]|\d|$)/i.test(text)) return true;
+  const spaced = cutSubtitleText(text.replace(/_/g, " "));
+  if (/\b(?:part|parts|partes?|pt|pts)(?=$|[\s._)\]}>,;:-]|\d)/i.test(spaced))
+    return true;
   if (
-    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibus|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomes?|tankobon)\b/i.test(
-      text,
+    /\b(?:sp|omakes?|bonus(?:es)?|extras?|specials?|variants?|omnibuses?|omnibus|splits?|spin[\s._-]*offs?|side[\s._-]*stor(?:y|ies)|prologues?|epilogues?|interludes?|afterwords?|gaidens?|one[\s._-]*shots?|art[\s._-]*books?|databooks?|fanbooks?|illustrations?|pilots?|books?|tomos?|tomes?|tankobon)(?=$|[\s._)\]}>,;:-]|\d)/i.test(
+      spaced,
     )
   )
     return true;
-  if (/\b(?:chapters?|chaps?|ch|c)\.?\s*#?\s*\d/i.test(text)) return true;
-  if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(text)) return true;
+  if (/\b(?:chapters?|chaps?|ch|c)\.?\s*#?\s*\d/i.test(spaced)) return true;
+  if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(spaced)) return true;
   return false;
 }
 function unsupportedChapterTail(tokens: readonly string[]) {
@@ -760,12 +814,15 @@ function unsupportedChapterTail(tokens: readonly string[]) {
     )
     .filter(Boolean);
   if (!cleaned.length) return false;
-  const text = cleaned.join(" ");
-  if (specialChapterMarker(text)) return true;
-  return cleaned.some(
-    (token) =>
-      /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
-  );
+  const metadataText = cutSubtitleText(cleaned.join(" "));
+  if (specialChapterMarker(metadataText)) return true;
+  return metadataText
+    .split(/\s+/)
+    .filter(Boolean)
+    .some(
+      (token) =>
+        /^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token),
+    );
 }
 
 // Parse an exact individual manga archive path. Only one exact series label,
