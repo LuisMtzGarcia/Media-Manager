@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { State } from "../packages/core/state";
-import {
-  consume,
-  deliverReplies,
-  type Messenger,
-  type Update,
-} from "../packages/core/telegram";
+import { consume, deliverReplies, listen, type Messenger, type Update } from "../packages/core/telegram";
 
 const message = (update_id: number, actor: number, text: string): Update => ({
   update_id,
@@ -21,6 +16,9 @@ async function withSchema<T>(fn: (state: State) => Promise<T>): Promise<T> {
     await parent.pool.query("create schema " + schema);
     state = new State(schema);
     await state.migrate();
+    // Migration retires generated demo titles; this fixture needs the
+    // "Signal Harbor" demo offerable so a synthetic request can confirm.
+    await state.pool.query("update titles set data=data-'retired' where id='demo'");
     return await fn(state);
   } finally {
     try {
@@ -56,11 +54,7 @@ function fakeBot(
 
 test("permanent send failure for one actor never blocks another and reaches terminal failure", async () => {
   await withSchema(async (state) => {
-    const updates = [
-      message(1, 42, "status"),
-      message(2, 43, "status"),
-      message(3, 44, "status"),
-    ];
+    const updates = [message(1, 42, "status"), message(2, 43, "status"), message(3, 44, "status")];
     const { bot, sends } = fakeBot(updates, { fail: (actor) => actor === "telegram:42" });
     await consume(state, bot, new Set(["42", "43"]));
 
@@ -70,8 +64,7 @@ test("permanent send failure for one actor never blocks another and reaches term
       ["telegram:43"],
     );
     assert.equal(
-      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
-        .pointer,
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0].pointer,
       "4",
     );
     let row = (
@@ -137,13 +130,12 @@ test("crash after action commit but before reply persistence loses no request an
 
     // Offer was acknowledged, but the confirmed request's reply/offset did not commit.
     assert.equal(
-      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
-        .pointer,
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0].pointer,
       "2",
     );
     assert.equal(
-      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'"))
-        .rows[0].n,
+      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'")).rows[0]
+        .n,
       1,
     );
     assert.equal((await state.pool.query("select count(*)::int n from telegram_outbox")).rows[0].n, 1);
@@ -152,18 +144,17 @@ test("crash after action commit but before reply persistence loses no request an
     // Replaying the unacknowledged update reuses the cached action and delivers both replies once.
     await consume(state, bot, new Set(["42"]));
     assert.equal(
-      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
-        .pointer,
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0].pointer,
       "3",
     );
     assert.equal(
-      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'"))
-        .rows[0].n,
+      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'")).rows[0]
+        .n,
       1,
     );
     assert.equal(
-      (await state.pool.query("select count(*)::int n from telegram_outbox where state='sent'"))
-        .rows[0].n,
+      (await state.pool.query("select count(*)::int n from telegram_outbox where state='sent'")).rows[0]
+        .n,
       2,
     );
     assert.deepEqual(
@@ -172,6 +163,51 @@ test("crash after action commit but before reply persistence loses no request an
     );
     assert.match(sends[0].body, /Signal Harbor/);
     assert.match(sends[1].body, /Request /);
+  });
+});
+
+test("listen starts, consumes one update, and shuts down cleanly on SIGINT so it can restart", async () => {
+  await withSchema(async (state) => {
+    const sends: { actor: string; body: string }[] = [];
+    let release!: () => void;
+    const blocked = new Promise<void>((r) => (release = r));
+    // poll is entered only after the listener holds the advisory lock and has
+    // registered its SIGINT/SIGTERM handlers, so awaiting this is a
+    // deterministic startup barrier (no fixed sleeps).
+    let markPolled!: () => void;
+    let polled = new Promise<void>((r) => (markPolled = r));
+    const bot: Messenger & { allowed: Set<string>; identify: () => Promise<string> } = {
+      allowed: new Set(["42"]),
+      async identify() {
+        return "syntheticbot";
+      },
+      async poll() {
+        markPolled();
+        await blocked;
+        return [message(1, 42, "status")];
+      },
+      async send(actor, body) {
+        sends.push({ actor, body });
+      },
+    };
+    process.env.TELEGRAM_TOKEN = "synthetic";
+    try {
+      const first = listen(state, bot as never);
+      await polled;
+      process.emit("SIGINT");
+      release();
+      await first;
+      assert.equal(sends.length, 1);
+      assert.equal(sends[0].body, "No requests yet.");
+      // Advisory lock released: a second listener can start and stop.
+      polled = new Promise<void>((r) => (markPolled = r));
+      const second = listen(state, bot as never);
+      await polled;
+      process.emit("SIGINT");
+      await second;
+    } finally {
+      delete process.env.TELEGRAM_TOKEN;
+    }
   });
 });
 
@@ -192,28 +228,22 @@ test("duplicate update delivery is idempotent and replies never leak across chat
     await consume(state, bot, ids);
 
     assert.equal(
-      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0]
-        .pointer,
+      (await state.pool.query("select pointer from offsets where channel='telegram'")).rows[0].pointer,
       "24",
     );
     assert.equal(
-      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'"))
-        .rows[0].n,
+      (await state.pool.query("select count(*)::int n from requests where actor='telegram:42'")).rows[0]
+        .n,
       1,
     );
     assert.equal((await state.pool.query("select count(*)::int n from telegram_outbox")).rows[0].n, 3);
-    assert.deepEqual(
-      sends.map((s) => s.actor).sort(),
-      ["telegram:42", "telegram:42", "telegram:43"],
-    );
+    assert.deepEqual(sends.map((s) => s.actor).sort(), ["telegram:42", "telegram:42", "telegram:43"]);
     const to43 = sends.filter((s) => s.actor === "telegram:43");
     assert.equal(to43.length, 1);
     assert.equal(to43[0].body, "No requests yet.");
     assert.ok(sends.every((s) => s.actor !== "telegram:44"));
     assert.ok(
-      sends
-        .filter((s) => s.actor === "telegram:42")
-        .every((s) => !s.body.includes("No requests yet.")),
+      sends.filter((s) => s.actor === "telegram:42").every((s) => !s.body.includes("No requests yet.")),
     );
   });
 });
