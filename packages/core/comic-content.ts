@@ -2501,7 +2501,7 @@ export async function inspectComicContent(
         pool = pool.filter((item) => item.yearScore === bestYear);
         if (new Set(pool.map((item) => item.key)).size > 1)
           return reject("ambiguous series for issue " + unit, "issues");
-        if (pool.length > 1 && bestYear < 2) {
+        if (pool.length > 1) {
           const nonVariants = pool.filter(
             (item) => !isVariantCoverName(item.entry.path),
           );
@@ -2515,7 +2515,7 @@ export async function inspectComicContent(
                 }),
               )[0]!,
             ];
-          } else {
+          } else if (bestYear < 2) {
             return reject("ambiguous issue copy for issue " + unit, "issues");
           }
         }

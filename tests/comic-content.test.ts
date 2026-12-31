@@ -4676,14 +4676,35 @@ test("variant cover duplicate does not make issue copy ambiguous", async () => {
     aliases: [],
     finished: true,
   };
-  const report = await inspectComicContent(
-    pack({
+  const variantCases: Array<Record<string, Buffer>> = [
+    {
       "Batman #1.cbz": zip(pages("a", 4)),
       "Batman #1 (Cover B).cbz": zip(pages("b", 4)),
+    },
+    {
+      "Batman #1 (2016).cbz": zip(pages("a", 4)),
+      "Batman #1 (2016) (Cover B).cbz": zip(pages("b", 4)),
+    },
+    {
+      "Batman #1 (2016) (Cover A).cbz": zip(pages("a", 4)),
+      "Batman #1 (2016) (Cover B).cbz": zip(pages("b", 4)),
+    },
+  ];
+  for (const members of variantCases) {
+    const report = await inspectComicContent(pack(members), batman, {
+      units: [1],
+    });
+    assert.equal(report.ok, true, report.reason);
+    assert.deepEqual(report.issues, [1]);
+  }
+  const plainDuplicates = await inspectComicContent(
+    pack({
+      "Batman #1 (2016).cbz": zip(pages("a", 4)),
+      "Batman #1 (2016) duplicate.cbz": zip(pages("b", 4)),
     }),
     batman,
     { units: [1] },
   );
-  assert.equal(report.ok, true, report.reason);
-  assert.deepEqual(report.issues, [1]);
+  assert.equal(plainDuplicates.ok, false);
+  assert.match(plainDuplicates.reason ?? "", /ambiguous/);
 });
