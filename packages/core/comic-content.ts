@@ -592,11 +592,12 @@ function parseIssueFromText(name: string): number | undefined {
   }
   // A malformed volume marker must not fall through to trailing issue parsing.
   if (hasVolumeToken(text)) return undefined;
-  // Trailing or standalone short number, excluding years, release years and
+  // Trailing or standalone number, excluding years, release years and
   // "of N" total-count tags.
-  const candidates = [...masked.matchAll(/(?<![\p{L}\p{N}])(\d{1,3})(?![\p{L}\p{N}])/gu)]
+  const candidates = [...masked.matchAll(/(?<![\p{L}\p{N}])(\d{1,4})(?![\p{L}\p{N}])/gu)]
     .map((match) => ({ value: Number(match[1]), index: match.index ?? 0 }))
-    .filter((entry) => entry.value > 0 && entry.value <= 999)
+    .filter((entry) => entry.value > 0 && entry.value <= 9999)
+    .filter((entry) => entry.value < 1900 || entry.value > 2099)
     .filter(
       (entry) =>
         !/\bof\s*#?$/i.test(masked.slice(0, entry.index)),
@@ -799,6 +800,8 @@ const SPECIAL_ISSUE_RE =
   /\b(?:annuals?|specials?|one[-\s]?shots?|holiday\s+specials?|giant[-\s]?size)\b/i;
 const CHAPTER_ORDINAL_RE =
   /\b(?:chapter|ch|part|pt|episode|ep)\.?\s+(?:\d+|[a-z]+)\b/i;
+const PURE_CHAPTER_ORDINAL_RE =
+  /^\s*(?:chapter|ch|part|pt|episode|ep)\.?\s+(?:\d+|[a-z]+)\s*$/i;
 
 function segmentHasSpecialIssue(title: Title, segment: string) {
   const leaf = stripExt(segment);
@@ -1045,11 +1048,26 @@ function statedYearEvidence(
     ?.[1];
   if (seriesYear !== undefined && Number(seriesYear) !== title.year)
     return { score: 0, stated: true };
+  const matchedSeriesYear = seriesYear !== undefined;
+  let matchedTitleYear = matchedSeriesYear;
   const years = new Set<number>();
   const ranges: [number, number][] = [];
-  for (const segment of segments) {
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index]!;
     for (const range of bracketYearRanges(segment)) ranges.push(range);
-    for (const value of bracketYearValues(segment)) years.add(value);
+    let skipSeriesYear = index === segments.length - 1 && matchedSeriesYear;
+    const isParent = index < segments.length - 1;
+    for (const value of bracketYearValues(segment)) {
+      if (skipSeriesYear && value === title.year) {
+        skipSeriesYear = false;
+        continue;
+      }
+      if (isParent && value === title.year) {
+        matchedTitleYear = true;
+        continue;
+      }
+      years.add(value);
+    }
   }
   for (const value of bareYearValues(remainderText)) years.add(value);
   // All stated years (filename, ComicInfo Year and Volume) must agree.
@@ -1063,7 +1081,10 @@ function statedYearEvidence(
   const acceptableYear = (year: number) =>
     acceptableYearForTitle(title, year, issueNumber);
   if (!ranges.length) {
-    if (!years.size) return { score: 1, stated: false };
+    if (!years.size) {
+      if (matchedTitleYear) return { score: 2, stated: true };
+      return { score: 1, stated: false };
+    }
     if (years.size === 1 && [...years].every(acceptableYear))
       return { score: years.has(title.year) ? 2 : 1, stated: true };
     return { score: 0, stated: true };
@@ -1087,6 +1108,7 @@ function statedYearEvidence(
     return { score: 0, stated: true };
   const exact =
     years.has(title.year) ||
+    matchedTitleYear ||
     ranges.some(([start, end]) => title.year >= start && title.year <= end);
   return { score: exact ? 2 : 1, stated: true };
 }
@@ -1144,7 +1166,12 @@ function pageNameConflict(
     const year = [...pageYears][0]!;
     if (!acceptableYearForTitle(title, year, issueNumber))
       return "wrong issue" as const;
-    if (pathYears.size && !pathYears.has(year)) return "wrong issue" as const;
+    if (
+      pathYears.size &&
+      !pathYears.has(year) &&
+      !acceptableYearForTitle(title, year, issueNumber)
+    )
+      return "wrong issue" as const;
   }
   return undefined;
 }
@@ -1222,8 +1249,12 @@ function editionSeriesConflict(title: Title, candidate: Candidate, unit: number)
     isPlaceholderSeriesKey(rank.key)
   )
     return undefined;
+  const allowedKeys = isCollectedEditionTitle(title)
+    ? collectedSeriesKeys(title)
+    : titleSeriesKeys(title);
+  if (allowedKeys.includes(rank.key)) return undefined;
   const keyTokens = rank.key.split(" ");
-  for (const titleKey of titleSeriesKeys(title)) {
+  for (const titleKey of allowedKeys) {
     const titleTokens = titleKey.split(" ");
     if (!titleTokens.length || keyTokens.length < titleTokens.length) continue;
     if (!titleTokens.every((token, index) => keyTokens[index] === token))
@@ -1232,6 +1263,18 @@ function editionSeriesConflict(title: Title, candidate: Candidate, unit: number)
       return undefined;
   }
   return "different work" as const;
+}
+
+function editionPathYearConflict(title: Title, candidate: Candidate) {
+  if (!candidate.path) return undefined;
+  const years = new Set<number>();
+  for (const segment of candidate.path.split("/").filter(Boolean)) {
+    for (const year of bracketYearValues(segment)) years.add(year);
+    for (const year of bareYearValues(segment)) years.add(year);
+  }
+  if ([...years].some((year) => year < title.year))
+    return "wrong issue" as const;
+  return undefined;
 }
 
 function issuePathConflict(title: Title, candidate: Candidate, unit: number) {
@@ -1591,6 +1634,8 @@ export async function inspectComicContent(
     if (collectedTitle) {
       const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
       if (seriesConflict) return reject(seriesConflict, "edition");
+      const yearConflict = editionPathYearConflict(title, candidate);
+      if (yearConflict) return reject(yearConflict, "edition");
       if (candidate.path) {
         const leafVolume = leafVolumeNumber(candidate.path);
         const leafRange = leafVolumeRange(candidate.path);
@@ -1640,6 +1685,12 @@ export async function inspectComicContent(
           !wanted.includes(infoNumber))
       )
         return reject("wrong issue", "edition");
+      const pageIssues = pageIssueEvidence(title, candidate).issues;
+      if (
+        pageIssues.length &&
+        wanted.some((unit) => !pageIssues.includes(unit))
+      )
+        return reject("wrong issue", "issues");
       const missing = wanted.filter((unit) => unit < first || unit > last);
       if (missing.length) return reject("missing issues " + missing.join(", "), "issues");
       const span = last - first + 1;
@@ -1733,6 +1784,8 @@ export async function inspectComicContent(
     {
       const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
       if (seriesConflict) return reject(seriesConflict, "edition");
+      const yearConflict = editionPathYearConflict(title, candidate);
+      if (yearConflict) return reject(yearConflict, "edition");
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
@@ -2020,6 +2073,8 @@ export async function inspectComicContent(
       for (const entry of primary) {
         const unsupported = rejectUnsupported(entry.candidate, "edition");
         if (unsupported) return unsupported;
+        const yearConflict = editionPathYearConflict(title, entry.candidate);
+        if (yearConflict) return reject(yearConflict, "edition");
       }
       if (collectedTitle) {
         for (const entry of primary) {
@@ -2139,6 +2194,14 @@ export async function inspectComicContent(
           infoNumber > entry.last)
       )
         return reject("wrong issue", "edition");
+      const pageIssues = pageIssueEvidence(title, entry.candidate).issues;
+      if (
+        pageIssues.length &&
+        requiredIssues
+          .filter((unit) => unit >= entry.first && unit <= entry.last)
+          .some((unit) => !pageIssues.includes(unit))
+      )
+        return reject("wrong issue", "edition");
       const unsupported = rejectUnsupported(entry.candidate, "edition");
       if (unsupported) return unsupported;
     }
@@ -2216,6 +2279,8 @@ export async function inspectComicContent(
       const unsupported = rejectUnsupported(entry.candidate, "edition");
       if (unsupported) return unsupported;
       {
+        const yearConflict = editionPathYearConflict(title, entry.candidate);
+        if (yearConflict) return reject(yearConflict, "edition");
         const rank = issueCandidateRank(
           title,
           entry.candidate.path,
@@ -2302,8 +2367,22 @@ export async function inspectComicContent(
       if (
         CHAPTER_ORDINAL_RE.test(leaf) &&
         matchedSeriesPrefixEnd(title, leaf) < 0
-      )
-        return reject("different work", "issues");
+      ) {
+        const parentProof =
+          PURE_CHAPTER_ORDINAL_RE.test(leaf) &&
+          entry.candidate.path
+            .split("/")
+            .filter(Boolean)
+            .slice(0, -1)
+            .some((parent) => {
+              const key = seriesKey(replaceFormatBrackets(stripExt(parent)));
+              return (
+                titleSeriesKeys(title).includes(key) &&
+                statedYearEvidence(title, [parent], "", undefined).score > 0
+              );
+            });
+        if (!parentProof) return reject("different work", "issues");
+      }
     }
     const tiny = usable.find(
       (entry) => entry.candidate.pages < COMIC_CONTENT_MIN_ISSUE_PAGES,

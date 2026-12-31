@@ -3422,3 +3422,179 @@ test("annual parent folders are detected anywhere in the path", async () => {
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /wrong issue/);
 });
+
+test("nested chapter ordinals require a matching parent series folder", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const accepted = await inspectComicContent(
+    pack({
+      "Saga/Chapter One.cbz": zip(pages("a", 4)),
+      "Saga/Chapter Two.cbz": zip(pages("b", 4)),
+    }),
+    saga,
+    { units: [1, 2] },
+  );
+  assert.equal(accepted.ok, true, accepted.reason);
+  assert.deepEqual(accepted.issues, [1, 2]);
+  const wrongParent = await inspectComicContent(
+    pack({
+      "Nightwing/Chapter One.cbz": zip(pages("a", 4)),
+      "Nightwing/Chapter Two.cbz": zip(pages("b", 4)),
+    }),
+    saga,
+    { units: [1, 2] },
+  );
+  assert.equal(wrongParent.ok, false);
+  assert.match(wrongParent.reason ?? "", /different work/);
+});
+
+test("collected creator wording matches its exact series part", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-collected-wording",
+    name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 60; page++)
+    files[`Hawkeye (TPB)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const accepted = await inspectComicContent(zip(files), hawkeye, {
+    units: [1],
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  const wrong: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 60; page++)
+    wrong[`Avengers (TPB)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const rejected = await inspectComicContent(zip(wrong), hawkeye, {
+    units: [1],
+  });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason ?? "", /different work/);
+});
+
+test("edition and volume members with earlier years are refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const wanted = Array.from({ length: 12 }, (_, index) => index + 1);
+  const single = await inspectComicContent(
+    pack({ "Batman Vol. 1 (1990).cbz": zip(pages("p", 200)) }),
+    batman,
+    { units: wanted, releaseName: "Batman The Complete Collection (2017)" },
+  );
+  assert.equal(single.ok, false);
+  assert.match(single.reason ?? "", /wrong issue/);
+  const volumes = await inspectComicContent(
+    pack({
+      "Batman Vol. 1 (1990).cbz": zip(pages("a", 200)),
+      "Batman Vol. 2 (1991).cbz": zip(pages("b", 200)),
+    }),
+    batman,
+    { units: wanted, releaseName: "Batman Omnibus Collection" },
+  );
+  assert.equal(volumes.ok, false);
+  assert.match(volumes.reason ?? "", /wrong issue/);
+});
+
+test("declared range cannot claim an issue absent from page labels", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const pagesByName: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 40; page++)
+    pagesByName[`Batman 001-${String(page).padStart(2, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const report = await inspectComicContent(
+    pack({ "Batman #001-002 (2016).cbz": zip(pagesByName) }),
+    batman,
+    { units: [2] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});
+
+test("four-digit issue number is accepted", async () => {
+  const action: Title = {
+    id: "comic:action-comics-2016",
+    name: "Action Comics",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Action Comics 1000 (2018) (Digital) (Zone-Empire).cbz": zip(
+        pages("p", 4),
+      ),
+    }),
+    action,
+    { units: [1000] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("folder series year does not override valid inner issue cover drift", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman (2016)/Batman 025 (2018) (Digital) (Zone-Empire).cbz": zip(
+        pages("p", 4),
+      ),
+    }),
+    batman,
+    { units: [25] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("shortened collected title omitting creators matches series part", async () => {
+  const hawkeye: Title = {
+    id: "comic:hawkeye-collected-short",
+    name: "Hawkeye by Fraction & Aja \u2013 The Saga of Barton and Bishop (TPB)",
+    year: 2021,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Hawkeye - The Saga of Barton and Bishop (TPB) (2021).cbz": zip(
+        pages("p", 500),
+      ),
+    }),
+    hawkeye,
+    { units: Array.from({ length: 22 }, (_, index) => index + 1) },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
