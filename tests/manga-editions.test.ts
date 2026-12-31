@@ -471,6 +471,56 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
   }
 });
 
+test("fileChapter enforces matching year before chapter marker", () => {
+  const title: Title = {
+    id: "manga:kagura-year",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  for (const file of [
+    "Kagurabachi 2020 121.cbz",
+    "Kagurabachi (2025) 121.cbz",
+  ]) {
+    assert.equal(fileChapter(title, file), undefined, file);
+    assert.equal(parseMangaFile(title, file), undefined, file);
+    assert.equal(packChapters(title, [file]).size, 0, file);
+  }
+  for (const file of [
+    "Kagurabachi 2023 121.cbz",
+    "Kagurabachi 2026 121.cbz",
+  ]) {
+    assert.equal(fileChapter(title, file), 121, file);
+    const parsed = parseMangaFile(title, file);
+    assert.equal(parsed?.kind, "chapter", file);
+    assert.equal(parsed?.kind === "chapter" ? parsed.number : undefined, 121, file);
+    assert.equal(packChapters(title, [file]).get(121)?.[0], file, file);
+  }
+  const packName = "Kagurabachi v08-09 + 120-122 (2026) (Digital) (Rillant)";
+  const target: Target = { data: title, season: 1, units: [121] };
+  for (const [file, offered] of [
+    ["Kagurabachi 2020 121.cbz", false],
+    ["Kagurabachi 2026 121.cbz", true],
+  ] as const) {
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9919",
+      name: packName,
+      infoHash: "9".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file, "Kagurabachi v09.cbz"],
+      bytes: 2048,
+    };
+    const [verdict] = decide(target, [hit]);
+    const offer = bookOffer(target, hit, verdict);
+    assert.equal(!!offer, offered, file);
+    if (offer) assert.equal(offer.unit, 121, file);
+  }
+});
+
 test("mixed pack dash-separated scan-group chapter remains offerable", () => {
   const title: Title = {
     id: "manga:kagura-mixed-group",

@@ -34,6 +34,7 @@ import {
   stripLeadingTags,
   stripTrailingRevision,
   untagTitleName,
+  validMangaYear,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -417,7 +418,7 @@ function bareMangaChapter(target: Target, raw: string) {
     if (!prefix) continue;
     const series = matchSeriesPrefix(prefix, title);
     if (!series) continue;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     const digits = token[1].replace(/^0+(?=\d)/, "");
     if (MANGA_YEAR_NUMBER.test(digits)) continue;
     const unit = validUnit(digits);

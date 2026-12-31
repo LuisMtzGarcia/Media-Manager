@@ -114,6 +114,7 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     ["[TitanScans] Kagurabachi - Chapter 121 [English]", 121],
     ["Kagurabachi 121 (2026) (Digital) (Rillant) v2", 121],
     ["Kagurabachi 121 (2026) v2", 121],
+    ["Kagurabachi 2026 121", 121],
     ["Kagurabachi - Chap. 121 [English]", 121],
     ["Kagurabachi 121 (2026): The Sun", 121],
   ] as const)
@@ -271,6 +272,8 @@ test("Nyaa single chapter parser accepts bare chapter numbers and rejects ranges
     "Kagurabachi v01-07,066-120",
     "Kagurabachi Batch 121",
     "Kagurabachi Complete 121",
+    "Kagurabachi 2020 121",
+    "Kagurabachi (2025) 121",
     "Kagurabachi 121 [Spanish]",
     "Kagurabachi 121 [RAW]",
     "Kagurabachi (2020) 121",

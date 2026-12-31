@@ -931,6 +931,10 @@ export function bookFileParts(value: unknown) {
   return parts;
 }
 
+export function validMangaYear(year: number, titleYear: number) {
+  return year === titleYear || year === new Date().getFullYear();
+}
+
 // Extract only an exact standalone chapter file for this series. Ranges,
 // volumes, parts, variants, unrelated series and ambiguous names return
 // undefined rather than being inferred or guessed.
@@ -960,13 +964,17 @@ export function fileChapter(t: Title, file: string) {
         const value = tokens[markerIndex]
           .replace(/^[()[\]{}]+|[()[\]{}]+$/g, "")
           .replace(/[.,;:]+$/g, "");
+        if (/^\d{4}$/.test(value)) {
+          if (!validMangaYear(Number(value), t.year)) return undefined;
+          markerIndex++;
+          continue;
+        }
         if (
           !value ||
           /^[-\u2013\u2014:]+$/.test(value) ||
           /^(?:master|deluxe|omnibus|complete|full|edition|official|ver|version|by|digital|scan|scanlation)$/i.test(
             value,
-          ) ||
-          /^\d{4}$/.test(value)
+          )
         ) {
           markerIndex++;
           continue;
@@ -1045,7 +1053,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
       // Optional exact publication year token between series and marker.
       const year = tokens[index].match(/^\(?(\d{4})\)?$/);
       if (year) {
-        if (Number(year[1]) !== t.year) return;
+        if (!validMangaYear(Number(year[1]), t.year)) return;
         index++;
       }
       const rawFirst = tokens[index]?.replace(/^[(\[]+|[)\]]+$/g, "");
@@ -1267,7 +1275,7 @@ export function nyaaMixedPack(raw: string, title: Title) {
   if (!prefix) return false;
   const series = matchSeriesPrefix(prefix, title);
   if (!series) return false;
-  if (series.year !== undefined && series.year !== title.year) return false;
+  if (series.year !== undefined && !validMangaYear(series.year, title.year)) return false;
   const restRaw = name.slice(volume.index + volume[0].length);
   const rest = restRaw.replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
   const restWithoutParens = restRaw.replace(/\([^)]*\)/g, " ");

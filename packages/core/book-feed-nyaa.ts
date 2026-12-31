@@ -11,6 +11,7 @@ import {
   specialChapterMarker,
   stripLeadingTags,
   stripTrailingRevision,
+  validMangaYear,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -142,7 +143,7 @@ export function nyaaUnit(raw: string, title: Title): number | undefined {
       .trim();
     const series = matchSeriesPrefix(prefix, title);
     if (!series) return;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     const rest = name.slice(explicit.index + explicit[0].length);
     if (!singleChapterTail(rest, title.year)) return;
     return unit;
@@ -155,7 +156,7 @@ export function nyaaUnit(raw: string, title: Title): number | undefined {
       .trim();
     const series = matchSeriesPrefix(prefix, title);
     if (!series) continue;
-    if (series.year !== undefined && series.year !== title.year) return;
+    if (series.year !== undefined && !validMangaYear(series.year, title.year)) return;
     if (YEAR_NUMBER.test(token[1])) continue;
     const unit = validUnit(token[1]);
     if (unit === undefined) return;
