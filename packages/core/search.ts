@@ -83,8 +83,9 @@ export class Searches {
   // of `needs_source`: every distinct requested unit must have a verified-ready
   // asset (state='available' with a hash-matching `sources` row, or a
   // state='available' `covered_by` child whose available parent has
-  // hash-matching `sources` evidence), the search must still be enabled and
-  // unexpired, and no active acquisition/post-transfer work may remain.
+  // hash-matching `sources` evidence), the search must still be unexpired,
+  // and no active acquisition/post-transfer work may remain. Discovery-only
+  // (enabled=false) requests reconcile too so they never stick in processing.
   // Terminal `bound`/failed/stopped steps do not block: their asset must still
   // independently pass verification. Only candidate search rows are locked
   // (SKIP LOCKED) so reconcile never waits on assets or inverts the
@@ -101,7 +102,7 @@ export class Searches {
       const rows = (
         await db.query(
           `select s.request from searches s join requests r on r.id=s.request
-           where s.phase='processing' and s.enabled and s.due<=now() and s.expires>now()
+           where s.phase='processing' and s.due<=now() and s.expires>now()
              and cardinality(array(select distinct u from unnest(r.units) u))>0
              and not exists(
                select 1 from unnest(r.units) u
@@ -126,7 +127,7 @@ export class Searches {
       let count = 0;
       for (const { request } of rows) {
         const done = await db.query(
-          "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing' and enabled",
+          "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing'",
           [request],
         );
         if (done.rowCount) {
@@ -733,8 +734,6 @@ export class Searches {
       }
       const s = await this.current(id);
       if (!s) return;
-      if (!s.units.length)
-        return await this.set(s, "processing", "Waiting for library verification.", 0, false);
       if (s.expired)
         return await this.set(
           s,
@@ -742,6 +741,8 @@ export class Searches {
           "Search expired after 30 days. Use /retry " + id.slice(0, 8) + " to reopen.",
           0,
         );
+      if (!s.units.length)
+        return await this.set(s, "processing", "Waiting for library verification.", 0, false);
       const staged = await client.query(
         "select 1 from acquisition_steps where request=$1 and state in ('preparing','predownloading','prestaged','prestop') limit 1",
         [id],

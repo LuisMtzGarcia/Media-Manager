@@ -460,7 +460,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled')",
+        "select id from requests r where not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or (s.expires<=now() and s.phase<>'complete')))",
       )
     ) {
       const channel = String(p[0]);
@@ -476,7 +476,11 @@ class MemoryDB {
             return false;
           if (
             [...this.searches.values()].some(
-              (search) => search.request === request.id && search.phase === "cancelled",
+              (search) =>
+                search.request === request.id &&
+                (search.phase === "cancelled" ||
+                  search.phase === "expired" ||
+                  (search.expires.getTime() <= now.getTime() && search.phase !== "complete")),
             )
           )
             return false;
@@ -497,7 +501,7 @@ class MemoryDB {
     }
     if (
       lower.startsWith(
-        "select r.id from requests r where not exists(select 1 from searches where request=r.id and phase='cancelled')",
+        "select r.id from requests r where not exists(select 1 from searches s where s.request=r.id and (s.phase in ('cancelled','expired') or (s.expires<=now() and s.phase<>'complete')))",
       )
     ) {
       const channel = String(p[0]);
@@ -526,7 +530,11 @@ class MemoryDB {
             return false;
           if (
             [...this.searches.values()].some(
-              (search) => search.request === request.id && search.phase === "cancelled",
+              (search) =>
+                search.request === request.id &&
+                (search.phase === "cancelled" ||
+                  search.phase === "expired" ||
+                  (search.expires.getTime() <= now.getTime() && search.phase !== "complete")),
             )
           )
             return false;
@@ -549,7 +557,11 @@ class MemoryDB {
       if (request.notified || request.next_notice.getTime() > now.getTime()) return this.ok([], 0);
       if (
         [...this.searches.values()].some(
-          (search) => search.request === request.id && search.phase === "cancelled",
+          (search) =>
+            search.request === request.id &&
+            (search.phase === "cancelled" ||
+              search.phase === "expired" ||
+              (search.expires.getTime() <= now.getTime() && search.phase !== "complete")),
         )
       )
         return this.ok([], 0);
@@ -705,6 +717,12 @@ class MemoryDB {
       if (!search) return this.ok([], 0);
       search.enabled = true;
       return this.ok([], 1);
+    }
+    if (lower.startsWith("select phase,expires<=now() as expired from searches where request=$1 for update")) {
+      const search = this.searches.get(String(p[0]));
+      return search
+        ? this.ok([{ phase: search.phase, expired: search.expires.getTime() <= now.getTime() }], 1)
+        : this.ok([], 0);
     }
     if (lower.startsWith("update searches set phase='complete',summary='library verified'")) {
       const search = this.searches.get(String(p[0]));
