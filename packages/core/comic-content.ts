@@ -2515,7 +2515,7 @@ export async function inspectComicContent(
                 }),
               )[0]!,
             ];
-          } else if (bestYear < 2) {
+          } else {
             return reject("ambiguous issue copy for issue " + unit, "issues");
           }
         }

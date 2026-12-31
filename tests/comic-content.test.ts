@@ -1526,9 +1526,8 @@ test("duplicate issue copies require clear evidence and never use page size", as
     "Y 001.cbz": issueCbz(1, 30),
   });
   const byExplicit = await inspectComicContent(explicit, title, { units: [1] });
-  assert.equal(byExplicit.ok, true, byExplicit.reason);
-  assert.equal(byExplicit.pages, 2);
-  assert.equal(byExplicit.candidates[0]?.path, "Y #1.cbz");
+  assert.equal(byExplicit.ok, false);
+  assert.match(byExplicit.reason ?? "", /ambiguous/);
 });
 
 test("unresolved duplicate candidates are refused without size tie-breaks", async () => {
@@ -4707,4 +4706,30 @@ test("variant cover duplicate does not make issue copy ambiguous", async () => {
   );
   assert.equal(plainDuplicates.ok, false);
   assert.match(plainDuplicates.reason ?? "", /ambiguous/);
+});
+
+test("non-variant duplicates with matching years are refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const names of [
+    ["Batman #1 (2016).cbz", "Batman 1 (2016).cbz"],
+    ["Batman #1 (2016).cbz", "Batman 001 (2016).cbz"],
+  ] as const) {
+    const report = await inspectComicContent(
+      pack({
+        [names[0]]: zip(pages("a", 4)),
+        [names[1]]: zip(pages("b", 4)),
+      }),
+      batman,
+      { units: [1] },
+    );
+    assert.equal(report.ok, false, names.join(" + "));
+    assert.match(report.reason ?? "", /ambiguous/);
+  }
 });
