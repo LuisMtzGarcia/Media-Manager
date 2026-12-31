@@ -172,7 +172,7 @@ const annualSeriesLocks = new Map<string, Promise<void>>();
 
 // Serializes per-series annual operations in-process without holding a pooled
 // database client during lock waits, remote Komga calls, or file I/O.
-async function withAnnualSeriesLock<T>(parentTitle: string, fn: () => Promise<T>): Promise<T> {
+async function acquireAnnualSeriesSlot(parentTitle: string): Promise<() => void> {
   const previous = annualSeriesLocks.get(parentTitle) ?? Promise.resolve();
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => {
@@ -181,12 +181,13 @@ async function withAnnualSeriesLock<T>(parentTitle: string, fn: () => Promise<T>
   const current = previous.catch(() => undefined).then(() => gate);
   annualSeriesLocks.set(parentTitle, current);
   await previous.catch(() => undefined);
-  try {
-    return await fn();
-  } finally {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
     release();
     if (annualSeriesLocks.get(parentTitle) === current) annualSeriesLocks.delete(parentTitle);
-  }
+  };
 }
 
 function dedicatedClientConfig(state: State) {
@@ -213,54 +214,125 @@ function throwIfAborted(signal?: AbortSignal) {
 async function withAnnualOperationLock<T>(
   state: State,
   parentTitle: string,
-  fn: (signal: AbortSignal) => Promise<T>,
+  fn: (signal: AbortSignal, client: Client) => Promise<T>,
+  options: { holdQueueOnLockLoss?: boolean } = {},
 ): Promise<T> {
-  return await withAnnualSeriesLock(parentTitle, async () => {
-    const lockClient = new Client(dedicatedClientConfig(state));
-    const key = "book_annuals_sync:" + parentTitle;
-    const abort = new AbortController();
-    let lockError: Error | undefined;
-    let rejectLock: (error: Error) => void = () => {};
-    const lockLost = new Promise<never>((_, reject) => {
-      rejectLock = reject;
-    });
-    // Mark the rejection handled even if connect fails before the race starts.
-    lockLost.catch(() => undefined);
-    lockClient.on("error", (error: unknown) => {
-      if (!lockError)
-        lockError =
-          error instanceof Error ? error : new Error(String(error ?? "ANNUAL_LOCK_LOST"));
-      abort.abort();
-      rejectLock(Error("ANNUAL_LOCK_LOST"));
-    });
-    try {
-      try {
-        await Promise.race([
-          lockClient
-            .connect()
-            .then(() =>
-              lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [key]),
-            ),
-          lockLost,
-        ]);
-      } catch {
-        abort.abort();
-        throw Error("ANNUAL_LOCK_LOST");
-      }
-      return await Promise.race([fn(abort.signal), lockLost]);
-    } catch (error) {
-      if (lockError) {
-        abort.abort();
-        throw Error("ANNUAL_LOCK_LOST");
-      }
-      throw error;
-    } finally {
-      await lockClient
-        .query("select pg_advisory_unlock(hashtextextended($1,0))", [key])
-        .catch(() => {});
-      await lockClient.end().catch(() => {});
-    }
+  const holdQueue = options.holdQueueOnLockLoss !== false;
+  const releaseSlot = await acquireAnnualSeriesSlot(parentTitle);
+  const lockClient = new Client(dedicatedClientConfig(state));
+  const operationClient = new Client(dedicatedClientConfig(state));
+  operationClient.on("error", () => {
+    // Pending query promises reject; the listener prevents unhandled events.
   });
+  const key = "book_annuals_sync:" + parentTitle;
+  const abort = new AbortController();
+  let lockError: Error | undefined;
+  let rejectLock: (error: Error) => void = () => {};
+  const lockLost = new Promise<never>((_, reject) => {
+    rejectLock = reject;
+  });
+  // Mark the rejection handled even if connect fails before the race starts.
+  lockLost.catch(() => undefined);
+  const abortOperationClient = () => {
+    try {
+      const pid = (operationClient as unknown as { processID?: number }).processID;
+      if (pid)
+        void state.pool
+          .query("select pg_cancel_backend($1)", [pid])
+          .catch(() => undefined);
+      const stream = (
+        operationClient as unknown as {
+          connection?: { stream?: { destroy?: () => void } };
+        }
+      ).connection?.stream;
+      stream?.destroy?.();
+    } catch {
+      // Best-effort abort of pending mutations on lock loss.
+    }
+  };
+  lockClient.on("error", (error: unknown) => {
+    if (!lockError)
+      lockError =
+        error instanceof Error ? error : new Error(String(error ?? "ANNUAL_LOCK_LOST"));
+    abort.abort();
+    abortOperationClient();
+    rejectLock(Error("ANNUAL_LOCK_LOST"));
+  });
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    const bounded = async (promise: Promise<unknown>) => {
+      await Promise.race([
+        promise.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1000);
+          timer.unref?.();
+        }),
+      ]);
+    };
+    try {
+      if (!lockError && !abort.signal.aborted)
+        await bounded(
+          lockClient.query("select pg_advisory_unlock(hashtextextended($1,0))", [key]),
+        );
+    } finally {
+      try {
+        await bounded(lockClient.end());
+      } finally {
+        try {
+          await bounded(operationClient.end());
+        } finally {
+          releaseSlot();
+        }
+      }
+    }
+  };
+  try {
+    await Promise.race([
+      lockClient
+        .connect()
+        .then(() => lockClient.query("select pg_advisory_lock(hashtextextended($1,0))", [key])),
+      lockLost,
+    ]);
+    await operationClient.connect();
+  } catch {
+    abort.abort();
+    await cleanup();
+    throw Error("ANNUAL_LOCK_LOST");
+  }
+  const settled = Promise.resolve()
+    .then(() => fn(abort.signal, operationClient))
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (error) => ({ ok: false as const, error }),
+    );
+  const result = await Promise.race([
+    settled,
+    lockLost.then(
+      () => ({ lockLost: true as const }),
+      () => ({ lockLost: true as const }),
+    ),
+  ]);
+  if ("lockLost" in result) {
+    abort.abort();
+    abortOperationClient();
+    if (holdQueue) {
+      // Sync keeps the per-series queue until the stale callback exits so a
+      // fresh sync cannot race an in-flight remote create.
+      void settled
+        .finally(async () => {
+          await cleanup();
+        })
+        .catch(() => undefined);
+    } else {
+      await cleanup();
+    }
+    throw Error("ANNUAL_LOCK_LOST");
+  }
+  await cleanup();
+  if (result.ok) return result.value;
+  throw result.error;
 }
 
 function positiveInt(value: unknown, max = MAX_ANNUAL): value is number {
@@ -1405,139 +1477,167 @@ export async function bindAnnual(
     await state.pool.query("select parent_title from book_annuals where annual_id=$1", [id])
   ).rows[0] as { parent_title: string } | undefined;
   if (!found) throw Error("ANNUAL_NOT_FOUND");
-  return await withAnnualOperationLock(state, found.parent_title, async (signal) => {
-    throwIfAborted(signal);
-    const current = (
-      await state.pool.query(SELECT_ANNUAL + " where annual_id=$1", [id])
-    ).rows[0] as Row | undefined;
-    if (!current) throw Error("ANNUAL_NOT_FOUND");
-    const record = mapRow(current);
-    if (record.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-    if (record.sortKey === null) throw Error("ANNUAL_UNPLACED");
-    const parent = (
-      await state.pool.query("select data from titles where id=$1", [found.parent_title])
-    ).rows[0]?.data as Title | undefined;
-    if (!parent) throw Error("ANNUAL_WRONG_SERIES");
-    const inputLabel =
-      input.label !== undefined ? validateAnnualLabel(input.label, record.annualNumber) : null;
-    const effectiveLabel = inputLabel ?? record.label ?? undefined;
-    const intake = await storage.intake(sourceName);
-    const sourceBytes = await readBoundedFile(intake.path);
-    if (!sourceBytes.length) throw Error("UNSAFE_FILE");
-    const sourceHash = digest(sourceBytes);
-    if (input.expectedHash !== undefined && input.expectedHash !== sourceHash)
-      throw Error("CHECKSUM");
-    const bookRecord = { ...record, sortKey: record.sortKey };
-    const book = await repackAnnualBook(sourceBytes, parent, bookRecord, {
-      ...(input.language ? { language: input.language } : {}),
-      ...(input.crossover ? { crossover: input.crossover } : {}),
-      ...(effectiveLabel ? { label: effectiveLabel } : {}),
-    });
-    const hash = digest(book);
-    const alreadyBound =
-      record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
-    let bound = record;
-    if (alreadyBound) {
-      if (record.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
-    } else {
-      const duplicate = await state.pool.query(
-        "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
-        [hash, id],
-      );
-      if (duplicate.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
-      const destination = annualBookPath(parent, bookRecord);
-      const collision = await state.pool.query(
-        "select 1 from assets where title=$1 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) union all select 1 from book_annuals where parent_title=$1 and annual_id<>$3 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) limit 1",
-        [found.parent_title, destination.name, id],
-      );
-      if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
-      const stillActive = await state.pool.query(
-        "select state from book_annuals where annual_id=$1",
-        [id],
-      );
-      if (stillActive.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-      let provenNewFile = false;
-      if (typeof (storage as unknown as { dir?: unknown }).dir === "function") {
-        try {
-          const folder = await (
-            storage as unknown as { dir(parts: string[], create?: boolean): Promise<string> }
-          ).dir(destination.parts, false);
+  return await withAnnualOperationLock(
+    state,
+    found.parent_title,
+    async (signal, client) => {
+      const db = client as unknown as Db;
+      throwIfAborted(signal);
+      const current = (await db.query(SELECT_ANNUAL + " where annual_id=$1", [id])).rows[0] as
+        | Row
+        | undefined;
+      if (!current) throw Error("ANNUAL_NOT_FOUND");
+      const record = mapRow(current);
+      if (record.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+      if (record.sortKey === null) throw Error("ANNUAL_UNPLACED");
+      const parent = (
+        await db.query("select data from titles where id=$1", [found.parent_title])
+      ).rows[0]?.data as Title | undefined;
+      if (!parent) throw Error("ANNUAL_WRONG_SERIES");
+      const inputLabel =
+        input.label !== undefined ? validateAnnualLabel(input.label, record.annualNumber) : null;
+      const effectiveLabel = inputLabel ?? record.label ?? undefined;
+      const intake = await storage.intake(sourceName);
+      const sourceBytes = await readBoundedFile(intake.path);
+      if (!sourceBytes.length) throw Error("UNSAFE_FILE");
+      const sourceHash = digest(sourceBytes);
+      if (input.expectedHash !== undefined && input.expectedHash !== sourceHash)
+        throw Error("CHECKSUM");
+      const bookRecord = { ...record, sortKey: record.sortKey };
+      const book = await repackAnnualBook(sourceBytes, parent, bookRecord, {
+        ...(input.language ? { language: input.language } : {}),
+        ...(input.crossover ? { crossover: input.crossover } : {}),
+        ...(effectiveLabel ? { label: effectiveLabel } : {}),
+      });
+      const hash = digest(book);
+      const alreadyBound =
+        record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
+      let bound = record;
+      if (alreadyBound) {
+        if (record.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+      } else {
+        const duplicate = await db.query(
+          "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
+          [hash, id],
+        );
+        if (duplicate.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+        const destination = annualBookPath(parent, bookRecord);
+        const collision = await db.query(
+          "select 1 from assets where title=$1 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) union all select 1 from book_annuals where parent_title=$1 and annual_id<>$3 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) limit 1",
+          [found.parent_title, destination.name, id],
+        );
+        if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+        const stillActive = await db.query(
+          "select state from book_annuals where annual_id=$1",
+          [id],
+        );
+        if (stillActive.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+        let provenNewFile = false;
+        if (typeof (storage as unknown as { dir?: unknown }).dir === "function") {
           try {
-            await lstat(join(folder, destination.name));
+            const folder = await (
+              storage as unknown as { dir(parts: string[], create?: boolean): Promise<string> }
+            ).dir(destination.parts, true);
+            try {
+              await lstat(join(folder, destination.name));
+              provenNewFile = false;
+            } catch (error) {
+              provenNewFile = (error as NodeJS.ErrnoException).code === "ENOENT";
+            }
+          } catch {
             provenNewFile = false;
+          }
+        }
+        throwIfAborted(signal);
+        const published = await storage.publish(destination.parts, destination.name, book);
+        if (published.length > 1024) throw Error("ANNUAL_INVALID");
+        const discardJustPublished = async () => {
+          if (!provenNewFile) return;
+          try {
+            await state.tx(async (cleanupDb) => {
+              await cleanupDb.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+                ADVISORY_NAMESPACE + found.parent_title,
+              ]);
+              const owner = (
+                await cleanupDb.query(
+                  "select hash,filename from book_annuals where annual_id=$1 for update",
+                  [id],
+                )
+              ).rows[0] as { hash: string | null; filename: string | null } | undefined;
+              if (owner && (owner.hash !== null || owner.filename !== null)) return;
+              const written = await readBoundedFile(published);
+              if (digest(written) !== hash) return;
+              await unlink(published);
+            });
+          } catch {
+            // Best-effort cleanup; never delete a newer/committed owner's file.
+          }
+        };
+        try {
+          throwIfAborted(signal);
+          await db.query("begin");
+          try {
+            await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+              ADVISORY_NAMESPACE + found.parent_title,
+            ]);
+            const row = (
+              await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
+            ).rows[0] as Row | undefined;
+            if (!row) throw Error("ANNUAL_NOT_FOUND");
+            const latest = mapRow(row);
+            if (latest.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+            if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
+            if (latest.sortKey !== record.sortKey) throw Error("ANNUAL_PLACEMENT_CHANGED");
+            if (
+              latest.fileHash !== null ||
+              latest.fileName !== null ||
+              latest.komgaBookId !== null
+            ) {
+              if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
+              bound = latest;
+            } else {
+              await db.query(
+                "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,last_error=null,updated_at=now() where annual_id=$1",
+                [id, hash, published, inputLabel, latest.sortKey],
+              );
+              const updated = await readAnnual(db, id);
+              if (!updated) throw Error("ANNUAL_NOT_FOUND");
+              bound = updated;
+            }
+            throwIfAborted(signal);
+            await db.query("commit");
           } catch (error) {
-            provenNewFile = (error as NodeJS.ErrnoException).code === "ENOENT";
+            await db.query("rollback").catch(() => {});
+            throw error;
           }
         } catch (error) {
-          // Missing parent folder (ENOENT) proves the target file did not exist;
-          // any other dir failure is fail-closed and preserves existing data.
-          provenNewFile = (error as NodeJS.ErrnoException).code === "ENOENT";
+          await discardJustPublished();
+          throw error;
         }
       }
       throwIfAborted(signal);
-      const published = await storage.publish(destination.parts, destination.name, book);
-      if (published.length > 1024) throw Error("ANNUAL_INVALID");
-      const discardJustPublished = async () => {
-        if (!provenNewFile) return;
-        try {
-          const written = await readBoundedFile(published);
-          if (digest(written) === hash) await unlink(published);
-        } catch {
-          // Best-effort cleanup of the managed CBZ just generated by this bind.
-        }
-      };
-      try {
+      const fresh = await db.query("select state from book_annuals where annual_id=$1", [id]);
+      if (fresh.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+      const komga = options.komga ?? configuredKomga(storage);
+      if (komga && bound.fileName) {
+        const collection =
+          options.collection ?? (parent.kind === "manga" ? "Manga" : "Comics");
         throwIfAborted(signal);
-        bound = await state.tx(async (db) => {
-          await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-            ADVISORY_NAMESPACE + found.parent_title,
-          ]);
-          const row = (
-            await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
-          ).rows[0] as Row | undefined;
-          if (!row) throw Error("ANNUAL_NOT_FOUND");
-          const latest = mapRow(row);
-          if (latest.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-          if (latest.sortKey === null) throw Error("ANNUAL_UNPLACED");
-          if (latest.sortKey !== record.sortKey)
-            throw Error("ANNUAL_PLACEMENT_CHANGED");
-          if (latest.fileHash !== null || latest.fileName !== null || latest.komgaBookId !== null) {
-            if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
-            return latest;
-          }
-          await db.query(
-            "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,last_error=null,updated_at=now() where annual_id=$1",
-            [id, hash, published, inputLabel, latest.sortKey],
-          );
-          const updated = await readAnnual(db, id);
-          if (!updated) throw Error("ANNUAL_NOT_FOUND");
-          return updated;
-        });
-      } catch (error) {
-        await discardJustPublished();
-        throw error;
+        await komga.verify(bound.fileName, collection);
+        throwIfAborted(signal);
+        await syncAnnualReadingStateLocked(
+          db,
+          komga,
+          bound.parentTitle,
+          { collection },
+          signal,
+          state.pool as unknown as Db,
+        );
       }
-    }
-    throwIfAborted(signal);
-    const fresh = await state.pool.query("select state from book_annuals where annual_id=$1", [id]);
-    if (fresh.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
-    const komga = options.komga ?? configuredKomga(storage);
-    if (komga && bound.fileName) {
-      const collection =
-        options.collection ?? (parent.kind === "manga" ? "Manga" : "Comics");
-      throwIfAborted(signal);
-      await komga.verify(bound.fileName, collection);
-      throwIfAborted(signal);
-      await syncAnnualReadingStateLocked(
-        state.pool as unknown as Db,
-        komga,
-        bound.parentTitle,
-        { collection },
-        signal,
-      );
-    }
-    return bound;
-  });
+      return bound;
+    },
+    { holdQueueOnLockLoss: false },
+  );
 }
 
 function sameIds(left: string[], right: string[]) {
@@ -1595,13 +1695,14 @@ export async function syncAnnualReadingState(
   parentTitle: string,
   options: { collection?: string } = {},
 ): Promise<AnnualSyncResult> {
-  return await withAnnualOperationLock(state, parentTitle, (signal) =>
+  return await withAnnualOperationLock(state, parentTitle, (signal, client) =>
     syncAnnualReadingStateLocked(
-      state.pool as unknown as Db,
+      client as unknown as Db,
       komga,
       parentTitle,
       options,
       signal,
+      state.pool as unknown as Db,
     ),
   );
 }
@@ -1612,6 +1713,7 @@ async function syncAnnualReadingStateLocked(
   parentTitle: string,
   options: { collection?: string } = {},
   signal?: AbortSignal,
+  poolDb?: Db,
 ): Promise<AnnualSyncResult> {
   throwIfAborted(signal);
   const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
@@ -1830,6 +1932,21 @@ async function syncAnnualReadingStateLocked(
   }
   throwIfAborted(signal);
   const created = await komga.createReadList({ name, ordered: true, bookIds: orderedBookIds });
+  if (signal?.aborted) {
+    // Lock was lost while createReadList was in flight. Compensate best-effort:
+    // delete only the list this call just created if still untracked, then abort.
+    try {
+      const trackedAfter = await (poolDb ?? db).query(
+        "select komga_id from komga_readlists where title=$1 and season=1 and name=$2",
+        [parentTitle, name],
+      );
+      const trackedId = trackedAfter.rows[0]?.komga_id as string | null | undefined;
+      if (!trackedId || trackedId !== created.id) await komga.deleteReadList(created.id);
+    } catch {
+      // Best-effort compensation; never leave an untracked stale list when possible.
+    }
+    throw Error("ANNUAL_LOCK_LOST");
+  }
   throwIfAborted(signal);
   await db.query(
     "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",

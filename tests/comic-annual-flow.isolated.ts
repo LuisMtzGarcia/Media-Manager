@@ -117,6 +117,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
   createDelayMs = 0;
   latencyMs = 0;
   onResolve?: () => Promise<void>;
+  onCreate?: (input: { name: string; ordered: boolean; bookIds: string[] }) => Promise<void>;
 
   constructor(protected readonly prefix = "book:") {}
 
@@ -140,6 +141,7 @@ class FakeKomga implements AnnualKomgaSyncClient {
     return this.lists.map((list) => ({ ...list, bookIds: [...(list.bookIds ?? [])] }));
   }
   async createReadList(input: { name: string; ordered: boolean; bookIds: string[] }) {
+    if (this.onCreate) await this.onCreate(input);
     if (this.createDelayMs > 0)
       await new Promise((resolve) => setTimeout(resolve, this.createDelayMs));
     this.createCalls.push({ name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] });
@@ -1314,9 +1316,10 @@ test("lock loss aborts stale reconciliation before creating a read list", async 
       "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
     );
     await assert.rejects(syncing, /ANNUAL_LOCK_LOST/);
-    await setAnnualStateAndSync(state, komga, "lock-loss-annual", "cancelled");
+    const cancelling = setAnnualStateAndSync(state, komga, "lock-loss-annual", "cancelled");
     releaseResolve();
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await cancelling;
+    await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(komga.lists.length, 0, "stale sync must not recreate cancelled annual list");
     assert.equal(komga.createCalls.length, 0);
     const tracked = await state.pool.query(
@@ -1370,10 +1373,13 @@ test("lock loss with concurrent second sync yields at most one remote read list"
       "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
     );
     await assert.rejects(staleSync, /ANNUAL_LOCK_LOST/);
-    const freshSync = await syncAnnualReadingState(state, komga, series.id);
-    assert.equal(freshSync.readList?.action, "created");
+    const freshPromise = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(komga.createCalls.length, 0, "fresh sync waits for stale callback exit");
     releaseResolve();
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    const freshSync = await freshPromise;
+    assert.equal(freshSync.readList?.action, "created");
+    await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(komga.lists.length, 1);
     assert.equal(komga.createCalls.length, 1);
     const tracked = await state.pool.query(
@@ -1381,6 +1387,110 @@ test("lock loss with concurrent second sync yields at most one remote read list"
       [series.id],
     );
     assert.equal(tracked.rows[0].n, 1);
+  });
+});
+
+test("lock loss during in-flight createReadList keeps queue, compensates orphan, and never restores cancelled annual", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "lock-create-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const komga = new FakeKomga();
+    let createStartedResolve: () => void = () => {};
+    const createStarted = new Promise<void>((resolve) => {
+      createStartedResolve = resolve;
+    });
+    let releaseCreate: () => void = () => {};
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let firstCreate = true;
+    komga.onCreate = async () => {
+      if (!firstCreate) return;
+      firstCreate = false;
+      createStartedResolve();
+      await createGate;
+    };
+    const stale = syncAnnualReadingState(state, komga, series.id);
+    await createStarted;
+    await state.pool.query(
+      "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+    );
+    await assert.rejects(stale, /ANNUAL_LOCK_LOST/);
+    const fresh = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(komga.createCalls.length, 0, "fresh sync must wait for stale callback exit");
+    assert.equal(komga.lists.length, 0);
+    releaseCreate();
+    await fresh;
+    await setAnnualStateAndSync(state, komga, "lock-create-annual", "cancelled");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.ok(komga.lists.length <= 1, "at most one remote read list");
+    assert.equal(
+      komga.lists.some((list) => (list.bookIds ?? []).includes("book:A.cbz")),
+      false,
+      "cancelled annual must not remain in any remote list",
+    );
+    const tracked = await state.pool.query(
+      "select komga_id from komga_readlists where title=$1",
+      [series.id],
+    );
+    const trackedCount = tracked.rows.length;
+    assert.ok(!(trackedCount > 1));
+    if (trackedCount > 0 && komga.lists.length > 0)
+      assert.equal(tracked.rows[0]?.komga_id, komga.lists[0]?.id);
+  });
+});
+
+test("lock loss during blocked sync update commits no post-loss DB mutation", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "blocked-update-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Blocked Update.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const blocker = await state.pool.connect();
+    await blocker.query("begin");
+    await blocker.query("select 1 from book_annuals where annual_id=$1 for update", [
+      "blocked-update-annual",
+    ]);
+    const komga = new FakeKomga();
+    const syncing = syncAnnualReadingState(state, komga, series.id);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    assert.equal(komga.metadataPatches.length, 1, "metadata PATCH was in flight");
+    await state.pool.query(
+      "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+    );
+    await assert.rejects(syncing, /ANNUAL_LOCK_LOST/);
+    await blocker.query("rollback");
+    blocker.release();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const row = (await listAnnuals(state, series.id))[0];
+    assert.equal(row?.komgaBookId, null);
+    assert.equal(row?.komgaNumberSort, null);
+    assert.equal(row?.komgaNumberSortLocked, false);
   });
 });
 
@@ -1473,8 +1583,142 @@ test("bind fails cleanly when placement changes during publish", async () => {
   });
 });
 
+test("stale bind cleanup preserves a fresh bind's committed file after lock loss", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "overlap-bind-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-overlap-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "overlap.cbz"), sourceBytes);
+      let firstPublish = true;
+      let publishStartedResolve: () => void = () => {};
+      const publishStarted = new Promise<void>((resolve) => {
+        publishStartedResolve = resolve;
+      });
+      let releaseStalePublish: () => void = () => {};
+      const staleGate = new Promise<void>((resolve) => {
+        releaseStalePublish = resolve;
+      });
+      const storage = {
+        async dir(parts: string[]) {
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          if (firstPublish) {
+            firstPublish = false;
+            publishStartedResolve();
+            await staleGate;
+          }
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const stale = bindAnnual(state, storage, {
+        id: "overlap-bind-annual",
+        source: "overlap.cbz",
+      });
+      await publishStarted;
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await assert.rejects(stale, /ANNUAL_LOCK_LOST/);
+      const fresh = await bindAnnual(state, storage, {
+        id: "overlap-bind-annual",
+        source: "overlap.cbz",
+      });
+      assert.ok(fresh.fileHash && fresh.fileName);
+      releaseStalePublish();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(digest(await readFile(fresh.fileName)), fresh.fileHash);
+      const row = (await listAnnuals(state, series.id))[0];
+      assert.equal(row?.fileHash, fresh.fileHash);
+      assert.equal(row?.fileName, fresh.fileName);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("terminating operation lock during blocked bind transaction commits no file facts", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "blocked-bind-tx",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-tx-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "blocked.cbz"), sourceBytes);
+      let publishedPath = "";
+      const storage = {
+        async dir(parts: string[]) {
+          return join(dir, ...parts);
+        },
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          publishedPath = path;
+          return path;
+        },
+      };
+      const blocker = await state.pool.connect();
+      await blocker.query("begin");
+      await blocker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+        "book_annuals:" + series.id,
+      ]);
+      const binding = bindAnnual(state, storage, { id: "blocked-bind-tx", source: "blocked.cbz" });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
+      );
+      await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      await blocker.query("rollback");
+      blocker.release();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const row = (await listAnnuals(state, series.id))[0];
+      assert.equal(row?.fileHash, null);
+      assert.equal(row?.fileName, null);
+      if (publishedPath) await assert.rejects(() => readFile(publishedPath));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("failed bind preserves pre-existing destination file when dir cannot prove absence", async () => {
-  for (const variant of ["missing-dir", "throwing-dir"] as const) {
+  for (const variant of ["missing-dir", "throwing-dir", "enoent-dir"] as const) {
     await withSchema(async (state) => {
       await seedSeries(state);
       const annualId = "preexisting-" + variant;
@@ -1524,7 +1768,13 @@ test("failed bind preserves pre-existing destination file when dir cannot prove 
                   throw Error("EIO");
                 },
               }
-            : {}),
+            : variant === "enoent-dir"
+              ? {
+                  async dir() {
+                    throw Object.assign(Error("ENOENT: missing dir"), { code: "ENOENT" });
+                  },
+                }
+              : {}),
           async intake(name: string) {
             const path = join(downloads, name);
             return { path, bytes: (await readFile(path)).length };
