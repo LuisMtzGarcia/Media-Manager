@@ -220,6 +220,9 @@ export function street(
   return {
     advance,
     capture,
+    invalidateReflection() {
+      previous = "";
+    },
     get car() {
       return car;
     },

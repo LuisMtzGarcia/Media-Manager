@@ -184,8 +184,8 @@ node --test dist/guide/motion/rig.test.js
 node --env-file=.env dist/guide/motion/check.js 802c5d59
 node --env-file=.env dist/guide/store/stage.js inspect ee2565fe-eeae-4b10-b46c-088ba65ffe9e
 node --test dist/guide/store/picking.test.js
-node --env-file=.env dist/guide/store/check.js 27c42a54
-node --env-file=.env dist/guide/store/check.js 27c42a54 pan
+node --env-file=.env dist/guide/store/check.js fcbe73c4
+node --env-file=.env dist/guide/store/check.js fcbe73c4 pan
 ```
 
 Use `proof` in place of `pan` in the last command to write screenshots to a unique verified folder. For new geometry use `node --env-file=.env dist/guide/store/stage.js model` to create a fresh stage, including procedurally textured fixtures, publisher sheet, GLBs, Blender source, Cycles views and lighting. For runtime changes use `node --env-file=.env dist/guide/store/package.js ee2565fe-eeae-4b10-b46c-088ba65ffe9e` with the desired stage ID. Retest the resulting digest and pin its filename and full SHA-256 in the launcher. Avoid overwriting a previous stage.
@@ -208,7 +208,9 @@ Distant covers, 9775b478. Run the pan command separately from the regular walkth
 
 The dd65ddc4 walkthrough tests pressing E again from zoomed DVD, comic and manga inspections. It checks that key repeat cannot reopen the item, zoom is cleared and the camera readout is unchanged. The top-row pickup checks that holding E leaves the item open until a fresh press. The spinner and tablet routes continue to exercise Escape and the return button.
 
-Current build 27c42a54. The full offline Edge walkthrough passed for desktop and emulated touch, on rerun after an intermittent manga rotation assertion failure. The rerun did not generate proof images. Mouse capture remains active during inspection: real mouse movement without holding a button rotates the DVD, comic and manga while the camera readout stays unchanged, and F, Q and Z operate the tools. The desktop route also holds the first DVD print load, cancels the pending inspection with E, releases the load and verifies that the closed dialog does not reopen, the hand stays hidden and the camera readout is unchanged before the DVD pickup succeeds. Pressing E again returns the item, clears zoom and resumes looking around; key repeat and Escape remain guarded. Earlier builds and proofs remain preserved.
+**Approved default fcbe73c4.** Packaging scene ee2565fe-eeae-4b10-b46c-088ba65ffe9e uses filtered 256-sample bake 4a40376d-f3c9-4c4d-84cf-0f9cc694553c by default. Pass --original or another lighting stage to override. Store agent verified TypeScript, lint, six tests, desktop, emulated touch and pan. Offline Edge started Baked on fresh load and reload. L switched to Original. Scene payload matched acfb16d5. Physical iPad untested.
+
+Previous build 27c42a54. The full offline Edge walkthrough passed for desktop and emulated touch, on rerun after an intermittent manga rotation assertion failure. The rerun did not generate proof images. Mouse capture remains active during inspection: real mouse movement without holding a button rotates the DVD, comic and manga while the camera readout stays unchanged, and F, Q and Z operate the tools. The desktop route also holds the first DVD print load, cancels the pending inspection with E, releases the load and verifies that the closed dialog does not reopen, the hand stays hidden and the camera readout is unchanged before the DVD pickup succeeds. Pressing E again returns the item, clears zoom and resumes looking around; key repeat and Escape remain guarded. Earlier builds and proofs remain preserved.
 
 ### Fast camera turns
 

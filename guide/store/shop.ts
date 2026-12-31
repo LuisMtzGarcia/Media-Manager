@@ -26,6 +26,24 @@ const vinyl = `
  outgoingLight*=.71+.29*smoothstep(0.,.019,edge.y);
  outgoingLight+=vec3(.91,.94,1.)*(.006+.067*grazing+.061*gloss+.093*seam);
 `;
+// Cycles already includes direct and indirect diffuse. Replace the equivalent
+// part of the old wash, keeping real-time specular and the sleeve finish.
+function storeLighting(material: string) {
+  const print = ["Sleeve", "Covers", "Signs"].includes(material);
+  // Retain some fill on small details and the ceiling above the light panels.
+  const weight = print ? ".68" : material === "Acoustic" ? ".72" : ".92";
+  return `
+ vec3 incident = texture2D(storeAtlas, atlasUv).rgb * 4.0;
+ float level = dot(incident, vec3(.2126, .7152, .0722));
+ // Compress the brightest pools and keep the lower shelves readable.
+ vec3 response = ${print ? "incident * 1.35 / (.75 + level)" : "incident * .74 / (1. + .27 * level)"};
+ vec3 lit = diffuseColor.rgb * response + totalSpecular;
+ // Unused back faces have zero U. Each packed island has a four-pixel gutter.
+ float mask = step(.001, atlasUv.x);
+ outgoingLight = mix(outgoingLight, lit, bakeMix * mask * ${weight});
+ `;
+}
+
 function data() {
   const script = ui("data");
   const obj = JSON.parse(script.textContent ?? "") as {
@@ -34,6 +52,7 @@ function data() {
     models: string[];
     prints: string[];
     light: string[];
+    storeLight?: string;
     walls: Barrier[];
   };
   script.remove();
@@ -67,9 +86,26 @@ async function shop() {
     }),
   );
   const meshes: T.Mesh<T.BufferGeometry, T.MeshStandardMaterial>[] = [];
+  const atlas = payload.storeLight
+    ? await new T.TextureLoader().loadAsync("data:image/png;base64," + payload.storeLight)
+    : undefined;
+  const baked = { value: 1 };
+  if (atlas) {
+    atlas.colorSpace = T.SRGBColorSpace;
+    atlas.flipY = false; // UVs exported by glTF already use a top-left origin.
+    atlas.generateMipmaps = false;
+    atlas.minFilter = T.LinearFilter;
+    payload.storeLight = undefined;
+  }
   world.traverse((o) => {
     if (!(o instanceof T.Mesh)) return;
     if (!/^(Arcade|Curb|Row|Parked|Passing|Towers[012])_/.test(o.name)) meshes.push(o);
+    const receiver = atlas && o.geometry.getAttribute("uv1");
+    if (receiver) {
+      // Keep the original UVs for print/picking and the floor AO comparison.
+      o.geometry.setAttribute("bakeUv", receiver);
+      o.material = o.material.clone();
+    }
     const mat = o.material as T.MeshStandardMaterial;
     if (["Sleeve", "VideoLabels", "Covers"].includes(mat.name)) {
       // The printed inserts sit as little as 0.07 mm above their backing.
@@ -95,8 +131,22 @@ async function shop() {
           : mat.name === "DVDshell"
             ? "outgoingLight += vec3(.064,.071,.086)*pow(1.-abs(dot(normal,normalize(vViewPosition))),2.);"
             : "";
-      mat.customProgramCacheKey = () => finish;
+      const lighting = receiver ? storeLighting(mat.name) : "";
+      mat.customProgramCacheKey = () => finish + lighting;
       mat.onBeforeCompile = (s) => {
+        if (receiver) {
+          s.uniforms.storeAtlas = { value: atlas };
+          s.uniforms.bakeMix = baked;
+          s.vertexShader =
+            "attribute vec2 bakeUv; varying vec2 atlasUv;\n" +
+            s.vertexShader.replace(
+              "#include <begin_vertex>",
+              "#include <begin_vertex>\n atlasUv=bakeUv;",
+            );
+          s.fragmentShader =
+            "uniform sampler2D storeAtlas; uniform float bakeMix; varying vec2 atlasUv;\n" +
+            s.fragmentShader;
+        }
         s.vertexShader =
           "varying vec3 aisle;\n" +
           s.vertexShader.replace(
@@ -130,13 +180,13 @@ async function shop() {
  zone*=1.-.25*band;
  vec3 interior=outgoingLight*zone*mix(vec3(.98,.98,1.12),vec3(1.23,.87,.62),books);
  float dusk=smoothstep(2.1,6.,aisle.z);
- float slats=pow(.5+.5*cos((aisle.x-4.)*4.18879),.24);
  float lamp=exp(-2.*abs(aisle.z-5.32)-.76*abs(aisle.y-1.85));
  vec3 neon=mix(vec3(1.,.08,.025),vec3(.03,.61,1.),books);
  float wash=lamp*exp(-.62*abs(abs(aisle.x-4.)-2.5));
  float nearShelf=exp(-3.9*abs(abs(aisle.x)-1.256))*(1.-smoothstep(2.44,2.75,abs(aisle.z)));
  interior+=outgoingLight*nearShelf*vec3(.28,.205,.106);
- outgoingLight=interior*mix(vec3(1.),vec3(.57,.78,1.08),dusk)+vec3(.015,.039,.106)*dusk*slats+neon*wash*.195;
+ outgoingLight=interior*mix(vec3(1.),vec3(.57,.78,1.08),dusk)+vec3(.015,.039,.106)*dusk+neon*wash*.195;
+ ${lighting}
  ${finish}
  #include <opaque_fragment>`,
           );
@@ -218,6 +268,37 @@ async function shop() {
     payload.models.map((m) => () => model(m)),
   );
   const night = street(scene, world, camera, renderer, rig);
+  let lightingChanged = false;
+  if (atlas) {
+    const label = document.querySelector<HTMLElement>(".title span");
+    if (!label) throw Error("Missing lighting preview label");
+    const button = document.createElement("button");
+    button.type = "button";
+    const describe = () => {
+      label.textContent = baked.value ? "Baked · L to compare" : "Original · L to compare";
+      button.textContent = baked.value ? "Use original lighting" : "Use baked lighting";
+    };
+    const toggle = () => {
+      baked.value = 1 - baked.value;
+      night.invalidateReflection();
+      lightingChanged = true;
+      describe();
+    };
+    describe();
+    button.onclick = toggle;
+    ui("streetView").after(button);
+    window.addEventListener("keydown", (e) => {
+      if (
+        e.code === "KeyL" &&
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !document.querySelector("dialog[open]")
+      )
+        toggle();
+    });
+  }
   // Exercise the two offscreen passes and glass shaders before accepting
   // movement. drive() sizes the canvas and restores the entrance view.
   faceWindows();
@@ -247,7 +328,9 @@ async function shop() {
       if (turned) cached = "";
       const active = night.advance(dt);
       audio.step();
-      return active || turned;
+      const redraw = active || turned || lightingChanged;
+      lightingChanged = false;
+      return redraw;
     },
     night.capture,
   );

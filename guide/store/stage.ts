@@ -76,7 +76,7 @@ async function prepare() {
   await save("Ink.jpg", await sharp(atlas).resize(840).jpeg({ quality: 94 }).toBuffer());
   return id;
 }
-async function model(id: string) {
+async function model(id: string, source?: string) {
   const { path, parts } = await stage(id);
   const tmp = await storage.dir([...parts, "Temp"], true);
   const env = { ...process.env, AH_STAGE: path, TEMP: tmp, TMP: tmp };
@@ -86,12 +86,13 @@ async function model(id: string) {
       "--background",
       "--factory-startup",
       "--disable-autoexec",
+      ...(source ? [join(source, "AfterHours.blend")] : []),
       "--python-exit-code",
       "2",
       "--python",
-      resolve("guide/store/build.py"),
+      join(__dirname, "../../../guide/store", source ? "bake-store.py" : "build.py"),
     ],
-    { windowsHide: true, env, timeout: 360000, maxBuffer: 8 * 1024 ** 2 },
+    { windowsHide: true, env, timeout: source ? 45 * 60 * 1000 : 360000, maxBuffer: 8 * 1024 ** 2 },
   );
   console.log(
     stdout
@@ -99,7 +100,23 @@ async function model(id: string) {
       .filter((s) => s.startsWith("AH "))
       .join("\n"),
   );
-  await inspect(id);
+  if (!source) await inspect(id);
+}
+
+// stage.js bake-store <original stage>, then package.js <original stage> <lighting stage>.
+async function bakeStore(sourceId: string) {
+  const source = await stage(sourceId);
+  capacity((await storage.verify()).free, 500 * 1024 ** 2);
+  const id = randomUUID();
+  await storage.dir([...base, "Aisles", id], true);
+  console.log("Lighting stage", id);
+  await model(id, source.path);
+  const { path } = await stage(id);
+  const validator = require("gltf-validator");
+  const result = await validator.validateBytes(await readFile(join(path, "Shop.glb")));
+  assert.equal(result.issues.numErrors + result.issues.numWarnings, 0);
+  assert.equal((await stat(join(path, "Diffuse.rgb"))).size, 2304 * 2304 * 3 * 4);
+  assert.equal((await stat(join(path, "Raw.rgb"))).size, 2304 * 2304 * 3 * 4);
 }
 async function inspect(id: string) {
   const { path } = await stage(id);
@@ -202,7 +219,8 @@ async function main() {
   if (action === "ink") await prepare();
   else if (action === "inspect") await inspect(id);
   else if (action === "model") await model(id ?? (await prepare()));
-  else throw Error("Choose ink, model or inspect");
+  else if (action === "bake-store") await bakeStore(id);
+  else throw Error("Choose ink, model, bake-store or inspect");
 }
 if (require.main === module)
   main().catch((e) => {
