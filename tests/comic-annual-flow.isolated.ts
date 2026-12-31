@@ -81,6 +81,22 @@ async function acquireExclusiveFileLock(path: string, marker: string, seconds: n
   };
 }
 
+async function waitForAnnualSession(
+  state: State,
+  applicationPattern: string,
+  queryPattern: string,
+) {
+  for (let i = 0; i < 250; i++) {
+    const found = await state.pool.query(
+      "select 1 from pg_stat_activity where datname=current_database() and pid <> pg_backend_pid() and application_name like $1 and query ilike $2 limit 1",
+      [applicationPattern, queryPattern],
+    );
+    if (found.rowCount) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw Error("ANNUAL_SESSION_NOT_READY");
+}
+
 async function restoreFileMtimeNs(path: string, mtimeNs: bigint) {
   const fileTimeTicks = (mtimeNs / 100n) + 116444736000000000n;
   await new Promise<void>((resolve, reject) => {
@@ -1553,6 +1569,7 @@ test("lock loss during blocked sync update commits no post-loss DB mutation", as
     const syncing = syncAnnualReadingState(state, komga, series.id);
     await new Promise((resolve) => setTimeout(resolve, 160));
     assert.equal(komga.metadataPatches.length, 1, "metadata PATCH was in flight");
+    await waitForAnnualSession(state, "mm-annual-lock-%", "%pg_advisory_lock%");
     await state.pool.query(
       "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
     );
@@ -1936,7 +1953,8 @@ test("terminating operation lock during blocked bind transaction commits no file
         "book_annuals:" + series.id,
       ]);
       const binding = bindAnnual(state, storage, { id: "blocked-bind-tx", source: "blocked.cbz" });
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await waitForAnnualSession(state, "mm-annual-lock-%", "%pg_advisory_lock%");
+      await waitForAnnualSession(state, "mm-annual-op-%", "%pg_advisory_xact_lock%");
       await state.pool.query(
         "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname=current_database() and query ilike '%pg_advisory_lock%'",
       );
@@ -2822,6 +2840,8 @@ test("both locked temp and final cleanup survives temp unlink ctime change on re
         "select pg_terminate_backend(pid) from pg_stat_activity where datname=current_database() and application_name like 'mm-annual-lock-%' and pid <> pg_backend_pid()",
       );
       await assert.rejects(binding, /ANNUAL_LOCK_LOST/);
+      // Let the stale callback attempt cleanup while both files are still locked.
+      await new Promise((resolve) => setTimeout(resolve, 300));
       let cleanupRow:
         | { bind_token: string | null; bind_cleanup: { artifact?: string }[] }
         | undefined;
@@ -3498,6 +3518,332 @@ test("Requests complete-run following surfaces planned required annuals", async 
   });
 });
 
+test("hard-killed bind recovers persisted intent and adopts its unpublished final", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await createAnnual(state, {
+      id: "bind-crash-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+    });
+    const schema = (await state.pool.query("select current_schema() as schema")).rows[0]
+      .schema as string;
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-crash-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceBytes = await generateBook({ ...series, id: "demo", generated: true }, 1);
+      await writeFile(join(downloads, "source.cbz"), sourceBytes);
+      await state.pool.query(
+        "create function pause_final_update() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return NEW; end $$",
+      );
+      await state.pool.query(
+        "create trigger pause_final_update_trg before update on book_annuals for each row when (new.hash is not null and old.hash is null) execute function pause_final_update()",
+      );
+      const destination = annualBookPath(series, {
+        id: "bind-crash-annual",
+        annualNumber: 1,
+        year: 2019,
+        sortKey: 12.5,
+      });
+      const finalPath = join(dir, ...destination.parts, destination.name);
+      const childScript = `
+        const fs = require("node:fs/promises");
+        const path = require("node:path");
+        const { State } = require("./dist/packages/core/state.js");
+        const { bindAnnual } = require("./dist/packages/core/annuals.js");
+        (async () => {
+          const state = new State(process.env.SCHEMA);
+          const dir = process.env.DIR;
+          const downloads = path.join(dir, "Downloads", "Complete");
+          const storage = {
+            async intake(name) { const p = path.join(downloads, name); return { path: p, bytes: (await fs.stat(p)).size }; },
+            async publish(parts, name, bytes) { const folder = path.join(dir, ...parts); await fs.mkdir(folder, { recursive: true }); const p = path.join(folder, name); await fs.writeFile(p, bytes); return p; }
+          };
+          try { await bindAnnual(state, storage, { id: process.env.ANNUAL, source: "source.cbz" }); }
+          catch (error) { console.error(error && error.message); process.exitCode = 1; }
+          finally { await state.close().catch(() => {}); }
+        })();
+      `;
+      const child = spawn(
+        process.execPath,
+        ["--import=./scripts/readiness-isolation.cjs", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            SCHEMA: schema,
+            DIR: dir,
+            ANNUAL: "bind-crash-annual",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        },
+      );
+      let childErr = "";
+      child.stderr.on("data", (chunk) => (childErr += String(chunk)));
+      for (let i = 0; i < 300 && !existsSync(finalPath); i++)
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.ok(existsSync(finalPath), childErr);
+      for (let i = 0; i < 200; i++) {
+        const files = await readdir(dirname(finalPath));
+        if (files.length === 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (child.exitCode === null) child.kill();
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      await state.pool.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity where datname=current_database() and application_name like 'mm-annual-op-%' and pid <> pg_backend_pid()",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const crashed = (
+        await state.pool.query(
+          "select bind_token,bind_cleanup,hash,filename from book_annuals where annual_id=$1",
+          ["bind-crash-annual"],
+        )
+      ).rows[0] as {
+        bind_token: string | null;
+        bind_cleanup: { artifact?: string }[];
+        hash: string | null;
+        filename: string | null;
+      };
+      assert.ok(crashed.bind_token);
+      assert.ok(crashed.bind_cleanup.some((entry) => entry.artifact === "final"));
+      assert.equal(crashed.hash, null);
+      assert.equal(crashed.filename, null);
+      assert.ok(existsSync(finalPath));
+      await state.pool.query("drop trigger pause_final_update_trg on book_annuals");
+      let publishCalls = 0;
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          publishCalls++;
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const recovered = await bindAnnual(state, storage, {
+        id: "bind-crash-annual",
+        source: "source.cbz",
+      });
+      assert.equal(recovered.fileName, finalPath);
+      assert.ok(recovered.fileHash);
+      assert.equal(publishCalls, 0, "recovered bind must adopt without publishing another copy");
+      assert.equal(digest(await readFile(finalPath)), recovered.fileHash);
+      const row = (
+        await state.pool.query(
+          "select bind_token,bind_cleanup,hash,filename from book_annuals where annual_id=$1",
+          ["bind-crash-annual"],
+        )
+      ).rows[0] as {
+        bind_token: string | null;
+        bind_cleanup: unknown[];
+        hash: string | null;
+        filename: string | null;
+      };
+      assert.equal(row.bind_token, null);
+      assert.deepEqual(row.bind_cleanup, []);
+      assert.equal(row.hash, recovered.fileHash);
+      assert.equal(row.filename, finalPath);
+    } finally {
+      await state.pool
+        .query("drop trigger if exists pause_final_update_trg on book_annuals")
+        .catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("hard-killed sync recovers a pending managed Komga read-list create without conflict", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "sync-crash-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const schema = (await state.pool.query("select current_schema() as schema")).rows[0]
+      .schema as string;
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-sync-crash-"));
+    const store = join(dir, "remote-lists.json");
+    const blocker = await state.pool.connect();
+    blocker.on("error", () => undefined);
+    try {
+      await blocker.query("begin");
+      await blocker.query("lock table komga_readlists in exclusive mode");
+      const childScript = `
+        const fs = require("node:fs");
+        const { State } = require("./dist/packages/core/state.js");
+        const { syncAnnualReadingState } = require("./dist/packages/core/annuals.js");
+        const store = process.env.REMOTE_STORE;
+        const load = () => (fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, "utf8")) : []);
+        const save = (lists) => fs.writeFileSync(store, JSON.stringify(lists));
+        class FileKomga {
+          async libraryId(collection) { return "lib-" + collection.toLowerCase(); }
+          async resolveBookIds(_collection, names) { return new Map(names.map((name) => [name, "book:" + name])); }
+          async updateBookMetadata() {}
+          async listReadLists() { return load(); }
+          async createReadList(input) { const lists = load(); const id = "rl-" + (lists.length + 1); lists.push({ id, name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] }); save(lists); return { id }; }
+          async updateReadList(id, input) { const lists = load(); const found = lists.find((entry) => entry.id === id); if (found) { found.ordered = input.ordered; found.bookIds = [...input.bookIds]; save(lists); } }
+          async deleteReadList(id) { const lists = load(); const index = lists.findIndex((entry) => entry.id === id); if (index >= 0) { lists.splice(index, 1); save(lists); } }
+        }
+        (async () => {
+          const state = new State(process.env.SCHEMA);
+          try { await syncAnnualReadingState(state, new FileKomga(), process.env.SERIES); }
+          catch (error) { console.error(error && error.message); process.exitCode = 1; }
+          finally { await state.close().catch(() => {}); }
+        })();
+      `;
+      const child = spawn(
+        process.execPath,
+        ["--import=./scripts/readiness-isolation.cjs", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            SCHEMA: schema,
+            SERIES: series.id,
+            REMOTE_STORE: store,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        },
+      );
+      let childErr = "";
+      child.stderr.on("data", (chunk) => (childErr += String(chunk)));
+      for (let i = 0; i < 200; i++) {
+        if (existsSync(store)) {
+          try {
+            if (JSON.parse(await readFile(store, "utf8")).length > 0) break;
+          } catch {
+            // Store may be mid-write.
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.ok(existsSync(store), childErr);
+      assert.equal(JSON.parse(await readFile(store, "utf8")).length, 1);
+      if (child.exitCode === null) child.kill();
+      await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      await blocker.query("rollback");
+      blocker.release();
+      const pendingAfterCrash = (
+        await state.pool.query(
+          "select book_ids from komga_readlist_create where title=$1 and season=1",
+          [series.id],
+        )
+      ).rows;
+      assert.equal(pendingAfterCrash.length, 1);
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from komga_readlists where title=$1",
+            [series.id],
+          )
+        ).rows[0].n,
+        0,
+      );
+      const loadStore = async () =>
+        existsSync(store) ? (JSON.parse(await readFile(store, "utf8")) as unknown[]) : [];
+      const saveStore = async (lists: unknown[]) =>
+        writeFile(store, JSON.stringify(lists));
+      const komga = {
+        async libraryId(collection: string) {
+          return "lib-" + collection.toLowerCase();
+        },
+        async resolveBookIds(_collection: string, names: string[]) {
+          return new Map(names.map((name) => [name, "book:" + name]));
+        },
+        async updateBookMetadata() {},
+        async listReadLists() {
+          return (await loadStore()) as {
+            id: string;
+            name: string;
+            ordered?: boolean;
+            bookIds?: string[];
+          }[];
+        },
+        async createReadList(input: { name: string; ordered: boolean; bookIds: string[] }) {
+          const lists = (await loadStore()) as Record<string, unknown>[];
+          const id = "rl-" + (lists.length + 1);
+          lists.push({ id, name: input.name, ordered: input.ordered, bookIds: [...input.bookIds] });
+          await saveStore(lists);
+          return { id };
+        },
+        async updateReadList(
+          id: string,
+          input: { ordered: boolean; bookIds: string[] },
+        ) {
+          const lists = (await loadStore()) as Record<string, unknown>[];
+          const found = lists.find((entry) => entry.id === id);
+          if (found) {
+            found.ordered = input.ordered;
+            found.bookIds = [...input.bookIds];
+            await saveStore(lists);
+          }
+        },
+        async deleteReadList(id: string) {
+          const lists = (await loadStore()) as Record<string, unknown>[];
+          const index = lists.findIndex((entry) => entry.id === id);
+          if (index < 0) throw Error("KOMGA_HTTP");
+          lists.splice(index, 1);
+          await saveStore(lists);
+        },
+      };
+      const fresh = await syncAnnualReadingState(state, komga, series.id);
+      assert.equal(fresh.readList?.action, "created");
+      const second = await syncAnnualReadingState(state, komga, series.id);
+      assert.equal(second.readList?.action, "unchanged");
+      assert.equal((await loadStore()).length, 1);
+      const tracked = (
+        await state.pool.query("select komga_id from komga_readlists where title=$1", [
+          series.id,
+        ])
+      ).rows;
+      assert.equal(tracked.length, 1);
+      assert.equal(tracked[0]?.komga_id, "rl-1");
+      assert.equal(
+        (
+          await state.pool.query(
+            "select count(*)::int as n from komga_readlist_create where title=$1",
+            [series.id],
+          )
+        ).rows[0].n,
+        0,
+      );
+    } finally {
+      await blocker.query("rollback").catch(() => undefined);
+      try {
+        blocker.release();
+      } catch {
+        // Already released.
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("migration 0133 upgrades additively through 0134 and 0135 with FKs, defaults and preserved state", async () => {
   assert.equal(
     (globalThis as { __READINESS_ISOLATION_ACTIVE__?: boolean }).__READINESS_ISOLATION_ACTIVE__,
@@ -3560,6 +3906,19 @@ test("migration 0133 upgrades additively through 0134 and 0135 with FKs, default
     // The additive 0135 DDL is safe to re-run directly.
     await state.pool.query(cleanupSql);
     await state.pool.query(cleanupSql);
+    const ledger136 = (
+      await state.pool.query(
+        "select name,hash from migrations where name='0136_annual_readlist_create_recovery.sql'",
+      )
+    ).rows[0];
+    const recoverySql = await readFile(
+      "migrations/0136_annual_readlist_create_recovery.sql",
+      "utf8",
+    );
+    assert.ok(ledger136);
+    assert.equal(ledger136.hash, digest(recoverySql.replaceAll("\r\n", "\n")));
+    await state.pool.query(recoverySql);
+    await state.pool.query(recoverySql);
     const columns = (
       await state.pool.query(
         "select column_name from information_schema.columns where table_schema=$1 and table_name='book_annuals'",
@@ -3601,6 +3960,14 @@ test("migration 0133 upgrades additively through 0134 and 0135 with FKs, default
     ).rows.map((row: { column_name: string }) => row.column_name);
     for (const column of ["title", "season", "name", "komga_id", "book_ids", "synced_at"])
       assert.ok(readlistColumns.includes(column), column);
+    const createRecoveryColumns = (
+      await state.pool.query(
+        "select column_name from information_schema.columns where table_schema=$1 and table_name='komga_readlist_create'",
+        [schema],
+      )
+    ).rows.map((row: { column_name: string }) => row.column_name);
+    for (const column of ["title", "season", "name", "book_ids", "token", "created_at"])
+      assert.ok(createRecoveryColumns.includes(column), column);
     const progress = (
       await state.pool.query("select position,completed from progress where title=$1 and unit=12", [
         series.id,

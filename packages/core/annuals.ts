@@ -311,8 +311,9 @@ async function withAnnualOperationLock<T>(
     }
   };
   let lockLossHandled = false;
+  let operationFinished = false;
   const handleLockLoss = (error: unknown) => {
-    if (lockLossHandled) return;
+    if (lockLossHandled || operationFinished) return;
     lockLossHandled = true;
     if (!lockError)
       lockError =
@@ -322,6 +323,9 @@ async function withAnnualOperationLock<T>(
     rejectLock(Error("ANNUAL_LOCK_LOST"));
   };
   lockClient.on("error", handleLockLoss);
+  // A server-side terminate can close an idle lock session with only an end
+  // event depending on timing; treat that as lock loss unless we finished.
+  lockClient.on("end", () => handleLockLoss(Error("ANNUAL_LOCK_LOST")));
   let cleaned = false;
   const cleanup = async () => {
     if (cleaned) return;
@@ -374,6 +378,7 @@ async function withAnnualOperationLock<T>(
         applicationName: String(identity.application_name),
       };
   } catch {
+    operationFinished = true;
     abort.abort();
     await cleanup();
     throw Error("ANNUAL_LOCK_LOST");
@@ -391,6 +396,7 @@ async function withAnnualOperationLock<T>(
       () => ({ lockLost: true as const }),
     ),
   ]);
+  operationFinished = true;
   if ("lockLost" in result) {
     abort.abort();
     abortOperationClient();
@@ -1847,7 +1853,9 @@ async function cleanupFailedBindArtifacts(
           }
         | undefined;
       if (!owner) return;
-      let entries = parseBindCleanup(owner.bind_cleanup);
+      let entries = parseBindCleanup(owner.bind_cleanup).filter(
+        (entry) => entry.token !== bindToken,
+      );
       const seen = new Set<string>();
       for (const artifact of artifacts) {
         if (seen.has(artifact.path)) continue;
@@ -2041,6 +2049,7 @@ export async function bindAnnual(
           );
           if (tempPath.length > 1024) throw Error("ANNUAL_INVALID");
           tempIdentity = await captureIdentity(tempPath);
+          if (!tempIdentity) throw Error("ANNUAL_INVALID");
           throwIfAborted(signal);
           const stateAfterPublish = await db.query(
             "select state from book_annuals where annual_id=$1",
@@ -2048,6 +2057,39 @@ export async function bindAnnual(
           );
           if (stateAfterPublish.rows[0]?.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
           const finalPath = join(dirname(tempPath), destination.name);
+          // Persist recovery intent before linking/publishing final facts. The
+          // durable identity excludes ctime, so the pre-link temp identity also
+          // matches the final hard link unless content/mtime/size changes.
+          await runGuardedMutation(db, found.parent_title, signal, async () => {
+            const intent = (
+              await db.query(
+                "select bind_token,bind_cleanup from book_annuals where annual_id=$1 for update",
+                [id],
+              )
+            ).rows[0] as { bind_token: string | null; bind_cleanup: unknown } | undefined;
+            if (!intent || intent.bind_token !== bindToken)
+              throw Error("ANNUAL_DUPLICATE_FILE");
+            let entries = parseBindCleanup(intent.bind_cleanup);
+            entries = upsertBindCleanupEntry(entries, {
+              artifact: "temp",
+              path: tempPath!,
+              identity: tempIdentity!,
+              hash,
+              token: bindToken,
+            });
+            entries = upsertBindCleanupEntry(entries, {
+              artifact: "final",
+              path: finalPath,
+              identity: tempIdentity!,
+              hash,
+              token: bindToken,
+            });
+            await db.query(
+              "update book_annuals set bind_cleanup=$2::jsonb where annual_id=$1",
+              [id, JSON.stringify(entries)],
+            );
+          });
+          throwIfAborted(signal);
           try {
             await link(tempPath, finalPath);
           } catch (error) {
@@ -2113,7 +2155,9 @@ export async function bindAnnual(
             ).rows[0] as { bind_token: string | null; bind_cleanup: unknown } | undefined;
             if (!tokenRow || tokenRow.bind_token !== bindToken)
               throw Error("ANNUAL_DUPLICATE_FILE");
-            let nextCleanup = parseBindCleanup(tokenRow.bind_cleanup);
+            let nextCleanup = parseBindCleanup(tokenRow.bind_cleanup).filter(
+              (entry) => entry.token !== bindToken,
+            );
             if (tempPath && tempIdentity) {
               nextCleanup = upsertBindCleanupEntry(nextCleanup, {
                 artifact: "temp",
@@ -2130,12 +2174,10 @@ export async function bindAnnual(
             ) {
               if (latest.fileHash !== hash) throw Error("ANNUAL_DUPLICATE_FILE");
               bound = latest;
-              if (tempPath && tempIdentity) {
-                await db.query("update book_annuals set bind_cleanup=$2::jsonb where annual_id=$1", [
-                  id,
-                  JSON.stringify(nextCleanup),
-                ]);
-              }
+              await db.query("update book_annuals set bind_cleanup=$2::jsonb where annual_id=$1", [
+                id,
+                JSON.stringify(nextCleanup),
+              ]);
             } else {
               await db.query(
                 "update book_annuals set hash=$2,filename=$3,label=coalesce($4,label),placement_locked=true,placement_key=$5,bind_token=null,last_error=null,bind_cleanup=$6::jsonb,updated_at=now() where annual_id=$1",
@@ -2219,7 +2261,7 @@ function sameIds(left: string[], right: string[]) {
 export async function annualSyncNeeded(state: State, parentTitle: string): Promise<boolean> {
   parentTitle = validateParentKey(parentTitle);
   const result = await state.pool.query(
-    "select 1 from book_annuals where parent_title=$1 and (filename is not null or komga_book_id is not null or bind_cleanup <> '[]'::jsonb) union all select 1 from komga_readlists where title=$1 and season=1 limit 1",
+    "select 1 from book_annuals where parent_title=$1 and (filename is not null or komga_book_id is not null or bind_cleanup <> '[]'::jsonb) union all select 1 from komga_readlists where title=$1 and season=1 union all select 1 from komga_readlist_create where title=$1 and season=1 limit 1",
     [parentTitle],
   );
   return Boolean(result.rowCount);
@@ -2254,6 +2296,27 @@ async function recordReadListCleanup(
   }
 }
 
+async function clearPendingReadListCreate(poolDb: Db, parentTitle: string, name: string) {
+  try {
+    await poolDb.query("delete from komga_readlist_create where title=$1 and season=1 and name=$2", [
+      parentTitle,
+      name,
+    ]);
+  } catch {
+    // Recovery intent is best-effort cleared once the list is tracked/deleted.
+  }
+}
+
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const values: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") return undefined;
+    values.push(item);
+  }
+  return values;
+}
+
 async function compensateCreatedReadList(
   poolDb: Db,
   komga: AnnualKomgaSyncClient,
@@ -2271,12 +2334,14 @@ async function compensateCreatedReadList(
   } catch {
     trackedId = undefined;
   }
-  if (trackedId === createdId) return;
-  try {
-    await komga.deleteReadList(createdId);
-  } catch {
-    await recordReadListCleanup(poolDb, parentTitle, name, createdId);
+  if (trackedId !== createdId) {
+    try {
+      await komga.deleteReadList(createdId);
+    } catch {
+      await recordReadListCleanup(poolDb, parentTitle, name, createdId);
+    }
   }
+  await clearPendingReadListCreate(poolDb, parentTitle, name);
 }
 
 async function cleanupPendingReadLists(
@@ -2503,8 +2568,14 @@ async function syncAnnualReadingStateLocked(
       [parentTitle, name],
     )
   ).rows[0] as { komga_id: string | null; book_ids: unknown } | undefined;
+  const pendingCreate = (
+    await db.query(
+      "select book_ids from komga_readlist_create where title=$1 and season=1 and name=$2",
+      [parentTitle, name],
+    )
+  ).rows[0] as { book_ids: unknown } | undefined;
   throwIfAborted(signal);
-  if (!hasAnnualBook && !tracked)
+  if (!hasAnnualBook && !tracked && !pendingCreate)
     return { skipped: false, collection, metadataPatched, metadataSkipped };
   throwIfAborted(signal);
   const libraryId = await komga.libraryId(collection);
@@ -2514,6 +2585,57 @@ async function syncAnnualReadingStateLocked(
   const remote = lists.find((list) => list.name === name);
   if (remote) {
     if (!tracked || !tracked.komga_id || tracked.komga_id !== remote.id) {
+      const expected = pendingCreate ? stringArray(pendingCreate.book_ids) : undefined;
+      const remoteIds = (remote.bookIds ?? []).map(String);
+      if (
+        pendingCreate &&
+        expected &&
+        remote.ordered === true &&
+        sameIds(remoteIds, expected)
+      ) {
+        // A prior sync crashed after creating this exact list intent before
+        // tracking committed. Adopt or delete only the proven pending list.
+        if (orderedBookIds.length === 0) {
+          throwIfAborted(signal);
+          await komga.deleteReadList(remote.id);
+          throwIfAborted(signal);
+          await runGuardedMutation(db, parentTitle, signal, async () => {
+            await db.query(
+              "delete from komga_readlist_create where title=$1 and season=1 and name=$2",
+              [parentTitle, name],
+            );
+          });
+          return {
+            skipped: false,
+            collection,
+            metadataPatched,
+            metadataSkipped,
+            readList: { id: remote.id, name, bookIds: [], action: "deleted" },
+          };
+        }
+        if (!sameIds(remoteIds, orderedBookIds)) {
+          throwIfAborted(signal);
+          await komga.updateReadList(remote.id, { ordered: true, bookIds: orderedBookIds });
+          throwIfAborted(signal);
+        }
+        await runGuardedMutation(db, parentTitle, signal, async () => {
+          await db.query(
+            "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
+            [parentTitle, name, remote.id, JSON.stringify(orderedBookIds)],
+          );
+          await db.query(
+            "delete from komga_readlist_create where title=$1 and season=1 and name=$2",
+            [parentTitle, name],
+          );
+        });
+        return {
+          skipped: false,
+          collection,
+          metadataPatched,
+          metadataSkipped,
+          readList: { id: remote.id, name, bookIds: orderedBookIds, action: "created" },
+        };
+      }
       return {
         skipped: false,
         collection,
@@ -2526,6 +2648,15 @@ async function syncAnnualReadingStateLocked(
           action: "conflict",
         },
       };
+    }
+    if (pendingCreate) {
+      throwIfAborted(signal);
+      await runGuardedMutation(db, parentTitle, signal, async () => {
+        await db.query(
+          "delete from komga_readlist_create where title=$1 and season=1 and name=$2",
+          [parentTitle, name],
+        );
+      });
     }
     if (orderedBookIds.length === 0) {
       throwIfAborted(signal);
@@ -2572,6 +2703,15 @@ async function syncAnnualReadingStateLocked(
       readList: { id: remote.id, name, bookIds: orderedBookIds, action: "updated" },
     };
   }
+  if (pendingCreate) {
+    throwIfAborted(signal);
+    await runGuardedMutation(db, parentTitle, signal, async () => {
+      await db.query(
+        "delete from komga_readlist_create where title=$1 and season=1 and name=$2",
+        [parentTitle, name],
+      );
+    });
+  }
   if (orderedBookIds.length === 0) {
     if (tracked) {
       throwIfAborted(signal);
@@ -2592,6 +2732,13 @@ async function syncAnnualReadingStateLocked(
     return { skipped: false, collection, metadataPatched, metadataSkipped };
   }
   throwIfAborted(signal);
+  await runGuardedMutation(db, parentTitle, signal, async () => {
+    await db.query(
+      "insert into komga_readlist_create(title,season,name,book_ids,token) values($1,1,$2,$3::jsonb,$4) on conflict(title,season,name) do update set book_ids=excluded.book_ids,token=excluded.token,created_at=now()",
+      [parentTitle, name, JSON.stringify(orderedBookIds), randomUUID()],
+    );
+  });
+  throwIfAborted(signal);
   const created = await komga.createReadList({ name, ordered: true, bookIds: orderedBookIds });
   const cleanupDb = poolDb ?? db;
   if (signal?.aborted) {
@@ -2606,6 +2753,10 @@ async function syncAnnualReadingStateLocked(
       await db.query(
         "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
         [parentTitle, name, created.id, JSON.stringify(orderedBookIds)],
+      );
+      await db.query(
+        "delete from komga_readlist_create where title=$1 and season=1 and name=$2",
+        [parentTitle, name],
       );
     });
   } catch (error) {
