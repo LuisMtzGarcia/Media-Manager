@@ -46,7 +46,7 @@ export function hasVolumeLabelToken(text: string): boolean {
 }
 
 const FORMAT_BRACKET_WORD_RE =
-  /\b(?:digital|scan|scans|scanned|paper|c2c|tpb|trade|paperback|hardcover|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|covers?|variants?|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|getcomics|comic|comics|dcp|steam|reprint|group|release|team|rebirth|relaunch)\b/i;
+  /\b(?:digital|scan|scans|scanned|paper|c2c|tpb|trade|paperback|hardcover|hc|omnibus|compendium|collection|collected|deluxe|edition|complete|fan|made|fanmade|retail|webrip|web|rip|fixed|repack|remastered|hd|sd|cbz|cbr|zip|rar|v|vol|volume|book|issue|part|chapter|ch|covers?|variants?|promo|preview|sample|noads|ads|empire|shan|marvel|dc|image|boom|idw|minutemen|glorith|danke|oak|lucaz|1r0n|compilation|unlimited|getcomics|comic|comics|dcp|steam|reprint|group|release|team|rebirth|relaunch)\b/i;
 
 function isReleaseGroupBracket(content: string) {
   const trimmed = content.trim();

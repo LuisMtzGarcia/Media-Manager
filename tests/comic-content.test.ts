@@ -4140,3 +4140,176 @@ test("flat generic issue enforces release filename year", async () => {
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /wrong issue/);
 });
+
+test("Deluxe issue files are not reassigned as collection volumes", async () => {
+  const walking: Title = {
+    id: "comic:walking-dead-deluxe",
+    name: "The Walking Dead Deluxe",
+    year: 2020,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "The Walking Dead Deluxe #1 (2020).cbz": zip(pages("a", 4)),
+      "The Walking Dead Deluxe #2 (2020).cbz": zip(pages("b", 4)),
+    }),
+    walking,
+    { units: [5, 6] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /missing issues 5/);
+});
+
+test("variant cover letter metadata keeps issue eligible", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman #1 (2016) (Digital) (Cover B).cbz": zip(pages("p", 4)),
+    }),
+    batman,
+    { units: [1] },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("HC collected edition matches release", async () => {
+  const hush: Title = {
+    id: "comic:batman-hush-hc",
+    name: "Batman: Hush (HC)",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman - Hush (HC) (2019) (Digital).cbz": zip(pages("p", 200)),
+    }),
+    hush,
+    {
+      units: [1],
+      releaseName: "Batman - Hush (HC) (2019) (Digital)",
+    },
+  );
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("collection volumes must match collected story not just series", async () => {
+  const hush: Title = {
+    id: "comic:batman-hush-tpb",
+    name: "Batman: Hush (TPB)",
+    year: 2019,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman Vol. 1 - The City of Owls (TPB) (2019).cbz": zip(
+        pages("a", 120),
+      ),
+      "Batman Vol. 2 - The City of Owls (TPB) (2019).cbz": zip(
+        pages("b", 120),
+      ),
+    }),
+    hush,
+    { units: [1, 2], releaseName: "Batman Vol. 1-2 (TPB) (2019)" },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("flat Deluxe single uses release name proof for issue above one", async () => {
+  const walking: Title = {
+    id: "comic:walking-dead-deluxe",
+    name: "The Walking Dead Deluxe",
+    year: 2020,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  const report = await inspectComicContent(zip(pages("p", 22)), walking, {
+    units: [2],
+    releaseName: "The Walking Dead Deluxe #2 (2020)",
+  });
+  assert.equal(report.ok, true, report.reason);
+});
+
+test("tiny Deluxe single issue is refused", async () => {
+  const walking: Title = {
+    id: "comic:walking-dead-deluxe",
+    name: "The Walking Dead Deluxe",
+    year: 2020,
+    kind: "comic",
+    aliases: [],
+    finished: false,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "The Walking Dead Deluxe #2 (2020).cbz": zip(pages("p", 12)),
+    }),
+    walking,
+    { units: [2] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /tiny page count/);
+});
+
+test("non-collected TPB wrapper story must match release", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Wrapper/Batman Vol. 1 - Hush (TPB) (2017).cbz": zip({
+        ...pages("p", 176),
+        "ComicInfo.xml": strToU8(
+          "<ComicInfo><Series>Batman</Series><Title>Batman Vol. 1 - Hush</Title><Number>1</Number><Year>2017</Year><PageCount>176</PageCount></ComicInfo>",
+        ),
+      }),
+    }),
+    batman,
+    {
+      units: [1, 2, 3, 4, 5, 6],
+      releaseName: "Batman Vol. 1 - I Am Gotham (TPB) (2017)",
+    },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("unrelated plain CBZ in pack is refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Batman 001 (2016).cbz": zip(pages("a", 4)),
+      "Batman 002 (2016).cbz": zip(pages("b", 4)),
+      "Superman 003.cbz": zip(pages("c", 4)),
+    }),
+    batman,
+    { units: [1, 2] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});

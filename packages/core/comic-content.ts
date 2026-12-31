@@ -369,7 +369,7 @@ function seriesKey(value: string) {
   const withoutBrackets = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
   const text = withoutBrackets
     .replace(
-      /\b(?:omnibus|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /\b(?:omnibus|deluxe\s+edition|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|hc|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     )
     .replace(
@@ -383,9 +383,9 @@ function seriesKey(value: string) {
 }
 
 const COLLECTED_TITLE_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|saga\s+edition|edition)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|hc|saga\s+edition|edition)\b/i;
 const COLLECTED_EDITION_WORDING_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|saga\s+edition|edition)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|hc|saga\s+edition|edition)\b/i;
 const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
 
 function isCollectedEditionTitle(title: Title) {
@@ -426,6 +426,12 @@ function collectedSeriesKeys(title: Title) {
 }
 
 function collectedVolumeNumber(value: string) {
+  if (
+    /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*\d{1,4}\s*[-\u2013\u2014~]\s*#?0*\d{1,4}(?!\d)/i.test(
+      value,
+    )
+  )
+    return undefined;
   const match = value.match(
     /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
   );
@@ -497,6 +503,44 @@ function collectedReleaseConflict(title: Title, releaseName?: string) {
   return "different work" as const;
 }
 
+function collectedPlanStoryConflict(
+  candidate: Candidate,
+  info: BookInfo | undefined,
+  releaseName?: string,
+) {
+  if (!releaseName || !COLLECTED_TITLE_RE.test(releaseName))
+    return undefined;
+  const releaseText = releaseName
+    .replace(/\u00e2\u20ac[\u2018-\u201d\u2022\u00a6]?/g, " ")
+    .replace(
+      /#\s*0*\d{1,4}\s*[-\u2013\u2014~]\s*#?0*\d{1,4}(?!\d)/g,
+      " ",
+    )
+    .replace(/#\s*0*\d{1,4}(?!\d)/g, " ");
+  const releaseKey = seriesKey(releaseText);
+  if (!releaseKey) return undefined;
+  if (candidate.path) {
+    const normalizedPath = candidate.path.replace(
+      /\s+[a-z0-9-]+\.(?:com|net|org|info|io|xyz)\b.*$/i,
+      "",
+    );
+    const leaf = replaceFormatBrackets(
+      stripExt(leafSegment(normalizedPath)),
+    ).replace(/(?:#\s*|[\s._-]+)0*\d{1,4}$/u, "");
+    const key = seriesKey(leaf);
+    if (key && !sameKeyIgnoringThe(key, releaseKey))
+      return "different work" as const;
+  }
+  const embedded =
+    typeof info?.Title === "string" ? info.Title.trim() : "";
+  if (embedded) {
+    const key = seriesKey(embedded);
+    if (key && !sameKeyIgnoringThe(key, releaseKey))
+      return "different work" as const;
+  }
+  return undefined;
+}
+
 function infoMatchesTitle(title: Title, info: BookInfo | undefined) {
   if (!info) return undefined;
   const series = String(info.Series ?? "");
@@ -545,7 +589,7 @@ const SIDE_RE =
 const EXTRA_RE =
   /\b(?:extras?|bonus|cover\s*gallery|covers?|gallery|artwork|variant|promo|preview|sample)\b/i;
 const COLLECTED_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe|hardcover|collection|collected)\b/i;
+  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|deluxe\s+edition|hardcover|hc|collection|collected)\b/i;
 const EXPLICIT_ISSUE_RE =
   /(?:#\s*0*(\d{1,4})(?!\d)|\b(?:issue|iss|ch|chapter)\.?\s*#?0*(\d{1,4})(?!\d))/i;
 const EXPLICIT_ISSUE_FOLDER_RE =
@@ -744,15 +788,29 @@ function parseVolumeNumber(name: string): number | undefined {
 }
 
 function isExtraName(name: string) {
-  const leaf = leafSegment(name).replace(
-    /[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi,
-    " ",
-  );
+  const leaf = leafSegment(name)
+    .replace(/[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi, " ")
+    .replace(
+      /[\(\[\{]\s*(?:covers?|variants?)\s+[a-z0-9-]+\s*[\)\]\}]/gi,
+      " ",
+    );
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
 function titleSeriesKeys(title: Title) {
   return [title.name, ...(title.aliases ?? [])].map(seriesKey).filter(Boolean);
+}
+
+function pathMentionsSeries(title: Title, path: string) {
+  const pathTokens = new Set(titleTokens(path));
+  return [title.name, ...(title.aliases ?? [])].some((name) => {
+    const tokens = titleTokens(name);
+    if (!tokens.length) return false;
+    const matches = (candidateTokens: string[]) =>
+      candidateTokens.every((token) => pathTokens.has(token));
+    if (matches(tokens)) return true;
+    return tokens[0] === "the" && matches(tokens.slice(1));
+  });
 }
 
 function isShorthandSeriesKey(title: Title, key: string) {
@@ -1015,6 +1073,24 @@ function rootPageProof(
   }
   if (issues.size > 1) return "ambiguous" as const;
   if (issues.size === 1) return [...issues][0]!;
+  if (releaseName) {
+    const releaseRemainder = seriesIssueRemainder(title, releaseName);
+    if (releaseRemainder.matched) {
+      const releaseIssue = parseIssueFromText(
+        replaceFormatBrackets(releaseRemainder.remainder).trim(),
+      );
+      if (releaseIssue === unit) {
+        const releaseYear = statedYearEvidence(
+          title,
+          [releaseName],
+          releaseName,
+          info,
+          unit,
+        );
+        if (releaseYear.score > 0) return unit;
+      }
+    }
+  }
   if (matchedPages > 0) return unit === 1 ? 1 : ("unproven" as const);
   if (info && Number.isSafeInteger(info.Number) && info.Number > 0)
     return info.Number;
@@ -1307,6 +1383,7 @@ const EDITION_EXTRA_TOKENS = new Set([
   "compendium",
   "deluxe",
   "hardcover",
+  "hc",
   "tpb",
   "trade",
   "paperback",
@@ -1971,7 +2048,10 @@ export async function inspectComicContent(
         if (namedIssue !== undefined && namedIssue !== wanted[0])
           return reject("wrong issue", "single");
       }
-      if (candidate.pages < COMIC_CONTENT_MIN_SPECIAL_PAGES)
+      const singleFloor = /\bdeluxe\b/i.test(title.name)
+        ? COMIC_CONTENT_MIN_EDITION_PAGES_PER_ISSUE
+        : COMIC_CONTENT_MIN_SPECIAL_PAGES;
+      if (candidate.pages < singleFloor)
         return reject("tiny page count", "single");
       return {
         ok: true,
@@ -1987,6 +2067,12 @@ export async function inspectComicContent(
       if (seriesConflict) return reject(seriesConflict, "edition");
       const yearConflict = editionPathYearConflict(title, candidate);
       if (yearConflict) return reject(yearConflict, "edition");
+      const storyConflict = collectedPlanStoryConflict(
+        candidate,
+        info,
+        options.releaseName,
+      );
+      if (storyConflict) return reject(storyConflict, "edition");
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
@@ -2154,6 +2240,16 @@ export async function inspectComicContent(
       if (pageIssues.length === 1) issue = pageIssues[0];
     }
     if (issue !== undefined) {
+      if (!info && !collectedTitle && !wholeRun) {
+        const rank = issueCandidateRank(title, name, issue, info);
+        if (
+          rank.seriesScore !== 2 &&
+          rank.key !== "" &&
+          !isShorthandSeriesKey(title, rank.key) &&
+          !pathMentionsSeries(title, name)
+        )
+          return reject("different work", "issues");
+      }
       classified.push({ kind: "issue", candidate, unit: issue, path: candidate.path });
       continue;
     }
@@ -2317,6 +2413,13 @@ export async function inspectComicContent(
             unit > 0 ? unit : 1,
           );
           if (conflict) return reject(conflict, "edition");
+          const memberLeaf = replaceFormatBrackets(
+            stripExt(leafSegment(entry.candidate.path)),
+          );
+          const memberVolume = collectedVolumeConflict(title, memberLeaf);
+          if (memberVolume) return reject(memberVolume, "edition");
+          const memberStory = collectedReleaseConflict(title, memberLeaf);
+          if (memberStory) return reject(memberStory, "edition");
         }
       }
       const explicitUnits = new Set<number>();
