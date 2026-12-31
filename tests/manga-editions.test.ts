@@ -264,6 +264,9 @@ test("whole edition rejects extra language tags and paths", () => {
     "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
     "[VF] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
     "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
@@ -351,6 +354,16 @@ test("whole edition rejects extra language tags and paths", () => {
       prefix,
     );
   }
+  const groupEdition = wholeMangaEdition(finished, {
+    provider: "nyaa",
+    name: "Whole Ledger Master Edition v01-v03 (Complete)",
+    infoHash: "a".repeat(40),
+    seeds: 5,
+    language: "en",
+    files: editionFiles.map((file) => "[danke-Empire] " + file),
+  });
+  assert.ok(groupEdition);
+  assert.equal(groupEdition.volumes, 3);
   for (const marker of [
     "Art Book",
     "Art-Book",
@@ -453,6 +466,39 @@ test("parenthesized part bonus and spin-off chapter files are rejected", () => {
     const [verdict] = decide(target, [hit]);
     assert.equal(bookOffer(target, hit, verdict), undefined, file);
   }
+});
+
+test("scan-group tagged chapter files remain offerable", () => {
+  const title: Title = {
+    id: "manga:kagura-group",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const file = "[Rillant] Kagurabachi 121 [English].cbz";
+  assert.equal(wrongLanguage(file, title), false);
+  assert.equal(fileChapter(title, file), 121);
+  const parsed = parseMangaFile(title, file);
+  assert.equal(parsed?.kind, "chapter");
+  assert.equal(parsed?.kind === "chapter" ? parsed.number : undefined, 121);
+  assert.equal(packChapters(title, [file]).get(121)?.[0], file);
+  const hit: Hit = {
+    provider: "nyaa",
+    ref: "/view/9917",
+    name: "[Rillant] Kagurabachi 121 [English]",
+    infoHash: "2".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: [file],
+    bytes: 1024,
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  const [verdict] = decide(target, [hit]);
+  const offer = bookOffer(target, hit, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 121);
 });
 
 test("English subtitle Straw Hat and Next of Kin remain offerable", () => {
@@ -681,6 +727,10 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p HDTV.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTVRip.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es DDP5.1 TrueHD Atmos AV1.cbz",
+    "Kagurabachi 121 (2026) - The Sun - pt 1080p.cbz",
+    "Kagurabachi 121 (2026) - it 1080p.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p Blu-Ray.cbz",
     "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
@@ -708,6 +758,14 @@ test("single-file Nyaa path language gate blocks non-English offers", () => {
     "Kagurabachi 121 (2026) [afr].cbz",
     "Kagurabachi 121 (2026) [Chichewa].cbz",
     "Kagurabachi 121 (2026) [Oromo].cbz",
+    "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Version Russe].cbz",
+    "Kagurabachi 121 (2026) [Version Chinoise].cbz",
+    "Kagurabachi 121 (2026) [Version Coréen].cbz",
+    "Kagurabachi 121 (2026) [Version Vietnamien].cbz",
+    "Kagurabachi 121 (2026) [Version Turc].cbz",
+    "Kagurabachi 121 (2026) [Version Polonais].cbz",
+    "Kagurabachi 121 (2026) [VOSTFR].cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
     "Kagurabachi 121 (2026) [Espagnol].cbz",
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
@@ -864,6 +922,7 @@ test("English region tags and dash subtitles remain offerable", () => {
     "Kagurabachi 121 (2026) - The Sun - Per.cbz",
     "Kagurabachi 121 (2026) - The Sun - Nor.cbz",
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
     "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
     "Kagurabachi 121 (2026) v2.cbz",
     "Kagurabachi - Chap. 121 [English].cbz",

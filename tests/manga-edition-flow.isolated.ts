@@ -1635,6 +1635,71 @@ test("isolated single-file anthology pack auto-starts with exact file in series-
   assert.equal(plan.complete, true);
 });
 
+test("isolated scan-group tagged anthology pack file auto-starts in series-collection mode", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:group-tag-anthology",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const hash = "d".repeat(40);
+  const packs: AnthologyPack[] = [
+    {
+      id: 9105,
+      title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week 23 2026",
+      hash,
+      seeds: 5,
+      files: ["[Rillant] Kagurabachi 121 [English].cbz (7.1 MiB)"],
+    },
+  ];
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.equal(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 1);
+  await runNow(state, engine, request);
+  assert.equal(transfers.length, 1);
+  const plan = transfers[0].rule;
+  assert.ok(isBookPlan(plan));
+  assert.equal(plan.unit, 121);
+  assert.equal(plan.file, "[Rillant] Kagurabachi 121 [English].cbz");
+  assert.equal(plan.infoHash, hash);
+  assert.deepEqual(plan.coverage, [121]);
+  assert.equal(plan.complete, true);
+});
+
 test("isolated anthology retry is bounded and dedupes unchanged QUERY notes", async (t) => {
   const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
   (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
@@ -2431,6 +2496,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - The Sun - es HD.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p BluRay.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p HDTV.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es 1080p HDTVRip.cbz",
+    "Kagurabachi 121 (2026) - The Sun - es DDP5.1 TrueHD Atmos AV1.cbz",
+    "Kagurabachi 121 (2026) - The Sun - pt 1080p.cbz",
+    "Kagurabachi 121 (2026) - it 1080p.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 1080p Blu-Ray.cbz",
     "Kagurabachi 121 (2026) - The Sun - fr 1080p x264.cbz",
     "Kagurabachi 121 (2026) - The Sun - es 720p WEB-DL.cbz",
@@ -2454,6 +2523,14 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) [afr].cbz",
     "Kagurabachi 121 (2026) [Chichewa].cbz",
     "Kagurabachi 121 (2026) [Oromo].cbz",
+    "Kagurabachi 121 (2026) [Version Japonaise].cbz",
+    "Kagurabachi 121 (2026) [Version Russe].cbz",
+    "Kagurabachi 121 (2026) [Version Chinoise].cbz",
+    "Kagurabachi 121 (2026) [Version Coréen].cbz",
+    "Kagurabachi 121 (2026) [Version Vietnamien].cbz",
+    "Kagurabachi 121 (2026) [Version Turc].cbz",
+    "Kagurabachi 121 (2026) [Version Polonais].cbz",
+    "Kagurabachi 121 (2026) [VOSTFR].cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
     "Kagurabachi 121 (2026) [Espagnol].cbz",
     "Kagurabachi 121 (2026) (Version Espagnole).cbz",
@@ -2524,6 +2601,9 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
     "[VF] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Indo] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Version Japonaise] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Japonaise) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[VOSTFR] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
     "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
@@ -2657,6 +2737,8 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - The Sun - Per.cbz",
     "Kagurabachi 121 (2026) - The Sun - Nor.cbz",
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
+    "Kagurabachi 121 (2026) - Nail Polish (Digital) v2.cbz",
+    "[Rillant] Kagurabachi 121 [English].cbz",
     "Kagurabachi 121 (2026) (Digital) (Rillant) v2.cbz",
     "Kagurabachi 121 (2026) v2.cbz",
     "Kagurabachi - Chap. 121 [English].cbz",

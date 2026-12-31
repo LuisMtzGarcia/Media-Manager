@@ -31,6 +31,7 @@ import {
   cutSubtitleText,
   parseMangaFile,
   specialChapterMarker,
+  stripLeadingTags,
   stripTrailingRevision,
   untagTitleName,
   validUnit,
@@ -435,7 +436,9 @@ function matchesTitle(target: Target, name: string) {
   const effective =
     target.data.kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
   const tagged =
-    target.data.kind === "manga" ? untagTitleName(target.data, effective) : undefined;
+    target.data.kind === "manga"
+      ? (untagTitleName(target.data, effective) ?? stripLeadingTags(effective))
+      : undefined;
   const cleaned = cleanReleaseName(tagged ?? effective);
   const series = normalize(cleaned);
   const aliases = [target.data.name, ...target.data.aliases]
@@ -456,7 +459,8 @@ function exactIssueUnit(target: Target, name: string): number | undefined {
   const kind = target.data.kind;
   const leafName = kind === "manga" ? (name.split(/[\\/]/).at(-1) ?? name) : name;
   const tagged = kind === "manga" ? untagTitleName(target.data, leafName) : undefined;
-  const effective = tagged ?? leafName;
+  const effective =
+    tagged ?? (kind === "manga" ? stripLeadingTags(leafName) : leafName);
   const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
     if (/\b(?:c|ch|chap|chaps|chapter|chapters)\.?\s*#?\s*0*\d+\s*\.\s*\d+/i.test(effective))

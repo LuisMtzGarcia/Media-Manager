@@ -52,6 +52,10 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "thai tailandes tailandesa hindi hindustani hindu " +
     "espanhol espanhola espagnol espagnole espagnols espagnoles spagnolo spagnola spagnoli spagnole " +
     "melayu catala indo chichewa oromo " +
+    "japonaise japonaises russe russes chinois chinoise chinoises " +
+    "coreen coreenne coreens coreennes vietnamien vietnamienne vietnamiens vietnamiennes " +
+    "turc turque turques polonais polonaise polonaises " +
+    "vostfr vostf vosta vost " +
     "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
     "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
     "allemand allemande allemands allemandes tedesco tedesca tedeschi tedesche " +
@@ -591,6 +595,56 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       .filter(Boolean);
     for (const part of subtitleParts) {
       const partTokens = languageTokens(part).filter((token) => !token.insideTag);
+      if (!partTokens.length) continue;
+      const firstPartToken = partTokens[0];
+      if (firstPartToken.lower === "raw" || firstPartToken.lower === "raws") {
+        const rest = partTokens.slice(1);
+        if (
+          firstPartToken.raw !== firstPartToken.raw.toUpperCase() &&
+          rest.length > 0 &&
+          rest.every(
+            (token) =>
+              !isMetadataToken(token.raw) &&
+              !isSuffixToken(token) &&
+              !/^\d+(?:\.\d+)?p?$/i.test(token.lower) &&
+              /^[A-Za-z]/.test(token.raw),
+          )
+        )
+          continue;
+        return true;
+      }
+      if (languageMetadataToken(firstPartToken.raw)) {
+        const isEnglishTwo =
+          firstPartToken.raw.length === 2 &&
+          ENGLISH_SUBTITLE_2.has(firstPartToken.lower);
+        const isEnglishThree =
+          firstPartToken.raw.length === 3 &&
+          ENGLISH_SUBTITLE_3.has(firstPartToken.lower);
+        if (isEnglishThree) {
+          const rest = partTokens.slice(1);
+          const restLanguageMetadata = rest.some(
+            (token) =>
+              isMetadataToken(token.raw) &&
+              !isEnglishSubtitleCodeWord(token) &&
+              !isSuffixToken(token) &&
+              !/^\d+(?:\.\d+)?p?$/i.test(token.lower),
+          );
+          if (!restLanguageMetadata) continue;
+        }
+        if (isEnglishTwo) {
+          const rest = partTokens.slice(1);
+          if (rest.length === 0) continue;
+          const restLooksEnglishWords = rest.every(
+            (token) =>
+              (!languageMetadataToken(token.raw) || isEnglishSubtitleCodeWord(token)) &&
+              !isSuffixToken(token) &&
+              !/^\d+(?:\.\d+)?p?$/i.test(token.lower) &&
+              /^[A-Za-z]/.test(token.raw),
+          );
+          if (restLooksEnglishWords) continue;
+        }
+        return true;
+      }
       const nonSuffixTokens = partTokens.filter(
         (token) =>
           !isSuffixToken(token) &&
@@ -606,40 +660,43 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       )
         return true;
     }
-    const languageWordsInSubtitle = subtitleTokens.filter((token) =>
+    const titleTokens = subtitleTokens.filter(
+      (token) => !isSuffixToken(token) || languageMetadataWord(token.raw),
+    );
+    const languageWordsInSubtitle = titleTokens.filter((token) =>
       languageMetadataWord(token.raw),
     );
     if (languageWordsInSubtitle.length) {
       if (
         languageWordsInSubtitle.length !== 1 ||
-        subtitleTokens.some((token) =>
+        titleTokens.some((token) =>
           ["by", "translated", "translation"].includes(token.lower),
         ) ||
-        subtitleTokens.some(
+        titleTokens.some(
           (token) =>
             !languageMetadataWord(token.raw) && GROUP_WORDS.has(token.lower),
         )
       )
         return true;
-      const languageIndex = subtitleTokens.indexOf(languageWordsInSubtitle[0]);
+      const languageIndex = titleTokens.indexOf(languageWordsInSubtitle[0]);
       const languageLower = languageWordsInSubtitle[0].lower;
       let englishTitle = false;
-      if (subtitleTokens.length === 2) {
-        const other = subtitleTokens[languageIndex === 0 ? 1 : 0];
+      if (titleTokens.length === 2) {
+        const other = titleTokens[languageIndex === 0 ? 1 : 0];
         englishTitle = plainSubtitleWord(other);
-      } else if (subtitleTokens.length >= 3) {
+      } else if (titleTokens.length >= 3) {
         if (languageIndex === 0) {
-          englishTitle = plainSubtitleWord(subtitleTokens[1]);
-        } else if (languageIndex === subtitleTokens.length - 1) {
-          const previous = subtitleTokens[languageIndex - 1];
+          englishTitle = plainSubtitleWord(titleTokens[1]);
+        } else if (languageIndex === titleTokens.length - 1) {
+          const previous = titleTokens[languageIndex - 1];
           englishTitle = ["in", "from"].includes(previous.lower)
             ? COUNTRY_NAMES.has(languageLower)
             : [
                 "of", "at", "on", "for", "to", "under", "over", "about",
               ].includes(previous.lower);
         } else {
-          const previous = subtitleTokens[languageIndex - 1];
-          const next = subtitleTokens[languageIndex + 1];
+          const previous = titleTokens[languageIndex - 1];
+          const next = titleTokens[languageIndex + 1];
           englishTitle =
             plainSubtitleWord(next) &&
             !["by", "from", "translated", "translation"].includes(previous.lower) &&
@@ -869,7 +926,8 @@ export function fileChapter(t: Title, file: string) {
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );
-  const leaf = canonical.split("/").at(-1) ?? "";
+  const leafRaw = canonical.split("/").at(-1) ?? "";
+  const leaf = untagTitleName(t, leafRaw) ?? stripLeadingTags(leafRaw);
   const cleaned = leaf
     .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
     .replace(/[._]/g, " ")
@@ -888,10 +946,10 @@ export function fileChapter(t: Title, file: string) {
       if (/^v(?:ol(?:ume)?)?\.?$/i.test(next)) return undefined;
       let unit: number | undefined;
       let end = i + 2;
-      const marker = next.match(/^(?:c|ch|chapter)\.?\s*(\d+)$/i);
+      const marker = next.match(/^(?:c|ch|chap|chaps|chapter|chapters)\.?\s*(\d+)$/i);
       if (marker) {
         unit = Number(marker[1]);
-      } else if (/^(?:c|ch|chapter)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
+      } else if (/^(?:c|ch|chap|chaps|chapter|chapters)\.?$/i.test(next) && /^\d{1,5}$/.test(tokens[i + 2] ?? "")) {
         unit = Number(tokens[i + 2]);
         end = i + 3;
       } else {
@@ -919,7 +977,7 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
   const aliasList = [...new Set([t.name, ...t.aliases].map(normalize).filter(Boolean))].sort(
     (a, b) => b.length - a.length,
   );
-  const tokens = (untagTitleName(t, value) ?? value)
+  const tokens = (untagTitleName(t, value) ?? stripLeadingTags(value))
     .replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "")
     .replace(/_/g, " ")
     .replace(/\s+/g, " ")
