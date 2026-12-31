@@ -645,11 +645,13 @@ class MemoryDB {
     }
     if (
       low.startsWith(
-        "select request from searches where request=$1 and revision=$2 and phase<>'cancelled' for update",
+        "select request from searches where request=$1 and revision=$2 and phase in ('waiting','searching','transferring','review') for update",
       )
     ) {
       const search = this.searches.get(String(params[0]));
-      return search && search.revision === Number(params[1]) && search.phase !== "cancelled"
+      return search &&
+        search.revision === Number(params[1]) &&
+        ["waiting", "searching", "transferring", "review"].includes(search.phase)
         ? this.ok([{ request: search.request }], 1)
         : this.ok([], 0);
     }
@@ -667,7 +669,7 @@ class MemoryDB {
     }
     if (
       low.startsWith(
-        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase<>'cancelled' where a.title=$3",
+        "select a.id from assets a join searches s on s.request=$1 and s.revision=$2 and s.enabled and s.phase in ('waiting','searching','transferring','review') where a.title=$3",
       )
     ) {
       const [request, revision, title, season, unit] = [
@@ -690,7 +692,7 @@ class MemoryDB {
         !asset ||
         search.revision !== revision ||
         !search.enabled ||
-        search.phase === "cancelled"
+        !["waiting", "searching", "transferring", "review"].includes(search.phase)
       )
         return this.ok([], 0);
       return this.ok([{ id: asset.id }], 1);
