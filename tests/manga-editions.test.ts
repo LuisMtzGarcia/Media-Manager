@@ -3,7 +3,7 @@ import test from "node:test";
 import { bookDecision, bookOffer } from "../packages/core/book-acquisition";
 import type { Title } from "../packages/core/catalog";
 import { decide, type Hit, type Target } from "../packages/core/selection";
-import { parseMangaFile, parseMangaRelease } from "../packages/core/book-feed-match";
+import { fileChapter, parseMangaFile, parseMangaRelease, wrongLanguage } from "../packages/core/book-feed-match";
 import { extractMangaClaims, rankMangaListing } from "../packages/core/manga-quality";
 import { parseMangaResults } from "../packages/core/book-catalog";
 import { wholeMangaEdition } from "../packages/core/manga";
@@ -194,6 +194,136 @@ test("bracketed title release is accepted as English in selection", () => {
   assert.ok(offer);
   assert.equal(offer.plan.volume?.number, 1);
   assert.equal(offer.plan.volume?.edition, "oshi-v1");
+});
+
+test("title It bare chapter remains offerable in English", () => {
+  const title: Title = {
+    id: "manga:it",
+    name: "It",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const release: Hit = {
+    provider: "nyaa",
+    ref: "/view/9907",
+    name: "It 121 (2026) (Digital) (Rillant)",
+    infoHash: "e".repeat(40),
+    seeds: 5,
+    issuer: "Rillant",
+    language: "en",
+    files: ["It 121 (2026) (Digital) (Rillant).cbz"],
+    bytes: 1024,
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  assert.equal(wrongLanguage(release.name, title), false);
+  const [verdict] = decide(target, [release]);
+  assert.equal(verdict.outcome, "review");
+  const offer = bookOffer(target, release, verdict);
+  assert.ok(offer);
+  assert.equal(offer.unit, 121);
+});
+
+test("whole edition rejects extra language tags and paths", () => {
+  const finished: Title = {
+    id: "manga:whole-language",
+    name: "Whole Ledger",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 3,
+    volumeCount: 3,
+    publication: { through: 3, finished: true, source: "test" },
+  };
+  const editionFiles = [1, 2, 3].map(
+    (volume) =>
+      `Whole Ledger Master Edition v0${volume} (2023) (Digital) (danke-Empire).cbz`,
+  );
+  for (const name of [
+    "[SPA] Whole Ledger Master Edition v01-v03 (Complete)",
+    "ESLATAM/Whole Ledger Master Edition v01-v03 (Complete)",
+    "[日本語] Whole Ledger Master Edition v01-v03 (Complete)",
+  ]) {
+    assert.equal(wrongLanguage(name, finished), true, name);
+    assert.equal(
+      wholeMangaEdition(finished, {
+        provider: "nyaa",
+        name,
+        infoHash: "a".repeat(40),
+        seeds: 5,
+        language: "en",
+        files: editionFiles,
+      }),
+      undefined,
+      name,
+    );
+  }
+});
+
+test("parenthesized part bonus and spin-off chapter files are rejected", () => {
+  const manga: Title = {
+    id: "manga:kagura-special",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  for (const suffix of ["(Part 1)", "(Bonus)", "(Spin-Off)"]) {
+    const file = `Kagurabachi 121 (2026) ${suffix}.cbz`;
+    assert.equal(parseMangaFile(manga, file), undefined, file);
+    assert.equal(fileChapter(manga, file), undefined, file);
+    const release = file.replace(/\.cbz$/, "");
+    const hit: Hit = {
+      provider: "nyaa",
+      ref: "/view/9908",
+      name: release,
+      infoHash: "c".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const target: Target = { data: manga, season: 1, units: [121] };
+    const [verdict] = decide(target, [hit]);
+    assert.equal(bookOffer(target, hit, verdict), undefined, file);
+  }
+});
+
+test("single-file Nyaa path language gate blocks non-English offers", () => {
+  const title: Title = {
+    id: "manga:kagura-path",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+  };
+  const target: Target = { data: title, season: 1, units: [121] };
+  for (const file of [
+    "Jp-Vol.01/Kagurabachi 121 (2026) (Digital).cbz",
+    "Jp v1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Es vol 1/Kagurabachi 121 (2026) (Digital).cbz",
+    "Kagurabachi 121 (2026) FRA.cbz",
+    "Kagurabachi 121 (2026) [AR].cbz",
+    "Kagurabachi 121 (2026) (Digital) (Japonês).cbz",
+  ]) {
+    assert.equal(wrongLanguage(file, title), true, file);
+    const release: Hit = {
+      provider: "nyaa",
+      ref: "/view/9906",
+      name: "Kagurabachi 121 (2026) (Digital)",
+      infoHash: "d".repeat(40),
+      seeds: 5,
+      issuer: "Rillant",
+      language: "en",
+      files: [file],
+      bytes: 1024,
+    };
+    const [verdict] = decide(target, [release]);
+    assert.equal(bookOffer(target, release, verdict), undefined, file);
+  }
 });
 
 test("bracket-wrapped title chapter releases remain offerable in English", () => {

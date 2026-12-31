@@ -387,7 +387,7 @@ const MANGA_NON_SINGLE =
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
   if (/\b(?:part|pt)\.?\s*(?:\d+|[ivx]+)\b/i.test(rest)) return false;
-  if (/\b(?:bonus|extra|extras|special|variant|omnibus)\b/i.test(rest)) return false;
+  if (/\b(?:bonus|extra|extras|special|variant|omnibus|spin[- ]?off)\b/i.test(rest)) return false;
   if (/\bv\d+\b/i.test(rest)) return false;
   if (isMultiUnitTail(rest, allowedYear) || MANGA_CHAPTER_MARKER.test(rest)) return false;
   const stripped = rest
@@ -1339,7 +1339,14 @@ export function bookOffer(
     if (release.files !== undefined && !mixedPack) {
       if (!Array.isArray(release.files) || release.files.length !== 1) return;
       if (!bookPath(release.files[0])) return;
+      if (target.data.kind === "manga" && wrongLanguage(release.files[0], target.data)) return;
     }
+    if (
+      selectedFile &&
+      target.data.kind === "manga" &&
+      wrongLanguage(selectedFile, target.data)
+    )
+      return;
     return {
       plan: {
         ...base,

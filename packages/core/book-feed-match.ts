@@ -2,12 +2,26 @@ import { normalize, type Title } from "./catalog";
 import { component } from "./storage";
 
 const WRONG_LANGUAGE =
-  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|francés|frances|german|deutsch|deutsche|italian|italiano|italiana|japanese|japonais|japan|arabic|arab|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b|[\u0600-\u06FF]/i;
+  /\b(?:spanish|espanol|español|castellano|portuguese|português|portugues|french|français|francais|francés|frances|german|deutsch|deutsche|italian|italiano|italiana|japanese|japonais|japonês|japones|japonés|japan|arabic|arab|non[-\s]?english|multi(?:language)?|chinese|korean|russian|polish|turkish|indonesian|vietnamese)\b/i;
+const NON_LATIN_SCRIPT =
+  /[\u0600-\u06FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+function titleScriptRemainder(value: string, title?: LanguageTitle) {
+  let remaining = value;
+  for (const phrase of title ? [title.name, ...(title.aliases ?? [])] : []) {
+    if (phrase && NON_LATIN_SCRIPT.test(phrase))
+      remaining = remaining.split(phrase).join(" ");
+  }
+  return remaining;
+}
+function hasWrongScript(value: string, title?: LanguageTitle) {
+  return NON_LATIN_SCRIPT.test(titleScriptRemainder(value, title));
+}
 const LANGUAGE_CODES = new Set([
   "es",
   "pt",
   "pt-br",
   "ptbr",
+  "eslatam",
   "fr",
   "de",
   "it",
@@ -20,14 +34,22 @@ const LANGUAGE_CODES = new Set([
   "zh",
   "ru",
   "ar",
+  "ara",
   "jap",
   "esp",
+  "spa",
   "fra",
+  "fre",
   "ger",
+  "deu",
   "ita",
   "rus",
   "kor",
   "chi",
+  "chs",
+  "cht",
+  "por",
+  "tha",
 ]);
 const METADATA_WORD = new Set([
   "chapter",
@@ -111,7 +133,7 @@ function languageTokens(value: string) {
   return tokens;
 }
 type LanguageTitle = Pick<Title, "name" | "aliases">;
-const KNOWN_TITLE_PHRASES = ["Oshi no Ko", "Raw Hero", "It Seems the Hero Is Dead"];
+const KNOWN_TITLE_PHRASES = ["Oshi no Ko", "Raw Hero", "It Seems the Hero Is Dead", "It"];
 function titlePhrases(title?: LanguageTitle) {
   return title ? [title.name, ...(title.aliases ?? [])] : KNOWN_TITLE_PHRASES;
 }
@@ -140,6 +162,7 @@ function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
     if (WRONG_LANGUAGE.test(content)) return true;
+    if (hasWrongScript(content, title)) return true;
     if (TAG_REGION.test(content)) return true;
     const words = content.match(/[A-Za-z0-9]+/g) ?? [];
     if (!words.some((word) => languageMetadataToken(word.toLowerCase()))) continue;
@@ -188,6 +211,12 @@ function isTitleWord(
     const wordsInPhrase = phraseWords(phrase);
     if (!wordsInPhrase.length) continue;
     for (let start = 0; start + wordsInPhrase.length <= words.length; start++) {
+      if (
+        wordsInPhrase.length === 1 &&
+        wordsInPhrase[0] === "it" &&
+        start !== 0
+      )
+        continue;
       if (
         wordsInPhrase.every((word, offset) => words[start + offset] === word) &&
         index >= start &&
@@ -301,6 +330,7 @@ export function untagTitleName(title: Title, value: string) {
 
 function wrongLanguageSegment(value: string, title?: LanguageTitle) {
   if (WRONG_LANGUAGE.test(value)) return true;
+  if (hasWrongScript(value, title)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
   if (tagHasWrongLanguage(stripped, title)) return true;
   const tokens = languageTokens(stripped);
@@ -513,10 +543,9 @@ export function fileChapter(t: Title, file: string) {
       if (
         tail.some(
           (token) =>
-            /^(?:part|pt)\.?$/i.test(token) ||
-            /^(?:part|pt)\.?\d+/i.test(token) ||
-            /^(?:bonus|extra|extras|special|variant|omnibus)$/i.test(token) ||
-            (/^#?\d{1,6}$/.test(token) && !/^(?:19|20)\d{2}$/.test(token)),
+            isUnsupportedTail(token) ||
+            (/^#?\d{1,6}$/.test(token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "")) &&
+              !/^(?:19|20)\d{2}$/.test(token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, ""))),
         )
       )
         return undefined;
@@ -636,10 +665,11 @@ function mangaFileLabel(t: Title, value: string, canonical: string): ParsedManga
 }
 
 function isUnsupportedTail(token: string) {
+  const value = token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "");
   return (
-    /^(?:part|pt)\.?$/i.test(token) ||
-    /^(?:part|pt)\.?\d+/i.test(token) ||
-    /^(?:bonus|extra|extras|special|variant|omnibus)$/i.test(token)
+    /^(?:part|pt)\.?$/i.test(value) ||
+    /^(?:part|pt)\.?\d+/i.test(value) ||
+    /^(?:bonus|extra|extras|special|variant|omnibus|spin[- ]?off)$/i.test(value)
   );
 }
 

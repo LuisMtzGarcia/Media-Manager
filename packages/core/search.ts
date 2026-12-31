@@ -800,7 +800,7 @@ export class Searches {
         const known = new Set(
           (
             await db.query(
-              "select detail from search_log where request=$1 and code='QUERY' order by id desc limit 500",
+              "select detail from search_log where request=$1 and code='QUERY' and happened>=date_trunc('day',now()) order by id desc limit 500",
               [s.request],
             )
           ).rows.map((row: { detail?: unknown }) => String(row.detail ?? "")),
