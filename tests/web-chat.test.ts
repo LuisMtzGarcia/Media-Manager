@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createDecipheriv, createECDH, createHmac, generateKeyPairSync, randomBytes, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   bindHost,
   isLoopbackHost,
@@ -281,4 +282,131 @@ test("page shell has no inline script or inline handlers and renders text safely
   assert.match(render, /textContent/);
   assert.match(html, /id="message-hint"/);
   assert.doesNotMatch(html, /Download a title or reply with a number/);
+});
+
+test("web composer sends a new mid for edited text and reuses the pending mid only for unchanged retries", async () => {
+  const source = readFileSync("apps/manager/web/app.js", "utf8").replace(
+    /^import .*;\s*$/gm,
+    "",
+  );
+  type FakeElement = {
+    textContent: string;
+    hidden: boolean;
+    disabled: boolean;
+    checked: boolean;
+    value: string;
+    listeners: Map<string, (event?: unknown) => unknown>;
+    classList: { toggle(): void };
+    addEventListener(type: string, listener: (event?: unknown) => unknown): void;
+  };
+  const element = (): FakeElement => {
+    const listeners = new Map<string, (event?: unknown) => unknown>();
+    return {
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      listeners,
+      classList: { toggle() {} },
+      addEventListener(type, listener) {
+        listeners.set(type, listener);
+      },
+    };
+  };
+  const elements = new Map<string, FakeElement>();
+  for (const id of [
+    "login-view",
+    "chat-view",
+    "pair-form",
+    "pair-code",
+    "pair-label",
+    "pair-submit",
+    "pair-status",
+    "messages",
+    "message-form",
+    "message-input",
+    "send-button",
+    "retry-button",
+    "send-status",
+    "connection-status",
+    "refresh-button",
+    "push-button",
+    "push-status",
+    "show-titles",
+  ])
+    elements.set(id, element());
+  const posts: Array<{ mid: string; text: string }> = [];
+  let failures = 0;
+  let generated = 0;
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const fetchStub = async (path: string, options: { body?: string } = {}) => {
+    if (path === "/api/session") return { ok: false, status: 401, json: async () => null };
+    if (path === "/api/message") {
+      const body = JSON.parse(String(options.body)) as { mid: string; text: string };
+      posts.push(body);
+      if (failures > 0) {
+        failures--;
+        return { ok: false, status: 500, json: async () => null };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          inbound: { id: 1, body: body.text },
+          message: { id: 2, body: "ok" },
+        }),
+      };
+    }
+    throw Error("unexpected fetch " + path);
+  };
+  runInNewContext(source, {
+    document: {
+      visibilityState: "visible",
+      addEventListener() {},
+      getElementById: (id: string) => elements.get(id) ?? null,
+    },
+    window: { addEventListener() {} },
+    fetch: fetchStub,
+    crypto: { randomUUID: () => "generated-mid-" + ++generated },
+    renderMessages() {},
+    enablePush() {},
+    console,
+  });
+  await flush();
+  const form = elements.get("message-form")!;
+  const input = elements.get("message-input")!;
+  const retry = elements.get("retry-button")!;
+  const submit = () => {
+    form.listeners.get("submit")?.({ preventDefault() {} });
+  };
+  input.value = "first try";
+  failures = 1;
+  submit();
+  await flush();
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0], { mid: "generated-mid-1", text: "first try" });
+  assert.equal(retry.hidden, false);
+
+  input.value = "corrected text";
+  failures = 1;
+  submit();
+  await flush();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1]!.text, "corrected text");
+  assert.notEqual(
+    posts[1]!.mid,
+    posts[0]!.mid,
+    "edited text after a lost response must not reuse the failed message id",
+  );
+  assert.equal(retry.hidden, false);
+
+  failures = 0;
+  retry.listeners.get("click")?.();
+  await flush();
+  assert.equal(posts.length, 3);
+  assert.deepEqual(posts[2], { mid: posts[1]!.mid, text: "corrected text" });
+  assert.equal(retry.hidden, true);
 });

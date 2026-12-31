@@ -407,7 +407,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       return "Use /unacquire ID REVISION from a fresh /results audit. No changes made.";
     const expected = Number(tokens[2]);
     const found = await db.query(
-      "select s.request,s.revision,s.enabled,s.phase from searches s join requests r on r.id=s.request where r.actor=$1 and s.request::text like $2 order by s.request limit 2 for update of s",
+      "select s.request,s.revision,s.enabled,s.phase,exists(select 1 from search_log l where l.request=s.request and l.code='ACQUISITION_DISABLED') disabled from searches s join requests r on r.id=s.request where r.actor=$1 and s.request::text like $2 order by s.request limit 2 for update of s",
       [actor, id + "%"],
     );
     const matches = found.rowCount ?? 0;
@@ -416,7 +416,8 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
         ? "Request ID is ambiguous. Use a longer request ID. No changes made."
         : "No matching request. No changes made.";
     const row = found.rows[0];
-    if (!row.enabled) return "Acquisition is already disabled for this request. No changes made.";
+    if (row.disabled)
+      return "Acquisition is already disabled and discovery is stopped for this request. No changes made.";
     if (Number(row.revision) !== expected)
       return "Search revision changed. Refresh /results and audit again. No changes made.";
     const permission = await db.query(
@@ -425,18 +426,19 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
     );
     if (permission.rowCount)
       return "Approval, pack or transfer evidence exists. Acquisition permission left unchanged.";
+    const closed = ["cancelled", "complete", "expired"].includes(row.phase);
+    const notice = closed
+      ? "Acquisition disabled for this closed search; discovery is stopped and follows are unchanged."
+      : "Acquisition disabled and discovery stopped for this request only; follows are unchanged. Use /retry " +
+        String(row.request).slice(0, 8) +
+        " to search again.";
     const updated = await db.query(
-      "update searches set enabled=false,revision=revision+1,changed=now() where request=$1 and revision=$2 and enabled",
-      [row.request, expected],
+      "update searches set enabled=false,phase=case when phase in ('cancelled','complete','expired') then phase else 'cancelled' end,summary=case when phase in ('cancelled','complete','expired') then summary else $3 end,revision=revision+1,changed=now() where request=$1 and revision=$2 and not exists(select 1 from search_log l where l.request=searches.request and l.code='ACQUISITION_DISABLED')",
+      [row.request, expected, notice],
     );
     if (updated.rowCount !== 1) return "Search changed before update. No changes made.";
-    await journal(
-      db,
-      row.request,
-      "ACQUISITION_DISABLED",
-      "Acquisition disabled for this request only; discovery remains active and follows are unchanged.",
-    );
-    return "Acquisition disabled for this request only; discovery remains active and follows are unchanged.";
+    await journal(db, row.request, "ACQUISITION_DISABLED", notice);
+    return notice;
   }
   if (op === "/stage") {
     if (!/^[a-f0-9-]{8,36}$/.test(id)) return stagingUsage;
@@ -464,7 +466,7 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
   const list = op === "/searches";
   if (!list && !/^[a-f0-9-]{8,36}$/.test(id)) return instructions;
   const searches = await db.query(
-    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,t.data as title_data,s.expires<=now() as expired from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
+    "select s.*,r.actor,r.season,r.title,r.units,t.data->>'year' as catalog_year,t.data->>'name' name,t.data->>'kind' kind,t.data as title_data,s.expires<=now() as expired,exists(select 1 from search_log l where l.request=s.request and l.code='ACQUISITION_DISABLED') disabled from searches s join requests r on r.id=s.request join titles t on t.id=r.title where r.actor=$1 and s.request::text like $2 order by s.changed desc limit 15 for update of s",
     [actor, list ? "%" : id + "%"],
   );
   if (list)
@@ -513,7 +515,11 @@ export async function control(db: PoolClient, actor: string, input: string): Pro
       s.name +
         " · " +
         s.phase +
-        (s.enabled ? " · acquisition enabled" : " · discovery only") +
+        (s.enabled
+          ? " · acquisition enabled"
+          : s.disabled
+            ? " · acquisition disabled · discovery stopped"
+            : " · discovery only") +
         " · revision " +
         s.revision,
       s.summary,

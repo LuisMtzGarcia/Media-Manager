@@ -142,23 +142,24 @@ test("isolated owner-scoped /unacquire disables only exact audited permission an
     assert.deepEqual(await searchRow(state, target), before);
     assert.deepEqual(await logRows(state, target), beforeLogs);
 
-    assert.match(
-      await run(state, owner, "/unacquire 11111111 7"),
-      /Acquisition disabled.*discovery remains active/i,
-    );
+    const disabledReply = await run(state, owner, "/unacquire 11111111 7");
+    assert.match(disabledReply, /Acquisition disabled and discovery stopped/i);
+    assert.doesNotMatch(disabledReply, /discovery remains active/i);
     const after = await searchRow(state, target);
     assert.equal(after.enabled, false);
     assert.equal(after.revision, 8);
-    assert.equal(after.phase, before.phase);
+    assert.equal(after.phase, "cancelled");
     assert.deepEqual(after.due, before.due);
     assert.deepEqual(after.expires, before.expires);
     assert.equal(after.attempt, before.attempt);
-    assert.equal(after.summary, before.summary);
+    assert.equal(after.summary, disabledReply);
+    assert.doesNotMatch(after.summary, /discovery remains active|Fixture review/i);
     const afterLogs = await logRows(state, target);
     assert.equal(afterLogs.length, beforeLogs.length + 1);
     assert.deepEqual(afterLogs.slice(0, beforeLogs.length), beforeLogs);
     assert.equal(afterLogs.at(-1).code, "ACQUISITION_DISABLED");
-    assert.match(afterLogs.at(-1).detail, /discovery remains active/i);
+    assert.equal(afterLogs.at(-1).detail, disabledReply);
+    assert.doesNotMatch(afterLogs.at(-1).detail, /discovery remains active/i);
     assert.deepEqual(
       (await state.pool.query("select * from discoveries where request=$1", [target])).rows,
       beforeDiscovery,
@@ -190,7 +191,8 @@ test("isolated owner-scoped /unacquire disables only exact audited permission an
       ).rows[0].n,
       0,
     );
-    assert.equal((await run(state, owner, "/unacquire 11111111 8")).includes("already disabled"), true);
+    const already = await run(state, owner, "/unacquire 11111111 8");
+    assert.match(already, /already disabled and discovery is stopped/i);
     assert.equal((await searchRow(state, target)).revision, 8);
     assert.equal((await logRows(state, target)).length, afterLogs.length);
 
@@ -265,6 +267,120 @@ test("isolated owner-scoped /unacquire disables only exact audited permission an
     assert.equal(
       (await run(state, owner, "/unacquire 44444444 4")).includes("Approval, pack or transfer"),
       true,
+    );
+  });
+});
+
+test("unacquire settles a stale waiting search as discovery stopped and never dispatches it", async () => {
+  await withSchema(async (state) => {
+    await state.tx((db) =>
+      state.put(db, {
+        id: "demo",
+        name: "Stale Harbor",
+        year: 2026,
+        kind: "movie" as const,
+        aliases: [],
+      }),
+    );
+    const id = "acacacac-0000-4000-8000-000000000001";
+    await seedRequest(state, {
+      id,
+      actor: "local",
+      enabled: true,
+      revision: 4,
+      phase: "waiting",
+      summary: "Retrying daily for new results.",
+      attempt: 2,
+    });
+    await state.pool.query(
+      "update searches set due=now()-interval '1 day',expires=now()+interval '10 days' where request=$1",
+      [id],
+    );
+    let collectCalls = 0;
+    const searches = new Searches(
+      state,
+      { transfer: async () => "pending", stop: async () => {} },
+      {
+        collect: async () => {
+          collectCalls++;
+          return { hits: [], notes: [] };
+        },
+      } as never,
+      async () => [],
+    );
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
+    );
+    const reply = await run(state, "local", "/unacquire " + id.slice(0, 8) + " 4");
+    assert.match(reply, /Acquisition disabled and discovery stopped/i);
+    assert.match(reply, /Use \/retry acacacac to search again/);
+    const after = await searchRow(state, id);
+    assert.equal(after.enabled, false);
+    assert.equal(after.phase, "cancelled");
+    assert.equal(after.revision, 5);
+    assert.equal(after.summary, reply);
+    assert.doesNotMatch(after.summary, /Retrying daily|discovery remains active/i);
+    const logs = await logRows(state, id);
+    assert.equal(logs.at(-1).code, "ACQUISITION_DISABLED");
+    assert.equal(logs.at(-1).detail, reply);
+    assert.deepEqual(await searches.due(), []);
+    await searches.run(id);
+    assert.equal(collectCalls, 0);
+    const settled = await searchRow(state, id);
+    assert.equal(settled.phase, "cancelled");
+    assert.equal(settled.summary, reply);
+    const results = await run(state, "local", "/results " + id.slice(0, 8));
+    assert.match(results, /cancelled · acquisition disabled · discovery stopped/);
+    assert.match(results, /discovery stopped.*Use \/retry acacacac/i);
+    assert.match(await run(state, "local", "/acquire " + id.slice(0, 8)), /closed.*\/retry/i);
+    assert.equal((await searchRow(state, id)).enabled, false);
+    assert.match(
+      await run(state, "local", "/unacquire " + id.slice(0, 8) + " 5"),
+      /already disabled and discovery is stopped/i,
+    );
+    assert.equal((await searchRow(state, id)).revision, 5);
+  });
+});
+
+test("unacquire stops a never-enabled discovery-only search", async () => {
+  await withSchema(async (state) => {
+    const id = "bdbdbdbd-0000-4000-8000-000000000001";
+    await seedRequest(state, {
+      id,
+      actor: "local",
+      enabled: false,
+      revision: 2,
+      phase: "searching",
+      summary: "Searching for new results.",
+      attempt: 0,
+    });
+    await state.pool.query("update searches set due=now()-interval '1 minute' where request=$1", [id]);
+    const searches = new Searches(state, {
+      transfer: async () => "pending",
+      stop: async () => {},
+    });
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
+    );
+    const reply = await run(state, "local", "/unacquire " + id.slice(0, 8) + " 2");
+    assert.match(reply, /Acquisition disabled and discovery stopped/i);
+    const after = await searchRow(state, id);
+    assert.equal(after.enabled, false);
+    assert.equal(after.phase, "cancelled");
+    assert.equal(after.revision, 3);
+    assert.equal(after.summary, reply);
+    assert.equal((await logRows(state, id)).at(-1).code, "ACQUISITION_DISABLED");
+    assert.deepEqual(await searches.due(), []);
+    assert.match(
+      await run(state, "local", "/retry " + id.slice(0, 8)),
+      /Search queued again/,
+    );
+    assert.equal((await searchRow(state, id)).enabled, true);
+    assert.deepEqual(
+      (await searches.due()).map((row) => row.request),
+      [id],
     );
   });
 });
