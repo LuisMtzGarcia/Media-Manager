@@ -424,7 +424,7 @@ export function mangaFileEvidence(
   const parsedFiles = files.length
     ? files.flatMap((file) => {
         const canonical = canonicalBookFile(file);
-        if (!canonical || wrongLanguage(canonical)) return [];
+        if (!canonical || wrongLanguage(canonical, t)) return [];
         const parsed = parseMangaFile(t, canonical);
         return parsed ? [parsed] : [];
       })

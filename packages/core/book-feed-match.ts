@@ -53,14 +53,20 @@ const EDITION_WORD = new Set([
 const VOLUME_OR_CHAPTER = /^(?:v|vol|volume|ch|chapter|c)\.?\d+/i;
 const STRONG_DELIMITER = /[\/\\!#+&|*=<>{}\[\]【】]/;
 const PUNCTUATION_DELIMITER = /[^A-Za-z0-9\s]/;
-function pathPrefixTag(segment: string) {
+function pathPrefixTag(segment: string, title?: LanguageTitle) {
   const match = segment.trim().match(/^([A-Za-z]+)(?:$|[\s_\-])/);
   if (!match) return false;
   const token = match[1];
   const lower = token.toLowerCase();
   if (!languageMetadataToken(lower)) return false;
+  const segmentKey = normalize(segment);
+  if (title) {
+    const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
+    if (aliases.some((alias) => segmentKey.startsWith(alias))) return false;
+  }
+  if (lower === "raw" || lower === "raws") return !segmentKey.startsWith("rawhero");
+  if (lower === "it" && token === "It") return false;
   const titleCase = token.charAt(0).toUpperCase() + token.slice(1).toLowerCase();
-  if (lower === "raw" || lower === "raws") return token !== titleCase;
   if (token !== titleCase) return true;
   const rest = segment.trim().slice(match[0].length).trim();
   return !/^(?:\d|v\d|vol|volume|ch|chapter)\b/i.test(rest);
@@ -97,66 +103,26 @@ function languageTokens(value: string) {
   }
   return tokens;
 }
-function tagHasWrongLanguage(value: string) {
+type LanguageTitle = Pick<Title, "name" | "aliases">;
+function tagAllowedTitle(title: LanguageTitle | undefined, content: string) {
+  const key = normalize(content);
+  if (!key) return false;
+  if (title) {
+    const aliases = [title.name, ...(title.aliases ?? [])].map(normalize).filter(Boolean);
+    return aliases.includes(key);
+  }
+  return key === "oshinoko" || key === "rawhero";
+}
+function tagHasWrongLanguage(value: string, title?: LanguageTitle) {
   for (const match of value.matchAll(/[\[(【]([^)\]】]*)[\])】]/g)) {
     const content = match[1] ?? "";
     if (!content.trim()) continue;
     if (WRONG_LANGUAGE.test(content)) return true;
     if (TAG_REGION.test(content)) return true;
-    const rawWords = content.match(/[A-Za-z0-9]+/g) ?? [];
-    const words = rawWords.map((word) => word.toLowerCase());
-    if (!words.some((word) => languageMetadataToken(word) || /^raws?$/.test(word))) continue;
-    const meaningful = words.filter(
-      (word) =>
-        !METADATA_WORD.has(word) &&
-        !EDITION_WORD.has(word) &&
-        !/^\d+$/.test(word) &&
-        !/^\d{3,4}[pi]$/i.test(word),
-    );
-    if (!meaningful.length) return true;
-    if (meaningful.every((word) => languageMetadataToken(word) || /^raws?$/.test(word)))
-      return true;
-    const codeIndices: number[] = [];
-    for (let index = 0; index < rawWords.length; index++)
-      if (LANGUAGE_CODES.has(rawWords[index].toLowerCase())) codeIndices.push(index);
-    if (codeIndices.length > 1) return true;
-    if (codeIndices.length === 1) {
-      const index = codeIndices[0];
-      const priorTitleWords = rawWords
-        .slice(0, index)
-        .filter(
-          (word) =>
-            !METADATA_WORD.has(word.toLowerCase()) &&
-            !EDITION_WORD.has(word.toLowerCase()) &&
-            !/^\d+$/.test(word) &&
-            !/^\d{3,4}[pi]$/i.test(word),
-        );
-      const afterCode = rawWords.slice(index + 1).every(
-        (word) =>
-          METADATA_WORD.has(word.toLowerCase()) ||
-          EDITION_WORD.has(word.toLowerCase()) ||
-          /^\d+$/.test(word) ||
-          /^\d{3,4}[pi]$/i.test(word),
-      );
-      if (!(afterCode && priorTitleWords.length >= 2)) return true;
-    }
-    const rawWordIndex = rawWords.findIndex((word) => /^raws?$/i.test(word));
-    if (rawWordIndex >= 0) {
-      const otherWords = rawWords.filter((_, index) => index !== rawWordIndex);
-      const titleWords = otherWords.filter(
-        (word) =>
-          /^[A-Za-z]+$/.test(word) &&
-          !METADATA_WORD.has(word.toLowerCase()) &&
-          !EDITION_WORD.has(word.toLowerCase()),
-      );
-      const allUpperTitle =
-        titleWords.length > 0 && titleWords.every((word) => word === word.toUpperCase());
-      const nextTitleWord = rawWords
-        .slice(rawWordIndex + 1)
-        .find((word) => /^[A-Za-z]+$/.test(word));
-      const rawHeroShape = !!nextTitleWord && nextTitleWord.toLowerCase() === "hero";
-      if (!allUpperTitle && !rawHeroShape) return true;
-    }
+    const words = content.match(/[A-Za-z0-9]+/g) ?? [];
+    if (!words.some((word) => languageMetadataToken(word.toLowerCase()))) continue;
+    if (tagAllowedTitle(title, content)) continue;
+    return true;
   }
   return false;
 }
@@ -218,6 +184,11 @@ function languageTokenRejected(
   const issueOrYearAfter =
     /(?:v|vol(?:ume)?|ch(?:apter)?|c)\.?\s*\d+|\d{1,4}/i.test(afterCurrent);
   if (titleWordRun >= 2 && issueOrYearAfter) return false;
+  const titleCaseCode =
+    current.raw.length > 1 &&
+    current.raw[0] === current.raw[0].toUpperCase() &&
+    current.raw.slice(1) === current.raw.slice(1).toLowerCase();
+  if (titleWordRun >= 2 && !next && titleCaseCode) return false;
   if (!next) return true;
   const nextVolumeOrChapter =
     VOLUME_OR_CHAPTER.test(next.lower) ||
@@ -320,10 +291,10 @@ export function untagTitleName(title: Title, value: string) {
   return rest ? content + " " + rest : content;
 }
 
-function wrongLanguageSegment(value: string) {
+function wrongLanguageSegment(value: string, title?: LanguageTitle) {
   if (WRONG_LANGUAGE.test(value)) return true;
   const stripped = value.replace(/\.(?:cbz|cbr|zip|rar|7z|pdf|epub)\b.*$/i, "");
-  if (tagHasWrongLanguage(stripped)) return true;
+  if (tagHasWrongLanguage(stripped, title)) return true;
   const tokens = languageTokens(stripped);
   for (let index = 0; index < tokens.length; index++) {
     const current = tokens[index];
@@ -338,13 +309,13 @@ function wrongLanguageSegment(value: string) {
   return false;
 }
 
-export function wrongLanguage(value: string) {
+export function wrongLanguage(value: string, title?: LanguageTitle) {
   const segments = value.split(/[\\/]+/).filter((segment) => segment.length > 0);
-  if (segments.length <= 1) return wrongLanguageSegment(value);
+  if (segments.length <= 1) return wrongLanguageSegment(value, title);
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
-    if (index < segments.length - 1 && pathPrefixTag(segment)) return true;
-    if (wrongLanguageSegment(segment)) return true;
+    if (index < segments.length - 1 && pathPrefixTag(segment, title)) return true;
+    if (wrongLanguageSegment(segment, title)) return true;
   }
   return false;
 }
@@ -689,7 +660,7 @@ export function packChapters(t: Title, files: readonly unknown[]): PackChapterMa
 // Chapter units always come from the individual listed files, never this title.
 export function nyaaMixedPack(raw: string, title: Title) {
   const full = normalizeListing(raw);
-  if (!full || wrongLanguage(full)) return false;
+  if (!full || wrongLanguage(full, title)) return false;
   const name = stripLeadingTags(raw);
   const volume = /\bv(?:ol(?:ume)?)?\.?\s*\d{1,4}(?:\s*-\s*v?\d{1,4})?(?![a-z0-9])/i.exec(name);
   if (!volume || volume.index === undefined) return false;

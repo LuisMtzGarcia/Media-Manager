@@ -400,7 +400,7 @@ function bareMangaChapter(target: Target, raw: string) {
   const title = target.data;
   if (title.kind !== "manga") return;
   const cleaned = cleanReleaseName(raw);
-  if (!cleaned || wrongLanguage(raw) || wrongLanguage(cleaned)) return;
+  if (!cleaned || wrongLanguage(raw, title) || wrongLanguage(cleaned, title)) return;
   if (MANGA_NON_SINGLE.test(cleaned)) return;
   for (const token of cleaned.matchAll(BARE_MANGA_CHAPTER)) {
     if (token.index === undefined) continue;
@@ -708,7 +708,7 @@ function collectionPlan(
     !available.has(unit) &&
     target.units.includes(unit) &&
     bookEnglishEvidence(release) &&
-    !wrongLanguage(entry.file);
+    !wrongLanguage(entry.file, target.data);
   const plan: BookPlan = {
     book: true,
     title: target.data.id,
@@ -1153,7 +1153,7 @@ export function bookOffer(
   if (
     target.data.kind === "manga" &&
     ((release.language !== undefined && release.language !== "en") ||
-      wrongLanguage(release.name))
+      wrongLanguage(release.name, target.data))
   )
     return;
   if (
@@ -1287,7 +1287,7 @@ export function bookOffer(
       const chapters = new Map<number, string[]>();
       for (const raw of release.files) {
         const canonical = canonicalBookFile(raw);
-        if (!canonical || !bookPath(canonical) || wrongLanguage(canonical)) continue;
+        if (!canonical || !bookPath(canonical) || wrongLanguage(canonical, target.data)) continue;
         if (!anthologyFileYearConsistent(release.name, canonical)) continue;
         const parsed = parseMangaFile(target.data, canonical);
         if (!parsed || parsed.kind !== "chapter") continue;

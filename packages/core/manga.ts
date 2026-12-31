@@ -732,10 +732,10 @@ function siblingSupport(
   let blocked = false;
   for (const name of siblingNames) {
     if (typeof name !== "string" || name === ownName) continue;
-    if (wrongLanguage(name)) continue;
+    if (wrongLanguage(name, t)) continue;
     const split = editionSplit(t, name);
     if (!split) continue;
-    if (wrongLanguage(split.restText) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
+    if (wrongLanguage(split.restText, t) || WHOLE_EDITION_REJECT.test(split.restText)) continue;
     const label = editionLabel(split.restText);
     const max = maxVolumeNumber(split.restCheck);
     const range = explicitRange(split.restCheck);
@@ -775,10 +775,10 @@ export function wholeMangaEdition(
   const infoHash = release.infoHash ?? "";
   if (!/^[a-f0-9]{40}$/i.test(infoHash)) return;
   const name = release.name;
-  if (wrongLanguage(name)) return;
+  if (wrongLanguage(name, t)) return;
   const own = editionSplit(t, name);
   if (!own) return;
-  if (wrongLanguage(own.restText) || WHOLE_EDITION_REJECT.test(own.restText)) return;
+  if (wrongLanguage(own.restText, t) || WHOLE_EDITION_REJECT.test(own.restText)) return;
   const files: { volume: number; file: string }[] = [];
   const seen = new Set<number>();
   for (const raw of release.files) {
@@ -786,13 +786,13 @@ export function wholeMangaEdition(
     if (!canonical) return;
     const isArchive = /\.(?:cbz|cbr|zip|rar|7z|pdf|epub)$/i.test(canonical);
     const leaf = canonical.split("/").at(-1) ?? canonical;
-    if (wrongLanguage(canonical)) return;
+    if (wrongLanguage(canonical, t)) return;
     const fileSplit = editionSplit(t, leaf);
     if (!fileSplit) {
       if (isArchive) return;
       continue;
     }
-    if (wrongLanguage(fileSplit.restText) || WHOLE_EDITION_REJECT.test(fileSplit.restText)) return;
+    if (wrongLanguage(fileSplit.restText, t) || WHOLE_EDITION_REJECT.test(fileSplit.restText)) return;
     const parsed = parseMangaFile(t, canonical);
     if (!parsed) {
       if (isArchive) return;

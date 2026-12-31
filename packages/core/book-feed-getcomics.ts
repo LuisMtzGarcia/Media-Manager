@@ -25,7 +25,7 @@ export function parseComicPage(body: string): Hit[] {
 
 export function comicUnit(raw: string, title: Title): number | undefined {
   const full = normalizeListing(raw);
-  if (!full || wrongLanguage(full) || NON_SINGLE.test(full)) return;
+  if (!full || wrongLanguage(full, title) || NON_SINGLE.test(full)) return;
   const name = stripLeadingTags(raw);
   if (!name) return;
   const match = ISSUE.exec(name);

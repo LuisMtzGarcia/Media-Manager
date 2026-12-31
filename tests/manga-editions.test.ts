@@ -196,6 +196,34 @@ test("bracketed title release is accepted as English in selection", () => {
   assert.equal(offer.plan.volume?.edition, "oshi-v1");
 });
 
+test("whole edition accepts It Seems title-particle release", () => {
+  const title: Title = {
+    id: "manga:it-seems",
+    name: "It Seems the Hero Is Dead",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    status: "finished",
+    finished: true,
+    released: 3,
+    volumeCount: 3,
+    publication: { through: 3, finished: true, source: "test" },
+  };
+  const files = [1, 2, 3].map(
+    (volume) => `It Seems the Hero Is Dead v0${volume} (2023) (Digital) (Yen Press).cbz`,
+  );
+  const edition = wholeMangaEdition(title, {
+    provider: "nyaa",
+    name: "It Seems the Hero Is Dead Complete Edition v01-v03 (Complete)",
+    infoHash: "d".repeat(40),
+    seeds: 5,
+    language: "en",
+    files,
+  });
+  assert.ok(edition);
+  assert.equal(edition.volumes, 3);
+});
+
 test("whole edition accepts Raw Hero edition tags while rejecting raw group names", () => {
   const rawHero: Title = {
     id: "manga:raw-hero",

@@ -125,7 +125,7 @@ export function parseNyaaPage(body: string): Hit[] {
 
 export function nyaaUnit(raw: string, title: Title): number | undefined {
   const full = normalizeListing(raw);
-  if (!full || wrongLanguage(full) || NON_SINGLE.test(full)) return;
+  if (!full || wrongLanguage(full, title) || NON_SINGLE.test(full)) return;
   const name = stripLeadingTags(raw);
   if (!name) return;
   const explicit = CHAPTER.exec(name);
