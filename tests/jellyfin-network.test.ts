@@ -178,6 +178,14 @@ test("Jellyfin startup uses the opt-in helper and setup accepts only the configu
   assert.match(jellyfin, /Sync-JellyfinNetworkConfiguration/);
   assert.match(jellyfin, /Test-JellyfinListenersComplete/);
   assert.match(setup, /AllowedListenerAddresses \$jellyfinAllowed/);
+  const supervisorPath = resolve(projectRoot, "scripts/service-supervisor.ps1");
+  if (existsSync(supervisorPath)) {
+    const supervisor = readFileSync(supervisorPath, "utf8");
+    if (supervisor.includes("Name='jellyfin'")) {
+      assert.doesNotMatch(supervisor, /AllowedListenerAddresses=@\('127\.0\.0\.1','192\.168\.1\.108'\)/);
+      assert.match(supervisor, /Get-ServiceSupervisionJellyfinAllowedAddresses/);
+    }
+  }
   const docs = readFileSync(resolve(projectRoot, "docs/DEVICE-SETUP.md"), "utf8");
   assert.match(docs, /JELLYFIN_LAN_ADDRESS/);
   assert.match(docs, /loopback-only by default/);

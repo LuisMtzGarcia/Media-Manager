@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { verifyDv } from "../packages/core/dv-verify";
 import {
@@ -153,7 +153,7 @@ interface Env {
 
 function makeEnv(): Env {
   const labelOf = (path: string): "source" | "candidate" =>
-    path.includes("candidate") ? "candidate" : "source";
+    path === candidate || basename(path).toLowerCase().includes("candidate") ? "candidate" : "source";
   const defaultFrameHashes = (): FrameHashes => ({
     count: FRAME_COUNT,
     digest: "e".repeat(64),
