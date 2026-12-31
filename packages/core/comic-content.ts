@@ -369,7 +369,7 @@ function seriesKey(value: string) {
   const withoutBrackets = value.replace(/[\(\[\{][^)\]\}]*[\)\]\}]/g, " ");
   const text = withoutBrackets
     .replace(
-      /\b(?:omnibus|deluxe\s+edition|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|hc|collection|collected|complete|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
+      /\b(?:omnibus|deluxe\s+edition|deluxe|edition|tpb|trade\s*paperbacks?|compendium|hardcover|hc|collection|collected|complete|book\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty)|fan\s*made|extended)\b\.?\s*#?\d*(?:\s*[-\u2013\u2014~]\s*\d+)?/gi,
       " ",
     )
     .replace(
@@ -382,10 +382,16 @@ function seriesKey(value: string) {
   return keyTokens.join(" ");
 }
 
-const COLLECTED_TITLE_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|hc|saga\s+edition|edition)\b/i;
-const COLLECTED_EDITION_WORDING_RE =
-  /\b(?:tpb|trade\s*paperbacks?|omnibus|compendium|ultimate\s+collection|epic\s+collection|collection|collected|complete|deluxe|hardcover|hc|saga\s+edition|edition)\b/i;
+const BOOK_NUMBER_WORDING =
+  "book\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|\\d{1,4})";
+const COLLECTED_TITLE_RE = new RegExp(
+  `\\b(?:tpb|trade\\s*paperbacks?|omnibus|compendium|collection|collected|complete|hardcover|hc|saga\\s+edition|edition|${BOOK_NUMBER_WORDING})\\b`,
+  "i",
+);
+const COLLECTED_EDITION_WORDING_RE = new RegExp(
+  `\\b(?:tpb|trade\\s*paperbacks?|omnibus|compendium|ultimate\\s+collection|epic\\s+collection|collection|collected|complete|deluxe|hardcover|hc|saga\\s+edition|edition|${BOOK_NUMBER_WORDING})\\b`,
+  "i",
+);
 const COMIC_CONTENT_MIN_COLLECTED_PAGES = 60;
 
 function isCollectedEditionTitle(title: Title) {
@@ -432,6 +438,12 @@ function collectedVolumeNumber(value: string) {
     )
   )
     return undefined;
+  const wordBook = value.match(/\bbook\s+([a-z]+|\d{1,4})\b/i);
+  if (wordBook) {
+    const raw = wordBook[1]!.toLowerCase();
+    const number = /^\d+$/.test(raw) ? Number(raw) : NUMBER_WORDS[raw];
+    if (Number.isSafeInteger(number) && number > 0) return number;
+  }
   const match = value.match(
     /\b(?:vol(?:ume)?|book|tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
   );
@@ -787,13 +799,29 @@ function parseVolumeNumber(name: string): number | undefined {
   return undefined;
 }
 
-function isExtraName(name: string) {
-  const leaf = leafSegment(name)
-    .replace(/[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi, " ")
+function stripVariantCoverMetadata(value: string) {
+  return value
     .replace(
-      /[\(\[\{]\s*(?:covers?|variants?)\s+[a-z0-9-]+\s*[\)\]\}]/gi,
+      /[\(\[\{]\s*\d+\s+(?:covers?|variants?)\s*[\)\]\}]/gi,
       " ",
-    );
+    )
+    .replace(/[\(\[\{]([^)\]\}]*)[\)\]\}]/g, (whole, content: string) => {
+      const text = content.trim();
+      if (!text) return whole;
+      if (/\bcover\s+gallery\b/i.test(text)) return whole;
+      if (/\bvariants?\b/i.test(text)) return " ";
+      if (/^\s*covers?\b/i.test(text)) return " ";
+      return whole;
+    })
+    .replace(
+      /\b(?:variant\s+)?covers?\s+(?!gallery\b)[a-z]\b/gi,
+      " ",
+    )
+    .replace(/\bvariant\s+covers?\b/gi, " ");
+}
+
+function isExtraName(name: string) {
+  const leaf = stripVariantCoverMetadata(leafSegment(name));
   return SIDE_RE.test(leaf) || EXTRA_RE.test(leaf);
 }
 
@@ -802,7 +830,18 @@ function titleSeriesKeys(title: Title) {
 }
 
 function pathMentionsSeries(title: Title, path: string) {
-  const pathTokens = new Set(titleTokens(path));
+  const parts = path.split("/").filter(Boolean);
+  const titleKeys = titleSeriesKeys(title);
+  const exactWrapper = parts.slice(0, -1).some((part) => {
+    const key = seriesKey(replaceFormatBrackets(stripExt(part)));
+    return (
+      !!key && titleKeys.some((titleKey) => sameKeyIgnoringThe(titleKey, key))
+    );
+  });
+  const mentionedPath = exactWrapper
+    ? (parts[parts.length - 1] ?? "")
+    : path;
+  const pathTokens = new Set(titleTokens(mentionedPath));
   return [title.name, ...(title.aliases ?? [])].some((name) => {
     const tokens = titleTokens(name);
     if (!tokens.length) return false;

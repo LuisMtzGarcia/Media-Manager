@@ -4313,3 +4313,90 @@ test("unrelated plain CBZ in pack is refused", async () => {
   assert.equal(report.ok, false);
   assert.match(report.reason ?? "", /different work/);
 });
+
+test("descriptive variant cover metadata keeps issue eligible", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Batman #1 (2016) (Digital) (Cover A - Greg Capullo).cbz",
+    "Batman #1 (2016) (Digital) (Variant Cover B).cbz",
+    "Batman #1 (2016) (Digital) (Cover A, B, C, D).cbz",
+    "Batman #1 (2016) Variant Cover B.cbz",
+    "Batman #1 (2016) (Digital) (Variant).cbz",
+    "Batman #1 (2016) (Digital) (Cover B Variant).cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({
+        [label]: zip({
+          ...pages("p", 22),
+          "ComicInfo.xml": strToU8(
+            "<ComicInfo><Series>Batman</Series><Number>1</Number><Year>2016</Year><PageCount>22</PageCount></ComicInfo>",
+          ),
+        }),
+      }),
+      batman,
+      { units: [1] },
+    );
+    assert.equal(report.ok, true, `${label}: ${report.reason}`);
+  }
+});
+
+test("Book One collected title and release are accepted", async () => {
+  const saga: Title = {
+    id: "comic:saga-book-one",
+    name: "Saga: Book One",
+    year: 2014,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const archive = pack({
+    "Saga - Book One (2014) (Digital).cbz": zip({
+      ...pages("p", 500),
+      "ComicInfo.xml": strToU8(
+        "<ComicInfo><Series>Saga</Series><Number>1</Number><Year>2014</Year><PageCount>500</PageCount></ComicInfo>",
+      ),
+    }),
+  });
+  const accepted = await inspectComicContent(archive, saga, {
+    units: [1],
+    releaseName: "Saga - Book One (2014) (Digital)",
+  });
+  assert.equal(accepted.ok, true, accepted.reason);
+  const wrongBook = await inspectComicContent(archive, saga, {
+    units: [1],
+    releaseName: "Saga - Book Two (2014) (Digital)",
+  });
+  assert.equal(wrongBook.ok, false);
+  assert.match(wrongBook.reason ?? "", /wrong issue/);
+});
+
+test("unrelated plain CBZ under series folder is refused", async () => {
+  const batman: Title = {
+    id: "comic:batman-2016",
+    name: "Batman",
+    year: 2016,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const folder of ["Batman", "Batman (2016)"]) {
+    const report = await inspectComicContent(
+      pack({
+        [`${folder}/Batman 001 (2016).cbz`]: zip(pages("a", 4)),
+        [`${folder}/Batman 002 (2016).cbz`]: zip(pages("b", 4)),
+        [`${folder}/Superman 003.cbz`]: zip(pages("c", 4)),
+      }),
+      batman,
+      { units: [1, 2] },
+    );
+    assert.equal(report.ok, false, folder);
+    assert.match(report.reason ?? "", /different work/);
+  }
+});
