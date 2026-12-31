@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { State } from "../packages/core/state";
 import { Requests } from "../packages/core/requests";
+import { Searches } from "../packages/core/search";
 
 test("search creation shares request transaction, replay and actor isolation", async () => {
   const parent = new State(),
@@ -64,6 +65,247 @@ test("search creation shares request transaction, replay and actor isolation", a
     assert.equal(
       (await state.pool.query("select * from searches where request=$1", [confirmed.request])).rowCount,
       1,
+    );
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+type ReconcileAsset = {
+  unit: number;
+  state: string;
+  hash?: string | null;
+  source?: boolean;
+  sourceHash?: string | false;
+  coveredByUnit?: number;
+};
+
+async function reconcileFixture(
+  state: State,
+  units: number[],
+  assets: ReconcileAsset[],
+  options: { enabled?: boolean; expires?: string; step?: string; post?: string } = {},
+) {
+  const id = crypto.randomUUID();
+  const title = "rec-" + crypto.randomUUID().slice(0, 8);
+  await state.pool.query("insert into titles(id,data) values($1,'{}')", [title]);
+  await state.pool.query(
+    "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+    [id, title, `{${units.join(",")}}`],
+  );
+  await state.pool.query(
+    "insert into searches(request,phase,enabled,due,expires) values($1,'processing',$2,now()-interval '1 hour',now()+$3::interval)",
+    [id, options.enabled ?? true, options.expires ?? "30 days"],
+  );
+  const ids = new Map<number, string>();
+  for (const a of assets) {
+    const aid = crypto.randomUUID();
+    ids.set(a.unit, aid);
+    const hash = a.hash === undefined ? title + "-" + a.unit : a.hash;
+    const coveredBy = a.coveredByUnit === undefined ? null : ids.get(a.coveredByUnit);
+    if (a.coveredByUnit !== undefined && !coveredBy) throw Error("MISSING_PARENT_FIXTURE");
+    await state.pool.query(
+      "insert into assets(id,title,season,unit,state,hash,covered_by) values($1,$2,1,$3,$4,$5,$6)",
+      [aid, title, a.unit, a.state, hash, coveredBy],
+    );
+    if (a.source)
+      await state.pool.query(
+        "insert into sources(asset,hash,source_name,size_bytes,evidence) values($1,$2,'t',1,'{}')",
+        [aid, a.sourceHash === false ? title + "-mismatch" : (a.sourceHash ?? hash)],
+      );
+  }
+  if (options.step || options.post) {
+    const asset = [...ids.values()][0];
+    await state.pool.query(
+      "insert into discoveries(request,key,release,decision,attempt) values($1,'k','{}','{}',0)",
+      [id],
+    );
+    await state.pool.query(
+      "insert into acquisition_steps(asset,request,key,state) values($1,$2,'k',$3)",
+      [asset, id, options.step ?? "bound"],
+    );
+    if (options.post)
+      await state.pool.query(
+        "insert into post_transfers(asset,request,key,revision,state) values($1,$2,'k',0,$3)",
+        [asset, id, options.post],
+      );
+  }
+  return id;
+}
+
+test("search reconcile completes only fulfilled stale processing, once, skipping locked rows", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const ready = { unit: 1, state: "available", source: true };
+    const fulfilled = await reconcileFixture(
+      state,
+      [1, 2],
+      [ready, { unit: 2, state: "available", source: true }],
+    );
+    const missing = await reconcileFixture(state, [1, 2], [ready]);
+    const nonready = await reconcileFixture(state, [1, 2], [ready, { unit: 2, state: "held" }]);
+    const needsSource = await reconcileFixture(state, [1], [{ unit: 1, state: "needs_source" }]);
+    const noEvidence = await reconcileFixture(state, [1], [{ unit: 1, state: "available" }]);
+    const badHash = await reconcileFixture(
+      state,
+      [1],
+      [{ unit: 1, state: "available", source: true, sourceHash: false }],
+    );
+    const disabled = await reconcileFixture(state, [1], [ready], { enabled: false });
+    const expired = await reconcileFixture(state, [1], [ready], { expires: "-1 hour" });
+    const s = new Searches(state, undefined as never);
+    const lock = await state.pool.connect();
+    try {
+      await lock.query("begin");
+      await lock.query("select request from searches where request=$1 for update", [fulfilled]);
+      assert.equal(await s.reconcile(), 0);
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [fulfilled])).rows[0]
+          .phase,
+        "processing",
+      );
+    } finally {
+      await lock.query("rollback").catch(() => {});
+      lock.release();
+    }
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_log where code='COMPLETE'")).rows[0].n,
+      0,
+    );
+    assert.equal((await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n, 0);
+    // Two concurrent runs competing for the single eligible row.
+    const [a, b] = await Promise.all([s.reconcile(), s.reconcile()]);
+    assert.equal(a + b, 1);
+    assert.equal(
+      (await state.pool.query("select phase from searches where request=$1", [fulfilled])).rows[0].phase,
+      "complete",
+    );
+    for (const id of [missing, nonready, needsSource, noEvidence, badHash, disabled, expired])
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "processing",
+      );
+    assert.equal(await s.reconcile(), 0);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_log where code='COMPLETE'")).rows[0].n,
+      1,
+    );
+    const alerts = await state.pool.query("select request,body from search_alerts");
+    assert.equal(alerts.rowCount, 1);
+    assert.equal(alerts.rows[0].request, fulfilled);
+    assert.match(alerts.rows[0].body, /Library verified/);
+  } finally {
+    await state.close();
+    await parent.pool.query("drop schema " + schema + " cascade");
+    await parent.close();
+  }
+});
+
+test("search reconcile accepts terminal steps and covered children, excluding active work", async () => {
+  const parent = new State(),
+    schema = "test_" + crypto.randomUUID().replaceAll("-", "");
+  await parent.migrate();
+  await parent.pool.query("create schema " + schema);
+  const state = new State(schema);
+  try {
+    await state.migrate();
+    const ready = { unit: 1, state: "available", source: true };
+    const completed: string[] = [];
+    for (const step of ["bound", "failed", "stopped", "prestopped", "prefailed"])
+      completed.push(await reconcileFixture(state, [1], [ready], { step }));
+    for (const post of ["handed", "stopped"])
+      completed.push(await reconcileFixture(state, [1], [ready], { step: "bound", post }));
+    // A realistic volume/collection child: state='available' with null hash,
+    // covered by an available parent with matching source evidence.
+    completed.push(
+      await reconcileFixture(
+        state,
+        [1, 2],
+        [
+          { unit: 1, state: "available", source: true },
+          { unit: 2, state: "available", hash: null, coveredByUnit: 1 },
+        ],
+      ),
+    );
+    const pending: string[] = [];
+    for (const step of [
+      "preparing",
+      "predownloading",
+      "prestaged",
+      "prestop",
+      "planned",
+      "downloading",
+      "checking",
+      "staging",
+    ])
+      pending.push(await reconcileFixture(state, [1], [ready], { step }));
+    for (const post of ["pending", "working", "held"])
+      pending.push(await reconcileFixture(state, [1], [ready], { step: "bound", post }));
+    pending.push(
+      await reconcileFixture(
+        state,
+        [1],
+        [
+          { unit: 2, state: "published", source: true },
+          { unit: 1, state: "available", hash: null, coveredByUnit: 2 },
+        ],
+      ),
+    );
+    pending.push(
+      await reconcileFixture(
+        state,
+        [1],
+        [
+          { unit: 2, state: "available", source: true, sourceHash: false },
+          { unit: 1, state: "available", hash: null, coveredByUnit: 2 },
+        ],
+      ),
+    );
+    pending.push(
+      await reconcileFixture(
+        state,
+        [1],
+        [
+          { unit: 2, state: "available" },
+          { unit: 1, state: "available", hash: null, coveredByUnit: 2 },
+        ],
+      ),
+    );
+    const s = new Searches(state, undefined as never);
+    assert.equal(await s.reconcile(), completed.length);
+    for (const id of completed)
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "complete",
+      );
+    for (const id of pending)
+      assert.equal(
+        (await state.pool.query("select phase from searches where request=$1", [id])).rows[0].phase,
+        "processing",
+      );
+    const logs = (await state.pool.query("select request from search_log where code='COMPLETE'")).rows
+      .map((r) => r.request)
+      .sort();
+    assert.deepEqual(logs, [...completed].sort());
+    const alerts = (await state.pool.query("select request from search_alerts")).rows
+      .map((r) => r.request)
+      .sort();
+    assert.deepEqual(alerts, [...completed].sort());
+    assert.equal(await s.reconcile(), 0);
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_log where code='COMPLETE'")).rows[0].n,
+      completed.length,
+    );
+    assert.equal(
+      (await state.pool.query("select count(*)::int n from search_alerts")).rows[0].n,
+      completed.length,
     );
   } finally {
     await state.close();

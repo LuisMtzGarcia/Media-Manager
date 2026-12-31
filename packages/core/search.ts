@@ -78,6 +78,60 @@ export class Searches {
       )
     ).rows as { request: string }[];
   }
+  // Stale `processing` searches are excluded from due()/current(), so without
+  // this they never reach `complete`. Fulfillment is positive, not the absence
+  // of `needs_source`: every distinct requested unit must have a verified-ready
+  // asset (state='available' with a hash-matching `sources` row, or a
+  // state='available' `covered_by` child whose available parent has
+  // hash-matching `sources` evidence), the search must still be enabled and
+  // unexpired, and no active acquisition/post-transfer work may remain.
+  // Terminal `bound`/failed/stopped steps do not block: their asset must still
+  // independently pass verification. Only candidate search rows are locked
+  // (SKIP LOCKED) so reconcile never waits on assets or inverts the
+  // searches-before-assets lock order used by intake/staging paths; the row
+  // limit and local statement timeout bound each worker iteration.
+  async reconcile() {
+    return this.state.tx(async (db) => {
+      await db.query("set local statement_timeout = '5s'");
+      const rows = (
+        await db.query(
+          `select s.request from searches s join requests r on r.id=s.request
+           where s.phase='processing' and s.enabled and s.due<=now() and s.expires>now()
+             and cardinality(array(select distinct u from unnest(r.units) u))>0
+             and not exists(
+               select 1 from unnest(r.units) u
+               where not exists(
+                 select 1 from assets a where a.title=r.title and a.season=r.season and a.unit=u
+                   and a.state='available'
+                   and (
+                     (a.hash is not null and exists(select 1 from sources src where src.asset=a.id and src.hash=a.hash))
+                     or (a.covered_by is not null and exists(
+                           select 1 from assets p join sources ps on ps.asset=p.id and ps.hash=p.hash
+                           where p.id=a.covered_by and p.title=a.title and p.season=a.season
+                             and p.state='available' and p.hash is not null))
+                   )
+               ))
+             and not exists(select 1 from acquisition_steps a where a.request=s.request
+               and a.state in ('preparing','predownloading','prestaged','prestop','planned','downloading','checking','staging'))
+             and not exists(select 1 from post_transfers pt where pt.request=s.request
+               and pt.state in ('pending','working','held'))
+           order by s.due, s.request limit 50 for update of s skip locked`,
+        )
+      ).rows as { request: string }[];
+      let count = 0;
+      for (const { request } of rows) {
+        const done = await db.query(
+          "update searches set phase='complete',summary='Library verified',due=now(),changed=now() where request=$1 and phase='processing' and enabled",
+          [request],
+        );
+        if (done.rowCount) {
+          count++;
+          await journal(db, request, "COMPLETE", "Library verified", true);
+        }
+      }
+      return count;
+    });
+  }
   private async current(id: string): Promise<Search | undefined> {
     const row = (
       await this.state.pool.query<Search & { audio_preference?: unknown; subtitle_preference?: unknown }>(

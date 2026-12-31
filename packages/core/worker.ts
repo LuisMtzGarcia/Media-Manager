@@ -419,6 +419,7 @@ export class Pipeline {
       await new Requests(this.state).reconcile();
       do {
         try {
+          await searches.reconcile();
           await acquisition.reconcile();
           await staging.reconcile();
           await postTransfer.reconcile();
