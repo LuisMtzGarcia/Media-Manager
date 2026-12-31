@@ -622,6 +622,7 @@ function validateSourceLabels(
   // An explicit issue number wins over a run-number volume label.
   if (issue.size === 1) {
     if (!issue.has(unit)) throw Error("BAD_METADATA");
+    if (chapter.size === 1 && !chapter.has(unit)) throw Error("BAD_METADATA");
     return;
   }
   // An explicit volume label identifies a volume. Never reinterpret it as a chapter.

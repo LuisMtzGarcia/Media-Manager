@@ -308,10 +308,14 @@ function declaredVolumeNumber(releaseName: string | undefined) {
 }
 
 function leafVolumeNumber(path: string) {
-  const leaf = stripExt(leafSegment(path));
-  const match = leaf.match(/\b(?:vol(?:ume)?|book)\b\.?\s*#?0*(\d{1,4})(?!\d)/i);
-  if (!match) return undefined;
-  const value = Number(match[1]);
+  const leaf = replaceFormatBrackets(stripExt(leafSegment(path)));
+  const marker = volumeMarkers(leaf).find((item) => item.index >= 0);
+  if (marker) return marker.value;
+  const tpb = leaf.match(
+    /\b(?:tpb|trade\s*paperbacks?)\b\.?\s*#?0*(\d{1,4})(?!\d)/i,
+  );
+  if (!tpb) return undefined;
+  const value = Number(tpb[1]);
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
@@ -791,12 +795,26 @@ function hasBareIssueAfterVolume(leaf: string) {
   return false;
 }
 
+const SPECIAL_ISSUE_RE =
+  /\b(?:annuals?|specials?|one[-\s]?shots?|holiday\s+specials?|giant[-\s]?size)\b/i;
+const CHAPTER_ORDINAL_RE =
+  /\b(?:chapter|ch|part|pt|episode|ep)\.?\s+(?:\d+|[a-z]+)\b/i;
+
+function segmentHasSpecialIssue(title: Title, segment: string) {
+  const leaf = stripExt(segment);
+  const remainder = seriesIssueRemainder(title, leaf);
+  if (remainder.matched)
+    return SPECIAL_ISSUE_RE.test(replaceFormatBrackets(remainder.remainder));
+  const key = seriesKey(leaf);
+  if (key && titleSeriesKeys(title).includes(key)) return false;
+  return SPECIAL_ISSUE_RE.test(replaceFormatBrackets(leaf));
+}
+
 function hasSpecialIssueMarker(title: Title, path: string) {
-  const remainder = seriesIssueRemainder(title, path);
-  if (!remainder.matched) return false;
-  return /\b(?:annuals?|specials?|one[-\s]?shots?|holiday\s+specials?|giant[-\s]?size)\b/i.test(
-    replaceFormatBrackets(remainder.remainder),
-  );
+  return path
+    .split("/")
+    .filter(Boolean)
+    .some((segment) => segmentHasSpecialIssue(title, segment));
 }
 
 function pageIssueEvidence(title: Title, candidate: Candidate) {
@@ -1169,6 +1187,53 @@ function issueCandidateRank(
   return { key, seriesScore, yearScore };
 }
 
+const EDITION_EXTRA_TOKENS = new Set([
+  "ultimate",
+  "saga",
+  "edition",
+  "collection",
+  "collected",
+  "complete",
+  "omnibus",
+  "compendium",
+  "deluxe",
+  "hardcover",
+  "tpb",
+  "trade",
+  "paperback",
+  "book",
+  "volume",
+  "vol",
+]);
+
+function editionSeriesConflict(title: Title, candidate: Candidate, unit: number) {
+  if (!candidate.path) return undefined;
+  const path = candidate.path.replace(
+    /\s+[a-z0-9-]+\.(?:com|net|org|info|io|xyz)\b.*$/i,
+    "",
+  );
+  const leaf = replaceFormatBrackets(stripExt(leafSegment(path)));
+  if (!/\p{L}/u.test(leaf)) return undefined;
+  const rank = issueCandidateRank(title, path, unit, candidate.info);
+  if (
+    rank.seriesScore === 2 ||
+    isShorthandSeriesKey(title, rank.key) ||
+    !rank.key ||
+    isPlaceholderSeriesKey(rank.key)
+  )
+    return undefined;
+  const keyTokens = rank.key.split(" ");
+  for (const titleKey of titleSeriesKeys(title)) {
+    const titleTokens = titleKey.split(" ");
+    if (!titleTokens.length || keyTokens.length < titleTokens.length) continue;
+    if (!titleTokens.every((token, index) => keyTokens[index] === token))
+      continue;
+    if (keyTokens.slice(titleTokens.length).every((token) => EDITION_EXTRA_TOKENS.has(token)))
+      return undefined;
+  }
+  return "different work" as const;
+}
+
 function issuePathConflict(title: Title, candidate: Candidate, unit: number) {
   if (!candidate.path) return undefined;
   const remainder = seriesIssueRemainder(title, candidate.path);
@@ -1524,6 +1589,8 @@ export async function inspectComicContent(
     );
     if (unsupported) return unsupported;
     if (collectedTitle) {
+      const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
+      if (seriesConflict) return reject(seriesConflict, "edition");
       if (candidate.path) {
         const leafVolume = leafVolumeNumber(candidate.path);
         const leafRange = leafVolumeRange(candidate.path);
@@ -1662,6 +1729,10 @@ export async function inspectComicContent(
         pages: candidate.pages,
         candidates: [{ unit: wanted[0]!, path: candidate.path, pages: candidate.pages }],
       };
+    }
+    {
+      const seriesConflict = editionSeriesConflict(title, candidate, wanted[0]!);
+      if (seriesConflict) return reject(seriesConflict, "edition");
     }
     if (candidate.path) {
       const leaf = stripExt(leafSegment(candidate.path));
@@ -1950,6 +2021,25 @@ export async function inspectComicContent(
         const unsupported = rejectUnsupported(entry.candidate, "edition");
         if (unsupported) return unsupported;
       }
+      if (collectedTitle) {
+        for (const entry of primary) {
+          if (!entry.candidate.path) continue;
+          const unit =
+            entry.kind === "volume"
+              ? entry.volume
+              : entry.kind === "issue"
+                ? entry.unit
+                : entry.kind === "range"
+                  ? entry.first
+                  : 1;
+          const conflict = editionSeriesConflict(
+            title,
+            entry.candidate,
+            unit > 0 ? unit : 1,
+          );
+          if (conflict) return reject(conflict, "edition");
+        }
+      }
       const explicitUnits = new Set<number>();
       for (const entry of primary) {
         const leaf = stripExt(leafSegment(entry.candidate.path));
@@ -2125,14 +2215,19 @@ export async function inspectComicContent(
     for (const entry of assigned) {
       const unsupported = rejectUnsupported(entry.candidate, "edition");
       if (unsupported) return unsupported;
-      if (!collectedTitle && !wholeRun) {
+      {
         const rank = issueCandidateRank(
           title,
           entry.candidate.path,
           entry.volume,
           entry.candidate.info,
         );
-        if (rank.seriesScore !== 2 || rank.yearScore === 0)
+        if (
+          rank.seriesScore !== 2 &&
+          !isShorthandSeriesKey(title, rank.key)
+        )
+          return reject("different work", "edition");
+        if (!collectedTitle && !wholeRun && rank.yearScore === 0)
           return reject("different work", "edition");
       }
     }
@@ -2200,6 +2295,16 @@ export async function inspectComicContent(
           " requested issues",
         "issues",
       );
+    for (const entry of usable) {
+      const leaf = replaceFormatBrackets(
+        stripExt(leafSegment(entry.candidate.path)),
+      );
+      if (
+        CHAPTER_ORDINAL_RE.test(leaf) &&
+        matchedSeriesPrefixEnd(title, leaf) < 0
+      )
+        return reject("different work", "issues");
+    }
     const tiny = usable.find(
       (entry) => entry.candidate.pages < COMIC_CONTENT_MIN_ISSUE_PAGES,
     );

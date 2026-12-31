@@ -3310,3 +3310,115 @@ test("range ComicInfo years and issue numbers inside the declared span are accep
     assert.equal(report.ok, true, `${year} #${number}: ${report.reason}`);
   }
 });
+
+test("collection and edition paths require exact series proof", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const folder: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 45; page++)
+    folder[`Nightwing (2016)/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const folderReport = await inspectComicContent(zip(folder), saga, {
+    units: [1, 2, 3],
+  });
+  assert.equal(folderReport.ok, false);
+  assert.match(folderReport.reason ?? "", /different work/);
+  const nestedReport = await inspectComicContent(
+    pack({ "Nightwing (2016).cbz": zip(pages("p", 45)) }),
+    saga,
+    { units: [1, 2, 3] },
+  );
+  assert.equal(nestedReport.ok, false);
+  assert.match(nestedReport.reason ?? "", /different work/);
+});
+
+test("unknown chapter ordinals from another title do not match by order", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Nightwing - Chapter One (2016).cbz": zip(pages("a", 4)),
+      "Nightwing - Chapter Two (2016).cbz": zip(pages("b", 4)),
+    }),
+    saga,
+    { units: [1, 2] },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("collected volume sets require the exact collection title", async () => {
+  const young: Title = {
+    id: "comic:young-avengers-collection",
+    name: "Young Avengers Ultimate Collection (TPB)",
+    year: 2010,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const report = await inspectComicContent(
+    pack({
+      "Avengers Ultimate Collection Vol. 1.cbz": zip(pages("a", 180)),
+      "Avengers Ultimate Collection Vol. 2.cbz": zip(pages("b", 180)),
+    }),
+    young,
+    { units: Array.from({ length: 12 }, (_, index) => index + 1) },
+  );
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /different work/);
+});
+
+test("explicit volume two or TPB two is refused as volume one", async () => {
+  const young: Title = {
+    id: "comic:young-avengers-collection",
+    name: "Young Avengers Ultimate Collection (TPB)",
+    year: 2010,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  for (const label of [
+    "Young Avengers Ultimate Collection v02 (2010).cbz",
+    "Young Avengers Ultimate Collection TPB 2 (2010).cbz",
+  ]) {
+    const report = await inspectComicContent(
+      pack({ [label]: zip(pages("p", 180)) }),
+      young,
+      { units: Array.from({ length: 12 }, (_, index) => index + 1) },
+    );
+    assert.equal(report.ok, false, label);
+    assert.match(report.reason ?? "", /missing volume 1/, label);
+  }
+});
+
+test("annual parent folders are detected anywhere in the path", async () => {
+  const saga: Title = {
+    id: "comic:saga-2012",
+    name: "Saga",
+    year: 2012,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const files: Record<string, Uint8Array> = {};
+  for (let page = 1; page <= 4; page++)
+    files[`Saga Annual/Scans/${String(page).padStart(3, "0")}.jpg`] = strToU8(
+      "p" + page,
+    );
+  const report = await inspectComicContent(zip(files), saga, { units: [1] });
+  assert.equal(report.ok, false);
+  assert.match(report.reason ?? "", /wrong issue/);
+});

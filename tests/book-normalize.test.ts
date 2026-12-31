@@ -1118,6 +1118,31 @@ test("normalizeBook explicit issue number wins over a run-number volume label", 
   );
 });
 
+test("normalizeBook chapter conflicts are refused even with explicit issue one", async () => {
+  const daredevil: Title = {
+    id: "comic:daredevil-2022",
+    name: "Daredevil",
+    year: 2022,
+    kind: "comic",
+    aliases: [],
+    finished: true,
+  };
+  const page = await jpeg("#102030");
+  for (const label of [
+    "Daredevil Ch 5 #001 (2022)",
+    "Daredevil Vol 8 Ch 5 #001 (2022)",
+  ]) {
+    const files: Record<string, Uint8Array> = {};
+    for (let index = 1; index <= 2; index++)
+      files[`${label}/${String(index).padStart(3, "0")}.jpg`] = page;
+    await assert.rejects(
+      normalizeBook(cbz(files), daredevil, 1, true, { collection: true }),
+      /BAD_METADATA/,
+      label,
+    );
+  }
+});
+
 function corruptCentralCrc(archive: Buffer, name: string) {
   const at = archive.lastIndexOf(Buffer.from(name));
   assert.ok(at > 46);
