@@ -7,16 +7,81 @@ import { join } from "node:path";
 import sharp from "sharp";
 import assert from "node:assert/strict";
 
-// The approved 256-sample filtered bake belongs to this scene's geometry and UVs.
-// Other scenes need their own bake. Pass a lighting stage ID or --original to override.
+// The approved 256-sample filtered bake plus the accepted AO pass belongs to
+// this scene's geometry and UVs. Other scenes need their own bake. Pass a
+// lighting stage ID or --original to override; the pre-AO filtered stage was
+// 4a40376d-f3c9-4c4d-84cf-0f9cc694553c.
 const approvedScene = "ee2565fe-eeae-4b10-b46c-088ba65ffe9e";
-const filteredLighting = "4a40376d-f3c9-4c4d-84cf-0f9cc694553c";
+const filteredLighting = "760f4504-5d17-4bda-8894-153ba14f8688";
+
+function manifest(glb: Buffer) {
+  return JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString()) as {
+    nodes: { name?: string; mesh?: number; children?: number[]; translation?: number[] }[];
+    meshes: { primitives: { attributes: Record<string, number> }[] }[];
+    materials: { name?: string }[];
+    buffers?: unknown[];
+  };
+}
+
+// Stable comparison for glTF JSON: key order differs after packing and float32
+// re-encoding moves transforms by a few ULPs.
+function canonical(value: unknown): string {
+  if (typeof value === "number") return String(Math.round(value * 1e4) / 1e4);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
+
+// gltfpack -kn -km -kv -vpf -vtf keeps named nodes, materials, every source
+// attribute (including TEXCOORD_1 for the bake UVs), float positions and float
+// UVs. Quantized UVs add KHR_texture_transform, which changes raw hit.uv
+// picking indices; quantized positions move node transforms and break
+// positioning/picking assumptions in the store.
+async function packShop(glb: Buffer) {
+  const { pack } = require("gltfpack") as {
+    pack(
+      args: string[],
+      fs: { read(path: string): Uint8Array; write(path: string, data: Uint8Array): void },
+    ): Promise<string>;
+  };
+  let output: Buffer | undefined;
+  const log = await pack(
+    ["-i", "shop.glb", "-o", "packed.glb", "-kn", "-km", "-kv", "-vpf", "-vtf"],
+    {
+    read(path) {
+      if (path === "shop.glb") return glb;
+      throw Error("Unexpected gltfpack input " + path);
+    },
+    write(path, data) {
+      if (path === "packed.glb") output = Buffer.from(data);
+      else throw Error("Unexpected gltfpack output " + path);
+    },
+  });
+  if (!output) throw Error("gltfpack produced no output");
+  if (log.trim()) console.log("AH gltfpack", log.trim());
+  const before = manifest(glb);
+  const after = manifest(output);
+  assert.equal(canonical(after.nodes), canonical(before.nodes), "Packed shop layout changed");
+  assert.deepEqual(
+    after.materials.map((material) => material.name),
+    before.materials.map((material) => material.name),
+    "Packed shop materials changed",
+  );
+  const attributes = (json: ReturnType<typeof manifest>) =>
+    [...new Set(json.meshes.flatMap((mesh) => mesh.primitives.flatMap((p) => Object.keys(p.attributes))))].sort();
+  assert.deepEqual(attributes(after), attributes(before), "Packed shop attributes changed");
+  assert.equal(after.buffers?.every((buffer) => !(buffer as { uri?: string }).uri), true);
+  return output;
+}
 
 async function bakedStore(id: string, original: Buffer) {
   const { path } = await stage(id);
   const shop = await readFile(join(path, "Shop.glb"));
-  const manifest = (glb: Buffer) => JSON.parse(glb.subarray(20, 20 + glb.readUInt32LE(12)).toString());
-  assert.deepEqual(manifest(shop).nodes, manifest(original).nodes, "Different shop layout");
+  assert.equal(canonical(manifest(shop).nodes), canonical(manifest(original).nodes), "Different shop layout");
   const pixels = await readFile(join(path, "Diffuse.rgb"));
   const size = Math.sqrt(pixels.length / (3 * 4));
   assert.ok(size === 1024 || size === 2304, "Unexpected lighting stage size");
@@ -105,6 +170,9 @@ async function pack() {
   const shop = await local("Shop.glb");
   const lightingId = process.argv[3] ?? (id === approvedScene ? filteredLighting : undefined);
   const lighting = lightingId && lightingId !== "--original" ? await bakedStore(lightingId, shop) : undefined;
+  const shopRaw = lighting?.shop ?? shop;
+  const shopPacked = await packShop(shopRaw);
+  assert.equal(canonical(manifest(shopPacked).nodes), canonical(manifest(shop).nodes), "Packed shop layout changed");
   const models: string[] = [];
   for (const f of ["DVD", "Single", "Volume"]) models.push((await local(f + ".glb")).toString("base64"));
   const light = [];
@@ -117,7 +185,7 @@ async function pack() {
           .toBuffer()
       ).toString("base64"),
     );
-  const shopBase64 = (lighting?.shop ?? shop).toString("base64");
+  const shopBase64 = shopPacked.toString("base64");
   const data = JSON.stringify({
     shop: shopBase64,
     storeLight: lighting?.atlas,
@@ -155,7 +223,8 @@ async function pack() {
     "AH size",
     JSON.stringify({
       html: bytes.length,
-      shopGlb: (lighting?.shop ?? shop).length,
+      shopGlb: shopRaw.length,
+      shopPacked: shopPacked.length,
       shopB64: shopBase64.length,
       storeLightWebp: lighting?.atlasBytes ?? 0,
       storeLightB64: lighting?.atlas?.length ?? 0,

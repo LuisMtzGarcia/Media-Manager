@@ -78,6 +78,9 @@ importers:
       gltf-validator:
         specifier: 2.0.0-dev.3.10
         version: 2.0.0-dev.3.10
+      gltfpack:
+        specifier: 0.24.0
+        version: 0.24.0
       three:
         specifier: 0.180.0
         version: 0.180.0
@@ -1003,6 +1006,11 @@ packages:
 
   gltf-validator@2.0.0-dev.3.10:
     resolution: {integrity: sha512-odJ4k0tRkGXiDGn78yDBg+fBbAIvBnXxh3RwAta0emSxGtyagFE8B4xELB1oYe3S5RD8Ci3uZAsZaascH2LAEQ==}
+
+  gltfpack@0.24.0:
+    resolution: {integrity: sha512-IV+ykiSebCqsSsHM65vZZV2TSWPGNudn9a07dPLYUJ1wmBattF1vNIdZzgAuwfZEPKhg2mQFsIJAXANYfYM50w==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   gopd@1.2.0:
     resolution: {integrity: sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==}
@@ -2264,6 +2272,8 @@ snapshots:
       es-object-atoms: 1.1.2
 
   gltf-validator@2.0.0-dev.3.10: {}
+
+  gltfpack@0.24.0: {}
 
   gopd@1.2.0: {}
 
