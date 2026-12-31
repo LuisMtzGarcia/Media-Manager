@@ -390,6 +390,22 @@ const userDisabledSql = (alias: string) =>
 // enabled=false). Only an explicit user disable blocks it.
 const enabledSql = (alias: string) => `(${alias}.enabled or not ${userDisabledSql(alias)})`;
 const searchActive = (s: { enabled: boolean; disabled?: boolean }) => s.enabled || !s.disabled;
+export function shouldReplacePlannedStep(
+  step:
+    | { request: string; key: string; state: string; revision: number | string }
+    | undefined,
+  request: string,
+  key: string,
+  revision: number,
+): boolean {
+  return (
+    !!step &&
+    step.state === "planned" &&
+    step.request === request &&
+    (step.key !== key || Number(step.revision) !== revision)
+  );
+}
+
 export class Searches {
   constructor(
     readonly state: State,
@@ -1927,6 +1943,11 @@ export class Searches {
             "update acquisition_steps set revision=$4,changed=now() where asset=$1 and request=$2 and key=$3 and revision<$4",
             [asset, s.request, option.key, s.revision],
           );
+      } else if (shouldReplacePlannedStep(step, s.request, option.key, Number(s.revision))) {
+        await db.query(
+          "update acquisition_steps set key=$3,revision=$4,state='planned',failures=0,progress=0,error=null,changed=now(),progress_at=now() where asset=$1 and request=$2",
+          [asset, s.request, option.key, s.revision],
+        );
       }
       if (h.infoHash) {
         await db.query("select pg_advisory_xact_lock(hashtextextended($1,56))", [h.infoHash]);
