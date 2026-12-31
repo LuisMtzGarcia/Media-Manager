@@ -41,6 +41,10 @@ $ErrorActionPreference='Stop'
 if(-not (Get-Command Get-RecoveryField -ErrorAction SilentlyContinue)){
     . "$PSScriptRoot\service-recovery.ps1"
 }
+if(-not (Get-Command Get-JellyfinAllowedAddresses -ErrorAction SilentlyContinue)){
+    $jellyfinNetworkScript=Join-Path $PSScriptRoot 'jellyfin-network.ps1'
+    if(Test-Path -LiteralPath $jellyfinNetworkScript -PathType Leaf){ . $jellyfinNetworkScript }
+}
 
 function Get-ServiceSupervisionDeploymentRequirements {
     return [pscustomobject]@{
@@ -1877,6 +1881,13 @@ function Test-ServiceSupervisionFastDependencyProbe {
     }catch{return $false}
 }
 
+function Get-ServiceSupervisionJellyfinAllowedAddresses {
+    param([Parameter(Mandatory=$true)][string]$DeploymentRoot)
+    if(-not (Get-Command Get-JellyfinLanAddress -ErrorAction SilentlyContinue)){return @('127.0.0.1')}
+    $lanAddress=Get-JellyfinLanAddress -RepositoryRoot $DeploymentRoot -EnvironmentValue $env:JELLYFIN_LAN_ADDRESS
+    return @(Get-JellyfinAllowedAddresses -LanAddress $lanAddress)
+}
+
 function Get-ServiceSupervisionOptionalServiceDefinitions {
     param([Parameter(Mandatory=$true)]$Config)
     $definitions=@()
@@ -1909,6 +1920,7 @@ function Get-ServiceSupervisionOptionalServiceDefinitions {
     $jellyfinConfig=Join-Path (Join-Path $runtime 'jellyfin\config') 'network.xml'
     if((Test-Path -LiteralPath $jellyfinExe -PathType Leaf) -and (Test-Path -LiteralPath $jellyfinConfig -PathType Leaf)){
         $jellyfinArguments='--datadir "../../.runtime/jellyfin" --configdir "../../.runtime/jellyfin/config" --cachedir "D:\MediaManager\Processing\JellyfinCache" --webdir "jellyfin-web" --ffmpeg "ffmpeg.exe" --nonetchange'
+        $jellyfinAllowed=@(Get-ServiceSupervisionJellyfinAllowedAddresses -DeploymentRoot $root)
         $definitions+=[pscustomobject]@{
             Name='jellyfin'
             Role='jellyfin'
@@ -1921,7 +1933,7 @@ function Get-ServiceSupervisionOptionalServiceDefinitions {
             OutputLog=(Join-Path $runtime 'jellyfin.log')
             ErrorLog=(Join-Path $runtime 'jellyfin-error.log')
             ProbeUrl='http://127.0.0.1:18096/health'
-            AllowedListenerAddresses=@('127.0.0.1','192.168.1.108')
+            AllowedListenerAddresses=$jellyfinAllowed
             StartupAttempts=30
             StartupDelayMilliseconds=1000
             ConsecutiveSuccesses=1
@@ -1970,7 +1982,7 @@ function Write-ServiceSupervisionFastState {
             if($name -eq 'api'){$port=[int]$Config.ApiPort; $addresses=@('127.0.0.1','::1'); $probe='api'}
             elseif($name -eq 'web-chat'){$port=[int]$Config.WebChatPort; $addresses=@('127.0.0.1'); $probe='webchat'}
             elseif($name -eq 'studies'){$port=4173; $addresses=@('127.0.0.1','::1'); $probe='studies'}
-            elseif($name -eq 'jellyfin'){$port=18096; $addresses=@('127.0.0.1','192.168.1.108'); $probe='jellyfin'}
+            elseif($name -eq 'jellyfin'){$port=18096; $addresses=@(Get-ServiceSupervisionJellyfinAllowedAddresses -DeploymentRoot ([string]$Config.DeploymentRoot)); $probe='jellyfin'}
             elseif($name -ne 'worker'){return $false}
             $services+=[pscustomobject][ordered]@{
                 name=$name

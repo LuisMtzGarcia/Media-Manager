@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
@@ -23,6 +23,7 @@ const komgaPath = resolve(projectRoot, "scripts/komga.ps1");
 const setupKomgaPath = resolve(projectRoot, "scripts/setup-komga.ps1");
 const setupJellyfinPath = resolve(projectRoot, "scripts/setup-jellyfin.ps1");
 const jellyfinPath = resolve(projectRoot, "scripts/jellyfin.ps1");
+const jellyfinNetworkPath = resolve(projectRoot, "scripts/jellyfin-network.ps1");
 const startPath = resolve(projectRoot, "scripts/start.ps1");
 const cmdPath = resolve(projectRoot, "Device Setup.cmd");
 
@@ -587,28 +588,72 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 8))
     assert.match(s.duplicateRelay.error ?? "", /not loopback/i);
   });
 
-  test(`${label}: jellyfin.ps1 accepts only loopback and approved LAN binding and writes the approved template`, () => {
+  test(`${label}: jellyfin.ps1 defaults to loopback, accepts explicit private opt-in and writes only configured addresses`, () => {
     const scenarios = [
-      { name: "loopback", listeners: [{ address: "127.0.0.1", port: 18096 }], accepted: true },
-      { name: "approved lan", listeners: [{ address: "192.168.1.108", port: 18096 }], accepted: true },
       {
-        name: "loopback and approved lan",
+        name: "default loopback",
+        env: "",
+        listeners: [{ address: "127.0.0.1", port: 18096 }],
+        accepted: true,
+        errorPattern: null as RegExp | null,
+      },
+      {
+        name: "default rejects LAN",
+        env: "",
+        listeners: [{ address: "192.168.1.108", port: 18096 }],
+        accepted: false,
+        errorPattern: /Unexpected Jellyfin listener/i,
+      },
+      {
+        name: "default rejects loopback and LAN",
+        env: "",
+        listeners: [
+          { address: "127.0.0.1", port: 18096 },
+          { address: "192.168.1.108", port: 18096 },
+        ],
+        accepted: false,
+        errorPattern: /Unexpected Jellyfin listener/i,
+      },
+      {
+        name: "opt-in loopback and LAN",
+        env: "192.168.1.108",
         listeners: [
           { address: "127.0.0.1", port: 18096 },
           { address: "192.168.1.108", port: 18096 },
         ],
         accepted: true,
+        errorPattern: null as RegExp | null,
       },
-      { name: "wildcard", listeners: [{ address: "0.0.0.0", port: 18096 }], accepted: false },
-      { name: "other lan", listeners: [{ address: "192.168.1.50", port: 18096 }], accepted: false },
-      { name: "other port", listeners: [{ address: "127.0.0.1", port: 18097 }], accepted: false },
       {
-        name: "approved lan with extra wildcard",
+        name: "opt-in missing LAN binding",
+        env: "192.168.1.108",
+        listeners: [{ address: "127.0.0.1", port: 18096 }],
+        accepted: false,
+        errorPattern: /did not bind all configured addresses/i,
+      },
+      {
+        name: "opt-in rejects other LAN",
+        env: "192.168.1.108",
         listeners: [
-          { address: "192.168.1.108", port: 18096 },
-          { address: "0.0.0.0", port: 18096 },
+          { address: "127.0.0.1", port: 18096 },
+          { address: "192.168.1.50", port: 18096 },
         ],
         accepted: false,
+        errorPattern: /Unexpected Jellyfin listener/i,
+      },
+      {
+        name: "wildcard",
+        env: "",
+        listeners: [{ address: "0.0.0.0", port: 18096 }],
+        accepted: false,
+        errorPattern: /Unexpected Jellyfin listener/i,
+      },
+      {
+        name: "other port",
+        env: "",
+        listeners: [{ address: "127.0.0.1", port: 18097 }],
+        accepted: false,
+        errorPattern: /Unexpected Jellyfin listener/i,
       },
     ];
     for (const scenario of scenarios) {
@@ -619,6 +664,7 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 8))
         copyFileSync(recoveryPath, join(scriptsDir, "service-recovery.ps1"));
         copyFileSync(detachedLaunchPath, join(scriptsDir, "detached-launch.ps1"));
         copyFileSync(jellyfinPath, join(scriptsDir, "jellyfin.ps1"));
+        copyFileSync(jellyfinNetworkPath, join(scriptsDir, "jellyfin-network.ps1"));
         writeFileSync(join(scriptsDir, "volume.ps1"), "Write-Output 'OK'\n");
         const listeners = scenario.listeners
           .map(
@@ -626,26 +672,30 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 8))
               `[pscustomobject]@{LocalAddress=${psQuote(listener.address)};LocalPort=${listener.port}}`,
           )
           .join(",");
+        const expectedAddresses = scenario.env
+          ? "<LocalNetworkAddresses><string>127.0.0.1</string><string>192.168.1.108</string></LocalNetworkAddresses>"
+          : "<LocalNetworkAddresses><string>127.0.0.1</string></LocalNetworkAddresses>";
         const script = `$ErrorActionPreference='Stop'
-$script:listeners=@(${listeners})
-$script:stopped=$false
-$script:started=$false
+$env:JELLYFIN_LAN_ADDRESS=${psQuote(scenario.env)}
+$global:__jellyfinListeners=@(${listeners})
+$global:__jellyfinStopped=$false
+$global:__jellyfinStarted=$false
 function Get-NetTCPConnection {
   [CmdletBinding()] param([int]$LocalPort=0,[string]$State,[int]$OwningProcess=0)
-  if($OwningProcess -gt 0){ return @($script:listeners | ForEach-Object { [pscustomobject]@{LocalAddress=$_.LocalAddress;LocalPort=$_.LocalPort;OwningProcess=$OwningProcess} }) }
+  if($global:__jellyfinStarted -or $OwningProcess -gt 0){ return @($global:__jellyfinListeners | ForEach-Object { [pscustomobject]@{LocalAddress=$_.LocalAddress;LocalPort=$_.LocalPort;OwningProcess=999} }) }
   return @()
 }
 function Start-Process {
   [CmdletBinding()] param([string]$FilePath,[string]$WorkingDirectory,[string]$ArgumentList,[string]$WindowStyle,[string]$RedirectStandardOutput,[string]$RedirectStandardError,[switch]$PassThru)
-  $script:started=$true
+  $global:__jellyfinStarted=$true
   return [pscustomobject]@{Id=999;HasExited=$false}
 }
-function Stop-Process { [CmdletBinding()] param($InputObject,[switch]$Force) $script:stopped=$true }
+function Stop-Process { [CmdletBinding()] param($InputObject,[switch]$Force) $global:__jellyfinStopped=$true }
 function Start-Sleep { param($Milliseconds,$Seconds) }
 $errorMessage=$null
 try { . ${psQuote(join(scriptsDir, "jellyfin.ps1"))} } catch { $errorMessage=[string]$_.Exception.Message }
 $xmlPath=Join-Path (Get-Location) '.runtime/jellyfin/config/network.xml'
-$out=[ordered]@{ error=$errorMessage; stopped=[bool]$script:stopped; started=[bool]$script:started; xml=[IO.File]::ReadAllText($xmlPath) }
+$out=[ordered]@{ error=$errorMessage; stopped=[bool]$global:__jellyfinStopped; started=[bool]$global:__jellyfinStarted; xml=[IO.File]::ReadAllText($xmlPath) }
 Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))`;
         const output = JSON.parse(runPowerShell(shell, script)) as {
           error: string | null;
@@ -654,17 +704,13 @@ Write-Output ('RESULT:' + (ConvertTo-Json $out -Compress))`;
           xml: string;
         };
         assert.equal(output.started, true, scenario.name);
-        assert.match(
-          output.xml,
-          /<LocalNetworkAddresses><string>127\.0\.0\.1<\/string><string>192\.168\.1\.108<\/string><\/LocalNetworkAddresses>/,
-          scenario.name,
-        );
+        assert.ok(output.xml.includes(expectedAddresses), scenario.name);
         assert.doesNotMatch(output.xml, /0\.0\.0\.0/, scenario.name);
         if (scenario.accepted) {
           assert.equal(output.error, null, scenario.name);
           assert.equal(output.stopped, false, scenario.name);
         } else {
-          assert.match(output.error ?? "", /Unexpected binding/i, scenario.name);
+          assert.match(output.error ?? "", scenario.errorPattern ?? /Unexpected Jellyfin listener/i, scenario.name);
           assert.equal(output.stopped, true, scenario.name);
         }
       } finally {
@@ -996,3 +1042,4 @@ Write-Output ('RESULT:'+(ConvertTo-Json $out -Compress -Depth 10))
     assert.equal(s.komgaUninspected.text, "Listener check unavailable");
   });
 }
+

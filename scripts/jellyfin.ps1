@@ -38,7 +38,7 @@ if(!$listeners){
     for($i=0;$i -lt 30;$i++){
         Start-Sleep 1
         if($proc.HasExited){throw 'Startup failed'}
-        $ports=@(Get-JellyfinListeners)
+        $ports=@(Get-NetTCPConnection -State Listen -OwningProcess $proc.Id -ErrorAction SilentlyContinue)
         if($ports){
             try{Assert-JellyfinListeners -Listeners $ports}catch{
                 if((Test-RecoveryRehearsalMode) -and (Test-RecoveryProcessOwnsLivePort -ProcessId $proc.Id -GetListeners ${function:Get-RecoveryNativeListeners})){
