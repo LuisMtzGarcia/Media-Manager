@@ -900,7 +900,7 @@ function inspect(target: Target, h: Hit, siblingNames?: readonly string[]): Verd
         if (!h.language) reasons.push("verify English pages");
         const prefix = name
           .split(
-            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
+            /\b(?:v(?:ol(?:ume)?)?|c(?:h(?:ap(?:ter)?)?)?s?)\.?\s*\d|\(\s*(?:19|20)\d{2}|\[\s*(?:19|20)\d{2}|\b(?:19|20)\d{2}\b|\[|(?:\s+-\s*)?\s+#?\s*\d+(?=\s*(?:[\[(]|$))/i,
           )[0]
           .replace(/\([^)]*\b(?:ver(?:sion)?|edition)\b[^)]*\)/gi, " ")
           .replace(/\b(?:master|deluxe|omnibus|complete|full|perfect|ultimate|collector'?s?|library)\s+edition\b/gi, " ")

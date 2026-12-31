@@ -31,6 +31,7 @@ import {
   cutSubtitleText,
   parseMangaFile,
   specialChapterMarker,
+  stripTrailingRevision,
   untagTitleName,
   validUnit,
   wrongLanguage,
@@ -375,8 +376,8 @@ function titleBoundary(kind: Title["kind"], series: string, alias: string) {
       /^(?:digital|edition|colored)(?:issue|part|no|number|\d)/.test(rest)
     );
   return (
-    /^(?:c|ch|chapter|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
-    /^(?:digital|edition|colored)(?:c|ch|chapter|v|vol|volume|issue|part|no|number|\d)/.test(rest)
+    /^(?:c|ch|chap|chaps|chapter|chapters|v|vol|volume|digital|edition|colored)(?:\d|$)/.test(rest) ||
+    /^(?:digital|edition|colored)(?:c|ch|chap|chaps|chapter|chapters|v|vol|volume|issue|part|no|number|\d)/.test(rest)
   );
 }
 
@@ -388,8 +389,9 @@ const MANGA_NON_SINGLE =
 
 function bareMangaTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (specialChapterMarker(rest)) return false;
-  const metadataRest = cutSubtitleText(rest);
+  const cleanRest = stripTrailingRevision(rest);
+  if (specialChapterMarker(cleanRest)) return false;
+  const metadataRest = cutSubtitleText(cleanRest);
   if (/\bv\d+\b/i.test(metadataRest)) return false;
   if (isMultiUnitTail(metadataRest, allowedYear) || MANGA_CHAPTER_MARKER.test(metadataRest))
     return false;
@@ -443,7 +445,7 @@ function matchesTitle(target: Target, name: string) {
   if (!aliases.some((alias) => titleBoundary(target.data.kind, series, alias))) return false;
   if (target.data.kind === "manga") {
     if (bareMangaChapter(target, tagged ?? effective)) return true;
-    const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:apter)?)?)\s*\d|\(\d{4}\)|\[/i)[0];
+    const prefix = cleaned.split(/\b(?:v(?:ol(?:ume)?)?|c(?:h(?:ap(?:ter)?)?)?s?)\s*\d|\(\d{4}\)|\[/i)[0];
     if (!aliases.includes(normalize(prefix)) && !/digital|edition|colored/i.test(prefix)) return false;
   }
   if (target.data.kind === "comic" && !yearAllowed(target, cleaned)) return false;
@@ -457,8 +459,9 @@ function exactIssueUnit(target: Target, name: string): number | undefined {
   const effective = tagged ?? leafName;
   const cleaned = cleanReleaseName(effective);
   if (kind === "manga") {
-    if (/\b(?:c|ch|chapter)\.?\s*#?\s*0*\d+\s*\.\s*\d+/i.test(effective)) return;
-    const pattern = /\b(?:c|ch|chapter)\.?\s*#?\s*0*(\d+)(\.\d+)?/gi;
+    if (/\b(?:c|ch|chap|chaps|chapter|chapters)\.?\s*#?\s*0*\d+\s*\.\s*\d+/i.test(effective))
+      return;
+    const pattern = /\b(?:c|ch|chap|chaps|chapter|chapters)\.?\s*#?\s*0*(\d+)(\.\d+)?/gi;
     const matches = [...cleaned.matchAll(pattern)];
     if (matches.length > 1) return;
     if (!matches.length) return bareMangaChapter(target, effective)?.unit;
@@ -468,7 +471,7 @@ function exactIssueUnit(target: Target, name: string): number | undefined {
     if (!Number.isSafeInteger(unit) || unit <= 0) return;
     const end = (match.index ?? 0) + match[0].length;
     if (
-      /^\s*(?:[-~+&,/]|\band\b)\s*(?:(?:c|ch|chapter)\.?\s*)?#?\s*\d/i.test(
+      /^\s*(?:[-~+&,/]|\band\b)\s*(?:(?:c|ch|chap|chaps|chapter|chapters)\.?\s*)?#?\s*\d/i.test(
         cleaned.slice(end),
       )
     )

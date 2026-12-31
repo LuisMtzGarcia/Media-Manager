@@ -51,7 +51,7 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
     "espanhol espanhola espagnol espagnole espagnols espagnoles spagnolo spagnola spagnoli spagnole " +
-    "melayu catala " +
+    "melayu catala indo " +
     "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
     "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
     "allemand allemande allemands allemandes tedesco tedesca tedeschi tedesche " +
@@ -109,7 +109,7 @@ const LANGUAGE_CODES = new Set([
   "za", "zh", "zu",
   "pt-br", "ptbr", "eslatam",
   "ara", "jap", "jpn", "esp", "spa", "fra", "fre", "ger", "deu", "ita", "rus",
-  "kor", "chi", "chs", "cht", "chn", "zho", "por", "tha", "bra", "eng", "vie", "pol", "nld", "dut",
+  "kor", "chi", "chs", "cht", "chn", "zho", "por", "tha", "bra", "eng", "vie", "pol", "nld", "dut", "vf",
   "swe", "nor", "dan", "fin", "hun", "ces", "cze", "slk", "slo", "slv", "hrv",
   "srp", "bos", "bul", "ron", "rum", "ell", "gre", "heb", "ukr", "bel", "tur",
   "ind", "hin", "ben", "tam", "tel", "mar", "guj", "kan", "mal", "pan", "urd",
@@ -191,6 +191,29 @@ const GROUP_WORDS = new Set([
   "translation", "translations", "scanlation", "scanlations", "release",
   "releases", "danke", "empire",
 ]);
+const ENGLISH_SUBTITLE_2 = new Set([
+  "it", "no", "in", "is", "as", "to", "so", "or", "an", "am", "at", "be",
+  "by", "do", "he", "me", "my", "of", "on", "up", "us", "we",
+]);
+const ENGLISH_SUBTITLE_3 = new Set([
+  "sun", "cat", "ice", "may", "fin", "pan", "arm", "lit", "per", "nor",
+  "dog", "fox", "owl", "red", "sky", "sea", "day", "man", "boy", "art",
+  "war", "law", "god", "sin", "win", "run", "fun", "top", "hot", "old",
+  "new", "one", "two", "six", "ten", "yes", "you", "her", "him", "his",
+  "she", "the", "and", "for", "not", "but", "all", "any", "can", "did",
+  "get", "has", "had", "let", "put", "say", "see", "too", "use", "way",
+  "who", "why", "how", "now", "out", "off", "bar", "bat", "bed", "big",
+  "bit", "box", "car", "cut", "eat", "far", "few", "fly", "gap", "gas",
+  "guy", "hit", "job", "key", "kid", "lay", "leg", "lie", "log", "lot",
+  "low", "map", "mix", "net", "oil", "own", "pay", "pen", "pet", "pig",
+  "pin", "pop", "pot", "row", "sad", "sat", "set", "sit", "son", "tax",
+  "tea", "tie", "tip", "ton", "try", "van", "vet", "wet", "wit", "won",
+]);
+function isEnglishSubtitleCodeWord(token: LanguageToken) {
+  if (token.raw.length === 2) return ENGLISH_SUBTITLE_2.has(token.lower);
+  if (token.raw.length === 3) return ENGLISH_SUBTITLE_3.has(token.lower);
+  return false;
+}
 const COUNTRY_NAMES = new Set([
   "japan", "japon", "fr", "france", "francia", "germany", "deutschland",
   "italy", "italia", "spain", "espana", "brazil", "brasil", "russia",
@@ -562,7 +585,8 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
             isMetadataToken(token.raw) ||
             isSuffixToken(token) ||
             /^\d+(?:\.\d+)?p?$/i.test(token.lower),
-        )
+        ) &&
+        !(partTokens.length === 1 && isEnglishSubtitleCodeWord(partTokens[0]))
       )
         return true;
     }
@@ -623,11 +647,7 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       lastSubtitle &&
       lastSubtitle.raw.length === 2 &&
       isMetadataToken(lastSubtitle.raw) &&
-      (lastSubtitle.raw === lastSubtitle.raw.toLowerCase() ||
-        ![
-          "it", "no", "in", "is", "as", "to", "so", "or", "an", "am", "at",
-          "be", "by", "do", "he", "me", "my", "of", "on", "up", "us", "we",
-        ].includes(lastSubtitle.lower))
+      !ENGLISH_SUBTITLE_2.has(lastSubtitle.lower)
     )
       return true;
     if (
@@ -635,17 +655,7 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       lastSubtitle &&
       lastSubtitle.raw.length === 3 &&
       isMetadataToken(lastSubtitle.raw) &&
-      (lastSubtitle.raw === lastSubtitle.raw.toLowerCase() ||
-        (lastSubtitle.raw !== lastSubtitle.raw.toUpperCase() &&
-          ![
-            "sun", "cat", "ice", "may", "dog", "fox", "owl", "red", "sky",
-            "sea", "day", "man", "boy", "art", "war", "law", "god", "sin",
-            "win", "run", "fun", "top", "hot", "old", "new", "one", "two",
-            "six", "ten", "yes", "you", "her", "him", "his", "she", "the",
-            "and", "for", "not", "but", "all", "any", "can", "did", "get",
-            "has", "had", "let", "put", "say", "see", "too", "use", "way",
-            "who", "why", "how", "now", "out", "off",
-          ].includes(lastSubtitle.lower)))
+      !ENGLISH_SUBTITLE_3.has(lastSubtitle.lower)
     )
       return true;
     if (
@@ -1033,8 +1043,28 @@ function specialMarkerCore(spaced: string) {
   if (/\b(?:vol(?:ume)?|v)\.?\s*\d/i.test(spaced)) return true;
   return false;
 }
+export function stripTrailingRevision(text: string) {
+  const match = text.match(/\s+v\d+\.?\s*$/i);
+  if (!match || match.index === undefined) return text;
+  const before = text.slice(0, match.index);
+  const tags = [...before.matchAll(/\(([^)]*)\)/g)].map((item) =>
+    (item[1] ?? "").trim(),
+  );
+  if (tags.some((tag) => tag && !/^(?:19|20)\d{2}$/.test(tag))) return before;
+  return text;
+}
+function trimRevisionTail(tokens: readonly string[]) {
+  const last = tokens.at(-1)?.replace(/\.+$/g, "");
+  if (!last || !/^v\d+$/i.test(last)) return tokens;
+  const earlier = tokens.slice(0, -1);
+  const tags = earlier
+    .map((token) => token.match(/^\(([^)]*)\)$/)?.[1]?.trim())
+    .filter((tag): tag is string => !!tag);
+  if (tags.some((tag) => !/^(?:19|20)\d{2}$/.test(tag))) return earlier;
+  return tokens;
+}
 export function specialChapterMarker(text: string) {
-  const spaced = text.replace(/_/g, " ");
+  const spaced = stripTrailingRevision(text.replace(/_/g, " "));
   const metadata = cutSubtitleText(spaced);
   if (specialMarkerCore(metadata)) return true;
   if (metadata.length < spaced.length) {
@@ -1047,7 +1077,7 @@ export function specialChapterMarker(text: string) {
   return false;
 }
 function unsupportedChapterTail(tokens: readonly string[]) {
-  const cleaned = tokens
+  const cleaned = trimRevisionTail(tokens)
     .map((token) =>
       token.replace(/^[()[\]{},;:]+|[()[\]{},;:]+$/g, "").replace(/\.+$/g, ""),
     )

@@ -10,6 +10,7 @@ import {
   normalizeListing,
   specialChapterMarker,
   stripLeadingTags,
+  stripTrailingRevision,
   validUnit,
   wrongLanguage,
 } from "./book-feed-match";
@@ -22,8 +23,9 @@ const NON_SINGLE =
 
 function singleChapterTail(rest: string, allowedYear?: number) {
   if (/^(?:[A-Za-z0-9._]|[-_][A-Za-z])/.test(rest)) return false;
-  if (specialChapterMarker(rest)) return false;
-  const metadataRest = cutSubtitleText(rest);
+  const cleanRest = stripTrailingRevision(rest);
+  if (specialChapterMarker(cleanRest)) return false;
+  const metadataRest = cutSubtitleText(cleanRest);
   if (isMultiUnitTail(metadataRest, allowedYear) || CHAPTER.test(metadataRest)) return false;
   const cleaned = metadataRest
     .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
