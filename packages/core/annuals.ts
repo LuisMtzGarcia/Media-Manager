@@ -1,6 +1,9 @@
 import type { PoolClient } from "pg";
+import { annualBookPath, repackAnnualBook } from "./books";
 import { normalize, type Title, titleBookStatus } from "./catalog";
-import type { State } from "./state";
+import { komgaAnnualMapping, komgaSeriesReadList } from "./komga";
+import { digest, type State } from "./state";
+import { readBoundedFile } from "./storage";
 
 // Annuals are linked records, never renumbered main issues. Placement is only
 // derived from explicit anchors (after_issue / before_issue); a release date is
@@ -23,6 +26,7 @@ export type AnnualRecord = {
   fileHash: string | null;
   fileName: string | null;
   komgaBookId: string | null;
+  komgaNumberSort: number | null;
   komgaNumberSortLocked: boolean;
   source: string;
   provenance: Record<string, unknown>;
@@ -177,6 +181,38 @@ function fileNameKey(value: string) {
   return value.trim().toLowerCase();
 }
 
+function fileNameBaseKey(value: string) {
+  return value.replace(/^.*[\\/]/, "").trim().toLowerCase();
+}
+
+function validateAnnualFileName(value: unknown, max = 260) {
+  if (typeof value !== "string") throw Error("ANNUAL_INVALID");
+  const name = value.trim();
+  if (
+    !name ||
+    name !== value ||
+    name.length > max ||
+    /[\p{Cc}\p{Cf}]/u.test(name) ||
+    /[\\/:*?"<>|]/.test(name) ||
+    name === "." ||
+    name === ".." ||
+    name.endsWith(".") ||
+    name.endsWith(" ") ||
+    /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)
+  )
+    throw Error("ANNUAL_INVALID");
+  return name;
+}
+
+function validateEditionInput(value: unknown) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw Error("ANNUAL_INVALID");
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value || trimmed.length > 120 || !/^[A-Za-z0-9._-]+$/.test(trimmed))
+    throw Error("ANNUAL_INVALID");
+  return trimmed;
+}
+
 function anchorGap(afterIssue: number | null, beforeIssue: number | null): number | null {
   if (afterIssue === null && beforeIssue === null) return null;
   if (afterIssue !== null) {
@@ -187,7 +223,7 @@ function anchorGap(afterIssue: number | null, beforeIssue: number | null): numbe
     }
     return afterIssue;
   }
-  if (!positiveInt(beforeIssue)) throw Error("ANNUAL_ANCHOR_INVALID");
+  if (!positiveInt(beforeIssue) || beforeIssue <= 1) throw Error("ANNUAL_ANCHOR_INVALID");
   return (beforeIssue as number) - 1;
 }
 
@@ -269,6 +305,10 @@ function mapRow(row: Row): AnnualRecord {
       row.komga_book_id === null || row.komga_book_id === undefined
         ? null
         : String(row.komga_book_id),
+    komgaNumberSort:
+      row.komga_number_sort === null || row.komga_number_sort === undefined
+        ? null
+        : Number(row.komga_number_sort),
     komgaNumberSortLocked: row.komga_number_sort_locked === true,
     source: String(row.source),
     provenance,
@@ -276,7 +316,7 @@ function mapRow(row: Row): AnnualRecord {
 }
 
 const SELECT_ANNUAL =
-  "select annual_id,parent_title,annual_number,year,after_issue,before_issue,required,order_rank,sort_key::float8 as sort_key,state,to_char(release_date,'YYYY-MM-DD') as release_date,edition_id,hash,filename,komga_book_id,komga_number_sort_locked,source,provenance from book_annuals";
+  "select annual_id,parent_title,annual_number,year,after_issue,before_issue,required,order_rank,sort_key::float8 as sort_key,state,to_char(release_date,'YYYY-MM-DD') as release_date,edition_id,hash,filename,komga_book_id,komga_number_sort::float8 as komga_number_sort,komga_number_sort_locked,source,provenance from book_annuals";
 
 async function readAnnual(db: Db, id: string): Promise<AnnualRecord | undefined> {
   const row = (await db.query(SELECT_ANNUAL + " where annual_id=$1", [id])).rows[0] as
@@ -339,13 +379,38 @@ function computeSortKeys(annuals: AnnualRecord[]) {
       assigned.set(annual.id, key);
     }
     const missing = group.filter((annual) => !assigned.has(annual.id));
+    const effectiveRanks = new Map<string, number>();
     if (group.length > 1) {
-      const ranks = group.map((annual) => annual.orderRank);
-      if (
-        ranks.some((rank) => rank === null || !positiveInt(rank)) ||
-        new Set(ranks).size !== ranks.length
-      )
-        throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+      const explicit = group.filter(
+        (annual) => annual.orderRank !== null && annual.orderRank !== undefined,
+      );
+      const explicitValues = new Set<number>();
+      for (const annual of explicit) {
+        const rank = annual.orderRank as number;
+        if (!positiveInt(rank) || explicitValues.has(rank))
+          throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+        explicitValues.add(rank);
+        effectiveRanks.set(annual.id, rank);
+      }
+      const nullRanked = group.filter(
+        (annual) => annual.orderRank === null || annual.orderRank === undefined,
+      );
+      if (nullRanked.length > 1) throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+      if (nullRanked.length === 1) {
+        const implicit = nullRanked[0] as AnnualRecord;
+        if (implicit.sortKey === null || implicit.sortKey === undefined)
+          throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+        let candidate = 1;
+        while (explicitValues.has(candidate)) candidate++;
+        effectiveRanks.set(implicit.id, candidate);
+      }
+      const seenRanks = new Set<number>();
+      for (const annual of group) {
+        const rank = effectiveRanks.get(annual.id);
+        if (rank === undefined || !positiveInt(rank) || seenRanks.has(rank))
+          throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+        seenRanks.add(rank);
+      }
     }
     const orderedMissing = [...missing].sort(
       (left, right) =>
@@ -360,14 +425,17 @@ function computeSortKeys(annuals: AnnualRecord[]) {
         usedKeys.add(key.toFixed(6));
         continue;
       }
-      const rank = annual.orderRank as number;
+      const rank = annual.orderRank === null || annual.orderRank === undefined
+        ? undefined
+        : (annual.orderRank as number);
+      if (rank === undefined || !positiveInt(rank)) throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
       let lower = gap;
       let upper = gap + 1;
       for (const other of group) {
         if (other.id === annual.id) continue;
         const otherKey = assigned.get(other.id);
         if (otherKey === undefined) continue;
-        const otherRank = other.orderRank as number;
+        const otherRank = effectiveRanks.get(other.id) as number;
         if (otherRank < rank) lower = Math.max(lower, otherKey);
         else upper = Math.min(upper, otherKey);
       }
@@ -437,11 +505,14 @@ export async function createAnnual(state: State, input: CreateAnnualInput): Prom
     (typeof input.releaseDate !== "string" || !validDay(input.releaseDate))
   )
     throw Error("ANNUAL_INVALID");
-  if (input.fileHash !== undefined && input.fileHash !== null && !HASH.test(input.fileHash))
-    throw Error("ANNUAL_INVALID");
-  const editionId = cleanText(input.editionId, 120) ?? null;
-  const fileName = cleanText(input.fileName, 260) ?? null;
-  if (fileName && fileNameKey(fileName).length === 0) throw Error("ANNUAL_INVALID");
+  if (input.fileHash !== undefined && input.fileHash !== null) {
+    if (typeof input.fileHash !== "string" || !HASH.test(input.fileHash))
+      throw Error("ANNUAL_INVALID");
+  }
+  const editionId = validateEditionInput(input.editionId);
+  let fileName: string | null = null;
+  if (input.fileName !== undefined && input.fileName !== null)
+    fileName = validateAnnualFileName(input.fileName, 260);
   let provenance: Record<string, unknown> = {};
   if (input.provenance !== undefined) {
     if (
@@ -489,8 +560,23 @@ export async function createAnnual(state: State, input: CreateAnnualInput): Prom
     }
     if (editionId && existing.some((annual) => annual.editionId === editionId))
       throw Error("ANNUAL_DUPLICATE_FILE");
-    if (fileName && existing.some((annual) => annual.fileName && fileNameKey(annual.fileName) === fileNameKey(fileName)))
+    if (
+      fileName &&
+      existing.some(
+        (annual) =>
+          annual.fileName &&
+          (fileNameKey(annual.fileName) === fileNameKey(fileName) ||
+            fileNameBaseKey(annual.fileName) === fileNameBaseKey(fileName)),
+      )
+    )
       throw Error("ANNUAL_DUPLICATE_FILE");
+    if (fileName) {
+      const collision = await db.query(
+        "select 1 from assets where title=$1 and filename is not null and (lower(btrim(filename))=lower($2) or lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2)) limit 1",
+        [parentTitle, fileName],
+      );
+      if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+    }
     try {
       await db.query(
         "insert into book_annuals(annual_id,parent_title,annual_number,year,after_issue,before_issue,required,order_rank,state,release_date,edition_id,hash,filename,source,provenance) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)",
@@ -566,8 +652,47 @@ export async function placeAnnual(
     }).gap;
     const unchanged = currentGap === normalized.gap && record.orderRank === nextRank;
     if (unchanged) return record;
-    if (record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null)
-      throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
+    const published =
+      record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null;
+    if (published) {
+      if (currentGap !== normalized.gap)
+        throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
+      if (record.sortKey === null || nextRank === null || !positiveInt(nextRank))
+        throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
+      const currentKey = record.sortKey;
+      const all = await seriesAnnuals(db, found.parent_title, true);
+      const siblings = all.filter((annual) => {
+        if (annual.id === id || annual.state !== "active" || annual.sortKey === null)
+          return false;
+        return (
+          normalizeAnnualAnchor({
+            afterIssue: annual.afterIssue,
+            beforeIssue: annual.beforeIssue,
+          }).gap === currentGap
+        );
+      });
+      if (siblings.some((annual) => annual.orderRank === null || !positiveInt(annual.orderRank)))
+        throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+      if (siblings.some((annual) => annual.orderRank === nextRank))
+        throw Error("ANNUAL_AMBIGUOUS_PLACEMENT");
+      if (
+        siblings.some(
+          (annual) =>
+            ((annual.orderRank as number) < nextRank &&
+              (annual.sortKey as number) > currentKey) ||
+            ((annual.orderRank as number) > nextRank &&
+              (annual.sortKey as number) < currentKey),
+        )
+      )
+        throw Error("ANNUAL_PLACEMENT_IMMUTABLE");
+      await db.query("update book_annuals set order_rank=$2,updated_at=now() where annual_id=$1", [
+        id,
+        nextRank,
+      ]);
+      const backfilled = await readAnnual(db, id);
+      if (!backfilled) throw Error("ANNUAL_NOT_FOUND");
+      return backfilled;
+    }
     await seriesAnnuals(db, found.parent_title, true);
     await db.query(
       "update book_annuals set after_issue=$2,before_issue=$3,order_rank=$4,sort_key=null,updated_at=now() where annual_id=$1",
@@ -915,6 +1040,124 @@ export async function annualsOverview(
   };
 }
 
+// Request-scoped planner usable inside an existing transaction.
+export async function annualPlanForDb(
+  db: Db,
+  parentTitle: string,
+  options: {
+    selectedAnnualIds?: string[];
+    stopped?: boolean;
+    complete?: boolean;
+    scope?: AnnualRequestScope;
+  } = {},
+): Promise<AnnualRequestPlan> {
+  const title = (await db.query("select data from titles where id=$1", [parentTitle])).rows[0]
+    ?.data as Title | undefined;
+  if (!title) throw Error("ANNUAL_WRONG_SERIES");
+  const orderRows = (
+    await db.query("select unit from reading_order where title=$1 order by unit", [parentTitle])
+  ).rows as { unit: number }[];
+  const units = orderRows.length ? orderRows.map((row) => Number(row.unit)) : (title.units ?? []);
+  const annuals = await seriesAnnuals(db, parentTitle, false);
+  return planAnnualRequests({
+    parentTitle,
+    titleStatus: titleBookStatus(title),
+    stopped: options.stopped === true,
+    complete: options.complete === true,
+    ...(options.scope ? { scope: options.scope } : {}),
+    issues: units,
+    annuals,
+    ...(options.selectedAnnualIds ? { selectedAnnualIds: options.selectedAnnualIds } : {}),
+    seriesName: title.name,
+    seriesYear: title.year,
+  });
+}
+
+export type AnnualStorage = {
+  intake(name: string): Promise<{ path: string; bytes: number }>;
+  publish(parts: string[], name: string, bytes: Buffer): Promise<string>;
+};
+
+export type BindAnnualInput = {
+  id: string;
+  source: string;
+  expectedHash?: string;
+  language?: string;
+  crossover?: { name: string; order?: number };
+  label?: string;
+};
+
+// Binds a managed annual from Downloads/Complete: validates the staged file,
+// repacks pages with managed ComicInfo metadata, publishes once into the parent
+// series folder, and records the installed filename/hash for worker Komga sync.
+export async function bindAnnual(
+  state: State,
+  storage: AnnualStorage,
+  input: BindAnnualInput,
+): Promise<AnnualRecord> {
+  const id = cleanText(input.id, 120);
+  if (!id || !ANNUAL_ID.test(id)) throw Error("ANNUAL_INVALID");
+  const sourceName = cleanText(input.source, 260);
+  if (!sourceName) throw Error("ANNUAL_INVALID");
+  if (input.expectedHash !== undefined) {
+    if (typeof input.expectedHash !== "string" || !HASH.test(input.expectedHash))
+      throw Error("CHECKSUM");
+  }
+  return state.tx(async (db) => {
+    const found = (await db.query("select parent_title from book_annuals where annual_id=$1", [id]))
+      .rows[0] as { parent_title: string } | undefined;
+    if (!found) throw Error("ANNUAL_NOT_FOUND");
+    await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+      ADVISORY_NAMESPACE + found.parent_title,
+    ]);
+    const current = (
+      await db.query(SELECT_ANNUAL + " where annual_id=$1 for update", [id])
+    ).rows[0] as Row | undefined;
+    if (!current) throw Error("ANNUAL_NOT_FOUND");
+    const record = mapRow(current);
+    if (record.state !== "active") throw Error("ANNUAL_NOT_ACTIVE");
+    if (record.sortKey === null) throw Error("ANNUAL_UNPLACED");
+    if (record.fileHash !== null || record.fileName !== null || record.komgaBookId !== null)
+      throw Error("ANNUAL_DUPLICATE_FILE");
+    const parent = (await db.query("select data from titles where id=$1", [found.parent_title]))
+      .rows[0]?.data as Title | undefined;
+    if (!parent) throw Error("ANNUAL_WRONG_SERIES");
+    const intake = await storage.intake(sourceName);
+    const sourceBytes = await readBoundedFile(intake.path);
+    if (!sourceBytes.length) throw Error("UNSAFE_FILE");
+    const sourceHash = digest(sourceBytes);
+    if (input.expectedHash !== undefined && input.expectedHash !== sourceHash)
+      throw Error("CHECKSUM");
+    const bookRecord = { ...record, sortKey: record.sortKey };
+    const book = await repackAnnualBook(sourceBytes, parent, bookRecord, {
+      ...(input.language ? { language: input.language } : {}),
+      ...(input.crossover ? { crossover: input.crossover } : {}),
+      ...(input.label ? { label: input.label } : {}),
+    });
+    const hash = digest(book);
+    const duplicate = await db.query(
+      "select 1 from assets where hash=$1 union all select 1 from book_annuals where hash=$1 and annual_id<>$2 limit 1",
+      [hash, id],
+    );
+    if (duplicate.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+    const destination = annualBookPath(parent, bookRecord);
+    const collision = await db.query(
+      "select 1 from assets where title=$1 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) union all select 1 from book_annuals where parent_title=$1 and annual_id<>$3 and filename is not null and lower(regexp_replace(filename,'^.*[\\\\/]',''))=lower($2) limit 1",
+      [found.parent_title, destination.name, id],
+    );
+    if (collision.rowCount) throw Error("ANNUAL_DUPLICATE_FILE");
+    const published = await storage.publish(destination.parts, destination.name, book);
+    if (published.length > 1024) throw Error("ANNUAL_INVALID");
+    await db.query(
+      "update book_annuals set hash=$2,filename=$3,last_error=null,updated_at=now() where annual_id=$1",
+      [id, hash, published],
+    );
+    const bound = await readAnnual(db, id);
+    if (!bound) throw Error("ANNUAL_NOT_FOUND");
+    return bound;
+  });
+}
+
 function sameIds(left: string[], right: string[]) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
@@ -951,10 +1194,17 @@ export async function syncAnnualReadingState(
     availableAnnuals.set(record.id, record);
     if (record.fileName !== null && record.komgaBookId === null) expected.push(record.fileName);
   }
-  if (availableAnnuals.size === 0)
-    return { skipped: false, collection, metadataPatched: [], metadataSkipped: [] };
   const bookIds = await komga.resolveBookIds(collection, [...new Set(expected)]);
   if (expected.some((filename) => !bookIds.has(filename))) throw Error("SCAN_PENDING");
+  const issueBookIds = new Map<number, string>();
+  const seenBookIds = new Map<string, string>();
+  for (const row of issueRows) {
+    const id = bookIds.get(String(row.filename));
+    if (!id) continue;
+    if (seenBookIds.has(id)) throw Error("ANNUAL_DUPLICATE_FILE");
+    seenBookIds.set(id, "issue:" + row.unit);
+    issueBookIds.set(Number(row.unit), id);
+  }
   const metadataPatched: string[] = [];
   const metadataSkipped: string[] = [];
   for (const slot of resolved.annuals) {
@@ -963,36 +1213,50 @@ export async function syncAnnualReadingState(
     const bookId =
       record.komgaBookId ?? (record.fileName ? bookIds.get(record.fileName) : undefined);
     if (!bookId) throw Error("SCAN_PENDING");
-    if (record.komgaBookId === bookId && record.komgaNumberSortLocked) {
+    if (seenBookIds.has(bookId)) throw Error("ANNUAL_DUPLICATE_FILE");
+    seenBookIds.set(bookId, "annual:" + record.id);
+    const mapping = komgaAnnualMapping(title, {
+      id: record.id,
+      annualNumber: record.annualNumber,
+      year: record.year,
+      sortKey: slot.sortKey,
+      parentTitle: record.parentTitle,
+      required: record.required,
+    });
+    const desiredTitle = mapping.book.title;
+    const desiredSort = mapping.book.numberSort;
+    if (
+      record.komgaBookId === bookId &&
+      record.komgaNumberSortLocked &&
+      record.komgaNumberSort !== null &&
+      Math.abs(record.komgaNumberSort - desiredSort) < 1e-9
+    ) {
       metadataSkipped.push(record.id);
       continue;
     }
-    const label = "Annual #" + (slot.annualNumber ?? record.annualNumber);
     await komga.updateBookMetadata(bookId, {
-      title: label,
-      numberSort: slot.sortKey,
+      title: desiredTitle,
+      numberSort: desiredSort,
       numberSortLock: true,
     });
     await state.pool.query(
-      "update book_annuals set komga_book_id=$2,komga_number_sort_locked=true,last_error=null,updated_at=now() where annual_id=$1",
-      [record.id, bookId],
+      "update book_annuals set komga_book_id=$2,komga_number_sort=$3,komga_number_sort_locked=true,last_error=null,updated_at=now() where annual_id=$1",
+      [record.id, bookId, desiredSort],
     );
     metadataPatched.push(record.id);
   }
-  const issueBookIds = new Map<number, string>();
-  for (const row of issueRows) {
-    const id = bookIds.get(String(row.filename));
-    if (id) issueBookIds.set(Number(row.unit), id);
-  }
+  const readListMapping = komgaSeriesReadList(title, resolved.slots);
+  const name = readListMapping.name;
   const orderedBookIds: string[] = [];
   let hasAnnualBook = false;
-  for (const slot of resolved.slots) {
-    if (slot.kind === "issue") {
-      const id = issueBookIds.get(slot.unit as number);
+  for (const entry of readListMapping.entries) {
+    if (entry.kind === "issue") {
+      const unit = Number(entry.id.replace(/^issue:/, ""));
+      const id = issueBookIds.get(unit);
       if (id) orderedBookIds.push(id);
       continue;
     }
-    const record = recordById.get(slot.id);
+    const record = recordById.get(entry.id);
     if (!record || !availableAnnuals.has(record.id)) continue;
     const id = record.komgaBookId ?? (record.fileName ? bookIds.get(record.fileName) : undefined);
     if (id) {
@@ -1000,16 +1264,16 @@ export async function syncAnnualReadingState(
       hasAnnualBook = true;
     }
   }
-  if (!hasAnnualBook) return { skipped: false, collection, metadataPatched, metadataSkipped };
-  const libraryId = await komga.libraryId(collection);
-  const lists = await komga.listReadLists(libraryId);
-  const name = title.name + " (" + title.year + ") \u2014 Reading Order";
   const tracked = (
     await state.pool.query(
       "select komga_id,book_ids from komga_readlists where title=$1 and season=1 and name=$2",
       [parentTitle, name],
     )
   ).rows[0] as { komga_id: string | null; book_ids: unknown } | undefined;
+  if (!hasAnnualBook && !tracked)
+    return { skipped: false, collection, metadataPatched, metadataSkipped };
+  const libraryId = await komga.libraryId(collection);
+  const lists = await komga.listReadLists(libraryId);
   const remote = lists.find((list) => list.name === name);
   if (remote) {
     if (!tracked || !tracked.komga_id || tracked.komga_id !== remote.id) {
@@ -1054,7 +1318,6 @@ export async function syncAnnualReadingState(
     "insert into komga_readlists(title,season,name,komga_id,book_ids,synced_at) values($1,1,$2,$3,$4::jsonb,now()) on conflict(title,season,name) do update set komga_id=excluded.komga_id,book_ids=excluded.book_ids,synced_at=now()",
     [parentTitle, name, created.id, JSON.stringify(orderedBookIds)],
   );
-  void tracked;
   return {
     skipped: false,
     collection,

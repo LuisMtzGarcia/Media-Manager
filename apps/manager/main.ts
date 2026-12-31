@@ -8,6 +8,7 @@ import { Releases, readingList, recordProgress } from "../../packages/core/relea
 import {
   annualRequestPlan,
   annualsOverview,
+  bindAnnual,
   createAnnual,
   listAnnuals,
   placeAnnual,
@@ -66,7 +67,18 @@ class Command {
             .filter(Boolean),
         });
       if (verb === "annual-add") {
-        const [parent, id, annualNumber, year, position, issue, flag, editionId] = args;
+        const [
+          parent,
+          id,
+          annualNumber,
+          year,
+          position,
+          issue,
+          flag,
+          editionId,
+          fileName,
+          fileHash,
+        ] = args;
         return await createAnnual(state, {
           id,
           parentTitle: parent,
@@ -77,7 +89,17 @@ class Command {
             : { afterIssue: Number(issue) }),
           required: flag === "required",
           ...(editionId ? { editionId } : {}),
+          ...(fileName ? { fileName } : {}),
+          ...(fileHash ? { fileHash } : {}),
           source: "cli",
+        });
+      }
+      if (verb === "annual-bind") {
+        const [id, source, expectedHash] = args;
+        return await bindAnnual(state, new Storage(), {
+          id,
+          source,
+          ...(expectedHash ? { expectedHash } : {}),
         });
       }
       if (verb === "annual-place") {

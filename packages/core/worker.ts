@@ -348,7 +348,7 @@ export class Pipeline {
           [a.title, a.season, a.unit],
         );
       });
-      if (!video && t.kind === "comic" && this.library instanceof Komga) {
+      if (!video && ["comic", "manga"].includes(t.kind) && this.library instanceof Komga) {
         try {
           const hasAnnuals = await this.state.pool.query(
             "select 1 from book_annuals where parent_title=$1 and state='active' and (filename is not null or komga_book_id is not null) limit 1",

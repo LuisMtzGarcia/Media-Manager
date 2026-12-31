@@ -279,6 +279,9 @@ export function annualComicInfoFields(
   const label = options.label ?? "Annual #" + annual.annualNumber;
   if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label))
     throw Error("BAD_METADATA");
+  const canonicalLabel = new RegExp("\\bAnnual\\s*#\\s*" + annual.annualNumber + "\\b", "i");
+  if (!canonicalLabel.test(label))
+    throw Error("BAD_METADATA");
   let crossover: AnnualCrossover | undefined;
   if (options.crossover !== undefined) {
     const name = options.crossover.name?.trim();
@@ -429,6 +432,117 @@ export function parseAnnualComicInfo(
 }
 const escapeXml = (x: string) =>
   x.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+// Repacks flat CBZ pages with managed annual ComicInfo metadata (decimal
+// Number, parent Series, Title and SeriesGroup). Original staging bytes are
+// read only; callers publish the returned archive once.
+export async function repackAnnualBook(
+  source: Buffer,
+  parent: Title,
+  annual: AnnualBookRecord,
+  options: {
+    language?: string;
+    crossover?: { name: string; order?: number };
+    label?: string;
+  } = {},
+) {
+  if (!Buffer.isBuffer(source) || !source.length) throw Error("UNSAFE_ARCHIVE");
+  const limits = bookLimits(source.length, false);
+  const pages: { name: string; bytes: Buffer }[] = [];
+  const seen = new Set<string>();
+  let total = 0;
+  const zip = await openBookZip(source);
+  try {
+    await new Promise<void>((ok, no) => {
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        no(error);
+      };
+      zip.on("error", fail).once("end", () => {
+        if (settled) return;
+        settled = true;
+        ok();
+      });
+      zip.on("entry", (e: Entry) => {
+        if (settled) return;
+        void Promise.resolve()
+          .then(async () => {
+            const rawName = e.fileName;
+            const lower = rawName.toLowerCase();
+            total += e.uncompressedSize;
+            if (
+              e.uncompressedSize > limits.maxEntryBytes ||
+              total > limits.maxExpandedBytes ||
+              e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio) ||
+              e.generalPurposeBitFlag & 1 ||
+              ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000 ||
+              seen.has(lower)
+            )
+              throw unsafeError(
+                "UNSAFE_ARCHIVE",
+                e.uncompressedSize > limits.maxEntryBytes
+                  ? "book-entry-size"
+                  : total > limits.maxExpandedBytes
+                    ? "book-expanded-limit"
+                    : e.uncompressedSize > Math.max(1024, e.compressedSize * limits.maxRatio)
+                      ? "book-ratio-limit"
+                      : e.generalPurposeBitFlag & 1
+                        ? "book-encrypted"
+                        : ((e.externalFileAttributes >>> 16) & 0xf000) === 0xa000
+                          ? "book-symlink"
+                          : seen.has(lower)
+                            ? "book-duplicate-entry"
+                            : "book-entry-type",
+                rawName,
+              );
+            seen.add(lower);
+            if (lower === "comicinfo.xml") {
+              if (e.uncompressedSize > limits.maxXmlBytes) throw Error("BAD_METADATA");
+              return;
+            }
+            if (
+              rawName.includes("/") ||
+              rawName.includes("\\") ||
+              /[\p{Cc}\p{Cf}]/u.test(rawName) ||
+              !/\.(?:jpg|jpeg|png|webp)$/i.test(rawName)
+            )
+              throw unsafeError("UNSAFE_ARCHIVE", "annual-entry-type", rawName);
+            const bytes = await extractBookEntry(zip, e);
+            await validateImagePage(bytes, lower);
+            pages.push({ name: rawName, bytes });
+          })
+          .then(() => {
+            if (!settled) zip.readEntry();
+          })
+          .catch(fail);
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
+  if (!pages.length) throw Error("BAD_METADATA");
+  pages.sort(
+    (left, right) =>
+      left.name.localeCompare(right.name, "en", { numeric: true }) ||
+      left.name.localeCompare(right.name),
+  );
+  const entries: Record<string, Uint8Array> = {};
+  for (let index = 0; index < pages.length; index++) {
+    const page = pages[index] as { name: string; bytes: Buffer };
+    const ext = imageFormat(page.bytes);
+    const suffix = ext === "jpeg" ? "jpg" : ext;
+    entries[String(index + 1).padStart(4, "0") + "." + suffix] = page.bytes;
+  }
+  entries["ComicInfo.xml"] = strToU8(
+    annualComicInfoXml(parent, annual, pages.length, options.language ?? "en", {
+      ...(options.crossover ? { crossover: options.crossover } : {}),
+      ...(options.label ? { label: options.label } : {}),
+    }),
+  );
+  return packBook(entries);
+}
 export async function generateBook(t: Title, n: number) {
   if (!t.generated || !["demo", "demo-manga"].includes(t.id)) throw Error("NEEDS_SOURCE");
   const entries: Record<string, Uint8Array> = {};

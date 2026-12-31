@@ -18,10 +18,18 @@ import { State } from "../../packages/core/state";
 import { log } from "../../packages/core/log";
 import {
   annualsOverview,
+  bindAnnual,
   createAnnual,
   placeAnnual,
   setAnnualRequired,
 } from "../../packages/core/annuals";
+import { Storage } from "../../packages/core/storage";
+
+export function annualApiError(error: unknown): never {
+  if (error instanceof Error && /^[A-Z_]{3,40}$/.test(error.message))
+    throw new BadRequestException(error.message);
+  throw error;
+}
 @Controller("v1")
 class Dashboard {
   private readonly state = new State();
@@ -46,10 +54,14 @@ class Dashboard {
       .strict()
       .safeParse(input);
     if (!parsed.success) throw new BadRequestException();
-    return annualsOverview(this.state, parsed.data.parent, {
-      complete: parsed.data.complete === "true",
-      selectedAnnualIds: (parsed.data.selected ?? "").split(",").filter(Boolean),
-    });
+    try {
+      return await annualsOverview(this.state, parsed.data.parent, {
+        complete: parsed.data.complete === "true",
+        selectedAnnualIds: (parsed.data.selected ?? "").split(",").filter(Boolean),
+      });
+    } catch (error) {
+      annualApiError(error);
+    }
   }
   @Post("annuals")
   async annualCommand(@Headers("authorization") header: string, @Body() input: unknown) {
@@ -74,8 +86,18 @@ class Dashboard {
             required: z.boolean().optional(),
             orderRank: z.number().int().positive().max(100000).nullable().optional(),
             editionId: z.string().trim().min(1).max(120).nullable().optional(),
+            fileName: z.string().trim().min(1).max(260).nullable().optional(),
+            fileHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
             source: z.string().trim().min(1).max(240).optional(),
             ...anchor,
+          })
+          .strict(),
+        z
+          .object({
+            action: z.literal("bind"),
+            id: z.string().trim().min(1).max(120),
+            source: z.string().trim().min(1).max(260),
+            expectedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
           })
           .strict(),
         z
@@ -97,30 +119,42 @@ class Dashboard {
       .safeParse(input);
     if (!parsed.success) throw new BadRequestException();
     const data = parsed.data;
-    if (data.action === "create")
-      return await createAnnual(this.state, {
-        id: data.id,
-        parentTitle: data.parent,
-        annualNumber: data.annualNumber,
-        year: data.year,
-        ...(data.afterIssue !== undefined ? { afterIssue: data.afterIssue } : {}),
-        ...(data.beforeIssue !== undefined ? { beforeIssue: data.beforeIssue } : {}),
-        ...(data.required !== undefined ? { required: data.required } : {}),
-        ...(data.orderRank !== undefined ? { orderRank: data.orderRank } : {}),
-        ...(data.editionId !== undefined ? { editionId: data.editionId } : {}),
-        source: data.source ?? "api",
-      });
-    if (data.action === "place")
-      return await placeAnnual(
-        this.state,
-        data.id,
-        {
+    try {
+      if (data.action === "bind")
+        return await bindAnnual(this.state, new Storage(), {
+          id: data.id,
+          source: data.source,
+          ...(data.expectedHash ? { expectedHash: data.expectedHash } : {}),
+        });
+      if (data.action === "create")
+        return await createAnnual(this.state, {
+          id: data.id,
+          parentTitle: data.parent,
+          annualNumber: data.annualNumber,
+          year: data.year,
           ...(data.afterIssue !== undefined ? { afterIssue: data.afterIssue } : {}),
           ...(data.beforeIssue !== undefined ? { beforeIssue: data.beforeIssue } : {}),
-        },
-        data.orderRank !== undefined ? { orderRank: data.orderRank } : {},
-      );
-    return await setAnnualRequired(this.state, data.id, data.required);
+          ...(data.required !== undefined ? { required: data.required } : {}),
+          ...(data.orderRank !== undefined ? { orderRank: data.orderRank } : {}),
+          ...(data.editionId !== undefined ? { editionId: data.editionId } : {}),
+          ...(data.fileName !== undefined ? { fileName: data.fileName } : {}),
+          ...(data.fileHash !== undefined ? { fileHash: data.fileHash } : {}),
+          source: data.source ?? "api",
+        });
+      if (data.action === "place")
+        return await placeAnnual(
+          this.state,
+          data.id,
+          {
+            ...(data.afterIssue !== undefined ? { afterIssue: data.afterIssue } : {}),
+            ...(data.beforeIssue !== undefined ? { beforeIssue: data.beforeIssue } : {}),
+          },
+          data.orderRank !== undefined ? { orderRank: data.orderRank } : {},
+        );
+      return await setAnnualRequired(this.state, data.id, data.required);
+    } catch (error) {
+      annualApiError(error);
+    }
   }
   @Post("searches")
   async searches(@Headers("authorization") header: string, @Body() input: unknown) {

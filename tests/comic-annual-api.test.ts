@@ -1,0 +1,95 @@
+import "reflect-metadata";
+import assert from "node:assert/strict";
+import net from "node:net";
+import test from "node:test";
+import { BadRequestException } from "@nestjs/common";
+import { annualApiError, serve } from "../apps/manager/api";
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(Error("NO_PORT"));
+        return;
+      }
+      const { port } = address;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+test("annual API maps domain validation errors to HTTP 400", () => {
+  for (const code of [
+    "ANNUAL_ANCHOR_REQUIRED",
+    "ANNUAL_ANCHOR_CONFLICT",
+    "ANNUAL_WRONG_YEAR",
+    "ANNUAL_ANCHOR_INVALID",
+    "ANNUAL_PLACEMENT_IMMUTABLE",
+    "ANNUAL_DUPLICATE_FILE",
+  ]) {
+    assert.throws(
+      () => annualApiError(Error(code)),
+      (error: unknown) =>
+        error instanceof BadRequestException && error.getStatus() === 400 && error.message === code,
+    );
+  }
+  assert.throws(
+    () => annualApiError(Error("unexpected database failure")),
+    (error: unknown) => !(error instanceof BadRequestException),
+  );
+});
+
+test("POST /v1/annuals returns HTTP 400 for domain anchor validation errors", async () => {
+  const operator = "o".repeat(32);
+  const dashboard = "d".repeat(32);
+  const previousOperator = process.env.OPERATOR_TOKEN;
+  const previousDashboard = process.env.DASHBOARD_TOKEN;
+  process.env.OPERATOR_TOKEN = operator;
+  process.env.DASHBOARD_TOKEN = dashboard;
+  const port = await freePort();
+  const app = await serve(port);
+  try {
+    const invalidAnchor = await fetch(`http://127.0.0.1:${port}/v1/annuals`, {
+      method: "POST",
+      headers: { authorization: "Bearer " + operator, "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "place",
+        id: "api-a",
+        afterIssue: null,
+        beforeIssue: null,
+      }),
+    });
+    assert.equal(invalidAnchor.status, 400);
+    assert.match(String((await invalidAnchor.json()).message), /ANNUAL_ANCHOR_REQUIRED/);
+
+    const conflict = await fetch(`http://127.0.0.1:${port}/v1/annuals`, {
+      method: "POST",
+      headers: { authorization: "Bearer " + operator, "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "place",
+        id: "api-a",
+        afterIssue: 12,
+        beforeIssue: 14,
+      }),
+    });
+    assert.equal(conflict.status, 400);
+    assert.match(String((await conflict.json()).message), /ANNUAL_ANCHOR_CONFLICT/);
+
+    const unauthorized = await fetch(`http://127.0.0.1:${port}/v1/annuals`, {
+      method: "POST",
+      headers: { authorization: "Bearer " + dashboard, "content-type": "application/json" },
+      body: JSON.stringify({ action: "place", id: "api-a", afterIssue: 12 }),
+    });
+    assert.equal(unauthorized.status, 401);
+  } finally {
+    await app.close();
+    if (previousOperator === undefined) delete process.env.OPERATOR_TOKEN;
+    else process.env.OPERATOR_TOKEN = previousOperator;
+    if (previousDashboard === undefined) delete process.env.DASHBOARD_TOKEN;
+    else process.env.DASHBOARD_TOKEN = previousDashboard;
+  }
+});

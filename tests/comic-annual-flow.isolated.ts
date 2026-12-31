@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { unzipSync, strFromU8 } from "fflate";
 import {
   type AnnualKomgaMetadataPatch,
   type AnnualKomgaReadList,
   type AnnualKomgaSyncClient,
   annualRequestPlan,
   annualsOverview,
+  bindAnnual,
   createAnnual,
   listAnnuals,
   placeAnnual,
@@ -15,8 +19,15 @@ import {
   setAnnualState,
   syncAnnualReadingState,
 } from "../packages/core/annuals";
+import {
+  annualBookPath,
+  generateBook,
+  inspectBook,
+  parseAnnualComicInfo,
+} from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
 import { readingList } from "../packages/core/releases";
+import { Requests } from "../packages/core/requests";
 import { digest, State } from "../packages/core/state";
 
 async function withSchema<T>(fn: (state: State, reopen: () => Promise<State>) => Promise<T>) {
@@ -798,6 +809,345 @@ test("Komga metadata and read-list sync is idempotent, updates and refuses user 
   });
 });
 
+test("published null-rank annual allows same-gap sibling append and rank backfill, while before #1 is rejected", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    const first = await createAnnual(state, {
+      id: "annual-1",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "a".repeat(64),
+    });
+    assert.equal(first.orderRank, null);
+    assert.equal(first.sortKey, 12.5);
+    const second = await createAnnual(state, {
+      id: "annual-2",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2020,
+      afterIssue: 12,
+      orderRank: 2,
+      source: "guide",
+      fileName: "Annual 2.cbz",
+      fileHash: "b".repeat(64),
+    });
+    assert.equal(second.sortKey, 12.75);
+    const backfilled = await placeAnnual(
+      state,
+      "annual-1",
+      { afterIssue: 12 },
+      { orderRank: 1 },
+    );
+    assert.equal(backfilled.orderRank, 1);
+    assert.equal(backfilled.sortKey, 12.5);
+    assert.equal(
+      (await listAnnuals(state, series.id)).find((entry) => entry.id === "annual-2")?.sortKey,
+      12.75,
+    );
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "annual-before-1",
+          parentTitle: series.id,
+          annualNumber: 4,
+          year: 2022,
+          beforeIssue: 1,
+          source: "guide",
+        }),
+      /ANNUAL_ANCHOR_INVALID/,
+    );
+  });
+});
+
+test("reactivation re-patches stale fractional Komga sort and cancelling last annual clears read list", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "ord-a",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      source: "guide",
+      fileName: "A.cbz",
+      fileHash: "a".repeat(64),
+    });
+    const komga = new FakeKomga();
+    const first = await syncAnnualReadingState(state, komga, series.id);
+    assert.deepEqual(first.metadataPatched, ["ord-a"]);
+    assert.equal(
+      (await listAnnuals(state, series.id))[0]?.komgaNumberSort,
+      12.5,
+    );
+    await setAnnualState(state, "ord-a", "cancelled");
+    await createAnnual(state, {
+      id: "ord-b",
+      parentTitle: series.id,
+      annualNumber: 2,
+      year: 2020,
+      afterIssue: 12,
+      orderRank: 2,
+      source: "guide",
+      fileName: "B.cbz",
+      fileHash: "b".repeat(64),
+    });
+    await syncAnnualReadingState(state, komga, series.id);
+    const reactivated = await setAnnualState(state, "ord-a", "active");
+    assert.equal(reactivated.sortKey, 12.25);
+    const patchesBefore = komga.metadataPatches.length;
+    const third = await syncAnnualReadingState(state, komga, series.id);
+    assert.deepEqual(third.metadataPatched, ["ord-a"]);
+    assert.deepEqual(third.metadataSkipped, ["ord-b"]);
+    const patch = komga.metadataPatches[patchesBefore];
+    assert.equal(patch?.bookId, "book:A.cbz");
+    assert.equal(patch?.patch.numberSort, 12.25);
+    assert.equal(
+      (await listAnnuals(state, series.id)).find((entry) => entry.id === "ord-a")
+        ?.komgaNumberSort,
+      12.25,
+    );
+
+    const updatedBefore = komga.updateCalls.length;
+    await setAnnualState(state, "ord-a", "cancelled");
+    await setAnnualState(state, "ord-b", "cancelled");
+    const cleaned = await syncAnnualReadingState(state, komga, series.id);
+    assert.equal(cleaned.readList?.action, "updated");
+    assert.deepEqual(cleaned.readList?.bookIds, ["book:12.cbz", "book:13.cbz"]);
+    assert.equal(komga.updateCalls.length, updatedBefore + 1);
+    assert.deepEqual(komga.lists[0]?.bookIds, ["book:12.cbz", "book:13.cbz"]);
+  });
+});
+
+test("annual file, name and edition validation rejects collisions, traversal and unsafe names", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz')",
+      [series.id],
+    );
+    await assert.rejects(
+      () =>
+        createAnnual(state, {
+          id: "asset-name-collision",
+          parentTitle: series.id,
+          annualNumber: 1,
+          year: 2019,
+          afterIssue: 12,
+          source: "guide",
+          fileName: "12.cbz",
+        }),
+      /ANNUAL_DUPLICATE_FILE/,
+    );
+    for (const fileName of [
+      "x".repeat(261),
+      123 as unknown as string,
+      "../../escape.cbz",
+      "C:\\evil.cbz",
+      "bad\nname.cbz",
+      "evil.",
+      "CON.cbz",
+    ]) {
+      await assert.rejects(
+        () =>
+          createAnnual(state, {
+            id: "bad-name",
+            parentTitle: series.id,
+            annualNumber: 1,
+            year: 2019,
+            afterIssue: 12,
+            source: "guide",
+            fileName,
+          }),
+        /ANNUAL_INVALID/,
+        String(fileName),
+      );
+    }
+    for (const editionId of ["e".repeat(121), 123 as unknown as string]) {
+      await assert.rejects(
+        () =>
+          createAnnual(state, {
+            id: "bad-edition",
+            parentTitle: series.id,
+            annualNumber: 1,
+            year: 2019,
+            afterIssue: 12,
+            source: "guide",
+            editionId,
+          }),
+        /ANNUAL_INVALID/,
+      );
+    }
+
+    const longTitle: Title = {
+      id: "test-annual-long-name",
+      name: "N".repeat(220),
+      year: 2018,
+      kind: "comic",
+      aliases: [],
+    };
+    await state.tx(async (db) => {
+      await state.put(db, longTitle);
+      await db.query(
+        "insert into editions(title,id,format,language,quality,first_unit,last_unit,released) values($1,'long-12','issue','en',90,12,12,'2019-01-01')",
+        [longTitle.id],
+      );
+      await db.query("insert into reading_order(title,unit,edition) values($1,12,'long-12')", [
+        longTitle.id,
+      ]);
+    });
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz')",
+      [longTitle.id],
+    );
+    await createAnnual(state, {
+      id: "long-annual",
+      parentTitle: longTitle.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      source: "guide",
+      fileName: "Annual 1.cbz",
+      fileHash: "d".repeat(64),
+    });
+    const komga = new FakeKomga();
+    const first = await syncAnnualReadingState(state, komga, longTitle.id);
+    assert.equal(first.readList?.action, "created");
+    assert.ok((first.readList?.name.length ?? 0) <= 240);
+    assert.ok((komga.createCalls[0]?.name.length ?? 0) <= 240);
+    const tracked = await state.pool.query(
+      "select count(*)::int as n from komga_readlists where title=$1",
+      [longTitle.id],
+    );
+    assert.equal(tracked.rows[0].n, 1);
+    const second = await syncAnnualReadingState(state, komga, longTitle.id);
+    assert.equal(second.readList?.action, "unchanged");
+    assert.equal(komga.createCalls.length, 1);
+  });
+});
+
+test("end-to-end bind publishes managed annual CBZ then worker sync patches Komga metadata and read list", async () => {
+  await withSchema(async (state) => {
+    await seedSeries(state);
+    await state.pool.query(
+      "insert into assets(title,season,unit,state,filename) values($1,1,12,'available','12.cbz'),($1,1,13,'available','13.cbz')",
+      [series.id],
+    );
+    await createAnnual(state, {
+      id: "bound-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      required: true,
+      source: "guide",
+    });
+    const dir = await mkdtemp(join(tmpdir(), "mm-annual-bind-"));
+    try {
+      const downloads = join(dir, "Downloads", "Complete");
+      await mkdir(downloads, { recursive: true });
+      const sourceName = "annual-source.cbz";
+      const sourceBytes = await generateBook(
+        { ...series, id: "demo", generated: true },
+        1,
+      );
+      await writeFile(join(downloads, sourceName), sourceBytes);
+      const storage = {
+        async intake(name: string) {
+          const path = join(downloads, name);
+          return { path, bytes: (await readFile(path)).length };
+        },
+        async publish(parts: string[], name: string, bytes: Buffer) {
+          const folder = join(dir, ...parts);
+          await mkdir(folder, { recursive: true });
+          const path = join(folder, name);
+          await writeFile(path, bytes);
+          return path;
+        },
+      };
+      const bound = await bindAnnual(state, storage, {
+        id: "bound-annual",
+        source: sourceName,
+      });
+      assert.ok(bound.fileName);
+      assert.ok(bound.fileHash);
+      assert.equal(bound.fileHash, digest(await readFile(bound.fileName)));
+      assert.equal(bound.fileName, join(dir, ...annualBookPath(series, { ...bound, sortKey: 12.5 }).parts, annualBookPath(series, { ...bound, sortKey: 12.5 }).name));
+      const publishedBytes = await readFile(bound.fileName);
+      const archive = unzipSync(publishedBytes);
+      const infoXml = strFromU8(archive["ComicInfo.xml"] as Uint8Array);
+      const info = parseAnnualComicInfo(infoXml);
+      assert.equal(info.parentSeries, series.name);
+      assert.equal(info.number, 12.5);
+      assert.equal(info.title, "Annual #1");
+      assert.equal(info.seriesGroup, "The Amazing Spider-Man (2018)");
+      const inspected = await inspectBook(publishedBytes);
+      assert.equal(inspected.info.Number, 12.5);
+      assert.equal(inspected.pages, 3);
+
+      const komga = new FakeKomga();
+      const synced = await syncAnnualReadingState(state, komga, series.id);
+      assert.deepEqual(synced.metadataPatched, ["bound-annual"]);
+      assert.equal(synced.readList?.action, "created");
+      const annualBookId = "book:" + bound.fileName;
+      assert.deepEqual(synced.readList?.bookIds, [
+        "book:12.cbz",
+        annualBookId,
+        "book:13.cbz",
+      ]);
+      assert.deepEqual(komga.metadataPatches, [
+        {
+          bookId: annualBookId,
+          patch: { title: "Annual #1", numberSort: 12.5, numberSortLock: true },
+        },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Requests complete-run following surfaces planned required annuals", async () => {
+  await withSchema(async (state) => {
+    const finished: Title = {
+      ...series,
+      units: [11, 12, 13],
+      released: 3,
+      finished: true,
+    };
+    await seedSeries(state, finished);
+    await createAnnual(state, {
+      id: "request-annual",
+      parentTitle: series.id,
+      annualNumber: 1,
+      year: 2019,
+      afterIssue: 12,
+      orderRank: 1,
+      required: true,
+      source: "guide",
+    });
+    const requestId = crypto.randomUUID();
+    await state.pool.query(
+      "insert into requests(id,actor,title,season,units) values($1,'local',$2,1,$3::int[])",
+      [requestId, series.id, [11, 12, 13]],
+    );
+    const requests = new Requests(state, undefined, undefined, {
+      suggest: async () => null,
+    });
+    const reply = await requests.handle("local", crypto.randomUUID(), "/follow " + requestId + " complete");
+    assert.match(reply.text, /Required annuals: Annual #1\./);
+  });
+});
+
 test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserved state", async () => {
   assert.equal(
     (globalThis as { __READINESS_ISOLATION_ACTIVE__?: boolean }).__READINESS_ISOLATION_ACTIVE__,
@@ -873,6 +1223,7 @@ test("migration 0133 upgrades additively to 0134 with FKs, defaults and preserve
       "filename",
       "edition_id",
       "komga_book_id",
+      "komga_number_sort",
       "komga_number_sort_locked",
     ])
       assert.ok(columns.includes(column), column);

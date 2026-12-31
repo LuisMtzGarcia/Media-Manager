@@ -15,7 +15,11 @@ import {
   parseComicInfo,
 } from "../packages/core/books";
 import type { Title } from "../packages/core/catalog";
-import { komgaAnnualMapping, komgaSeriesReadList } from "../packages/core/komga";
+import {
+  annualReadListName,
+  komgaAnnualMapping,
+  komgaSeriesReadList,
+} from "../packages/core/komga";
 
 const series: Title = {
   id: "test-amazing-spider-man-2018",
@@ -42,6 +46,7 @@ function annual(overrides: Partial<AnnualRecord> = {}): AnnualRecord {
     fileHash: null,
     fileName: null,
     komgaBookId: null,
+    komgaNumberSort: null,
     komgaNumberSortLocked: false,
     source: "guide",
     provenance: {},
@@ -192,6 +197,15 @@ test("multiple annuals same year are distinct, append-only keys never renumber s
         annuals: [annual({ afterIssue: 12, beforeIssue: 14 })],
       }),
     /ANNUAL_ANCHOR_CONFLICT/,
+  );
+  assert.throws(
+    () =>
+      resolveSeriesReadingOrder({
+        parentTitle: series.id,
+        issues,
+        annuals: [annual({ id: "before-one", beforeIssue: 1 })],
+      }),
+    /ANNUAL_ANCHOR_INVALID/,
   );
 });
 
@@ -459,6 +473,18 @@ test("Annual ComicInfo uses decimal Number, Title, SeriesGroup and StoryArc only
     pageCount: 3,
   });
 
+  assert.throws(
+    () => annualComicInfoXml(series, placed, 3, "en", { label: "Annual 2019" }),
+    /BAD_METADATA/,
+  );
+  assert.throws(
+    () => annualComicInfoXml(series, placed, 3, "en", { label: "Summer Special" }),
+    /BAD_METADATA/,
+  );
+  assert.match(
+    annualComicInfoXml(series, placed, 3, "en", { label: "Annual #1 (2019)" }),
+    /<Title>Annual #1 \(2019\)<\/Title>/,
+  );
   const crossoverXml = annualComicInfoXml(series, placed, 3, "en", {
     crossover: { name: "Infinite Destinies", order: 3 },
   });
@@ -494,6 +520,12 @@ test("Komga mappings keep parent folder and fractional sort with optional defaul
   assert.equal(mapping.readList.entries[0]?.numberSort, 12.5);
   assert.equal(mapping.readList.entries[0]?.required, false);
   assert.match(mapping.readList.name, /Reading Order$/);
+  const longName = annualReadListName({
+    ...series,
+    name: "N".repeat(220),
+  });
+  assert.ok(longName.length <= 240);
+  assert.match(longName, /\(2018\) — Reading Order$/);
   assert.throws(
     () => komgaAnnualMapping(series, { ...placed, parentTitle: "comic:batman" }),
     /ANNUAL_WRONG_SERIES/,

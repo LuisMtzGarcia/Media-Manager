@@ -60,6 +60,20 @@ export type KomgaReadListMapping = {
   entries: KomgaReadListEntry[];
 };
 
+// Bounded readable name used by mapper and sync so Komga and PostgreSQL agree
+// before any remote write; never exceeds the 240-character storage limit.
+export function annualReadListName(parent: Pick<Title, "name" | "year">) {
+  const suffix = " (" + parent.year + ") \u2014 Reading Order";
+  const max = 240 - suffix.length;
+  let base = String(parent.name ?? "")
+    .replace(/[\p{Cc}\p{Cf}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (base.length > max) base = base.slice(0, max).trimEnd();
+  if (!base) base = "Series";
+  return base + suffix;
+}
+
 export type KomgaAnnualMapping = {
   collection: string;
   folder: string;
@@ -117,7 +131,7 @@ export function komgaAnnualMapping(
       },
     },
     readList: {
-      name: parent.name + " (" + parent.year + ") \u2014 Reading Order",
+      name: annualReadListName(parent),
       ordered: true,
       entries: [
         {
@@ -168,7 +182,7 @@ export function komgaSeriesReadList(
     })
     .sort((left, right) => left.numberSort - right.numberSort || left.id.localeCompare(right.id));
   return {
-    name: parent.name + " (" + parent.year + ") \u2014 Reading Order",
+    name: annualReadListName(parent),
     ordered: true,
     entries,
   };
