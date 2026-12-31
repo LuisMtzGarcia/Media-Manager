@@ -2424,6 +2424,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - The Sun Spanish.cbz",
     "Kagurabachi 121 (2026) - Scan by Spanish Team.cbz",
     "Kagurabachi 121 (2026) [Magyar].cbz",
+    "Kagurabachi 121 (2026) [Espagnol].cbz",
+    "Kagurabachi 121 (2026) (Version Espagnole).cbz",
+    "Kagurabachi 121 (2026) [Française].cbz",
+    "Kagurabachi 121 (2026) [Italienne].cbz",
     "Kagurabachi 121 (2026) [Čeština].cbz",
     "Kagurabachi 121 (2026) [Română].cbz",
     "Kagurabachi 121 (2026) [Srpski].cbz",
@@ -2482,6 +2486,10 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "[Tiếng Việt] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Latino] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Magyar] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Espagnol] Whole Ledger Master Edition v01-v03 (Complete)",
+    "(Version Espagnole) Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Française] Whole Ledger Master Edition v01-v03 (Complete)",
+    "[Italienne] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Čeština] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Română] Whole Ledger Master Edition v01-v03 (Complete)",
     "[Srpski] Whole Ledger Master Edition v01-v03 (Complete)",
@@ -2586,6 +2594,8 @@ test("isolated language gate rejects RAW metadata tokens but keeps Raw Hero titl
     "Kagurabachi 121 (2026) - Raw Deal.cbz",
     "Kagurabachi 121 (2026) - French Toast.cbz",
     "Kagurabachi 121 (2026) - Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - The Turkey Shoot.cbz",
+    "Kagurabachi 121 (2026) - Made in Japan.cbz",
     "Kagurabachi 121 (2026) - Nail Polish.cbz",
     "Kagurabachi_121_(2026)_-_The_Sun.cbz",
     "Kagurabachi_121_(2026)_-_Nail_Polish.cbz",
@@ -3287,6 +3297,74 @@ test("isolated translated-by and en-dash and part-of pack files never auto-start
     id: 9840 + index,
     title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (63 + index) + " 2026",
     hash: String(index + 81).padStart(2, "0").repeat(20),
+    seeds: 5,
+    files: [file],
+  }));
+  const transfers: Job[] = [];
+  const transport: Transport = {
+    transfer: async (job) => {
+      transfers.push(job);
+      return "bound";
+    },
+    stop: async () => {},
+  };
+  const engine = new Searches(
+    state,
+    transport,
+    new Discovery(state, anthologyHttp(packs)),
+    async () => [],
+  );
+  await runNow(state, engine, request);
+  const row = (
+    await state.pool.query("select phase,summary from searches where request=$1", [request])
+  ).rows[0] as { phase: string; summary: string };
+  assert.notEqual(row.phase, "transferring");
+  const accepted = await state.pool.query(
+    "select key from discoveries where request=$1 and accepted",
+    [request],
+  );
+  assert.equal(accepted.rowCount, 0);
+  const rejected = await state.pool.query(
+    "select key from discoveries where request=$1 and decision->>'outcome'='reject'",
+    [request],
+  );
+  assert.equal(rejected.rowCount, rejectedFiles.length);
+  assert.equal(transfers.length, 0);
+});
+
+test("isolated native-name and special-followup pack files never auto-start", async (t) => {
+  const originalWait = (timersPromises as unknown as Record<string, unknown>).setTimeout;
+  (timersPromises as unknown as Record<string, unknown>).setTimeout = async () => undefined;
+  const { parent, schema, state } = await setupSchema();
+  t.after(async () => {
+    (timersPromises as unknown as Record<string, unknown>).setTimeout = originalWait;
+    await state.close().catch(() => undefined);
+    await parent.pool.query("drop schema if exists " + schema + " cascade").catch(() => undefined);
+    await parent.close().catch(() => undefined);
+  });
+  const title: Title = {
+    id: "mangabaka:native-name-special-followup-gate",
+    name: "Kagurabachi",
+    year: 2023,
+    kind: "manga",
+    aliases: [],
+    finished: false,
+    publication: { through: 143, finished: false, source: "mangabaka" },
+  };
+  const request = await seedAnthologyRequest(state, title, [121]);
+  const rejectedFiles = [
+    "Kagurabachi 121 (2026) [Espagnol].cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) (Version Espagnole).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Part 2 (Finale).cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Omake - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) - Bonus Chapter - The Sun.cbz (7.1 MiB)",
+    "Kagurabachi 121 (2026) [Italienne].cbz (7.1 MiB)",
+  ];
+  const hashes = ["c1", "c2", "c3", "c4", "c5", "c6"];
+  const packs: AnthologyPack[] = rejectedFiles.map((file, index) => ({
+    id: 9850 + index,
+    title: "Weekly Viz, ShonenJump and MangaPlus Chapter Updates - Week " + (69 + index) + " 2026",
+    hash: (hashes[index] ?? "c7").repeat(20),
     seeds: 5,
     files: [file],
   }));

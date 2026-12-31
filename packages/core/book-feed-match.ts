@@ -23,7 +23,13 @@ const LANGUAGE_METADATA_WORDS = new Set(
     "turkish turco turca turcos turcas turk turkiye " +
     "indonesian indonesio indonesia vietnamese vietnamita " +
     "thai tailandes tailandesa hindi hindustani hindu " +
-    "espanhol espanhola latam farsi mandarin cantonese tieng viet " +
+    "espanhol espanhola espagnol espagnole espagnols espagnoles spagnolo spagnola spagnoli spagnole " +
+    "spanisch spanische spanischer spanisches spanischen francaise francaises francophone francophones francese francesi " +
+    "italien italienne italiens italiennes italienisch italienische italienischer italienisches italienischen " +
+    "allemand allemande allemands allemandes tedesco tedesca tedeschi tedesche " +
+    "portugais portugaise portugais portoghese portoghesi " +
+    "espanol espanola espanoles espanolas " +
+    "latam farsi mandarin cantonese tieng viet " +
     "magyar cestina romana srpski lietuviu latviesu eesti hrvatski slovencina slovenscina turkce " +
     "malayalam kannada marathi punjabi panjabi gujarati bengali tamil telugu urdu nepali sinhala odia oriya assamese sanskrit konkani maithili dogri manipuri bodo santali kashmiri sindhi " +
     "dutch nederlands neerlandes neerlandesa holandes holandesa " +
@@ -480,20 +486,50 @@ function wrongLanguageSegment(value: string, title?: LanguageTitle) {
       /^\d+(?:\.\d+)?p?$/i.test(token.lower) ||
       /^v\d+$/i.test(token.lower) ||
       /^(?:hq|hd|fhd|uhd|4k|8k|sd)$/i.test(token.lower);
+    const plainSubtitleWord = (token: LanguageToken) =>
+      /^[A-Za-z][A-Za-z'-]*$/.test(token.raw) &&
+      !isMetadataToken(token.raw) &&
+      !isSuffixToken(token) &&
+      ![
+        "the", "a", "an", "by", "from", "translated", "translation", "version",
+        "scan", "scans", "team", "group",
+      ].includes(token.lower);
     const languageWordsInSubtitle = subtitleTokens.filter((token) =>
       languageMetadataWord(token.raw),
     );
     if (languageWordsInSubtitle.length) {
-      const nonLanguage = subtitleTokens.filter(
-        (token) => !languageMetadataWord(token.raw),
-      );
-      const englishTwoWordTitle =
-        subtitleTokens.length === 2 &&
-        nonLanguage.length === 1 &&
-        !isMetadataToken(nonLanguage[0].raw) &&
-        !isSuffixToken(nonLanguage[0]) &&
-        /^[A-Za-z][A-Za-z'-]*$/.test(nonLanguage[0].raw);
-      if (!englishTwoWordTitle) return true;
+      if (
+        languageWordsInSubtitle.length !== 1 ||
+        subtitleTokens.some((token) =>
+          ["by", "translated", "translation"].includes(token.lower),
+        )
+      )
+        return true;
+      const languageIndex = subtitleTokens.indexOf(languageWordsInSubtitle[0]);
+      let englishTitle = false;
+      if (subtitleTokens.length === 2) {
+        const other = subtitleTokens[languageIndex === 0 ? 1 : 0];
+        englishTitle = plainSubtitleWord(other);
+      } else if (subtitleTokens.length >= 3) {
+        if (languageIndex === 0) {
+          englishTitle = plainSubtitleWord(subtitleTokens[1]);
+        } else if (languageIndex === subtitleTokens.length - 1) {
+          const previous = subtitleTokens[languageIndex - 1];
+          englishTitle = [
+            "in", "from", "of", "at", "on", "for", "to", "under", "over",
+            "about",
+          ].includes(previous.lower);
+        } else {
+          const previous = subtitleTokens[languageIndex - 1];
+          const next = subtitleTokens[languageIndex + 1];
+          englishTitle =
+            plainSubtitleWord(next) &&
+            !["by", "from", "translated", "translation"].includes(previous.lower) &&
+            (plainSubtitleWord(previous) ||
+              ["the", "a", "an"].includes(previous.lower));
+        }
+      }
+      if (!englishTitle) return true;
     }
     const lastSubtitle = subtitleTokens.at(-1);
     if (
@@ -856,14 +892,32 @@ const SPECIAL_SUBTITLE_WORDS = new Set([
   "one", "shot", "shots", "databook", "databooks", "fanbook", "fanbooks",
   "tankobon", "of", "final",
 ]);
+const SUBTITLE_NUMBER_PATTERN =
+  "(?:\\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|first|second|third|fourth|fifth|uno|dos|tres|cuatro|cinco|un|deux|trois|eins|zwei|drei)";
 function specialSubtitleRejected(subtitle: string) {
   if (SPECIAL_SUBTITLE_ONLY.test(subtitle)) return true;
-  const words = spacedMetadata(subtitle).split(" ").filter(Boolean);
+  const spaced = spacedMetadata(subtitle);
+  const words = spaced.split(" ").filter(Boolean);
   if (!words.length) return false;
+  if (/\b(?:omakes?|bonus(?:es)?)\b/i.test(spaced)) return true;
   if (
     /\b(?:side\s+stor(?:y|ies)|spin[\s._-]*offs?|art\s+books?|one[\s._-]*shots?|databooks?|fanbooks?)\b/i.test(
-      spacedMetadata(subtitle),
+      spaced,
     )
+  )
+    return true;
+  if (
+    new RegExp(
+      `\\b(?:part|parts|parte|partes|pt|pts)\\s*\\.?\\s*${SUBTITLE_NUMBER_PATTERN}\\b`,
+      "i",
+    ).test(spaced)
+  )
+    return true;
+  if (
+    new RegExp(
+      `\\b(?:volume|vol|book|books|tome|tomes|tomo|tomos|chapter|chapters|ch|tankobon)\\s*\\.?\\s*${SUBTITLE_NUMBER_PATTERN}\\b`,
+      "i",
+    ).test(spaced)
   )
     return true;
   const first = words[0] ?? "";
